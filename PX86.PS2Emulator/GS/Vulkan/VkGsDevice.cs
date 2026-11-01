@@ -1,0 +1,1229 @@
+using PX86;
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using Vortice.Vulkan;
+using static Vortice.Vulkan.Vulkan;
+
+namespace PX86.PS2Emulator.GS.Vulkan
+{
+    internal sealed unsafe class VkGsDevice : IDisposable
+    {
+        public const int FramesInFlight = 2;
+
+        public string FailureReason { get; private set; }
+
+        public VkInstance Instance { get; private set; }
+        public VkInstanceApi InstanceApi { get; private set; }
+        public VkPhysicalDevice PhysicalDevice { get; private set; }
+        public VkDevice Device { get; private set; }
+        public VkDeviceApi Api { get; private set; }
+        public VkQueue Queue { get; private set; }
+        public uint QueueFamily { get; private set; }
+        public string DeviceName { get; private set; } = string.Empty;
+        public string PipelineCacheKey { get; private set; } = string.Empty;
+        private byte[] pipelineCacheHeader = Array.Empty<byte>();
+
+        internal bool IsCompatiblePipelineCache(byte[] data) =>
+            pipelineCacheHeader.Length == 32 && data.Length >= 32 &&
+            data.AsSpan(0, 32).SequenceEqual(pipelineCacheHeader);
+
+        // Optional-extension capability flags (the DATE/feedback tier ladder).
+        public bool HasRasterizationOrderAttachmentAccess { get; private set; }
+        public bool HasFragmentShaderInterlock { get; private set; }
+        public bool HasExtendedDynamicState3BlendState { get; private set; }
+        public bool HasAttachmentFeedbackLoopLayout { get; private set; }
+        // Core Vulkan 1.2: framebuffers that bind their image views at render-pass begin
+        // (the feedback render pass uses one per attachment size, never per view).
+        public bool HasImagelessFramebuffer { get; private set; }
+        public bool HasBresenhamLines { get; private set; }
+        // Dual-source blending: every GS blend equation is fixed-function (the shader
+        // supplies the destination factor as its second output).
+        public bool HasDualSrcBlend { get; private set; }
+
+        public VkFormat SwapchainFormat { get; private set; }
+        public int SwapchainWidth { get; private set; }
+        public int SwapchainHeight { get; private set; }
+        public ulong UboOffsetAlignment { get; private set; } = 256;
+
+        private long renderedFrameCount;
+        private long presentedFrameCount;
+        public ulong RenderedFrameCount => unchecked((ulong)Interlocked.Read(ref renderedFrameCount));
+        public ulong PresentedFrameCount => unchecked((ulong)Interlocked.Read(ref presentedFrameCount));
+
+        private VkSurfaceKHR surface;
+        private IntPtr hwnd;
+
+        private VkSwapchainKHR swapchain;
+        private VkImage[] swapchainImages = Array.Empty<VkImage>();
+        private VkImageView[] swapchainViews = Array.Empty<VkImageView>();
+        private VkSemaphore[] releaseSemaphores = Array.Empty<VkSemaphore>(); // per swapchain image
+        private VkPresentModeKHR presentMode = VkPresentModeKHR.Mailbox;
+        private volatile bool swapchainDirty;
+        private VkResult lastAcquireFailure = VkResult.Success;
+        private int swapchainRequestedWidth, swapchainRequestedHeight;
+
+        // Per frame-in-flight resources.
+        private readonly VkCommandPool[] commandPools = new VkCommandPool[FramesInFlight];
+        private readonly VkCommandBuffer[] commandBuffers = new VkCommandBuffer[FramesInFlight];
+        // Every command buffer a frame slot has handed out (index 0 = the slot's first);
+        // commandBuffers[slot] is the one being recorded. All come from the slot's pool, so
+        // the slot's vkResetCommandPool recycles them together.
+        // 32 was reached around the middle of a heavy frame (SOCOM ~50 overlap submits a
+        // frame): from there the frame's work stayed unsubmitted until the next readback or
+        // present, which then waited for all of it on the GPU.
+        public const int MaxSubmitsPerSlot = 256;
+        private readonly VkCommandBuffer[,] slotCommandBuffers = new VkCommandBuffer[FramesInFlight, MaxSubmitsPerSlot];
+        private int slotSubmitIndex;
+
+        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FramesInFlight];
+        private VkSemaphore frameTimeline;
+        private ulong submittedFrameCount;
+        private int frameSlot;
+        private uint acquiredImageIndex;
+        private bool frameOpen;
+        private bool imageAcquired;
+
+        public VkCommandBuffer CurrentCommandBuffer => commandBuffers[frameSlot];
+        public VkImage CurrentSwapchainImage => swapchainImages[acquiredImageIndex];
+        public VkImageView CurrentSwapchainView => swapchainViews[acquiredImageIndex];
+        public uint CurrentSwapchainIndex => acquiredImageIndex;
+        internal VkImage[] SwapchainImages => swapchainImages;
+        internal VkImageView[] SwapchainViews => swapchainViews;
+        public int CurrentFrameSlot => frameSlot;
+        public bool FrameOpen => frameOpen;
+        public bool ImageAcquired => imageAcquired;
+        public ulong SubmittedFrameCount => submittedFrameCount;
+        // Bumped by every vkBeginCommandBuffer: command-buffer state (dynamic state) does
+        // not survive into a new recording even when the handle is the same.
+        public ulong RecordingSerial => recordingSerial;
+        private ulong recordingSerial;
+
+        public bool Create(IntPtr hwnd, int width, int height)
+        {
+            this.hwnd = hwnd;
+            try
+            {
+                CheckResult(vkInitialize(), "vkInitialize (is vulkan-1.dll present?)");
+                CreateInstance();
+                CreateSurface();
+                PickPhysicalDevice();
+                CreateDevice();
+                // The PX86 UI owns the window's swapchain during console Init().
+                // Initialize GPU resources now; acquire presentation at first present,
+                // after the host has synchronously released UI presentation.
+                swapchainDirty = true;
+                CreateFrameResources();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                FailureReason = ex.Message;
+                return false;
+            }
+        }
+
+        // Raised only for VK_ERROR_DEVICE_LOST, which is terminal: the driver has reset
+        // the device and every subsequent call on it fails the same way. It is a distinct
+        // type so the GPU worker can stop rather than retry forever.
+        internal sealed class VkDeviceLostException : InvalidOperationException
+        {
+            internal VkDeviceLostException(string what) : base($"{what} failed: ErrorDeviceLost") { }
+        }
+
+        private static void CheckResult(VkResult result, string what)
+        {
+            if (result == VkResult.Success)
+                return;
+            if (result == VkResult.ErrorDeviceLost)
+                throw new VkDeviceLostException(what);
+            throw new InvalidOperationException($"{what} failed: {result}");
+        }
+
+        private void CreateInstance()
+        {
+            var extensions = new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" };
+            var layers = new List<string>();
+            using var extensionNames = new VkStringArray(extensions);
+            using var layerNames = new VkStringArray(layers);
+            fixed (byte* appName = "PS2Emulator\0"u8)
+            fixed (byte* engineName = "PS2Emulator GS\0"u8)
+            {
+                var appInfo = new VkApplicationInfo
+                {
+                    pApplicationName = appName,
+                    pEngineName = engineName,
+                    apiVersion = VkVersion.Version_1_3,
+                };
+                var createInfo = new VkInstanceCreateInfo
+                {
+                    pApplicationInfo = &appInfo,
+                    enabledExtensionCount = extensionNames.Length,
+                    ppEnabledExtensionNames = extensionNames,
+                    enabledLayerCount = layerNames.Length,
+                    ppEnabledLayerNames = layerNames,
+                };
+                CheckResult(vkCreateInstance(in createInfo, out VkInstance instance), "vkCreateInstance");
+                Instance = instance;
+                InstanceApi = new VkInstanceApi(instance);
+            }
+
+        }
+
+        private void CreateSurface()
+        {
+            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
+            {
+                hinstance = Marshal.GetHINSTANCE(typeof(VkGsDevice).Module),
+                hwnd = hwnd,
+            };
+            CheckResult(InstanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+        }
+
+        private void PickPhysicalDevice()
+        {
+            InstanceApi.vkEnumeratePhysicalDevices(out uint count);
+            if (count == 0)
+                throw new InvalidOperationException("No Vulkan physical devices found.");
+            var devices = new VkPhysicalDevice[count];
+            InstanceApi.vkEnumeratePhysicalDevices(devices);
+
+            VkPhysicalDevice best = default;
+            int bestScore = -1;
+            foreach (var candidate in devices)
+            {
+                var props = InstanceApi.vkGetPhysicalDeviceProperties(candidate);
+                if (props.apiVersion < VkVersion.Version_1_3)
+                    continue;
+                if (FindQueueFamily(candidate) < 0)
+                    continue;
+                int score = props.deviceType == VkPhysicalDeviceType.DiscreteGpu ? 2
+                          : props.deviceType == VkPhysicalDeviceType.IntegratedGpu ? 1 : 0;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = candidate;
+                    DeviceName = VkStringInterop.ConvertToManaged(props.deviceName);
+                }
+            }
+            if (bestScore < 0)
+                throw new InvalidOperationException("No Vulkan 1.3 device with a graphics+present queue found.");
+            PhysicalDevice = best;
+
+            var bestProps = InstanceApi.vkGetPhysicalDeviceProperties(PhysicalDevice);
+            PipelineCacheKey = $"{bestProps.vendorID:X8}-{bestProps.deviceID:X8}-{bestProps.driverVersion:X8}-" +
+                Convert.ToHexString(new ReadOnlySpan<byte>(bestProps.pipelineCacheUUID, 16));
+            pipelineCacheHeader = new byte[32];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader, 32);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader.AsSpan(4), 1);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader.AsSpan(8), bestProps.vendorID);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader.AsSpan(12), bestProps.deviceID);
+            new ReadOnlySpan<byte>(bestProps.pipelineCacheUUID, 16).CopyTo(pipelineCacheHeader.AsSpan(16));
+            UboOffsetAlignment = Math.Max(16, bestProps.limits.minUniformBufferOffsetAlignment);
+        }
+
+        private int FindQueueFamily(VkPhysicalDevice candidate)
+        {
+            InstanceApi.vkGetPhysicalDeviceQueueFamilyProperties(candidate, out uint familyCount);
+            var families = new VkQueueFamilyProperties[familyCount];
+            InstanceApi.vkGetPhysicalDeviceQueueFamilyProperties(candidate, families);
+            for (uint i = 0; i < familyCount; i++)
+            {
+                if ((families[i].queueFlags & VkQueueFlags.Graphics) == 0)
+                    continue;
+                InstanceApi.vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, out VkBool32 presentSupport);
+                if (presentSupport)
+                    return (int)i;
+            }
+            return -1;
+        }
+
+        private bool HasDeviceExtension(HashSet<string> available, string name) => available.Contains(name);
+
+        private void CreateDevice()
+        {
+            QueueFamily = (uint)FindQueueFamily(PhysicalDevice);
+
+            InstanceApi.vkEnumerateDeviceExtensionProperties(PhysicalDevice, out uint extCount);
+            var extProps = new VkExtensionProperties[extCount];
+            InstanceApi.vkEnumerateDeviceExtensionProperties(PhysicalDevice, extProps);
+            var available = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < extProps.Length; i++)
+            {
+                VkExtensionProperties ext = extProps[i];
+                available.Add(VkStringInterop.ConvertToManaged(ext.extensionName));
+            }
+
+            var extensions = new List<string> { "VK_KHR_swapchain" };
+
+            // Probe the full supported feature set, then enable exactly what we use.
+            // Chains are built back-to-front so each optional struct is only linked in
+            // when its extension is exposed by the driver.
+            bool extRoaa = HasDeviceExtension(available, "VK_EXT_rasterization_order_attachment_access");
+            bool extInterlock = HasDeviceExtension(available, "VK_EXT_fragment_shader_interlock");
+            bool extEds3 = HasDeviceExtension(available, "VK_EXT_extended_dynamic_state3");
+            bool extFeedback = HasDeviceExtension(available, "VK_EXT_attachment_feedback_loop_layout");
+            bool extLineRaster = HasDeviceExtension(available, "VK_EXT_line_rasterization");
+
+            var probeRoaa = new VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT();
+            var probeInterlock = new VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT();
+            var probeEds3 = new VkPhysicalDeviceExtendedDynamicState3FeaturesEXT();
+            var probeFeedback = new VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT();
+            var probeLineRaster = new VkPhysicalDeviceLineRasterizationFeatures();
+            var probe13 = new VkPhysicalDeviceVulkan13Features();
+            var probe12 = new VkPhysicalDeviceVulkan12Features();
+            var probe2 = new VkPhysicalDeviceFeatures2();
+            {
+                void* next = null;
+                if (extLineRaster) { probeLineRaster.pNext = next; next = &probeLineRaster; }
+                if (extFeedback) { probeFeedback.pNext = next; next = &probeFeedback; }
+                if (extEds3) { probeEds3.pNext = next; next = &probeEds3; }
+                if (extInterlock) { probeInterlock.pNext = next; next = &probeInterlock; }
+                if (extRoaa) { probeRoaa.pNext = next; next = &probeRoaa; }
+                probe13.pNext = next;
+                probe12.pNext = &probe13;
+                probe2.pNext = &probe12;
+            }
+            InstanceApi.vkGetPhysicalDeviceFeatures2(PhysicalDevice, &probe2);
+
+            if (!probe13.dynamicRendering || !probe13.synchronization2 || !probe12.timelineSemaphore)
+                throw new InvalidOperationException($"Vulkan 1.3 core features missing on '{DeviceName}' (dynamicRendering={probe13.dynamicRendering} synchronization2={probe13.synchronization2} timelineSemaphore={probe12.timelineSemaphore}).");
+
+            // Required core features for the GS pixel pipeline.
+            var enable = new VkPhysicalDeviceFeatures
+            {
+                fragmentStoresAndAtomics = probe2.features.fragmentStoresAndAtomics,
+                dualSrcBlend = probe2.features.dualSrcBlend,
+                geometryShader = false,
+            };
+            var enable12 = new VkPhysicalDeviceVulkan12Features
+            {
+                timelineSemaphore = true,
+                scalarBlockLayout = probe12.scalarBlockLayout,
+                imagelessFramebuffer = probe12.imagelessFramebuffer,
+            };
+            HasImagelessFramebuffer = probe12.imagelessFramebuffer;
+            var enable13 = new VkPhysicalDeviceVulkan13Features
+            {
+                dynamicRendering = true,
+                synchronization2 = true,
+                maintenance4 = probe13.maintenance4,
+                // shaderc compiles GLSL `discard` to OpDemoteToHelperInvocation when
+                // targeting Vulkan 1.3 (mandatory feature there, so probe==true always).
+                shaderDemoteToHelperInvocation = probe13.shaderDemoteToHelperInvocation,
+            };
+
+            var enableRoaa = new VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT
+            {
+                rasterizationOrderColorAttachmentAccess = probeRoaa.rasterizationOrderColorAttachmentAccess,
+            };
+            var enableInterlock = new VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT
+            {
+                fragmentShaderPixelInterlock = probeInterlock.fragmentShaderPixelInterlock,
+            };
+            var enableEds3 = new VkPhysicalDeviceExtendedDynamicState3FeaturesEXT
+            {
+                extendedDynamicState3ColorBlendEnable = probeEds3.extendedDynamicState3ColorBlendEnable,
+                extendedDynamicState3ColorBlendEquation = probeEds3.extendedDynamicState3ColorBlendEquation,
+                extendedDynamicState3ColorWriteMask = probeEds3.extendedDynamicState3ColorWriteMask,
+            };
+            var enableFeedback = new VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT
+            {
+                attachmentFeedbackLoopLayout = probeFeedback.attachmentFeedbackLoopLayout,
+            };
+            var enableLineRaster = new VkPhysicalDeviceLineRasterizationFeatures
+            {
+                bresenhamLines = probeLineRaster.bresenhamLines,
+            };
+
+            HasRasterizationOrderAttachmentAccess = enableRoaa.rasterizationOrderColorAttachmentAccess;
+            HasFragmentShaderInterlock = enableInterlock.fragmentShaderPixelInterlock;
+            HasExtendedDynamicState3BlendState = enableEds3.extendedDynamicState3ColorBlendEnable && enableEds3.extendedDynamicState3ColorBlendEquation && enableEds3.extendedDynamicState3ColorWriteMask;
+            HasAttachmentFeedbackLoopLayout = enableFeedback.attachmentFeedbackLoopLayout;
+            HasBresenhamLines = enableLineRaster.bresenhamLines;
+            HasDualSrcBlend = enable.dualSrcBlend;
+
+            var features2 = new VkPhysicalDeviceFeatures2 { features = enable };
+            {
+                void* next = null;
+                if (HasBresenhamLines)
+                {
+                    extensions.Add("VK_EXT_line_rasterization");
+                    enableLineRaster.pNext = next; next = &enableLineRaster;
+                }
+                if (HasAttachmentFeedbackLoopLayout)
+                {
+                    extensions.Add("VK_EXT_attachment_feedback_loop_layout");
+                    enableFeedback.pNext = next; next = &enableFeedback;
+                }
+                if (HasExtendedDynamicState3BlendState)
+                {
+                    extensions.Add("VK_EXT_extended_dynamic_state3");
+                    enableEds3.pNext = next; next = &enableEds3;
+                }
+                if (HasFragmentShaderInterlock)
+                {
+                    extensions.Add("VK_EXT_fragment_shader_interlock");
+                    enableInterlock.pNext = next; next = &enableInterlock;
+                }
+                if (HasRasterizationOrderAttachmentAccess)
+                {
+                    extensions.Add("VK_EXT_rasterization_order_attachment_access");
+                    enableRoaa.pNext = next; next = &enableRoaa;
+                }
+                enable13.pNext = next;
+                enable12.pNext = &enable13;
+                features2.pNext = &enable12;
+            }
+
+            float priority = 1.0f;
+            var queueInfo = new VkDeviceQueueCreateInfo
+            {
+                queueFamilyIndex = QueueFamily,
+                queueCount = 1,
+                pQueuePriorities = &priority,
+            };
+
+            using var extensionNames = new VkStringArray(extensions);
+            var deviceInfo = new VkDeviceCreateInfo
+            {
+                pNext = &features2,
+                queueCreateInfoCount = 1,
+                pQueueCreateInfos = &queueInfo,
+                enabledExtensionCount = extensionNames.Length,
+                ppEnabledExtensionNames = extensionNames,
+            };
+            CheckResult(InstanceApi.vkCreateDevice(PhysicalDevice, in deviceInfo, out VkDevice device), "vkCreateDevice");
+            Device = device;
+            Api = new VkDeviceApi(InstanceApi, device);
+            Api.vkGetDeviceQueue(QueueFamily, 0, out VkQueue queue);
+            Queue = queue;
+
+            PX86.ConsoleOutput.PrintLine(ConsoleColor.Green,
+                $"[VULKAN] {DeviceName} | ROAA:{(HasRasterizationOrderAttachmentAccess ? "yes" : "no")} interlock:{(HasFragmentShaderInterlock ? "yes" : "no")} EDS3-blend:{(HasExtendedDynamicState3BlendState ? "yes" : "no")} feedback-loop:{(HasAttachmentFeedbackLoopLayout ? "yes" : "no")} bresenham-lines:{(HasBresenhamLines ? "yes" : "no")}");
+        }
+
+        private void CreateSwapchain(int width, int height)
+        {
+            InstanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(PhysicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
+
+            InstanceApi.vkGetPhysicalDeviceSurfaceFormatsKHR(PhysicalDevice, surface, out uint formatCount);
+            var formats = new VkSurfaceFormatKHR[formatCount];
+            InstanceApi.vkGetPhysicalDeviceSurfaceFormatsKHR(PhysicalDevice, surface, formats);
+            VkSurfaceFormatKHR chosenFormat = formats[0];
+            foreach (var f in formats)
+            {
+                if (f.format == VkFormat.B8G8R8A8Unorm && f.colorSpace == VkColorSpaceKHR.SrgbNonLinear)
+                {
+                    chosenFormat = f;
+                    break;
+                }
+            }
+
+            InstanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(PhysicalDevice, surface, out uint modeCount);
+            var modes = new VkPresentModeKHR[modeCount];
+            InstanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(PhysicalDevice, surface, modes);
+            presentMode = VkPresentModeKHR.Fifo; // always available
+            foreach (var m in modes)
+                if (m == VkPresentModeKHR.Mailbox)
+                    presentMode = VkPresentModeKHR.Mailbox;
+
+            uint w = (uint)Math.Clamp(width, (int)caps.minImageExtent.width, (int)caps.maxImageExtent.width);
+            uint h = (uint)Math.Clamp(height, (int)caps.minImageExtent.height, (int)caps.maxImageExtent.height);
+            uint imageCount = Math.Max(caps.minImageCount + 1, 3);
+            if (caps.maxImageCount != 0)
+                imageCount = Math.Min(imageCount, caps.maxImageCount);
+
+            var swapchainInfo = new VkSwapchainCreateInfoKHR
+            {
+                surface = surface,
+                minImageCount = imageCount,
+                imageFormat = chosenFormat.format,
+                imageColorSpace = chosenFormat.colorSpace,
+                imageExtent = new VkExtent2D(w, h),
+                imageArrayLayers = 1,
+                imageUsage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst | VkImageUsageFlags.TransferSrc,
+                imageSharingMode = VkSharingMode.Exclusive,
+                preTransform = caps.currentTransform,
+                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                presentMode = presentMode,
+                clipped = true,
+                oldSwapchain = swapchain,
+            };
+            CheckResult(Api.vkCreateSwapchainKHR(in swapchainInfo, out VkSwapchainKHR newSwapchain), "vkCreateSwapchainKHR");
+            // Views of the old swapchain images must be destroyed BEFORE the
+            // swapchain itself. UI and PS2 both retain the device across mode
+            // changes, so a later resize must not invalidate live image views.
+            DestroySwapchainViews();
+            if (swapchain != VkSwapchainKHR.Null)
+                Api.vkDestroySwapchainKHR(swapchain);
+            swapchain = newSwapchain;
+            SwapchainFormat = chosenFormat.format;
+            SwapchainWidth = (int)w;
+            SwapchainHeight = (int)h;
+            swapchainRequestedWidth = width;
+            swapchainRequestedHeight = height;
+
+            Api.vkGetSwapchainImagesKHR(swapchain, out uint actualCount);
+            swapchainImages = new VkImage[actualCount];
+            Api.vkGetSwapchainImagesKHR(swapchain, swapchainImages);
+            swapchainViews = new VkImageView[actualCount];
+            releaseSemaphores = new VkSemaphore[actualCount];
+            for (int i = 0; i < actualCount; i++)
+            {
+                var viewInfo = new VkImageViewCreateInfo
+                {
+                    image = swapchainImages[i],
+                    viewType = VkImageViewType.Image2D,
+                    format = SwapchainFormat,
+                    subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
+                };
+                CheckResult(Api.vkCreateImageView(in viewInfo, out swapchainViews[i]), "vkCreateImageView(swapchain)");
+                CheckResult(Api.vkCreateSemaphore(out releaseSemaphores[i]), "vkCreateSemaphore(release)");
+            }
+            swapchainDirty = false;
+        }
+
+        // PX86 is returning presentation ownership to its UI. Called by the
+        // GS worker after all pending GPU jobs and presentation have retired.
+        // Device, surface, GPU VRAM and renderer caches remain initialized.
+        public void ReleasePresentation()
+        {
+            if (Device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+                return;
+
+            DestroySwapchainViews();
+            Api.vkDestroySwapchainKHR(swapchain);
+            swapchain = VkSwapchainKHR.Null;
+            swapchainImages = Array.Empty<VkImage>();
+            SwapchainWidth = 0;
+            SwapchainHeight = 0;
+            swapchainRequestedWidth = 0;
+            swapchainRequestedHeight = 0;
+            imageAcquired = false;
+            swapchainDirty = true;
+        }
+
+        private void DestroySwapchainViews()
+        {
+            for (int i = 0; i < swapchainViews.Length; i++)
+                if (swapchainViews[i] != VkImageView.Null)
+                    Api.vkDestroyImageView(swapchainViews[i]);
+            for (int i = 0; i < releaseSemaphores.Length; i++)
+                if (releaseSemaphores[i] != VkSemaphore.Null)
+                    Api.vkDestroySemaphore(releaseSemaphores[i]);
+            swapchainViews = Array.Empty<VkImageView>();
+            releaseSemaphores = Array.Empty<VkSemaphore>();
+        }
+
+        private void CreateFrameResources()
+        {
+            for (int i = 0; i < FramesInFlight; i++)
+            {
+                CheckResult(Api.vkCreateCommandPool(VkCommandPoolCreateFlags.Transient, QueueFamily, out commandPools[i]), "vkCreateCommandPool");
+                CheckResult(Api.vkAllocateCommandBuffer(commandPools[i], out commandBuffers[i]), "vkAllocateCommandBuffer");
+                slotCommandBuffers[i, 0] = commandBuffers[i];
+                CheckResult(Api.vkCreateSemaphore(out acquireSemaphores[i]), "vkCreateSemaphore(acquire)");
+            }
+
+            var timelineType = new VkSemaphoreTypeCreateInfo
+            {
+                semaphoreType = VkSemaphoreType.Timeline,
+                initialValue = 0,
+            };
+            var semInfo = new VkSemaphoreCreateInfo { pNext = &timelineType };
+            CheckResult(Api.vkCreateSemaphore(in semInfo, out frameTimeline), "vkCreateSemaphore(timeline)");
+            Diagnostics.GpuTimestampsCreate(this); // DIAG
+        }
+
+        public void NoteSurfaceResized() => swapchainDirty = true;
+
+        private void NoteAcquireFailure(VkResult result)
+        {
+            swapchainDirty = true;
+            if (lastAcquireFailure == result)
+                return;
+
+            lastAcquireFailure = result;
+            PX86.ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                $"[VULKAN] vkAcquireNextImageKHR: {result}; swapchain will retry.");
+        }
+
+        // Opens this frame slot's command buffer for recording GS work (draws, uploads).
+        // No swapchain interaction happens here — the image is acquired lazily at present
+        // time by AcquireSwapchainImage(), so GS draws can record all frame long.
+        // Title-bar breakdown of the GPU worker: time blocked on the GPU finishing an
+        // older submission before its slot can be reused, and the submission count.
+        internal static long FenceWaitTicks;
+        internal static long SubmitCount;
+        // Command counts for the title-bar breakdown: every pipeline barrier, compute
+        // dispatch and render-pass begin recorded, whichever path records it.
+        internal static long CmdBarrierCount, CmdDispatchCount, CmdRenderPassCount;
+        // What the dispatches/barriers are for: CLUT loads, CLUT snapshot copies,
+        // texture decodes and host->GS image uploads (title bar, per second).
+        internal static long ClutLoadCount, ClutSnapshotCount, DecodeCount, UploadCount;
+        // GS local->host readbacks (title bar RB/s) and the EE time blocked in them (RBW ms/s).
+        internal static long ReadbackCount, ReadbackWaitTicks;
+        internal static void CountBarrier(int line) // DIAG line: Ctrl+F10 barrier census
+        {
+            CmdBarrierCount++;
+            Diagnostics.BarrierByLine[line & 32767]++; // DIAG
+        }
+
+        public bool BeginRecording()
+        {
+            if (frameOpen)
+                return true;
+
+            frameSlot = (int)(submittedFrameCount % FramesInFlight);
+            
+            if (submittedFrameCount >= FramesInFlight)
+            {
+                ulong waitValue = submittedFrameCount - (FramesInFlight - 1);
+                VkSemaphore timeline = frameTimeline;
+                var waitInfo = new VkSemaphoreWaitInfo
+                {
+                    semaphoreCount = 1,
+                    pSemaphores = &timeline,
+                    pValues = &waitValue,
+                };
+                long fenceStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(frame timeline)");
+                FenceWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - fenceStart;
+            }
+
+            DrainDeferredDestroys();
+            // The wait above retired this slot's previous frame (a first use has no pairs).
+            Diagnostics.GpuTimestampsHarvest(this, frameSlot, readback: false); // DIAG
+
+            Api.vkResetCommandPool(commandPools[frameSlot], VkCommandPoolResetFlags.None);
+            slotSubmitIndex = 0;
+            commandBuffers[frameSlot] = slotCommandBuffers[frameSlot, 0];
+            recordingSerial++;
+            CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer");
+            Diagnostics.GpuTimestampOpen(this, commandBuffers[frameSlot], frameSlot, 0); // DIAG
+            
+            frameOpen = true;
+            imageAcquired = false;
+            return true;
+        }
+
+        // Acquires a swapchain image for the present blit. Returns false when the
+        // swapchain is momentarily unusable (minimized/resize race) — the frame is then
+        // submitted without presenting.
+        public bool AcquireSwapchainImage(int width, int height)
+        {
+            if (!frameOpen)
+                return false;
+            if (imageAcquired)
+                return true;
+
+            if (width <= 0 || height <= 0)
+                return false;
+
+            if (swapchain == VkSwapchainKHR.Null || swapchainDirty ||
+                width != swapchainRequestedWidth || height != swapchainRequestedHeight)
+            {
+                Api.vkDeviceWaitIdle();
+                CreateSwapchain(width, height);
+            }
+
+            VkResult acquire = Api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphores[frameSlot], VkFence.Null, out acquiredImageIndex);
+            if (MustRecreateBeforeAcquireRetry(acquire))
+            {
+                swapchainDirty = true;
+                return false;
+            }
+            // A busy compositor is not a broken swapchain. Submit GS work without
+            // scanout and try the next host present; never rebuild or wait here.
+            if (IsAcquireUnavailable(acquire))
+                return false;
+            if (acquire != VkResult.Success && acquire != VkResult.SuboptimalKHR)
+            {
+                NoteAcquireFailure(acquire);
+                return false;
+            }
+
+            // SUBOPTIMAL acquired an image and scheduled the semaphore signal.
+            // Consume both through submission/present before recreating the swapchain.
+            if (acquire == VkResult.SuboptimalKHR)
+                swapchainDirty = true;
+
+            lastAcquireFailure = VkResult.Success;
+            imageAcquired = true;
+            return true;
+        }
+
+        internal static bool MustRecreateBeforeAcquireRetry(VkResult result) => result == VkResult.ErrorOutOfDateKHR;
+        internal static bool IsAcquireUnavailable(VkResult result) =>
+            result == VkResult.NotReady || result == VkResult.Timeout;
+
+        public void TransitionSwapchainForRendering()
+        {
+            ImageBarrier(CurrentSwapchainImage,
+                VkImageLayout.Undefined, VkImageLayout.ColorAttachmentOptimal,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite);
+        }
+
+        public void TransitionSwapchainForPresent()
+        {
+            ImageBarrier(CurrentSwapchainImage,
+                VkImageLayout.ColorAttachmentOptimal, VkImageLayout.PresentSrcKHR,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None);
+        }
+
+        public void ImageBarrier(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
+            VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+            VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
+            VkImageAspectFlags aspect = VkImageAspectFlags.Color, [CallerLineNumber] int callerLine = 0)
+        {
+            // vkCmdPipelineBarrier2 returns void -- there is no VkResult to catch if this
+            // records into a command buffer that isn't actually open (e.g. target-creation
+            // code in VkSurfaceCache.cs calling this directly on a freshly-created image with
+            // no BeginRecording() first). Recording into an already-ended/submitted buffer is
+            // undefined behavior with no managed exception, matching a silent native crash
+            // found chasing The Punisher's first real depth-target creation post-boot.
+            // BeginRecording() is idempotent (no-op if a frame is already open).
+            BeginRecording();
+
+            var barrier = new VkImageMemoryBarrier2
+            {
+                srcStageMask = srcStage,
+                srcAccessMask = srcAccess,
+                dstStageMask = dstStage,
+                dstAccessMask = dstAccess,
+                oldLayout = oldLayout,
+                newLayout = newLayout,
+                srcQueueFamilyIndex = uint.MaxValue, // VK_QUEUE_FAMILY_IGNORED
+                dstQueueFamilyIndex = uint.MaxValue,
+                image = image,
+                subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1),
+            };
+            var dep = new VkDependencyInfo
+            {
+                imageMemoryBarrierCount = 1,
+                pImageMemoryBarriers = &barrier,
+            };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(commandBuffers[frameSlot], &dep);
+        }
+
+        // Mid-frame stream rollover. Ring pressure is a command submission boundary,
+        // never a display/present boundary.
+        public void SubmitRecordedWork()
+        {
+            if (!frameOpen)
+                return;
+            if (imageAcquired)
+                throw new InvalidOperationException(
+                    "SubmitRecordedWork cannot consume an acquired swapchain image.");
+
+            frameOpen = false;
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
+            CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(mid-frame)");
+
+            submittedFrameCount++;
+            SubmitCount++;
+
+            var signal = new VkSemaphoreSubmitInfo
+            {
+                semaphore = frameTimeline,
+                value = submittedFrameCount,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
+            var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
+            var submit = new VkSubmitInfo2
+            {
+                commandBufferInfoCount = 1,
+                pCommandBufferInfos = &cmdInfo,
+                signalSemaphoreInfoCount = 1,
+                pSignalSemaphoreInfos = &signal,
+            };
+            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null),
+                "vkQueueSubmit2(mid-frame)");
+        }
+
+        // Ends the command buffer and submits it, signaling the frame timeline. When a
+        // swapchain image was acquired this frame, the submit waits on the acquire
+        // semaphore, signals the per-image release semaphore, and presents.
+        public void EndFrameAndPresent()
+        {
+            if (!frameOpen)
+                return;
+            frameOpen = false;
+
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
+            CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+
+            submittedFrameCount++;
+            SubmitCount++;
+
+            var waitAcquire = new VkSemaphoreSubmitInfo
+            {
+                semaphore = acquireSemaphores[frameSlot],
+                stageMask = VkPipelineStageFlags2.ColorAttachmentOutput,
+            };
+            var signals = stackalloc VkSemaphoreSubmitInfo[2];
+            int signalCount = 0;
+            if (imageAcquired)
+            {
+                signals[signalCount++] = new VkSemaphoreSubmitInfo
+                {
+                    semaphore = releaseSemaphores[acquiredImageIndex],
+                    stageMask = VkPipelineStageFlags2.AllCommands,
+                };
+            }
+            signals[signalCount++] = new VkSemaphoreSubmitInfo
+            {
+                semaphore = frameTimeline,
+                value = submittedFrameCount,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
+            var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
+            var submit = new VkSubmitInfo2
+            {
+                waitSemaphoreInfoCount = imageAcquired ? 1u : 0u,
+                pWaitSemaphoreInfos = &waitAcquire,
+                commandBufferInfoCount = 1,
+                pCommandBufferInfos = &cmdInfo,
+                signalSemaphoreInfoCount = (uint)signalCount,
+                pSignalSemaphoreInfos = signals,
+            };
+            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2");
+
+            if (imageAcquired)
+            {
+                Interlocked.Increment(ref renderedFrameCount);
+                
+                VkResult present = Api.vkQueuePresentKHR(Queue, releaseSemaphores[acquiredImageIndex], swapchain, acquiredImageIndex);
+                
+                if (IsSuccessfulPresent(present))
+                    Interlocked.Increment(ref presentedFrameCount);
+                if (present == VkResult.ErrorOutOfDateKHR || present == VkResult.SuboptimalKHR)
+                    swapchainDirty = true;
+                else if (present != VkResult.Success)
+                    PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[VULKAN] vkQueuePresentKHR: {present}");
+                imageAcquired = false;
+            }
+        }
+
+        internal static bool IsSuccessfulPresent(VkResult result) =>
+            result == VkResult.Success || result == VkResult.SuboptimalKHR;
+
+        // ---- Memory / resource helpers (few, large, long-lived allocations; VMA can
+        // replace this if the allocation count ever grows) ----
+
+        public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required)
+        {
+            InstanceApi.vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, out VkPhysicalDeviceMemoryProperties memProps);
+            for (int i = 0; i < memProps.memoryTypeCount; i++)
+            {
+                if ((typeBits & (1u << i)) == 0)
+                    continue;
+                if ((memProps.memoryTypes[i].propertyFlags & required) == required)
+                    return (uint)i;
+            }
+            throw new InvalidOperationException($"No Vulkan memory type matches bits 0x{typeBits:X} with {required}.");
+        }
+
+        public VkBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags memoryFlags, out VkDeviceMemory memory, out void* mapped)
+        {
+            var bufferInfo = new VkBufferCreateInfo
+            {
+                size = size,
+                usage = usage,
+                sharingMode = VkSharingMode.Exclusive,
+            };
+            CheckResult(Api.vkCreateBuffer(in bufferInfo, out VkBuffer buffer), "vkCreateBuffer");
+            Api.vkGetBufferMemoryRequirements(buffer, out VkMemoryRequirements req);
+            var allocInfo = new VkMemoryAllocateInfo
+            {
+                allocationSize = req.size,
+                memoryTypeIndex = FindMemoryType(req.memoryTypeBits, memoryFlags),
+            };
+            CheckResult(Api.vkAllocateMemory(&allocInfo, out memory), "vkAllocateMemory(buffer)");
+            CheckResult(Api.vkBindBufferMemory(buffer, memory, 0), "vkBindBufferMemory");
+            mapped = null;
+            if ((memoryFlags & VkMemoryPropertyFlags.HostVisible) != 0)
+            {
+                void* p;
+                CheckResult(Api.vkMapMemory(memory, 0, size, 0, &p), "vkMapMemory");
+                mapped = p;
+            }
+            return buffer;
+        }
+
+        public VkImage CreateImage2D(VkFormat format, int width, int height, VkImageUsageFlags usage, out VkDeviceMemory memory)
+        {
+            // The image's own format as its one view format: an imageless framebuffer
+            // matches its attachment image infos against exactly this list.
+            VkFormat viewFormat = format;
+            var formatList = new VkImageFormatListCreateInfo { viewFormatCount = 1, pViewFormats = &viewFormat };
+            var imageInfo = new VkImageCreateInfo
+            {
+                pNext = &formatList,
+                imageType = VkImageType.Image2D,
+                format = format,
+                extent = new VkExtent3D((uint)width, (uint)height, 1),
+                mipLevels = 1,
+                arrayLayers = 1,
+                samples = VkSampleCountFlags.Count1,
+                tiling = VkImageTiling.Optimal,
+                usage = usage,
+                sharingMode = VkSharingMode.Exclusive,
+                initialLayout = VkImageLayout.Undefined,
+            };
+            CheckResult(Api.vkCreateImage(in imageInfo, out VkImage image), "vkCreateImage");
+            Api.vkGetImageMemoryRequirements(image, out VkMemoryRequirements req);
+            var allocInfo = new VkMemoryAllocateInfo
+            {
+                allocationSize = req.size,
+                memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal),
+            };
+            CheckResult(Api.vkAllocateMemory(&allocInfo, out memory), "vkAllocateMemory(image)");
+            CheckResult(Api.vkBindImageMemory(image, memory, 0), "vkBindImageMemory");
+            return image;
+        }
+
+        public VkImageView CreateImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect)
+        {
+            var viewInfo = new VkImageViewCreateInfo
+            {
+                image = image,
+                viewType = VkImageViewType.Image2D,
+                format = format,
+                subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1),
+            };
+            CheckResult(Api.vkCreateImageView(in viewInfo, out VkImageView view), "vkCreateImageView");
+            return view;
+        }
+
+        // Full memory barrier at the top of a new submission: commands in different
+        // command buffers on the same queue overlap unless explicitly ordered, so the
+        // previous frame's attachment/compute writes must be made visible once per
+        // submission before this one touches the same targets/VRAM.
+        public void GlobalMemoryBarrier([CallerLineNumber] int callerLine = 0)
+        {
+            var barrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.AllCommands,
+                srcAccessMask = VkAccessFlags2.MemoryWrite,
+                dstStageMask = VkPipelineStageFlags2.AllCommands,
+                dstAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
+            };
+            var dep = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(commandBuffers[frameSlot], &dep);
+        }
+
+        // Bare color-image copy; the caller owns all hazard barriers.
+        public void ImageCopyRaw(VkImage src, VkImage dst, int width, int height) =>
+            ImageCopyRect(src, dst, 0, 0, width, height);
+
+        // Rect-limited variant (same offset in both images).
+        public void ImageCopyRect(VkImage src, VkImage dst, int x, int y, int width, int height)
+        {
+            var region = new VkImageCopy
+            {
+                srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                srcOffset = new VkOffset3D(x, y, 0),
+                dstOffset = new VkOffset3D(x, y, 0),
+                extent = new VkExtent3D((uint)width, (uint)height, 1),
+            };
+            Api.vkCmdCopyImage(commandBuffers[frameSlot], src, VkImageLayout.General, dst, VkImageLayout.General, 1, &region);
+        }
+
+        // Copies the overlapping region between two GENERAL-layout color images,
+        // with the barriers the copy itself needs (used when a target grows).
+        public void ImageCopy(VkImage src, VkImage dst, int width, int height, [CallerLineNumber] int callerLine = 0)
+        {
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            var barriers = stackalloc VkImageMemoryBarrier2[2];
+            barriers[0] = MakeImageBarrier(src, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryWrite,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead, VkImageAspectFlags.Color);
+            barriers[1] = MakeImageBarrier(dst, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite, VkImageAspectFlags.Color);
+            var dep = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(cmd, &dep);
+
+            var region = new VkImageCopy
+            {
+                srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                extent = new VkExtent3D((uint)width, (uint)height, 1),
+            };
+            Api.vkCmdCopyImage(cmd, src, VkImageLayout.General, dst, VkImageLayout.General, 1, &region);
+
+            barriers[0] = MakeImageBarrier(dst, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
+                VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite, VkImageAspectFlags.Color);
+            dep = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = barriers };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(cmd, &dep);
+        }
+
+        // Preserves the overlapping portion of a depth/stencil target when its host
+        // backing grows. Both images remain in GENERAL for the renderer lifetime.
+        public void ImageCopyDepthStencil(VkImage src, VkImage dst, int width, int height, [CallerLineNumber] int callerLine = 0)
+        {
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            const VkImageAspectFlags aspects = VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil;
+
+            var barriers = stackalloc VkImageMemoryBarrier2[2];
+            barriers[0] = MakeImageBarrier(src, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryWrite,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead, aspects);
+            barriers[1] = MakeImageBarrier(dst, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite, aspects);
+            var dep = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(cmd, &dep);
+
+            var region = new VkImageCopy
+            {
+                srcSubresource = new VkImageSubresourceLayers(aspects, 0, 0, 1),
+                dstSubresource = new VkImageSubresourceLayers(aspects, 0, 0, 1),
+                extent = new VkExtent3D((uint)width, (uint)height, 1),
+            };
+            Api.vkCmdCopyImage(cmd, src, VkImageLayout.General, dst, VkImageLayout.General, 1, &region);
+
+            barriers[0] = MakeImageBarrier(dst, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
+                VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite, aspects);
+            dep = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = barriers };
+            CountBarrier(callerLine);
+            Api.vkCmdPipelineBarrier2(cmd, &dep);
+        }
+
+        // ---- Deferred destruction: resources referenced by in-flight (or currently
+        // recording) command buffers are queued and destroyed once the GPU is provably
+        // past them. Drained at BeginRecording after the frame-timeline wait. ----
+
+        private struct DeferredDestroy
+        {
+            public ulong SafeAfterFrame;
+            public VkImage Image;
+            public VkImageView View1;
+            public VkImageView View2;
+            public VkDeviceMemory Memory;
+            public VkDescriptorPool SetPool;
+            public VkDescriptorSet Set;
+        }
+
+        private readonly Queue<DeferredDestroy> deferredDestroys = new();
+
+        // A descriptor set that names this image (e.g. a decode set) dies with it: freeing
+        // it while a submitted -- or still recording -- command buffer uses it is invalid,
+        // and a reallocated set rewritten for another image redirects that pending work.
+        public void DeferDestroyImage(VkImage image, VkImageView view1, VkImageView view2, VkDeviceMemory memory,
+            VkDescriptorPool setPool = default, VkDescriptorSet set = default)
+        {
+            // Conservative: current recording frame submits as submittedFrameCount+1;
+            // +FramesInFlight more guarantees the timeline wait has covered it.
+            deferredDestroys.Enqueue(new DeferredDestroy
+            {
+                SafeAfterFrame = submittedFrameCount + 1 + FramesInFlight,
+                Image = image,
+                View1 = view1,
+                View2 = view2,
+                Memory = memory,
+                SetPool = setPool,
+                Set = set,
+            });
+        }
+
+        private void DrainDeferredDestroys(bool force = false)
+        {
+            while (deferredDestroys.Count > 0 &&
+                   (force || deferredDestroys.Peek().SafeAfterFrame <= submittedFrameCount))
+            {
+                DeferredDestroy d = deferredDestroys.Dequeue();
+                if (d.Set != VkDescriptorSet.Null) { VkDescriptorSet set = d.Set; Api.vkFreeDescriptorSets(d.SetPool, 1, &set); }
+                if (d.View1 != VkImageView.Null) Api.vkDestroyImageView(d.View1);
+                if (d.View2 != VkImageView.Null) Api.vkDestroyImageView(d.View2);
+                if (d.Image != VkImage.Null) Api.vkDestroyImage(d.Image);
+                if (d.Memory != VkDeviceMemory.Null) Api.vkFreeMemory(d.Memory);
+            }
+        }
+
+        // The device outlives each console renderer. Its deferred image records can
+        // reference that renderer's descriptor pool, so they MUST be retired before
+        // the renderer destroys the pool. Waiting for an idle device makes every
+        // record safe regardless of the normal frame-count retirement threshold.
+        public void FlushDeferredDestroysAfterIdle()
+        {
+            if (frameOpen)
+                throw new InvalidOperationException("Cannot release deferred Vulkan resources while a frame is recording.");
+
+            WaitIdle();
+            DrainDeferredDestroys(force: true);
+        }
+
+        private VkImageMemoryBarrier2 MakeImageBarrier(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
+            VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+            VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess, VkImageAspectFlags aspect)
+        {
+            return new VkImageMemoryBarrier2
+            {
+                srcStageMask = srcStage,
+                srcAccessMask = srcAccess,
+                dstStageMask = dstStage,
+                dstAccessMask = dstAccess,
+                oldLayout = oldLayout,
+                newLayout = newLayout,
+                srcQueueFamilyIndex = uint.MaxValue,
+                dstQueueFamilyIndex = uint.MaxValue,
+                image = image,
+                subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1),
+            };
+        }
+
+        // Synchronous EE readback boundary: submits the recorded work, waits for it to
+        // retire, and reopens the SAME frame slot's command buffer. After the wait this
+        // slot's command buffer and everything it referenced are idle, so staying in the
+        // slot avoids the per-slot transient resets a rollover triggers. The count advances
+        // by FramesInFlight so frameSlot == submittedFrameCount % FramesInFlight still holds
+        // and BeginRecording's slot-reuse waits stay exact (timeline values only increase).
+        public void SubmitRecordedWorkAndWaitInPlace()
+        {
+            if (!frameOpen)
+                return;
+            if (imageAcquired)
+                throw new InvalidOperationException(
+                    "SubmitRecordedWorkAndWaitInPlace cannot consume an acquired swapchain image.");
+
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
+            CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(readback)");
+            submittedFrameCount += FramesInFlight;
+            SubmitCount++;
+
+            var signal = new VkSemaphoreSubmitInfo
+            {
+                semaphore = frameTimeline,
+                value = submittedFrameCount,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
+            var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
+            var submit = new VkSubmitInfo2
+            {
+                commandBufferInfoCount = 1,
+                pCommandBufferInfos = &cmdInfo,
+                signalSemaphoreInfoCount = 1,
+                pSignalSemaphoreInfos = &signal,
+            };
+            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(readback)");
+            WaitForSubmittedWork();
+            // Everything has retired: the other slots hold the older work.
+            for (int s = 1; s < FramesInFlight; s++) // DIAG
+                Diagnostics.GpuTimestampsHarvest(this, (frameSlot + s) % FramesInFlight, readback: false); // DIAG
+            Diagnostics.GpuTimestampsHarvest(this, frameSlot, readback: true); // DIAG
+
+            Api.vkResetCommandPool(commandPools[frameSlot], VkCommandPoolResetFlags.None);
+            slotSubmitIndex = 0;
+            commandBuffers[frameSlot] = slotCommandBuffers[frameSlot, 0];
+            recordingSerial++;
+            CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(readback)");
+            Diagnostics.GpuTimestampOpen(this, commandBuffers[frameSlot], frameSlot, 0); // DIAG
+        }
+
+        // Hands the work recorded so far to the GPU and keeps recording in the SAME frame
+        // slot (next command buffer from the slot's pool), so the GPU executes GS work as it
+        // arrives instead of only at present. No slot change: the slot's transient resources
+        // stay valid and are released together at the slot's next reuse. Unsignalled -- the
+        // next command buffer opens with the all-commands global barrier, so any later
+        // signalled submission (present, readback) completes after this one.
+        public bool SubmitRecordedWorkInSlot()
+        {
+            if (!frameOpen || imageAcquired || slotSubmitIndex + 1 >= MaxSubmitsPerSlot)
+                return false;
+
+            VkCommandBuffer cmd = commandBuffers[frameSlot];
+            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
+            CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(in-slot)");
+            SubmitCount++;
+            var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
+            var submit = new VkSubmitInfo2
+            {
+                commandBufferInfoCount = 1,
+                pCommandBufferInfos = &cmdInfo,
+            };
+            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(in-slot)");
+
+            slotSubmitIndex++;
+            VkCommandBuffer next = slotCommandBuffers[frameSlot, slotSubmitIndex];
+            if (next == VkCommandBuffer.Null)
+            {
+                CheckResult(Api.vkAllocateCommandBuffer(commandPools[frameSlot], out next), "vkAllocateCommandBuffer(in-slot)");
+                slotCommandBuffers[frameSlot, slotSubmitIndex] = next;
+            }
+            commandBuffers[frameSlot] = next;
+            recordingSerial++;
+            CheckResult(Api.vkBeginCommandBuffer(next, VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(in-slot)");
+            Diagnostics.GpuTimestampOpen(this, next, frameSlot, slotSubmitIndex); // DIAG
+            return true;
+        }
+
+        // Blocks until every submission so far has retired on the GPU (frame timeline). The
+        // queue executes in order, so this covers all recorded GS work without
+        // vkDeviceWaitIdle's wait on presentation.
+        public void WaitForSubmittedWork()
+        {
+            if (submittedFrameCount == 0)
+                return;
+            ulong waitValue = submittedFrameCount;
+            VkSemaphore timeline = frameTimeline;
+            var waitInfo = new VkSemaphoreWaitInfo
+            {
+                semaphoreCount = 1,
+                pSemaphores = &timeline,
+                pValues = &waitValue,
+            };
+            CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(readback)");
+        }
+
+        public void WaitIdle()
+        {
+            if (Device != VkDevice.Null)
+                Api.vkDeviceWaitIdle();
+        }
+
+        public void Dispose()
+        {
+            if (Device != VkDevice.Null)
+            {
+                Api.vkDeviceWaitIdle();
+                DrainDeferredDestroys(force: true);
+                for (int i = 0; i < FramesInFlight; i++)
+                {
+                    if (commandPools[i] != VkCommandPool.Null) Api.vkDestroyCommandPool(commandPools[i]);
+                    if (acquireSemaphores[i] != VkSemaphore.Null) Api.vkDestroySemaphore(acquireSemaphores[i]);
+                    commandPools[i] = VkCommandPool.Null;
+                    acquireSemaphores[i] = VkSemaphore.Null;
+                }
+                if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
+                Diagnostics.GpuTimestampsDestroy(this); // DIAG
+                DestroySwapchainViews();
+                if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
+                Api.vkDestroyDevice();
+                Device = VkDevice.Null;
+            }
+            if (Instance != VkInstance.Null)
+            {
+                if (surface != VkSurfaceKHR.Null) { InstanceApi.vkDestroySurfaceKHR(surface); surface = VkSurfaceKHR.Null; }
+                InstanceApi.vkDestroyInstance();
+                Instance = VkInstance.Null;
+            }
+        }
+    }
+}

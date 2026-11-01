@@ -1,0 +1,195 @@
+namespace PX86.Menus.ConsoleSettings
+{
+    // The shared settings core owns layout, scrolling, input and persistence.
+    public sealed class Playstation2 : ConsoleSettingsPage
+    {
+        // Matches ConsoleLibrary's name in Consoles.gdb and the Settings.cfg directory.
+        public const string Console = "Playstation 2";
+        public const string DefaultSettings = """
+        bios_file = 
+        console_id_override = 
+        console_id_override_enabled = 0
+        ilink_id_override = 
+        ilink_id_override_enabled = 0
+        expansion_packs_enabled = 0
+        bios_expansion_pack_file = 
+        input_mode = Keyboard
+        key_l1 = E
+        key_l2 = Q
+        key_l3 = F
+        key_r1 = U
+        key_r2 = O
+        key_r3 = H
+        key_dpad_up = Up
+        key_dpad_right = Right
+        key_dpad_down = Down
+        key_dpad_left = Left
+        key_triangle = I
+        key_circle = L
+        key_cross = K
+        key_square = J
+        key_select = Backspace
+        key_start = Enter
+        key_analog = VKDC
+        left_stick_input_level = 100
+        key_left_stick_up = W
+        key_left_stick_down = S
+        key_left_stick_left = A
+        key_left_stick_right = D
+        key_left_stick_partial = Shift
+        left_stick_partial_level = 50
+        right_stick_input_level = 100
+        key_right_stick_up = Num5
+        key_right_stick_down = Num2
+        key_right_stick_left = Num1
+        key_right_stick_right = Num3
+        key_right_stick_partial = Shift
+        right_stick_partial_level = 50
+        fps_limiter_enabled = 1
+        brightness = 50
+        volume = 100
+        usb_keyboard_enabled = 1
+        usb_keyboard_mode = Hot-Key Swap Inputs
+        usb_keyboard_hotkey = Ctrl+F12
+        usb_headset_enabled = 0
+        usb_storage_mode = Folder Mode
+        usb_storage_path = Devices/Consoles/Playstation 2/Mass_Storage/mass0
+        dev9_network_enabled = 1
+        dev9_internal_dns_enabled = 1
+        dev9_hdd_mode = Folder Mode
+        dev9_hdd_path = Devices/Consoles/Playstation 2/HardDrives/hdd0
+        mc0_mode = Folder Mode
+        mc0_path = Devices/Consoles/Playstation 2/MemoryCards/mc0
+        mc1_mode = Folder Mode
+        mc1_path = Devices/Consoles/Playstation 2/MemoryCards/mc1
+        ee_execution = Recompiler
+        vu0_execution = Recompiler
+        vu0_recompiler = smartV2
+        vu0_chain_from_ee = 0
+        vu1_threaded = 0
+        vu1_execution = Recompiler
+        vu1_recompiler = smartV2
+        vu1_chain_from_ee = 0
+        iop_execution = Recompiler
+        spu2_execution = Native
+        vif_execution = Native
+        gif_execution = Native
+        """;
+
+        private bool customizeKeys;
+
+        public Playstation2() : base(Console,"PlayStation 2 Settings")
+        {
+            // All controller coordinates are relative to the same 456-unit content pane.
+            // Center complete groups, then space their individual 64-unit key fields.
+            const int paneWidth = 456;
+            const int keyWidth = 64;
+            const int centerKey = (paneWidth - keyWidth) / 2;
+            const int dpadCenterKey = centerKey - 108;
+            const int faceCenterKey = centerKey + 108;
+            const int crossSpacing = 38;
+            const int shoulderLeft = (paneWidth - keyWidth * 2 - 256) / 2;
+            const int shoulderRight = shoulderLeft + keyWidth + 256;
+            const int selectLeft = (paneWidth - keyWidth * 2 - 24) / 2;
+            const int selectRight = selectLeft + keyWidth + 24;
+            const int stickLeft = (paneWidth - keyWidth * 2 - 56) / 2;
+            const int stickRight = stickLeft + keyWidth + 56;
+
+            Section("System");
+            PathChoice("bios_file","BIOS",fileNameOnly: true,defaultFolder: "BIOS");
+            HexOverride("console_id_override","console_id_override_enabled","Console ID Override");
+            HexOverride("ilink_id_override","ilink_id_override_enabled","iLink ID Override");
+            Toggle("expansion_packs_enabled","Expansion Packs");
+            PathChoice("bios_expansion_pack_file","BIOS Expansion Pack",fileNameOnly: true,enabled: () => IsOn("expansion_packs_enabled"),expansionPack: true,defaultFolder: "Expansion");
+
+            Section("Controller");
+            Choice("input_mode","Input Mode","Keyboard",["Keyboard", "Controller"]);
+            Button("Keybindings","Customize",() => customizeKeys = !customizeKeys,() => Is("input_mode","Keyboard"),() => customizeKeys ? "Close" : "Customize");
+
+            Heading("Controller Layout",ShowKeys);
+            PositionedBindings(ShowKeys,240,("L2", "key_l2", shoulderLeft, 5),("R2", "key_r2", shoulderRight, 5),("L1", "key_l1", shoulderLeft, 43),("R1", "key_r1", shoulderRight, 43),("Select", "key_select", selectLeft, 47),("Start", "key_start", selectRight, 47),("Up", "key_dpad_up", dpadCenterKey, 86),("Triangle", "key_triangle", faceCenterKey, 86),("Analog", "key_analog", centerKey, 86),("Left", "key_dpad_left", dpadCenterKey - crossSpacing, 125),("Right", "key_dpad_right", dpadCenterKey + crossSpacing, 125),("Square", "key_square", faceCenterKey - crossSpacing, 125),("Circle", "key_circle", faceCenterKey + crossSpacing, 125),("Down", "key_dpad_down", dpadCenterKey, 164),("Cross", "key_cross", faceCenterKey, 164),("L3", "key_l3", stickLeft, 190),("R3", "key_r3", stickRight, 190));
+
+            DualStickLevels("left_stick_input_level","right_stick_input_level",ShowKeys);
+            // Two 208-unit groups, symmetrically centered in the 456-unit pane.
+            const int leftStickCenter = (paneWidth / 4) - keyWidth / 2;
+            const int rightStickCenter = (paneWidth * 3 / 4) - keyWidth / 2;
+            const int stickSide = crossSpacing;
+            PositionedBindings(ShowKeys,128,("Up", "key_left_stick_up", leftStickCenter, 2),("Up", "key_right_stick_up", rightStickCenter, 2),("Left", "key_left_stick_left", leftStickCenter - stickSide, 41),("Right", "key_left_stick_right", leftStickCenter + stickSide, 41),("Left", "key_right_stick_left", rightStickCenter - stickSide, 41),("Right", "key_right_stick_right", rightStickCenter + stickSide, 41),("Down", "key_left_stick_down", leftStickCenter, 80),("Down", "key_right_stick_down", rightStickCenter, 80));
+            DualStickPartials("key_left_stick_partial","left_stick_partial_level","key_right_stick_partial","right_stick_partial_level",ShowKeys);
+
+            Section("Graphics");
+            Toggle("fps_limiter_enabled","FPS Limiter",true);
+            Slider("brightness","Brightness",50);
+
+            Section("Audio");
+            Slider("volume","Volume",100);
+
+            Section("USB");
+            Toggle("usb_keyboard_enabled","Keyboard");
+            Choice("usb_keyboard_mode","Keyboard Mode","Hot-Key Swap Inputs",["Virtual Keyboard", "Hot-Key Swap Inputs"],() => IsOn("usb_keyboard_enabled"));
+            Key("usb_keyboard_hotkey","Hotkey","Ctrl+F12",() => IsOn("usb_keyboard_enabled") && Is("usb_keyboard_mode","Hot-Key Swap Inputs"));
+            Toggle("usb_headset_enabled","Headset",enabled: () => false);
+            Choice("usb_storage_mode","Mass Storage Mode","Folder Mode",["Folder Mode", "Image Mode"]);
+            PathChoice("usb_storage_path","Mass Storage","usb_storage_mode",defaultFolder: "Mass_Storage");
+
+            Section("DEV9");
+            Toggle("dev9_network_enabled","Network Adapter");
+            Toggle("dev9_internal_dns_enabled","Internal DNS",enabled: () => IsOn("dev9_network_enabled"));
+            Choice("dev9_hdd_mode","Hard Drive Mode","Folder Mode",["Folder Mode", "Image Mode"]);
+            PathChoice("dev9_hdd_path","Hard Drive","dev9_hdd_mode",defaultFolder: "HardDrives");
+
+            Section("Memory Cards");
+            Choice("mc0_mode","Slot 1 Mode","Folder Mode",["Folder Mode", "Image Mode"]);
+            PathChoice("mc0_path","Slot 1","mc0_mode",defaultFolder: "MemoryCards");
+            Choice("mc1_mode","Slot 2 Mode","Folder Mode",["Folder Mode", "Image Mode"]);
+            PathChoice("mc1_path","Slot 2","mc1_mode",defaultFolder: "MemoryCards");
+
+            Section("Advanced Settings");
+            Subsection("Debugging");
+
+            Subsection("Processors");
+            Heading("Emotion Engine (EE)");
+            Choice("ee_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);
+
+            Heading("Vector Unit 0");
+            Choice("vu0_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);
+            Choice("vu0_recompiler","Recompiler Mode","smartV2",["Cycle Dependant", "smartV2"],() => Is("vu0_execution","Recompiler"));
+            Toggle("vu0_chain_from_ee","Chain From EE",enabled: () => Is("vu0_execution","Recompiler"),hint: "Chaining disables VU metrics");
+
+            Heading("Vector Unit 1");
+            Toggle("vu1_threaded","Threaded Mode");
+            Choice("vu1_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);
+            Choice("vu1_recompiler","Recompiler Mode","smartV2",["Cycle Dependant", "smartV2"],() => Is("vu1_execution","Recompiler"));
+            Toggle("vu1_chain_from_ee","Chain From EE",enabled: () => !IsOn("vu1_threaded") && Is("vu1_execution","Recompiler"),hint: "Chaining disables VU metrics");
+
+            Heading("Input Output Processor (IOP)");
+            Choice("iop_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);
+            Heading("Sound Processing Unit 2 (SPU2)");
+            Choice("spu2_execution","Execution Mode","Native",["Native", "Managed"]);
+            Heading("Vector Interface (VIF)");
+            Choice("vif_execution","Execution Mode","Native",["Native", "Managed"]);
+            Heading("Graphics Interface (GIF)");
+            Choice("gif_execution","Execution Mode","Native",["Native", "Managed"]);
+        }
+
+        private bool ShowKeys() => customizeKeys && Is("input_mode","Keyboard");
+
+        public override void OnSelected()
+        {
+            customizeKeys = false;
+            LoadSettings(DefaultSettings);
+            if (IsOn("usb_headset_enabled")) Set("usb_headset_enabled","0");
+            if (!Is("vu0_execution","Recompiler") && IsOn("vu0_chain_from_ee")) Set("vu0_chain_from_ee","0");
+            if ((!Is("vu1_execution","Recompiler") || IsOn("vu1_threaded")) && IsOn("vu1_chain_from_ee")) Set("vu1_chain_from_ee","0");
+        }
+
+        protected override void AfterChange(string key)
+        {
+            if (key == "vu0_execution" && !Is("vu0_execution","Recompiler") && IsOn("vu0_chain_from_ee")) Set("vu0_chain_from_ee","0");
+            if ((key == "vu1_execution" || key == "vu1_threaded") && (!Is("vu1_execution","Recompiler") || IsOn("vu1_threaded")) && IsOn("vu1_chain_from_ee")) Set("vu1_chain_from_ee","0");
+        }
+    }
+}
+
+
+

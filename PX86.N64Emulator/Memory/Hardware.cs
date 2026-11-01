@@ -1,0 +1,99 @@
+using PX86.N64Emulator;
+
+namespace PX86.N64Emulator.Memory
+{
+    public sealed unsafe partial class Bus
+    {
+        public int ReadHardware(uint address, out uint value)
+        {
+            if (address >= 0x03F00000 && address < 0x04000000)
+            {
+                value = rdram.Read(address);
+                return 0;
+            }
+            // Cartridge domain 1, address 1: the 64DD's registers and IPL ROM. With
+            // no drive attached the PI bus floats with the address lines, as past
+            // the end of a cartridge ROM; games probe here to find the drive.
+            if (address >= 0x05000000 && address < 0x08000000)
+            {
+                // An absent 64DD has an open-bus status value. Cartridges
+                // probe this register before deciding whether to use the drive.
+                value = address == 0x05000508 ? 0xffffffff : (address & 0xffff) * 0x10001;
+                return 0;
+            }
+            switch (address & 0xffff0000)
+            {
+                case 0x04040000:
+                case 0x04080000:
+                    value = sp.Read(address);
+                    return 0;
+                case 0x04100000:
+                    value = dpc.Read(address);
+                    return 0;
+                case 0x04300000:
+                    value = mi.Read(address);
+                    return 0;
+                case 0x04600000:
+                    value = pi.Read(address);
+                    return 0;
+                case 0x04700000:
+                    value = ri.Read(address);
+                    return 0;
+                case 0x04800000:
+                    value = si.Read(address);
+                    return 0;
+                case 0x04400000:
+                    value = vi.Read(address);
+                    return 0;
+                case 0x04500000:
+                    value = ai.Read(address);
+                    return 0;
+                default:
+                    value = 0;
+                    return CPU.HardwareUnavailable;
+            }
+        }
+
+        public int WriteHardware(uint address, uint value)
+        {
+            if (address >= 0x03F00000 && address < 0x04000000)
+            {
+                rdram.Write(address, value);
+                return 0;
+            }
+            // No 64DD attached: its registers take no writes.
+            if (address >= 0x05000000 && address < 0x08000000)
+                return 0;
+            switch (address & 0xffff0000)
+            {
+                case 0x04040000:
+                case 0x04080000:
+                    sp.Write(address, value);
+                    return 0;
+                case 0x04100000:
+                    dpc.Write(address, value);
+                    return 0;
+                case 0x04300000:
+                    mi.Write(address, value);
+                    return 0;
+                case 0x04600000:
+                    pi.Write(address, value);
+                    return 0;
+                case 0x04700000:
+                    ri.Write(address, value);
+                    return 0;
+                case 0x04800000:
+                    si.Write(address, value);
+                    return 0;
+                case 0x04400000:
+                    vi.Write(address, value);
+                    return 0;
+                case 0x04500000:
+                    ai.Write(address, value);
+                    return 0;
+                default:
+                    return CPU.HardwareUnavailable;
+            }
+        }
+    }
+}

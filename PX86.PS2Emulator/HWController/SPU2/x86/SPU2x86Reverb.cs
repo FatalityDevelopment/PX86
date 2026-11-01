@@ -1,0 +1,164 @@
+using PX86;
+using PX86.PS2Emulator.EE;
+using static PX86.PS2Emulator.EE.JITx86;
+using static PX86.PS2Emulator.EE.JITx86.X64Reg;
+
+namespace PX86.PS2Emulator.HWController
+{
+    internal static unsafe partial class SPU2x86
+    {
+        // Private slab ABI: wet input EDI/R12D, result EAX/EDX. All mixer bases
+        // and accumulators survive. Address/FIR arithmetic never leaves native code.
+        private static void EmitReverb(X64Emitter x, SPU2 spu, int core)
+        {
+            const int history = 0x60, addresses = 0x460, samples = 0x498, writes = 0x4D0;
+            foreach (var reg in new[] { RBP, RBX, RSI, RDI, R12, R13, R14, R15 }) x.Push(reg);
+            x.MovReg64Imm64(R14, (long)(spu.CoreStates + core));
+            x.MovReg64Imm64(R15, (long)spu.REGS8 + core * 0x400);
+            x.MovReg64Imm64(R13, (long)spu.SPU_RAM8);
+            x.Mov32(RAX, R14, 0x58); x.Add32Imm(RAX, 1); x.MovMem32(R14, 0x58, RAX);
+            x.MovReg32Reg32(RBP, RAX); x.And32Imm(RBP, 1);
+            x.Movzx32FromMem16(RBX, R15, 0x2E0); x.Shl32Imm(RBX, 16);
+            x.Movzx32FromMem16(R8, R15, 0x2E2); x.Or32RegReg(RBX, R8); x.And32Imm(RBX, 0x3FFFFF);
+            x.Movzx32FromMem16(RSI, R15, 0x33C); x.Shl32Imm(RSI, 16);
+            x.And32Imm(RSI, 0x3FFFFF); x.Or32Imm(RSI, 0xFFFF);
+            x.Cmp32RegReg(RBX, RSI); int invalid = x.JgeRel32Placeholder();
+            x.Sub32RegReg(RSI, RBX); x.Add32Imm(RSI, 1);
+
+            x.Mov32(R8, R14, 0x5C); x.Shl32Imm(R8, 1);
+            x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, R8);
+            EmitClamp16(x, RDI, R11); EmitClamp16(x, R12, R11);
+            x.MovMem16FromReg16(R10, history, RDI); x.MovMem16FromReg16(R10, history + 128, RDI);
+            x.MovMem16FromReg16(R10, history + 256, R12); x.MovMem16FromReg16(R10, history + 384, R12);
+            x.Mov32(RDI, R14, 0x58); x.Shr32Imm(RDI, 1);
+            x.Mov32(R12, R14, 0x5C);
+
+            for (int tap = 0; tap < 14; tap++)
+            {
+                int reg = tap switch {
+                    0 => 0x304, 1 or 2 => 0x2EC, 3 => 0x328, 4 or 5 => 0x30C,
+                    6 => 0x2F4, 7 => 0x2FC, 8 => 0x314, 9 => 0x31C,
+                    10 or 11 => 0x32C, _ => 0x334
+                };
+                x.MovReg32Reg32(R8, RBP); x.Shl32Imm(R8, 2);
+                x.MovReg64Reg64(R10, R15);
+                if (tap == 3) x.Sub64RegReg(R10, R8); else x.Add64RegReg(R10, R8);
+                x.Movzx32FromMem16(RAX, R10, reg); x.Shl32Imm(RAX, 16);
+                x.Movzx32FromMem16(RDX, R10, reg + 2); x.Or32RegReg(RAX, RDX);
+                if (tap == 2 || tap == 5) x.Sub32Imm(RAX, 1);
+                if (tap == 10 || tap == 12)
+                {
+                    int size = tap == 10 ? 0x2E4 : 0x2E8;
+                    x.Movzx32FromMem16(R8, R15, size); x.Shl32Imm(R8, 16);
+                    x.Movzx32FromMem16(RDX, R15, size + 2); x.Or32RegReg(R8, RDX);
+                    x.Sub32RegReg(RAX, R8);
+                }
+                x.Add32RegReg(RAX, RDI);
+                x.Cmp32RegReg(RAX, RSI); int inRange = x.JbRel32Placeholder();
+                x.Xor32RegReg(RDX, RDX); x.Div32Reg(RSI); x.MovReg32Reg32(RAX, RDX);
+                x.PatchRel32(inRange, x.Position);
+                x.Add32RegReg(RAX, RBX); x.And32Imm(RAX, 0xFFFFF);
+                x.MovMem32(R14, addresses + tap * 4, RAX);
+                x.Shl32Imm(RAX, 1); x.MovReg64Reg64(R10, R13); x.Add64RegReg(R10, RAX);
+                x.Movsx32FromMem16(RAX, R10, 0); x.MovMem32(R14, samples + tap * 4, RAX);
+            }
+            x.Mov32(RAX, R14, CoreFxEnable); x.Cmp32Imm(RAX, 0);
+            int noIrqs = x.JzRel32Placeholder();
+            for (int tap = 0; tap < 14; tap++)
+            {
+                x.Mov32(R8, R14, addresses + tap * 4);
+                EmitCheckMixerIrqHalfword(x, R8, (long)spu.REGS8, (long)spu.RuntimeState);
+            }
+            x.PatchRel32(noIrqs, x.Position);
+
+            // Downsample the selected channel. Zero taps generate no instructions.
+            x.MovReg32Reg32(RAX, R12); x.Sub32Imm(RAX, 39); x.And32Imm(RAX, 63); x.Shl32Imm(RAX, 1);
+            x.MovReg32Reg32(R8, RBP); x.Shl32Imm(R8, 8); x.Add32RegReg(RAX, R8);
+            x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, RAX);
+            x.Xor32RegReg(RDI, RDI);
+            for (int tap = 0; tap < 39; tap++)
+            {
+                int coefficient = SPU2Core.ReverbCoefficients[tap];
+                if (coefficient == 0) continue;
+                x.Movsx32FromMem16(RAX, R10, history + tap * 2);
+                x.MovReg32Imm32(R11, coefficient); x.Imul32RegReg(RAX, R11); x.Add32RegReg(RDI, RAX);
+            }
+            x.Sar32Imm(RDI, 15); EmitClamp16(x, RDI, R11);
+            x.MovReg64Imm64(R15, (long)spu.REGS8 + 0x774 + core * 0x28);
+            x.MovReg32Reg32(RAX, RBP); x.Shl32Imm(RAX, 1);
+            x.MovReg64Reg64(R10, R15); x.Add64RegReg(R10, RAX);
+            x.Movsx32FromMem16(RAX, R10, 16); x.Imul32RegReg(RDI, RAX); x.Sar32Imm(RDI, 15);
+
+            // These are emission-time routines, not runtime helper calls.
+            void Multiply(X64Reg value, int coefficient)
+            {
+                x.Movsx32FromMem16(R10, R15, coefficient * 2);
+                x.Imul32RegReg(value, R10); x.Sar32Imm(value, 15);
+            }
+            for (int branch = 0; branch < 2; branch++)
+            {
+                int source = branch == 0 ? 0 : 3, previous = branch == 0 ? 2 : 5;
+                x.Mov32(RAX, R14, samples + source * 4); Multiply(RAX, 5);
+                x.Add32RegReg(RAX, RDI); x.Mov32(R9, R14, samples + previous * 4);
+                x.Sub32RegReg(RAX, R9); Multiply(RAX, 0); x.Add32RegReg(RAX, R9);
+                x.MovMem32(R14, writes + branch * 4, RAX);
+            }
+            x.Xor32RegReg(R8, R8);
+            for (int tap = 0; tap < 4; tap++)
+            {
+                x.Mov32(RAX, R14, samples + (6 + tap) * 4); Multiply(RAX, 1 + tap);
+                x.Add32RegReg(R8, RAX);
+            }
+            for (int stage = 0; stage < 2; stage++)
+            {
+                x.Mov32(R9, R14, samples + (10 + stage * 2) * 4);
+                x.MovReg32Reg32(RAX, R9); Multiply(RAX, 6 + stage);
+                x.Sub32RegReg(R8, RAX); x.MovMem32(R14, writes + (2 + stage) * 4, R8);
+                Multiply(R8, 6 + stage); x.Add32RegReg(R8, R9);
+            }
+            x.MovReg32Reg32(RDI, R8); EmitClamp16(x, RDI, R11);
+            x.Mov32(RAX, R14, CoreFxEnable); x.Cmp32Imm(RAX, 0);
+            int noWrites = x.JzRel32Placeholder();
+            int[] destinations = { 1, 4, 11, 13 };
+            for (int write = 0; write < 4; write++)
+            {
+                x.Mov32(RAX, R14, writes + write * 4); EmitClamp16(x, RAX, R11);
+                x.Mov32(R8, R14, addresses + destinations[write] * 4); x.Shl32Imm(R8, 1);
+                x.MovReg64Reg64(R10, R13); x.Add64RegReg(R10, R8); x.MovMem16FromReg16(R10, 0, RAX);
+            }
+            x.PatchRel32(noWrites, x.Position);
+
+            for (int channel = 0; channel < 2; channel++)
+            {
+                x.Xor32RegReg(RAX, RAX); x.Cmp32Imm(RBP, channel);
+                x.Cmove32RegReg(RAX, RDI);
+                x.MovReg32Reg32(R8, R12); x.Shl32Imm(R8, 1);
+                x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, R8);
+                x.MovMem16FromReg16(R10, history + 512 + channel * 256, RAX);
+                x.MovMem16FromReg16(R10, history + 640 + channel * 256, RAX);
+            }
+            x.Add32Imm(R12, 1); x.And32Imm(R12, 63); x.MovMem32(R14, 0x5C, R12);
+            x.Sub32Imm(R12, 39); x.And32Imm(R12, 63); x.Shl32Imm(R12, 1);
+            x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, R12);
+            x.Xor32RegReg(R8, R8); x.Xor32RegReg(R9, R9);
+            for (int tap = 0; tap < 39; tap++)
+            {
+                int coefficient = System.Math.Min(32767, SPU2Core.ReverbCoefficients[tap] * 2);
+                if (coefficient == 0) continue;
+                x.MovReg32Imm32(R11, coefficient);
+                x.Movsx32FromMem16(RAX, R10, history + 512 + tap * 2);
+                x.Imul32RegReg(RAX, R11); x.Add32RegReg(R8, RAX);
+                x.Movsx32FromMem16(RAX, R10, history + 768 + tap * 2);
+                x.Imul32RegReg(RAX, R11); x.Add32RegReg(R9, RAX);
+            }
+            x.Sar32Imm(R8, 15); x.Sar32Imm(R9, 15);
+            EmitClamp16(x, R8, R11); EmitClamp16(x, R9, R11);
+            x.MovReg32Reg32(RAX, R8); x.MovReg32Reg32(RDX, R9);
+            int done = x.JmpRel32Placeholder();
+            x.PatchRel32(invalid, x.Position); x.Xor32RegReg(RAX, RAX); x.Xor32RegReg(RDX, RDX);
+            x.PatchRel32(done, x.Position);
+            foreach (var reg in new[] { R15, R14, R13, R12, RDI, RSI, RBX, RBP }) x.Pop(reg);
+            x.Ret();
+        }
+    }
+}

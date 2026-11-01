@@ -1,0 +1,126 @@
+namespace PX86.N64Emulator
+{
+    public sealed unsafe partial class CPU
+    {
+        public long RunX(long cycles)
+        {
+            if (runState == null)
+                return HardwareUnavailable;
+
+            long cyclesRan = 0;
+
+            while (cyclesRan < cycles)
+            {
+                ulong index = runState->GlobalIndex;
+                ulong address = index << 2;
+                byte delaySlot = runState->BranchPending;
+                ulong branchTarget = runState->BranchIndex;
+                runState->ExceptionCoprocessor = 0;
+
+                if ((CPr[Status] & 7) == 1 && (CPr[Status] & CPr[Cause] & 0xff00) != 0)
+                {
+                    ProcessException(0, index, delaySlot);
+                    cyclesRan++;
+                    break;
+                }
+
+                // Translate only when entering a different executable page. The TLB
+                // invalidates runState->ExecRAM when its guest mapping changes.
+                if (runState->ExecRAM == null)
+                {
+                    int translated = tlb.Translate(address, false, out uint physical, out byte* memory, out _);
+                    if (translated < 0)
+                    {
+                        return translated;
+                    }
+                    if (translated > 0)
+                    {
+                        ProcessException(translated, index, delaySlot);
+                        cyclesRan++;
+                        break;
+                    }
+                    if (memory == null)
+                    {
+                        LastError = $"N64 executable memory unavailable at 0x{address:X16}.";
+                        return HardwareUnavailable;
+                    }
+
+                    runState->ExecRAM = (uint*)(memory - (physical & 0xfff));
+                    runState->ExecCache = ICachePage(physical);
+                    runState->ExecPage = index >> 10;
+                }
+
+                uint offset = (uint)index & 1023;
+                uint raw32 = runState->ExecRAM[offset];
+                ref VR4300.ICacheEntry instruction = ref runState->ExecCache[offset];
+
+                if (instruction.Width != 4 || instruction.Raw32 != raw32)
+                {
+                    int opcode = VR4300.Fetch(raw32);
+                    if (opcode < 0)
+                    {
+                        LastError = $"Unknown VR4300 instruction 0x{raw32:X8} at 0x{address:X16}.";
+                        return UnknownInstruction;
+                    }
+
+                    // FetchRegs writes every decode field; decoding in place keeps the
+                    // recompiler's half of the entry (its block and owner state).
+                    fixed (VR4300.ICacheEntry* entry = &instruction)
+                        VR4300.FetchRegs(raw32, opcode, entry, (uint)address);
+                }
+
+                runState->BranchPending = 0;
+                runState->BranchIndex = unchecked(index + 2);
+                runState->SkipDelay = 0;
+                runState->Redirect = 0;
+
+                int executed = ExecTable[instruction.Index](this, ref instruction);
+                GPr[0].u64 = 0;
+                if (executed < 0)
+                {
+                    return executed;
+                }
+                if (executed > 0)
+                {
+                    ProcessException(executed, index, delaySlot);
+                    cyclesRan++;
+                    break;
+                }
+
+                // The ordinary path is just the instruction index update. Only
+                // redirects and page crossings require selecting another mapping.
+                byte flow = runState->Redirect != 0 ? (byte)2 : delaySlot != 0 ? (byte)1 : (byte)0;
+                switch (flow)
+                {
+                    case 0:
+                        runState->GlobalIndex = unchecked(index + (runState->SkipDelay != 0 ? 2UL : 1UL));
+                        if ((runState->GlobalIndex >> 10) != runState->ExecPage)
+                            runState->ExecRAM = null;
+                        break;
+
+                    case 1:
+                        runState->GlobalIndex = branchTarget;
+                        if ((branchTarget >> 10) != runState->ExecPage)
+                            runState->ExecRAM = null;
+                        break;
+
+                    case 2:
+                        runState->ExecRAM = null;
+                        break;
+                }
+
+                cyclesRan++;
+                if (++runState->CountPhase == 2)
+                {
+                    runState->CountPhase = 0;
+                    CPr[Count] = unchecked((uint)(CPr[Count] + 1));
+                    if (CPr[Count] == CPr[Compare])
+                        CPr[Cause] |= 0x8000;
+                }
+                CPr[Random] = CPr[Random] <= (CPr[Wired] & 31) ? 31 : CPr[Random] - 1;
+            }
+
+            return cyclesRan;
+        }
+    }
+}

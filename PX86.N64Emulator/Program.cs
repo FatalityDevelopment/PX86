@@ -1,0 +1,572 @@
+using PX86.PINE;
+using System.IO;
+using System.Diagnostics;
+using PX86;
+using PX86.N64Emulator.HWController;
+using PX86.N64Emulator.Memory;
+
+namespace PX86.N64Emulator
+{
+    public sealed unsafe partial class Program : IConsoleBackend
+    {
+        public IPINE PINE { get; } = new Debugger.PINE();
+
+        private const int CPUCycleLimit = 2040;
+        internal const long CPUClockHz = 93750000;
+        private readonly GraphicsSystem gs;
+        private Bus bus = null!;
+        private CPU cpu = null!;
+        private RDPVulkan renderer = null!;
+        private string loadedGameFile = string.Empty;
+        private bool paused;
+        private volatile bool limitFPS = true;
+        private int audioSampleRate;
+        private long rspCyclesPending;
+        private string pendingState = string.Empty;
+        public SidePanel SidePanel = null!;
+        SidePanel IConsoleBackend.SidePanel => SidePanel;
+        public string ErrorMessageString = string.Empty;
+
+        public Program(GraphicsSystem graphics)
+        {
+            gs = graphics;
+        }
+
+        public void SetFpsLimit(bool enabled) => limitFPS = enabled;
+
+        public void ApplyLiveSettings(bool fpsLimit)
+        {
+            limitFPS = fpsLimit;
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
+            bus.pif.controller.keyboard.LoadBindings();
+            GameConsole.Audio.SetConsoleVolume("Nintendo 64");
+        }
+
+        // Used by the UI's dynamic Output Size dropdown; the VI may change modes per game.
+        public (int Width, int Height) GetOutputResolution() =>
+            renderer == null ? (320, 240) : renderer.GetOutputResolution();
+
+        public string ReadError() => ErrorMessageString;
+
+        public void Init()
+        {
+            string consoleDirectory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Nintendo 64");
+            Directory.CreateDirectory(consoleDirectory);
+            Directory.CreateDirectory(Path.Combine(consoleDirectory, "RomData"));
+            Directory.CreateDirectory(Path.Combine(consoleDirectory, "SaveStates"));
+
+            var savedSettings = Settings.GetAllValues("Nintendo 64");
+            var defaults = Settings.GetAllValuesFromString(PX86.Menus.ConsoleSettings.Nintendo64.DefaultSettings);
+            foreach (var setting in defaults)
+                if (!savedSettings.ContainsKey(setting.Key))
+                    savedSettings[setting.Key] = setting.Value;
+            if (!Settings.SetValues(savedSettings, "Nintendo 64"))
+            {
+                ErrorMessageString = "N64 settings initialization failed.";
+                return;
+            }
+
+            if (bus != null)
+                return;
+
+            bus = new Bus();
+            cpu = new CPU(bus);
+            cpu.Init();
+            bus.ai.Output = GameConsole.Audio.Push;
+            SystemMetrics.Link(cpu, bus.sp, bus.dpc);
+            SidePanel = new SidePanel("Nintendo 64", "N64");
+            SetupSidePanel();
+            renderer = new RDPVulkan(gs, bus.vi, bus.dpc, bus.mi);
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
+            int result = renderer.Init();
+            if (result < 0)
+                ErrorMessageString = "N64 Vulkan initialization failed: " + renderer.ErrorContext;
+        }
+
+        private void SetupSidePanel()
+        {
+            SidePanel.AddStateButton("Playback",
+            [
+                new SidePanel.ButtonState("Resources/SidePanel/Play.png", "Play / Resume", () => CrossThreadCMD.SendUI("resume")),
+                new SidePanel.ButtonState("Resources/SidePanel/Pause.png", "Pause", () => CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause))
+            ], 0, 0, SidePanel.Alignment.Top);
+            SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                {
+                    Stop();
+                    CrossThreadCMD.SendUI("stop");
+                }
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
+            });
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddStateButton("Metrics",
+            [
+                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, SidePanel.Alignment.Bottom);
+            SidePanel.SetSaveStateConsole("Nintendo 64");
+            SidePanel.AddConsoleButtons("Nintendo 64");
+        }
+
+        public bool LoadGame(string romFile)
+        {
+            if (bus == null)
+            {
+                ErrorMessageString = "N64 emulator has not been initialized.";
+                return false;
+            }
+
+            // Cartridge save type cannot be inferred reliably from the N64 ROM header.
+            // Do not guess a save type for a title without a game database entry.
+            int result = bus.cartridge.Load(romFile, Cartridge.SaveKind.None);
+            if (result < 0)
+            {
+                ErrorMessageString = "N64 cartridge loading failed: " + bus.cartridge.Error;
+                return false;
+            }
+
+            loadedGameFile = romFile;
+            paused = false;
+            pendingState = string.Empty;
+            // The cartridge's destination code selects the VI/AI source clock.
+            // PAL uses 49.656530 MHz, MPAL 48.628316 MHz and NTSC 48.681812 MHz.
+            bus.vi.VideoClock = bus.cartridge.Region switch
+            {
+                (byte)'D' or (byte)'F' or (byte)'I' or (byte)'P' or (byte)'S' or (byte)'U' or (byte)'X' or (byte)'Y' => 49656530,
+                (byte)'B' => 48628316,
+                _ => 48681812
+            };
+            ErrorMessageString = string.Empty;
+            return true;
+        }
+
+        public bool LoadFile(string exeFile)
+        {
+            ErrorMessageString = "N64 standalone executable loading is not implemented: " + exeFile;
+            return false;
+        }
+
+        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => SaveStates.SaveState.GetSlots(gameFile);
+        public int GetSelectedSaveStateSlot(string gameFile) => SaveStates.SaveState.GetSelectedSlot(gameFile);
+        public bool SelectSaveStateSlot(string gameFile, int slot) => SaveStates.SaveState.SetSelectedSlot(gameFile, slot);
+
+        public bool PrepareState(int slot)
+        {
+            string path = SaveStates.SaveState.GetSlotPath(loadedGameFile, slot);
+            if (path.Length == 0)
+            {
+                ErrorMessageString = "N64 save-state slot not found: " + slot;
+                return false;
+            }
+            pendingState = path;
+            return true;
+        }
+
+        public int Start()
+        {
+            if (bus == null || cpu == null || renderer == null)
+            {
+                ErrorMessageString = "N64 hardware or Vulkan renderer is unavailable.";
+                return CPU.HardwareUnavailable;
+            }
+            if (bus.cartridge.ROMSize == 0)
+            {
+                ErrorMessageString = "No N64 cartridge is loaded.";
+                return CPU.HardwareUnavailable;
+            }
+
+            if (!paused)
+            {
+                bus.Reset();
+                renderer.InvalidateTMEM();
+                rspCyclesPending = 0;
+                if (cpu.BootCartridge() < 0)
+                {
+                    ErrorMessageString = "N64 IPL3 cartridge initialization failed.";
+                    return CPU.HardwareUnavailable;
+                }
+                if (pendingState.Length != 0)
+                {
+                    string path = pendingState;
+                    pendingState = string.Empty;
+                    if (!SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending))
+                    {
+                        ErrorMessageString = "N64 save-state load failed: " + path;
+                        return CPU.HardwareUnavailable;
+                    }
+                    ConsoleOutput.PrintLine(ConsoleColor.Green, "N64 state loaded: " + path);
+                }
+            }
+
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
+            if (renderer.Activate() < 0)
+            {
+                ErrorMessageString = "N64 Vulkan activation failed: " + renderer.ErrorContext;
+                return CPU.HardwareUnavailable;
+            }
+
+            paused = false;
+            bus.pif.controller.keyboard.LoadBindings();
+            gs.LinkInput(bus.pif.controller.keyboard.KeyDown, bus.pif.controller.keyboard.KeyUp,
+                bus.pif.controller.keyboard.InputLost, null);
+            gs.LinkResize(renderer.Resize);
+            GameConsole.Audio.SetConsoleVolume("Nintendo 64");
+            GameConsole.Audio.Clear();
+            audioSampleRate = 0;
+            limitFPS = Settings.GetString("fps_limiter_enabled", "Nintendo 64") != "0";
+            gs.SetCaptionPlaying("[N64] " + bus.cartridge.Title);
+            if (SystemMetrics.Enabled)
+                gs.ShowMetrics();
+            return RunEmulator();
+        }
+
+        // The system metrics window: the loop measures only while it is shown.
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel.SetButtonState("Metrics", visible ? 1 : 0);
+        }
+
+        private int RunEmulator()
+        {
+            ulong lastVBlank = bus.vi.Frames;
+            ulong frameCount = 0;
+            ulong rateFrames = 0;
+            ulong rateVBlanks = lastVBlank;
+            ulong scanoutWrites = renderer.ScanoutWrites;
+            uint scanoutOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+            long frameTime = Stopwatch.GetTimestamp();
+            long rateTime = frameTime;
+
+            Diagnostics.StartHangLocator(cpu, bus); // DIAG
+            while (true)
+            {
+                System.Threading.Interlocked.Increment(ref Diagnostics.Iterations); // DIAG
+                Diagnostics.Phase = Diagnostics.PhaseCommands; // DIAG
+                switch (CrossThreadCMD.GameCMD)
+                {
+                    case (int)CrossThreadCMD.CMD.SaveState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveStates.SaveState.Save(path, cpu, bus, renderer, rspCyclesPending))
+                        {
+                            SidePanel.SaveStateComplete();
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "N64 state saved: " + path);
+                        }
+                        else
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "N64 state save failed: " + path);
+                        continue;
+                    }
+                    case (int)CrossThreadCMD.CMD.LoadState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending))
+                        {
+                            lastVBlank = bus.vi.Frames;
+                            frameCount = 0;
+                            rateFrames = 0;
+                            rateVBlanks = lastVBlank;
+                            scanoutWrites = renderer.ScanoutWrites;
+                            scanoutOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+                            frameTime = Stopwatch.GetTimestamp();
+                            rateTime = frameTime;
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "N64 state loaded: " + path);
+                        }
+                        else
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "N64 state load failed: " + path);
+                        continue;
+                    }
+                    case (int)CrossThreadCMD.CMD.Stop:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop();
+                        CrossThreadCMD.SendUI("stop");
+                        return 0;
+                    case (int)CrossThreadCMD.CMD.Exit:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop();
+                        return 0;
+                    case (int)CrossThreadCMD.CMD.Pause:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        paused = true;
+                        GameConsole.Audio.Stop();
+                        gs.SetCaptionRates(string.Empty);
+                        renderer.Stop();
+                        return 0;
+                    case (int)CrossThreadCMD.CMD.None:
+                        break;
+                    default:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        break;
+                }
+
+                // Each execution engine returns the work it actually performed.
+                // All hardware clock domains and failures are owned here.
+                Diagnostics.Phase = Diagnostics.PhaseCpu; // DIAG
+                bool metrics = SystemMetrics.Enabled;
+                long phaseStart = metrics ? FastClock.Now() : 0;
+                long cpuCycles = cpu.RunX86Chain(CPUCycleLimit);
+                if (cpuCycles < 0)
+                {
+                    ErrorMessageString = cpu.LastError.Length != 0 ? cpu.LastError :
+                        $"N64 VR4300 execution failed ({cpuCycles}) at 0x{cpu.runState->GlobalIndex << 2:X16}.";
+                    renderer.Stop();
+                    return (int)cpuCycles;
+                }
+                if (cpuCycles == 0)
+                {
+                    ErrorMessageString = "N64 VR4300 returned without executing an instruction.";
+                    renderer.Stop();
+                    return CPU.HardwareUnavailable;
+                }
+
+                if (metrics)
+                {
+                    SystemMetrics.CpuCycles += cpuCycles;
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phaseStart);
+                }
+
+                Diagnostics.Phase = Diagnostics.PhaseRsp; // DIAG
+                // RSP time belongs to the RCP clock domain. Work unexecuted
+                // at a DPC submission remains pending until the RDP consumes it.
+                long rcpCycles = cpuCycles * 2 / 3;
+                rspCyclesPending += rcpCycles;
+                if ((bus.sp.State->Status & 3u) != 0)
+                    rspCyclesPending = 0;
+                else
+                {
+                    // The RSP stops at each RDP submission (DPC_END). The RDP takes the
+                    // commands at once, so the RSP resumes on the rest of its budget in
+                    // the same slice: a microcode that submits per command is not held
+                    // to one command per slice while the CPU runs ahead of it.
+                    while (!bus.dpc.SubmissionPending && rspCyclesPending > 0)
+                    {
+                        int rspBudget = (int)Math.Min(rspCyclesPending, int.MaxValue);
+                        int rspCycles = (int)bus.sp.Processor.RunX86Chain(rspBudget);
+                        if (rspCycles < 0)
+                        {
+                            ErrorMessageString = $"N64 RSP execution failed ({rspCycles}): index={bus.sp.Processor.FaultIndex}, " +
+                                $"word=0x{bus.sp.Processor.FaultInstruction:X8}, SP IMEM=0x{bus.sp.Processor.FaultPC:X3}; " +
+                                $"VR4300 PC=0x{cpu.runState->GlobalIndex << 2:X16}.";
+                            renderer.Stop();
+                            return rspCycles;
+                        }
+                        rspCyclesPending -= rspCycles;
+                        if (metrics)
+                            SystemMetrics.RspCycles += rspCycles;
+                        if ((bus.sp.State->Status & 2u) != 0 && (bus.sp.State->Status & 0x40u) != 0)
+                            bus.mi.Pending |= MI.SP;
+                        if ((bus.sp.State->Status & 3u) != 0)
+                        {
+                            rspCyclesPending = 0;
+                            break;
+                        }
+                        if (!bus.dpc.SubmissionPending)
+                            break;
+                        if (renderer.ExecuteRDP() < 0)
+                        {
+                            ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
+                            renderer.Stop();
+                            return CPU.HardwareUnavailable;
+                        }
+                    }
+                }
+
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Rsp, -1, phaseStart);
+
+                Diagnostics.Phase = Diagnostics.PhaseRdp; // DIAG
+                // Service submitted commands before executing more RSP work.
+                if (renderer.ExecuteRDP() < 0)
+                {
+                    ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
+                    renderer.Stop();
+                    return CPU.HardwareUnavailable;
+                }
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Rdp, -1, phaseStart);
+
+                Diagnostics.Phase = Diagnostics.PhasePi; // DIAG
+                // PI uses the RCP clock domain, just like the RSP.
+                if (bus.pi.Running && rcpCycles > 0)
+                {
+                    long piCycles = bus.pi.RunX(rcpCycles);
+                    if (piCycles < 0)
+                    {
+                        ErrorMessageString = "N64 PI execution failed: " + bus.pi.ErrorMessage;
+                        renderer.Stop();
+                        return (int)piCycles;
+                    }
+                }
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Pi, -1, phaseStart);
+                Diagnostics.Phase = Diagnostics.PhaseSi; // DIAG
+                // SI uses one sixth of the VR4300 clock.
+                long siCycles = cpuCycles / 6;
+                if (bus.si.Running && siCycles > 0)
+                {
+                    long serialCycles = bus.si.RunX(siCycles);
+                    if (serialCycles < 0)
+                    {
+                        ErrorMessageString = "N64 SI execution failed: " + bus.si.ErrorMessage;
+                        renderer.Stop();
+                        return (int)serialCycles;
+                    }
+                }
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Si, -1, phaseStart);
+                Diagnostics.Phase = Diagnostics.PhaseVi; // DIAG
+                // VI and AI share the cartridge region's video clock.
+                long videoCycles = cpuCycles * bus.vi.VideoClock / CPUClockHz;
+                if (bus.vi.Running && videoCycles > 0)
+                {
+                    long viCycles = bus.vi.RunX(videoCycles);
+                    if (viCycles < 0)
+                    {
+                        ErrorMessageString = "N64 VI execution failed: " + bus.vi.ErrorMessage;
+                        renderer.Stop();
+                        return (int)viCycles;
+                    }
+                }
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vi, -1, phaseStart);
+                Diagnostics.Phase = Diagnostics.PhaseAi; // DIAG
+                if (bus.ai.Running() && videoCycles > 0)
+                {
+                    int sampleRate = bus.ai.SampleRate();
+                    if (sampleRate != audioSampleRate && sampleRate >= 8000 && sampleRate <= 96000)
+                    {
+                        if (GameConsole.Audio.Init(sampleRate) < 0)
+                        {
+                            ErrorMessageString = "N64 audio initialization failed.";
+                            renderer.Stop();
+                            return CPU.HardwareUnavailable;
+                        }
+                        audioSampleRate = sampleRate;
+                    }
+                    long aiCycles = bus.ai.RunX(videoCycles);
+                    if (aiCycles < 0)
+                    {
+                        ErrorMessageString = "N64 AI execution failed: " + bus.ai.ErrorMessage;
+                        renderer.Stop();
+                        return (int)aiCycles;
+                    }
+                }
+
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Ai, -1, phaseStart);
+
+                cpu.CPr[CPU.Cause] = (cpu.CPr[CPU.Cause] & ~0x400UL) |
+                    ((bus.mi.Pending & bus.mi.Mask) != 0 ? 0x400UL : 0UL);
+
+                if (lastVBlank == bus.vi.Frames)
+                    continue;
+
+                lastVBlank = bus.vi.Frames;
+                uint currentOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+                ulong currentWrites = renderer.ScanoutWrites;
+                if (currentOrigin != scanoutOrigin || currentWrites != scanoutWrites)
+                    frameCount++;
+                scanoutOrigin = currentOrigin;
+                scanoutWrites = currentWrites;
+
+                Diagnostics.Phase = Diagnostics.PhasePresent; // DIAG
+                if (renderer.Present() < 0)
+                {
+                    ErrorMessageString = "N64 Vulkan presentation failed: " + renderer.ErrorContext;
+                    renderer.Stop();
+                    return CPU.HardwareUnavailable;
+                }
+                if (metrics)
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Gpu, -1, phaseStart);
+
+                long rateNow = Stopwatch.GetTimestamp();
+                if (rateNow - rateTime >= Stopwatch.Frequency)
+                {
+                    double seconds = (double)(rateNow - rateTime) / Stopwatch.Frequency;
+                    double fps = (frameCount - rateFrames) / seconds;
+                    double vbs = (lastVBlank - rateVBlanks) / seconds;
+                    gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    if (SystemMetrics.Enabled)
+                        gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS));
+                    rateFrames = frameCount;
+                    rateVBlanks = bus.vi.Frames;
+                    rateTime = rateNow;
+                }
+
+                Diagnostics.Phase = Diagnostics.PhasePacing; // DIAG
+                if (!limitFPS)
+                {
+                    frameTime = rateNow;
+                    continue;
+                }
+
+                // The VI timing registers define the regional retrace rate.
+                // NTSC is approximately 60 Hz; PAL is approximately 50 Hz.
+                long hSync = (bus.vi.Registers[VI.HSync] & 0xfff) + 1L;
+                long vSync = (bus.vi.Registers[VI.VSync] & 0x3ff) + 1L;
+                long framePeriod = (long)Math.Round(Stopwatch.Frequency *
+                    (double)(hSync * vSync) / (2.0 * bus.vi.VideoClock));
+                long target = frameTime + Math.Max(framePeriod, 1L);
+                long now = Stopwatch.GetTimestamp();
+                if (now < target)
+                {
+                    while (Stopwatch.GetTimestamp() < target)
+                        Thread.SpinWait(8);
+                    frameTime = target;
+                }
+                else
+                {
+                    frameTime = now;
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            Diagnostics.StopHangLocator(); // DIAG
+            if (renderer != null)
+                renderer.Stop();
+            gs.ClearConsoleCallbacks();
+            gs.SetCaptionRates(string.Empty);
+            gs.HideMetrics();
+            GameConsole.Audio.Stop();
+            audioSampleRate = 0;
+            if (bus != null)
+            {
+                if (!bus.cartridge.Flush())
+                    ErrorMessageString = "N64 save flush failed: " + bus.cartridge.Error;
+                bus.Reset();
+                bus.cartridge.ROMSize = 0;
+            }
+            loadedGameFile = string.Empty;
+            rspCyclesPending = 0;
+            paused = false;
+            pendingState = string.Empty;
+        }
+
+        public void TearDown()
+        {
+            Stop();
+            if (renderer != null)
+                renderer.Dispose();
+            if (cpu != null)
+                cpu.Dispose();
+            if (bus != null)
+                bus.Dispose();
+            renderer = null!;
+            cpu = null!;
+            bus = null!;
+        }
+    }
+}

@@ -1,0 +1,285 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace PX86
+{
+    public static class Settings
+    {
+        private static readonly string SettingsPath = Path.Combine(AppContext.BaseDirectory, "Devices", "System", "Settings.cfg");
+        private static readonly object FileLock = new();
+        internal static event Action? SidePanelSettingsUpdated;
+
+        private static string ResolvePath(string? console)
+        {
+            if (console == null) return SettingsPath;
+            if (string.IsNullOrWhiteSpace(console) || console == "." || console == ".." ||
+                console.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                console.Contains('/') || console.Contains('\\'))
+                throw new ArgumentException("Console must be a single directory name.", nameof(console));
+
+            return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "Settings.cfg");
+        }
+
+        private static string? TryGetKeyValue(string key, string? console)
+        {
+            string path = ResolvePath(console);
+            lock (FileLock)
+            {
+                try
+                {
+                    if (!File.Exists(path)) return null;
+
+                    string prefix = $"{key} = ";
+
+                    foreach (string line in File.ReadLines(path))
+                    {
+                        if (line.StartsWith(prefix))
+                        {
+                            ReadOnlySpan<char> valueSpan = line.AsSpan(prefix.Length);
+                            return valueSpan.ToString();
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return null;
+        }
+
+        // Read the full existing console configuration, including paths entered
+        // manually by the user. Never manufacture a value for an absent path.
+        public static Dictionary<string, string> GetAllValues(string? console = null)
+        {
+            string path = ResolvePath(console);
+            Dictionary<string, string> values = new(StringComparer.Ordinal);
+            lock (FileLock)
+            {
+                try
+                {
+                    if (!File.Exists(path)) return values;
+                    foreach (string line in File.ReadLines(path))
+                    {
+                        int separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                        if (separator <= 0) continue;
+                        values[line[..separator]] = line[(separator + 3)..];
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return values;
+        }
+
+        // Read all requested keys in one pass. Missing keys retain their null entries.
+        public static string?[] GetValues(string[] keys, string? console = null)
+        {
+            if (keys == null) throw new ArgumentNullException(nameof(keys));
+            string?[] values = new string?[keys.Length];
+            string path = ResolvePath(console);
+            Dictionary<string, string> found = new(StringComparer.Ordinal);
+            HashSet<string> requested = new(StringComparer.Ordinal);
+            foreach (string? key in keys)
+                if (key != null) requested.Add(key);
+            if (requested.Count == 0) return values;
+
+            lock (FileLock)
+            {
+                try
+                {
+                    if (!File.Exists(path)) return values;
+
+                    foreach (string line in File.ReadLines(path))
+                    {
+                        int separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                        if (separator < 0) continue;
+                        string key = line[..separator];
+                        if (requested.Contains(key)) found.TryAdd(key, line[(separator + 3)..]);
+                        if (found.Count == requested.Count) break;
+                    }
+                }
+                catch { }
+            }
+
+            for (int i = 0; i < keys.Length; i++)
+                if (keys[i] != null && found.TryGetValue(keys[i], out string? value)) values[i] = value;
+            return values;
+        }
+
+        // Parse arbitrary settings text. This reader does not store defaults or inspect files.
+        public static Dictionary<string, string> GetAllValuesFromString(string contents)
+        {
+            if (contents == null) throw new ArgumentNullException(nameof(contents));
+            Dictionary<string, string> values = new(StringComparer.Ordinal);
+            using StringReader reader = new(contents);
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                int separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                if (separator <= 0) continue;
+                values[line[..separator]] = line[(separator + 3)..];
+            }
+            return values;
+        }
+
+        public static string?[] GetValuesFromString(string[] keys, string contents)
+        {
+            if (keys == null) throw new ArgumentNullException(nameof(keys));
+            Dictionary<string, string> values = GetAllValuesFromString(contents);
+            string?[] result = new string?[keys.Length];
+            for (int i = 0; i < keys.Length; i++)
+                if (keys[i] != null && values.TryGetValue(keys[i], out string? value)) result[i] = value;
+            return result;
+        }
+
+        private static bool TrySetKeyValue(string key, string val, string? console)
+        {
+            string path = ResolvePath(console);
+            lock (FileLock)
+            {
+                try
+                {
+                    string? folder = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
+
+                    string searchPrefix = $"{key} = ";
+                    string newKeyValueLine = $"{key} = {val}";
+
+                    List<string> updatedLines = File.Exists(path) ? new List<string>(File.ReadLines(path)) : [];
+                    bool keyFound = false;
+
+                    for (int index = 0; index < updatedLines.Count; index++)
+                    {
+                        if (updatedLines[index].StartsWith(searchPrefix))
+                        {
+                            updatedLines[index] = newKeyValueLine;
+                            keyFound = true;
+                        }
+                    }
+
+                    if (!keyFound)
+                    {
+                        updatedLines.Add(newKeyValueLine);
+                    }
+
+                    File.WriteAllLines(path, updatedLines);
+                    return true;
+                }
+                catch { }
+            }
+
+            return false;
+        }
+
+        public static string? GetString(string key, string? console = null)
+        {
+            return TryGetKeyValue(key, console);
+        }
+
+        public static byte GetU8(string key, string? console = null)
+        {
+            string? val = TryGetKeyValue(key, console);
+            return val != null && byte.TryParse(val, out byte result) ? result : (byte)0;
+        }
+
+        public static ushort GetU16(string key, string? console = null)
+        {
+            string? val = TryGetKeyValue(key, console);
+            return val != null && ushort.TryParse(val, out ushort result) ? result : (ushort)0;
+        }
+
+        public static uint GetU32(string key, string? console = null)
+        {
+            string? val = TryGetKeyValue(key, console);
+            return val != null && uint.TryParse(val, out uint result) ? result : 0u;
+        }
+
+        public static ulong GetU64(string key, string? console = null)
+        {
+            string? val = TryGetKeyValue(key, console);
+            return val != null && ulong.TryParse(val, out ulong result) ? result : 0ul;
+        }
+
+        public static bool SetValue(string key, string val, string? console = null)
+        {
+            return TrySetKeyValue(key, val, console);
+        }
+
+        public static bool SetValue(string key, uint val, string? console = null)
+        {
+            return TrySetKeyValue(key, val.ToString(), console);
+        }
+
+        public static bool SetValue(string key, ulong val, string? console = null)
+        {
+            return TrySetKeyValue(key, val.ToString(), console);
+        }
+
+        // Write a group of settings together, preserving unrelated keys such as save slots.
+        public static bool SetValues(IReadOnlyDictionary<string, string> settings, string? console = null)
+        {
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+            if (settings.Count == 0) return true;
+            string path = ResolvePath(console);
+            lock (FileLock)
+            {
+                try
+                {
+                    string? folder = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
+                    List<string> lines = File.Exists(path) ? new(File.ReadLines(path)) : [];
+                    HashSet<string> updated = new(StringComparer.Ordinal);
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        int separator = lines[i].IndexOf(" = ", StringComparison.Ordinal);
+                        if (separator < 0) continue;
+                        string key = lines[i][..separator];
+                        if (!settings.TryGetValue(key, out string? value)) continue;
+                        lines[i] = $"{key} = {value}";
+                        updated.Add(key);
+                    }
+                    foreach (var setting in settings)
+                        if (!updated.Contains(setting.Key)) lines.Add($"{setting.Key} = {setting.Value}");
+                    File.WriteAllLines(path, lines);
+                }
+                catch { return false; }
+            }
+
+            // Refresh the live panel only when its settings have actually been saved.
+            // The notification is outside FileLock because the panel reads the same file.
+            if (console == null && (settings.ContainsKey("sidepanel_size") ||
+                settings.ContainsKey("sidepanel_position") || settings.ContainsKey("sidepanel_auto_hide")))
+                SidePanelSettingsUpdated?.Invoke();
+            return true;
+        }
+
+        // Remove several settings in one file operation (used for stale save slots).
+        public static bool DeleteValues(string[] keys, string? console = null)
+        {
+            if (keys == null) throw new ArgumentNullException(nameof(keys));
+            string path = ResolvePath(console);
+            HashSet<string> remove = new(keys, StringComparer.Ordinal);
+            if (remove.Count == 0) return true;
+
+            lock (FileLock)
+            {
+                try
+                {
+                    if (!File.Exists(path)) return true;
+                    List<string> lines = new(File.ReadLines(path));
+                    int removed = lines.RemoveAll(line =>
+                    {
+                        int separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                        return separator >= 0 && remove.Contains(line[..separator]);
+                    });
+                    if (removed > 0) File.WriteAllLines(path, lines);
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
+        public static bool DeleteValue(string key, string? console = null) => DeleteValues([key], console);
+
+    }
+}

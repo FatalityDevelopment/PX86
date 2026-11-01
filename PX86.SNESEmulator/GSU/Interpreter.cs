@@ -1,0 +1,145 @@
+using System;
+
+namespace PX86.SNESEmulator.GSU
+{
+    public sealed unsafe partial class GSUProcessor
+    {
+        internal void Step(int clocks)
+        {
+            credit -= clocks;
+            if (romDelay != 0)
+            {
+                romDelay -= Math.Min(romDelay, clocks);
+                if (romDelay == 0)
+                {
+                    bus.Read_GSU(this, ((uint)romBank << 16) | GPr[14].u16, TMP, 8);
+                    romBuffer = (byte)GPr[TMP].u16;
+                    SetFlag(FlagR, false);
+                }
+            }
+
+            if (ramDelay != 0)
+            {
+                ramDelay -= Math.Min(ramDelay, clocks);
+                if (ramDelay == 0)
+                {
+                    GPr[PENDING].u16 = pendingRAMData;
+                    bus.Write_GSU(this, 0x700000u | ((uint)ramBank << 16) | pendingRAMAddress, PENDING, 8);
+                }
+            }
+        }
+
+        internal void SyncROM()
+        {
+            if (romDelay != 0)
+                Step(romDelay);
+        }
+
+        internal void SyncRAM()
+        {
+            if (ramDelay != 0)
+                Step(ramDelay);
+        }
+
+        private void QueueRAM(ushort address, byte value)
+        {
+            SyncRAM();
+            pendingRAMAddress = address;
+            pendingRAMData = value;
+            ramDelay = clockSelect != 0 ? 5 : 6;
+        }
+
+        private byte Pipe()
+        {
+            byte value = pipeline;
+            GPr[15].u16++;
+            bus.Read_GSU(this, ((uint)programBank << 16) | GPr[15].u16, OPCODE, 8);
+            pipeline = (byte)GPr[OPCODE].u16;
+            return value;
+        }
+
+        public long Synchronize(long masterCount)
+        {
+            long elapsed = masterCount - synchronizedCount;
+            if (elapsed <= 0)
+                return 0;
+
+            synchronizedCount = masterCount;
+            return RunX(elapsed);
+        }
+
+        public long RunX(long masterCycles)
+        {
+            if (!Running)
+            {
+                credit = 0;
+                return 0;
+            }
+
+            credit += masterCycles;
+            runState->GlobalIndex = programBank == 0x70 || programBank == 0x71
+                ? ((uint)(programBank - 0x70) << 16) | GPr[15].u16 : uint.MaxValue;
+            while (credit > 0 && Running)
+            {
+                ushort opcodeAddress = GPr[15].u16;
+                int offset = (ushort)(GPr[15].u16 - cacheBase);
+                if (offset >= 512 || !cacheValid[offset >> 4])
+                {
+                    if (programBank <= 0x5F && (screenMode & 0x10) == 0)
+                        break;
+                    if ((programBank == 0x70 || programBank == 0x71) && (screenMode & 0x08) == 0)
+                        break;
+                }
+
+                byte opcode = pipeline;
+                int fetchResult = bus.Read_GSU(this, ((uint)programBank << 16) | GPr[15].u16, OPCODE, 8);
+                if (fetchResult < 0)
+                    return fetchResult;
+
+                pipeline = (byte)GPr[OPCODE].u16;
+                // Opcode bytes remain Raw32; ALT/B are decode-context fields.
+                byte alt = (byte)((status >> 8) & 3);
+                byte with = (byte)((status >> 12) & 1);
+                PX86.GSU.ICacheEntry uncached = default;
+                PX86.GSU.ICacheEntry* cached = runState->GlobalIndex < 0x20000
+                    ? decodeCache + runState->GlobalIndex : &uncached;
+                int index;
+                if (cached->Width == 1 && cached->Raw8 == opcode && cached->Alt == alt && cached->With == with)
+                    index = cached->Index;
+                else
+                {
+                    index = PX86.GSU.Fetch(opcode, alt, with);
+                    if (index >= 0)
+                    {
+                        cached->Width = 1;
+                        cached->Raw32 = opcode;
+                        cached->Alt = alt;
+                        cached->With = with;
+                        cached->Index = (byte)index;
+                    }
+                }
+                if (index < 0)
+                    return UnknownInstruction;
+
+                pcWritten = false;
+                int result = ExecTable[index](this, opcode);
+                if (result < 0)
+                    return result;
+
+                if (!pcWritten)
+                    GPr[15].u16++;
+
+                // Re-map only after an executed opcode (PC or program bank can change).
+                runState->GlobalIndex = programBank == 0x70 || programBank == 0x71
+                    ? ((uint)(programBank - 0x70) << 16) | GPr[15].u16 : uint.MaxValue;
+            }
+
+            if (!Running)
+                credit = 0;
+            else if (credit > 1364)
+                credit = 1364;
+
+            return masterCycles;
+        }
+    }
+}

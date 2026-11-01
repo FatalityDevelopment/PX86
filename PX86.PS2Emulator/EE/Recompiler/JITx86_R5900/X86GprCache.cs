@@ -1,0 +1,254 @@
+using PX86;
+namespace PX86.PS2Emulator.EE
+{
+    public static unsafe partial class JITx86
+    {
+        // ==================================================================================
+        //  Write-through guest GPR cache (chain mode).
+        //
+        //  Two callee-saved host registers hold the low 64 bits of recently written guest
+        //  GPRs. Every write still goes to the GPR bank first, so the bank is always
+        //  authoritative: exits, exceptions, hardware handlers, the interpreter and every
+        //  instruction that does not know about the cache read correct memory. The cache
+        //  only replaces bank LOADS with register reads.
+        //
+        //  A mapping is trusted only from the cache-aware instruction that left it to the
+        //  very next instruction on an unbroken path (GprCacheProducer); X86InstructionSet
+        //  discards it otherwise, and the builder discards it at every label, control
+        //  transfer and tail clone. A cache-aware instruction that replaced a destination
+        //  other than through Write64/WriteImm (loads, partial or 128-bit writes) has that
+        //  destination dropped afterwards, so a mapping can never outlive its bank value.
+        //
+        //  R12 and RDI are callee-saved: hardware footers, native handlers, the VU chains
+        //  and managed code all preserve them. The chain links do not read RDI; they take
+        //  the ICache base from RuntimeState.
+        // ==================================================================================
+        internal static class GprCache
+        {
+            internal static readonly X64Reg[] Hosts = { X64Reg.R12, X64Reg.RDI };
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static int Find(X64RegPlan p, int guest)
+            {
+                if (guest == 0 || p.CompileMode != X86CompileMode.Chain)
+                    return -1;
+                int[] g = p.GprCacheGuest;
+                for (int i = 0; i < g.Length; i++)
+                    if (g[i] == guest)
+                        return i;
+                return -1;
+            }
+
+            // The host register index currently holding the guest, or -1.
+            internal static int HostIndexOf(X64RegPlan p, int guest) => Find(p, guest);
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Clear(X64RegPlan p)
+            {
+                int[] g = p.GprCacheGuest;
+                for (int i = 0; i < g.Length; i++)
+                    g[i] = -1;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Drop(X64RegPlan p, uint guestMask)
+            {
+                int[] g = p.GprCacheGuest;
+                for (int i = 0; i < g.Length; i++)
+                    if (g[i] > 0 && (guestMask & (1u << g[i])) != 0)
+                        g[i] = -1;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static int Allocate(X64RegPlan p, int guest)
+            {
+                int slot = Find(p, guest);
+                if (slot >= 0)
+                    return slot;
+                int[] g = p.GprCacheGuest;
+                for (int i = 0; i < g.Length; i++)
+                    if (g[i] < 0)
+                    {
+                        g[i] = guest;
+                        return i;
+                    }
+                // Both host slots are full. Evict a value with no upcoming read, or
+                // one whose next read lies beyond the nearby window, before displacing
+                // a value that is about to be consumed. The GPR bank is authoritative,
+                // so replacement needs no spill and changes no guest-visible state.
+                slot = p.GprCacheVictim;
+                for (int i = 0; i < g.Length; i++)
+                {
+                    if ((p.GprCacheWantMask & (1u << g[i])) == 0)
+                    {
+                        slot = i;
+                        break;
+                    }
+                }
+                if ((p.GprCacheWantMask & (1u << g[slot])) != 0)
+                {
+                    for (int i = 0; i < g.Length; i++)
+                    {
+                        if ((p.GprCacheNearMask & (1u << g[i])) == 0)
+                        {
+                            slot = i;
+                            break;
+                        }
+                    }
+                }
+                p.GprCacheVictim = (slot + 1) % g.Length;
+                g[slot] = guest;
+                return slot;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Read64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0)
+                {
+                    if (dst != Hosts[s]) x.MovReg64Reg64(dst, Hosts[s]);
+                }
+                else x.Mov64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Read32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.MovReg32Reg32(dst, Hosts[s]);
+                else x.Mov32(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void ReadSx32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Movsxd32To64(dst, Hosts[s]);
+                else x.Movsxd64FromMem32(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Add32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Add32RegReg(dst, Hosts[s]);
+                else x.Add32(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Sub32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Sub32RegReg(dst, Hosts[s]);
+                else x.Sub32(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Add64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Add64RegReg(dst, Hosts[s]);
+                else x.Add64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Sub64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Sub64RegReg(dst, Hosts[s]);
+                else x.Sub64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void And64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.And64RegReg(dst, Hosts[s]);
+                else x.And64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Or64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Or64RegReg(dst, Hosts[s]);
+                else x.Or64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Xor64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Xor64RegReg(dst, Hosts[s]);
+                else x.Xor64(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Cmp64(X64Emitter x, X64RegPlan p, X64Reg left, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Cmp64RegReg(left, Hosts[s]);
+                else x.Cmp64(left, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            // Flags of the guest's 64-bit value against zero, in place: test of the host
+            // register, or a compare of the bank slot. ZF/SF set as by cmp value,0, with
+            // CF/OF clear, so je/jne/jl/jge/jg/jle read them the same way.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void CmpZero64(X64Emitter x, X64RegPlan p, int guest)
+            {
+                int s = Find(p, guest);
+                if (s >= 0) x.Test64RegReg(Hosts[s], Hosts[s]);
+                else x.CmpMem64Imm8(p.GPrBase, X64RegPlan.GprOffset(guest), 0);
+            }
+
+            // The register a writer should produce the guest's new 64-bit value in: the
+            // guest's host register when something ahead reads it (allocated now, so the
+            // value lands there directly), RAX otherwise. Pass the result to Write64.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static X64Reg TargetFor(X64RegPlan p, int guest)
+            {
+                if (guest == 0 || p.CompileMode != X86CompileMode.Chain ||
+                    (p.GprCacheWantMask & (1u << guest)) == 0)
+                    return X64Reg.RAX;
+                return Hosts[Allocate(p, guest)];
+            }
+
+            // Bank store, then the same value into the guest's host register (no copy when
+            // the value was produced in that register, see TargetFor).
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void Write64(X64Emitter x, X64RegPlan p, int guest, X64Reg src)
+            {
+                x.MovMem64(p.GPrBase, X64RegPlan.GprOffset(guest), src);
+                if (guest == 0 || p.CompileMode != X86CompileMode.Chain)
+                    return;
+                p.GprCacheWrittenMask |= 1u << guest;
+                if ((p.GprCacheWantMask & (1u << guest)) == 0)
+                {
+                    // Nothing ahead reads it: no host copy, and any old one is now stale.
+                    Drop(p, 1u << guest);
+                    return;
+                }
+                X64Reg host = Hosts[Allocate(p, guest)];
+                if (host != src)
+                    x.MovReg64Reg64(host, src);
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void WriteImm(X64Emitter x, X64RegPlan p, int guest, int imm)
+            {
+                x.MovMem64Imm32(p.GPrBase, X64RegPlan.GprOffset(guest), imm);
+                if (guest == 0 || p.CompileMode != X86CompileMode.Chain)
+                    return;
+                p.GprCacheWrittenMask |= 1u << guest;
+                if ((p.GprCacheWantMask & (1u << guest)) == 0)
+                {
+                    Drop(p, 1u << guest);
+                    return;
+                }
+                x.MovReg64Imm32(Hosts[Allocate(p, guest)], imm);
+            }
+        }
+    }
+}

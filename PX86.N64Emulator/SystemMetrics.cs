@@ -1,0 +1,122 @@
+using System;
+
+namespace PX86.N64Emulator
+{
+    // The system metrics window (side panel "Metrics"), as the PS2's: frame rates, the
+    // VR4300/RSP rates and status, recompiles, and the emulation loop's per-iteration phase
+    // latencies. The loop times its phases only while the window is shown, so a hidden
+    // window costs one branch per iteration. Written by the emulation thread only.
+    internal static unsafe class SystemMetrics
+    {
+        internal struct Phase
+        {
+            public double Latency;
+            public double MaxLatency;
+            public double TotalLatency;
+            public double LastTotalLatency;
+            public double MaxTotalLatency;
+            public int CyclesRan;
+            public int MinCyclesRan;
+            public int MaxCyclesRan;
+        }
+
+        // Set from the side panel; read by the loop at each iteration.
+        internal static volatile bool Enabled;
+
+        internal static Phase Cpu, Rsp, Rdp, Pi, Si, Vi, Ai, Gpu;
+        // Instructions run since the last window, and the best second seen.
+        internal static long CpuCycles, RspCycles;
+        private static long rdpCommandsSeen;
+        private static double cpuMax, rspMax, rdpMax;
+
+        private static CPU? cpu;
+        private static HWController.SP? sp;
+        private static HWController.DPC? dpc;
+
+        private static readonly double MsPerTick = 1000.0 / FastClock.Frequency;
+
+        internal static void Link(CPU vr4300, HWController.SP signalProcessor, HWController.DPC displayProcessor)
+        {
+            cpu = vr4300;
+            sp = signalProcessor;
+            dpc = displayProcessor;
+            rdpCommandsSeen = displayProcessor.Commands;
+        }
+
+        // cyclesRan < 0: a phase with no cycle count of its own.
+        internal static void Update(ref Phase phase, long cyclesRan, long ticks)
+        {
+            double ms = ticks * MsPerTick;
+            if (cyclesRan > 0)
+            {
+                phase.CyclesRan = (int)cyclesRan;
+                if (phase.CyclesRan > phase.MaxCyclesRan) phase.MaxCyclesRan = phase.CyclesRan;
+                if (phase.CyclesRan < phase.MinCyclesRan || phase.MinCyclesRan == 0) phase.MinCyclesRan = phase.CyclesRan;
+            }
+            phase.Latency = ms;
+            if (ms > phase.MaxLatency) phase.MaxLatency = ms;
+            phase.TotalLatency += ms;
+            if (phase.TotalLatency > phase.MaxTotalLatency) phase.MaxTotalLatency = phase.TotalLatency;
+        }
+
+        // Ends the phase that began at `start`; returns the next phase's start.
+        internal static long Mark(ref Phase phase, long cyclesRan, long start)
+        {
+            long now = FastClock.Now();
+            Update(ref phase, cyclesRan, now - start);
+            return now;
+        }
+
+        private static string Row(string name, in Phase p, bool cycles) =>
+            $"{name,5} {p.LastTotalLatency,6:0.0} / {p.MaxLatency,6:0.0} / {p.MaxTotalLatency,6:0.0}" +
+            (cycles ? $" | {p.CyclesRan,5} / {p.MinCyclesRan,5} < {p.MaxCyclesRan,5}" : "");
+
+        private static void EndWindow(ref Phase p)
+        {
+            p.LastTotalLatency = p.TotalLatency;
+            p.TotalLatency = 0;
+        }
+
+        /// <summary>The window's text for the last <paramref name="seconds"/>; starts the next window.</summary>
+        internal static string Build(double seconds, double vbs, double fps, ulong frame, bool limitFps)
+        {
+            long rdpCommands = dpc != null ? dpc.Commands - rdpCommandsSeen : 0;
+            if (dpc != null) rdpCommandsSeen = dpc.Commands;
+            double cpuRate = CpuCycles / seconds / 1_000_000.0;
+            double rspRate = RspCycles / seconds / 1_000_000.0;
+            double rdpRate = rdpCommands / seconds / 1_000_000.0;
+            CpuCycles = RspCycles = 0;
+            cpuMax = Math.Max(cpuMax, cpuRate);
+            rspMax = Math.Max(rspMax, rspRate);
+            rdpMax = Math.Max(rdpMax, rdpRate);
+
+            // RUN while executing; PRK when parked (the RSP halted, the RDP with no commands).
+            string rspStatus = sp != null && (sp.State->Status & 1u) != 0 ? "PRK" : "RUN";
+            string rdpStatus = dpc != null && dpc.Current >= dpc.End ? "PRK" : "RUN";
+
+            string text = string.Join('\n',
+                $"FPS Limiter: {(limitFps ? "ON" : "OFF")}",
+                $"VBS {vbs,6:0.0}",
+                $"FPS {fps,6:0.0}",
+                $"FRAME  {frame}",
+                "",
+                $"RECOMP CPU {Math.Min(JITx86_VR4300.CompiledBlocks, 99999L)} |  RSP {Math.Min(JITx86_RSP.CompiledBlocks, 99999L)}",
+                $"CPU {"RUN",-7} {cpuRate,7:0.00} / {cpuMax,7:0.00} MIPS",
+                $"RSP {rspStatus,-7} {rspRate,7:0.00} / {rspMax,7:0.00} MIPS",
+                $"RDP {rdpStatus,-7} {rdpRate,7:0.00} / {rdpMax,7:0.00} MIPS",
+                "",
+                "      Latency  MaxTick  MaxTotal        Cycles",
+                Row("cpu", in Cpu, true),
+                Row("rsp", in Rsp, true),
+                Row("rdp", in Rdp, false),
+                Row("pi", in Pi, false),
+                Row("si", in Si, false),
+                Row("vi", in Vi, false),
+                Row("ai", in Ai, false),
+                Row("gpu", in Gpu, false));
+            EndWindow(ref Cpu); EndWindow(ref Rsp); EndWindow(ref Rdp); EndWindow(ref Pi); EndWindow(ref Si);
+            EndWindow(ref Vi); EndWindow(ref Ai); EndWindow(ref Gpu);
+            return text;
+        }
+    }
+}

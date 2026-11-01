@@ -1,0 +1,1 @@
+namespace PX86 {public static unsafe partial class SM590 {public static string GetRegStr(int r) => r == 0 ? "A" : "?"; public static int GetRegVal(string name) => string.Equals(name,"A",System.StringComparison.OrdinalIgnoreCase)?0:-1;}}

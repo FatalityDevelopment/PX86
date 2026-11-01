@@ -1,0 +1,33 @@
+namespace PX86.PS2Emulator.IOP.Recompiler
+{
+    public static unsafe partial class JITx86_R3000A
+    {
+    public enum X64Reg : byte
+    {
+        RAX = 0,
+        RCX = 1,
+        RDX = 2,
+        RBX = 3,
+        RSP = 4,
+        RBP = 5,
+        RSI = 6,
+        RDI = 7,
+        R8  = 8,
+        R9  = 9,
+        R10 = 10,
+        R11 = 11,
+        R12 = 12,
+        R13 = 13,
+        R14 = 14,
+        R15 = 15
+    }
+
+    public enum X64Width : byte
+    {
+        W8  = 1,
+        W16 = 2,
+        W32 = 4,
+        W64 = 8
+    }
+}
+}

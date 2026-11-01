@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Optimize>True</Optimize>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>PX86</RootNamespace>
+    <AssemblyName>PX86</AssemblyName>
+    <ApplicationIcon>Resources/PX86_Icon.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DiscordRichPresence" Version="1.6.1.70" />
+    <PackageReference Include="Vortice.Vulkan" Version="3.2.3" />
+    <PackageReference Include="NAudio" Version="2.3.0" />
+    <PackageReference Include="Webp-Wrapper-for-NET-Win-x64" Version="1.6.6" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="UserInterface/Menus/ConsoleSettings/Playstation2.cs" />
+    <Compile Remove="UserInterface/Menus/ConsoleSettings/SuperNintendo.cs" />
+    <Compile Remove="UserInterface/Menus/ConsoleSettings/GameBoyAdvance.cs" />
+    <Compile Remove="UserInterface/Menus/ConsoleSettings/GameBoy.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources/**/*.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <Folder Include="GameDatabase\" />
+  </ItemGroup>
+</Project>

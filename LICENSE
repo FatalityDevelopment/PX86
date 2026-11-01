@@ -1,0 +1,164 @@
+PX86 NONCOMMERCIAL COPYLEFT LICENSE
+Version 1.0
+
+Copyright (c) 2026 gtlcpimp (GitHub: mbacker80)
+All rights reserved except as expressly granted in this License.
+
+1. PURPOSE AND SCOPE
+
+This License permits free, noncommercial use, study, modification, and sharing of
+PX86 Emulator while requiring attribution, disclosure of corresponding source code
+when distributing modified versions, and preservation of the same licensing terms.
+No permission for commercial exploitation is granted.
+
+"Software" means the original PX86 Emulator code, documentation, and original
+assets identified as covered by this License, together with modifications to
+those materials. Materials owned by third parties are covered only by their own
+licenses, not by this License. PX86 trademarks and other identifying marks are
+addressed separately in Section 7.
+
+"You" means any person or organization exercising rights under this License.
+"Distribute" means to provide a copy of Software or a Modified Version to
+another person, whether as source code, binaries, or another form.
+"Modified Version" means a copyrightable adaptation or derivative of the
+Software, including a fork or a version incorporating modified Software code.
+
+"Complete Corresponding Source" means the human-readable source code for all
+covered components of the version distributed, including the modifications,
+interface definitions, and build and installation scripts reasonably necessary
+to generate the distributed executable from that source. It does not require
+disclosure of independent third-party tools or components that cannot lawfully
+be redistributed under this License; their licenses must be respected.
+
+2. CONDITIONAL PERMISSION
+
+Subject to every applicable condition in this License, each copyright holder
+of covered Software grants You a worldwide, royalty-free, nonexclusive,
+nontransferable permission to:
+
+(a) run and use the Software for noncommercial purposes;
+(b) inspect, study, and privately modify its source code;
+(c) reproduce and share unmodified copies free of charge; and
+(d) create and Distribute Modified Versions free of charge.
+
+These permissions do not include commercial use. No right is granted to exercise
+any exclusive copyright right beyond the permissions stated here. Private
+modifications need not be published unless You Distribute them.
+
+3. ABSOLUTE NONCOMMERCIAL CONDITION
+
+You MUST NOT sell, rent, lease, license for a fee, charge for access to, or
+otherwise receive or seek monetary compensation from the Software, a Modified
+Version, copies of either, or access to their functionality.
+
+You MUST NOT use or provide the Software or a Modified Version as part of a paid,
+revenue-generating, advertising-funded, subscription-based, sponsored, or other
+commercial software product or service. You MUST NOT monetize its distribution,
+installation, hosting, use, modification, support, or access, whether directly
+or indirectly, including through paid bundles, paid downloads, paywalls, fees,
+commissions, sponsorships, or required donations.
+
+A no-cost distribution is not permitted if access is conditioned on making a
+purchase, viewing paid advertising, providing a paid subscription, or otherwise
+generating revenue from that distribution or access. Labeling a payment a
+"donation," "processing fee," or "cost recovery" does not create an exception.
+
+No commercial exception is implied. A copyright holder may separately grant
+written permission for rights that copyright holder controls; this License
+itself grants no commercial permission to anyone.
+
+4. ATTRIBUTION AND NOTICE PRESERVATION
+
+With every Distributed copy, whether modified or not, You MUST:
+
+(a) retain existing copyright notices, author acknowledgments, and applicable
+    third-party attribution and license notices;
+(b) include an unmodified copy of this License;
+(c) identify that PX86 Emulator is the upstream project and distinguish Your
+    changes from the original work; and
+(d) for Modified Versions, provide a reasonably clear record of the material
+    changes and identify the person or organization responsible for them.
+
+You must not claim original authorship of work written by someone else, remove
+required credit, or falsely represent a Modified Version as an official release.
+
+5. SOURCE AVAILABILITY AND SHARE-ALIKE
+
+Whenever You Distribute a Modified Version, You MUST, at the same time:
+
+(a) make its Complete Corresponding Source publicly available, without charge,
+    registration, payment, or a restricted-access agreement;
+(b) provide recipients with a clear, durable way to obtain that source, such as
+    a public repository or direct source archive; and
+(c) license the covered Software and Your modifications to it under this exact
+    License, without adding terms that restrict recipients' rights under it.
+
+The source must correspond to the actual version You Distribute, and must remain
+available for as long as that version is being Distributed by You. A binary-only,
+closed-source, or more restrictively licensed Modified Version is not permitted.
+
+You may not relicense the covered Software under a different license or combine
+it into a distributed work in a way that prevents compliance with this License.
+Independent third-party components retain their own licenses; no permission to
+violate those licenses is given here. If simultaneous compliance is impossible,
+You must not Distribute the conflicting combination.
+
+Each contributor who Distributes a Modified Version represents that they have
+the rights necessary to grant recipients these permissions for their own
+contributions. Contributors retain ownership of their original contributions.
+
+6. NO ADDITIONAL RESTRICTIONS
+
+You may not impose additional legal or technical restrictions on recipients that
+prevent them from exercising the permissions expressly granted by this License.
+You may not remove or obscure the terms or notices required above.
+
+7. PROJECT NAME, LOGO, AND OTHER MARKS
+
+No trademark, service mark, or endorsement right is granted by this License.
+You may factually identify a Modified Version as derived from PX86 Emulator,
+but You may not use the PX86 name, logo, or official presentation to imply that
+Your version is authorized, sponsored, maintained, or released by the original
+project. Uses independently permitted by applicable law are not restricted.
+
+8. TERMINATION
+
+All permissions in this License are expressly conditioned on compliance with its
+terms. If You violate a condition, Your permissions under this License terminate
+automatically to the extent permitted by applicable law. Stopping a violation
+does not itself grant a new license; reinstatement requires written permission
+from the affected copyright holder(s), unless applicable law requires otherwise.
+
+Termination does not remove rights already granted to compliant downstream
+recipients, and does not limit any legal remedies available to copyright holders.
+
+9. NO WARRANTY
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE SOFTWARE IS PROVIDED "AS IS" AND
+"AS AVAILABLE," WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
+NONINFRINGEMENT. YOU USE THE SOFTWARE AT YOUR OWN RISK.
+
+10. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, COPYRIGHT HOLDERS AND CONTRIBUTORS WILL
+NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY,
+OR PUNITIVE DAMAGES, OR FOR LOSS OF DATA, PROFITS, OR BUSINESS, ARISING FROM
+THE SOFTWARE OR ITS USE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+NOTHING IN THIS LICENSE EXCLUDES LIABILITY THAT CANNOT LAWFULLY BE EXCLUDED.
+
+11. COPYRIGHT AND THIRD-PARTY RIGHTS
+
+Copyright ownership remains with the respective authors and copyright holders.
+This License does not grant rights in game software, firmware, BIOS images,
+console trademarks, or other third-party works. Statutory rights and exceptions
+that apply independently of this License are unaffected.
+
+12. SEVERABILITY AND ENTIRE PERMISSION
+
+If a provision is held unenforceable, the remaining provisions continue to apply
+to the extent permitted by law. This document states the entire public copyright
+permission granted under this License; other permissions require separate
+written authorization from the relevant copyright holder(s).
+
+END OF LICENSE

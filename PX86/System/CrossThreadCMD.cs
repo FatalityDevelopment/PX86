@@ -1,0 +1,86 @@
+using System.Runtime.CompilerServices;
+
+namespace PX86
+{
+    // Two independent single-slot mailboxes. Producer writes payload before the
+    // volatile ready/command field; consumer reads it before acknowledging.
+    public static class CrossThreadCMD
+    {
+        // UI -> host core. UI_MSG_READY is published LAST by the UI producer.
+        public static volatile string UI_MSG = "";
+        public static volatile string UI_FILE_NAME = "";
+        public static volatile string UI_GAME_TITLE = "";
+        public static volatile int UI_STATE_SLOT = -1;
+        public static volatile bool UI_MSG_READY;
+        private static volatile bool UI_ACK_PENDING;
+        private static volatile bool UI_ACK_READY;
+        private static volatile bool UI_ACK_SUCCESS;
+
+        // Only media operations require a completion result before the next disc command.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Ack(bool success)
+        {
+            UI_ACK_SUCCESS = success;
+            UI_ACK_READY = true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool ReadAck(out bool success)
+        {
+            success = false;
+            if (!UI_ACK_PENDING || !UI_ACK_READY) return false;
+            success = UI_ACK_SUCCESS;
+            UI_ACK_READY = false;
+            UI_ACK_PENDING = false;
+            return true;
+        }
+
+        // UI -> running console. GameCMD is published LAST by the producer.
+        public enum CMD
+        {
+            None,
+            SaveState,
+            LoadState,
+            MemoryDump,
+            DumpCompare,
+            DumpCompare2,
+            DumpCompare3,
+            RecordSession,
+            SwapEeMode,
+            SendKeyboardInput,
+            Stop,
+            Resume,
+            Pause,
+            Exit
+        }
+        public static volatile string GameMSG = "";
+        public static volatile int GameCMD;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool SendUI(string message, string fileName = "", string gameTitle = "", int stateSlot = -1)
+        {
+            bool discOperation = message == "insert_game" || message == "eject_game";
+            if (UI_MSG_READY || (discOperation && UI_ACK_PENDING)) return false;
+            UI_FILE_NAME = fileName ?? "";
+            UI_GAME_TITLE = gameTitle ?? "";
+            UI_STATE_SLOT = stateSlot;
+            UI_MSG = message ?? "";
+            if (discOperation)
+            {
+                UI_ACK_READY = false;
+                UI_ACK_PENDING = true;
+            }
+            UI_MSG_READY = true;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool SendGame(CMD command, string message = "")
+        {
+            if (GameCMD != (int)CMD.None) return false;
+            GameMSG = message ?? "";
+            GameCMD = (int)command;
+            return true;
+        }
+    }
+}

@@ -1,0 +1,25 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Build outputs
+[Bb]in/
+[Oo]bj/
+
+# Temporary files
+*.tmp
+*.cache
+
+# Archive and compressed formats
+*.zip
+*.tar
+*.gz
+*.tgz
+*.bz2
+*.xz
+*.rar
+*.7z
+*.bat

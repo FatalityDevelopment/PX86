@@ -1,0 +1,151 @@
+using System;
+using Vortice.Vulkan;
+
+namespace PX86.PS2Emulator.GS.Vulkan
+{
+    internal sealed unsafe class VkStreamBuffer : IDisposable
+    {
+        private readonly VkGsDevice device;
+        private readonly ulong regionSize;
+        private VkDeviceMemory memory;
+        private byte* mapped;
+        private ulong regionOffset; // bump pointer within the current frame's region
+        private int currentSlot = -1;
+        private string name;
+
+        public VkBuffer Buffer { get; private set; }
+        public VkStreamBuffer(VkGsDevice device, ulong sizePerFrame, VkBufferUsageFlags usage, string name)
+        {
+            this.device = device;
+            this.name = name;
+            regionSize = sizePerFrame;
+            Buffer = device.CreateBuffer(sizePerFrame * VkGsDevice.FramesInFlight, usage,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                out memory, out void* p);
+            mapped = (byte*)p;
+        }
+
+        // Reserves size bytes aligned to `alignment`; returns the buffer offset and a
+        // host pointer to fill. Returns false when the frame's region is exhausted
+        // (caller should drop the work and log — sized so real workloads never hit it).
+        // Every alignment this is given is a power of two (4, 8, and the device's UBO
+        // offset alignment, which Vulkan requires to be one), so rounding up is a mask,
+        // not the 64-bit divide and multiply it used to be -- these run several times per
+        // queued triangle.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public bool CanAllocate(int size, int alignment)
+        {
+            if (size < 0 || alignment <= 0)
+                return false;
+
+            ulong offset = device.CurrentFrameSlot != currentSlot ? 0UL : regionOffset;
+            ulong alignMask = (ulong)alignment - 1;
+            ulong aligned = (offset + alignMask) & ~alignMask;
+            return aligned + (ulong)size <= regionSize;
+        }
+
+        // The buffer offset the next Allocate with this alignment would return, when it
+        // fits. Lets a caller that builds indices against a contiguous batch confirm the
+        // next allocation really follows it before writing anything.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public ulong NextOffset(int alignment)
+        {
+            int slot = device.CurrentFrameSlot;
+            ulong offset = slot != currentSlot ? 0UL : regionOffset;
+            ulong alignMask = (ulong)alignment - 1;
+            return (ulong)slot * regionSize + ((offset + alignMask) & ~alignMask);
+        }
+
+        public bool CanAllocateRepeated(int size, int alignment, int count)
+        {
+            if (size < 0 || alignment <= 0 || count < 0)
+                return false;
+
+            ulong offset = device.CurrentFrameSlot != currentSlot ? 0UL : regionOffset;
+            for (int i = 0; i < count; i++)
+            {
+                offset = (offset + (ulong)alignment - 1) & ~((ulong)alignment - 1);
+                offset += (ulong)size;
+                if (offset > regionSize)
+                    return false;
+            }
+            return true;
+        }
+
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public bool Allocate(int size, int alignment, out ulong bufferOffset, out byte* hostPtr)
+        {
+            if (device.CurrentFrameSlot != currentSlot)
+            {
+                currentSlot = device.CurrentFrameSlot;
+                regionOffset = 0;
+            }
+
+            ulong alignMask = (ulong)alignment - 1;
+            ulong aligned = (regionOffset + alignMask) & ~alignMask;
+            if (aligned + (ulong)size > regionSize)
+            {
+                bufferOffset = 0;
+                hostPtr = null;
+                return false;
+            }
+
+            ulong baseOffset = (ulong)currentSlot * regionSize;
+            bufferOffset = baseOffset + aligned;
+            hostPtr = mapped + bufferOffset;
+            regionOffset = aligned + (ulong)size;
+            return true;
+        }
+
+        // Called immediately after a recording-slot rollover, before this stream is
+        // allocated in the new slot. Pending geometry must belong to the submission
+        // which will read it; the old slot's fence cannot protect a later draw.
+        internal void MovePendingToCurrentSlot(ref ulong bufferOffset, int size)
+        {
+            int slot = device.CurrentFrameSlot;
+            ulong destination = (ulong)slot * regionSize;
+            if (bufferOffset >= destination && bufferOffset < destination + regionSize)
+                return;
+            System.Buffer.MemoryCopy(mapped + bufferOffset, mapped + destination, regionSize, (ulong)size);
+            currentSlot = slot;
+            regionOffset = (ulong)size;
+            bufferOffset = destination;
+        }
+
+        // Reclaims the unused tail of the most recent allocation when no later
+        // allocation from this stream has occurred. Primitive-run reservation uses
+        // this to keep the mapped range contiguous without forcing a draw flush merely
+        // because the GIF packet's upper-bound reservation was larger than its output.
+        public bool TryShrinkLastAllocation(ulong bufferOffset, int allocatedSize, int usedSize)
+        {
+            if (allocatedSize < 0 || usedSize < 0 || usedSize > allocatedSize ||
+                device.CurrentFrameSlot != currentSlot)
+                return false;
+
+            ulong baseOffset = (ulong)currentSlot * regionSize;
+            if (bufferOffset < baseOffset)
+                return false;
+
+            ulong localOffset = bufferOffset - baseOffset;
+            if (localOffset + (ulong)allocatedSize != regionOffset)
+                return false;
+
+            regionOffset = localOffset + (ulong)usedSize;
+            return true;
+        }
+
+
+        public void Dispose()
+        {
+            if (Buffer != VkBuffer.Null)
+            {
+                device.Api.vkDestroyBuffer(Buffer);
+                device.Api.vkFreeMemory(memory);
+                Buffer = VkBuffer.Null;
+                memory = VkDeviceMemory.Null;
+                mapped = null;
+            }
+        }
+    }
+}

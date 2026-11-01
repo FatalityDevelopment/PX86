@@ -1,0 +1,38 @@
+using System;
+using System.Globalization;
+namespace PX86
+{
+    public static unsafe partial class DSP16
+    {
+        public static int InstrToIndex(string instruction)
+        {
+            int lo = 0, hi = Instructions.Length - 1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                int c = string.Compare(instruction, Instructions[mid].Instruction, StringComparison.OrdinalIgnoreCase);
+                if (c == 0) return mid;
+                if (c < 0) hi = mid - 1; else lo = mid + 1;
+            }
+            return -1;
+        }
+        public static uint Assemble(string strInstruction)
+        {
+            if (string.IsNullOrWhiteSpace(strInstruction)) return uint.MaxValue;
+            string text = strInstruction.Trim(); int space = text.IndexOf(' ');
+            string name = space >= 0 ? text.Substring(0, space) : text;
+            int index = InstrToIndex(name); if (index < 0) return uint.MaxValue;
+            if (space < 0)
+            {
+                for (int i = 0; i < EncodingForms.Length; i++) if (EncodingForms[i].Index == index && EncodingForms[i].Width == 1) return EncodingForms[i].Value;
+                return uint.MaxValue;
+            }
+            string[] args = text.Substring(space + 1).Split(',');
+            if (args.Length < 1 || args.Length > 2) return uint.MaxValue;
+            if (!ushort.TryParse(args[0].Trim().TrimStart('#', '$'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort word) || Fetch(word) != index) return uint.MaxValue;
+            if (WidthPtr[word] == 1 && args.Length == 1) return word;
+            if (WidthPtr[word] == 2 && args.Length == 2 && ushort.TryParse(args[1].Trim().TrimStart('#', '$'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort next)) return (uint)word | (uint)next << 16;
+            return uint.MaxValue;
+        }
+    }
+}

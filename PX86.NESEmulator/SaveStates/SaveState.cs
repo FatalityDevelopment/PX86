@@ -1,0 +1,202 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using PX86.NESEmulator.Memory;
+using MainCPU = PX86.NESEmulator.CPU.CPU;
+
+namespace PX86.NESEmulator.SaveStates
+{
+    // Same archive convention as the PS2 emulator: one verified binary entry per hardware owner.
+    // Only emulator state is stored; native Vulkan and WASAPI resources remain owned by the host.
+    public static class SaveState
+    {
+
+        // Slot files and selection belong to this console's save-state subsystem.
+        private static string StateDirectory(string gameFile)
+        {
+            string file = Path.GetFileName(gameFile);
+            if (string.IsNullOrWhiteSpace(file)) return string.Empty;
+            string hash = Convert.ToHexString(MD5.HashData(System.Text.Encoding.UTF8.GetBytes(file)));
+            return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Nintendo", "SaveStates", hash);
+        }
+
+        public static string GetSlotPath(string gameFile, int slot)
+        {
+            if (slot < 0 || slot >= 10) return string.Empty;
+            string directory = StateDirectory(gameFile);
+            if (directory.Length == 0) return string.Empty;
+            string path = Path.Combine(directory, $"Slot{slot}.sav");
+            return File.Exists(path) ? path : string.Empty;
+        }
+
+        public static (int Slot, string Name)[] GetSlots(string gameFile)
+        {
+            string directory = StateDirectory(gameFile);
+            if (directory.Length == 0) return [];
+            string[] names = new string[10];
+            try
+            {
+                string cfg = Path.Combine(directory, "Slots.cfg");
+                if (File.Exists(cfg))
+                {
+                    foreach (string line in File.ReadLines(cfg))
+                    {
+                        int equals = line.IndexOf('=');
+                        if (equals < 0) continue;
+                        string key = line[..equals].Trim();
+                        if (!key.StartsWith("slot", StringComparison.OrdinalIgnoreCase) ||
+                            !int.TryParse(key.AsSpan(4), out int index) || index < 0 || index >= 10) continue;
+                        string value = line[(equals + 1)..].Trim();
+                        if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+                            names[index] = value[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+
+            System.Collections.Generic.List<(int Slot, string Name)> slots = new();
+            for (int i = 0; i < 10; i++)
+            {
+                if (File.Exists(Path.Combine(directory, $"Slot{i}.sav")))
+                    slots.Add((i, string.IsNullOrWhiteSpace(names[i]) ? $"Slot {i}" : names[i]));
+            }
+            return slots.ToArray();
+        }
+
+        public static int GetSelectedSlot(string gameFile)
+        {
+            string directory = StateDirectory(gameFile);
+            if (directory.Length == 0) return -1;
+            try
+            {
+                string cfg = Path.Combine(directory, "Slots.cfg");
+                if (File.Exists(cfg))
+                {
+                    foreach (string line in File.ReadLines(cfg))
+                    {
+                        int equals = line.IndexOf('=');
+                        if (equals < 0 || !line[..equals].Trim().Equals("lastslot", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (int.TryParse(line[(equals + 1)..].Trim(), out int slot) &&
+                            GetSlotPath(gameFile, slot).Length != 0) return slot;
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return -1;
+        }
+
+        public static bool SetSelectedSlot(string gameFile, int slot)
+        {
+            if (GetSlotPath(gameFile, slot).Length == 0) return false;
+            string directory = StateDirectory(gameFile);
+            string cfg = Path.Combine(directory, "Slots.cfg");
+            try
+            {
+                Directory.CreateDirectory(directory);
+                System.Collections.Generic.List<string> lines = File.Exists(cfg) ? new(File.ReadAllLines(cfg)) : new();
+                lines.RemoveAll(line =>
+                {
+                    int equals = line.IndexOf('=');
+                    return equals >= 0 && line[..equals].Trim().Equals("lastslot", StringComparison.OrdinalIgnoreCase);
+                });
+                lines.Add($"lastslot = {slot}");
+                File.WriteAllLines(cfg, lines, new System.Text.UTF8Encoding(false));
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private const int FormatVersion = 2;
+
+        public static bool Save(string path, MainCPU cpu, Bus bus)
+        {
+            // Called on the emulator execution thread, between instructions.
+            byte[] cpuData = cpu.DumpState();
+            byte[] memoryData = bus.DumpState();
+            byte[] cartridgeData = bus.cartridge.DumpState();
+            byte[] ppuData = bus.ppu.DumpState();
+            byte[] apuData = bus.apu.DumpState();
+            byte[] controllerData = bus.controllers.DumpState();
+
+            string temporary = path + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+                using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var zip = new ZipArchive(file, ZipArchiveMode.Create))
+                {
+                    using (var version = new BinaryWriter(zip.CreateEntry("format.sbin").Open()))
+                        version.Write(FormatVersion);
+                    WriteEntry(zip, "cpu", cpuData);
+                    WriteEntry(zip, "memory", memoryData);
+                    WriteEntry(zip, "cartridge", cartridgeData);
+                    WriteEntry(zip, "ppu", ppuData);
+                    WriteEntry(zip, "apu", apuData);
+                    WriteEntry(zip, "controller", controllerData);
+                }
+                File.Move(temporary, path, true);
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        public static bool Load(string path, MainCPU cpu, Bus bus)
+        {
+            if (!File.Exists(path)) return false;
+            byte[]? cpuData, memoryData, cartridgeData, ppuData, apuData, controllerData;
+            try
+            {
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var zip = new ZipArchive(file, ZipArchiveMode.Read);
+                ZipArchiveEntry? format = zip.GetEntry("format.sbin");
+                if (format == null || format.Length != sizeof(int)) return false;
+                using (var version = new BinaryReader(format.Open()))
+                    if (version.ReadInt32() != FormatVersion) return false;
+
+                cpuData = ReadEntry(zip, "cpu");
+                memoryData = ReadEntry(zip, "memory");
+                cartridgeData = ReadEntry(zip, "cartridge");
+                ppuData = ReadEntry(zip, "ppu");
+                apuData = ReadEntry(zip, "apu");
+                controllerData = ReadEntry(zip, "controller");
+                if (cpuData == null || memoryData == null || cartridgeData == null ||
+                    ppuData == null || apuData == null || controllerData == null) return false;
+            }
+            catch (IOException) { return false; }
+            catch (InvalidDataException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+
+            bus.LoadState(memoryData);
+            bus.cartridge.LoadState(cartridgeData);
+            bus.ppu.LoadState(ppuData);
+            bus.apu.LoadState(apuData);
+            bus.controllers.LoadState(controllerData);
+            cpu.LoadState(cpuData);
+            return true;
+        }
+
+        private static void WriteEntry(ZipArchive zip, string name, byte[] data)
+        {
+            using Stream stream = zip.CreateEntry(name + ".sbin", CompressionLevel.Optimal).Open();
+            stream.Write(SHA256.HashData(data));
+            stream.Write(data);
+        }
+
+        private static byte[]? ReadEntry(ZipArchive zip, string name)
+        {
+            ZipArchiveEntry? entry = zip.GetEntry(name + ".sbin");
+            if (entry == null || entry.Length < 32 || entry.Length > int.MaxValue) return null;
+            using Stream stream = entry.Open();
+            Span<byte> expected = stackalloc byte[32];
+            stream.ReadExactly(expected);
+            byte[] data = new byte[(int)entry.Length - 32];
+            stream.ReadExactly(data);
+            return SHA256.HashData(data).AsSpan().SequenceEqual(expected) ? data : null;
+        }
+    }
+}

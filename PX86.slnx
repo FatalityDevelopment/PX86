@@ -1,0 +1,13 @@
+<Solution>
+  <Project Path="PX86.GBAEmulator/PX86.GBAEmulator.csproj" Id="1905425a-681a-40f7-8189-276d3977d08f" />
+  <Project Path="PX86.GBASPEmulator/PX86.GBASPEmulator.csproj" Id="9038d885-0e4f-477c-ad1a-b6eea97d9b3e" />
+  <Project Path="PX86.GBCEmulator/PX86.GBCEmulator.csproj" Id="aa74d85c-824b-493b-acf9-2853285f47dc" />
+  <Project Path="PX86.GBEmulator/PX86.GBEmulator.csproj" Id="11160b49-7833-4341-9060-06069bafa266" />
+  <Project Path="PX86.N64Emulator/PX86.N64Emulator.csproj" Id="37ed32de-d2c5-41e4-9eff-3e87a91228f9" />
+  <Project Path="PX86.NDSEmulator/PX86.NDSEmulator.csproj" Id="90185dde-84fc-4532-afbb-bc9ef711c85a" />
+  <Project Path="PX86.NESEmulator/PX86.NESEmulator.csproj" Id="4537ab9b-910a-4e15-827e-493f0514047b" />
+  <Project Path="PX86.PS1Emulator/PX86.PS1Emulator.csproj" Id="dcac948a-0821-4b3d-a870-1362a0134ccb" />
+  <Project Path="PX86.PS2Emulator/PX86.PS2Emulator.csproj" />
+  <Project Path="PX86.SNESEmulator/PX86.SNESEmulator.csproj" Id="8afd2078-7754-4297-905a-48c29e540e4b" />
+  <Project Path="PX86/PX86.csproj" />
+</Solution>

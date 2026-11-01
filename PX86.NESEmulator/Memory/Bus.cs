@@ -1,0 +1,137 @@
+using PX86.NESEmulator.HWController;
+
+namespace PX86.NESEmulator.Memory
+{
+    public sealed partial class Bus
+    {
+        public readonly RAM ram = new();
+        public readonly Cartridge cartridge;
+        public readonly PPU ppu;
+        public readonly APU apu;
+        public readonly Controller controllers;
+        public long Cycles;
+        public long DMAStallCycles;
+        private int oamDMAPage = -1;
+        internal byte openBus;
+
+        public Bus()
+        {
+            cartridge = new Cartridge(this);
+            ppu = new PPU(this);
+            apu = new APU(this);
+            controllers = new Controller();
+        }
+
+        public void Reset()
+        {
+            Array.Clear(ram.WRAM);
+            Array.Clear(ram.VRAM);
+            Array.Fill(ram.OAM, (byte)0xFF);
+            Array.Clear(ram.Palette);
+            Cycles = 0;
+            DMAStallCycles = 0;
+            oamDMAPage = -1;
+            openBus = 0;
+            cartridge.Reset();
+            controllers.Reset();
+            apu.Reset();
+            ppu.Reset();
+        }
+
+        // CPU accesses consume a cycle; unclocked bus accesses are used by DMA and hardware.
+        public byte Read_CPU(int address)
+        {
+            // Both DMA units halt only a CPU read. Consecutive writes (including
+            // an RMW of $4014) finish before the final page value is transferred.
+            if (oamDMAPage >= 0 || apu.DMARequestCycle >= 0 && Cycles + 1 >= apu.DMARequestCycle)
+            {
+                int oamIndex = 0;
+                int page = oamDMAPage;
+                oamDMAPage = -1;
+                byte oamData = 0;
+                bool oamHasData = false;
+                int dmcPhase = 0;
+                bool halt = true;
+                while (halt || page >= 0 || dmcPhase != 0 ||
+                    apu.DMARequestCycle >= 0 && Cycles + 1 >= apu.DMARequestCycle)
+                {
+                    bool get = ((Cycles + 1) & 1) == 0;
+                    bool dmcStarting = dmcPhase == 0 && apu.DMARequestCycle >= 0 &&
+                        Cycles + 1 >= apu.DMARequestCycle;
+                    bool dmcGet = dmcPhase == 2 && get;
+                    Advance(1);
+                    DMAStallCycles++;
+
+                    if (halt)
+                        Read(address);
+                    else if (dmcGet)
+                        apu.CompleteDMA(Read(apu.DMAAddress));
+                    else if (page >= 0 && get && !oamHasData)
+                    {
+                        oamData = Read((page << 8) | oamIndex);
+                        oamHasData = true;
+                    }
+                    else if (page >= 0 && !get && oamHasData)
+                    {
+                        ppu.OAMDMA(oamData);
+                        oamHasData = false;
+                        if (++oamIndex == 256) page = -1;
+                    }
+                    else if (address is < 0x4000 or > 0x401F)
+                        Read(address);
+
+                    if (dmcGet) dmcPhase = 0;
+                    else if (dmcStarting) dmcPhase = 1;
+                    else if (dmcPhase == 1) dmcPhase = 2;
+                    halt = false;
+                }
+            }
+            Advance(1);
+            return Read(address);
+        }
+
+        public void Write_CPU(int address, byte value)
+        {
+            Advance(1);
+            Write(address, value);
+        }
+
+        public byte Read(int address)
+        {
+            address &= 0xFFFF;
+            if (address < 0x2000) return openBus = ram.WRAM[address & 0x7FF];
+            if (address < 0x4000) return openBus = ppu.ReadRegister(address);
+            if (address == 0x4015) return openBus = apu.ReadStatus();
+            if (address == 0x4016 || address == 0x4017) return openBus = controllers.Read(address & 1);
+            if (address >= 0x4020) return openBus = cartridge.ReadCPU(address);
+            return openBus;
+        }
+
+        public void Write(int address, byte value)
+        {
+            address &= 0xFFFF;
+            openBus = value;
+            if (address < 0x2000) ram.WRAM[address & 0x7FF] = value;
+            else if (address < 0x4000) ppu.WriteRegister(address, value);
+            else if (address == 0x4014)
+            {
+                oamDMAPage = value;
+            }
+            else if (address == 0x4016) controllers.Write(value);
+            else if (address is >= 0x4000 and <= 0x4017) apu.Write(address, value);
+            else if (address >= 0x4020) cartridge.WriteCPU(address, value);
+        }
+
+        public void Advance(int cycles)
+        {
+            for (int i = 0; i < cycles; i++)
+            {
+                Cycles++;
+                apu.Tick();
+                ppu.Tick();
+                ppu.Tick();
+                ppu.Tick();
+            }
+        }
+    }
+}

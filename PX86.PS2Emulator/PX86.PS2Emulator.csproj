@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <RootNamespace>PX86.PS2Emulator</RootNamespace>
+    <AssemblyName>PX86.PS2Emulator</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Differential tools under ../tools build against this assembly's internals. -->
+    <InternalsVisibleTo Include="GifPath1Diff" />
+    <InternalsVisibleTo Include="Vif1WalkDiff" />
+    <InternalsVisibleTo Include="Vu1V2Diff" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PX86/PX86.csproj" />
+    <EmbeddedResource Include="BootLoader/ELFSerialDatabase.json" />
+  </ItemGroup>
+  <Target Name="DeployConsoleBackend" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

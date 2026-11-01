@@ -1,0 +1,397 @@
+using PX86.PINE;
+using System.IO;
+using System.Diagnostics;
+using PX86.GBCEmulator.Memory;
+using PX86.GBCEmulator.HWController;
+using MainCPU = PX86.GBCEmulator.CPU.CPU;
+
+namespace PX86.GBCEmulator
+{
+    public unsafe sealed partial class Program : IConsoleBackend
+    {
+        public IPINE PINE { get; } = new Debugger.PINE();
+
+        public const int cpuCycleLimit = 128;
+
+        private readonly GraphicsSystem gs;
+        private Bus bus = null!;
+        private MainCPU cpu = null!;
+        private PPUVulkan renderer = null!;
+        private bool paused;
+        private volatile bool limit;
+
+        public SidePanel SidePanel = null!;
+        SidePanel IConsoleBackend.SidePanel => SidePanel;
+        public string ErrorMessageString = string.Empty;
+        private string loadedGameFile = string.Empty;
+
+        public Program(GraphicsSystem graphics)
+        {
+            gs = graphics;
+        }
+
+        public void SetFpsLimit(bool enabled) => limit = enabled;
+
+        public void ApplyLiveSettings(bool fpsLimit)
+        {
+            limit = fpsLimit;
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy Color"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "GameBoy Color"));
+            bus.controllers.keyboard.LoadBindings();
+            GameConsole.Audio.SetConsoleVolume("GameBoy Color");
+        }
+
+        public string ReadError() => ErrorMessageString;
+
+        public void Init()
+        {
+            Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "GameBoy Color", "SaveStates"));
+            Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "GameBoy Color", "RomData"));
+
+            if (bus != null)
+                return;
+
+            ErrorMessageString = string.Empty;
+            bus = new Bus(true);
+            cpu = new MainCPU(bus);
+            cpu.Init();
+
+            SidePanel = new SidePanel("Game Boy Color Panel", "GBC");
+            SidePanel.AddStateButton("Playback", [
+                new SidePanel.ButtonState("Resources/SidePanel/Play.png", "Play / Resume", () => CrossThreadCMD.SendUI("resume")),
+                new SidePanel.ButtonState("Resources/SidePanel/Pause.png", "Pause", () => CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause))
+            ], 0, 0, SidePanel.Alignment.Top);
+
+            SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                {
+                    Stop();
+                    CrossThreadCMD.SendUI("stop");
+                }
+                else
+                {
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
+                }
+            });
+
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.SetSaveStateConsole("GameBoy Color");
+            SidePanel.AddConsoleButtons("GameBoy Color");
+
+            bus.apu.Output = GameConsole.Audio.Push;
+            renderer = new PPUVulkan(gs, bus.ppu);
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy Color"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "GameBoy Color"));
+            if (renderer.Init() < 0)
+            {
+                string context = renderer.ErrorContext;
+                ErrorMessageString = "GBC Vulkan initialization failed: " +
+                    (string.IsNullOrWhiteSpace(context) ? "Renderer initialization returned an error without details." : context);
+                renderer.Dispose();
+                renderer = null!;
+            }
+        }
+
+        public bool LoadGame(string romFile)
+        {
+            if (bus == null)
+            {
+                ErrorMessageString = "GBC backend is not initialized.";
+                return false;
+            }
+
+            if (bus.cartridge.Load(romFile) < 0)
+            {
+                ErrorMessageString = bus.cartridge.Error;
+                return false;
+            }
+
+            // Do not erase a renderer initialization error when the ROM loads successfully.
+            if (renderer != null)
+                ErrorMessageString = string.Empty;
+
+            paused = false;
+            bus.ColorHardware = true;
+            loadedGameFile = romFile;
+            return true;
+        }
+
+        public bool LoadFile(string exeFile) => LoadGame(exeFile);
+
+        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => SaveStates.SaveState.GetSlots(gameFile);
+        public int GetSelectedSaveStateSlot(string gameFile) => SaveStates.SaveState.GetSelectedSlot(gameFile);
+        public bool SelectSaveStateSlot(string gameFile, int slot) => SaveStates.SaveState.SetSelectedSlot(gameFile, slot);
+
+        public bool PrepareState(int slot)
+        {
+            string statePath = SaveStates.SaveState.GetSlotPath(loadedGameFile, slot);
+            if (statePath.Length == 0)
+            {
+                ErrorMessageString = "GameBoy Color save-state slot is missing: " + slot;
+                return false;
+            }
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.LoadState, statePath))
+            {
+                ErrorMessageString = "GameBoy Color save-state load command is pending.";
+                return false;
+            }
+            ErrorMessageString = string.Empty;
+            return true;
+        }
+
+        public int Start()
+        {
+            if (bus == null || cpu == null)
+            {
+                ErrorMessageString = "GBC hardware is not initialized. The console Init() step did not complete.";
+                return -2;
+            }
+
+            if (renderer == null)
+            {
+                if (string.IsNullOrWhiteSpace(ErrorMessageString))
+                    ErrorMessageString = "GBC Vulkan renderer is unavailable because initialization failed.";
+                return -2;
+            }
+
+            if (renderer.Result < 0)
+            {
+                ErrorMessageString = "GBC Vulkan renderer failed: " +
+                    (string.IsNullOrWhiteSpace(renderer.ErrorContext) ? "No renderer error details were provided." : renderer.ErrorContext);
+                return -2;
+            }
+
+            ErrorMessageString = string.Empty;
+            if (bus.cartridge.ROMSize == 0)
+            {
+                ErrorMessageString = "No Game Boy cartridge is loaded.";
+                return -2;
+            }
+            if (!paused)
+            {
+                bus.Reset(false);
+                cpu.Reset(false);
+                renderer.Reset();
+            }
+
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy Color"));
+            renderer.SetOutputSize(Settings.GetString("output_size", "GameBoy Color"));
+            if (renderer.Activate() < 0)
+            {
+                ErrorMessageString = "GBC Vulkan presentation failed: " + renderer.ErrorContext;
+                return -2;
+            }
+
+            paused = false;
+            bus.controllers.keyboard.LoadBindings();
+            gs.LinkResize(renderer.Resize);
+            gs.LinkInput(bus.controllers.keyboard.KeyDown, bus.controllers.keyboard.KeyUp, bus.controllers.keyboard.InputLost, null);
+
+            if (GameConsole.Audio.Init(32768) < 0)
+            {
+                ErrorMessageString = "PX86 audio initialization failed.";
+                gs.ClearConsoleCallbacks();
+                renderer.Stop();
+                return -2;
+            }
+
+            GameConsole.Audio.Clear();
+            bus.apu.Volume = 100;
+            GameConsole.Audio.SetConsoleVolume("GameBoy Color");
+            SidePanel.SetButtonState("Volume", 0);
+
+            limit = Settings.GetString("fps_limiter_enabled", "GameBoy Color") != "0";
+            gs.SetCaptionPlaying("[GBC] " + bus.cartridge.Title);
+
+            return RunEmulator();
+        }
+
+        private int RunEmulator()
+        {
+            bool wasLimited = limit;
+            long origin = Stopwatch.GetTimestamp();
+            long startCycles = bus.BaseCycles;
+            ulong frames = bus.ppu.Frames;
+
+            string commandFile;
+            long result;
+            long target;
+            while (true)
+            {
+                switch (CrossThreadCMD.GameCMD)
+                {
+                    case (int)CrossThreadCMD.CMD.MemoryDump:
+                    {
+                        commandFile = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        try
+                        {
+                            System.IO.File.WriteAllBytes(commandFile, bus.ram.WRAM);
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), bus.ram.VRAM);
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), bus.ram.OAM);
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".HRAM.bin"), bus.ram.HRAM);
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), bus.ram.Palette);
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC memory dump saved: " + commandFile + " (and component files).");
+                        }
+                        catch (System.IO.IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC memory dump failed: " + ex.Message + " (" + commandFile + ")"); }
+                        catch (UnauthorizedAccessException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC memory dump access denied: " + ex.Message + " (" + commandFile + ")"); }
+                        continue;
+                    }
+                    case (int)CrossThreadCMD.CMD.SaveState:
+                    {
+                        commandFile = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveStates.SaveState.Save(commandFile, cpu, bus))
+                        {
+                            SidePanel.SaveStateComplete();
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC state saved: " + commandFile);
+                        }
+                        else ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC state save failed: " + commandFile);
+                        origin = Stopwatch.GetTimestamp();
+                        startCycles = bus.BaseCycles;
+                        frames = bus.ppu.Frames;
+                        continue;
+                    }
+                    case (int)CrossThreadCMD.CMD.LoadState:
+                    {
+                        commandFile = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveStates.SaveState.Load(commandFile, cpu, bus))
+                        {
+                            renderer.Reset();
+                            GameConsole.Audio.Clear();
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC state loaded: " + commandFile);
+                        }
+                        else ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC state load failed: " + commandFile);
+                        origin = Stopwatch.GetTimestamp();
+                        startCycles = bus.BaseCycles;
+                        frames = bus.ppu.Frames;
+                        continue;
+                    }
+                    case (int)CrossThreadCMD.CMD.Pause:
+                    {
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        paused = true;
+                        GameConsole.Audio.Clear();
+                        Save();
+                        return 0;
+                    }
+                    case (int)CrossThreadCMD.CMD.Stop:
+                    {
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop();
+                        CrossThreadCMD.SendUI("stop");
+                        return 0;
+                    }
+                    case (int)CrossThreadCMD.CMD.Exit:
+                    {
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Save();
+                        return 0;
+                    }
+                    case (int)CrossThreadCMD.CMD.None:
+                        break;
+                    default:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        break;
+                }
+
+                result = cpu.RunX(cpuCycleLimit);
+                if (result < 0) return -2;
+
+                if (renderer.Result < 0)
+                {
+                    ErrorMessageString = "GBC Vulkan renderer failed during execution: " +
+                        (string.IsNullOrWhiteSpace(renderer.ErrorContext) ? "No renderer error details were provided." : renderer.ErrorContext);
+                    return -2;
+                }
+
+                if (frames == bus.ppu.Frames)
+                    continue;
+
+                frames = bus.ppu.Frames;
+                if (!limit)
+                {
+                    wasLimited = false;
+                    continue;
+                }
+                if (!wasLimited)
+                {
+                    origin = Stopwatch.GetTimestamp();
+                    startCycles = bus.BaseCycles;
+                    wasLimited = true;
+                }
+
+                target = origin + (bus.BaseCycles - startCycles) * Stopwatch.Frequency / 4194304;
+                while (Stopwatch.GetTimestamp() < target)
+                    Thread.SpinWait(16);
+
+                if (Stopwatch.GetTimestamp() - target > Stopwatch.Frequency / 10)
+                {
+                    origin = Stopwatch.GetTimestamp();
+                    startCycles = bus.BaseCycles;
+                }
+            }
+        }
+
+        private void Save()
+        {
+            if (bus == null)
+                return;
+
+            try
+            {
+                bus.cartridge.Flush();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ErrorMessageString = "GBC save failed: " + ex.Message;
+            }
+        }
+
+        public void Stop()
+        {
+            Save();
+            GameConsole.Audio.Stop();
+            gs.ClearConsoleCallbacks();
+            renderer?.Stop();
+            bus?.Reset();
+            paused = false;
+            gs.SetCaptionPlaying(string.Empty);
+            gs.SetCaptionRates(string.Empty);
+        }
+
+        public void TearDown()
+        {
+            if (bus == null)
+                return;
+
+            Save();
+            gs.ClearConsoleCallbacks();
+            renderer?.Dispose();
+            cpu.Dispose();
+            bus.Dispose();
+
+            renderer = null!;
+            cpu = null!;
+            bus = null!;
+        }
+    }
+
+    public sealed class ConsoleRegistration : IConsoleRegistration
+    {
+        public void Register(GraphicsSystem graphics, UserInterface ui)
+        {
+            GameConsole.RegisterBackend(Consoles.GameBoyColor, new Program(graphics));
+            ui.RegisterConsole(Consoles.GameBoyColor, "GameBoy Color", "Console-11.png", new PX86.Menus.ConsoleSettings.GameBoyColor(),
+            [
+                new ConsoleMenuAction("Play", "play_rom", 4),
+                new ConsoleMenuAction("────────", ""),
+                new ConsoleMenuAction("Quick Play", "quick_play", 4)
+            ], "Console-Default-GameBoy.png");
+        }
+    }
+}
+
+
