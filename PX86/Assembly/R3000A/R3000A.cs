@@ -19,6 +19,9 @@ namespace PX86
             [FieldOffset(6)] public bool isBlockHead;
             [FieldOffset(7)] public bool isBlockJit;
             [FieldOffset(8)] public bool isPolling;
+            [FieldOffset(9)] public byte breakPointOpType;
+            [FieldOffset(10)] public byte breakPointFlags;
+            [FieldOffset(11)] public byte breakPointResume;
             [FieldOffset(12)] public int pollStart;
 
             [FieldOffset(16)] public int* blockOwners;

@@ -3,6 +3,10 @@ using PX86.SNESEmulator.Memory;
 
 namespace PX86.SNESEmulator.HWController
 {
+    // SNES S-DSP Gaussian interpolation coefficients.
+    // Reference: Shay Green's snes_spc implementation.
+    // Coefficients reproduce the original S-DSP hardware behavior.
+
     // SPC700 DSP: BRR decode, eight voices, envelopes, pitch/noise modulation and echo.
     // Register values belong to APUPorts. ARAM remains byte-backed and authoritative.
     public sealed partial class DSP

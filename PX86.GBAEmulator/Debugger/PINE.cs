@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Text;
 using PX86.PINE;
 
 namespace PX86.GBAEmulator.Debugger
@@ -12,29 +14,184 @@ namespace PX86.GBAEmulator.Debugger
         {
             switch (command)
             {
+                case Commands.MsgSetBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8][optional flags:u8].
+                    if (data.Length < 4 || data.Length > 6)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex = data.Length >= 5 ? data[4] : 0;
+                    byte flags = data.Length == 6 ? data[5] : (byte)0x09; // Pause + PINE callback.
+                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, flags);
+                    // Acceptance into the list only; CPU breakpoint handling is not wired.
+                    PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8].
+                    if (data.Length != 4 && data.Length != 5)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex = data.Length == 5 ? data[4] : 0;
+                    bool removed = Debugger.ClearBreakPoint(cpuIndex, address);
+                    PINECallback?.Invoke(command, removed ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearAllBreakpoints:
+                {
+                    // Legacy: no arguments clears every list. PX86: [cpu:u8] selects one.
+                    if (data.Length > 1)
+                        break;
+
+                    bool cleared;
+                    if (data.Length == 1)
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(data[0]);
+                    }
+                    else
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(0);
+                    }
+
+                    PINECallback?.Invoke(command, cleared ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgPause:
+                case Commands.MsgResume:
+                {
+                    if (data.Length != 0 || GameConsole.ActiveConsole is not Program)
+                        break;
+
+                    // These existing mailboxes acknowledge acceptance, not completion.
+                    bool queued = command == Commands.MsgPause
+                        ? CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause)
+                        : CrossThreadCMD.SendUI("resume");
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgLoadState:
+                {
+                    if (data.Length != 1 || GameConsole.ActiveConsole is not Program backend)
+                        break;
+
+                    bool queued = backend.PrepareState(data[0]);
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgSaveStateFile:
+                case Commands.MsgLoadStateFile:
+                {
+                    if (data.Length < 3 || GameConsole.ActiveConsole is not Program)
+                        break;
+
+                    // CodeDesigner sends [UTF-8 byte count:u16 LE][path bytes].
+                    ushort length = BinaryPrimitives.ReadUInt16LittleEndian(data);
+                    if (length == 0 || length > 512 || data.Length != length + 2)
+                        break;
+
+                    string path;
+                    try
+                    {
+                        path = new UTF8Encoding(false, true).GetString(data, 2, length);
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        break;
+                    }
+                    if (string.IsNullOrWhiteSpace(path) || path.IndexOf('\0') >= 0)
+                        break;
+
+                    bool queued = CrossThreadCMD.SendGame(
+                        command == Commands.MsgSaveStateFile ? CrossThreadCMD.CMD.SaveState : CrossThreadCMD.CMD.LoadState,
+                        path);
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgVersion:
+                {
+                    if (data.Length != 0)
+                        break;
+
+                    string version = "PX86 " + typeof(GameConsole).Assembly.GetName().Version;
+                    byte[] text = Encoding.UTF8.GetBytes(version);
+                    byte[] response = new byte[4 + text.Length + 1];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)(text.Length + 1));
+                    text.CopyTo(response, 4);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgSetAudioMuted:
+                {
+                    if (data.Length != 1 || data[0] > 1)
+                        break;
+
+                    GameConsole.Audio.Muted = data[0] != 0;
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    return;
+                }
+                case Commands.MsgGetAudioState:
+                {
+                    if (data.Length != 0)
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    return;
+                }
+                case Commands.MsgSetLimiterMode:
+                {
+                    // CodeDesigner: 0 = normal limiting, 3 = unlimited.
+                    if (data.Length != 1 || (data[0] != 0 && data[0] != 3) ||
+                        GameConsole.ActiveConsole is not Program backend)
+                        break;
+
+                    backend.SetFpsLimit(data[0] == 0);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, []);
+                    return;
+                }
                 case Commands.MsgRead8:
                 case Commands.MsgRead16:
                 case Commands.MsgRead32:
                 case Commands.MsgRead64:
+                {
+                    if (data.Length != 4)
+                        break;
+
+                    byte length = (byte)(1 << (command - Commands.MsgRead8));
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    byte[] response = Debugger.Read(address, length);
+                    if (response.Length != length)
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
                 case Commands.MsgWrite8:
                 case Commands.MsgWrite16:
                 case Commands.MsgWrite32:
                 case Commands.MsgWrite64:
-                case Commands.MsgVersion:
+                {
+                    byte length = (byte)(1 << (command - Commands.MsgWrite8));
+                    if (data.Length != 4 + length)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    if (!Debugger.Write(address, data.AsSpan(4).ToArray(), length))
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, []);
+                    return;
+                }
                 case Commands.MsgSaveState:
-                case Commands.MsgLoadState:
                 case Commands.MsgTitle:
                 case Commands.MsgID:
                 case Commands.MsgUUID:
                 case Commands.MsgGameVersion:
                 case Commands.MsgStatus:
                 case Commands.MsgGetProgramCounter:
-                case Commands.MsgPause:
-                case Commands.MsgResume:
                 case Commands.MsgStep:
-                case Commands.MsgSetBreakpoint:
-                case Commands.MsgClearBreakpoint:
-                case Commands.MsgClearAllBreakpoints:
                 case Commands.MsgGetRegisters:
                 case Commands.MsgGetRegister:
                 case Commands.MsgSetRegister:
@@ -46,12 +203,9 @@ namespace PX86.GBAEmulator.Debugger
                 case Commands.MsgStepOver:
                 case Commands.MsgStepOut:
                 case Commands.MsgGetSymbol:
-                case Commands.MsgSaveStateFile:
-                case Commands.MsgLoadStateFile:
                 case Commands.MsgReset:
                 case Commands.MsgFrameAdvance:
                 case Commands.MsgGetFPS:
-                case Commands.MsgSetLimiterMode:
                 case Commands.MsgListBreakpoints:
                 case Commands.MsgDisassemble:
                 case Commands.MsgListFunctions:
@@ -79,9 +233,7 @@ namespace PX86.GBAEmulator.Debugger
                 case Commands.MsgGSStreamGetPort:
                 case Commands.MsgGSStreamGetStatus:
                 case Commands.MsgGSStreamPing:
-                case Commands.MsgSetAudioMuted:
-                case Commands.MsgGetAudioState:
-                    // Not implemented; retain the opcode for future debugger dispatch.
+                    // Requires console state/owner-thread hooks; see Debugger.cs TODOs.
                     break;
                 default:
                     break;

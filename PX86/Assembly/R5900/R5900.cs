@@ -69,9 +69,6 @@ namespace PX86
             [FieldOffset(70)] public byte breakPointFlags;
             [FieldOffset(71)] public byte breakPointResume;
 
-            [FieldOffset(70)] public byte breakPointOp;
-            [FieldOffset(71)] public byte breakPointRes;
-
             [FieldOffset(72)] public IntPtr x86DelegatePtr;
         }
         public struct AssemblyStruct

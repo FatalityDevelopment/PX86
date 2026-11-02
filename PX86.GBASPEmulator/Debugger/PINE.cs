@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Text;
 using PX86.PINE;
 
 namespace PX86.GBASPEmulator.Debugger
@@ -12,6 +14,81 @@ namespace PX86.GBASPEmulator.Debugger
         {
             switch (command)
             {
+                case Commands.MsgSetBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8][optional flags:u8].
+                    if (data.Length < 4 || data.Length > 6)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex = data.Length >= 5 ? data[4] : 0;
+                    byte flags = data.Length == 6 ? data[5] : (byte)0x09; // Pause + PINE callback.
+                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, flags);
+                    // Acceptance into the list only; CPU breakpoint handling is not wired.
+                    PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8].
+                    if (data.Length != 4 && data.Length != 5)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex = data.Length == 5 ? data[4] : 0;
+                    bool removed = Debugger.ClearBreakPoint(cpuIndex, address);
+                    PINECallback?.Invoke(command, removed ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearAllBreakpoints:
+                {
+                    // Legacy: no arguments clears every list. PX86: [cpu:u8] selects one.
+                    if (data.Length > 1)
+                        break;
+
+                    bool cleared;
+                    if (data.Length == 1)
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(data[0]);
+                    }
+                    else
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(0);
+                    }
+
+                    PINECallback?.Invoke(command, cleared ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgVersion:
+                {
+                    if (data.Length != 0)
+                        break;
+
+                    string version = "PX86 " + typeof(GameConsole).Assembly.GetName().Version;
+                    byte[] text = Encoding.UTF8.GetBytes(version);
+                    byte[] response = new byte[4 + text.Length + 1];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)(text.Length + 1));
+                    text.CopyTo(response, 4);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgSetAudioMuted:
+                {
+                    if (data.Length != 1 || data[0] > 1)
+                        break;
+
+                    GameConsole.Audio.Muted = data[0] != 0;
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    return;
+                }
+                case Commands.MsgGetAudioState:
+                {
+                    if (data.Length != 0)
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    return;
+                }
                 case Commands.MsgRead8:
                 case Commands.MsgRead16:
                 case Commands.MsgRead32:
@@ -20,7 +97,6 @@ namespace PX86.GBASPEmulator.Debugger
                 case Commands.MsgWrite16:
                 case Commands.MsgWrite32:
                 case Commands.MsgWrite64:
-                case Commands.MsgVersion:
                 case Commands.MsgSaveState:
                 case Commands.MsgLoadState:
                 case Commands.MsgTitle:
@@ -32,9 +108,6 @@ namespace PX86.GBASPEmulator.Debugger
                 case Commands.MsgPause:
                 case Commands.MsgResume:
                 case Commands.MsgStep:
-                case Commands.MsgSetBreakpoint:
-                case Commands.MsgClearBreakpoint:
-                case Commands.MsgClearAllBreakpoints:
                 case Commands.MsgGetRegisters:
                 case Commands.MsgGetRegister:
                 case Commands.MsgSetRegister:
@@ -79,9 +152,7 @@ namespace PX86.GBASPEmulator.Debugger
                 case Commands.MsgGSStreamGetPort:
                 case Commands.MsgGSStreamGetStatus:
                 case Commands.MsgGSStreamPing:
-                case Commands.MsgSetAudioMuted:
-                case Commands.MsgGetAudioState:
-                    // Not implemented; retain the opcode for future debugger dispatch.
+                    // Requires console state/owner-thread hooks; see Debugger.cs TODOs.
                     break;
                 default:
                     break;

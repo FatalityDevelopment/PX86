@@ -1,4 +1,4 @@
-using PX86;
+﻿using PX86;
 using PX86.PS2Emulator.Memory;
 using System;
 using System.Collections.Generic;
@@ -339,7 +339,7 @@ namespace PX86.PS2Emulator.IOP
             uint dst = GPr[5].u32;
             int size = GPr[6].s32;
 
-           //ConsoleOutput.PrintLine(ConsoleColor.Green, $"[IOMAN] Read dst=0x{dst:X8} size={size} fd={fd}");
+            //ConsoleOutput.PrintLine(ConsoleColor.Green, $"[IOMAN] Read dst=0x{dst:X8} size={size} fd={fd}");
 
             if (!_iomanFiles.TryGetValue(fd, out var file))
                 return 0;
@@ -720,7 +720,7 @@ namespace PX86.PS2Emulator.IOP
         // LMB Hack
         public int LMBHack_Install(uint lmbEE_Ptr)
         {
-            uint[] lmbHackModule = {0x10000007, 0x00000000, 0x41E00000, 0x00000000, 0x00000000, 0x68626D6C, 0x006B6361, 0x00000000, 0x08006CCC, 0x24000000, 0x08006CCC, 0x24000001, 0x08006CCC, 0x24000002, 0x08006CCC, 0x24000003, 0x1000FFFF };
+            uint[] lmbHackModule = { 0x10000007, 0x00000000, 0x41E00000, 0x00000000, 0x00000000, 0x68626D6C, 0x006B6361, 0x00000000, 0x08006CCC, 0x24000000, 0x08006CCC, 0x24000001, 0x08006CCC, 0x24000002, 0x08006CCC, 0x24000003, 0x1000FFFF };
 
             uint ptr = lmbEE_Ptr >> 2;
 
@@ -761,7 +761,7 @@ namespace PX86.PS2Emulator.IOP
         {
             uint modLoadPtr = FindModule("Moldule_File_loader");
             if (modLoadPtr == 0) return 0;
-            
+
             uint modLoadEntry = RAM.IOP[(modLoadPtr + 0x18) >> 2];
 
             int hi = (short)RAM.IOP[(modLoadEntry + 0x04) >> 2];

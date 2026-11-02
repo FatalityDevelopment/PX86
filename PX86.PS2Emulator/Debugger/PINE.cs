@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Text;
 using PX86.PS2Emulator.GS;
 using PX86.PS2Emulator.HWController;
+using PX86.PS2Emulator.HWController.SIO2;
 using PX86.PS2Emulator.Memory;
 using PX86.PINE;
 
@@ -17,30 +18,162 @@ namespace PX86.PS2Emulator.Debugger
         {
             switch (command)
             {
+                case Commands.MsgSetBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8][optional flags:u8].
+                    if (data.Length < 4 || data.Length > 6)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex;
+                    if (data.Length >= 5)
+                    {
+                        cpuIndex = data[4];
+                    }
+                    else
+                    {
+                        uint physicalAddress = address >= 0x80000000u && address < 0xC0000000u
+                            ? address & 0x1FFFFFFFu : address;
+                        cpuIndex = physicalAddress >= 0x1C000000u && physicalAddress - 0x1C000000u < RAM.SIZE_IOP
+                            ? 1 : 0;
+                    }
+                    byte flags = data.Length == 6 ? data[5] : (byte)0x09; // Pause + PINE callback.
+                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, flags);
+                    // Forwarded to the selected CPU's breakpoint setter.
+                    PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearBreakpoint:
+                {
+                    // [address:u32 LE][optional cpu:u8].
+                    if (data.Length != 4 && data.Length != 5)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    int cpuIndex;
+                    if (data.Length == 5)
+                    {
+                        cpuIndex = data[4];
+                    }
+                    else
+                    {
+                        uint physicalAddress = address >= 0x80000000u && address < 0xC0000000u
+                            ? address & 0x1FFFFFFFu : address;
+                        cpuIndex = physicalAddress >= 0x1C000000u && physicalAddress - 0x1C000000u < RAM.SIZE_IOP
+                            ? 1 : 0;
+                    }
+                    bool removed = Debugger.ClearBreakPoint(cpuIndex, address);
+                    PINECallback?.Invoke(command, removed ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgClearAllBreakpoints:
+                {
+                    // Legacy: no arguments clears every list. PX86: [cpu:u8] selects one.
+                    if (data.Length > 1)
+                        break;
+
+                    bool cleared;
+                    if (data.Length == 1)
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(data[0]);
+                    }
+                    else
+                    {
+                        cleared = Debugger.ClearAllBreakPoints(0);
+                        cleared &= Debugger.ClearAllBreakPoints(1);
+                    }
+
+                    PINECallback?.Invoke(command, cleared ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgPause:
+                case Commands.MsgResume:
+                {
+                    if (data.Length != 0 || GameConsole.ActiveConsole is not Program)
+                        break;
+
+                    // These existing mailboxes acknowledge acceptance, not completion.
+                    bool queued = command == Commands.MsgPause
+                        ? CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause)
+                        : CrossThreadCMD.SendUI("resume");
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgSaveStateFile:
+                case Commands.MsgLoadStateFile:
+                {
+                    if (data.Length < 3 || GameConsole.ActiveConsole is not Program)
+                        break;
+
+                    // CodeDesigner sends [UTF-8 byte count:u16 LE][path bytes].
+                    ushort length = BinaryPrimitives.ReadUInt16LittleEndian(data);
+                    if (length == 0 || length > 512 || data.Length != length + 2)
+                        break;
+
+                    string path;
+                    try
+                    {
+                        path = new UTF8Encoding(false, true).GetString(data, 2, length);
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        break;
+                    }
+                    if (string.IsNullOrWhiteSpace(path) || path.IndexOf('\0') >= 0)
+                        break;
+
+                    bool queued = CrossThreadCMD.SendGame(
+                        command == Commands.MsgSaveStateFile ? CrossThreadCMD.CMD.SaveState : CrossThreadCMD.CMD.LoadState,
+                        path);
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgVersion:
+                {
+                    if (data.Length != 0)
+                        break;
+
+                    string version = "PX86 " + typeof(GameConsole).Assembly.GetName().Version;
+                    byte[] text = Encoding.UTF8.GetBytes(version);
+                    byte[] response = new byte[4 + text.Length + 1];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)(text.Length + 1));
+                    text.CopyTo(response, 4);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
                 case Commands.MsgRead8:
-                    ReadMemory(command, data, 1);
-                    return;
                 case Commands.MsgRead16:
-                    ReadMemory(command, data, 2);
-                    return;
                 case Commands.MsgRead32:
-                    ReadMemory(command, data, 4);
-                    return;
                 case Commands.MsgRead64:
-                    ReadMemory(command, data, 8);
+                {
+                    if (data.Length != 4)
+                        break;
+
+                    byte length = (byte)(1 << (command - Commands.MsgRead8));
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    byte[] response = Debugger.Read(address, length);
+                    if (response.Length != length)
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
                     return;
+                }
                 case Commands.MsgWrite8:
-                    WriteMemory(command, data, 1);
-                    return;
                 case Commands.MsgWrite16:
-                    WriteMemory(command, data, 2);
-                    return;
                 case Commands.MsgWrite32:
-                    WriteMemory(command, data, 4);
-                    return;
                 case Commands.MsgWrite64:
-                    WriteMemory(command, data, 8);
+                {
+                    byte length = (byte)(1 << (command - Commands.MsgWrite8));
+                    if (data.Length != 4 + length)
+                        break;
+
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    if (!Debugger.Write(address, data.AsSpan(4).ToArray(), length))
+                        break;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, []);
                     return;
+                }
                 case Commands.MsgTitle:
                 {
                     if (data.Length != 0)
@@ -67,12 +200,12 @@ namespace PX86.PS2Emulator.Debugger
                 }
                 case Commands.MsgSetLimiterMode:
                 {
-                    // CodeDesigner: 0 = limiter on, 3 = limiter off.
-                    // PX86 only supports the FPS limiter toggle.
-                    if (data.Length != 1 || (data[0] != 0 && data[0] != 3))
+                    // CodeDesigner: 0 = normal limiting, 3 = unlimited.
+                    if (data.Length != 1 || (data[0] != 0 && data[0] != 3) ||
+                        GameConsole.ActiveConsole is not Program backend)
                         break;
 
-                    GameConsole.ActiveConsole.SetFpsLimit(data[0] == 0);
+                    backend.SetFpsLimit(data[0] == 0);
                     PINECallback?.Invoke(command, Commands.IPC_OK, []);
                     return;
                 }
@@ -130,6 +263,42 @@ namespace PX86.PS2Emulator.Debugger
                     PINECallback?.Invoke(command, Commands.IPC_OK, response);
                     return;
                 }
+                case Commands.MsgPadGetState:
+                {
+                    if (data.Length != 1 || data[0] >= 8 || Sio2.instance == null)
+                        break;
+
+                    int port = data[0] / 4;
+                    int slot = data[0] % 4;
+                    if (!Sio2.instance.controllers[port, slot].Inserted)
+                        break;
+
+                    PadSnapshot state = KeyboardPad.GetSnapshot();
+                    byte[] response = new byte[24];
+                    // CodeDesigner's raw button mask uses the opposite byte order
+                    // to the serial pad response. Both masks are active-low.
+                    uint buttons = 0xFFFF0000u | (uint)(state.ButtonBits >> 8) |
+                        ((uint)(state.ButtonBits & 0xFF) << 8);
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, buttons);
+                    response[4] = state.LeftX;
+                    response[5] = state.LeftY;
+                    response[6] = state.RightX;
+                    response[7] = state.RightY;
+
+                    ReadOnlySpan<PadButton> pressureOrder =
+                    [
+                        PadButton.Up, PadButton.Right, PadButton.Down, PadButton.Left,
+                        PadButton.Triangle, PadButton.Circle, PadButton.Cross, PadButton.Square,
+                        PadButton.Select, PadButton.Start, PadButton.L1, PadButton.L2,
+                        PadButton.R1, PadButton.R2, PadButton.L3, PadButton.R3
+                    ];
+                    for (int i = 0; i < pressureOrder.Length; i++)
+                        response[8 + i] = (state.ButtonBits & (ushort)pressureOrder[i]) == 0
+                            ? (byte)255 : (byte)0;
+
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
                 case Commands.MsgPadGetType:
                 {
                     if (data.Length != 1 || data[0] >= 8 || Sio2.instance == null)
@@ -147,8 +316,7 @@ namespace PX86.PS2Emulator.Debugger
                         break;
 
                     GameConsole.Audio.Muted = data[0] != 0;
-                    PINECallback?.Invoke(command, Commands.IPC_OK,
-                        [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
                     return;
                 }
                 case Commands.MsgGetAudioState:
@@ -156,22 +324,19 @@ namespace PX86.PS2Emulator.Debugger
                     if (data.Length != 0)
                         break;
 
-                    PINECallback?.Invoke(command, Commands.IPC_OK,
-                        [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
                     return;
                 }
-                case Commands.MsgPause:
-                case Commands.MsgResume:
                 case Commands.MsgStep:
-                    // Execution control must complete at the emulation-thread boundary.
+                    // Stepping requires an execution-boundary hook.
                     break;
-                case Commands.MsgPadGetState:
                 case Commands.MsgPadSetButton:
                 case Commands.MsgPadSetAnalog:
                 case Commands.MsgPadSetState:
-                    // Controller injection must use the controller's persistent input state.
+                    // KeyboardPad.SetKey cannot express raw analog/pressure values,
+                    // independent pad slots, or an atomic replacement of pad state.
+                    // These need a controller-owned input setter, not key emulation.
                     break;
-                case Commands.MsgVersion:
                 case Commands.MsgSaveState:
                 case Commands.MsgLoadState:
                 case Commands.MsgID:
@@ -179,9 +344,6 @@ namespace PX86.PS2Emulator.Debugger
                 case Commands.MsgGameVersion:
                 case Commands.MsgStatus:
                 case Commands.MsgGetProgramCounter:
-                case Commands.MsgSetBreakpoint:
-                case Commands.MsgClearBreakpoint:
-                case Commands.MsgClearAllBreakpoints:
                 case Commands.MsgGetRegisters:
                 case Commands.MsgGetRegister:
                 case Commands.MsgSetRegister:
@@ -193,8 +355,6 @@ namespace PX86.PS2Emulator.Debugger
                 case Commands.MsgStepOver:
                 case Commands.MsgStepOut:
                 case Commands.MsgGetSymbol:
-                case Commands.MsgSaveStateFile:
-                case Commands.MsgLoadStateFile:
                 case Commands.MsgReset:
                 case Commands.MsgFrameAdvance:
                 case Commands.MsgListBreakpoints:
@@ -227,31 +387,5 @@ namespace PX86.PS2Emulator.Debugger
             PINECallback?.Invoke(command, Commands.IPC_FAIL, []);
         }
 
-        private void ReadMemory(byte command, byte[] data, byte length)
-        {
-            if (data.Length != 4)
-            {
-                PINECallback?.Invoke(command, Commands.IPC_FAIL, []);
-                return;
-            }
-
-            uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
-            byte[] result = Debugger.Read(address, length);
-            bool success = result.Length == length;
-            PINECallback?.Invoke(command, success ? Commands.IPC_OK : Commands.IPC_FAIL, success ? result : []);
-        }
-
-        private void WriteMemory(byte command, byte[] data, byte length)
-        {
-            if (data.Length != 4 + length)
-            {
-                PINECallback?.Invoke(command, Commands.IPC_FAIL, []);
-                return;
-            }
-
-            uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
-            bool success = Debugger.Write(address, data.AsSpan(4).ToArray(), length);
-            PINECallback?.Invoke(command, success ? Commands.IPC_OK : Commands.IPC_FAIL, []);
-        }
     }
 }

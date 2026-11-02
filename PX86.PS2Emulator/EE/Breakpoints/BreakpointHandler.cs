@@ -214,7 +214,10 @@ namespace PX86.PS2Emulator.EE
             ic.canJIT = false;
             InvalidateCache(index, backing);
 
-            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Set: {address:X8} Cache: {cacheName}");
+            if (breakType != 0)
+                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Set: {address:X8} Cache: {cacheName}");
+            else
+                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Cleared: {address:X8}");
         }
 
         public byte SetBreakpointFlag(byte flags, BPFlags flag, bool enabled = true)

@@ -40,8 +40,10 @@ namespace PX86.PS2Emulator.IOP
         }
         public const int NoError = 0;
         public const int UnknownInstruction = -1;
-        public const int EXC_KPrintF = -2;
-        public const int InvalidExecutionMemory = -3;
+        public const int EXC_KPrintF = -92;
+        public const int InvalidExecutionMemory = -93;
+        public const int BreakPointOperation = -94;
+        public const int UnknownBreakPointOperation = -95;
         public const int CriticalError = -96;
         public const int MemoryNotLinked = -97;
         public const int User_Break = -98;

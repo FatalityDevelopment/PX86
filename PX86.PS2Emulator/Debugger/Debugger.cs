@@ -8,8 +8,10 @@ namespace PX86.PS2Emulator.Debugger
     // Hardware debugger operations. No PINE protocol or socket logic belongs here.
     public static unsafe class Debugger
     {
-        // These are direct pins of RAM.cs backings, not CPU TLB mappings.
-        // A returned pointer stays valid for the lifetime of the application.
+        private static readonly object BreakPointLock = new();
+        // CPU selectors: 0 = EE, 1 = IOP. Preserve the supplied virtual addresses.
+        private static readonly Dictionary<uint, byte>[] BreakPoints = [new(), new()];
+
         private static readonly GCHandle HlePin = GCHandle.Alloc(RAM.HLE_RAM, GCHandleType.Pinned);
         private static readonly GCHandle ExpansionPin = GCHandle.Alloc(RAM.EE_EXPANSION_RAM, GCHandleType.Pinned);
         private static readonly GCHandle EePin = GCHandle.Alloc(RAM.EE, GCHandleType.Pinned);
@@ -193,18 +195,113 @@ namespace PX86.PS2Emulator.Debugger
 
         public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpFlags)
         {
-            // Pending: determine CPU-specific breakpoint operation type and callback data.
-            return false;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+                return false;
+
+            lock (BreakPointLock)
+            {
+                if (cpuIndex == 0)
+                {
+                    EEProcessor? ee = EEProcessor.instance;
+                    if (ee == null)
+                        return false;
+
+                    ee.SetBreakpoint(vAddr, EEProcessor.BP_Pause, bpFlags);
+                }
+                else
+                {
+                    IOPProcessor? iop = IOPProcessor.instance;
+                    if (iop == null)
+                        return false;
+
+                    // PINE may supply the EE-visible IOP RAM window instead of an IOP PC.
+                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
+                        ? vAddr & 0x1FFFFFFFu : vAddr;
+                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
+                        ? address - 0x1C000000u : vAddr;
+                    iop.SetBreakpoint(iopAddress, IOPProcessor.BP_Pause, bpFlags);
+                }
+
+                BreakPoints[cpuIndex][vAddr] = bpFlags;
+            }
+
+            return true;
         }
 
         public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
         {
-            return false;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+                return false;
+
+            lock (BreakPointLock)
+            {
+                if (!BreakPoints[cpuIndex].ContainsKey(vAddr))
+                    return false;
+
+                if (cpuIndex == 0)
+                {
+                    EEProcessor? ee = EEProcessor.instance;
+                    if (ee == null)
+                        return false;
+
+                    ee.SetBreakpoint(vAddr, 0, 0);
+                }
+                else
+                {
+                    IOPProcessor? iop = IOPProcessor.instance;
+                    if (iop == null)
+                        return false;
+
+                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
+                        ? vAddr & 0x1FFFFFFFu : vAddr;
+                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
+                        ? address - 0x1C000000u : vAddr;
+                    iop.SetBreakpoint(iopAddress, 0, 0);
+                }
+
+                return BreakPoints[cpuIndex].Remove(vAddr);
+            }
         }
 
         public static bool ClearAllBreakPoints(int cpuIndex)
         {
-            return false;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+                return false;
+
+            lock (BreakPointLock)
+            {
+                if (BreakPoints[cpuIndex].Count == 0)
+                    return true;
+
+                if (cpuIndex == 0)
+                {
+                    EEProcessor? ee = EEProcessor.instance;
+                    if (ee == null)
+                        return false;
+
+                    foreach (uint address in BreakPoints[cpuIndex].Keys)
+                        ee.SetBreakpoint(address, 0, 0);
+                }
+                else
+                {
+                    IOPProcessor? iop = IOPProcessor.instance;
+                    if (iop == null)
+                        return false;
+
+                    foreach (uint vAddr in BreakPoints[cpuIndex].Keys)
+                    {
+                        uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
+                            ? vAddr & 0x1FFFFFFFu : vAddr;
+                        uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
+                            ? address - 0x1C000000u : vAddr;
+                        iop.SetBreakpoint(iopAddress, 0, 0);
+                    }
+                }
+
+                BreakPoints[cpuIndex].Clear();
+            }
+
+            return true;
         }
     }
 }

@@ -23,6 +23,8 @@ namespace PX86.PS2Emulator
 {
     public sealed unsafe class Program : IConsoleBackend
     {
+        public PX86.PINE.IPINE PINE { get; } = new Debugger.PINE();
+
         private const string ConsoleName = "Playstation 2";
         private const int EECycleLimit = 2048;
         private const int IOPCycleLimit = EECycleLimit / 8;
