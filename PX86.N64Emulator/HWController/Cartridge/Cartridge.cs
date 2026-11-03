@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -68,11 +68,23 @@ namespace PX86.N64Emulator.HWController
                 string identity = Convert.ToHexString(SHA256.HashData(ROM.AsSpan(0, size)));
                 SavePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles",
                     "Nintendo 64", "RomData", identity + ".bin");
-                // A save file loads whatever the save hardware turns out to be
-                // (the cartridge's first save access decides it; Flash.cs).
+                // Existing save data identifies the installed cartridge memory by size.
+                // Without a saved file, an EEPROM probe defaults to 16 Kbit; PI
+                // SRAM and FlashRAM commands still select their own devices.
                 if (File.Exists(SavePath))
                 {
                     using FileStream saved = new(SavePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (SaveType == SaveKind.None)
+                    {
+                        SaveType = saved.Length switch
+                        {
+                            512 => SaveKind.EEPROM4K,
+                            2048 => SaveKind.EEPROM16K,
+                            0x8000 => SaveKind.SRAM,
+                            0x20000 => SaveKind.FlashRAM,
+                            _ => SaveKind.None
+                        };
+                    }
                     saved.ReadExactly(Save.AsSpan(0, (int)Math.Min(saved.Length, Save.Length)));
                 }
                 // Host backing is stored as native 32-bit words. Both cartridge

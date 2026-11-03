@@ -13,6 +13,8 @@ namespace PX86.NESEmulator
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
+        public static Program? instance;
+
         public const int cpuCycleLimit = 128;
 
         private const long CPUFrequency = 1789773;
@@ -20,14 +22,19 @@ namespace PX86.NESEmulator
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
-        private bool paused;
+        internal volatile bool paused;
+        internal volatile bool running;
         private volatile bool limit;
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
-        private string loadedGameFile = string.Empty;
+        internal string loadedGameFile = string.Empty;
 
-        public Program(GraphicsSystem graphics) { gs = graphics; }
+        public Program(GraphicsSystem graphics)
+        {
+            instance = this;
+            gs = graphics;
+        }
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
         public void ApplyLiveSettings(bool fpsLimit)
@@ -51,6 +58,7 @@ namespace PX86.NESEmulator
             bus = new Bus();
             cpu = new MainCPU(bus);
             cpu.Init();
+            Debugger.Debugger.cpu = cpu;
             SidePanel = new SidePanel("Nintendo Panel", "NES");
             SidePanel.AddStateButton("Playback",
             [
@@ -66,8 +74,15 @@ namespace PX86.NESEmulator
                 }
                 else CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
             });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
 
-            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("Nintendo");
             SidePanel.AddConsoleButtons("Nintendo");
             SidePanel.AddStateButton("Zapper",
@@ -133,6 +148,27 @@ namespace PX86.NESEmulator
             return true;
         }
 
+        public int Restart()
+        {
+            Stop();
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restarted))
+            {
+                ErrorMessageString = "Restart could not queue breakpoint restoration: another command is pending.";
+                return -2;
+            }
+
+            try
+            {
+                return Start();
+            }
+            finally
+            {
+                // A failed launch can return before its command loop consumes this.
+                if (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.Restarted)
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+            }
+        }
+
         public int Start()
         {
             if (bus == null || cpu == null || renderer == null)
@@ -179,7 +215,15 @@ namespace PX86.NESEmulator
             SidePanel.SetButtonState("Volume", 0);
             limit = Settings.GetString("fps_limiter_enabled", "Nintendo") != "0";
             gs.SetCaptionPlaying("[NES] " + bus.cartridge.Title);
-            return RunEmulator();
+            running = true;
+            try
+            {
+                return RunEmulator();
+            }
+            finally
+            {
+                running = false;
+            }
         }
 
         private int RunEmulator()
@@ -196,6 +240,13 @@ namespace PX86.NESEmulator
             {
                 switch (CrossThreadCMD.GameCMD)
                 {
+                    case (int)CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return Restart();
+                    case (int)CrossThreadCMD.CMD.Restarted:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Debugger.Debugger.ReapplyBreakpoints();
+                        break;
                     case (int)CrossThreadCMD.CMD.MemoryDump:
                     {
                         commandFile = CrossThreadCMD.GameMSG;
@@ -374,6 +425,7 @@ namespace PX86.NESEmulator
 
         public void TearDown()
         {
+            Debugger.Debugger.cpu = null;
             if (bus == null) return;
             bus.cartridge.Flush();
             gs.ClearConsoleCallbacks();
@@ -387,10 +439,10 @@ namespace PX86.NESEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
             GameConsole.RegisterBackend(Consoles.NES, new Program(graphics));
-            ui.RegisterConsole(Consoles.NES, "Nintendo", "Console-07.png", new PX86.Menus.ConsoleSettings.Nintendo(),
+            ui?.RegisterConsole(Consoles.NES, "Nintendo", "Console-07.png", new PX86.Menus.ConsoleSettings.Nintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),
                 new ConsoleMenuAction("────────", ""),

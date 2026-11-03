@@ -95,6 +95,10 @@ namespace PX86.Menus
 
 
         private Task<List<GameInfo>>? importingGame;
+        private Task<List<GameInfo>>? refreshingArtwork;
+        private string refreshingArtworkPath = string.Empty;
+        private byte refreshingArtworkConsole;
+        private int hoveredArtwork = -1;
         private readonly Queue<GameInfo> pendingImports = new();
         private bool importActive;
         private double importCompletedSeconds;
@@ -411,6 +415,62 @@ namespace PX86.Menus
                 }
                 savingLibrary = null;
                 UpdateButtons();
+            }
+
+            if (refreshingArtwork?.IsCompleted == true)
+            {
+                Task<List<GameInfo>> completed = refreshingArtwork;
+                refreshingArtwork = null;
+                if (completed.IsCompletedSuccessfully && completed.Result.Count == 1 &&
+                    completed.Result[0].Artwork.Length > 0)
+                {
+                    GameInfo resolved = completed.Result[0];
+                    int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == refreshingArtworkConsole);
+                    if (consoleIndex >= 0)
+                    {
+                        GameLibrary library = allGameLibraries[consoleIndex];
+                        int index = Array.FindIndex(library.Games, entry =>
+                            string.Equals(entry.FilePath, refreshingArtworkPath, StringComparison.OrdinalIgnoreCase));
+                        if (index >= 0)
+                        {
+                            GameEntry entry = library.Games[index];
+                            if ((entry.Artwork?.Length ?? 0) == 0 && entry.ArtworkLength == 0)
+                            {
+                                entry.Artwork = resolved.Artwork;
+                                entry.ArtworkLength = resolved.Artwork.Length;
+                                if (resolved.DatabaseId > 0) entry.DatabaseId = resolved.DatabaseId;
+                                library.Games[index] = entry;
+
+                                // Use the existing Games.gdb save path. The library owns
+                                // the original title, play history, and per-game settings.
+                                if (consoleIndex == selectedConsole && savingLibrary == null)
+                                {
+                                    games = library.Games;
+                                    SaveGameLibrary("Artwork refreshed.", "Artwork updated, but saving the library failed.");
+                                }
+                                else
+                                {
+                                    GameLibrary snapshot = new(consoles[consoleIndex].ConsoleType);
+                                    snapshot.Games = (GameEntry[])library.Games.Clone();
+                                    string path = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", consoles[consoleIndex].Name, "Games.gdb");
+                                    savingLibraryPath = path;
+                                    saveSuccess = "Artwork refreshed.";
+                                    saveFailure = "Artwork updated, but saving the library failed.";
+                                    Task<bool>? previousSave = savingLibrary;
+                                    savingLibrary = previousSave == null
+                                        ? Task.Run(() => snapshot.Save(path))
+                                        : previousSave.ContinueWith(_ => snapshot.Save(path), TaskScheduler.Default);
+                                    UpdateButtons();
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    status = completed.IsCompletedSuccessfully ? "No artwork found in GameDB." : "GameDB artwork refresh failed.";
+                }
+                hoveredArtwork = -1;
             }
 
             if (importingGame?.IsCompleted == true)
@@ -1175,6 +1235,113 @@ namespace PX86.Menus
             }
         }
 
+        private static bool NeedsArtworkRefresh(GameEntry game) =>
+            game.MediaType != 1 && (game.Artwork?.Length ?? 0) == 0 && game.ArtworkLength == 0;
+
+        private UIRect DetailedArtworkRect(int index)
+        {
+            double relative = index - displayedGame;
+            double distance = Math.Abs(relative);
+            float scale = (float)Math.Pow(0.8, distance);
+            float width = 174 * scale, height = 198 * scale;
+            float extension = (float)(29 * Math.Min(distance, 1) + 22 * Math.Clamp(distance - 1, 0, 1));
+            float top = relative < 0 ? 166.0f - extension : 364.0f + extension - height;
+            return new UIRect(40 + (174 - width) / 2, top, width, height);
+        }
+
+        private UIRect ArtworkRefreshBounds(int index)
+        {
+            if (!detailedView)
+                return new UIRect(60, ListTop + (index - gameOffset) * ListRowHeight + 24, 18, 18);
+
+            UIRect artwork = DetailedArtworkRect(index);
+            return new UIRect(artwork.X + artwork.Width - 33, artwork.Y + artwork.Height - 33, 26, 26);
+        }
+
+        private void DrawArtworkRefresh(UIRenderContext canvas, int index)
+        {
+            if (hoveredArtwork != index || refreshingArtwork != null || savingLibrary != null ||
+                index < 0 || index >= games.Length || !NeedsArtworkRefresh(games[index])) return;
+
+            UIRect bounds = ArtworkRefreshBounds(index);
+            canvas.Fill(bounds, SelectedPanel, (int)(bounds.Width / 2));
+
+            float cx = bounds.X + bounds.Width / 2;
+            float cy = bounds.Y + bounds.Height / 2;
+            float radius = detailedView ? 7.5f : 5.2f;
+            float start = -2.4f;
+            float end = 2.65f;
+            float thickness = detailedView ? 1.8f : 1.5f;
+            const int segments = 15;
+            for (int segment = 0; segment < segments; segment++)
+            {
+                float a = start + (end - start) * segment / segments;
+                float b = start + (end - start) * (segment + 1) / segments;
+                canvas.DrawLine(cx + MathF.Cos(a) * radius, cy + MathF.Sin(a) * radius,
+                    cx + MathF.Cos(b) * radius, cy + MathF.Sin(b) * radius, MainText, thickness);
+            }
+
+            float tipX = cx + MathF.Cos(end) * radius;
+            float tipY = cy + MathF.Sin(end) * radius;
+            float headSize = detailedView ? 4.4f : 3.2f;
+            float tangentX = -MathF.Sin(end);
+            float tangentY = MathF.Cos(end);
+            float normalX = MathF.Cos(end);
+            float normalY = MathF.Sin(end);
+            canvas.DrawLine(tipX, tipY,
+                tipX - tangentX * headSize + normalX * headSize * 0.55f,
+                tipY - tangentY * headSize + normalY * headSize * 0.55f, MainText, thickness);
+            canvas.DrawLine(tipX, tipY,
+                tipX - tangentX * headSize - normalX * headSize * 0.55f,
+                tipY - tangentY * headSize - normalY * headSize * 0.55f, MainText, thickness);
+        }
+
+        private void BeginArtworkRefresh(int index)
+        {
+            if (refreshingArtwork != null || importingGame != null || savingLibrary != null ||
+                !ConsoleAvailable() || index < 0 || index >= games.Length || !NeedsArtworkRefresh(games[index])) return;
+
+            GameEntry entry = games[index];
+            refreshingArtworkPath = entry.FilePath;
+            refreshingArtworkConsole = consoles[selectedConsole].ConsoleType;
+            refreshingArtwork = GameDB.ResolveLibraryArtworkAsync([entry], refreshingArtworkConsole);
+            hoveredArtwork = -1;
+            status = "Checking GameDB for artwork...";
+        }
+
+        private int ArtworkAtPointer(UIRenderContext canvas, int x, int y)
+        {
+            if (!ConsoleAvailable() || editingGameSettings || importingGame != null || refreshingArtwork != null ||
+                savingLibrary != null || games.Length == 0 || settingsTransition != 0 ||
+                pendingDeleteIndex >= 0 || sortMenuOpen) return -1;
+
+            if (!detailedView)
+            {
+                for (int row = 0; row < VisibleListRows && gameOffset + row < games.Length; row++)
+                {
+                    int index = gameOffset + row;
+                    if (NeedsArtworkRefresh(games[index]) &&
+                        canvas.HitTest(new UIRect(38, ListTop + row * ListRowHeight + 2, 42, 44), x, y))
+                        return index;
+                }
+                return -1;
+            }
+
+            // Hit-test the nearest card first; it is drawn over farther cards.
+            if (!canvas.HitTest(DetailedArtworkBounds, x, y)) return -1;
+            int closest = -1;
+            double distance = double.MaxValue;
+            for (int index = Math.Max(0, (int)Math.Floor(displayedGame) - 2);
+                index <= Math.Min(games.Length - 1, (int)Math.Floor(displayedGame) + 3); index++)
+            {
+                double offset = Math.Abs(index - displayedGame);
+                if (offset > 2.1 || offset >= distance || !canvas.HitTest(DetailedArtworkRect(index), x, y)) continue;
+                closest = index;
+                distance = offset;
+            }
+            return closest >= 0 && NeedsArtworkRefresh(games[closest]) ? closest : -1;
+        }
+
         private void DrawGameRow(UIRenderContext canvas, GameEntry game, int index, int top, bool dividerBelow)
         {
             bool selected = index == selectedGame;
@@ -1194,6 +1361,7 @@ namespace PX86.Menus
             string count = game.TimesPlayed == 1 ? "1 time played" : $"{game.TimesPlayed:N0} times played";
             canvas.DrawText($"{count}     •     {FormatPlayTime(game)} played",
                 new UIRect(90, top + 31, 347, 13), 10, false, MutedText, true);
+            DrawArtworkRefresh(canvas, index);
             if (IsInsertedDisc(game)) DrawInsertedDisc(canvas, 431, top + 23);
         }
 
@@ -1233,6 +1401,7 @@ namespace PX86.Menus
                 GameEntry game = games[index];
                 if (!DrawGameArtwork(canvas, ArtworkKey(index), game.Artwork, game.MediaType, artworkRect, opacity, index))
                     canvas.DrawText("NO ARTWORK", artworkRect, Math.Max(10, (int)(13 * scale)), false, Mix(Panel, SecondaryText, opacity));
+                DrawArtworkRefresh(canvas, index);
             }
             canvas.PopClip(artworkClip);
 
@@ -1447,6 +1616,7 @@ namespace PX86.Menus
 
         private void LoadGameLibrary()
         {
+            hoveredArtwork = -1;
             draggingGame = false;
             draggingDetailedScrollbar = false;
             carouselSelectionPendingSave = false;
@@ -1690,6 +1860,13 @@ namespace PX86.Menus
                 return true;
             }
 
+            int artworkIndex = ArtworkAtPointer(canvas, x, y);
+            if (artworkIndex >= 0 && canvas.HitTest(ArtworkRefreshBounds(artworkIndex), x, y))
+            {
+                BeginArtworkRefresh(artworkIndex);
+                return true;
+            }
+
             if (canvas.HitTest(SortButtonBounds, x, y))
             {
                 if (ConsoleAvailable() && importingGame == null && savingLibrary == null && games.Length > 0)
@@ -1918,6 +2095,10 @@ namespace PX86.Menus
                 }
             }
 
+            int artwork = ArtworkAtPointer(canvas, x, y);
+            bool artworkChanged = hoveredArtwork != artwork;
+            hoveredArtwork = artwork;
+
             int next = 0;
             if (pendingDeleteIndex >= 0)
             {
@@ -1925,7 +2106,7 @@ namespace PX86.Menus
                 else if (canvas.HitTest(DeleteNoBounds, x, y)) next = 2;
             }
 
-            if (deleteHover == next) return false;
+            if (deleteHover == next) return artworkChanged;
             deleteHover = next;
             return true;
         }

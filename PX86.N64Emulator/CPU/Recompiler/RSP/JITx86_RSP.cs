@@ -320,6 +320,31 @@ namespace PX86.N64Emulator
         {
             constKnown = false;
             constTaken = false;
+            if (p.TryGetConstGpr(op.Rs, out ulong knownRs))
+            {
+                bool twoKnown = p.TryGetConstGpr(op.Rt, out ulong knownRt);
+                switch (op.Index)
+                {
+                    case OpIndexes.ASM_BEQ: case OpIndexes.ASM_BNE:
+                        if (twoKnown)
+                        {
+                            constKnown = true;
+                            constTaken = op.Index == OpIndexes.ASM_BEQ
+                                ? (uint)knownRs == (uint)knownRt
+                                : (uint)knownRs != (uint)knownRt;
+                            return -1;
+                        }
+                        break;
+                    case OpIndexes.ASM_BGEZ: case OpIndexes.ASM_BGEZAL:
+                        constKnown = true; constTaken = (int)knownRs >= 0; return -1;
+                    case OpIndexes.ASM_BLTZ: case OpIndexes.ASM_BLTZAL:
+                        constKnown = true; constTaken = (int)knownRs < 0; return -1;
+                    case OpIndexes.ASM_BGTZ:
+                        constKnown = true; constTaken = (int)knownRs > 0; return -1;
+                    case OpIndexes.ASM_BLEZ:
+                        constKnown = true; constTaken = (int)knownRs <= 0; return -1;
+                }
+            }
             switch (op.Index)
             {
                 case OpIndexes.ASM_BEQ:
@@ -372,7 +397,139 @@ namespace PX86.N64Emulator
             }
         }
 
-        // The emitters read every register from the state; no constants are carried.
-        private static void TrackConstants(X64RegPlan p, ref ICacheEntry op) => p.ClearAllConstGpr();
+        // Only compiler-proven values from the current straight-line span are carried.
+        // The block builder clears the set at all entry points, joins and exits.
+        private static void TrackConstants(X64RegPlan p, ref ICacheEntry op)
+        {
+            ulong a, b;
+            switch (op.Index)
+            {
+                case OpIndexes.ASM_LUI:
+                    p.SetConstGpr(op.Rt, (uint)op.uImm << 16);
+                    return;
+                case OpIndexes.ASM_ADD:
+                case OpIndexes.ASM_ADDU:
+                    if (p.TryGetConstGpr(op.Rs, out a) && p.TryGetConstGpr(op.Rt, out b))
+                        p.SetConstGpr(op.Rd, unchecked((uint)a + (uint)b));
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_SUB:
+                case OpIndexes.ASM_SUBU:
+                    if (p.TryGetConstGpr(op.Rs, out a) && p.TryGetConstGpr(op.Rt, out b))
+                        p.SetConstGpr(op.Rd, unchecked((uint)a - (uint)b));
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_ADDI:
+                case OpIndexes.ASM_ADDIU:
+                    if (p.TryGetConstGpr(op.Rs, out a))
+                        p.SetConstGpr(op.Rt, unchecked((uint)a + (uint)op.Imm));
+                    else p.ClearConstGpr(op.Rt);
+                    return;
+                case OpIndexes.ASM_AND:
+                case OpIndexes.ASM_OR:
+                case OpIndexes.ASM_XOR:
+                case OpIndexes.ASM_NOR:
+                    if (p.TryGetConstGpr(op.Rs, out a) && p.TryGetConstGpr(op.Rt, out b))
+                    {
+                        uint value = op.Index switch
+                        {
+                            OpIndexes.ASM_AND => (uint)a & (uint)b,
+                            OpIndexes.ASM_OR => (uint)a | (uint)b,
+                            OpIndexes.ASM_XOR => (uint)a ^ (uint)b,
+                            _ => ~((uint)a | (uint)b)
+                        };
+                        p.SetConstGpr(op.Rd, value);
+                    }
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_ANDI:
+                case OpIndexes.ASM_ORI:
+                case OpIndexes.ASM_XORI:
+                    if (p.TryGetConstGpr(op.Rs, out a))
+                    {
+                        uint value = op.Index switch
+                        {
+                            OpIndexes.ASM_ANDI => (uint)a & op.uImm,
+                            OpIndexes.ASM_ORI => (uint)a | op.uImm,
+                            _ => (uint)a ^ op.uImm
+                        };
+                        p.SetConstGpr(op.Rt, value);
+                    }
+                    else p.ClearConstGpr(op.Rt);
+                    return;
+                case OpIndexes.ASM_SLT:
+                case OpIndexes.ASM_SLTU:
+                    if (p.TryGetConstGpr(op.Rs, out a) && p.TryGetConstGpr(op.Rt, out b))
+                        p.SetConstGpr(op.Rd, op.Index == OpIndexes.ASM_SLT
+                            ? ((int)a < (int)b ? 1u : 0u)
+                            : ((uint)a < (uint)b ? 1u : 0u));
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_SLTI:
+                case OpIndexes.ASM_SLTIU:
+                    if (p.TryGetConstGpr(op.Rs, out a))
+                        p.SetConstGpr(op.Rt, op.Index == OpIndexes.ASM_SLTI
+                            ? ((int)a < op.Imm ? 1u : 0u)
+                            : ((uint)a < unchecked((uint)op.Imm) ? 1u : 0u));
+                    else p.ClearConstGpr(op.Rt);
+                    return;
+                case OpIndexes.ASM_SLL:
+                case OpIndexes.ASM_SRL:
+                case OpIndexes.ASM_SRA:
+                    if (p.TryGetConstGpr(op.Rt, out a))
+                    {
+                        uint value = op.Index switch
+                        {
+                            OpIndexes.ASM_SLL => (uint)a << op.Sa,
+                            OpIndexes.ASM_SRL => (uint)a >> op.Sa,
+                            _ => unchecked((uint)((int)a >> op.Sa))
+                        };
+                        p.SetConstGpr(op.Rd, value);
+                    }
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_SLLV:
+                case OpIndexes.ASM_SRLV:
+                case OpIndexes.ASM_SRAV:
+                    if (p.TryGetConstGpr(op.Rs, out a) && p.TryGetConstGpr(op.Rt, out b))
+                    {
+                        int shift = (int)a & 31;
+                        uint value = op.Index switch
+                        {
+                            OpIndexes.ASM_SLLV => (uint)b << shift,
+                            OpIndexes.ASM_SRLV => (uint)b >> shift,
+                            _ => unchecked((uint)((int)b >> shift))
+                        };
+                        p.SetConstGpr(op.Rd, value);
+                    }
+                    else p.ClearConstGpr(op.Rd);
+                    return;
+                case OpIndexes.ASM_LB: case OpIndexes.ASM_LBU:
+                case OpIndexes.ASM_LH: case OpIndexes.ASM_LHU: case OpIndexes.ASM_LW:
+                case OpIndexes.ASM_LWL: case OpIndexes.ASM_LWR:
+                case OpIndexes.ASM_MFC0: case OpIndexes.ASM_MFC2: case OpIndexes.ASM_CFC2:
+                    p.ClearConstGpr(op.Rt);
+                    return;
+                case OpIndexes.ASM_SB: case OpIndexes.ASM_SH: case OpIndexes.ASM_SW:
+                case OpIndexes.ASM_SWL: case OpIndexes.ASM_SWR:
+                case OpIndexes.ASM_MTC0: case OpIndexes.ASM_MTC2: case OpIndexes.ASM_CTC2:
+                case OpIndexes.ASM_BREAK:
+                case OpIndexes.ASM_LBV: case OpIndexes.ASM_LDV: case OpIndexes.ASM_LFV:
+                case OpIndexes.ASM_LHV: case OpIndexes.ASM_LLV: case OpIndexes.ASM_LPV:
+                case OpIndexes.ASM_LQV: case OpIndexes.ASM_LRV: case OpIndexes.ASM_LSV:
+                case OpIndexes.ASM_LTV: case OpIndexes.ASM_LUV: case OpIndexes.ASM_LWV:
+                case OpIndexes.ASM_SBV: case OpIndexes.ASM_SDV: case OpIndexes.ASM_SFV:
+                case OpIndexes.ASM_SHV: case OpIndexes.ASM_SLV: case OpIndexes.ASM_SPV:
+                case OpIndexes.ASM_SQV: case OpIndexes.ASM_SRV: case OpIndexes.ASM_SSV:
+                case OpIndexes.ASM_STV: case OpIndexes.ASM_SUV: case OpIndexes.ASM_SWV:
+                    return;
+                default:
+                    // All vector arithmetic only touches vector/accumulator state.
+                    if (op.Index >= OpIndexes.ASM_VABS && op.Index <= OpIndexes.ASM_VXOR)
+                        return;
+                    p.ClearAllConstGpr();
+                    return;
+            }
+        }
     }
 }

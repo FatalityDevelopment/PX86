@@ -1,4 +1,4 @@
-using Vortice.Vulkan;
+﻿using Vortice.Vulkan;
 using static Vortice.Vulkan.Vulkan;
 
 namespace PX86.N64Emulator.HWController
@@ -26,6 +26,8 @@ namespace PX86.N64Emulator.HWController
         private readonly VkCommandPool[] commandPools = new VkCommandPool[CommandSlots];
         private readonly VkCommandBuffer[] commandBuffers = new VkCommandBuffer[CommandSlots];
         private readonly VkFence[] fences = new VkFence[CommandSlots];
+        // Only a slot with a submitted command buffer needs a reuse fence wait.
+        private readonly bool[] submittedSlots = new bool[CommandSlots];
         private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[CommandSlots];
         private int slot;
         // The fence of the newest submission; it also covers every earlier one.
@@ -37,7 +39,9 @@ namespace PX86.N64Emulator.HWController
         private VkSemaphore acquireSemaphore;
         // Operations accumulate across DPC_END writes; past this many they go to
         // the GPU without waiting, so it works alongside the CPUs.
-        private const int SubmitThreshold = 1024;
+        // Fewer partial uploads and Vulkan submissions during long command lists.
+        // Full-sync and buffer-full events still submit immediately.
+        private const int SubmitThreshold = DPC.MaximumOperations - 512;
         private VkSwapchainKHR swapchain;
         private VkImage[] images = [];
         private VkSemaphore[] presentSemaphores = [];
@@ -47,6 +51,44 @@ namespace PX86.N64Emulator.HWController
         private bool initialized, active, disposed;
         // Presentation size is independent of emulated video resolution.
         private int graphicsMode;
+        // renderScale is the number of storage slots per native pixel;
+        // renderFactor is the actual subpixel lattice spacing. Fractional
+        // pixel-count scales keep their requested pixel dimensions.
+        private int renderScale = 1;
+        private int requestedRenderScale = 1;
+        private float renderFactor = 1f;
+        private float requestedRenderFactor = 1f;
+
+        public void SetRenderSize(string? value)
+        {
+            float factor = 1f;
+            if (!string.IsNullOrEmpty(value))
+            {
+                if (value.Contains("x Pixels", StringComparison.Ordinal) &&
+                    int.TryParse(value.AsSpan(0, 1), out int pixels))
+                    factor = MathF.Sqrt(pixels);
+                else if (value.StartsWith("HD (", StringComparison.Ordinal))
+                    factor = 720f / GetOutputResolution().Height;
+                else if (value.StartsWith("FHD (", StringComparison.Ordinal))
+                    factor = 1080f / GetOutputResolution().Height;
+                else if (value.StartsWith("QHD (", StringComparison.Ordinal))
+                    factor = 1440f / GetOutputResolution().Height;
+                else if (value.StartsWith("UHD (", StringComparison.Ordinal))
+                    factor = 2160f / GetOutputResolution().Height;
+                else if (value[0] >= '2' && value[0] <= '8')
+                    factor = value[0] - '0';
+            }
+            factor = Math.Clamp(factor, 1f, 9f);
+            int slots = (int)MathF.Ceiling(factor);
+            Volatile.Write(ref requestedRenderFactor, factor);
+            Volatile.Write(ref requestedRenderScale, slots);
+            if (!initialized)
+            {
+                renderFactor = factor;
+                renderScale = slots;
+            }
+        }
+
         private int outputHalfScale;
 
         public void SetGraphicsMode(string? value)
@@ -130,7 +172,7 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 Vulkan loader initialization failed: {result}.";
             else if (CreateInstance() == 0 && CreateDevice() == 0 &&
                      CreateCommands() == 0 && ImportRDRAM() == 0 &&
-                     CreateRDPBuffers() == 0 && CreateOutputImage() == 0 && CreateVIPipeline() == 0 && InitializeUpscaling() == 0)
+                     CreateRDPBuffers() == 0 && CreateOutputImage() == 0 && CreateEnhancedImage() == 0 && CreateVIPipeline() == 0 && InitializeUpscaling() == 0)
             {
                 initialized = true;
                 return 0;
@@ -141,6 +183,23 @@ namespace PX86.N64Emulator.HWController
         }
 
         // PX86 must suspend its UI presentation before handing over the surface.
+        public int ResetGraphics(string renderSize)
+        {
+            if (!initialized || active || disposed)
+                return -2;
+
+            // The renderer survives Stop(). Reset both its scanout state and
+            // persistent Vulkan images before starting a different cartridge.
+            scanoutWidth = 320;
+            scanoutHeight = 240;
+            scanoutStepY = 1024;
+            lastFieldStart = 0;
+            coverageInitialized = false;
+            ScanoutWrites = 0;
+            SetRenderSize(renderSize);
+            return ReconfigureRenderSize();
+        }
+
         public int Activate()
         {
             if (!initialized || disposed)
@@ -289,12 +348,17 @@ namespace PX86.N64Emulator.HWController
                 return -2;
             }
             lastFence = frameFence;
+            submittedSlots[slot] = true;
             SelectSlot((slot + 1) % CommandSlots);
-            result = api.vkWaitForFences(frameFence, true, ulong.MaxValue);
-            if (result != VkResult.Success)
+            if (submittedSlots[slot])
             {
-                ErrorContext = $"N64 Vulkan command slot wait failed: {result}.";
-                return -2;
+                result = api.vkWaitForFences(frameFence, true, ulong.MaxValue);
+                if (result != VkResult.Success)
+                {
+                    ErrorContext = $"N64 Vulkan command slot wait failed: {result}.";
+                    return -2;
+                }
+                submittedSlots[slot] = false;
             }
 
             dpc.Operations = (DPC.DrawOperation*)(stagingMapped + OperationBytes * (ulong)slot);
@@ -308,6 +372,10 @@ namespace PX86.N64Emulator.HWController
         {
             if (!active)
                 return 0;
+
+            if ((renderScale != Volatile.Read(ref requestedRenderScale) ||
+                renderFactor != Volatile.Read(ref requestedRenderFactor)) && ReconfigureRenderSize() < 0)
+                return -2;
 
             if (swapchainRevision != Volatile.Read(ref surfaceRevision) || swapchain == VkSwapchainKHR.Null)
             {

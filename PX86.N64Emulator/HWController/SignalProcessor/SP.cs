@@ -1,4 +1,4 @@
-using PX86.N64Emulator.Memory;
+﻿using PX86.N64Emulator.Memory;
 using PX86.N64Emulator;
 
 namespace PX86.N64Emulator.HWController
@@ -132,7 +132,7 @@ namespace PX86.N64Emulator.HWController
                     // spill from DMEM into IMEM or from IMEM into DMEM.
                     byte* sp = (MemAddress & 0x1000) != 0 ? RAM.SPIMEMPtr : RAM.SPDMEMPtr;
                     uint offset = mem ^ 3;
-                    if (dram >= RAM.RDRAMSize)
+                    if (dram >= RAM.InstalledRDRAMSize)
                     {
                         if (!toRdram)
                             sp[offset] = 0;

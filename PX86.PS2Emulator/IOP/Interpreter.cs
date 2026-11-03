@@ -204,6 +204,9 @@ namespace PX86.PS2Emulator.IOP
 
         public int Exec1()
         {
+            if (runState == null || execRAM == null)
+                return MemoryNotLinked;
+
             int rt;
             byte doJump;
 
@@ -211,7 +214,7 @@ namespace PX86.PS2Emulator.IOP
             runState->isInterrupted = false;
 
             doJump = runState->isBranching;
-            if (runState->GlobalIndex > runState->GlobalMaxIndex)
+            if ((uint)runState->GlobalIndex >= (uint)execRAM.Length)
             {
                 if (breakOnException)
                     return EXC_AddrError_LoadFetch;
@@ -317,11 +320,29 @@ namespace PX86.PS2Emulator.IOP
                     runState->isBranching = 0;
                     return breakOnException ? EXC_AddrError_LoadFetch : ProcessException(EXC_AddrError_LoadFetch);
                 }
-                //ConsoleOutput.PrintLine(ConsoleColor.White, $"IOP: Jumped from 0x{GlobalAddress:X8} to 0x{GlobalNewAddress:X8}");
-                runState->GlobalAddress = runState->GlobalNewAddress;
+                if (execRAM != newRAM)
+                {
+                    if (newRAM == RAM.IOP)
+                    {
+                        ICache = IOP_RAM_Cache;
+                        XCache = IOP_RAM_XCache;
 
-                //if (execRAM != newRAM)
-                //    ConsoleOutput.PrintLine(ConsoleColor.White, $"IOP: RAM switched from {BaseAddress:X8} to {NewBaseAddress:X8} words");
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to IOP RAM, ICache swapped.");
+
+                    }
+                    else if (newRAM == RAM.ROM0)
+                    {
+                        ICache = IOP_ROM0_Cache;
+                        XCache = IOP_ROM0_XCache;
+
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to ROM0, ICache swapped.");
+                    }
+                    else
+                    {
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP went rogue and leaped into unknown memory.");
+                        return InvalidExecutionMemory;
+                    }
+                }
 
                 execRAM = newRAM;
                 runState->BaseAddress = runState->NewBaseAddress;
@@ -329,6 +350,8 @@ namespace PX86.PS2Emulator.IOP
                 if (execRAM == null) return MemoryNotLinked;
 
                 runState->GlobalIndex = runState->GlobalNewIndex;
+                runState->GlobalAddress = unchecked((int)((runState->GlobalIndex << 2) | runState->BaseAddress));
+                runState->GlobalMaxIndex = execRAM.Length - 1;
 
                 runState->isBranching = 0;
 

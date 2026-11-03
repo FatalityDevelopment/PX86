@@ -62,7 +62,7 @@ namespace PX86.GBAEmulator.CPU
         public delegate* managed<CPU, ref ARM7TDMI.ICacheEntry, int>[] ExecTable = null!;
         private GCHandle registerPin;
         private uint* banked;
-        private uint* SPSR;
+        internal uint* SPSR;
 
         public Register* GPr;
         public uint* CPSR;

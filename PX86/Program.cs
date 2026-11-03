@@ -9,245 +9,448 @@ using PineServer = PX86.PINE.PINE;
 internal static class Program
 {
     [STAThread]
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
-        string devices = Path.Combine(AppContext.BaseDirectory, "Devices");
-        Directory.CreateDirectory(Path.Combine(devices, "Consoles"));
-        Directory.CreateDirectory(Path.Combine(devices, "System"));
-        Directory.CreateDirectory(Path.Combine(devices, "Network"));
-        (int windowWidth, int windowHeight) = PX86.Menus.ApplicationSettingsPage.SavedWindowSize();
-        UserInterface ui = new UserInterface(windowWidth, windowHeight);
-        ui.Show("StartupSplash");
+        const string usage = """
+            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|snes|ps2|n64>]
+                 [-game <path>] [-state <path>] [-pine-port <1-65535>]
 
-        GraphicsSystem gs = new(ui.window);
-        // The host window owns shutdown. A running console must release its
-        // blocking Start() loop before Main can reach final TearDown().
-        ui.window.OnCloseRequested = () => CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
-        RegisterSupportedConsoles(gs, ui);
-        GameConsole.Initialize();
-        PineServer.Init();
-        Dictionary<Consoles, string> mountedDiscs = new();
-        DiscordRichPresence? discord = null;
-        try { discord = new DiscordRichPresence(); }
-        catch (Exception ex) { ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Discord presence unavailable: " + ex.Message); }
+            -noui       Keep all PX86 windows hidden; skip the launcher UI.
+            -console    Load and initialize only this console.
+            -game       Load a game and start through the console's normal Start().
+            -state      Queue this state file for loading when the game starts.
+            -pine-port  Enable PINE on this loopback port for this process.
+            -help       Show usage without initializing the application.
 
-        // Startup work may finish before or after the logo reveal. Wait only
-        // for the current page's finite animation, then switch pages directly.
-        ui.FinishAnimation();
-        ui.Show("MainMenu");
+            Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE, PX86_PINE_PORT.
+            Command-line values override environment values. PX86_NO_UI accepts 0/1 or false/true.
+            Game requires a console; state requires a game. Paths may be relative to the working directory.
+            With -noui alone, no console or graphics window is initialized; PINE waits for a client.
+            PINE is enabled in -noui mode, using the configured port (28011 by default).
+            """;
 
-        // The native window has its own message thread. Only the host core
-        // reads this UI mailbox; individual consoles consume GameCMD separately.
-        while (ui.window.Enabled)
-        {
-            if (!CrossThreadCMD.UI_MSG_READY)
-            {
-                Thread.Sleep(8); // Idle launcher only, never the emulator loop.
-                continue;
-            }
+        string noUIValue = Environment.GetEnvironmentVariable("PX86_NO_UI") ?? "0";
+        string consoleName = Environment.GetEnvironmentVariable("PX86_CONSOLE") ?? string.Empty;
+        string gameFile = Environment.GetEnvironmentVariable("PX86_GAME") ?? string.Empty;
+        string stateFile = Environment.GetEnvironmentVariable("PX86_STATE") ?? string.Empty;
+        string portValue = Environment.GetEnvironmentVariable("PX86_PINE_PORT") ?? string.Empty;
+        bool noUI;
+        Consoles? selectedConsole = null;
+        int? pinePort = null;
 
-            string command = CrossThreadCMD.UI_MSG;
-            string file = CrossThreadCMD.UI_FILE_NAME;
-            int slot = CrossThreadCMD.UI_STATE_SLOT;
-            CrossThreadCMD.UI_MSG_READY = false;
-
-            IConsoleBackend console = GameConsole.ActiveConsole;
-            bool succeeded = true;
-
-            switch (command)
-            {
-                case "insert_game":
-                    succeeded = MountDisc(console, ui, mountedDiscs, file);
-                    if (succeeded) ui.SetActiveGameFileName(file);
-                    break;
-
-                case "eject_game":
-                    succeeded = EjectDisc(console, ui, mountedDiscs);
-                    if (succeeded) ui.SetActiveGameFileName(string.Empty);
-                    break;
-
-                case "fast_boot":
-                    mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? fastDisc);
-                    if (!string.IsNullOrEmpty(fastDisc) &&
-                        !string.Equals(fastDisc, file, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "The selected disc is not inserted.");
-                        succeeded = false;
-                        break;
-                    }
-                    if (string.IsNullOrEmpty(fastDisc))
-                    {
-                        if (!MountDisc(console, ui, mountedDiscs, file))
-                        {
-                            succeeded = false;
-                            break;
-                        }
-                    }
-                    if (LaunchConsole(ui, gs, console, file, discord, 0) != 0)
-                    {
-                        succeeded = false;
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "full_boot":
-                    mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? fullDisc);
-                    if (!string.IsNullOrEmpty(fullDisc) &&
-                        !string.Equals(fullDisc, file, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "The selected disc is not inserted.");
-                        succeeded = false;
-                        break;
-                    }
-                    if (string.IsNullOrEmpty(fullDisc))
-                    {
-                        if (!MountDisc(console, ui, mountedDiscs, file))
-                        {
-                            succeeded = false;
-                            break;
-                        }
-                    }
-                    if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
-                    {
-                        succeeded = false;
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "play_rom":
-                    if (!console.LoadGame(file))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to load ROM: " + file);
-                        string error = console.ReadError();
-                        if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
-                        succeeded = false;
-                        break;
-                    }
-                    if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
-                    {
-                        succeeded = false;
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "quick_play":
-                    mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? quickDisc);
-                    if (!string.Equals(quickDisc, file, StringComparison.OrdinalIgnoreCase) && !console.LoadGame(file))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to load game: " + file);
-                        string error = console.ReadError();
-                        if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
-                        succeeded = false;
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        break;
-                    }
-                    if (!console.PrepareState(slot))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to prepare save-state slot " + slot);
-                        string error = console.ReadError();
-                        if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
-                        succeeded = false;
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        break;
-                    }
-                    if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
-                    {
-                        succeeded = false;
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "launch_file":
-                    if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
-                    {
-                        succeeded = false;
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "boot_file":
-                    if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
-                    {
-                        succeeded = false;
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "boot_bios":
-                    if (LaunchConsole(ui, gs, console, string.Empty, discord, null) != 0)
-                    {
-                        succeeded = false;
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "resume":
-                    // Resume uses the running session; it never changes menu visibility or binding.
-                    console.SidePanel.SetButtonState("Playback", 1);
-                    ui.StartTracking();
-                    int result = console.Start();
-                    ui.StopTracking();
-                    GameConsole.Audio.Stop();
-                    console.SidePanel.SetButtonState("Playback", 0);
-                    if (result != 0)
-                    {
-                        EjectTemporaryDisc(console, ui, mountedDiscs);
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Console returned " + result);
-                        string error = console.ReadError();
-                        if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
-                        discord?.StopGamePresence();
-                        console.SidePanel.Hide();
-                        ui.Show("MainMenu");
-                    }
-                    break;
-
-                case "console_settings":
-                    console.SidePanel.Hide();
-                    ui.ShowConsoleSettings(file);
-                    break;
-
-                case "stop":
-                    EjectTemporaryDisc(console, ui, mountedDiscs);
-                    discord?.StopGamePresence();
-                    console.SidePanel.Hide();
-                    ui.Show("MainMenu");
-                    break;
-
-                default:
-                    succeeded = false;
-                    ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Unknown UI command: " + command);
-                    break;
-            }
-            if (command == "insert_game" || command == "eject_game")
-                CrossThreadCMD.Ack(succeeded);
-        }
-        discord?.StopDiscordPresence();
-        // Keep the hidden main HWND valid while console renderers release their
-        // Vulkan surfaces. The window is destroyed only after teardown completes.
         try
         {
-            PineServer.Stop();
-            GameConsole.TearDown();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string option = args[i].ToLowerInvariant();
+                switch (option)
+                {
+                    case "-help": case "--help": case "-h":
+                        Console.WriteLine(usage);
+                        return 0;
+                    case "-noui": case "--no-ui":
+                        noUIValue = "1";
+                        break;
+                    case "-ui": case "--ui":
+                        noUIValue = "0";
+                        break;
+                    case "-console": case "--console":
+                    case "-game": case "--game":
+                    case "-state": case "--state":
+                    case "-pine-port": case "--pine-port":
+                        if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                            throw new ArgumentException("Missing value for " + args[i] + ".");
+                        string value = args[++i];
+                        switch (option)
+                        {
+                            case "-console": case "--console": consoleName = value; break;
+                            case "-game": case "--game": gameFile = value; break;
+                            case "-state": case "--state": stateFile = value; break;
+                            default: portValue = value; break;
+                        }
+                        break;
+                    default:
+                        throw new ArgumentException("Unknown option: " + args[i]);
+                }
+            }
+
+            noUI = noUIValue.Trim().ToLowerInvariant() switch
+            {
+                "1" or "true" => true,
+                "" or "0" or "false" => false,
+                _ => throw new ArgumentException("PX86_NO_UI must be 0, 1, false or true.")
+            };
+            if (!string.IsNullOrWhiteSpace(consoleName))
+            {
+                selectedConsole = consoleName.Trim().ToLowerInvariant() switch
+                {
+                    "gb" or "gameboy" => Consoles.GameBoy,
+                    "gbc" or "gameboycolor" => Consoles.GameBoyColor,
+                    "gba" or "gameboyadvance" => Consoles.GBA,
+                    "nes" or "nintendo" => Consoles.NES,
+                    "snes" or "supernintendo" => Consoles.SNES,
+                    "ps2" or "playstation2" => Consoles.PS2,
+                    "n64" or "nintendo64" => Consoles.N64,
+                    _ => throw new ArgumentException("Unsupported console: " + consoleName)
+                };
+            }
+            if (!string.IsNullOrWhiteSpace(portValue))
+            {
+                if (!int.TryParse(portValue, out int parsedPort) || parsedPort < 1 || parsedPort > 65535)
+                    throw new ArgumentException("PINE port must be between 1 and 65535.");
+                pinePort = parsedPort;
+            }
+            if (gameFile.Length != 0)
+            {
+                if (!selectedConsole.HasValue)
+                    throw new ArgumentException("-game requires -console (or PX86_CONSOLE).");
+                gameFile = Path.GetFullPath(gameFile);
+                if (!File.Exists(gameFile))
+                    throw new ArgumentException("Game file does not exist: " + gameFile);
+            }
+            if (stateFile.Length != 0)
+            {
+                if (gameFile.Length == 0)
+                    throw new ArgumentException("-state requires -game (or PX86_GAME).");
+                stateFile = Path.GetFullPath(stateFile);
+                if (!File.Exists(stateFile))
+                    throw new ArgumentException("State file does not exist: " + stateFile);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine("Use -help for launch options.");
+            return 2;
+        }
+
+        UserInterface? ui = null;
+        Window? window = null;
+        GraphicsSystem? gs = null;
+        DiscordRichPresence? discord = null;
+        int exitRequested = 0;
+        ConsoleCancelEventHandler cancel = (_, e) =>
+        {
+            e.Cancel = true;
+            Interlocked.Exchange(ref exitRequested, 1);
+            CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
+        };
+        Console.CancelKeyPress += cancel;
+
+        try
+        {
+            string devices = Path.Combine(AppContext.BaseDirectory, "Devices");
+            Directory.CreateDirectory(Path.Combine(devices, "Consoles"));
+            Directory.CreateDirectory(Path.Combine(devices, "System"));
+            Directory.CreateDirectory(Path.Combine(devices, "Network"));
+
+            if (!noUI || selectedConsole.HasValue)
+            {
+                (int windowWidth, int windowHeight) = PX86.Menus.ApplicationSettingsPage.SavedWindowSize();
+                if (noUI)
+                    window = new Window(true, windowWidth, windowHeight, hidden: true);
+                else
+                {
+                    ui = new UserInterface(windowWidth, windowHeight);
+                    window = ui.window;
+                    ui.Show("StartupSplash");
+                }
+
+                gs = new GraphicsSystem(window);
+                window.OnCloseRequested = () => CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
+                RegisterSupportedConsoles(gs, ui, selectedConsole);
+                GameConsole.Initialize();
+                if (selectedConsole.HasValue)
+                {
+                    GameConsole.SwitchConsoles(selectedConsole.Value);
+                    if (GameConsole.ActiveConsole == null || GameConsole.ActiveType != selectedConsole.Value)
+                        throw new InvalidOperationException("Console backend is unavailable: " + consoleName);
+                    string error = GameConsole.ActiveConsole.ReadError();
+                    if (!string.IsNullOrWhiteSpace(error))
+                        throw new InvalidOperationException(error);
+                }
+            }
+
+            Dictionary<Consoles, string> mountedDiscs = new();
+            if (ui != null)
+            {
+                try { discord = new DiscordRichPresence(); }
+                catch (Exception ex) { ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Discord presence unavailable: " + ex.Message); }
+                ui.FinishAnimation();
+                if (gameFile.Length == 0)
+                    ui.Show("MainMenu");
+            }
+            if (gameFile.Length != 0)
+                CrossThreadCMD.SendUI("play_rom", gameFile, Path.GetFileNameWithoutExtension(gameFile));
+
+            PineServer.Init(noUI || pinePort.HasValue ? true : null, pinePort);
+            if ((noUI || pinePort.HasValue) && !PineServer.IsRunning)
+                throw new InvalidOperationException("The requested PINE listener could not start.");
+
+            // UI and PINE requests share this owner-thread mailbox.
+            while (Volatile.Read(ref exitRequested) == 0 && (window == null || window.Enabled))
+            {
+                if (!CrossThreadCMD.UI_MSG_READY)
+                {
+                    Thread.Sleep(8); // Idle launcher only, never the emulator loop.
+                    continue;
+                }
+
+                string command = CrossThreadCMD.UI_MSG;
+                string file = CrossThreadCMD.UI_FILE_NAME;
+                int slot = CrossThreadCMD.UI_STATE_SLOT;
+                CrossThreadCMD.UI_MSG_READY = false;
+
+                IConsoleBackend console = GameConsole.ActiveConsole;
+                if (console == null || gs == null)
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "No console is loaded; launch with -console to select one.");
+                    if (command == "insert_game" || command == "eject_game")
+                        CrossThreadCMD.Ack(false);
+                    continue;
+                }
+                bool succeeded = true;
+
+                switch (command)
+                {
+                    case "insert_game":
+                        succeeded = MountDisc(console, ui, mountedDiscs, file);
+                        if (succeeded) ui?.SetActiveGameFileName(file);
+                        break;
+
+                    case "eject_game":
+                        succeeded = EjectDisc(console, ui, mountedDiscs);
+                        if (succeeded) ui?.SetActiveGameFileName(string.Empty);
+                        break;
+
+                    case "fast_boot":
+                        mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? fastDisc);
+                        if (!string.IsNullOrEmpty(fastDisc) &&
+                            !string.Equals(fastDisc, file, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "The selected disc is not inserted.");
+                            succeeded = false;
+                            break;
+                        }
+                        if (string.IsNullOrEmpty(fastDisc))
+                        {
+                            if (!MountDisc(console, ui, mountedDiscs, file))
+                            {
+                                succeeded = false;
+                                break;
+                            }
+                        }
+                        if (LaunchConsole(ui, gs, console, file, discord, 0) != 0)
+                        {
+                            succeeded = false;
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "full_boot":
+                        mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? fullDisc);
+                        if (!string.IsNullOrEmpty(fullDisc) &&
+                            !string.Equals(fullDisc, file, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "The selected disc is not inserted.");
+                            succeeded = false;
+                            break;
+                        }
+                        if (string.IsNullOrEmpty(fullDisc))
+                        {
+                            if (!MountDisc(console, ui, mountedDiscs, file))
+                            {
+                                succeeded = false;
+                                break;
+                            }
+                        }
+                        if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
+                        {
+                            succeeded = false;
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "play_rom":
+                        if (!console.LoadGame(file))
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to load ROM: " + file);
+                            string error = console.ReadError();
+                            if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
+                            succeeded = false;
+                            break;
+                        }
+                        if (stateFile.Length != 0)
+                        {
+                            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.LoadState, stateFile))
+                            {
+                                ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to queue the startup state: a game command is pending.");
+                                succeeded = false;
+                                break;
+                            }
+                            stateFile = string.Empty;
+                        }
+                        if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
+                        {
+                            succeeded = false;
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "quick_play":
+                        mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? quickDisc);
+                        if (!string.Equals(quickDisc, file, StringComparison.OrdinalIgnoreCase) && !console.LoadGame(file))
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to load game: " + file);
+                            string error = console.ReadError();
+                            if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
+                            succeeded = false;
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            break;
+                        }
+                        if (!console.PrepareState(slot))
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to prepare save-state slot " + slot);
+                            string error = console.ReadError();
+                            if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
+                            succeeded = false;
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            break;
+                        }
+                        if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
+                        {
+                            succeeded = false;
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "launch_file":
+                        if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
+                        {
+                            succeeded = false;
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "boot_file":
+                        if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
+                        {
+                            succeeded = false;
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "boot_bios":
+                        if (LaunchConsole(ui, gs, console, string.Empty, discord, null) != 0)
+                        {
+                            succeeded = false;
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "resume":
+                        // Resume uses the running session; it never changes menu visibility or binding.
+                        console.SidePanel.SetButtonState("Playback", 1);
+                        ui?.StartTracking();
+                        int result = console.Start();
+                        ui?.StopTracking();
+                        GameConsole.Audio.Stop();
+                        console.SidePanel.SetButtonState("Playback", 0);
+                        if (result != 0)
+                        {
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "Console returned " + result);
+                            string error = console.ReadError();
+                            if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
+                            discord?.StopGamePresence();
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "restart":
+                        // Paused consoles no longer consume GameCMD; restart on the host thread.
+                        console.SidePanel.SetButtonState("Playback", 1);
+                        ui?.StartTracking();
+                        int restartResult = console.Restart();
+                        ui?.StopTracking();
+                        GameConsole.Audio.Stop();
+                        console.SidePanel.SetButtonState("Playback", 0);
+                        if (restartResult != 0)
+                        {
+                            EjectTemporaryDisc(console, ui, mountedDiscs);
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "Console returned " + restartResult);
+                            string restartError = console.ReadError();
+                            if (!string.IsNullOrWhiteSpace(restartError)) ConsoleOutput.PrintLine(ConsoleColor.Red, restartError);
+                            discord?.StopGamePresence();
+                            console.SidePanel.Hide();
+                            ui?.Show("MainMenu");
+                        }
+                        break;
+
+                    case "console_settings":
+                        if (ui == null)
+                        {
+                            succeeded = false;
+                            break;
+                        }
+                        console.SidePanel.Hide();
+                        ui.ShowConsoleSettings(file);
+                        break;
+
+                    case "stop":
+                        if (noUI) Interlocked.Exchange(ref exitRequested, 1);
+                        EjectTemporaryDisc(console, ui, mountedDiscs);
+                        discord?.StopGamePresence();
+                        console.SidePanel.Hide();
+                        ui?.Show("MainMenu");
+                        break;
+
+                    default:
+                        succeeded = false;
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Unknown UI command: " + command);
+                        break;
+                }
+                if (command == "insert_game" || command == "eject_game")
+                    CrossThreadCMD.Ack(succeeded);
+                if (noUI && !succeeded)
+                    return 1;
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("PX86 startup or execution failed: " + ex.Message);
+            return 1;
         }
         finally
         {
-            ui.window.CompleteShutdown();
+            Console.CancelKeyPress -= cancel;
+            PineServer.Stop();
+            discord?.StopDiscordPresence();
+            try
+            {
+                GameConsole.TearDown();
+            }
+            finally
+            {
+                window?.CompleteShutdown();
+                window?.WaitForClose();
+            }
         }
-
-        ui.window.WaitForClose();
     }
 
-    private static bool MountDisc(IConsoleBackend console, UserInterface ui, Dictionary<Consoles, string> mounts, string path)
+    private static bool MountDisc(IConsoleBackend console, UserInterface? ui, Dictionary<Consoles, string> mounts, string path)
     {
         if (!console.LoadGame(path))
         {
@@ -258,11 +461,11 @@ internal static class Program
         }
 
         mounts[GameConsole.ActiveType] = path;
-        ui.SetInsertedDisc(GameConsole.ActiveType, path);
+        ui?.SetInsertedDisc(GameConsole.ActiveType, path);
         return true;
     }
 
-    private static bool EjectDisc(IConsoleBackend console, UserInterface ui, Dictionary<Consoles, string> mounts)
+    private static bool EjectDisc(IConsoleBackend console, UserInterface? ui, Dictionary<Consoles, string> mounts)
     {
         if (!console.EjectGame())
         {
@@ -273,29 +476,28 @@ internal static class Program
         }
 
         mounts[GameConsole.ActiveType] = string.Empty;
-        ui.SetInsertedDisc(GameConsole.ActiveType, string.Empty);
+        ui?.SetInsertedDisc(GameConsole.ActiveType, string.Empty);
         return true;
     }
 
-    private static void EjectTemporaryDisc(IConsoleBackend console, UserInterface ui,
+    private static void EjectTemporaryDisc(IConsoleBackend console, UserInterface? ui,
         Dictionary<Consoles, string> mounts)
     {
-        if (ui.IsDiscManuallyInserted(GameConsole.ActiveType)) return;
+        if (ui?.IsDiscManuallyInserted(GameConsole.ActiveType) == true) return;
         if (mounts.TryGetValue(GameConsole.ActiveType, out string? disc) && !string.IsNullOrEmpty(disc) &&
             EjectDisc(console, ui, mounts))
-            ui.SetActiveGameFileName(string.Empty);
+            ui?.SetActiveGameFileName(string.Empty);
     }
 
-    private static int LaunchConsole(UserInterface ui, GraphicsSystem gs, IConsoleBackend console, string file, DiscordRichPresence? discord, int? fastMode)
+    private static int LaunchConsole(UserInterface? ui, GraphicsSystem gs, IConsoleBackend console, string file, DiscordRichPresence? discord, int? fastMode)
     {
-        ui.SetActiveGameFileName(file);
-        ui.BindSaveStatePanel(console.SidePanel);
+        ui?.SetActiveGameFileName(file);
+        ui?.BindSaveStatePanel(console.SidePanel);
         gs.SetSidePanel(console.SidePanel);
-        ui.Exit();
+        ui?.Exit();
         console.SidePanel.SetButtonState("Playback", 1);
-        console.SidePanel.Show();
+        if (ui != null) console.SidePanel.Show();
 
-        var game = ui.GetGamePresence(file, (byte)GameConsole.ActiveType);
         string platform = GameConsole.ActiveType switch
         {
             Consoles.PS1 => "PS1", Consoles.PS2 => "PS2", Consoles.Xbox => "XBOX",
@@ -304,17 +506,18 @@ internal static class Program
             Consoles.NDS => "NDS",
             _ => string.Empty
         };
-        if (platform.Length > 0 && discord != null)
+        if (platform.Length > 0 && discord != null && ui != null)
         {
+            var game = ui.GetGamePresence(file, (byte)GameConsole.ActiveType);
             string key = game.DatabaseId > 0
                 ? "id:" + game.DatabaseId.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 : game.Title;
             discord.UpdateGamePresence(platform, key, game.Title, "Playing " + platform, hasArtwork: game.HasArtwork);
         }
 
-        ui.StartTracking(file);
+        ui?.StartTracking(file);
         int result = fastMode.HasValue ? console.FastStart(file, fastMode.Value) : console.Start();
-        ui.StopTracking();
+        ui?.StopTracking();
         GameConsole.Audio.Stop();
         console.SidePanel.SetButtonState("Playback", 0);
 
@@ -329,19 +532,26 @@ internal static class Program
     }
 
 
-    private static void RegisterSupportedConsoles(GraphicsSystem graphics, UserInterface ui)
+    private static void RegisterSupportedConsoles(GraphicsSystem graphics, UserInterface? ui, Consoles? selected)
     {
         // Registration order is the persisted Consoles.gdb and carousel order.
-        RegisterConsoleProject("PX86.GBEmulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.GBCEmulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.GBAEmulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.NESEmulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.SNESEmulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
-        RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.GameBoy)
+            RegisterConsoleProject("PX86.GBEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.GameBoyColor)
+            RegisterConsoleProject("PX86.GBCEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.GBA)
+            RegisterConsoleProject("PX86.GBAEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.NES)
+            RegisterConsoleProject("PX86.NESEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.SNES)
+            RegisterConsoleProject("PX86.SNESEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.PS2)
+            RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.N64)
+            RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
     }
 
-    private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface ui)
+    private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface? ui)
     {
         string path = Path.Combine(AppContext.BaseDirectory, fileName);
         // An unavailable project only matters when its emulator is launched.

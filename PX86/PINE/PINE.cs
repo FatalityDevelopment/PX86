@@ -15,13 +15,17 @@ namespace PX86.PINE
         private const int DefaultPort = 28011;
         private static bool enabled;
         private static int port;
+        private static bool? launchEnabled;
+        private static int? launchPort;
 
         public static IPINE? ActiveConsole => GameConsole.ActivePINE;
         public static bool IsRunning => Socket.IsRunning;
 
         // Called only after GameConsole.Initialize has initialized all console backends.
-        public static void Init()
+        public static void Init(bool? enabledOverride = null, int? portOverride = null)
         {
+            launchEnabled = enabledOverride;
+            launchPort = portOverride;
             GameConsole.RegisterPINECallback(PINECallback);
             Configure();
         }
@@ -30,11 +34,13 @@ namespace PX86.PINE
         // Only restart the listener when the effective enabled/port values changed.
         public static void Configure()
         {
-            bool nextEnabled = Settings.GetString("debug_ipc_enabled") == "1";
+            bool nextEnabled = launchEnabled ?? (Settings.GetString("debug_ipc_enabled") == "1");
             string? savedPort = Settings.GetString("debug_ipc_port");
             int nextPort = DefaultPort;
             if (!string.IsNullOrWhiteSpace(savedPort) && !int.TryParse(savedPort, out nextPort))
                 nextPort = 0;
+            if (launchPort.HasValue)
+                nextPort = launchPort.Value;
 
             if (nextEnabled && (nextPort < 1 || nextPort > 65535))
             {

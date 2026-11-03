@@ -8,9 +8,9 @@ namespace PX86.PS2Emulator.Debugger
     // Hardware debugger operations. No PINE protocol or socket logic belongs here.
     public static unsafe class Debugger
     {
-        private static readonly object BreakPointLock = new();
+        internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = EE, 1 = IOP. Preserve the supplied virtual addresses.
-        private static readonly Dictionary<uint, byte>[] BreakPoints = [new(), new()];
+        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
         private static readonly GCHandle HlePin = GCHandle.Alloc(RAM.HLE_RAM, GCHandleType.Pinned);
         private static readonly GCHandle ExpansionPin = GCHandle.Alloc(RAM.EE_EXPANSION_RAM, GCHandleType.Pinned);
@@ -193,7 +193,7 @@ namespace PX86.PS2Emulator.Debugger
             return null;
         }
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpFlags)
+        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
@@ -206,7 +206,7 @@ namespace PX86.PS2Emulator.Debugger
                     if (ee == null)
                         return false;
 
-                    ee.SetBreakpoint(vAddr, EEProcessor.BP_Pause, bpFlags);
+                    ee.SetBreakpoint(vAddr, bpType, bpFlags);
                 }
                 else
                 {
@@ -219,10 +219,10 @@ namespace PX86.PS2Emulator.Debugger
                         ? vAddr & 0x1FFFFFFFu : vAddr;
                     uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
                         ? address - 0x1C000000u : vAddr;
-                    iop.SetBreakpoint(iopAddress, IOPProcessor.BP_Pause, bpFlags);
+                    iop.SetBreakpoint(iopAddress, bpType, bpFlags);
                 }
 
-                BreakPoints[cpuIndex][vAddr] = bpFlags;
+                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
             }
 
             return true;
@@ -302,6 +302,62 @@ namespace PX86.PS2Emulator.Debugger
             }
 
             return true;
+        }
+
+        public static bool ReapplyBreakpoints()
+        {
+            lock (BreakPointLock)
+            {
+                EEProcessor? ee = EEProcessor.instance;
+                IOPProcessor? iop = IOPProcessor.instance;
+                if ((BreakPoints[0].Count != 0 && ee == null) ||
+                    (BreakPoints[1].Count != 0 && iop == null))
+                    return false;
+
+                foreach (var breakpoint in BreakPoints[0])
+                    ee!.SetBreakpoint(breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
+
+                foreach (var breakpoint in BreakPoints[1])
+                {
+                    uint vAddr = breakpoint.Key;
+                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
+                        ? vAddr & 0x1FFFFFFFu : vAddr;
+                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
+                        ? address - 0x1C000000u : vAddr;
+                    iop!.SetBreakpoint(iopAddress, breakpoint.Value.Type, breakpoint.Value.Flags);
+                }
+            }
+
+            return true;
+        }
+
+        public static bool CpuStep(int cpuIndex)
+        {
+            EEProcessor? ee = EEProcessor.instance;
+            IOPProcessor? iop = IOPProcessor.instance;
+
+            if (cpuIndex == 0)
+                return ee != null && ee.runState != null && ee.Exec1() == 0;
+            if (cpuIndex == 1)
+                return iop != null && iop.runState != null && iop.Exec1() == 0;
+
+            return false;
+        }
+
+        public static void CpuStepOver(int cpuIndex)
+        {
+            EEProcessor? ee = EEProcessor.instance;
+            IOPProcessor? iop = IOPProcessor.instance;
+
+            if (cpuIndex == 0 && ee != null && ee.runState != null)
+                ee.runState->GlobalIndex++;
+            else if (cpuIndex == 1 && iop != null && iop.runState != null)
+                iop.runState->GlobalIndex++;
+        }
+
+        public static int ResetSystem()
+        {
+            return Program.instance?.Restart() ?? -2;
         }
     }
 }

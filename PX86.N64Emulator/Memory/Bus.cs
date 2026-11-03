@@ -77,6 +77,24 @@ namespace PX86.N64Emulator.Memory
             int result = cpu.tlb.Translate(address, false, out uint physical, out byte* memory, out byte type);
             if (result != 0) return result;
 
+            // Reads outside installed RDRAM return zero; the IPL3 probes for absent modules.
+            if (type == TLB.Hardware && physical >= RAM.InstalledRDRAMSize && physical < 0x03F00000)
+            {
+                cpu.GPr[register].u64 = 0;
+                return 0;
+            }
+
+            if (type == TLB.Hardware && physical < RAM.InstalledRDRAMSize)
+            {
+                cpu.GPr[register].u64 = rdram.ReadData(physical, bits);
+                if (linked)
+                {
+                    cpu.CPr[CPU.LLAddr] = physical >> 4;
+                    cpu.runState->Linked = 1;
+                }
+                return 0;
+            }
+
             ulong value;
             switch (type)
             {
@@ -178,7 +196,22 @@ namespace PX86.N64Emulator.Memory
                 return 0;
             }
 
+            // Writes outside installed RDRAM have no backing memory to modify.
+            if (type == TLB.Hardware && physical >= RAM.InstalledRDRAMSize && physical < 0x03F00000)
+            {
+                if (conditional) cpu.GPr[register].u64 = 0;
+                return 0;
+            }
+
             ulong value = cpu.GPr[register].u64;
+            if (type == TLB.Hardware && physical < RAM.InstalledRDRAMSize)
+            {
+                rdram.WriteData(physical, value, bits);
+                cpu.runState->Linked = 0;
+                if (conditional) cpu.GPr[register].u64 = 1;
+                return 0;
+            }
+
             switch (type)
             {
                 case TLB.BackingRAM:
@@ -235,7 +268,10 @@ namespace PX86.N64Emulator.Memory
                 {
                     if (bits != 32)
                         return CPU.HardwareUnavailable;
+                    bool calibrationPending = rdram.CalibrationPending;
                     int hardware = WriteHardware(physical, (uint)value);
+                    if (calibrationPending != rdram.CalibrationPending)
+                        cpu.tlb.ConfigureRDRAM();
                     if (hardware < 0)
                     {
                         cpu.LastError = $"N64 hardware write unavailable at 0x{physical:X8}.";

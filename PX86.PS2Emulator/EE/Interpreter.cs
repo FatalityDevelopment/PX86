@@ -215,10 +215,12 @@ namespace PX86.PS2Emulator.EE
 
         public int Exec1()
         {
+            if (runState == null)
+                return InvalidExecutionMemory;
 
             int rt;
 
-            if (runState->pendingInterrupt)
+            if (runState->pendingInterrupt && unchecked((int)(CPr[9] - runState->InterruptExecCount)) >= 0)
                 CheckInterrupts();
 
             byte doJump;
@@ -334,6 +336,43 @@ namespace PX86.PS2Emulator.EE
                 case 2: //------------------------------------------------- Jump
                     // Increment COUNT
                     CPr[9]++;
+
+                    if (execRAM != newRAM)
+                    {
+                        if (newRAM == RAM.EE)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to EE RAM.");
+                            ICache = EE_RAM_Cache;
+                            XCache = EE_RAM_XCache;
+                            ICachePtr = ICacheRAMPtr;
+                            runState->ICachePtr = (IntPtr)ICacheRAMPtr;
+                        }
+                        else if (newRAM == RAM.ROM0)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
+                            ICache = EE_ROM0_Cache;
+                            XCache = EE_ROM0_XCache;
+                            ICachePtr = ICacheROM0Ptr;
+                            runState->ICachePtr = (IntPtr)ICacheROM0Ptr;
+                        }
+                        else if (newRAM == RAM.EE_EXPANSION_RAM)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM.");
+                            ICache = EE_EXPANSION_Cache;
+                            XCache = EE_EXPANSION_XCache;
+                            ICachePtr = ICacheExpansionPtr;
+                            runState->ICachePtr = (IntPtr)ICacheExpansionPtr;
+                        }
+                        else
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE went rogue and leaped into unknown memory.");
+                            return InvalidExecutionMemory;
+                        }
+
+                        execRAM = newRAM;
+                        tlb.TranslateAddress((uint)runState->GlobalNewAddress, ref execMem);
+                        runState->BaseAddress = runState->NewBaseAddress;
+                    }
 
                     runState->GlobalAddress = runState->GlobalNewAddress;
 

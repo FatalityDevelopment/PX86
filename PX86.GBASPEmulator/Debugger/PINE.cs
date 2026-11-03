@@ -6,7 +6,7 @@ using PX86.PINE;
 namespace PX86.GBASPEmulator.Debugger
 {
     // Translates shared PINE operations into this console's Debugger calls.
-    public sealed class PINE : IPINE
+    public sealed unsafe class PINE : IPINE
     {
         public Action<byte, byte, byte[]>? PINECallback { get; set; }
 
@@ -14,16 +14,52 @@ namespace PX86.GBASPEmulator.Debugger
         {
             switch (command)
             {
+                case Commands.MsgListBreakpoints:
+                {
+                    if (data.Length != 1 || (data[0] != 0xFF && data[0] >= Debugger.BreakPoints.Length))
+                        break;
+
+                    byte[] response;
+                    lock (Debugger.BreakPointLock)
+                    {
+                        int count = 0;
+                        for (int cpu = 0; cpu < Debugger.BreakPoints.Length; cpu++)
+                            if (data[0] == 0xFF || data[0] == cpu)
+                                count += Debugger.BreakPoints[cpu].Count;
+                        if (count > 10000)
+                            break;
+
+                        response = new byte[4 + count * 6];
+                        BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)count);
+                        int offset = 4;
+                        for (int cpu = 0; cpu < Debugger.BreakPoints.Length; cpu++)
+                        {
+                            if (data[0] != 0xFF && data[0] != cpu)
+                                continue;
+                            foreach (var breakpoint in Debugger.BreakPoints[cpu])
+                            {
+                                BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(offset), breakpoint.Key);
+                                response[offset + 4] = breakpoint.Value.Type != 0 ? (byte)1 : (byte)0;
+                                // CodeDesigner replies number CPUs from 1; requests number them from 0.
+                                response[offset + 5] = (byte)(cpu + 1);
+                                offset += 6;
+                            }
+                        }
+                    }
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
                 case Commands.MsgSetBreakpoint:
                 {
-                    // [address:u32 LE][optional cpu:u8][optional flags:u8].
-                    if (data.Length < 4 || data.Length > 6)
+                    // [address:u32 LE], [address][cpu:u8], or [address][cpu][type:u8][flags:u8].
+                    if (data.Length != 4 && data.Length != 5 && data.Length != 7)
                         break;
 
                     uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
                     int cpuIndex = data.Length >= 5 ? data[4] : 0;
-                    byte flags = data.Length == 6 ? data[5] : (byte)0x09; // Pause + PINE callback.
-                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, flags);
+                    byte type = data.Length == 7 ? data[5] : (byte)0x01; // Pause.
+                    byte flags = data.Length == 7 ? data[6] : (byte)0x08; // PINE callback.
+                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, type, flags);
                     // Acceptance into the list only; CPU breakpoint handling is not wired.
                     PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
                     return;
@@ -125,7 +161,6 @@ namespace PX86.GBASPEmulator.Debugger
                 case Commands.MsgFrameAdvance:
                 case Commands.MsgGetFPS:
                 case Commands.MsgSetLimiterMode:
-                case Commands.MsgListBreakpoints:
                 case Commands.MsgDisassemble:
                 case Commands.MsgListFunctions:
                 case Commands.MsgGetSymbolByName:

@@ -20,21 +20,21 @@ namespace PX86.N64Emulator
         {
             X86InstructionSet s = new X86InstructionSet("RSP", 256);
 
-            s.Set(OpIndexes.ASM_ADD, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 0));
-            s.Set(OpIndexes.ASM_ADDU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 0));
-            s.Set(OpIndexes.ASM_SUB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 1));
-            s.Set(OpIndexes.ASM_SUBU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 1));
-            s.Set(OpIndexes.ASM_AND, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 2));
-            s.Set(OpIndexes.ASM_OR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 3));
-            s.Set(OpIndexes.ASM_XOR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 4));
-            s.Set(OpIndexes.ASM_NOR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, op.Rs, op.Rt, op.Rd, 5));
+            s.Set(OpIndexes.ASM_ADD, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 0));
+            s.Set(OpIndexes.ASM_ADDU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 0));
+            s.Set(OpIndexes.ASM_SUB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 1));
+            s.Set(OpIndexes.ASM_SUBU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 1));
+            s.Set(OpIndexes.ASM_AND, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 2));
+            s.Set(OpIndexes.ASM_OR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 3));
+            s.Set(OpIndexes.ASM_XOR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 4));
+            s.Set(OpIndexes.ASM_NOR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAlu(x, p, op.Rs, op.Rt, op.Rd, 5));
             s.Set(OpIndexes.ASM_SLT, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitSetLess(x, op.Rs, op.Rt, op.Rd, 0x9C));
             s.Set(OpIndexes.ASM_SLTU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitSetLess(x, op.Rs, op.Rt, op.Rd, 0x92));
-            s.Set(OpIndexes.ASM_ADDI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, op.Rs, op.Rt, op.Imm, 0));
-            s.Set(OpIndexes.ASM_ADDIU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, op.Rs, op.Rt, op.Imm, 0));
-            s.Set(OpIndexes.ASM_ANDI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, op.Rs, op.Rt, op.uImm, 2));
-            s.Set(OpIndexes.ASM_ORI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, op.Rs, op.Rt, op.uImm, 3));
-            s.Set(OpIndexes.ASM_XORI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, op.Rs, op.Rt, op.uImm, 4));
+            s.Set(OpIndexes.ASM_ADDI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, p, op.Rs, op.Rt, op.Imm, 0));
+            s.Set(OpIndexes.ASM_ADDIU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, p, op.Rs, op.Rt, op.Imm, 0));
+            s.Set(OpIndexes.ASM_ANDI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, p, op.Rs, op.Rt, op.uImm, 2));
+            s.Set(OpIndexes.ASM_ORI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, p, op.Rs, op.Rt, op.uImm, 3));
+            s.Set(OpIndexes.ASM_XORI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitAluImm(x, p, op.Rs, op.Rt, op.uImm, 4));
             s.Set(OpIndexes.ASM_SLTI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitSetLessImm(x, op.Rs, op.Rt, op.Imm, 0x9C));
             s.Set(OpIndexes.ASM_SLTIU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitSetLessImm(x, op.Rs, op.Rt, op.Imm, 0x92));
             s.Set(OpIndexes.ASM_LUI, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) =>
@@ -52,18 +52,18 @@ namespace PX86.N64Emulator
             s.Set(OpIndexes.ASM_BREAK, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) =>
                 x.OrMem32Imm32(X64Reg.R14, StateStatus, 3));
 
-            s.Set(OpIndexes.ASM_LB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, ref op, 8, true));
-            s.Set(OpIndexes.ASM_LBU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, ref op, 8, false));
-            s.Set(OpIndexes.ASM_LH, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, ref op, 16, true));
-            s.Set(OpIndexes.ASM_LHU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, ref op, 16, false));
-            s.Set(OpIndexes.ASM_LW, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, ref op, 32, false));
-            s.Set(OpIndexes.ASM_SB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, ref op, 8));
-            s.Set(OpIndexes.ASM_SH, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, ref op, 16));
-            s.Set(OpIndexes.ASM_SW, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, ref op, 32));
-            s.Set(OpIndexes.ASM_LWL, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoadPartial(x, ref op, true));
-            s.Set(OpIndexes.ASM_LWR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoadPartial(x, ref op, false));
-            s.Set(OpIndexes.ASM_SWL, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStorePartial(x, ref op, true));
-            s.Set(OpIndexes.ASM_SWR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStorePartial(x, ref op, false));
+            s.Set(OpIndexes.ASM_LB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, p, ref op, 8, true));
+            s.Set(OpIndexes.ASM_LBU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, p, ref op, 8, false));
+            s.Set(OpIndexes.ASM_LH, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, p, ref op, 16, true));
+            s.Set(OpIndexes.ASM_LHU, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, p, ref op, 16, false));
+            s.Set(OpIndexes.ASM_LW, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoad(x, p, ref op, 32, false));
+            s.Set(OpIndexes.ASM_SB, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, p, ref op, 8));
+            s.Set(OpIndexes.ASM_SH, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, p, ref op, 16));
+            s.Set(OpIndexes.ASM_SW, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStore(x, p, ref op, 32));
+            s.Set(OpIndexes.ASM_LWL, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoadPartial(x, p, ref op, true));
+            s.Set(OpIndexes.ASM_LWR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitLoadPartial(x, p, ref op, false));
+            s.Set(OpIndexes.ASM_SWL, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStorePartial(x, p, ref op, true));
+            s.Set(OpIndexes.ASM_SWR, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => EmitStorePartial(x, p, ref op, false));
 
             // COP0 is the SP and DP registers: the hardware's own handlers.
             s.Set(OpIndexes.ASM_MFC0, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) =>
@@ -142,11 +142,31 @@ namespace PX86.N64Emulator
         }
 
         // 0 add, 1 sub, 2 and, 3 or, 4 xor, 5 nor.
-        private static void EmitAlu(X64Emitter x, int rs, int rt, int rd, int kind)
+        private static void EmitAlu(X64Emitter x, X64RegPlan p, int rs, int rt, int rd, int kind)
         {
             if ((rd & 31) == 0) return;
-            LoadG(x, rs, X64Reg.RAX);
-            LoadG(x, rt, X64Reg.RCX);
+            if (p.TryGetConstGpr(rs, out ulong left) && p.TryGetConstGpr(rt, out ulong right))
+            {
+                uint value = kind switch
+                {
+                    0 => unchecked((uint)left + (uint)right),
+                    1 => unchecked((uint)left - (uint)right),
+                    2 => (uint)left & (uint)right,
+                    3 => (uint)left | (uint)right,
+                    4 => (uint)left ^ (uint)right,
+                    _ => ~((uint)left | (uint)right)
+                };
+                p.HotAluGpr = 0;
+                x.MovMem32Imm32(X64Reg.RBX, GprOffset(rd), unchecked((int)value));
+                return;
+            }
+            int previous = p.AllowHotAluReuse ? p.HotAluGpr : 0;
+            p.HotAluGpr = 0;
+            bool useHotRs = previous != 0 && previous == rs;
+            bool useHotRt = kind != 1 && previous != 0 && previous == rt;
+            if (!useHotRs && !useHotRt)
+                LoadG(x, rs, X64Reg.RAX);
+            LoadG(x, !useHotRs && useHotRt ? rs : rt, X64Reg.RCX);
             switch (kind)
             {
                 case 0: x.Add32RegReg(X64Reg.RAX, X64Reg.RCX); break;
@@ -157,11 +177,25 @@ namespace PX86.N64Emulator
                 default: x.Or32RegReg(X64Reg.RAX, X64Reg.RCX); x.Not32(X64Reg.RAX); break;
             }
             StoreG(x, rd, X64Reg.RAX);
+            if (kind != 5 && p.AllowHotAluReuse)
+                p.HotAluGpr = rd;
         }
 
-        private static void EmitAluImm(X64Emitter x, int rs, int rt, int imm, int kind)
+        private static void EmitAluImm(X64Emitter x, X64RegPlan p, int rs, int rt, int imm, int kind)
         {
             if ((rt & 31) == 0) return;
+            if (p.TryGetConstGpr(rs, out ulong known))
+            {
+                uint value = kind switch
+                {
+                    0 => unchecked((uint)known + (uint)imm),
+                    2 => (uint)known & (uint)imm,
+                    3 => (uint)known | (uint)imm,
+                    _ => (uint)known ^ (uint)imm
+                };
+                x.MovMem32Imm32(X64Reg.RBX, GprOffset(rt), unchecked((int)value));
+                return;
+            }
             LoadG(x, rs, X64Reg.RAX);
             switch (kind)
             {
@@ -221,8 +255,13 @@ namespace PX86.N64Emulator
         // ------------------------------------------------------------------
         // DMEM. ECX = the address (gpr[base] + offset), not yet masked.
 
-        private static void EmitAddress(X64Emitter x, int rs, int offset)
+        private static void EmitAddress(X64Emitter x, X64RegPlan p, int rs, int offset)
         {
+            if (p.TryGetConstGpr(rs, out ulong constant))
+            {
+                x.MovReg32Imm32(X64Reg.RCX, unchecked((int)((uint)constant + (uint)offset)));
+                return;
+            }
             LoadG(x, rs, X64Reg.RCX);
             if (offset != 0) x.Add32Imm(X64Reg.RCX, offset);
         }
@@ -274,9 +313,34 @@ namespace PX86.N64Emulator
                 JITx86_VR4300.InvalidateDmemWrite((offset + i) & 0xfff, 1);
         }
 
-        private static void EmitLoad(X64Emitter x, ref ICacheEntry op, int bits, bool signExtend)
+        private static void EmitLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool signExtend)
         {
-            EmitAddress(x, op.Rs, op.Imm);
+            // DMEM always wraps at 4 KiB and uses the RSP's native word storage.
+            // Constant and naturally aligned addresses need no runtime address,
+            // alignment or byte-lane computation.
+            if (p.TryGetConstGpr(op.Rs, out ulong baseAddress))
+            {
+                uint address = unchecked((uint)baseAddress + (uint)op.Imm) & 0xfff;
+                if ((address & (uint)((bits >> 3) - 1)) == 0)
+                {
+                    int offset = (int)address;
+                    if (bits == 8)
+                    {
+                        x.Movzx32FromMem8(X64Reg.RAX, X64Reg.R12, offset ^ 3);
+                        if (signExtend) { x.Shl32Imm(X64Reg.RAX, 24); x.Sar32Imm(X64Reg.RAX, 24); }
+                    }
+                    else if (bits == 16)
+                    {
+                        x.Movzx32FromMem16(X64Reg.RAX, X64Reg.R12, offset ^ 2);
+                        if (signExtend) { x.Shl32Imm(X64Reg.RAX, 16); x.Sar32Imm(X64Reg.RAX, 16); }
+                    }
+                    else
+                        x.Mov32(X64Reg.RAX, X64Reg.R12, offset);
+                    StoreG(x, op.Rt, X64Reg.RAX);
+                    return;
+                }
+            }
+            EmitAddress(x, p, op.Rs, op.Imm);
             if (bits == 8)
             {
                 EmitDmemByte(x, X64Reg.RCX, 0, X64Reg.RAX);
@@ -310,9 +374,25 @@ namespace PX86.N64Emulator
             StoreG(x, op.Rt, X64Reg.RAX);
         }
 
-        private static void EmitStore(X64Emitter x, ref ICacheEntry op, int bits)
+        private static void EmitStore(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits)
         {
-            EmitAddress(x, op.Rs, op.Imm);
+            if (p.TryGetConstGpr(op.Rs, out ulong baseAddress))
+            {
+                uint address = unchecked((uint)baseAddress + (uint)op.Imm) & 0xfff;
+                if ((address & (uint)((bits >> 3) - 1)) == 0)
+                {
+                    int offset = (int)address;
+                    x.MovReg32Imm32(X64Reg.RCX, offset);
+                    // Preserve executable DMEM invalidation even for constant stores.
+                    EmitDmemCodeCheck(x, bits >> 3);
+                    LoadG(x, op.Rt, X64Reg.R8);
+                    if (bits == 8) x.MovMem8FromReg8(X64Reg.R12, offset ^ 3, X64Reg.R8);
+                    else if (bits == 16) x.MovMem16FromReg16(X64Reg.R12, offset ^ 2, X64Reg.R8);
+                    else x.MovMem32(X64Reg.R12, offset, X64Reg.R8);
+                    return;
+                }
+            }
+            EmitAddress(x, p, op.Rs, op.Imm);
             EmitDmemCodeCheck(x, bits / 8);
             LoadG(x, op.Rt, X64Reg.R8);
             if (bits == 8)
@@ -345,9 +425,9 @@ namespace PX86.N64Emulator
 
         // LWL: bytes 0..(a & 3) of the aligned word into bits 31.., LWR: bytes (a & 3)..3,
         // each into bits 24 - 8i (CPU/RSP/Instructions.cs).
-        private static void EmitLoadPartial(X64Emitter x, ref ICacheEntry op, bool left)
+        private static void EmitLoadPartial(X64Emitter x, X64RegPlan p, ref ICacheEntry op, bool left)
         {
-            EmitAddress(x, op.Rs, op.Imm);
+            EmitAddress(x, p, op.Rs, op.Imm);
             LoadG(x, op.Rt, X64Reg.RAX);
             x.MovReg32Reg32(X64Reg.R10, X64Reg.RCX);
             x.And32Imm(X64Reg.R10, 3);              // a & 3
@@ -367,9 +447,9 @@ namespace PX86.N64Emulator
             StoreG(x, op.Rt, X64Reg.RAX);
         }
 
-        private static void EmitStorePartial(X64Emitter x, ref ICacheEntry op, bool left)
+        private static void EmitStorePartial(X64Emitter x, X64RegPlan p, ref ICacheEntry op, bool left)
         {
-            EmitAddress(x, op.Rs, op.Imm);
+            EmitAddress(x, p, op.Rs, op.Imm);
             LoadG(x, op.Rt, X64Reg.R11);
             x.MovReg32Reg32(X64Reg.R10, X64Reg.RCX);
             x.And32Imm(X64Reg.R10, 3);

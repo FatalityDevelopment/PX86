@@ -1,12 +1,78 @@
 namespace PX86.N64Emulator.HWController
 {
     // RDRAM chip registers (0x03F00000-0x03FFFFFF), separate from the RI controller.
-    // Four 2 MiB modules back the configured 8 MiB RDRAM.
-    public sealed partial class RDRAM
+    // Two 2 MiB modules are standard; the Expansion Pak adds two more.
+    public sealed unsafe partial class RDRAM
     {
-        private const int ModuleCount = 4;
+        private const int MaximumModules = 4;
+        private static int ModuleCount => (int)(Memory.RAM.InstalledRDRAMSize / 0x200000);
         private const int RegisterCount = 10;
-        private readonly uint[,] registers = new uint[ModuleCount, RegisterCount];
+        private readonly uint[,] registers = new uint[MaximumModules, RegisterCount];
+        public bool CalibrationPending { get; private set; }
+
+        // The six current-control bits are interleaved in the RDRAM MODE register.
+        // The IPL3 training loop searches for a stable read window. The analog
+        // response is approximated here: early settings fail, settled ones read.
+        private static uint CurrentControl(uint mode)
+        {
+            uint value = mode ^ 0xC0C0C0C0;
+            return ((value & 0x00000040) >> 6) | ((value & 0x00004000) >> 13) |
+                ((value & 0x00400000) >> 20) | ((value & 0x00000080) >> 4) |
+                ((value & 0x00008000) >> 11) | ((value & 0x00800000) >> 18);
+        }
+
+        private void UpdateCalibration()
+        {
+            CalibrationPending = false;
+            for (int module = 0; module < ModuleCount; module++)
+            {
+                if (CurrentControl(registers[module, 3]) < 16)
+                {
+                    CalibrationPending = true;
+                    return;
+                }
+            }
+        }
+
+        public ulong ReadData(uint address, int bits)
+        {
+            int module = (int)(address >> 21);
+            if (module >= ModuleCount || CurrentControl(registers[module, 3]) < 16)
+                return 0;
+
+            byte* memory = Memory.RAM.RDRAMPtr + address;
+            uint lane = address & 3;
+            return bits switch
+            {
+                8 => *(memory + ((int)(lane ^ 3) - (int)lane)),
+                16 => *(ushort*)(memory + ((int)(lane ^ 2) - (int)lane)),
+                32 => *(uint*)memory,
+                64 => ((ulong)*(uint*)memory << 32) | *(uint*)(memory + 4),
+                _ => 0
+            };
+        }
+
+        public void WriteData(uint address, ulong value, int bits)
+        {
+            byte* memory = Memory.RAM.RDRAMPtr + address;
+            uint lane = address & 3;
+            switch (bits)
+            {
+                case 8:
+                    *(memory + ((int)(lane ^ 3) - (int)lane)) = (byte)value;
+                    break;
+                case 16:
+                    *(ushort*)(memory + ((int)(lane ^ 2) - (int)lane)) = (ushort)value;
+                    break;
+                case 32:
+                    *(uint*)memory = (uint)value;
+                    break;
+                case 64:
+                    *(uint*)memory = (uint)(value >> 32);
+                    *(uint*)(memory + 4) = (uint)value;
+                    break;
+            }
+        }
 
         public void Reset()
         {
@@ -19,6 +85,7 @@ namespace PX86.N64Emulator.HWController
                 registers[module, 7] = 0x0040C0E0; // MIN_INTERVAL
                 registers[module, 9] = 0x00000500; // DEVICE_MANUF
             }
+            UpdateCalibration();
         }
 
         public uint Read(uint address)
@@ -45,12 +112,18 @@ namespace PX86.N64Emulator.HWController
             {
                 for (int module = 0; module < ModuleCount; module++)
                     registers[module, index] = value;
+                if (index == 3)
+                    UpdateCalibration();
                 return;
             }
 
             int selected = FindModule(address);
             if (selected >= 0)
+            {
                 registers[selected, index] = value;
+                if (index == 3)
+                    UpdateCalibration();
+            }
         }
 
         private int FindModule(uint address)

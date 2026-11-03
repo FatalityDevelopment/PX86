@@ -1,4 +1,4 @@
-using PX86.N64Emulator.Memory;
+﻿using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -207,8 +207,8 @@ namespace PX86.N64Emulator.HWController
                 else
                 {
                     // Past the end of RDRAM the fetch reads nothing: zero words (NOP).
-                    word0 = position <= RAM.RDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position) : 0;
-                    word1 = position <= RAM.RDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position + 4) : 0;
+                    word0 = position <= RAM.InstalledRDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position) : 0;
+                    word1 = position <= RAM.InstalledRDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position + 4) : 0;
                 }
 
                 uint opcode = (word0 >> 24) & 0x3f;
@@ -467,7 +467,7 @@ namespace PX86.N64Emulator.HWController
                                 if ((Status & 1u) != 0)
                                     packet[i] = *(uint*)(RAM.SPDMEMPtr + ((position + i * 4) & 0xfff));
                                 else
-                                    packet[i] = position + i * 4 <= RAM.RDRAMSize - 4 ? *(uint*)(RAM.RDRAMPtr + position + i * 4) : 0;
+                                    packet[i] = position + i * 4 <= RAM.InstalledRDRAMSize - 4 ? *(uint*)(RAM.RDRAMPtr + position + i * 4) : 0;
                             }
                             packet[44] = op.SecondTileLine;
                             packet[45] = op.SecondTileTmem;

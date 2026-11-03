@@ -68,6 +68,81 @@ namespace PX86.SNESEmulator.GSU
             return RunX(elapsed);
         }
 
+        // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
+        public int Exec1()
+        {
+            if (runState == null)
+                return HardwareUnavailable;
+
+            if (!Running)
+            {
+                credit = 0;
+                return 1;
+            }
+
+            runState->GlobalIndex = programBank == 0x70 || programBank == 0x71
+                ? ((uint)(programBank - 0x70) << 16) | GPr[15].u16 : uint.MaxValue;
+
+            ushort opcodeAddress = GPr[15].u16;
+            int offset = (ushort)(GPr[15].u16 - cacheBase);
+            if (offset >= 512 || !cacheValid[offset >> 4])
+            {
+                if (programBank <= 0x5F && (screenMode & 0x10) == 0)
+                    return 1;
+                if ((programBank == 0x70 || programBank == 0x71) && (screenMode & 0x08) == 0)
+                    return 1;
+            }
+
+            byte opcode = pipeline;
+            int fetchResult = bus.Read_GSU(this, ((uint)programBank << 16) | GPr[15].u16, OPCODE, 8);
+            if (fetchResult < 0)
+                return fetchResult;
+
+            pipeline = (byte)GPr[OPCODE].u16;
+            // Opcode bytes remain Raw32; ALT/B are decode-context fields.
+            byte alt = (byte)((status >> 8) & 3);
+            byte with = (byte)((status >> 12) & 1);
+            PX86.GSU.ICacheEntry uncached = default;
+            PX86.GSU.ICacheEntry* cached = runState->GlobalIndex < 0x20000
+                ? decodeCache + runState->GlobalIndex : &uncached;
+            int index;
+            if (cached->Width == 1 && cached->Raw8 == opcode && cached->Alt == alt && cached->With == with)
+                index = cached->Index;
+            else
+            {
+                index = PX86.GSU.Fetch(opcode, alt, with);
+                if (index >= 0)
+                {
+                    cached->Width = 1;
+                    cached->Raw32 = opcode;
+                    cached->Alt = alt;
+                    cached->With = with;
+                    cached->Index = (byte)index;
+                }
+            }
+            if (index < 0)
+                return UnknownInstruction;
+
+            pcWritten = false;
+            int result = ExecTable[index](this, opcode);
+            if (result < 0)
+                return result;
+
+            if (!pcWritten)
+                GPr[15].u16++;
+
+            // Re-map only after an executed opcode (PC or program bank can change).
+            runState->GlobalIndex = programBank == 0x70 || programBank == 0x71
+                ? ((uint)(programBank - 0x70) << 16) | GPr[15].u16 : uint.MaxValue;
+
+            if (!Running)
+                credit = 0;
+            else if (credit > 1364)
+                credit = 1364;
+
+            return 0;
+        }
+
         public long RunX(long masterCycles)
         {
             if (!Running)

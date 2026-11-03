@@ -23,6 +23,7 @@ namespace PX86.N64Emulator.HWController
         private VkPipelineLayout pipelineLayout;
         private VkPipeline viPipeline;
         private VkPipeline rdpTilePipeline;
+        private VkPipeline enhancedTilePipeline;
         private VkPipeline rdpLoadPipeline;
         // Decoded operations: DPC writes them into a host staging slot; a
         // submission copies them to the device-local operation buffer that
@@ -57,7 +58,8 @@ namespace PX86.N64Emulator.HWController
         private struct VIParameters
         {
             public uint Width, Height, Origin, Stride;
-            public uint Control, XScale, YScale, SrgbPresentation;
+            public uint Control, XScale, YScale, SrgbPresentation, RenderScale;
+            public float RenderFactor;
         }
 
 
@@ -147,7 +149,7 @@ namespace PX86.N64Emulator.HWController
             var info = new VkImageCreateInfo
             {
                 imageType = VkImageType.Image2D, format = VkFormat.R8G8B8A8Unorm,
-                extent = new VkExtent3D(OutputWidth, OutputHeight, 1),
+                extent = new VkExtent3D(OutputWidth * (uint)renderScale, OutputHeight * (uint)renderScale, 1),
                 mipLevels = 1, arrayLayers = 1, samples = VkSampleCountFlags.Count1,
                 tiling = VkImageTiling.Optimal,
                 usage = VkImageUsageFlags.Storage | VkImageUsageFlags.TransferSrc,
@@ -568,7 +570,7 @@ namespace PX86.N64Emulator.HWController
 
         private int CreateVIPipeline()
         {
-            var bindings = stackalloc VkDescriptorSetLayoutBinding[6];
+            var bindings = stackalloc VkDescriptorSetLayoutBinding[8];
             bindings[0] = new VkDescriptorSetLayoutBinding
             {
                 binding = 0, descriptorType = VkDescriptorType.StorageBuffer,
@@ -599,7 +601,17 @@ namespace PX86.N64Emulator.HWController
                 binding = 5, descriptorType = VkDescriptorType.StorageBuffer,
                 descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
             };
-            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 6, pBindings = bindings };
+            bindings[6] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 6, descriptorType = VkDescriptorType.StorageImage,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            bindings[7] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 7, descriptorType = VkDescriptorType.StorageImage,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 8, pBindings = bindings };
             VkResult result = api.vkCreateDescriptorSetLayout(in layout, out setLayout);
             if (result != VkResult.Success)
             {
@@ -623,7 +635,7 @@ namespace PX86.N64Emulator.HWController
 
             var sizes = stackalloc VkDescriptorPoolSize[2];
             sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = 5 };
-            sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = 1 };
+            sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = 3 };
             var pool = new VkDescriptorPoolCreateInfo { maxSets = 1, poolSizeCount = 2, pPoolSizes = sizes };
             result = api.vkCreateDescriptorPool(in pool, out descriptorPool);
             if (result == VkResult.Success)
@@ -646,7 +658,9 @@ namespace PX86.N64Emulator.HWController
             var operations = new VkDescriptorBufferInfo { buffer = operationBuffer, range = OperationBytes };
             var coverage = new VkDescriptorBufferInfo { buffer = coverageBuffer, range = CoverageSize };
             var versions = new VkDescriptorBufferInfo { buffer = versionBuffer, range = VersionBytes };
-            var writes = stackalloc VkWriteDescriptorSet[6];
+            var enhanced = new VkDescriptorImageInfo { imageView = enhancedView, imageLayout = VkImageLayout.General };
+            var depth = new VkDescriptorImageInfo { imageView = enhancedDepthView, imageLayout = VkImageLayout.General };
+            var writes = stackalloc VkWriteDescriptorSet[8];
             writes[0] = new VkWriteDescriptorSet
             {
                 dstSet = descriptorSet, dstBinding = 0, descriptorCount = 1,
@@ -677,7 +691,17 @@ namespace PX86.N64Emulator.HWController
                 dstSet = descriptorSet, dstBinding = 5, descriptorCount = 1,
                 descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &versions
             };
-            api.vkUpdateDescriptorSets(6, writes, 0, null);
+            writes[6] = new VkWriteDescriptorSet
+            {
+                dstSet = descriptorSet, dstBinding = 6, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &enhanced
+            };
+            writes[7] = new VkWriteDescriptorSet
+            {
+                dstSet = descriptorSet, dstBinding = 7, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &depth
+            };
+            api.vkUpdateDescriptorSets(8, writes, 0, null);
 
             if (GPUShader.CompileVI(out byte[] bytecode, out string context) < 0)
             {
@@ -716,6 +740,13 @@ namespace PX86.N64Emulator.HWController
                 return -2;
             }
             if (CreateComputePipeline(tileBytes, out rdpTilePipeline, "tile") < 0)
+                return -2;
+            if (GPUShader.CompileEnhancedRDPTiles(out byte[] enhancedBytes, out string enhancedError) < 0)
+            {
+                ErrorContext = enhancedError;
+                return -2;
+            }
+            if (CreateComputePipeline(enhancedBytes, out enhancedTilePipeline, "enhanced tile") < 0)
                 return -2;
             if (GPUShader.CompileRDPLoads(out byte[] loadBytes, out string loadError) < 0)
             {
@@ -831,9 +862,36 @@ namespace PX86.N64Emulator.HWController
                 }
                 if (segment.TilesX != 0 && segment.TilesY != 0)
                 {
+                    if (renderScale > 1)
+                    {
+                        // Preserve the RDRAM color and depth that existed before
+                        // these draws. The enhanced pass reads that prior state
+                        // for blending and depth tests, then the native pass
+                        // commits the hardware-visible RDRAM updates.
+                        EnsureEnhancedReady();
+                        RDPSegment enhancedSegment = segment;
+                        // Render at the allocated integer sample lattice. Fractional
+                        // presentation sizes are resolved by VI, not by changing
+                        // the RDP's subpixel ownership within framebuffer words.
+                        enhancedSegment.TilesX = (uint)renderScale;
+                        enhancedSegment.TilesY = BitConverter.SingleToUInt32Bits((float)renderScale);
+                        api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
+                            (uint)sizeof(RDPSegment), &enhancedSegment);
+                        api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, enhancedTilePipeline);
+                        api.vkCmdDispatch(command, segment.TilesX * (uint)renderScale,
+                            segment.TilesY * (uint)renderScale, 1);
+                        api.vkCmdPipelineBarrier2(command, &dependency);
+                    }
+
+                    api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
+                        (uint)sizeof(RDPSegment), &segment);
                     api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpTilePipeline);
                     api.vkCmdDispatch(command, segment.TilesX, segment.TilesY, 1);
-                    api.vkCmdPipelineBarrier2(command, &dependency);
+                    // The next segment requires this dependency. When this is
+                    // the last segment, the next RDP upload or VI scanout
+                    // supplies its own shader read/write memory dependency.
+                    if (s + 1 < segmentCount)
+                        api.vkCmdPipelineBarrier2(command, &dependency);
                 }
             }
         }
@@ -886,7 +944,9 @@ namespace PX86.N64Emulator.HWController
                 Origin = origin, Stride = registers[VI.Width],
                 Control = horizontal > 0 && vertical > 1 ? registers[VI.Control] : 0,
                 XScale = registers[VI.XScale], YScale = yScale,
-                SrgbPresentation = srgbPresentation ? 1u : 0u
+                SrgbPresentation = srgbPresentation ? 1u : 0u,
+                RenderScale = (uint)renderScale,
+                RenderFactor = renderFactor
             };
 
             var host = new VkMemoryBarrier2
@@ -911,11 +971,15 @@ namespace PX86.N64Emulator.HWController
                 imageMemoryBarrierCount = 1, pImageMemoryBarriers = &image
             };
             api.vkCmdPipelineBarrier2(command, &dependency);
+            EnsureEnhancedReady();
             api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, viPipeline);
             VkDescriptorSet set = descriptorSet;
             api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &set, 0, null);
             api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(VIParameters), &parameters);
-            api.vkCmdDispatch(command, (scanoutWidth + 15) / 16, (scanoutHeight + 15) / 16, 1);
+            api.vkCmdDispatch(command, ((uint)MathF.Ceiling(scanoutWidth * renderFactor) + 15) / 16,
+                ((uint)MathF.Ceiling(scanoutHeight * renderFactor) + 15) / 16, 1);
+            // Enhanced color persists across VI frames, just like native RDRAM.
+            // VI often scans a framebuffer rendered during an earlier frame.
 
             image.srcStageMask = VkPipelineStageFlags2.ComputeShader;
             image.srcAccessMask = VkAccessFlags2.ShaderStorageWrite;
@@ -977,18 +1041,24 @@ namespace PX86.N64Emulator.HWController
             int x = (width - destinationWidth) / 2, y = (height - destinationHeight) / 2;
             int mode = Volatile.Read(ref graphicsMode);
             if (mode >= 2)
-                RecordUpscaling(command, (int)scanoutWidth, (int)scanoutHeight, mode);
+                RecordUpscaling(command, (int)MathF.Ceiling(scanoutWidth * renderFactor),
+                    (int)MathF.Ceiling(scanoutHeight * renderFactor), mode);
 
+            bool filteredNative = mode >= 2;
             var region = new BlitRegion
             {
                 Source = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
-                SourceEnd = new VkOffset3D((int)scanoutWidth * (mode >= 2 ? UpscaleFactor : 1),
-                    (int)scanoutHeight * (mode >= 2 ? UpscaleFactor : 1), 1),
+                SourceEnd = new VkOffset3D(filteredNative
+                        ? (int)MathF.Ceiling(MathF.Ceiling(scanoutWidth * renderFactor) * Math.Max(UpscaleFactor, renderFactor) / renderFactor)
+                        : (int)MathF.Ceiling(scanoutWidth * renderFactor),
+                    filteredNative
+                        ? (int)MathF.Ceiling(MathF.Ceiling(scanoutHeight * renderFactor) * Math.Max(UpscaleFactor, renderFactor) / renderFactor)
+                        : (int)MathF.Ceiling(scanoutHeight * renderFactor), 1),
                 Destination = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
                 DestinationStart = new VkOffset3D(x, y, 0),
                 DestinationEnd = new VkOffset3D(x + destinationWidth, y + destinationHeight, 1)
             };
-            api.vkCmdBlitImage(command, mode >= 2 ? upscaledImage : outputImage, VkImageLayout.TransferSrcOptimal,
+            api.vkCmdBlitImage(command, filteredNative ? upscaledImage : outputImage, VkImageLayout.TransferSrcOptimal,
                 images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region,
                 mode == 0 ? VkFilter.Nearest : VkFilter.Linear);
 
@@ -1001,6 +1071,8 @@ namespace PX86.N64Emulator.HWController
         private void ReleaseGPU()
         {
             ReleaseUpscaling();
+            ReleaseEnhancedImage();
+            if (enhancedTilePipeline != VkPipeline.Null) api.vkDestroyPipeline(enhancedTilePipeline);
             if (viPipeline != VkPipeline.Null) api.vkDestroyPipeline(viPipeline);
             if (rdpTilePipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpTilePipeline);
             if (rdpLoadPipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpLoadPipeline);

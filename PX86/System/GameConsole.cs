@@ -108,6 +108,7 @@ namespace PX86
         bool SelectSaveStateSlot(string gameFile, int slot);
         bool PrepareState(int slot);
         int Start();
+        int Restart();
         // The running console receives committed settings directly from Apply.
         void ApplyLiveSettings(bool fpsLimit) { }
         // The side panel's FPS Limit toggle: this session only, nothing saved or reloaded.
@@ -118,6 +119,6 @@ namespace PX86
 
     public interface IConsoleRegistration
     {
-        void Register(GraphicsSystem graphics, UserInterface ui);
+        void Register(GraphicsSystem graphics, UserInterface? ui);
     }
 }

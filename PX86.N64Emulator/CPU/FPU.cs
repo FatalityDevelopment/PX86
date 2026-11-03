@@ -97,12 +97,6 @@ namespace PX86.N64Emulator
             if (taken)
             {
                 cpu.runState->BranchIndex = unchecked(cpu.runState->GlobalIndex + 1 + (ulong)(long)instruction.Imm);
-                if (cpu.runState->BranchIndex == cpu.runState->GlobalIndex &&
-                    ((cpu.CPr[Status] & 7) != 1 || (cpu.CPr[Status] & 0xff00) == 0))
-                {
-                    cpu.LastError = $"N64 VR4300 critical system halt: self-branch at PC=0x{cpu.runState->GlobalIndex << 2:X16}, instruction=0x{instruction.Raw32:X8}, Status=0x{cpu.CPr[Status]:X8}, Cause=0x{cpu.CPr[Cause]:X8}, MI=0x{cpu.bus.mi.Pending:X8}, mask=0x{cpu.bus.mi.Mask:X8}.";
-                    return CriticalError;
-                }
             }
             return 0;
         }
@@ -119,12 +113,6 @@ namespace PX86.N64Emulator
             if (taken)
             {
                 cpu.runState->BranchIndex = unchecked(cpu.runState->GlobalIndex + 1 + (ulong)(long)instruction.Imm);
-                if (cpu.runState->BranchIndex == cpu.runState->GlobalIndex &&
-                    ((cpu.CPr[Status] & 7) != 1 || (cpu.CPr[Status] & 0xff00) == 0))
-                {
-                    cpu.LastError = $"N64 VR4300 critical system halt: self-branch at PC=0x{cpu.runState->GlobalIndex << 2:X16}, instruction=0x{instruction.Raw32:X8}, Status=0x{cpu.CPr[Status]:X8}, Cause=0x{cpu.CPr[Cause]:X8}, MI=0x{cpu.bus.mi.Pending:X8}, mask=0x{cpu.bus.mi.Mask:X8}.";
-                    return CriticalError;
-                }
             }
             else
             {
@@ -146,12 +134,6 @@ namespace PX86.N64Emulator
             if (taken)
             {
                 cpu.runState->BranchIndex = unchecked(cpu.runState->GlobalIndex + 1 + (ulong)(long)instruction.Imm);
-                if (cpu.runState->BranchIndex == cpu.runState->GlobalIndex &&
-                    ((cpu.CPr[Status] & 7) != 1 || (cpu.CPr[Status] & 0xff00) == 0))
-                {
-                    cpu.LastError = $"N64 VR4300 critical system halt: self-branch at PC=0x{cpu.runState->GlobalIndex << 2:X16}, instruction=0x{instruction.Raw32:X8}, Status=0x{cpu.CPr[Status]:X8}, Cause=0x{cpu.CPr[Cause]:X8}, MI=0x{cpu.bus.mi.Pending:X8}, mask=0x{cpu.bus.mi.Mask:X8}.";
-                    return CriticalError;
-                }
             }
             return 0;
         }
@@ -168,12 +150,6 @@ namespace PX86.N64Emulator
             if (taken)
             {
                 cpu.runState->BranchIndex = unchecked(cpu.runState->GlobalIndex + 1 + (ulong)(long)instruction.Imm);
-                if (cpu.runState->BranchIndex == cpu.runState->GlobalIndex &&
-                    ((cpu.CPr[Status] & 7) != 1 || (cpu.CPr[Status] & 0xff00) == 0))
-                {
-                    cpu.LastError = $"N64 VR4300 critical system halt: self-branch at PC=0x{cpu.runState->GlobalIndex << 2:X16}, instruction=0x{instruction.Raw32:X8}, Status=0x{cpu.CPr[Status]:X8}, Cause=0x{cpu.CPr[Cause]:X8}, MI=0x{cpu.bus.mi.Pending:X8}, mask=0x{cpu.bus.mi.Mask:X8}.";
-                    return CriticalError;
-                }
             }
             else
             {

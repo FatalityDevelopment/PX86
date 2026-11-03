@@ -13,7 +13,7 @@ namespace PX86.GBAEmulator.SaveStates
     {
 
         // Slot files and selection belong to this console's save-state subsystem.
-        private static string StateDirectory(string gameFile)
+        internal static string StateDirectory(string gameFile)
         {
             string file = Path.GetFileName(gameFile);
             if (string.IsNullOrWhiteSpace(file)) return string.Empty;

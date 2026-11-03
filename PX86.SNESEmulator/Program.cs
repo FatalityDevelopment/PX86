@@ -15,12 +15,15 @@ namespace PX86.SNESEmulator
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
+        public static Program? instance;
+
         private long CPUClockFrequency => bus.cartridge.MasterClock;
         private const long AudioClockFrequency = 1_024_000;
         public const int cpuCycleLimit = 32;
 
         private readonly GraphicsSystem gs;
-        private volatile bool paused;
+        internal volatile bool paused;
+        internal volatile bool running;
         private volatile bool LimitFPS;
         private Bus bus = null!;
         private MainCPU scpu = null!;
@@ -28,7 +31,7 @@ namespace PX86.SNESEmulator
         private PPUVulkan renderer = null!;
         public SidePanel SidePanel = null!;
         public string ErrorMessageString = string.Empty;
-        private string loadedGameFile = string.Empty;
+        internal string loadedGameFile = string.Empty;
         public string GameTitle = string.Empty;
 
         SidePanel IConsoleBackend.SidePanel => SidePanel;
@@ -49,6 +52,7 @@ namespace PX86.SNESEmulator
         }
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
             gs = graphics;
         }
 
@@ -69,6 +73,9 @@ namespace PX86.SNESEmulator
 
             scpu.Init();
             smp.Init();
+            Debugger.Debugger.scpu = scpu;
+            Debugger.Debugger.smp = smp;
+            Debugger.Debugger.gsu = bus.gsu;
 
             renderer = new PPUVulkan(gs, bus.ppu, bus, scpu);
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Super Nintendo"));
@@ -99,7 +106,7 @@ namespace PX86.SNESEmulator
             ];
 
             SidePanel.AddStateButton("Playback", playbackStates, 0, 0, PX86.SidePanel.Alignment.Top);
-            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("Super Nintendo");
             SidePanel.AddConsoleButtons("Super Nintendo");
             SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, PX86.SidePanel.Alignment.Top, () =>
@@ -116,6 +123,13 @@ namespace PX86.SNESEmulator
                 {
                     CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
                 }
+            });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
             });
         }
 
@@ -165,6 +179,27 @@ namespace PX86.SNESEmulator
             }
             ErrorMessageString = string.Empty;
             return true;
+        }
+
+        public int Restart()
+        {
+            Stop(restarting: true);
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restarted))
+            {
+                ErrorMessageString = "Restart could not queue breakpoint restoration: another command is pending.";
+                return -2;
+            }
+
+            try
+            {
+                return Start();
+            }
+            finally
+            {
+                // A failed launch can return before its command loop consumes this.
+                if (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.Restarted)
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+            }
         }
 
         public int Start()
@@ -238,7 +273,15 @@ namespace PX86.SNESEmulator
 
             GameConsole.Audio.Clear();
             gs.SetCaptionPlaying($"[SNES] {GameTitle}");
-            return RunEmulator();
+            running = true;
+            try
+            {
+                return RunEmulator();
+            }
+            finally
+            {
+                running = false;
+            }
         }
 
         private unsafe int RunEmulator()
@@ -265,6 +308,13 @@ namespace PX86.SNESEmulator
             {
                 switch (CrossThreadCMD.GameCMD)
                 {
+                    case (int)CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return Restart();
+                    case (int)CrossThreadCMD.CMD.Restarted:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Debugger.Debugger.ReapplyBreakpoints();
+                        break;
                     case (int)CrossThreadCMD.CMD.MemoryDump:
                     {
                         commandFile = CrossThreadCMD.GameMSG;
@@ -440,7 +490,7 @@ namespace PX86.SNESEmulator
 
         // A full session stop. PX86 selects and loads each cartridge separately.
         // Keep initialized device objects, but never retain a game's contents.
-        public void Stop()
+        public void Stop(bool restarting = false)
         {
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();
@@ -455,7 +505,8 @@ namespace PX86.SNESEmulator
                 if (bus.cartridge.Save() < 0)
                     saveError = "SNES cartridge SRAM save failed: " + bus.cartridge.SaveFile;
 
-                bus.cartridge.Unload();
+                if (!restarting)
+                    bus.cartridge.Unload();
                 bus.Reset();
             }
 
@@ -472,12 +523,16 @@ namespace PX86.SNESEmulator
             }
 
             paused = false;
-            GameTitle = string.Empty;
+            if (!restarting)
+                GameTitle = string.Empty;
             ErrorMessageString = saveError;
         }
 
         public void TearDown()
         {
+            Debugger.Debugger.scpu = null;
+            Debugger.Debugger.smp = null;
+            Debugger.Debugger.gsu = null;
             if (bus == null)
                 return;
 
@@ -503,10 +558,10 @@ namespace PX86.SNESEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
             GameConsole.RegisterBackend(Consoles.SNES, new Program(graphics));
-            ui.RegisterConsole(Consoles.SNES, "Super Nintendo", "Console-06.png", new PX86.Menus.ConsoleSettings.SuperNintendo(),
+            ui?.RegisterConsole(Consoles.SNES, "Super Nintendo", "Console-06.png", new PX86.Menus.ConsoleSettings.SuperNintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),
                 new ConsoleMenuAction("────────", ""),

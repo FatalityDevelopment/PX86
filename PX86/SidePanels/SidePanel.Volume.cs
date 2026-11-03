@@ -39,7 +39,7 @@ namespace PX86
                 new ButtonState("\uE767", "Volume", () => ToggleVolumeMute()),
                 new ButtonState("\uE74F", "Muted", () => ToggleVolumeMute())
             ], 0, 0, Alignment.Center);
-            AddButton("Screenshot", "\uE722", "Screenshot", 1, Alignment.Center, CaptureScreenshot);
+            AddButton("Screenshot", "\uE722", "Screenshot", 1, Alignment.Center, () => CaptureScreenshot());
             // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
             // FPS Limit, Memory Dump, Settings.
             AddStateButton("FpsLimit", [

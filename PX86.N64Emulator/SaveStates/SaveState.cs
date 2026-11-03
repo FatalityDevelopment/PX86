@@ -10,7 +10,7 @@ namespace PX86.N64Emulator.SaveStates
     public static class SaveState
     {
         // Slot files and selection belong to this console's save-state subsystem.
-        private static string StateDirectory(string gameFile)
+        internal static string StateDirectory(string gameFile)
         {
             string file = Path.GetFileName(gameFile);
             if (string.IsNullOrWhiteSpace(file)) return string.Empty;
@@ -175,6 +175,7 @@ namespace PX86.N64Emulator.SaveStates
                 // The archive and cartridge identity must validate before hardware state is changed.
                 cpu.ReadState(reader);
                 bus.ReadState(reader, version, out rspCyclesPending);
+                cpu.tlb.ConfigureRDRAM();
                 if (version <= 3)
                 {
                     // Earlier states stored unconsumed RSP work in three-tick units.

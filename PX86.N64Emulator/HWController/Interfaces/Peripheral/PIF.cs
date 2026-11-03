@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -13,6 +13,11 @@ namespace PX86.N64Emulator.HWController
         private readonly GCHandle pin;
         public readonly byte* Memory;
         public readonly Controller controller = new();
+        public bool ControllerPakEnabled;
+        private readonly byte[] controllerPak = new byte[0x8000];
+        private bool controllerPakDirty;
+        private readonly string controllerPakPath = Path.Combine(AppContext.BaseDirectory,
+            "Devices", "Consoles", "Nintendo 64", "ControllerPaks", "Port1.mpk");
         public string Error = string.Empty;
         public bool Loaded;
 
@@ -66,8 +71,51 @@ namespace PX86.N64Emulator.HWController
         public byte ReadRAM(int address) => data[ROMSize + (address ^ 3)];
         public void WriteRAM(int address, byte value) => data[ROMSize + (address ^ 3)] = value;
 
+        public bool LoadControllerPak()
+        {
+            Error = string.Empty;
+            if (!File.Exists(controllerPakPath))
+                return true;
+            try
+            {
+                using FileStream file = new(controllerPakPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (file.Length != controllerPak.Length)
+                {
+                    Error = "N64 Controller Pak must contain 32768 bytes: " + controllerPakPath;
+                    return false;
+                }
+                file.ReadExactly(controllerPak);
+                controllerPakDirty = false;
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Error = ex.Message;
+                return false;
+            }
+        }
+
+        public bool FlushControllerPak()
+        {
+            if (!controllerPakDirty)
+                return true;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(controllerPakPath)!);
+                File.WriteAllBytes(controllerPakPath, controllerPak);
+                controllerPakDirty = false;
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Error = ex.Message;
+                return false;
+            }
+        }
+
         public void Dispose()
         {
+            FlushControllerPak();
             if (pin.IsAllocated)
                 pin.Free();
         }

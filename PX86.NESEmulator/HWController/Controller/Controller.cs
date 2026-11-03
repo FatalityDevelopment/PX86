@@ -3,7 +3,7 @@ namespace PX86.NESEmulator.HWController
     public sealed partial class Controller
     {
         public const byte A = 1, B = 2, Select = 4, Start = 8, Up = 16, Down = 32, Left = 64, Right = 128;
-        private readonly byte[] buttons = new byte[2];
+        internal readonly byte[] buttons = new byte[2];
         private readonly byte[] shift = new byte[2];
         private bool strobe;
         // Zapper signals use D3 (active-low light) and D4 (trigger) on both ports.

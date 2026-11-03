@@ -27,15 +27,14 @@ namespace PX86
         public IntPtr Handle => hwnd;
         public IntPtr HInstance => GetModuleHandle(null);
         private readonly ManualResetEventSlim closed = new(false);
+        private readonly ManualResetEventSlim created = new(false);
         public void WaitForClose() => closed.Wait();
 
         // The emulator releases its GPU surface before the native window is destroyed.
         // The close request must never block the Win32 message thread.
         public void CompleteShutdown()
         {
-            if (Volatile.Read(ref shutdownRequested) == 0)
-                return;
-
+            Interlocked.Exchange(ref shutdownRequested, 1);
             IntPtr window = hwnd;
             if (window != IntPtr.Zero)
                 PostMessage(window, WM_FINISH_SHUTDOWN, IntPtr.Zero, IntPtr.Zero);
@@ -60,6 +59,7 @@ namespace PX86
         private int shutdownRequested;
         private readonly int width;
         private readonly int height;
+        private readonly bool hidden;
         private WndProcDelegate wndProcThunk;
         private IntPtr gameReticleCursor;
         private IntPtr windowIconLarge;
@@ -74,11 +74,12 @@ namespace PX86
         private WindowCaption captionRates;
         private WindowCaption captionPlaying;
 
-        public Window(bool enabled, int width = 1024, int height = 768)
+        public Window(bool enabled, int width = 1024, int height = 768, bool hidden = false)
         {
             Enabled = enabled;
             this.width = width;
             this.height = height;
+            this.hidden = hidden;
 
             if (!enabled)
                 return;
@@ -88,6 +89,9 @@ namespace PX86
             thread.IsBackground = true;
             thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
+            // Console Init() needs a valid surface even when no UI page is shown.
+            if (!created.Wait(TimeSpan.FromSeconds(10)) || hwnd == IntPtr.Zero)
+                throw new InvalidOperationException("Could not create the PX86 render window.");
         }
 
         private const uint WM_FINISH_SHUTDOWN = 0x8008;
@@ -179,6 +183,7 @@ namespace PX86
 
         public void ShowMetrics()
         {
+            if (hidden) return;
             metricsRequestedVisible = true;
             if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_UPDATE_METRICS_VISIBILITY, IntPtr.Zero, IntPtr.Zero);
         }
@@ -193,6 +198,7 @@ namespace PX86
         // We only provide native window ownership and UI-thread marshalling.
         public void SetSidePanel(SidePanel? panel)
         {
+            if (hidden) return;
             lock (panelLock)
             {
                 requestedPanel = panel;
@@ -321,7 +327,17 @@ namespace PX86
             int outerWidth = rect.right - rect.left;
             int outerHeight = rect.bottom - rect.top;
 
-            hwnd = CreateWindowEx(0, wc.lpszClassName, "PX86 - Powered by Fatality", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, outerWidth, outerHeight, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            hwnd = CreateWindowEx(0, wc.lpszClassName, "PX86 - Powered by Fatality",
+                WS_OVERLAPPEDWINDOW | (hidden ? 0u : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
+                outerWidth, outerHeight, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            if (hwnd == IntPtr.Zero)
+            {
+                Enabled = false;
+                running = false;
+                created.Set();
+                closed.Set();
+                return;
+            }
 
             if (hwnd != IntPtr.Zero)
             {
@@ -345,7 +361,7 @@ namespace PX86
                     SendMessage(hwnd, WM_SETICON, (IntPtr)1, windowIconLarge);
             }
 
-            if (hwnd != IntPtr.Zero)
+            if (!hidden)
             {
                 captionRates = new WindowCaption(hwnd);
                 captionPlaying = new WindowCaption(hwnd, centered: true, rightOverlay: captionRates);
@@ -358,6 +374,7 @@ namespace PX86
                 RefreshSidePanel();
                 RefreshUserInterface();
             }
+            created.Set();
 
             while (running && GetMessage(out MSG msg, IntPtr.Zero, 0, 0))
             {
@@ -408,7 +425,7 @@ namespace PX86
                     RECT sizeRect = new RECT { left = 0, top = 0, right = clientWidth, bottom = clientHeight };
                     if (AdjustWindowRectEx(ref sizeRect, WS_OVERLAPPEDWINDOW, false, 0))
                     {
-                        ShowWindow(hWnd, 9); // SW_RESTORE: apply requested size even if maximized.
+                        if (!hidden) ShowWindow(hWnd, 9); // SW_RESTORE: keep hidden launch surfaces hidden.
                         SetWindowPos(hWnd, IntPtr.Zero, 0, 0, sizeRect.right - sizeRect.left, sizeRect.bottom - sizeRect.top,
                             SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
                     }
@@ -539,6 +556,18 @@ namespace PX86
                 case WM_CLOSE:
                     if (Volatile.Read(ref shutdownRequested) != 0)
                         return IntPtr.Zero;
+
+                    // Automation closes a hidden host without a confirmation dialog.
+                    // Keep its surface alive until the console has released Vulkan.
+                    if (hidden)
+                    {
+                        if (Interlocked.Exchange(ref shutdownRequested, 1) == 0)
+                        {
+                            Enabled = false;
+                            OnCloseRequested?.Invoke();
+                        }
+                        return IntPtr.Zero;
+                    }
 
                     if (running && ConfirmProcessExit(hWnd) != IDYES)
                         return IntPtr.Zero;

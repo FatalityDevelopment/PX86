@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -57,7 +57,7 @@ namespace PX86.GameDatabase
             {
                 Consoles.PS1 => "PS1", Consoles.PS2 => "PS2", Consoles.Xbox => "XBOX",
                 Consoles.GameCube => "GC", Consoles.GameBoy => "GB", Consoles.GameBoyColor => "GBC", Consoles.GBA => "GBA",
-                Consoles.SNES => "SNES", Consoles.NES => "NES",
+                Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64",
                 _ => string.Empty
             };
         }
@@ -73,6 +73,10 @@ namespace PX86.GameDatabase
             name = Regex.Replace(name,
                 @"[\(\[]\s*(?:GBC\s*,\s*SGB\s+Enhanced|GBC\s+Enhanced|SGB\s+Enhanced|GB\s+Compatible|GBC\s+Compatible|USA|Europe|World|Japan|Australia|Korea|Asia|Canada|Brazil|France|Germany|Spain|Italy|UK|EU|NTSC|PAL|U|E|J|W)(?:\s*[,/+-]\s*(?:USA|Europe|World|Japan|Australia|Korea|Asia|Canada|Brazil|France|Germany|Spain|Italy|UK|EU|NTSC|PAL|U|E|J|W))*\s*[\)\]]",
                 " ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            // Revision tags are file metadata, not title characters. GameDB also
+            // needs the revision-independent key when searching for shared covers.
+            name = Regex.Replace(name, @"[\(\[]\s*Rev(?:ision)?\s*[0-9]+\s*[\)\]]", " ",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             string decomposed = name.Normalize(NormalizationForm.FormKD);
             var result = new StringBuilder(decomposed.Length);
             foreach (char character in decomposed)

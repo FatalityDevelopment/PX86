@@ -1,4 +1,4 @@
-using PX86.N64Emulator.Memory;
+﻿using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -27,15 +27,15 @@ namespace PX86.N64Emulator.HWController
                     uint cart = Registers[1] + i;
                     if (cart >= 0x10000000 && cart - 0x10000000 < bus.cartridge.ROMSize)
                     {
-                        if (!toCartridge && dram < RAM.RDRAMSize)
+                        if (!toCartridge && dram < RAM.InstalledRDRAMSize)
                             RAM.RDRAMPtr[dram ^ 3] = bus.cartridge.ROM[(cart - 0x10000000) ^ 3];
                     }
                     else if (cart >= 0x08000000 && cart < 0x10000000 &&
                         bus.cartridge.SaveType == Cartridge.SaveKind.FlashRAM)
                     {
                         if (toCartridge)
-                            bus.cartridge.FlashDmaWrite(cart, dram < RAM.RDRAMSize ? RAM.RDRAMPtr[dram ^ 3] : (byte)0);
-                        else if (dram < RAM.RDRAMSize)
+                            bus.cartridge.FlashDmaWrite(cart, dram < RAM.InstalledRDRAMSize ? RAM.RDRAMPtr[dram ^ 3] : (byte)0);
+                        else if (dram < RAM.InstalledRDRAMSize)
                             RAM.RDRAMPtr[dram ^ 3] = bus.cartridge.FlashDmaRead(cart);
                     }
                     else if (cart >= 0x08000000 && cart < 0x10000000 &&
@@ -46,15 +46,15 @@ namespace PX86.N64Emulator.HWController
                         uint offset = cart & 0x7fff;
                         if (toCartridge)
                         {
-                            bus.cartridge.Save[offset ^ 3] = dram < RAM.RDRAMSize ? RAM.RDRAMPtr[dram ^ 3] : (byte)0;
+                            bus.cartridge.Save[offset ^ 3] = dram < RAM.InstalledRDRAMSize ? RAM.RDRAMPtr[dram ^ 3] : (byte)0;
                             bus.cartridge.Dirty = true;
                         }
-                        else if (dram < RAM.RDRAMSize)
+                        else if (dram < RAM.InstalledRDRAMSize)
                         {
                             RAM.RDRAMPtr[dram ^ 3] = bus.cartridge.Save[offset ^ 3];
                         }
                     }
-                    else if (!toCartridge && dram < RAM.RDRAMSize)
+                    else if (!toCartridge && dram < RAM.InstalledRDRAMSize)
                     {
                         RAM.RDRAMPtr[dram ^ 3] = (byte)((cart & 1) == 0 ? cart >> 8 : cart);
                     }

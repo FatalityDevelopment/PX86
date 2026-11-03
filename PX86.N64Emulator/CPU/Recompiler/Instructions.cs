@@ -204,20 +204,54 @@ namespace PX86.N64Emulator
         // ------------------------------------------------------------------
         // ALU
 
+        // Compile-time values are always written to the architectural GPR. The
+        // native chain never relies on a delayed write when entering an exit.
+        private static void EmitConstantGpr(X64Emitter x, X64RegPlan p, int reg, ulong value)
+        {
+            if (reg == 0) return;
+            if (value == unchecked((ulong)(long)(int)value))
+                x.MovMem64Imm32(p.GPrBase, X64RegPlan.GprOffset(reg), unchecked((int)value));
+            else
+            {
+                x.MovReg64Imm64(X64Reg.RAX, unchecked((long)value));
+                StoreGpr(x, p, reg, X64Reg.RAX);
+            }
+        }
+
         private static void EmitAdd32(X64Emitter x, X64RegPlan p, int rs, int rt, int rd, bool trap, bool subtract)
         {
-            LoadGpr(x, p, rs, X64Reg.RAX);
-            if ((rt & 31) == 0) x.Xor32RegReg(X64Reg.RCX, X64Reg.RCX);
-            else x.Mov32(X64Reg.RCX, p.GPrBase, X64RegPlan.GprOffset(rt & 31));
+            if (!trap && p.TryGetConstGpr(rs, out ulong left) && p.TryGetConstGpr(rt, out ulong right))
+            {
+                uint value = subtract ? unchecked((uint)left - (uint)right) : unchecked((uint)left + (uint)right);
+                EmitConstantGpr(x, p, rd, unchecked((ulong)(long)(int)value));
+                p.HotAluGpr = 0;
+                return;
+            }
+            int previous = p.AllowHotAluReuse ? p.HotAluGpr : 0;
+            p.HotAluGpr = 0;
+            bool useHotRs = !trap && previous != 0 && previous == rs;
+            bool useHotRt = !trap && !subtract && previous != 0 && previous == rt;
+            if (!useHotRs && !useHotRt)
+                LoadGpr(x, p, rs, X64Reg.RAX);
+            int other = !useHotRs && useHotRt ? rs : rt;
+            if ((other & 31) == 0) x.Xor32RegReg(X64Reg.RCX, X64Reg.RCX);
+            else x.Mov32(X64Reg.RCX, p.GPrBase, X64RegPlan.GprOffset(other & 31));
             if (subtract) x.Sub32RegReg(X64Reg.RAX, X64Reg.RCX);
             else x.Add32RegReg(X64Reg.RAX, X64Reg.RCX);
             if (trap)
                 AddException(x, p, x.JoRel32Placeholder(), CPU.Overflow);
             StoreGprSext32(x, p, rd, X64Reg.RAX);
+            if (!trap && rd != 0 && p.AllowHotAluReuse)
+                p.HotAluGpr = rd;
         }
 
         private static void EmitAdd64(X64Emitter x, X64RegPlan p, int rs, int rt, int rd, bool trap, bool subtract)
         {
+            if (!trap && p.TryGetConstGpr(rs, out ulong left) && p.TryGetConstGpr(rt, out ulong right))
+            {
+                EmitConstantGpr(x, p, rd, subtract ? unchecked(left - right) : unchecked(left + right));
+                return;
+            }
             LoadGpr(x, p, rs, X64Reg.RAX);
             LoadGpr(x, p, rt, X64Reg.RCX);
             if (subtract) x.Sub64RegReg(X64Reg.RAX, X64Reg.RCX);
@@ -229,6 +263,12 @@ namespace PX86.N64Emulator
 
         private static void EmitAddImm32(X64Emitter x, X64RegPlan p, int rs, int rt, int imm, bool trap)
         {
+            if (!trap && p.TryGetConstGpr(rs, out ulong known))
+            {
+                uint value = unchecked((uint)known + (uint)imm);
+                EmitConstantGpr(x, p, rt, unchecked((ulong)(long)(int)value));
+                return;
+            }
             LoadGpr(x, p, rs, X64Reg.RAX);
             x.Add32Imm(X64Reg.RAX, imm);
             if (trap)
@@ -238,6 +278,11 @@ namespace PX86.N64Emulator
 
         private static void EmitAddImm64(X64Emitter x, X64RegPlan p, int rs, int rt, int imm, bool trap)
         {
+            if (!trap && p.TryGetConstGpr(rs, out ulong known))
+            {
+                EmitConstantGpr(x, p, rt, unchecked(known + (ulong)(long)imm));
+                return;
+            }
             LoadGpr(x, p, rs, X64Reg.RAX);
             x.Add64Imm(X64Reg.RAX, imm);
             if (trap)
@@ -248,8 +293,26 @@ namespace PX86.N64Emulator
         private static void EmitLogic(X64Emitter x, X64RegPlan p, int rs, int rt, int rd, int kind)
         {
             if ((rd & 31) == 0) return;
-            LoadGpr(x, p, rs, X64Reg.RAX);
-            LoadGpr(x, p, rt, X64Reg.RCX);
+            if (p.TryGetConstGpr(rs, out ulong left) && p.TryGetConstGpr(rt, out ulong right))
+            {
+                ulong value = kind switch
+                {
+                    0 => left & right,
+                    1 => left | right,
+                    2 => left ^ right,
+                    _ => ~(left | right)
+                };
+                EmitConstantGpr(x, p, rd, value);
+                p.HotAluGpr = 0;
+                return;
+            }
+            int previous = p.AllowHotAluReuse ? p.HotAluGpr : 0;
+            p.HotAluGpr = 0;
+            bool useHotRs = previous != 0 && previous == rs;
+            bool useHotRt = previous != 0 && previous == rt;
+            if (!useHotRs && !useHotRt)
+                LoadGpr(x, p, rs, X64Reg.RAX);
+            LoadGpr(x, p, !useHotRs && useHotRt ? rs : rt, X64Reg.RCX);
             switch (kind)
             {
                 case 0: x.And64RegReg(X64Reg.RAX, X64Reg.RCX); break;
@@ -258,11 +321,23 @@ namespace PX86.N64Emulator
                 default: x.Or64RegReg(X64Reg.RAX, X64Reg.RCX); x.Not64(X64Reg.RAX); break;
             }
             StoreGpr(x, p, rd, X64Reg.RAX);
+            if (rd != 0 && kind != 3 && p.AllowHotAluReuse)
+                p.HotAluGpr = rd;
         }
 
         private static void EmitLogicImm(X64Emitter x, X64RegPlan p, int rs, int rt, ushort imm, int kind)
         {
             if ((rt & 31) == 0) return;
+            if (p.TryGetConstGpr(rs, out ulong known))
+            {
+                EmitConstantGpr(x, p, rt, kind switch
+                {
+                    0 => known & imm,
+                    1 => known | imm,
+                    _ => known ^ imm
+                });
+                return;
+            }
             LoadGpr(x, p, rs, X64Reg.RAX);
             switch (kind)
             {
@@ -698,17 +773,33 @@ namespace PX86.N64Emulator
         // compatibility address (and aligned to alignMask + 1). RAX = &map entry.
         private static void EmitAddressAndPage(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int alignMask, int slowKind)
         {
-            LoadGpr(x, p, op.Rs, X64Reg.RCX);
-            if (op.Imm != 0)
-                x.Add64Imm(X64Reg.RCX, op.Imm);
-            x.Movsxd32To64(X64Reg.RAX, X64Reg.RCX);
-            x.Cmp64RegReg(X64Reg.RAX, X64Reg.RCX);
-            int wide = x.JnzRel32Placeholder();
+            // A compile-time address can skip the GPR load, 64-bit compatibility
+            // test and alignment branch. The live page flags must still be checked:
+            // TLB mappings, permissions and invalidation are runtime state.
+            bool constantAddress = p.TryGetConstGpr(op.Rs, out ulong baseAddress);
+            ulong address = unchecked(baseAddress + (ulong)(long)op.Imm);
+            bool directAddress = constantAddress &&
+                address == unchecked((ulong)(long)(int)address) &&
+                (((uint)address & (uint)alignMask) == 0);
+            int wide = 0;
             int misaligned = 0;
-            if (alignMask != 0)
+            if (directAddress)
             {
-                x.Test32Imm(X64Reg.RCX, alignMask);
-                misaligned = x.JnzRel32Placeholder();
+                x.MovReg32Imm32(X64Reg.RCX, unchecked((int)address));
+            }
+            else
+            {
+                LoadGpr(x, p, op.Rs, X64Reg.RCX);
+                if (op.Imm != 0)
+                    x.Add64Imm(X64Reg.RCX, op.Imm);
+                x.Movsxd32To64(X64Reg.RAX, X64Reg.RCX);
+                x.Cmp64RegReg(X64Reg.RAX, X64Reg.RCX);
+                wide = x.JnzRel32Placeholder();
+                if (alignMask != 0)
+                {
+                    x.Test32Imm(X64Reg.RCX, alignMask);
+                    misaligned = x.JnzRel32Placeholder();
+                }
             }
             x.MovReg32Reg32(X64Reg.RAX, X64Reg.RCX);
             x.Shr32Imm(X64Reg.RAX, 12);
@@ -1134,10 +1225,16 @@ namespace PX86.N64Emulator
                 {
                     case DeferredInstructionCheck:
                     {
+                        // Keep the preceding ALU result intact if the deadline
+                        // callback returns without taking an interrupt.
+                        x.MovMem64(X64Reg.RSP, ChainNopRunRsp, X64Reg.RAX);
                         EmitCallChainRoutine(x, InterruptCheckPtr);
                         x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
-                        int none = x.JzRel32Placeholder();
-                        x.PatchRel32(none, path.Resume);
+                        int interruptPending = x.JnzRel32Placeholder();
+                        x.Mov64(X64Reg.RAX, X64Reg.RSP, ChainNopRunRsp);
+                        int resume = x.JmpRel32Placeholder();
+                        x.PatchRel32(resume, path.Resume);
+                        x.PatchRel32(interruptPending, x.Position);
                         if (path.DelaySlot)
                             x.MovMem8Imm8(p.IsBranchingBase, RunStateBranchPending, 1);
                         x.MovReg64Imm64(X64Reg.RAX, faultIndex);

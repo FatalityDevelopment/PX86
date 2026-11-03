@@ -11,22 +11,26 @@ namespace PX86.GBCEmulator
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
+        public static Program? instance;
+
         public const int cpuCycleLimit = 128;
 
         private readonly GraphicsSystem gs;
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
-        private bool paused;
+        internal volatile bool paused;
+        internal volatile bool running;
         private volatile bool limit;
 
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
-        private string loadedGameFile = string.Empty;
+        internal string loadedGameFile = string.Empty;
 
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
             gs = graphics;
         }
 
@@ -55,6 +59,7 @@ namespace PX86.GBCEmulator
             bus = new Bus(true);
             cpu = new MainCPU(bus);
             cpu.Init();
+            Debugger.Debugger.cpu = cpu;
 
             SidePanel = new SidePanel("Game Boy Color Panel", "GBC");
             SidePanel.AddStateButton("Playback", [
@@ -74,8 +79,15 @@ namespace PX86.GBCEmulator
                     CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
                 }
             });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
 
-            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("GameBoy Color");
             SidePanel.AddConsoleButtons("GameBoy Color");
 
@@ -138,6 +150,27 @@ namespace PX86.GBCEmulator
             }
             ErrorMessageString = string.Empty;
             return true;
+        }
+
+        public int Restart()
+        {
+            Stop();
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restarted))
+            {
+                ErrorMessageString = "Restart could not queue breakpoint restoration: another command is pending.";
+                return -2;
+            }
+
+            try
+            {
+                return Start();
+            }
+            finally
+            {
+                // A failed launch can return before its command loop consumes this.
+                if (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.Restarted)
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+            }
         }
 
         public int Start()
@@ -204,7 +237,15 @@ namespace PX86.GBCEmulator
             limit = Settings.GetString("fps_limiter_enabled", "GameBoy Color") != "0";
             gs.SetCaptionPlaying("[GBC] " + bus.cartridge.Title);
 
-            return RunEmulator();
+            running = true;
+            try
+            {
+                return RunEmulator();
+            }
+            finally
+            {
+                running = false;
+            }
         }
 
         private int RunEmulator()
@@ -221,6 +262,13 @@ namespace PX86.GBCEmulator
             {
                 switch (CrossThreadCMD.GameCMD)
                 {
+                    case (int)CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return Restart();
+                    case (int)CrossThreadCMD.CMD.Restarted:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Debugger.Debugger.ReapplyBreakpoints();
+                        break;
                     case (int)CrossThreadCMD.CMD.MemoryDump:
                     {
                         commandFile = CrossThreadCMD.GameMSG;
@@ -364,6 +412,7 @@ namespace PX86.GBCEmulator
 
         public void TearDown()
         {
+            Debugger.Debugger.cpu = null;
             if (bus == null)
                 return;
 
@@ -381,10 +430,10 @@ namespace PX86.GBCEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
             GameConsole.RegisterBackend(Consoles.GameBoyColor, new Program(graphics));
-            ui.RegisterConsole(Consoles.GameBoyColor, "GameBoy Color", "Console-11.png", new PX86.Menus.ConsoleSettings.GameBoyColor(),
+            ui?.RegisterConsole(Consoles.GameBoyColor, "GameBoy Color", "Console-11.png", new PX86.Menus.ConsoleSettings.GameBoyColor(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),
                 new ConsoleMenuAction("────────", ""),

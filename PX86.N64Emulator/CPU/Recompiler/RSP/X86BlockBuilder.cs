@@ -326,6 +326,7 @@ namespace PX86.N64Emulator
 
                     if (isNop)
                     {
+                        p.HotAluGpr = 0;
                         if (pendingNops == 0)
                             firstNop = index;
                         pendingNops++;
@@ -712,6 +713,7 @@ namespace PX86.N64Emulator
                 // here, and a fault in the slot retires only that.
                 X86BlockEmitter.EmitRetireCount(x, p);
                 p.ClearAllConstGpr();
+                p.HotAluGpr = 0;
                 p.EmittingDelaySlot = true;
                 bool emitted = set.TryEmit(x, p, ref delay);
                 p.EmittingDelaySlot = false;

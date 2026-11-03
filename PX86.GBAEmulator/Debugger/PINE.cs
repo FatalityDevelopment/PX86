@@ -6,7 +6,7 @@ using PX86.PINE;
 namespace PX86.GBAEmulator.Debugger
 {
     // Translates shared PINE operations into this console's Debugger calls.
-    public sealed class PINE : IPINE
+    public sealed unsafe class PINE : IPINE
     {
         public Action<byte, byte, byte[]>? PINECallback { get; set; }
 
@@ -14,16 +14,317 @@ namespace PX86.GBAEmulator.Debugger
         {
             switch (command)
             {
+                case Commands.MsgListBreakpoints:
+                {
+                    if (data.Length != 1 || (data[0] != 0xFF && data[0] >= Debugger.BreakPoints.Length))
+                        break;
+
+                    byte[] response;
+                    lock (Debugger.BreakPointLock)
+                    {
+                        int count = 0;
+                        for (int cpu = 0; cpu < Debugger.BreakPoints.Length; cpu++)
+                            if (data[0] == 0xFF || data[0] == cpu)
+                                count += Debugger.BreakPoints[cpu].Count;
+                        if (count > 10000)
+                            break;
+
+                        response = new byte[4 + count * 6];
+                        BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)count);
+                        int offset = 4;
+                        for (int cpu = 0; cpu < Debugger.BreakPoints.Length; cpu++)
+                        {
+                            if (data[0] != 0xFF && data[0] != cpu)
+                                continue;
+                            foreach (var breakpoint in Debugger.BreakPoints[cpu])
+                            {
+                                BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(offset), breakpoint.Key);
+                                response[offset + 4] = breakpoint.Value.Type != 0 ? (byte)1 : (byte)0;
+                                // CodeDesigner replies number CPUs from 1; requests number them from 0.
+                                response[offset + 5] = (byte)(cpu + 1);
+                                offset += 6;
+                            }
+                        }
+                    }
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgStatus:
+                {
+                    if (data.Length != 0)
+                        break;
+                    Program? backend = GameConsole.ActiveConsole as Program;
+                    uint status = backend == null ? 2u : backend.paused ? 1u :
+                        backend.running ? 0u : 2u;
+                    byte[] response = new byte[4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, status);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgGetProgramCounter:
+                case Commands.MsgStep:
+                case Commands.MsgStepInto:
+                case Commands.MsgStepOver:
+                {
+                    // No argument selects the main CPU; PX86 also accepts [cpu:u8].
+                    if (data.Length > 1 || GameConsole.ActiveConsole is not Program backend)
+                        break;
+                    int cpu = data.Length == 0 ? 0 : data[0];
+                    bool available = cpu switch
+                    {
+                        0 => Debugger.cpu != null && Debugger.cpu.runState != null,
+                        _ => false
+                    };
+                    if (!available)
+                        break;
+
+                    if (command != Commands.MsgGetProgramCounter)
+                    {
+                        if (!backend.paused || CrossThreadCMD.UI_MSG_READY ||
+                            CrossThreadCMD.GameCMD != (int)CrossThreadCMD.CMD.None)
+                            break;
+                        if (command == Commands.MsgStepOver)
+                            Debugger.CpuStepOver(cpu);
+                        else if (!Debugger.CpuStep(cpu))
+                            break;
+                    }
+
+                    uint pc = cpu switch
+                    {
+                        0 => Debugger.cpu!.runState->Address,
+                        _ => 0u
+                    };
+                    byte[] response = command == Commands.MsgGetProgramCounter ? new byte[5] :
+                        command == Commands.MsgStep ? new byte[4] : [];
+                    if (response.Length >= 4)
+                        BinaryPrimitives.WriteUInt32LittleEndian(response, pc);
+                    if (response.Length == 5)
+                        response[4] = backend.paused ? (byte)1 : (byte)0;
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgReset:
+                {
+                    if (data.Length != 0 || GameConsole.ActiveConsole is not Program backend)
+                        break;
+                    // Restart enters RunEmulator, so use the same owner-thread route as the UI.
+                    bool queued = backend.paused
+                        ? CrossThreadCMD.SendUI("restart")
+                        : CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgSaveScreenshot:
+                {
+                    if (data.Length != 0 || GameConsole.ActiveConsole is not Program backend ||
+                        backend.SidePanel == null)
+                        break;
+                    bool saved = backend.SidePanel.CaptureScreenshot();
+                    PINECallback?.Invoke(command, saved ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgTitle:
+                {
+                    if (data.Length != 0)
+                        break;
+                    byte[] title = Encoding.UTF8.GetBytes(Debugger.cpu?.bus.cartridge.Title ?? string.Empty);
+                    byte[] response = new byte[4 + title.Length + 1];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)(title.Length + 1));
+                    title.CopyTo(response, 4);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgPadGetState:
+                case Commands.MsgPadGetType:
+                case Commands.MsgPadSetButton:
+                case Commands.MsgPadSetState:
+                {
+                    int length = command == Commands.MsgPadSetButton ? 6 :
+                        command == Commands.MsgPadSetState ? 25 : command == Commands.MsgPadSetAnalog ? 5 : 1;
+                    if (data.Length != length || data[0] >= 1 || Debugger.cpu == null)
+                        break;
+                    var pad = Debugger.cpu.bus.controllers;
+                    ReadOnlySpan<ushort> mapping =
+                    [
+                        HWController.Controller.Up, HWController.Controller.Right, HWController.Controller.Down, HWController.Controller.Left,
+                        0, HWController.Controller.B, HWController.Controller.A, 0,
+                        HWController.Controller.Select, HWController.Controller.Start, HWController.Controller.L, 0,
+                        HWController.Controller.R, 0, 0, 0
+                    ];
+                    int buttons = ~pad.Keys & 0x3FF;
+                    if (command == Commands.MsgPadGetType)
+                    {
+                        // CodeDesigner's standard-pad profile; controls are mapped below.
+                        PINECallback?.Invoke(command, Commands.IPC_OK, [1]);
+                        return;
+                    }
+                    if (command == Commands.MsgPadGetState)
+                    {
+                        byte[] response = new byte[24];
+                        uint mask = uint.MaxValue;
+                        ReadOnlySpan<byte> bits = [12, 13, 14, 15, 4, 5, 6, 7, 8, 11, 2, 0, 3, 1, 9, 10];
+                        for (int i = 0; i < 16; i++)
+                        {
+                            if ((buttons & mapping[i]) == 0)
+                                continue;
+                            mask &= ~(1u << bits[i]);
+                            response[8 + i] = 255;
+                        }
+                        BinaryPrimitives.WriteUInt32LittleEndian(response, mask);
+                        response.AsSpan(4, 4).Fill(128);
+                        PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                        return;
+                    }
+                    if (command == Commands.MsgPadSetButton)
+                    {
+                        int index = data[1];
+                        float value = BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(2)));
+                        if (index >= 16 || mapping[index] == 0 || !float.IsFinite(value))
+                            break;
+                        if (value > 0) buttons |= mapping[index];
+                        else buttons &= ~mapping[index];
+                        pad.SetButtons(0, (ushort)buttons);
+                    }
+                    else if (command == Commands.MsgPadSetState)
+                    {
+                        buttons = 0;
+                        bool unsupported = false;
+                        for (int i = 0; i < 16; i++)
+                        {
+                            if (data[9 + i] == 0)
+                                continue;
+                            if (mapping[i] == 0) unsupported = true;
+                            buttons |= mapping[i];
+                        }
+                        if (unsupported || (data[5] != 127 && data[5] != 128) || (data[6] != 127 && data[6] != 128) ||
+                            (data[7] != 127 && data[7] != 128) || (data[8] != 127 && data[8] != 128))
+                            break;
+                        pad.SetButtons(0, (ushort)buttons);
+                    }
+                    PINECallback?.Invoke(command, Commands.IPC_OK, []);
+                    return;
+                }
+                case Commands.MsgDisassemble:
+                {
+                    if ((data.Length != 7 && data.Length != 8) || data[0] != 0 ||
+                        Debugger.cpu == null || Debugger.cpu.CPSR == null)
+                        break;
+                    bool thumb = data.Length == 8 ? data[7] == 1 : (*Debugger.cpu.CPSR & CPU.CPU.T) != 0;
+                    if (data.Length == 8 && data[7] > 1)
+                        break;
+                    int width = thumb ? 2 : 4;
+                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1));
+                    int count = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(5));
+                    if (count == 0 || count > 1000 || (address & (uint)(width - 1)) != 0)
+                        break;
+                    byte[] response = new byte[2 + count * 260];
+                    int position = 2, returned = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        uint current = address + (uint)(i * width);
+                        if (current < address)
+                            break;
+                        byte[] instruction;
+                        if (current >= 0x08000000 && current < 0x0E000000)
+                        {
+                            int offset = (int)(current & 0x01FFFFFF);
+                            var cartridge = Debugger.cpu.bus.cartridge;
+                            if (offset > cartridge.ROMSize - width)
+                                break;
+                            instruction = cartridge.ROM.AsSpan(offset, width).ToArray();
+                        }
+                        else
+                            instruction = Debugger.Read(current, (byte)width);
+                        if (instruction.Length != width)
+                            break;
+                        string assembly = thumb
+                            ? ARM7TDMI.DisassembleThumb(BinaryPrimitives.ReadUInt16LittleEndian(instruction))
+                            : ARM7TDMI.Disassemble(BinaryPrimitives.ReadUInt32LittleEndian(instruction));
+                        byte[] text = Encoding.UTF8.GetBytes(assembly);
+                        if (text.Length > 255)
+                            break;
+                        BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(position), current);
+                        response[position + 4] = (byte)text.Length;
+                        text.CopyTo(response, position + 5);
+                        position += 5 + text.Length;
+                        returned++;
+                    }
+                    if (returned == 0)
+                        break;
+                    BinaryPrimitives.WriteUInt16LittleEndian(response, (ushort)returned);
+                    Array.Resize(ref response, position);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgGetRegister:
+                case Commands.MsgSetRegister:
+                {
+                    bool writing = command == Commands.MsgSetRegister;
+                    if (data.Length != (writing ? 19 : 3))
+                        break;
+                    if (writing && (GameConsole.ActiveConsole is not Program backend || !backend.paused ||
+                        CrossThreadCMD.UI_MSG_READY || CrossThreadCMD.GameCMD != (int)CrossThreadCMD.CMD.None))
+                        break;
+                    int category = data[1], index = data[2];
+                    ulong value = writing ? BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(3)) : 0;
+                    bool valid = true;
+                    byte[] response = new byte[16];
+                    var cpu = Debugger.cpu;
+                    if (data[0] != 0 || cpu == null || cpu.runState == null || cpu.GPr == null || cpu.CPSR == null)
+                        break;
+                    if (category == 0 && (index == 15 || index == 32))
+                    {
+                        if (writing)
+                        {
+                            uint alignment = (*cpu.CPSR & CPU.CPU.T) != 0 ? 1u : 3u;
+                            if ((value & alignment) != 0) break;
+                            cpu.Position = (uint)value;
+                            cpu.runState->GlobalIndex = uint.MaxValue;
+                            cpu.runState->Sequential = false;
+                        }
+                        else value = cpu.Position;
+                    }
+                    else if (category == 0 && index < 15)
+                    {
+                        if (writing) cpu.GPr[index].u32 = (uint)value;
+                        else value = cpu.GPr[index].u32;
+                    }
+                    else if (category == 1 && index == 0)
+                    {
+                        if (writing)
+                        {
+                            if ((value & 31) is not (0x10 or 0x11 or 0x12 or 0x13 or 0x17 or 0x1B or 0x1F))
+                                break;
+                            cpu.SetStatus((uint)value);
+                            cpu.runState->GlobalIndex = uint.MaxValue;
+                            cpu.runState->Sequential = false;
+                        }
+                        else value = *cpu.CPSR;
+                    }
+                    else if (category == 1 && index == 1 && cpu.SPSR != null)
+                    {
+                        if (writing) *cpu.SPSR = (uint)value;
+                        else value = *cpu.SPSR;
+                    }
+                    else valid = false;
+
+                    if (!valid)
+                        break;
+                    BinaryPrimitives.WriteUInt64LittleEndian(response, value);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, writing ? [] : response);
+                    return;
+                }
                 case Commands.MsgSetBreakpoint:
                 {
-                    // [address:u32 LE][optional cpu:u8][optional flags:u8].
-                    if (data.Length < 4 || data.Length > 6)
+                    // [address:u32 LE], [address][cpu:u8], or [address][cpu][type:u8][flags:u8].
+                    if (data.Length != 4 && data.Length != 5 && data.Length != 7)
                         break;
 
                     uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
                     int cpuIndex = data.Length >= 5 ? data[4] : 0;
-                    byte flags = data.Length == 6 ? data[5] : (byte)0x09; // Pause + PINE callback.
-                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, flags);
+                    byte type = data.Length == 7 ? data[5] : (byte)0x01; // Pause.
+                    byte flags = data.Length == 7 ? data[6] : (byte)0x08; // PINE callback.
+                    bool stored = Debugger.SetBreakPoint(cpuIndex, address, type, flags);
                     // Acceptance into the list only; CPU breakpoint handling is not wired.
                     PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
                     return;
@@ -72,12 +373,21 @@ namespace PX86.GBAEmulator.Debugger
                     PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
                     return;
                 }
+                case Commands.MsgSaveState:
                 case Commands.MsgLoadState:
                 {
-                    if (data.Length != 1 || GameConsole.ActiveConsole is not Program backend)
+                    // Legacy CodeDesigner commands select a slot; 0x22/0x23 carry paths.
+                    if (data.Length != 1 || data[0] >= 10 || GameConsole.ActiveConsole is not Program backend)
                         break;
-
-                    bool queued = backend.PrepareState(data[0]);
+                    string directory = SaveStates.SaveState.StateDirectory(backend.loadedGameFile);
+                    if (directory.Length == 0)
+                        break;
+                    string path = System.IO.Path.Combine(directory, $"Slot{data[0]}.sav");
+                    if (path.Length == 0 || (command == Commands.MsgLoadState && !System.IO.File.Exists(path)))
+                        break;
+                    bool queued = CrossThreadCMD.SendGame(
+                        command == Commands.MsgSaveState ? CrossThreadCMD.CMD.SaveState : CrossThreadCMD.CMD.LoadState,
+                        path);
                     PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
                     return;
                 }
@@ -184,30 +494,18 @@ namespace PX86.GBAEmulator.Debugger
                     PINECallback?.Invoke(command, Commands.IPC_OK, []);
                     return;
                 }
-                case Commands.MsgSaveState:
-                case Commands.MsgTitle:
                 case Commands.MsgID:
                 case Commands.MsgUUID:
                 case Commands.MsgGameVersion:
-                case Commands.MsgStatus:
-                case Commands.MsgGetProgramCounter:
-                case Commands.MsgStep:
                 case Commands.MsgGetRegisters:
-                case Commands.MsgGetRegister:
-                case Commands.MsgSetRegister:
                 case Commands.MsgGetEEThreads:
                 case Commands.MsgGetIOPThreads:
                 case Commands.MsgGetModules:
                 case Commands.MsgGetStack:
-                case Commands.MsgStepInto:
-                case Commands.MsgStepOver:
                 case Commands.MsgStepOut:
                 case Commands.MsgGetSymbol:
-                case Commands.MsgReset:
                 case Commands.MsgFrameAdvance:
                 case Commands.MsgGetFPS:
-                case Commands.MsgListBreakpoints:
-                case Commands.MsgDisassemble:
                 case Commands.MsgListFunctions:
                 case Commands.MsgGetSymbolByName:
                 case Commands.MsgListGlobals:
@@ -216,12 +514,7 @@ namespace PX86.GBAEmulator.Debugger
                 case Commands.MsgRemoveWatch:
                 case Commands.MsgListWatches:
                 case Commands.MsgClearAllWatches:
-                case Commands.MsgSaveScreenshot:
-                case Commands.MsgPadGetState:
-                case Commands.MsgPadSetButton:
                 case Commands.MsgPadSetAnalog:
-                case Commands.MsgPadSetState:
-                case Commands.MsgPadGetType:
                 case Commands.MsgNetGetStatus:
                 case Commands.MsgNetCapture:
                 case Commands.MsgNetRecvCapture:
@@ -233,7 +526,7 @@ namespace PX86.GBAEmulator.Debugger
                 case Commands.MsgGSStreamGetPort:
                 case Commands.MsgGSStreamGetStatus:
                 case Commands.MsgGSStreamPing:
-                    // Requires console state/owner-thread hooks; see Debugger.cs TODOs.
+                    // Unsupported commands return IPC_FAIL until their adapter or subsystem is implemented.
                     break;
                 default:
                     break;

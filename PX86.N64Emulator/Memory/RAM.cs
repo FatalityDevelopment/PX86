@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace PX86.N64Emulator.Memory
 {
@@ -13,7 +13,8 @@ namespace PX86.N64Emulator.Memory
         public static Span<uint> RDRAM => new(RDRAMPtr, (int)RDRAMSize / 4);
         public static readonly uint[] SP_DMEM = new uint[0x1000 / 4];
         public static readonly uint[] SP_IMEM = new uint[0x1000 / 4];
-        public const uint RDRAMSize = 0x800000;
+        public const uint RDRAMSize = 0x800000; // Maximum backing and Vulkan import size.
+        public static uint InstalledRDRAMSize = RDRAMSize; // 4 MiB or 8 MiB; only changes on cold start.
         public const uint SPMemorySize = 0x1000;
 
         private static readonly GCHandle RDRAMPin = GCHandle.Alloc(rdramStorage, GCHandleType.Pinned);

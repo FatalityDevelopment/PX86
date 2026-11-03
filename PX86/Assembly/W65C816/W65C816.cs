@@ -110,7 +110,7 @@ namespace PX86
             0x00, 0x07, 0x08, 0x09, 0x00, 0x0A, 0x03, 0x0B, 0x00, 0x0C, 0x00, 0x00, 0x01, 0x0D, 0x04, 0x0E,
         ];
 
-        private static readonly DecodeEntry[] DecodeTable =
+        public static readonly DecodeEntry[] DecodeTable =
         [
             new(2, 1, 0, 8, 0xFFu), new(2, 1, 0, 8, 0xFFu), new(2, 1, 0, 8, 0xFFu), new(2, 1, 1, 8, 0xFFu),
             new(2, 1, 0, 8, 0xFFu), new(2, 1, 2, 8, 0xFFu), new(2, 1, 0, 8, 0xFFu), new(2, 1, 3, 8, 0xFFu),

@@ -325,7 +325,7 @@ namespace PX86.PS2Emulator.HWController
             CDVD_REGS8[0x39] = keyXor;
         }
 
-        private string GetDiscSerialForKey()
+        internal string GetDiscSerialForKey()
         {
             string bootPath;
             if (!TryGetDiscBootPath(out bootPath) || string.IsNullOrEmpty(bootPath))

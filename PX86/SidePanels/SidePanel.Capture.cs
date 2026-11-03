@@ -39,12 +39,12 @@ namespace PX86
             DeleteObject(pen);
         }
 
-        private void CaptureScreenshot()
+        public bool CaptureScreenshot()
         {
             if (owner == IntPtr.Zero || !GetClientRect(owner, out RECT client))
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: game window is unavailable.");
-                return;
+                return false;
             }
 
             int width = client.right - client.left;
@@ -52,23 +52,24 @@ namespace PX86
             if (width <= 0 || height <= 0)
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: invalid game window dimensions.");
-                return;
+                return false;
             }
 
             POINT origin = new POINT { x = client.left, y = client.top };
             if (!ClientToScreen(owner, ref origin))
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: could not locate the game window.");
-                return;
+                return false;
             }
 
             IntPtr screen = GetDC(IntPtr.Zero);
             if (screen == IntPtr.Zero)
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: could not acquire the screen.");
-                return;
+                return false;
             }
 
+            bool saved = false;
             IntPtr buffer = CreateCompatibleDC(screen);
             IntPtr bitmap = CreateCompatibleBitmap(screen, width, height);
             if (buffer == IntPtr.Zero || bitmap == IntPtr.Zero)
@@ -93,7 +94,8 @@ namespace PX86
                         Directory.CreateDirectory(directory);
                         string path = Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png");
                         Guid encoder = new Guid("557CF406-1A04-11D3-9A73-0000F81EF32E");
-                        if (GdipSaveImageToFile(image, path, ref encoder, IntPtr.Zero) == 0)
+                        saved = GdipSaveImageToFile(image, path, ref encoder, IntPtr.Zero) == 0;
+                        if (saved)
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "Screenshot saved: " + path);
                         else
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed to save: " + path);
@@ -117,6 +119,7 @@ namespace PX86
             if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
             if (buffer != IntPtr.Zero) DeleteDC(buffer);
             ReleaseDC(IntPtr.Zero, screen);
+            return saved;
         }
     }
 }

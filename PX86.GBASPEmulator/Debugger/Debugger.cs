@@ -7,18 +7,48 @@ namespace PX86.GBASPEmulator.Debugger
     // before adding memory, execution control, save states or debugger services.
     public static class Debugger
     {
-        private static readonly object BreakPointLock = new();
+        internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = ARM7TDMI (reserved for the core). Preserve the supplied addresses.
-        private static readonly Dictionary<uint, byte>[] BreakPoints = [new()];
+        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new()];
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpFlags)
+        public static bool CpuStep(int cpuIndex)
+        {
+            // This backend has no executable CPU yet.
+            return false;
+        }
+
+        public static void CpuStepOver(int cpuIndex)
+        {
+            // This backend has no executable CPU yet.
+        }
+
+        public static bool ReapplyBreakpoints()
+        {
+            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
+            lock (BreakPointLock)
+            {
+                foreach (var breakpoints in BreakPoints)
+                {
+                    if (breakpoints.Count != 0)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        public static int ResetSystem()
+        {
+            return Program.instance?.Restart() ?? -2;
+        }
+
+        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = bpFlags;
+                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
 
             return true;
         }

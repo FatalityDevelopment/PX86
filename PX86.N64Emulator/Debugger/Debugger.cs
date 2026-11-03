@@ -5,18 +5,65 @@ namespace PX86.N64Emulator.Debugger
     // Raw reads return guest byte order, independent of the PINE wire encoding.
     public static unsafe class Debugger
     {
-        private static readonly object BreakPointLock = new();
+        internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = VR4300, 1 = RSP. Preserve the supplied addresses.
-        private static readonly Dictionary<uint, byte>[] BreakPoints = [new(), new()];
+        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpFlags)
+        internal static CPU? cpu;
+        internal static RSP? rsp;
+
+        public static bool CpuStep(int cpuIndex)
+        {
+            if (cpuIndex == 0)
+                return cpu != null && cpu.runState != null && cpu.Exec1() == 0;
+            if (cpuIndex == 1)
+                return rsp != null && rsp.Exec1() == 0;
+
+            return false;
+        }
+
+        // Match PS2: skip the current instruction without executing it.
+        public static void CpuStepOver(int cpuIndex)
+        {
+            if (cpuIndex == 0 && cpu != null && cpu.runState != null)
+            {
+                cpu.runState->GlobalIndex++;
+                if ((cpu.runState->GlobalIndex >> 10) != cpu.runState->ExecPage)
+                    cpu.runState->ExecRAM = null;
+            }
+            else if (cpuIndex == 1 && rsp != null)
+            {
+                rsp.State->PC = (rsp.State->PC + 4) & 0xffc;
+            }
+        }
+
+        public static bool ReapplyBreakpoints()
+        {
+            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
+            lock (BreakPointLock)
+            {
+                foreach (var breakpoints in BreakPoints)
+                {
+                    if (breakpoints.Count != 0)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        public static int ResetSystem()
+        {
+            return Program.instance?.Restart() ?? -2;
+        }
+
+        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = bpFlags;
+                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
 
             return true;
         }
@@ -84,9 +131,7 @@ namespace PX86.N64Emulator.Debugger
         // VR4300/RSP recompiler invalidation. Link these at the execution boundary.
         // Live reads are not coherent CPU/RSP/GPU snapshots. Cartridge/save/PIF,
         // MMIO, translated virtual addresses and 64-bit addresses need owner access.
-        // CPU/register/status, stepping, breakpoints and frame control need hooks.
-        // Pause/resume and file save/load queue through CrossThreadCMD. Completion
-        // and live slot save/load need owner access; PrepareState stages a boot.
-        // Controller state/setters exist, but the owning bus is private to Program.
+        // Managed breakpoints still need CPU installers; frame advance needs a
+        // frame-boundary stop. PINE steps only while Program is paused.
     }
 }

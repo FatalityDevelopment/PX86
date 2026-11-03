@@ -8,101 +8,93 @@ namespace PX86.PS2Emulator.EE
 {
     public unsafe partial class EE
     {
-        public string StackTrace()
+        public string StackTrace(List<(uint Entry, uint PC, uint SP, uint Size)>? frames = null)
         {
-            string ret = "";
+            if (runState == null || GPr == null)
+                return string.Empty;
 
-            int pos = runState->GlobalIndex;
-            uint[] backing = execRAM;
-            uint cur_bAddr = runState->BaseAddress;
-
+            StringBuilder trace = new();
+            HashSet<(uint PC, uint SP)> visited = new();
+            uint pc = (uint)Position;
             uint sp = GPr[(int)GprRegs.sp].u32_1;
-            uint ra = 0;
-            uint prev_ra = 0;
-            while (pos > 0)
+            uint returnAddress = GPr[(int)GprRegs.ra].u32_1;
+            int remainingInstructions = 65536;
+
+            for (int depth = 0; depth < 1024 && visited.Add((pc, sp)); depth++)
             {
-                uint u32 = backing[pos];
+                uint framePC = pc, frameSP = sp, entry = 0, frameSize = 0;
+                bool foundAllocation = false;
+                uint scan = pc;
 
-                //---------------------------------------------- ADDIU SP, SP, -VAL
-                if ((u32 >> 16) == 0x27BD)
+                // Only inspect instructions before PC: the current instruction has not executed.
+                while (scan >= 4 && remainingInstructions-- > 0)
                 {
-                    short s16 = (short)(u32 & 0xFFFF);
-
-                    if (s16 >= 0)
+                    scan -= 4;
+                    uint baseAddress = 0, offset = 0;
+                    uint[] backing = null!;
+                    uint* memory = null;
+                    if (tlb.TranslateAddress(scan, ref baseAddress, ref offset, ref backing, ref memory) != 0 ||
+                        backing == null || (offset & 3) != 0 || offset / 4 >= backing.Length)
                         break;
 
-                    sp += 0x10000 - (u32 & 0xFFFF);
+                    uint instruction = backing[offset / 4];
+                    uint operation = instruction >> 16;
+                    short displacement = (short)instruction;
 
-                    uint prev_bAddr = 0, prev_pAddr = 0;
-                    uint* prev_ptr = null;
+                    // ADDIU/DADDIU SP, SP, immediate: unwind the frame allocation.
+                    if (operation == 0x27BD || operation == 0x67BD)
+                    {
+                        if (displacement < 0)
+                        {
+                            frameSize = (uint)-displacement;
+                            entry = scan;
+                            foundAllocation = true;
+                            break;
+                        }
+                        // PC may already be in an epilogue after its SP adjustment.
+                        if (sp < (uint)displacement)
+                            break;
+                        sp -= (uint)displacement;
+                    }
 
-                    if (tlb.TranslateAddress(ra, ref prev_bAddr, ref prev_pAddr, ref backing, ref prev_ptr) != 0)
+                    // The return address saved by this frame is the caller's continuation.
+                    if (operation == 0xAFBF || operation == 0xFFBF || operation == 0x7FBF)
+                    {
+                        long savedAddress = (long)sp + displacement;
+                        if (savedAddress < 0 || savedAddress > uint.MaxValue ||
+                            tlb.TranslateAddress((uint)savedAddress, ref baseAddress, ref offset,
+                                ref backing, ref memory) != 0 ||
+                            backing == null || (offset & 3) != 0 || offset / 4 >= backing.Length)
+                            break;
+                        returnAddress = backing[offset / 4];
+                    }
+
+                    // Do not search back into the previous function.
+                    if (instruction == 0x03E00008)
                         break;
-
-                    int prevPos = (int)(prev_pAddr >> 2) - 2;
-
-                    ret = $"Addr={prev_bAddr | (prevPos << 2):X8} -> Call({cur_bAddr | (pos << 2):X8})\n{ret}";
-
-                    pos = prevPos;
-                    cur_bAddr = prev_bAddr;
-                    continue;
                 }
 
-                //---------------------------------------------- SW/SD/SQ RA, VAL(SP)
-                if (((u32 >> 16) == 0xAFBF) ||
-                    ((u32 >> 16) == 0xFFBF) ||
-                    ((u32 >> 16) == 0x7FBF) )
+                frames?.Add((entry, framePC, frameSP, frameSize));
+                trace.Append($"Addr={framePC:X8} -> Call({entry:X8})\n");
+                if (returnAddress < 8 || (returnAddress & 3) != 0 || remainingInstructions <= 0)
+                    break;
+                if (foundAllocation)
                 {
-                    uint bAddr = 0, pAddr = 0;
-                    uint[] tBacking = null;
-                    uint* ptr = null;
-
-                    short s16 = (short)(u32 & 0xFFFF);
-
-                    if (s16 < 0)
+                    if ((ulong)sp + frameSize > uint.MaxValue)
                         break;
-
-                    uint sp2 = sp + (uint)s16;
-
-                    if (tlb.TranslateAddress(sp2, ref bAddr, ref pAddr, ref tBacking, ref ptr) != 0)
-                        break;
-
-                    prev_ra = ra;
-                    ra = tBacking[pAddr >> 2];
+                    sp += frameSize;
+                }
+                else if (depth != 0)
+                {
+                    break;
                 }
 
-                //---------------------------------------------- JR RA (no SP action)
-                if (u32 == 0x03e00008)
-                {
-                    ra = GPr[(int)GprRegs.ra].u32_1;
-                    uint prev_bAddr = 0, prev_pAddr = 0;
-                    uint* prev_ptr = null;
-
-                    if (tlb.TranslateAddress(ra, ref prev_bAddr, ref prev_pAddr, ref backing, ref prev_ptr) != 0)
-                        break;
-
-                    int prevPos = (int)(prev_pAddr >> 2) - 2;
-
-                    ret = $"Addr={prev_bAddr | (prevPos << 2):X8} -> Call({cur_bAddr | ((pos + 8) << 2):X8}?)\n{ret}";
-
-                    pos = prevPos;
-                    cur_bAddr = prev_bAddr;
-                    continue;
-                }
-
-                pos--;
+                pc = returnAddress - 8;
+                // Only the innermost frame can use the live RA register.
+                returnAddress = 0;
             }
-            if (prev_ra != ra)
-            {
-                uint prev_bAddr = 0, prev_pAddr = 0;
-                uint* prev_ptr = null;
 
-                tlb.TranslateAddress(prev_ra, ref prev_bAddr, ref prev_pAddr, ref backing, ref prev_ptr);
-                int prevPos = (int)(prev_pAddr >> 2) - 2;
-
-                ret = $"Addr={prev_bAddr | (prevPos << 2):X8} -> Call({cur_bAddr | (pos << 2):X8})\n{ret}";
-            }
-            return $"{ret}";
+            return trace.ToString();
         }
     }
 }

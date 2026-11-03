@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace PX86.N64Emulator
 {
@@ -103,7 +103,7 @@ namespace PX86.N64Emulator
                 $"RECOMP CPU {Math.Min(JITx86_VR4300.CompiledBlocks, 99999L)} |  RSP {Math.Min(JITx86_RSP.CompiledBlocks, 99999L)}",
                 $"CPU {"RUN",-7} {cpuRate,7:0.00} / {cpuMax,7:0.00} MIPS",
                 $"RSP {rspStatus,-7} {rspRate,7:0.00} / {rspMax,7:0.00} MIPS",
-                $"RDP {rdpStatus,-7} {rdpRate,7:0.00} / {rdpMax,7:0.00} MIPS",
+                $"RDP {rdpStatus,-7} {rdpRate,7:0.00} / {rdpMax,7:0.00} Mcmd/s",
                 "",
                 "      Latency  MaxTick  MaxTotal        Cycles",
                 Row("cpu", in Cpu, true),

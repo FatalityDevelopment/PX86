@@ -5,6 +5,74 @@ namespace PX86.SNESEmulator.SMP
 {
     public unsafe partial class SMP
     {
+        // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
+        public int Exec1()
+        {
+            if (runState == null)
+                return HardwareUnavailable;
+            if (runState->Stopped || runState->Waiting)
+                return 1;
+
+            runState->GlobalIndex = GPr[PC].u16;
+
+            ushort position = (ushort)runState->GlobalIndex;
+            long before = runState->Count;
+            int fetch = bus.Read_SMP(this, position, TMP, 8);
+            if (fetch < 0) return fetch;
+            byte opcode = GPr[TMP].u8;
+
+            SPC700.ICacheEntry* cached = decodeCache + runState->GlobalIndex;
+            bool sameOpcode = cached->Width != 0 && cached->Raw8 == opcode;
+            int index;
+            int width = SPC700.DecodeTable[opcode].Width;
+
+            instructionBytes[0] = opcode;
+            uint raw = opcode;
+            for (int i = 1; i < width; i++)
+            {
+                ushort address = (ushort)(position + i);
+                fetch = bus.Read_SMP(this, address, TMP, 8);
+                if (fetch < 0) return fetch;
+                byte operand = GPr[TMP].u8;
+                instructionBytes[i] = operand;
+                raw |= (uint)operand << (8 * i);
+            }
+
+            if (!sameOpcode || cached->Raw32 != raw)
+            {
+                index = SPC700.Fetch(opcode);
+                SPC700.ICacheEntry decoded = default;
+                if (index < 0 || SPC700.FetchRegs(instructionBytes, 0, index, &decoded) < 0)
+                    return UnknownInstruction;
+                *cached = decoded;
+            }
+            SPC700.ICacheEntry icache = *cached;
+
+            GPr[PC].u16 += (ushort)icache.Width;
+            ushort sequentialPC = GPr[PC].u16;
+            runState->GlobalIndex = (runState->GlobalIndex + icache.Width) & 0xffff;
+            runState->Opcode = opcode;
+
+            branchTaken = false;
+            int result = ExecTable[icache.Index](this, ref icache);
+            if (GPr[PC].u16 != sequentialPC)
+                runState->GlobalIndex = GPr[PC].u16;
+            if (result < 0)
+            {
+                GPr[PC].u16 = position;
+                runState->GlobalIndex = position;
+                return result;
+            }
+
+            int clocks = InstructionCycles[opcode] + (branchTaken && ConditionalBranch(opcode) ? 2 : 0);
+            if (runState->Count - before < clocks)
+                runState->Count = before + clocks;
+
+            bus.AdvanceAudioTimers(runState->Count - before);
+
+            return 0;
+        }
+
         public long RunX(long cycles)
         {
             // The DSP and timer clocks keep running while an SPC700 SLEEP

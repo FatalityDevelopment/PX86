@@ -49,6 +49,137 @@ namespace PX86.PS2Emulator.HWController.SIO2
         // and re-walking KeyboardPad's button map 6x per poll, every frame, per pad.
         private PadSnapshot cachedPollSnapshot;
 
+        // Host input is latched once per serial transaction. PINE setters never touch the FIFO.
+        private readonly object inputLock = new();
+        private readonly byte[] inputPressures = new byte[16];
+        private readonly byte[] pollPressures = new byte[16];
+        private readonly byte[] inputAxes = [128, 128, 128, 128];
+        private readonly float[] inputDirections = new float[8];
+        private ushort inputButtonMask;
+        private ushort inputPressedButtons;
+        private byte inputAxisMask;
+        private bool inputAnalogHeld;
+        private bool inputPressureModifier;
+        private ulong inputAnalogSequence;
+
+        internal static ReadOnlySpan<PadButton> InputButtons =>
+        [
+            PadButton.Up, PadButton.Right, PadButton.Down, PadButton.Left,
+            PadButton.Triangle, PadButton.Circle, PadButton.Cross, PadButton.Square,
+            PadButton.Select, PadButton.Start, PadButton.L1, PadButton.L2,
+            PadButton.R1, PadButton.R2, PadButton.L3, PadButton.R3
+        ];
+
+        public PadSnapshot GetInput(Span<byte> pressures)
+        {
+            if (pressures.Length < 16)
+                throw new ArgumentException("Sixteen pressure bytes are required.", nameof(pressures));
+
+            PadSnapshot keyboard = KeyboardPad.GetSnapshot();
+            lock (inputLock)
+            {
+                ushort buttons = keyboard.ButtonBits;
+                for (int i = 0; i < 16; i++)
+                {
+                    ushort mask = (ushort)InputButtons[i];
+                    byte pressure = (inputButtonMask & mask) != 0
+                        ? inputPressures[i] : (buttons & mask) == 0 ? (byte)255 : (byte)0;
+                    bool pressed = (inputButtonMask & mask) != 0
+                        ? (inputPressedButtons & mask) != 0 : (buttons & mask) == 0;
+                    if (pressed) buttons &= (ushort)~mask;
+                    else buttons |= mask;
+                    // The pressure modifier does not reduce the analog L2/R2 triggers.
+                    pressures[i] = inputPressureModifier && i != 11 && i != 13
+                        ? (byte)(pressure / 2) : pressure;
+                }
+                return new PadSnapshot(buttons,
+                    (inputAxisMask & 1) != 0 ? inputAxes[0] : keyboard.LeftX,
+                    (inputAxisMask & 2) != 0 ? inputAxes[1] : keyboard.LeftY,
+                    (inputAxisMask & 4) != 0 ? inputAxes[2] : keyboard.RightX,
+                    (inputAxisMask & 8) != 0 ? inputAxes[3] : keyboard.RightY,
+                    unchecked(keyboard.AnalogToggleSequence + inputAnalogSequence));
+            }
+        }
+
+        public bool SetInputButton(int index, float value)
+        {
+            if ((uint)index >= 26 || !float.IsFinite(value))
+                return false;
+            value = Math.Clamp(value, 0f, 1f);
+            lock (inputLock)
+            {
+                if (index < 16)
+                {
+                    inputButtonMask |= (ushort)InputButtons[index];
+                    if (value > 0) inputPressedButtons |= (ushort)InputButtons[index];
+                    else inputPressedButtons &= (ushort)~InputButtons[index];
+                    inputPressures[index] = (byte)(value * 255f);
+                }
+                else if (index == 16)
+                {
+                    if (value > 0 && !inputAnalogHeld)
+                        inputAnalogSequence++;
+                    inputAnalogHeld = value > 0;
+                }
+                else if (index == 17)
+                {
+                    inputPressureModifier = value > 0;
+                }
+                else
+                {
+                    // Direction order is Up, Right, Down, Left for each stick.
+                    int direction = index - 18;
+                    inputDirections[direction] = value;
+                    int stick = direction / 4;
+                    int axis = stick * 2 + ((direction & 1) == 0 ? 1 : 0);
+                    int positive = stick * 4 + ((direction & 1) == 0 ? 2 : 1);
+                    int negative = stick * 4 + ((direction & 1) == 0 ? 0 : 3);
+                    float displacement = inputDirections[positive] - inputDirections[negative];
+                    inputAxes[axis] = (byte)Math.Clamp(128 + (int)(displacement *
+                        (displacement < 0 ? 128f : 127f)), 0, 255);
+                    inputAxisMask |= (byte)(1 << axis);
+                }
+            }
+            return true;
+        }
+
+        public void SetInputAnalog(byte leftX, byte leftY, byte rightX, byte rightY)
+        {
+            lock (inputLock)
+            {
+                inputAxes[0] = leftX;
+                inputAxes[1] = leftY;
+                inputAxes[2] = rightX;
+                inputAxes[3] = rightY;
+                inputAxisMask = 15;
+                Array.Clear(inputDirections);
+            }
+        }
+
+        public bool SetInputState(byte leftX, byte leftY, byte rightX, byte rightY, ReadOnlySpan<byte> pressures)
+        {
+            if (pressures.Length != 16)
+                return false;
+            lock (inputLock)
+            {
+                pressures.CopyTo(inputPressures);
+                inputButtonMask = ushort.MaxValue;
+                inputPressedButtons = 0;
+                for (int i = 0; i < 16; i++)
+                    if (pressures[i] != 0)
+                        inputPressedButtons |= (ushort)InputButtons[i];
+                inputAxes[0] = leftX;
+                inputAxes[1] = leftY;
+                inputAxes[2] = rightX;
+                inputAxes[3] = rightY;
+                inputAxisMask = 15;
+                inputPressureModifier = false;
+                Array.Clear(inputDirections);
+            }
+            return true;
+        }
+
+
         public Controller(int portIndex, bool inserted)
         {
             this.portIndex = portIndex;
@@ -59,6 +190,17 @@ namespace PX86.PS2Emulator.HWController.SIO2
 
         public void Reset()
         {
+            lock (inputLock)
+            {
+                inputButtonMask = 0;
+                inputPressedButtons = 0;
+                inputAxisMask = 0;
+                inputAnalogHeld = false;
+                inputPressureModifier = false;
+                inputAnalogSequence = 0;
+                Array.Clear(inputDirections);
+                Array.Clear(inputPressures);
+            }
             Inserted = defaultInserted;
             FullReset();
         }

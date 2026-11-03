@@ -42,7 +42,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             // Inserted/defaultInserted/portIndex are host/device configuration.
             // Everything below is Controller-owned protocol state or a Controller-
             // owned in-flight/cache latch and is restored without consulting KeyboardPad.
-            byte[] data = new byte[60];
+            byte[] data = new byte[76];
             int offset = 0;
 
             data[offset++] = (byte)(configMode ? 1 : 0);
@@ -76,6 +76,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             data[offset++] = cachedPollSnapshot.RightX;
             data[offset++] = cachedPollSnapshot.RightY;
             StateWriteUInt64(data, ref offset, cachedPollSnapshot.AnalogToggleSequence);
+            pollPressures.CopyTo(data, offset);
 
             return data;
         }
@@ -116,6 +117,14 @@ namespace PX86.PS2Emulator.HWController.SIO2
             byte rightY = stateData[offset++];
             ulong toggleSequence = StateReadUInt64(stateData, ref offset);
             cachedPollSnapshot = new PadSnapshot(buttons, leftX, leftY, rightX, rightY, toggleSequence);
+            if (stateData.Length >= offset + pollPressures.Length)
+                stateData.AsSpan(offset, pollPressures.Length).CopyTo(pollPressures);
+            else
+            {
+                // Older states only retained digital button pressure.
+                for (int i = 0; i < pollPressures.Length; i++)
+                    pollPressures[i] = (buttons & (ushort)InputButtons[i]) == 0 ? (byte)255 : (byte)0;
+            }
         }
     }
 }

@@ -8,12 +8,15 @@ namespace PX86.NDSEmulator
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
+        public static Program? instance;
+
         private readonly GraphicsSystem gs;
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
             gs = graphics;
         }
 
@@ -45,6 +48,12 @@ namespace PX86.NDSEmulator
         public int GetSelectedSaveStateSlot(string gameFile) => -1;
         public bool SelectSaveStateSlot(string gameFile, int slot) => false;
         public bool PrepareState(int slot) => false;
+
+        public int Restart()
+        {
+            // No executable core or command loop exists in this backend yet.
+            return -1;
+        }
 
         public int Start()
         {

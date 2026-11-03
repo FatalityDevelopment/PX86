@@ -22,7 +22,8 @@ namespace PX86.N64Emulator
         private static readonly int StateAccLow = StateOffset(nameof(RSP.RspState.AccLow));
         private static readonly int StateScratch = StateOffset(nameof(RSP.RspState.VectorScratch));
 
-        // Packed constants, 16 bytes each, addressed through RDX by the vector code. The
+        // Packed constants, 16 bytes each, addressed through the RBP register set by
+        // the native RSP chain once per invocation. The
         // element field has 16 encodings, so at most 16 distinct lane shuffles exist.
         private const int COnes = 0, CZero = 1, CSign = 2, COne = 3, CMulLo = 4, CMulHi = 5, CShuffles = 6;
         private const int MaximumShuffles = 64;
@@ -50,9 +51,8 @@ namespace PX86.N64Emulator
 
         private static int TargetLane(ref ICacheEntry op, int lane) => (int)((op.Flags2 >> (lane * 3)) & 7u);
 
-        private static void Constants(X64Emitter x) => x.MovReg64Imm64(X64Reg.RDX, (long)VectorConstants);
-        private static void CMem(X64Emitter x, byte opcode, byte xmm, int constant) => x.Sse66Mem(opcode, xmm, X64Reg.RDX, constant * 16);
-        private static void LoadConstant(X64Emitter x, byte xmm, int constant) => x.MovdquLoad(xmm, X64Reg.RDX, constant * 16);
+        private static void CMem(X64Emitter x, byte opcode, byte xmm, int constant) => x.Sse66Mem(opcode, xmm, X64Reg.RBP, constant * 16);
+        private static void LoadConstant(X64Emitter x, byte xmm, int constant) => x.MovdquLoad(xmm, X64Reg.RBP, constant * 16);
         private static void Not(X64Emitter x, byte xmm) => CMem(x, OpPxor, xmm, COnes);
 
         // dst = mask ? dst : other (other and mask are kept).
@@ -71,7 +71,7 @@ namespace PX86.N64Emulator
         private static void Scratch(X64Emitter x, int slot, byte xmm) => x.MovdquStore(X64Reg.R14, StateScratch + slot * 16, xmm);
         private static void Unscratch(X64Emitter x, byte xmm, int slot) => x.MovdquLoad(xmm, X64Reg.R14, StateScratch + slot * 16);
 
-        // The vector register's lanes reordered (lane i takes lanes(i)); RDX = constants.
+        // The vector register's lanes reordered (lane i takes lanes(i)); RBP holds constants.
         // Uses XMM5 for the shuffle mask.
         private static void LoadShuffled(X64Emitter x, byte xmm, int reg, Func<int, int> lanes)
         {
@@ -106,10 +106,9 @@ namespace PX86.N64Emulator
             x.Pshufb(xmm, 5);
         }
 
-        // XMM0 = VS, XMM1 = VT with its element selection; RDX = constants.
+        // XMM0 = VS, XMM1 = VT with its element selection; RBP holds constants.
         private static void LoadOperands(X64Emitter x, ref ICacheEntry op)
         {
-            Constants(x);
             ICacheEntry copy = op;
             LoadShuffled(x, 1, op.Vt, i => TargetLane(ref copy, i));
             LoadVector(x, 0, op.Vs);
@@ -151,6 +150,9 @@ namespace PX86.N64Emulator
 
         private static void Set(X86InstructionSet s, int index, Action<X64Emitter, ICacheEntry> body) =>
             s.Set(index, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => body(x, op));
+
+        private static void Set(X86InstructionSet s, int index, Action<X64Emitter, X64RegPlan, ICacheEntry> body) =>
+            s.Set(index, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) => body(x, p, op));
 
         private static void RegisterVector(X86InstructionSet s)
         {
@@ -429,7 +431,6 @@ namespace PX86.N64Emulator
             // a non-negative lane VCC high = a >= b (unsigned). Clip as VCH; VCO = VCE = 0.
             Set(s, OpIndexes.ASM_VCL, (x, op) =>
             {
-                Constants(x);
                 FlagMask(x, 2, StateVco, true, false);       // negative
                 FlagMask(x, 3, StateVco, true, true);
                 Not(x, 3);                                   // equal-high
@@ -901,7 +902,6 @@ namespace PX86.N64Emulator
                 int lane = op.Vs & 7;
                 int element = op.Element;
                 x.Movzx32FromMem16(X64Reg.RAX, X64Reg.R14, VectorLane(op.Vt, ElementLane(element, lane)));
-                Constants(x);
                 LoadShuffled(x, 0, op.Vt, i => ElementLane(element, i));
                 StoreAcc(x, 0, 0);
                 x.MovMem16FromReg16(X64Reg.R14, VectorLane(op.Vd, lane), X64Reg.RAX);

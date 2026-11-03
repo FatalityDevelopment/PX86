@@ -23,6 +23,7 @@ namespace PX86.PS2Emulator
 {
     public sealed unsafe class Program : IConsoleBackend
     {
+        public static Program instance;
         public PX86.PINE.IPINE PINE { get; } = new Debugger.PINE();
 
         private const string ConsoleName = "Playstation 2";
@@ -38,10 +39,12 @@ namespace PX86.PS2Emulator
         private PS2Vulkan renderer = null!;
         private readonly Dictionary<string, string> appliedSettings = new(StringComparer.OrdinalIgnoreCase);
 
+        private bool fastBootEnabled = false;
+        private int fastBootMode = 0;
         private bool initialized;
-        private bool paused;
+        internal volatile bool paused;
         private bool workerPaused;
-        private volatile bool running;
+        internal volatile bool running;
         private volatile bool settingsPending;
         private bool eeRecompiler = true;
         private bool iopRecompiler = true;
@@ -51,8 +54,8 @@ namespace PX86.PS2Emulator
         private bool expansionInitialized;
         private int expansionTick;
         private string biosPath = string.Empty;
-        private string gameFile = string.Empty;
-        private string gameTitle = string.Empty;
+        internal string gameFile = string.Empty;
+        internal string gameTitle = string.Empty;
         private string pendingState = string.Empty;
         private string error = string.Empty;
 
@@ -60,6 +63,7 @@ namespace PX86.PS2Emulator
 
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
             this.graphics = graphics;
         }
 
@@ -140,7 +144,14 @@ namespace PX86.PS2Emulator
                     CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
                 }
             });
-            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.AddStateButton("Metrics",
             [
                 new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
@@ -506,7 +517,7 @@ namespace PX86.PS2Emulator
             return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "SaveStates", hash);
         }
 
-        private static string StatePath(string game, int slot)
+        internal static string StatePath(string game, int slot)
         {
             if (slot < 0 || slot >= 10)
                 return string.Empty;
@@ -642,9 +653,20 @@ namespace PX86.PS2Emulator
             running = true;
             return 0;
         }
+        private static void RouteKey(int key, IntPtr lParam, bool down)
+        {
+            int scanCode = (int)((lParam.ToInt64() >> 16) & 0xFF);
+            bool extended = (lParam.ToInt64() & (1L << 24)) != 0;
+            string? name = KeyboardPadKeyNames.FromWindowsKey(key, scanCode, extended);
+            if (name != null)
+                KeyboardPad.RouteHostKey(name, down);
+        }
 
+        //============================================================================================================================================================== Start Emulator
         public int Start()
         {
+            fastBootEnabled = false;
+
             int prepared = PrepareLaunch(false);
             if (prepared != 0)
                 return prepared;
@@ -658,6 +680,9 @@ namespace PX86.PS2Emulator
 
         public int FastStart(string file, int mode)
         {
+            fastBootEnabled = true;
+            fastBootMode = mode;
+
             if (mode != 0 && mode != 1)
             {
                 error = "Unsupported PS2 fast-start mode.";
@@ -783,17 +808,30 @@ namespace PX86.PS2Emulator
             }
         }
 
-        private static void RouteKey(int key, IntPtr lParam, bool down)
+        public int Restart()
         {
-            int scanCode = (int)((lParam.ToInt64() >> 16) & 0xFF);
-            bool extended = (lParam.ToInt64() & (1L << 24)) != 0;
-            string? name = KeyboardPadKeyNames.FromWindowsKey(key, scanCode, extended);
-            if (name != null)
-                KeyboardPad.RouteHostKey(name, down);
+            Stop();
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restarted))
+            {
+                error = "Restart could not queue breakpoint restoration: another command is pending.";
+                return -2;
+            }
+
+            try
+            {
+                if (fastBootEnabled) return FastStart(gameFile, fastBootMode);
+                else return Start();
+            }
+            finally
+            {
+                // A failed launch can return before its command loop consumes this.
+                if (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.Restarted)
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+            }
         }
 
-        // Original TimedRun execution sequence with standalone shell, duration,
-        // session capture, fast-boot, patches and experimental tracing removed.
+
+        //============================================================================================================================================================== Run Emulator
         private int RunEmulator()
         {
             uint eeBudget = EECycleLimit;
@@ -831,6 +869,11 @@ namespace PX86.PS2Emulator
                             Stop();
                             CrossThreadCMD.SendUI("stop");
                             return 0;
+                        case CrossThreadCMD.CMD.Restart:
+                            return Restart();
+                        case CrossThreadCMD.CMD.Restarted:
+                            Debugger.Debugger.ReapplyBreakpoints();
+                            break;
                         case CrossThreadCMD.CMD.Exit:
                             Stop();
                             return 0;
@@ -878,8 +921,7 @@ namespace PX86.PS2Emulator
                 bool metrics = SystemMetrics.Enabled;
                 long phaseStart = metrics ? FastClock.Now() : 0;
 
-                // The native EE chain needs the actual slice budget, not its
-                // return count, for its embedded hardware tail.
+                //---------------------------------------------------------------------------------------------------------------- EE Runner
                 ee.runState->SliceCycleBudget = (int)eeBudget;
                 long result = eeRecompiler ? ee.RunX86Chain((int)eeBudget) : ee.RunX(eeBudget);
                 if (result < 0)
@@ -908,6 +950,7 @@ namespace PX86.PS2Emulator
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Ee, result, phaseStart);
                 }
 
+                //---------------------------------------------------------------------------------------------------------------- VU0 Runner
                 long vuRan = 0;
                 if (!(eeRecompiler && JITx86.ChainVu0Emitted) && vu0.Running)
                 {
@@ -930,6 +973,7 @@ namespace PX86.PS2Emulator
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu0, vuRan, phaseStart);
                 }
 
+                //---------------------------------------------------------------------------------------------------------------- VU1 Runner
                 if (hw.vif.vu1Threaded)
                 {
                     vu1.VuThreadPublishStop();
@@ -964,6 +1008,7 @@ namespace PX86.PS2Emulator
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu1, vuRan, phaseStart);
 
+                //---------------------------------------------------------------------------------------------------------------- IOP Runner
                 long iopCycles = eeRan / 8;
                 result = iopRecompiler ? iop.RunX86Chain((int)iopCycles) : iop.RunX(iopCycles);
                 if (result < 0)
@@ -1004,6 +1049,7 @@ namespace PX86.PS2Emulator
                 if (metrics)
                     SystemMetrics.Mark(ref SystemMetrics.Gs, -1, phaseStart);
 
+                //---------------------------------------------------------------------------------------------------------------- Expansion Pack Runner
                 if (expansionEnabled && !ee.runState->FastBootELF && !ee.runState->isInterrupted &&
                     !ee.runState->pendingInterrupt && (ee.CPr[12] & 6u) == 0 &&
                     (ee.CPr[13] & 0xFF00u) == 0 && ++expansionTick >= 1000)
@@ -1035,8 +1081,7 @@ namespace PX86.PS2Emulator
                 spu2Cycles = CycleClock.ElapsedCycles(CycleProcessor.SPU2);
                 cdvdRtcCycles = CycleClock.ElapsedCycles(CycleProcessor.CDVD);
 
-                // TimedRun's original HLE-owned FPS limiter. Do not keep a second
-                // limiter flag or a second FPS-caption updater in the scheduler.
+                //---------------------------------------------------------------------------------------------------------------- FPS Limiter
                 if (HLE_Ram.Registers->LimitFPS)
                 {
                     ulong vblanks = renderer.VBlankStartCount;
@@ -1085,6 +1130,7 @@ namespace PX86.PS2Emulator
             }
         }
 
+        //============================================================================================================================================================== Stop / Tear down
         public void Stop()
         {
             if (!initialized)
@@ -1118,12 +1164,13 @@ namespace PX86.PS2Emulator
         }
     }
 
+    //============================================================================================================================================================== Console Registration
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
             GameConsole.RegisterBackend(Consoles.PS2, new Program(graphics));
-            ui.RegisterConsole(Consoles.PS2, "Playstation 2", "Console-01.png",
+            ui?.RegisterConsole(Consoles.PS2, "Playstation 2", "Console-01.png",
                 new PX86.Menus.ConsoleSettings.Playstation2(),
             [
                 new ConsoleMenuAction("Insert Disc", "insert_game", 1),

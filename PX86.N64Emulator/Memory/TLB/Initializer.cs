@@ -33,7 +33,7 @@ namespace PX86.N64Emulator.Memory
 
         private void InitializeTable()
         {
-            MapPhysical(0x00000000, RAM.RDRAMSize, RAM.RDRAMPtr, BackingRAM);
+            MapPhysical(0x00000000, RAM.InstalledRDRAMSize, RAM.RDRAMPtr, BackingRAM);
             MapPhysical(0x04000000, RAM.SPMemorySize, RAM.SPDMEMPtr, BackingSP);
             MapPhysical(0x04001000, RAM.SPMemorySize, RAM.SPIMEMPtr, BackingSP);
             MapPhysical(0x08000000, 0x08000000, bus.SavePtr, BackingSRAM, 0x7fff);
@@ -43,6 +43,32 @@ namespace PX86.N64Emulator.Memory
             // Direct-mapped kernel segments: never overlaid by guest TLB writes.
             MapRegion(0x80000000, 0x20000000, 0, Kernel);
             MapRegion(0xA0000000, 0x20000000, 0, Kernel);
+        }
+
+        // Called only when a console cold-starts with a different Expansion Pak setting.
+        // The RDRAM backing remains 8 MiB because Vulkan imports that fixed allocation.
+        public void ConfigureRDRAM()
+        {
+            for (uint physical = 0; physical < RAM.RDRAMSize; physical += 0x1000)
+            {
+                bool installed = physical < RAM.InstalledRDRAMSize;
+                bool direct = installed && !bus.rdram.CalibrationPending;
+                ref MapEntry backing = ref physicalTable[physical >> 12];
+                backing.Physical = physical;
+                backing.Memory = direct ? RAM.RDRAMPtr + physical : null;
+                backing.Type = direct ? BackingRAM : Hardware;
+                backing.Flags = Valid | Dirty;
+
+                MapEntry kernelPage = backing;
+                kernelPage.Flags |= Present;
+                kernelPage.Access = Kernel;
+                table[(0x80000000u + physical) >> 12] = kernelPage;
+                table[(0xa0000000u + physical) >> 12] = kernelPage;
+            }
+
+            // Guest TLB mappings may point into the expansion area too.
+            // Rebuild them from the current physical page table outside the hot path.
+            Invalidate();
         }
 
         // Guest TLB writes, ASID changes and reset update the host's indexed page map.

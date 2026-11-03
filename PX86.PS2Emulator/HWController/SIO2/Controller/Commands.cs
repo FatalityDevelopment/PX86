@@ -11,7 +11,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             if (commandBytesReceived == 1)
             {
                 // Capture input before returning the ID so mode and payload agree.
-                cachedPollSnapshot = KeyboardPad.GetSnapshot();
+                cachedPollSnapshot = GetInput(pollPressures);
                 ulong toggles = unchecked(cachedPollSnapshot.AnalogToggleSequence - lastAnalogToggleSequence);
                 lastAnalogToggleSequence = cachedPollSnapshot.AnalogToggleSequence;
                 if (!configMode && !analogLocked && (toggles & 1) != 0)
@@ -95,29 +95,20 @@ namespace PX86.PS2Emulator.HWController.SIO2
             }
 
             // DualShock2 pressure bytes (ID 0x79 only), wire order Right, Left, Up, Down,
-            // Triangle, Circle, Cross, Square, L1, R1, L2, R2. The keyboard has no analog
-            // pressure: full 0xFF while the (active-low) button bit is held, 0 otherwise.
+            // Triangle, Circle, Cross, Square, L1, R1, L2, R2.
+            // Use the same pressure snapshot as the transaction's buttons and sticks.
             if (!pressureMode)
                 return 0x00;
 
-            int mask = index switch
+            int pressure = index switch
             {
-                6 => (int)PadButton.Right,
-                7 => (int)PadButton.Left,
-                8 => (int)PadButton.Up,
-                9 => (int)PadButton.Down,
-                10 => (int)PadButton.Triangle,
-                11 => (int)PadButton.Circle,
-                12 => (int)PadButton.Cross,
-                13 => (int)PadButton.Square,
-                14 => (int)PadButton.L1,
-                15 => (int)PadButton.R1,
-                16 => (int)PadButton.L2,
-                17 => (int)PadButton.R2,
-                _ => 0
+                6 => 1, 7 => 3, 8 => 0, 9 => 2,
+                10 => 4, 11 => 5, 12 => 6, 13 => 7,
+                14 => 10, 15 => 12, 16 => 11, 17 => 13,
+                _ => -1
             };
 
-            return mask != 0 && (buttons & mask) == 0 ? (byte)0xFF : (byte)0x00;
+            return pressure >= 0 ? pollPressures[pressure] : (byte)0;
         }
 
         private byte EnterConfig(byte value)

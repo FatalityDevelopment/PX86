@@ -6,7 +6,7 @@ namespace PX86.GBEmulator.HWController
     {
         public const ushort Right = 1, Left = 2, Up = 4, Down = 8, A = 16, B = 32, Select = 64, Start = 128;
         private readonly Bus bus;
-        private int buttons;
+        internal int buttons;
         private byte previous = 15;
         public readonly Keyboard keyboard;
         public bool WakeRequested;

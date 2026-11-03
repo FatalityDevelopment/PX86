@@ -11,14 +11,17 @@ namespace PX86.N64Emulator
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
+        public static Program? instance;
+
         private const int CPUCycleLimit = 2040;
         internal const long CPUClockHz = 93750000;
         private readonly GraphicsSystem gs;
         private Bus bus = null!;
         private CPU cpu = null!;
         private RDPVulkan renderer = null!;
-        private string loadedGameFile = string.Empty;
-        private bool paused;
+        internal string loadedGameFile = string.Empty;
+        internal volatile bool paused;
+        internal volatile bool running;
         private volatile bool limitFPS = true;
         private int audioSampleRate;
         private long rspCyclesPending;
@@ -29,6 +32,7 @@ namespace PX86.N64Emulator
 
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
             gs = graphics;
         }
 
@@ -37,6 +41,7 @@ namespace PX86.N64Emulator
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             bus.pif.controller.keyboard.LoadBindings();
@@ -70,14 +75,26 @@ namespace PX86.N64Emulator
             if (bus != null)
                 return;
 
+            RAM.InstalledRDRAMSize = Settings.GetString("expansion_pak_enabled", "Nintendo 64") == "0"
+                ? 0x400000u : RAM.RDRAMSize;
             bus = new Bus();
+            if (!bus.pif.LoadControllerPak())
+            {
+                ErrorMessageString = "N64 Controller Pak loading failed: " + bus.pif.Error;
+                bus.Dispose();
+                bus = null!;
+                return;
+            }
             cpu = new CPU(bus);
             cpu.Init();
+            Debugger.Debugger.cpu = cpu;
+            Debugger.Debugger.rsp = bus.sp.Processor;
             bus.ai.Output = GameConsole.Audio.Push;
             SystemMetrics.Link(cpu, bus.sp, bus.dpc);
             SidePanel = new SidePanel("Nintendo 64", "N64");
             SetupSidePanel();
             renderer = new RDPVulkan(gs, bus.vi, bus.dpc, bus.mi);
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             int result = renderer.Init();
@@ -102,7 +119,14 @@ namespace PX86.N64Emulator
                 else
                     CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
             });
-            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 2, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.AddStateButton("Metrics",
             [
                 new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
@@ -166,6 +190,27 @@ namespace PX86.N64Emulator
             return true;
         }
 
+        public int Restart()
+        {
+            Stop(restarting: true);
+            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restarted))
+            {
+                ErrorMessageString = "Restart could not queue breakpoint restoration: another command is pending.";
+                return -2;
+            }
+
+            try
+            {
+                return Start();
+            }
+            finally
+            {
+                // A failed launch can return before its command loop consumes this.
+                if (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.Restarted)
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+            }
+        }
+
         public int Start()
         {
             if (bus == null || cpu == null || renderer == null)
@@ -181,8 +226,17 @@ namespace PX86.N64Emulator
 
             if (!paused)
             {
+                RAM.InstalledRDRAMSize = Settings.GetString("expansion_pak_enabled", "Nintendo 64") == "0"
+                    ? 0x400000u : RAM.RDRAMSize;
+                bus.pif.ControllerPakEnabled = Settings.GetString("controller_1_pak", "Nintendo 64") == "Controller Pak";
                 bus.Reset();
+                cpu.tlb.ConfigureRDRAM();
                 renderer.InvalidateTMEM();
+                if (renderer.ResetGraphics(Settings.GetString("render_size", "Nintendo 64")) < 0)
+                {
+                    ErrorMessageString = "N64 graphics reset failed: " + renderer.ErrorContext;
+                    return CPU.HardwareUnavailable;
+                }
                 rspCyclesPending = 0;
                 if (cpu.BootCartridge() < 0)
                 {
@@ -202,6 +256,7 @@ namespace PX86.N64Emulator
                 }
             }
 
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             if (renderer.Activate() < 0)
@@ -222,7 +277,15 @@ namespace PX86.N64Emulator
             gs.SetCaptionPlaying("[N64] " + bus.cartridge.Title);
             if (SystemMetrics.Enabled)
                 gs.ShowMetrics();
-            return RunEmulator();
+            running = true;
+            try
+            {
+                return RunEmulator();
+            }
+            finally
+            {
+                running = false;
+            }
         }
 
         // The system metrics window: the loop measures only while it is shown.
@@ -254,6 +317,13 @@ namespace PX86.N64Emulator
                 Diagnostics.Phase = Diagnostics.PhaseCommands; // DIAG
                 switch (CrossThreadCMD.GameCMD)
                 {
+                    case (int)CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return Restart();
+                    case (int)CrossThreadCMD.CMD.Restarted:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Debugger.Debugger.ReapplyBreakpoints();
+                        break;
                     case (int)CrossThreadCMD.CMD.SaveState:
                     {
                         string path = CrossThreadCMD.GameMSG;
@@ -341,6 +411,7 @@ namespace PX86.N64Emulator
                 // at a DPC submission remains pending until the RDP consumes it.
                 long rcpCycles = cpuCycles * 2 / 3;
                 rspCyclesPending += rcpCycles;
+                long nestedRdpTicks = 0;
                 if ((bus.sp.State->Status & 3u) != 0)
                     rspCyclesPending = 0;
                 else
@@ -373,7 +444,15 @@ namespace PX86.N64Emulator
                         }
                         if (!bus.dpc.SubmissionPending)
                             break;
-                        if (renderer.ExecuteRDP() < 0)
+                        long rdpStart = metrics ? FastClock.Now() : 0;
+                        int rdpResult = renderer.ExecuteRDP();
+                        if (metrics)
+                        {
+                            long ticks = FastClock.Now() - rdpStart;
+                            nestedRdpTicks += ticks;
+                            SystemMetrics.Update(ref SystemMetrics.Rdp, -1, ticks);
+                        }
+                        if (rdpResult < 0)
                         {
                             ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
                             renderer.Stop();
@@ -383,7 +462,11 @@ namespace PX86.N64Emulator
                 }
 
                 if (metrics)
-                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Rsp, -1, phaseStart);
+                {
+                    long rspEnd = FastClock.Now();
+                    SystemMetrics.Update(ref SystemMetrics.Rsp, -1, rspEnd - phaseStart - nestedRdpTicks);
+                    phaseStart = rspEnd;
+                }
 
                 Diagnostics.Phase = Diagnostics.PhaseRdp; // DIAG
                 // Service submitted commands before executing more RSP work.
@@ -532,7 +615,7 @@ namespace PX86.N64Emulator
             }
         }
 
-        public void Stop()
+        public void Stop(bool restarting = false)
         {
             Diagnostics.StopHangLocator(); // DIAG
             if (renderer != null)
@@ -546,10 +629,14 @@ namespace PX86.N64Emulator
             {
                 if (!bus.cartridge.Flush())
                     ErrorMessageString = "N64 save flush failed: " + bus.cartridge.Error;
+                if (!bus.pif.FlushControllerPak())
+                    ErrorMessageString = "N64 Controller Pak flush failed: " + bus.pif.Error;
                 bus.Reset();
-                bus.cartridge.ROMSize = 0;
+                if (!restarting)
+                    bus.cartridge.ROMSize = 0;
             }
-            loadedGameFile = string.Empty;
+            if (!restarting)
+                loadedGameFile = string.Empty;
             rspCyclesPending = 0;
             paused = false;
             pendingState = string.Empty;
@@ -557,6 +644,8 @@ namespace PX86.N64Emulator
 
         public void TearDown()
         {
+            Debugger.Debugger.cpu = null;
+            Debugger.Debugger.rsp = null;
             Stop();
             if (renderer != null)
                 renderer.Dispose();

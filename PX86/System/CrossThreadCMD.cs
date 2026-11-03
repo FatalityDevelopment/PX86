@@ -50,6 +50,8 @@ namespace PX86
             SendKeyboardInput,
             Stop,
             Resume,
+            Restart,
+            Restarted,
             Pause,
             Exit
         }

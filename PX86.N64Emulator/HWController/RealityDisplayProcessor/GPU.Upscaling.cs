@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Vortice.Vulkan;
 using static Vortice.Vulkan.Vulkan;
 
@@ -24,7 +24,8 @@ namespace PX86.N64Emulator.HWController
             {
                 imageType = VkImageType.Image2D,
                 format = VkFormat.R8G8B8A8Unorm,
-                extent = new VkExtent3D((uint)(OutputWidth * UpscaleFactor), (uint)(OutputHeight * UpscaleFactor), 1),
+                extent = new VkExtent3D(OutputWidth * (uint)Math.Max(UpscaleFactor, renderScale),
+                    OutputHeight * (uint)Math.Max(UpscaleFactor, renderScale), 1),
                 mipLevels = 1, arrayLayers = 1, samples = VkSampleCountFlags.Count1,
                 tiling = VkImageTiling.Optimal,
                 usage = VkImageUsageFlags.Storage | VkImageUsageFlags.TransferSrc,
@@ -188,10 +189,11 @@ namespace PX86.N64Emulator.HWController
             api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, upscaledPipeline);
             VkDescriptorSet set = upscaledSet;
             api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, upscaledPipelineLayout, 0, 1, &set, 0, null);
-            int* parameters = stackalloc int[4] { sourceWidth, sourceHeight, filter, 0 };
+            float targetFactor = Math.Max(UpscaleFactor, renderFactor);
+            int* parameters = stackalloc int[4] { sourceWidth, sourceHeight, filter, BitConverter.SingleToInt32Bits(renderFactor) };
             api.vkCmdPushConstants(command, upscaledPipelineLayout, VkShaderStageFlags.Compute, 0, 16, parameters);
-            api.vkCmdDispatch(command, (uint)((sourceWidth * UpscaleFactor + 15) / 16),
-                (uint)((sourceHeight * UpscaleFactor + 15) / 16), 1);
+            api.vkCmdDispatch(command, (uint)((int)MathF.Ceiling(sourceWidth * targetFactor / renderFactor) + 15) / 16,
+                (uint)((int)MathF.Ceiling(sourceHeight * targetFactor / renderFactor) + 15) / 16, 1);
             TransitionUpscale(command, upscaledImage, VkImageLayout.General, VkImageLayout.TransferSrcOptimal,
                 VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead);
@@ -227,6 +229,14 @@ namespace PX86.N64Emulator.HWController
             if (upscaledView != VkImageView.Null) api.vkDestroyImageView(upscaledView);
             if (upscaledImage != VkImage.Null) api.vkDestroyImage(upscaledImage);
             if (upscaledMemory != VkDeviceMemory.Null) api.vkFreeMemory(upscaledMemory);
+            upscaledPipeline = VkPipeline.Null;
+            upscaledPool = VkDescriptorPool.Null;
+            upscaledPipelineLayout = VkPipelineLayout.Null;
+            upscaledSetLayout = VkDescriptorSetLayout.Null;
+            upscaledView = VkImageView.Null;
+            upscaledImage = VkImage.Null;
+            upscaledMemory = VkDeviceMemory.Null;
+            upscaledLayout = VkImageLayout.Undefined;
         }
     }
 }

@@ -1,4 +1,4 @@
-using PX86.N64Emulator.Memory;
+﻿using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -23,7 +23,7 @@ namespace PX86.N64Emulator.HWController
             for (uint i = 0; i < TransferBytes; i++)
             {
                 uint address = (DramAddress + i) & 0x00ffffff;
-                if (address >= RAM.RDRAMSize)
+                if (address >= RAM.InstalledRDRAMSize)
                     continue;
                 if (toPif)
                     pif.WriteRAM((int)i, RAM.RDRAMPtr[address ^ 3]);

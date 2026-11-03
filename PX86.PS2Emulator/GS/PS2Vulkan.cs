@@ -22,7 +22,7 @@ namespace PX86.PS2Emulator.GS
         // Window lifetime belongs to the platform-neutral GS manager.
         private readonly GraphicsSystem host;
         private readonly Video video;
-        private readonly GSState state = new GSState();
+        internal readonly GSState state = new GSState();
         // The vertex FIFO, at an address that never moves: the native GS front end steps it
         // in place.
         private unsafe PrimitiveStream* primitiveStreamPtr = (PrimitiveStream*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(PrimitiveStream));

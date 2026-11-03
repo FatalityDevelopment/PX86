@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -73,6 +73,8 @@ namespace PX86.Menus.ConsoleSettings
         private string editingValueKey = string.Empty;
         private Row? openDropdown;
         private int dropdownFirst;
+        private bool dropdownScrollbarDragging;
+        private float dropdownScrollbarGrab;
         private bool selectAll;
         private Row? capturing;
         private string captureKey = string.Empty;
@@ -110,10 +112,10 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, Options = options, GroupHeaders = headers ?? [], EnabledWhen = enabled });
         }
 
-        protected void Dropdown(string key, string label, string initial, Func<string[]> options)
+        protected void Dropdown(string key, string label, string initial, Func<string[]> options, string[]? headers = null)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options });
+            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options, GroupHeaders = headers ?? [] });
         }
 
         protected void Dropdown(string key, string label, string initial, Func<string[]> options, Action add, string addLabel, string listKey)
@@ -421,7 +423,8 @@ namespace PX86.Menus.ConsoleSettings
                 float track = bounds.Height - 8;
                 float thumb = Math.Max(15, track * 7 / options.Length);
                 float pos = dropdownFirst * (track - thumb) / (options.Length - 7);
-                canvas.Fill(new UIRect(bounds.X + bounds.Width - 5, bounds.Y + 4 + pos, 3, thumb), Accent, 2);
+                canvas.Fill(new UIRect(bounds.X + bounds.Width - 13, bounds.Y + 2, 11, bounds.Height - 4), Divider, 2);
+                canvas.Fill(new UIRect(bounds.X + bounds.Width - 12, bounds.Y + 4 + pos, 9, thumb), Accent, 2);
             }
         }
 
@@ -446,6 +449,7 @@ namespace PX86.Menus.ConsoleSettings
         private void OpenDropdown(Row row)
         {
             openDropdown = row;
+            dropdownScrollbarDragging = false;
             string[] options = DropOptions(row);
             int selected = Array.IndexOf(options, Value(row.Key));
             dropdownFirst = Math.Clamp(selected - 4, 0, Math.Max(0, options.Length - 7));
@@ -836,6 +840,16 @@ namespace PX86.Menus.ConsoleSettings
                 if (Contains(popup, dx, dy))
                 {
                     string[] options = DropOptions(active);
+                    if (options.Length > 7 && dx >= popup.X + popup.Width - 15)
+                    {
+                        float track = popup.Height - 8;
+                        float thumb = Math.Max(15, track * 7 / options.Length);
+                        float top = popup.Y + 4 + dropdownFirst * (track - thumb) / (options.Length - 7);
+                        dropdownScrollbarGrab = dy >= top && dy < top + thumb ? dy - top : thumb * 0.5f;
+                        dropdownScrollbarDragging = true;
+                        ScrollDropdownTo(dy, popup, options.Length);
+                        return true;
+                    }
                     int index = dropdownFirst + (int)((dy - popup.Y) / 25);
                     if (index >= 0 && index < options.Length && Array.IndexOf(active.GroupHeaders, options[index]) < 0)
                     {
@@ -1033,8 +1047,23 @@ namespace PX86.Menus.ConsoleSettings
             displayedScroll = scroll;
         }
 
+        private void ScrollDropdownTo(float y, UIRect bounds, int count)
+        {
+            float track = bounds.Height - 8;
+            float thumb = Math.Max(15, track * 7 / count);
+            float travel = track - thumb;
+            if (travel <= 0) return;
+            dropdownFirst = Math.Clamp((int)Math.Round((y - bounds.Y - 4 - dropdownScrollbarGrab) * (count - 7) / travel), 0, count - 7);
+        }
+
         public virtual bool OnSettingsPointerMove(UIRenderContext canvas, int x, int y)
         {
+            if (dropdownScrollbarDragging && openDropdown != null)
+            {
+                int count = DropOptions(openDropdown).Length;
+                if (count > 7) ScrollDropdownTo(canvas.ToVirtualY(y), DropdownPopupBounds(openDropdown, count), count);
+                return true;
+            }
             if (scrollbarDragging) { ScrollToPointer(canvas.ToVirtualY(y)); return true; }
             if (dragging == null) return false;
             if (dragging.Type == Kind.DualStickLevels || dragging.Type == Kind.DualStickPartials)
@@ -1045,6 +1074,7 @@ namespace PX86.Menus.ConsoleSettings
 
         public virtual bool OnSettingsPointerUp(UIRenderContext canvas, int x, int y)
         {
+            if (dropdownScrollbarDragging) { dropdownScrollbarDragging = false; return true; }
             if (scrollbarDragging) { scrollbarDragging = false; return true; }
             if (dragging == null) return false;
             if (dragging.Type == Kind.DualStickLevels || dragging.Type == Kind.DualStickPartials)
@@ -1069,6 +1099,7 @@ namespace PX86.Menus.ConsoleSettings
             }
             dragging = null;
             scrollbarDragging = false;
+            dropdownScrollbarDragging = false;
             openDropdown = null;
         }
 

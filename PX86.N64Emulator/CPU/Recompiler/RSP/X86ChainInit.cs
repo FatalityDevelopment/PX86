@@ -101,6 +101,9 @@ namespace PX86.N64Emulator
             x.MovReg64Imm64(X64Reg.R14, (long)rsp.State);
             x.MovReg64Imm64(X64Reg.R12, (long)RAM.SPDMEMPtr);
             x.MovReg64Imm64(X64Reg.R13, (long)JITx86_VR4300.DmemHasCode);
+            // RBP is preserved by native calls and unused by RSP instruction emitters.
+            // Keep the packed vector-constant table resident for the entire native chain.
+            x.MovReg64Imm64(X64Reg.RBP, (long)VectorConstants);
             x.Xor32RegReg(X64Reg.R15, X64Reg.R15);
             x.MovMem64(X64Reg.RSP, ChainCycleLimitRsp, X64Reg.RCX);
             x.MovMem8Imm8(X64Reg.R14, StateStop, 0);

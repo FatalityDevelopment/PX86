@@ -478,6 +478,35 @@ namespace PX86.N64Emulator
         {
             constKnown = false;
             constTaken = false;
+            // Branches fed entirely by proven straight-line constants need no
+            // guest-register compare or conditional host jump.
+            if (p.TryGetConstGpr(op.Rs, out ulong knownRs))
+            {
+                bool twoKnown = p.TryGetConstGpr(op.Rt, out ulong knownRt);
+                switch (op.Index)
+                {
+                    case OpIndexes.ASM_BEQ: case OpIndexes.ASM_BEQL:
+                    case OpIndexes.ASM_BNE: case OpIndexes.ASM_BNEL:
+                        if (twoKnown)
+                        {
+                            constKnown = true;
+                            bool equals = knownRs == knownRt;
+                            constTaken = op.Index == OpIndexes.ASM_BEQ || op.Index == OpIndexes.ASM_BEQL ? equals : !equals;
+                            return -1;
+                        }
+                        break;
+                    case OpIndexes.ASM_BGEZ: case OpIndexes.ASM_BGEZAL:
+                    case OpIndexes.ASM_BGEZL: case OpIndexes.ASM_BGEZALL:
+                        constKnown = true; constTaken = (long)knownRs >= 0; return -1;
+                    case OpIndexes.ASM_BLTZ: case OpIndexes.ASM_BLTZAL:
+                    case OpIndexes.ASM_BLTZL: case OpIndexes.ASM_BLTZALL:
+                        constKnown = true; constTaken = (long)knownRs < 0; return -1;
+                    case OpIndexes.ASM_BGTZ: case OpIndexes.ASM_BGTZL:
+                        constKnown = true; constTaken = (long)knownRs > 0; return -1;
+                    case OpIndexes.ASM_BLEZ: case OpIndexes.ASM_BLEZL:
+                        constKnown = true; constTaken = (long)knownRs <= 0; return -1;
+                }
+            }
 
             switch (op.Index)
             {

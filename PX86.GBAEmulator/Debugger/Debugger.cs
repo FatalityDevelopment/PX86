@@ -3,20 +3,58 @@ using PX86.GBAEmulator.Memory;
 namespace PX86.GBAEmulator.Debugger
 {
     // Debugger backing-memory access; does not issue CPU bus cycles or touch I/O.
-    public static class Debugger
+    public static unsafe class Debugger
     {
-        private static readonly object BreakPointLock = new();
+        internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = ARM7TDMI. Preserve the supplied addresses.
-        private static readonly Dictionary<uint, byte>[] BreakPoints = [new()];
+        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new()];
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpFlags)
+        internal static CPU.CPU? cpu;
+
+        public static bool CpuStep(int cpuIndex)
+        {
+            return cpuIndex == 0 && cpu != null && cpu.runState != null && cpu.Exec1() == 0;
+        }
+
+        // Match PS2: skip the current instruction without executing it.
+        public static void CpuStepOver(int cpuIndex)
+        {
+            if (cpuIndex != 0 || cpu == null || cpu.runState == null)
+                return;
+
+            bool thumb = (*cpu.CPSR & CPU.CPU.T) != 0;
+            cpu.runState->Address += thumb ? 2u : 4u;
+            cpu.runState->GlobalIndex = uint.MaxValue;
+            cpu.runState->Sequential = false;
+        }
+
+        public static bool ReapplyBreakpoints()
+        {
+            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
+            lock (BreakPointLock)
+            {
+                foreach (var breakpoints in BreakPoints)
+                {
+                    if (breakpoints.Count != 0)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        public static int ResetSystem()
+        {
+            return Program.instance?.Restart() ?? -2;
+        }
+
+        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = bpFlags;
+                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
 
             return true;
         }
@@ -119,11 +157,8 @@ namespace PX86.GBAEmulator.Debugger
             return true;
         }
 
-        // TODO: Link the live CPU/bus/cartridge and an emulation-thread completion
-        // point for registers, ARM/Thumb disassembly, I/O, video/save writes,
-        // status/step, breakpoints and controller injection. Pause/resume and
-        // file save/load already queue through CrossThreadCMD; slot loads use
-        // Program.PrepareState. Completion and slot saves need owner access.
+        // I/O and video/save writes still need owner synchronization.
+        // Managed breakpoints still need a CPU installer.
         // RAM reads/writes above are live observations/patches, not atomic snapshots.
     }
 }

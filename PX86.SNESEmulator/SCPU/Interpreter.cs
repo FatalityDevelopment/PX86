@@ -15,6 +15,141 @@ namespace PX86.SNESEmulator.SCPU
             return NoCache;
         }
 
+        // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
+        public int Exec1()
+        {
+            if (runState == null)
+                return HardwareUnavailable;
+
+            if (runState->Stopped)
+                return 1;
+
+            if (runState->Waiting && !runState->IRQ && !runState->NMI)
+                return 1;
+
+            runState->Waiting = false;
+
+            uint address;
+            int status;
+            int index;
+            int width;
+            int interruptResult;
+            int operandIndex;
+            byte opcode;
+            W65C816.ICacheEntry icache;
+
+            runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+
+            if (runState->NMI)
+            {
+                runState->NMI = false;
+                interruptResult = ServiceInterrupt(true);
+                if (interruptResult < 0)
+                    return interruptResult;
+                runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+            }
+            else if (runState->IRQ && (*P & FLAG_I) == 0)
+            {
+                interruptResult = ServiceInterrupt(false);
+                if (interruptResult < 0)
+                    return interruptResult;
+                runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+            }
+
+            address = ((uint)*PBR << 16) | GPr[PC].u16;
+            status = bus.Read_SCPU(this, address, TMP, 8);
+            if (status != 0)
+                return status;
+
+            opcode = GPr[TMP].u8;
+            W65C816.ICacheEntry uncached = default;
+            W65C816.ICacheEntry* cached = runState->GlobalIndex < Memory.RAM.SIZE_WRAM
+                ? decodeCache + runState->GlobalIndex : &uncached;
+            bool sameOpcode = cached->Width != 0 && cached->Raw8 == opcode;
+            width = W65C816.DecodeTable[opcode].Width;
+
+            // Immediate operand width depends on current M/X flags, even if
+            // the same opcode was decoded previously with different flags.
+            switch (opcode)
+            {
+                case 0x09: case 0x29: case 0x49: case 0x69:
+                case 0x89: case 0xA9: case 0xC9: case 0xE9:
+                    width = (*P & FLAG_M) != 0 ? 2 : 3;
+                    break;
+                case 0xA0: case 0xA2: case 0xC0: case 0xE0:
+                    width = (*P & FLAG_X) != 0 ? 2 : 3;
+                    break;
+            }
+
+            uint raw = opcode;
+            instructionBytes[0] = opcode;
+            instructionBytes[1] = instructionBytes[2] = instructionBytes[3] = 0;
+            for (operandIndex = 1; operandIndex < width && opcode != 0x42; operandIndex++)
+            {
+                address = ((uint)*PBR << 16) | (ushort)(GPr[PC].u16 + operandIndex);
+                status = bus.Read_SCPU(this, address, TMP, 8);
+                if (status != 0)
+                    return status;
+                byte operand = GPr[TMP].u8;
+                instructionBytes[operandIndex] = operand;
+                raw |= (uint)operand << (operandIndex * 8);
+            }
+
+            if (!sameOpcode || cached->Width != width || cached->Raw32 != raw)
+            {
+                index = W65C816.Fetch(opcode);
+                if (index < 0 || W65C816.FetchRegs(instructionBytes, 0, index, &icache) < 0)
+                    return UnknownInstruction;
+                if (width != icache.Width)
+                {
+                    icache.Width = (byte)width;
+                    icache.Reg0 = (uint)(instructionBytes[1] | (instructionBytes[2] << 8));
+                }
+                // WDM's operand is not read by the existing interpreter.
+                icache.Raw32 = raw;
+                *cached = icache;
+            }
+            icache = *cached;
+
+            runState->Opcode = opcode;
+            ushort oldPC = GPr[PC].u16;
+            uint oldIndex = runState->GlobalIndex;
+            GPr[PC].u16 += (ushort)width;
+            ushort sequentialPC = GPr[PC].u16;
+            byte sequentialBank = *PBR;
+            if (oldIndex != NoCache)
+            {
+                runState->GlobalIndex = oldIndex + (uint)width;
+                // Bank/low-WRAM mirror boundaries change the physical RAM index.
+                if (sequentialPC < oldPC || (oldPC < 0x2000 && sequentialPC >= 0x2000))
+                    runState->GlobalIndex = WRAMIndex(*PBR, sequentialPC);
+            }
+            int internalCycles = InternalCycles(opcode) + (opcode == 0x42 ? 1 : 0);
+
+            // ExecTable is fully initialized. No delegate construction or null test
+            // belongs in the execution loop.
+            status = ExecTable[icache.Index](this, ref icache);
+            if (GPr[PC].u16 != sequentialPC || *PBR != sequentialBank)
+                runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+            // Native 65816 stack operations can cross page one during
+            // execution, but restore S.high on completion in emulation mode.
+            if (runState->Emulation && opcode is 0x0B or 0x2B or 0x22 or 0x6B or 0xAB or 0xD4 or 0x62 or 0xF4 or 0xFC)
+                GPr[S].u8H = 1;
+            if (status != 0)
+            {
+                GPr[PC].u16 = (ushort)(GPr[PC].u16 - width);
+                runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+                return status;
+            }
+
+            runState->Count += internalCycles * 6;
+
+            if (runState->Stopped || runState->Waiting)
+                return 0;
+
+            return 0;
+        }
+
         public long RunX(long cycles)
         {
             if (runState->Stopped)

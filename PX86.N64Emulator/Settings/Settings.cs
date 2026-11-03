@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 namespace PX86.Menus.ConsoleSettings
 {
     public sealed class Nintendo64 : ConsoleSettingsPage
@@ -6,7 +6,10 @@ namespace PX86.Menus.ConsoleSettings
         public const string Console = "Nintendo 64";
         public const string DefaultSettings = """
         fps_limiter_enabled = 1
+        expansion_pak_enabled = 1
+        controller_1_pak = None
         graphics_mode = None
+        render_size = Native (No Scaling)
         output_size = Fit to Window
         volume = 100
         key_a = K
@@ -31,6 +34,40 @@ namespace PX86.Menus.ConsoleSettings
 
         private bool customizeKeys;
         private readonly Func<(int Width, int Height)> nativeSize;
+
+        private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
+
+        private string[] RenderSizes()
+        {
+            (int width, int height) = nativeSize();
+            if (width <= 0 || height <= 0)
+            {
+                width = 320;
+                height = 240;
+            }
+
+            var sizes = new System.Collections.Generic.List<string> { "Native (No Scaling)", "Dimensional" };
+            for (int scale = 2; scale <= 8; scale++)
+                sizes.Add($"{scale}x ({width * scale}x{height * scale})");
+
+            sizes.Add("Standard");
+            (string Name, int Height)[] standards = [("HD", 720), ("FHD", 1080), ("QHD", 1440), ("UHD", 2160)];
+            foreach ((string name, int targetHeight) in standards)
+            {
+                // Preserve the original image aspect ratio. 720p/1080p/etc
+                // describe the vertical resolution, not a forced 16:9 stretch.
+                int targetWidth = (int)Math.Ceiling((double)width * targetHeight / height);
+                sizes.Add($"{name} ({targetWidth}x{targetHeight}, {targetHeight}p)");
+            }
+
+            sizes.Add("Pixel Count");
+            for (int count = 2; count <= 8; count++)
+            {
+                double factor = Math.Sqrt(count);
+                sizes.Add($"{count}x Pixels ({(int)Math.Ceiling(width * factor)}x{(int)Math.Ceiling(height * factor)})");
+            }
+            return sizes.ToArray();
+        }
 
         private string[] OutputSizes()
         {
@@ -64,7 +101,12 @@ namespace PX86.Menus.ConsoleSettings
                 ("Stick Right", "key_analog_right", 255, 285),
                 ("Stick Down", "key_analog_down", 190, 325),
                 ("Z", "key_z", 365, 285));
+            Section("Hardware");
+            Toggle("expansion_pak_enabled", "Expansion Pak (8 MB)", true);
+            Dropdown("controller_1_pak", "Controller 1 Accessory", "None", ["None", "Controller Pak"]);
+            Note("4 MB standard / 8 MB with Expansion Pak; applies on restart.");
             Section("Graphics");
+            Dropdown("render_size", "Render Size", "Native (No Scaling)", RenderSizes, RenderSizeGroups);
             Dropdown("graphics_mode", "Scaling Filter", "None", ["None", "Bilinear", "Sharp Bilinear", "Bicubic (Mitchell)", "Bicubic (Catmull-Rom)", "Lanczos 2", "Lanczos 3", "Edge-Aware", "Adaptive Sharpen"]);
             Note("None: original pixels  |  Bilinear: soft  |  Other filters: GPU reconstruction");
             Dropdown("output_size", "Output Size", "Fit to Window", OutputSizes);
@@ -77,6 +119,21 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            string current = Value("render_size");
+            string[] options = RenderSizes();
+            string name = current.Split('(')[0].Trim();
+            if (name == "1x" || name == "1x Native") name = "Native";
+            string selected = "Native (No Scaling)";
+            foreach (string option in options)
+            {
+                if (option.StartsWith(name + " (", StringComparison.Ordinal) ||
+                    (name == "Native" && option == "Native (No Scaling)"))
+                {
+                    selected = option;
+                    break;
+                }
+            }
+            Set("render_size", selected, false);
             if (Value("graphics_mode") == "Nearest" || Value("graphics_mode") == "Original")
                 Set("graphics_mode", "None", false);
         }

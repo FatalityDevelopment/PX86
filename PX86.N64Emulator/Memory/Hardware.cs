@@ -6,6 +6,16 @@ namespace PX86.N64Emulator.Memory
     {
         public int ReadHardware(uint address, out uint value)
         {
+            if (address < RAM.InstalledRDRAMSize)
+            {
+                value = (uint)rdram.ReadData(address, 32);
+                return 0;
+            }
+            if (address >= RAM.InstalledRDRAMSize && address < 0x03F00000)
+            {
+                value = 0;
+                return 0;
+            }
             if (address >= 0x03F00000 && address < 0x04000000)
             {
                 value = rdram.Read(address);
@@ -56,6 +66,13 @@ namespace PX86.N64Emulator.Memory
 
         public int WriteHardware(uint address, uint value)
         {
+            if (address < RAM.InstalledRDRAMSize)
+            {
+                rdram.WriteData(address, value, 32);
+                return 0;
+            }
+            if (address >= RAM.InstalledRDRAMSize && address < 0x03F00000)
+                return 0;
             if (address >= 0x03F00000 && address < 0x04000000)
             {
                 rdram.Write(address, value);

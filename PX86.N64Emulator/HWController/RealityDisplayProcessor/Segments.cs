@@ -9,6 +9,8 @@ namespace PX86.N64Emulator.HWController
     public struct RDPSegment
     {
         public uint First, End, TilesX, TilesY;
+        // Native 8x8 tile origin. Only tiles that may touch a draw are dispatched.
+        public uint TileStartX, TileStartY;
     }
 
     // Partitions decoded operations into segments, and assigns each draw the
@@ -75,7 +77,8 @@ namespace PX86.N64Emulator.HWController
             Regions regions = default;
             int segmentCount = 0;
             int first = 0;
-            uint tilesX = 0, tilesY = 0;
+            uint firstTileX = uint.MaxValue, firstTileY = uint.MaxValue;
+            uint endTileX = 0, endTileY = 0;
             bool loads = false;
             uint versions = 0, version = 0;
             bool newVersion = true;
@@ -118,11 +121,20 @@ namespace PX86.N64Emulator.HWController
                 }
                 if (split && i > first)
                 {
-                    segments[segmentCount] = new RDPSegment { First = (uint)first, End = (uint)i, TilesX = tilesX, TilesY = tilesY };
+                    bool hasTiles = firstTileX != uint.MaxValue && firstTileY != uint.MaxValue;
+                    segments[segmentCount] = new RDPSegment
+                    {
+                        First = (uint)first, End = (uint)i,
+                        TileStartX = hasTiles ? firstTileX : 0,
+                        TileStartY = hasTiles ? firstTileY : 0,
+                        TilesX = hasTiles ? endTileX - firstTileX : 0,
+                        TilesY = hasTiles ? endTileY - firstTileY : 0
+                    };
                     segmentLoads[segmentCount] = loads;
                     segmentCount++;
                     first = i;
-                    tilesX = tilesY = 0;
+                    firstTileX = firstTileY = uint.MaxValue;
+                    endTileX = endTileY = 0;
                     loads = false;
                     regions.Count = 0;
                 }
@@ -150,8 +162,28 @@ namespace PX86.N64Emulator.HWController
                     newVersion = false;
                     loads = true;
                 }
-                tilesX = Math.Max(tilesX, (Math.Min(op.Width, 1024u) + TileWidth - 1) / TileWidth);
-                tilesY = Math.Max(tilesY, (Math.Min(op.Bottom, 1024u) + TileHeight - 1) / TileHeight);
+                // The shader checks per-operation bounds, including one extra
+                // horizontal sample for native 16-bit framebuffer word ownership.
+                // Retain the preceding tile and the odd-width final tile (whose
+                // word may straddle rows) so this reduces work, not coverage.
+                uint right = Math.Min(Math.Min(op.Right, op.Width), 1024u);
+                uint bottomBound = Math.Min(op.Bottom, 1024u);
+                if (op.Right > op.Left && bottomBound > op.Top)
+                {
+                    uint startX = op.Left > TileWidth ? (op.Left - TileWidth) / TileWidth : 0;
+                    uint startY = op.Top > TileHeight ? (op.Top - TileHeight) / TileHeight : 0;
+                    uint endX = (right + TileWidth - 1) / TileWidth;
+                    uint endY = (bottomBound + TileHeight - 1) / TileHeight;
+                    if ((op.Width & 1u) != 0 && op.Left == 0)
+                        endX = Math.Max(endX, (Math.Min(op.Width, 1024u) + TileWidth - 1) / TileWidth);
+                    if (startX < endX && startY < endY)
+                    {
+                        firstTileX = Math.Min(firstTileX, startX);
+                        firstTileY = Math.Min(firstTileY, startY);
+                        endTileX = Math.Max(endTileX, endX);
+                        endTileY = Math.Max(endTileY, endY);
+                    }
+                }
             }
             return segmentCount;
         }
