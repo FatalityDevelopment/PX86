@@ -19,6 +19,10 @@ namespace PX86.GBAEmulator.Memory
                 {
                     data = (byte)(OpenBus >> ((current & 3) * 8));
                 }
+                else if (current is 0x128 or 0x129)
+                {
+                    data = ReadSerialControlByte(current);
+                }
                 else if (current is 0x130 or 0x131)
                 {
                     data = (byte)(controllers.Keys >> ((current & 1) * 8));
@@ -158,6 +162,11 @@ namespace PX86.GBAEmulator.Memory
                 if (current is 0x132 or 0x133)
                     controllers.CheckIRQ();
             }
+            // SIOCNT is a 16-bit register. A halfword write must update both
+            // bytes before START is interpreted, or multiplayer mode can be
+            // decoded using the previous high byte.
+            if (offset <= 0x128 && offset + bits / 8 > 0x128)
+                SerialControlWritten(0x128);
         }
 
         public ushort ReadRegister16(int offset)

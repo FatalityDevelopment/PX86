@@ -20,9 +20,11 @@ namespace PX86.N64Emulator
             writer.Write(State->DividerInput);
             writer.Write(State->DividerResult);
             writer.Write(State->DividerHigh != 0);
+            writer.Write(State->ScalarStage0);
+            writer.Write(State->ScalarStage1);
         }
 
-        internal void ReadState(BinaryReader reader)
+        internal void ReadState(BinaryReader reader, int version)
         {
             for (int i = 0; i < 32; i++) gpr[i] = reader.ReadUInt32();
             State->IsBranching = reader.ReadBoolean() ? (byte)1 : (byte)0;
@@ -38,6 +40,8 @@ namespace PX86.N64Emulator
             State->DividerInput = reader.ReadInt32();
             State->DividerResult = reader.ReadInt32();
             State->DividerHigh = reader.ReadBoolean() ? (byte)1 : (byte)0;
+            State->ScalarStage0 = version >= 22 ? reader.ReadUInt32() : 0;
+            State->ScalarStage1 = version >= 22 ? reader.ReadUInt32() : 0;
             System.Runtime.InteropServices.NativeMemory.Clear(instructionCache, 1024 * (nuint)sizeof(PX86.RSP.ICacheEntry));
             JITx86_RSP.ResetJitMetadata();
             FaultPC = FaultInstruction = 0;

@@ -2,6 +2,8 @@ namespace PX86.N64Emulator
 {
     public sealed unsafe partial class CPU
     {
+        public bool startRec = false;
+
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
         public int Exec1()
         {
@@ -54,8 +56,8 @@ namespace PX86.N64Emulator
                 int opcode = VR4300.Fetch(raw32);
                 if (opcode < 0)
                 {
-                    LastError = $"Unknown VR4300 instruction 0x{raw32:X8} at 0x{address:X16}.";
-                    return UnknownInstruction;
+                    ProcessException(InstructionModeViolation, index, delaySlot);
+                    return 0;
                 }
 
                 // FetchRegs writes every decode field; decoding in place keeps the
@@ -115,7 +117,7 @@ namespace PX86.N64Emulator
             return 0;
         }
 
-        public long RunX(long cycles)
+        public long RunX(long cycles, SessionRecorder sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -129,6 +131,30 @@ namespace PX86.N64Emulator
                 byte delaySlot = runState->BranchPending;
                 ulong branchTarget = runState->BranchIndex;
                 runState->ExceptionCoprocessor = 0;
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1);
+
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts);
+
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else
+                    {
+                        if (sRec.IsRecording)
+                        {
+                            sRec.Stop(1);
+                            sRec.Reset();
+                        }
+                    }
+                }
 
                 if ((CPr[Status] & 7) == 1 && (CPr[Status] & CPr[Cause] & 0xff00) != 0)
                 {
@@ -172,8 +198,9 @@ namespace PX86.N64Emulator
                     int opcode = VR4300.Fetch(raw32);
                     if (opcode < 0)
                     {
-                        LastError = $"Unknown VR4300 instruction 0x{raw32:X8} at 0x{address:X16}.";
-                        return UnknownInstruction;
+                        ProcessException(InstructionModeViolation, index, delaySlot);
+                        cyclesRan++;
+                        break;
                     }
 
                     // FetchRegs writes every decode field; decoding in place keeps the

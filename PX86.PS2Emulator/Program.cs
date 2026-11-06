@@ -21,7 +21,7 @@ using JITx86 = PX86.PS2Emulator.EE.JITx86;
 
 namespace PX86.PS2Emulator
 {
-    public sealed unsafe class Program : IConsoleBackend
+    public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
         public static Program instance;
         public PX86.PINE.IPINE PINE { get; } = new Debugger.PINE();
@@ -159,6 +159,14 @@ namespace PX86.PS2Emulator
             ], 0, 0, PX86.SidePanel.Alignment.Bottom);
             SidePanel.SetSaveStateConsole(ConsoleName);
             SidePanel.AddConsoleButtons(ConsoleName);
+        }
+
+        // Apply the global setting immediately when System Settings is committed
+        // from the in-game overlay, while leaving the side-panel toggle session-only.
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
         }
 
         // The system metrics window: the loop measures only while it is shown.
@@ -646,6 +654,8 @@ namespace PX86.PS2Emulator
                 vu1.ResumeVuThreadAfterState();
                 workerPaused = false;
             }
+            if (freshBoot || !paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
             paused = false;
             graphics.SetCaptionPlaying("[PS2] " + (gameTitle.Length == 0 ? "BIOS" : gameTitle));
             if (SystemMetrics.Enabled)
@@ -851,6 +861,7 @@ namespace PX86.PS2Emulator
 
             while (true)
             {
+                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
                 if (settingsPending)
                     LoadSettings();
 
@@ -1133,6 +1144,7 @@ namespace PX86.PS2Emulator
         //============================================================================================================================================================== Stop / Tear down
         public void Stop()
         {
+            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             if (!initialized)
                 return;
             vu1.StopVuThread();

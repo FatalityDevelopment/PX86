@@ -18,6 +18,7 @@ namespace PX86.N64Emulator
             InitializeExecTable();
             JITx86_VR4300.InitializeVR4300(this);
             Reset();
+            bus.mi.Link(this);
         }
 
         public void Reset()
@@ -40,6 +41,7 @@ namespace PX86.N64Emulator
             *tlb.Mode = TLB.Kernel;
             tlb.Invalidate();
             LastError = string.Empty;
+            bus.mi.SynchronizeCPUInterrupt();
         }
     }
 }

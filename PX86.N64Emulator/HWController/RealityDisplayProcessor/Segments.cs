@@ -11,6 +11,11 @@ namespace PX86.N64Emulator.HWController
         public uint First, End, TilesX, TilesY;
         // Native 8x8 tile origin. Only tiles that may touch a draw are dispatched.
         public uint TileStartX, TileStartY;
+        // UINT_MAX means that the shader uses its original command scan.
+        public uint BinBase, BinStride, BinTiles;
+        // One-based index of the first TMEM load/snapshot event in this segment.
+        // Each event links to the next through DrawOperation.NextTmemEvent.
+        public uint BinMode;
     }
 
     // Partitions decoded operations into segments, and assigns each draw the
@@ -21,7 +26,7 @@ namespace PX86.N64Emulator.HWController
     public static unsafe class RDPSegments
     {
         // The tile pass's tile, in pixels (the shader's TILE_W x TILE_ROWS).
-        public const uint TileWidth = 8, TileHeight = 8;
+        public const uint TileWidth = 16, TileHeight = 8;
 
         // The color and depth images a segment draws, by layout and extent.
         private unsafe struct Regions

@@ -5,8 +5,9 @@ namespace PX86.SNESEmulator.SMP
 {
     public unsafe partial class SMP
     {
+        public bool startRec;
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -54,6 +55,25 @@ namespace PX86.SNESEmulator.SMP
             runState->Opcode = opcode;
 
             branchTaken = false;
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, position, raw, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, position, raw, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             int result = ExecTable[icache.Index](this, ref icache);
             if (GPr[PC].u16 != sequentialPC)
                 runState->GlobalIndex = GPr[PC].u16;
@@ -73,7 +93,7 @@ namespace PX86.SNESEmulator.SMP
             return 0;
         }
 
-        public long RunX(long cycles)
+        public long RunX(long cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             // The DSP and timer clocks keep running while an SPC700 SLEEP
             // instruction suspends instruction fetching.
@@ -148,6 +168,25 @@ namespace PX86.SNESEmulator.SMP
                 runState->Opcode = opcode;
 
                 branchTaken = false;
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, position, raw, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, position, raw, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 int result = ExecTable[icache.Index](this, ref icache);
                 if (GPr[PC].u16 != sequentialPC)
                     runState->GlobalIndex = GPr[PC].u16;

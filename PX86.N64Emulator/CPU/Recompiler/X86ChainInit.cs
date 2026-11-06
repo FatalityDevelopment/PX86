@@ -148,8 +148,47 @@ namespace PX86.N64Emulator
                 entry = cpu.SPICache + ((physical - CPU.SPPhysicalBase) >> 2);
             else
                 entry = cpu.ICachePage(physical) + ((physical >> 2) & 1023);
+            // A non-direct fetch (SP memory, PIF, or a guest TLB mapping) can
+            // also be reached from compiled code. Validate its backing before
+            // accepting a cached head, just as the direct RDRAM path does.
+            if (entry->cacheValid && entry->Raw32 != *(uint*)memory)
+            {
+                if (physical < RAM.RDRAMSize ||
+                    physical >= CPU.SPPhysicalBase && physical < CPU.SPPhysicalBase + (uint)(CPU.SPICacheEntries << 2))
+                    InvalidateOverlappingBlocksForWrite(cpu.CodeICache, CPU.CodeICacheEntries,
+                        physical < RAM.RDRAMSize ? (int)(physical >> 2) :
+                        CPU.RDRAMICacheEntries + (int)((physical - CPU.SPPhysicalBase) >> 2), 1);
+                else
+                    entry->cacheValid = false;
+            }
             _vrChain->SelectedEntry = entry;
             return 0;
+        }
+
+        // Called only on an actual -1 exit. In particular, report the live RAM
+        // instruction rather than treating the JIT's old decoded word as evidence.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static void ReportUnknownInstruction()
+        {
+            CPU cpu = _cpu;
+            ulong address = cpu.runState->GlobalIndex << 2;
+            uint physical = (uint)address & 0x1fffffffu;
+            if (address >= 0xffffffff80000000UL && address < 0xffffffffc0000000UL &&
+                physical < RAM.InstalledRDRAMSize)
+            {
+                ICacheEntry* cached = cpu.CodeICache + (physical >> 2);
+                uint word = *(uint*)(RAM.RDRAMPtr + physical);
+                cpu.LastError = $"N64 VR4300 unknown-instruction exit (-1) at 0x{address:X16}: " +
+                    $"RDRAM=0x{word:X8}, cached=0x{cached->Raw32:X8}, " +
+                    $"width={cached->Width}, valid={cached->cacheValid}, delay={cpu.runState->BranchPending}, " +
+                    $"Status=0x{cpu.CPr[CPU.Status]:X8}, Cause=0x{cpu.CPr[CPU.Cause]:X8}, " +
+                    $"EPC=0x{cpu.CPr[CPU.EPC]:X16}, " +
+                    $"MI=0x{cpu.bus.mi.Pending:X2}, mask=0x{cpu.bus.mi.Mask:X2}.";
+            }
+            else
+                cpu.LastError = $"N64 VR4300 unknown-instruction exit (-1) at 0x{address:X16}; " +
+                    $"Status=0x{cpu.CPr[CPU.Status]:X8}, Cause=0x{cpu.CPr[CPU.Cause]:X8}, " +
+                    $"EPC=0x{cpu.CPr[CPU.EPC]:X16}.";
         }
 
         private static X64Emitter EmitRunX86Chain(CPU cpu, nint context,
@@ -240,10 +279,22 @@ namespace PX86.N64Emulator
             x.MovReg32Reg32(X64Reg.R8, X64Reg.RDX);
             x.And32Imm(X64Reg.R8, 0xfff);
             x.Or32RegReg(X64Reg.RAX, X64Reg.R8);
+            // Retain the physical byte offset for the live instruction-word check.
+            // CPU, SP and PI DMA invalidation normally keep this cache coherent, but
+            // the framebuffer shares RDRAM and can be written without those callbacks.
+            x.MovReg32Reg32(X64Reg.R9, X64Reg.RAX);
             x.Shr32Imm(X64Reg.RAX, 2);
             x.Shl64Imm(X64Reg.RAX, 6);
             x.Mov64(X64Reg.RDI, X64Reg.RSI, CtxCodeICache);
             x.Add64RegReg(X64Reg.RDI, X64Reg.RAX);
+
+            // Only the inline RDRAM path has a physical RDRAM byte offset in R9.
+            // The translated path selects its own backing (including SP memory)
+            // in ChainSelect and must jump past this RDRAM-only comparison.
+            x.MovReg64Imm64(X64Reg.R8, (long)RAM.RDRAMPtr);
+            x.Mov32BaseIndex(X64Reg.R8, X64Reg.R8, X64Reg.R9);
+            x.Cmp32(X64Reg.R8, X64Reg.RDI, ICacheRaw32Offset);
+            recompileJumps.Add(x.JnzRel32Placeholder());
 
             // RDI = the entry. cacheValid is the freshness authority; a non-zero
             // x86DelegatePtr publishes a compiled head; its PC names the virtual alias
@@ -400,6 +451,12 @@ namespace PX86.N64Emulator
 
             int returnLabel = x.Position;
             foreach (int pj in returnJumps) x.PatchRel32(pj, returnLabel);
+            x.Cmp32Imm(X64Reg.RAX, CPU.UnknownInstruction);
+            int notUnknown = x.JnzRel32Placeholder();
+            x.MovReg64Imm64(X64Reg.RAX, (long)(delegate* unmanaged[Cdecl]<void>)&ReportUnknownInstruction);
+            x.CallReg(X64Reg.RAX);
+            x.MovEaxImm32(CPU.UnknownInstruction);
+            x.PatchRel32(notUnknown, x.Position);
             x.Movsxd32To64(X64Reg.RAX, X64Reg.RAX);
 
             x.PatchRel32(toCommon, x.Position);

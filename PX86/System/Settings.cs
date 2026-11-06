@@ -9,6 +9,7 @@ namespace PX86
         private static readonly string SettingsPath = Path.Combine(AppContext.BaseDirectory, "Devices", "System", "Settings.cfg");
         private static readonly object FileLock = new();
         internal static event Action? SidePanelSettingsUpdated;
+        internal static event Action? MetricsSettingsUpdated;
 
         private static string ResolvePath(string? console)
         {
@@ -250,6 +251,9 @@ namespace PX86
             if (console == null && (settings.ContainsKey("sidepanel_size") ||
                 settings.ContainsKey("sidepanel_position") || settings.ContainsKey("sidepanel_auto_hide")))
                 SidePanelSettingsUpdated?.Invoke();
+            if (console == null && (settings.ContainsKey("debug_metrics_enabled") ||
+                settings.ContainsKey("debug_metrics_position")))
+                MetricsSettingsUpdated?.Invoke();
             return true;
         }
 

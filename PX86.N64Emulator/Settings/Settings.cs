@@ -6,6 +6,9 @@ namespace PX86.Menus.ConsoleSettings
         public const string Console = "Nintendo 64";
         public const string DefaultSettings = """
         fps_limiter_enabled = 1
+        vr4300_execution = Recompiler
+        rsp_execution = Recompiler
+        rdp_execution = Interpreter
         expansion_pak_enabled = 1
         controller_1_pak = None
         graphics_mode = None
@@ -113,12 +116,24 @@ namespace PX86.Menus.ConsoleSettings
             Toggle("fps_limiter_enabled", "FPS Limiter", true);
             Section("Audio");
             Slider("volume", "Volume", 100);
+            Section("Advanced Settings");
+            Subsection("Processors");
+            Heading("VR4300 (CPU)");
+            Choice("vr4300_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
+            Heading("Reality Signal Processor (RSP)");
+            Choice("rsp_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
+            Heading("Reality Display Processor (RDP)");
+            Choice("rdp_execution", "Execution Mode", "Interpreter", ["Recompiler", "Interpreter"], disabledOptions: ["Recompiler"]);
+            Note("RDP commands are decoded in software; rasterization remains on Vulkan.");
+            Note("Processor execution-mode changes apply when starting a game.");
         }
 
         public override void OnSelected()
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            // There is no RDP recompiler. Keep its unavailable choice visible but reject old configuration values.
+            if (Value("rdp_execution") != "Interpreter") Set("rdp_execution", "Interpreter", false);
             string current = Value("render_size");
             string[] options = RenderSizes();
             string name = current.Split('(')[0].Trim();

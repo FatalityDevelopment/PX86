@@ -381,47 +381,44 @@ namespace PX86.N64Emulator
                 r.sliceLimit = r.executed + 1;
         }
 
-        // RSP data memory is big endian. Unaligned transfers preserve the
-        // register bytes outside the selected portion of the aligned word.
+        // LWL/LWR merge the unaligned bytes into the high/low portion of the
+        // register. RSP DMEM is big endian, just like the VR4300 memory bus.
         private static void _ASM_LWL(RSP r, ref RSPAssembly.ICacheEntry c)
         {
             uint address = r.gpr[c.Rs] + (uint)c.Imm;
-            uint aligned = address & ~3u;
-            uint value = r.gpr[c.Rt];
-            for (uint i = 0; i <= (address & 3); i++)
-            {
-                int shift = 24 - (int)(i * 8);
-                value = (value & ~(0xffu << shift)) | (Bus.Read_RSP(aligned + i, 8) << shift);
-            }
-            r.gpr[c.Rt] = value;
+            int shift = (int)(address & 3u) * 8;
+            uint word = Bus.Read_RSP(address & ~3u, 32);
+            uint mask = uint.MaxValue << shift;
+            r.gpr[c.Rt] = (r.gpr[c.Rt] & ~mask) | (word << shift);
         }
+
         private static void _ASM_LWR(RSP r, ref RSPAssembly.ICacheEntry c)
         {
             uint address = r.gpr[c.Rs] + (uint)c.Imm;
-            uint aligned = address & ~3u;
-            uint value = r.gpr[c.Rt];
-            for (uint i = address & 3; i < 4; i++)
-            {
-                int shift = 24 - (int)(i * 8);
-                value = (value & ~(0xffu << shift)) | (Bus.Read_RSP(aligned + i, 8) << shift);
-            }
-            r.gpr[c.Rt] = value;
+            int shift = (3 - (int)(address & 3u)) * 8;
+            uint word = Bus.Read_RSP(address & ~3u, 32);
+            uint mask = uint.MaxValue >> shift;
+            r.gpr[c.Rt] = (r.gpr[c.Rt] & ~mask) | (word >> shift);
         }
+
         private static void _ASM_SWL(RSP r, ref RSPAssembly.ICacheEntry c)
         {
             uint address = r.gpr[c.Rs] + (uint)c.Imm;
+            int shift = (int)(address & 3u) * 8;
             uint aligned = address & ~3u;
-            uint value = r.gpr[c.Rt];
-            for (uint i = 0; i <= (address & 3); i++)
-                Bus.Write_RSP(aligned + i, value >> (24 - (int)(i * 8)), 8);
+            uint word = Bus.Read_RSP(aligned, 32);
+            uint mask = uint.MaxValue >> shift;
+            Bus.Write_RSP(aligned, (word & ~mask) | ((r.gpr[c.Rt] >> shift) & mask), 32);
         }
+
         private static void _ASM_SWR(RSP r, ref RSPAssembly.ICacheEntry c)
         {
             uint address = r.gpr[c.Rs] + (uint)c.Imm;
+            int shift = (3 - (int)(address & 3u)) * 8;
             uint aligned = address & ~3u;
-            uint value = r.gpr[c.Rt];
-            for (uint i = address & 3; i < 4; i++)
-                Bus.Write_RSP(aligned + i, value >> (24 - (int)(i * 8)), 8);
+            uint word = Bus.Read_RSP(aligned, 32);
+            uint mask = uint.MaxValue << shift;
+            Bus.Write_RSP(aligned, (word & ~mask) | ((r.gpr[c.Rt] << shift) & mask), 32);
         }
     }
 }

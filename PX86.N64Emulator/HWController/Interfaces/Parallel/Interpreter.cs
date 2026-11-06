@@ -1,25 +1,39 @@
-﻿using PX86.N64Emulator.Memory;
+using System.Runtime.InteropServices;
+using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
     public sealed unsafe partial class PI
     {
-        public long RunX(long cycles)
+        private void Transfer()
         {
-            if (cycles <= 0 || remaining == 0)
-                return 0;
-            if ((Registers[4] & 1u) == 0)
+            uint initialDram = Registers[0] & 0x00ffffff;
+            uint total = remaining;
+            while (remaining != 0)
             {
-                ErrorMessage = "PI DMA has pending bytes without the DMA busy flag.";
-                return -2;
-            }
-
-            phase += cycles;
-            int domain = Registers[1] >= 0x05000000 && Registers[1] < 0x10000000 ? 9 : 5;
-            long halfwordCycles = (long)Registers[domain + 1] + Registers[domain + 3] + 2;
-            while (remaining != 0 && phase >= halfwordCycles)
-            {
-                phase -= halfwordCycles;
+                // ROM-to-RDRAM copies dominate PI traffic. Both buffers are
+                // word-swapped, so aligned full words can be copied directly.
+                uint dramStart = Registers[0] & 0x00ffffff;
+                uint cartStart = Registers[1];
+                if (!toCartridge && (dramStart & 3u) == 0 && (cartStart & 3u) == 0 &&
+                    dramStart < RAM.InstalledRDRAMSize && cartStart >= 0x10000000u)
+                {
+                    uint offset = cartStart - 0x10000000u;
+                    if (offset < (uint)bus.cartridge.ROMSize)
+                    {
+                        uint bytes = Math.Min(remaining, Math.Min(RAM.InstalledRDRAMSize - dramStart,
+                            (uint)bus.cartridge.ROMSize - offset)) & ~3u;
+                        if (bytes != 0)
+                        {
+                            fixed (byte* rom = bus.cartridge.ROM)
+                                NativeMemory.Copy(rom + offset, RAM.RDRAMPtr + dramStart, bytes);
+                            Registers[0] = (Registers[0] + bytes) & 0x00ffffff;
+                            Registers[1] += bytes;
+                            remaining -= bytes;
+                            continue;
+                        }
+                    }
+                }
                 uint count = Math.Min(remaining, 2);
                 for (uint i = 0; i < count; i++)
                 {
@@ -59,19 +73,21 @@ namespace PX86.N64Emulator.HWController
                         RAM.RDRAMPtr[dram ^ 3] = (byte)((cart & 1) == 0 ? cart >> 8 : cart);
                     }
                 }
-                // Bytes DMA'd over decoded code stop it being valid.
-                if (!toCartridge)
-                    JITx86_VR4300.InvalidatePhysicalWrite(Registers[0] & 0xffffff, count);
                 Registers[0] = (Registers[0] + count) & 0xffffff;
                 Registers[1] += count;
                 remaining -= count;
             }
-            if (remaining == 0)
+            // Invalidate the entire populated destination range once, rather
+            // than invalidating two bytes for every ROM halfword.
+            if (!toCartridge)
             {
-                Registers[4] = (Registers[4] & ~1u) | 8;
-                bus.mi.Pending |= MI.PI;
+                uint beforeWrap = Math.Min(total, 0x01000000u - initialDram);
+                if (initialDram < RAM.InstalledRDRAMSize)
+                    JITx86_VR4300.InvalidatePhysicalWrite(initialDram, Math.Min(beforeWrap, RAM.InstalledRDRAMSize - initialDram));
+                if (total > beforeWrap)
+                    JITx86_VR4300.InvalidatePhysicalWrite(0, Math.Min(total - beforeWrap, RAM.InstalledRDRAMSize));
             }
-            return cycles;
+
         }
     }
 }

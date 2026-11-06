@@ -10,7 +10,8 @@ namespace PX86.PS2Emulator.EE
 {
     public unsafe partial class EE
     {
-        public long RunX(long cycles)
+        public bool startRec;
+        public long RunX(long cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             long cyclesRan = 0;
 
@@ -34,6 +35,25 @@ namespace PX86.PS2Emulator.EE
                     CheckInterrupts();
 
                 ref uint raw32 = ref execRAM[runState->GlobalIndex];
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, unchecked((uint)Position), raw32, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, unchecked((uint)Position), raw32, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 ref var icache = ref ICache[runState->GlobalIndex];
                 ref var xcache = ref XCache[runState->GlobalIndex];
                 
@@ -213,7 +233,7 @@ namespace PX86.PS2Emulator.EE
             return cyclesRan;
         }
 
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return InvalidExecutionMemory;
@@ -236,6 +256,25 @@ namespace PX86.PS2Emulator.EE
             }
 
             ref uint raw32 = ref execRAM[runState->GlobalIndex];
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, unchecked((uint)Position), raw32, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, unchecked((uint)Position), raw32, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             ref var icache = ref ICache[runState->GlobalIndex];
             ref var xcache = ref XCache[runState->GlobalIndex];
 

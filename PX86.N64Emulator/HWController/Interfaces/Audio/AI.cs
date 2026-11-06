@@ -47,12 +47,13 @@ namespace PX86.N64Emulator.HWController
         {
             return (address & 0xffff) switch
             {
-                0x00 => dramAddress,
+                // On the RCP, reads of the write-only AI registers mirror AI_LEN.
+                0x00 => RemainingLength(),
                 0x04 => RemainingLength(),
-                0x08 => control,
-                0x0c => status,
-                0x10 => dacRate,
-                0x14 => bitRate,
+                0x08 => RemainingLength(),
+                0x0c => status | 0x01100000u | (control << 25) | ((status >> 31) & 1),
+                0x10 => RemainingLength(),
+                0x14 => RemainingLength(),
                 _ => 0
             };
         }
@@ -62,7 +63,8 @@ namespace PX86.N64Emulator.HWController
             switch (address & 0xffff)
             {
                 case 0x00:
-                    dramAddress = value & 0x00fffff8;
+                    if ((status & 0x80000000) == 0)
+                        dramAddress = value & 0x00fffff8;
                     break;
                 case 0x04:
                 {

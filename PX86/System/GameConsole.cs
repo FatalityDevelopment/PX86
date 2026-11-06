@@ -5,13 +5,14 @@ namespace PX86
 {
     public static class GameConsole
     {
-        private static (Consoles Type, IConsoleBackend Backend)[] backends = [];
+        private static (Consoles Type, IConsoleBackend Backend, bool Ready)[] backends = [];
 
         public static volatile IConsoleBackend ActiveConsole = null!;
         public static IPINE? ActivePINE => ActiveConsole?.PINE;
         public static Consoles ActiveType { get; private set; }
         public static SidePanel SidePanel = null!;
         public static readonly AudioSystem Audio = new AudioSystem();
+        public static readonly GameLink Link = new GameLink();
 
         public static void RegisterBackend(Consoles type, IConsoleBackend emulator)
         {
@@ -22,7 +23,7 @@ namespace PX86
             }
 
             Array.Resize(ref backends, backends.Length + 1);
-            backends[^1] = (type, emulator);
+            backends[^1] = (type, emulator, false);
 
         }
 
@@ -34,7 +35,8 @@ namespace PX86
                 {
                     ActiveConsole = backends[i].Backend;
                     ActiveType = type;
-                    SidePanel = ActiveConsole.SidePanel;
+                    Link.SelectConsole(type);
+                    SidePanel = backends[i].Ready ? ActiveConsole.SidePanel : null!;
                     return;
                 }
             }
@@ -50,22 +52,69 @@ namespace PX86
             }
         }
 
-        public static bool Initialize()
+        // Registration is cheap: hardware is allocated only when explicitly allowed
+        // at startup or when a console is actually launched.
+        public static (Consoles Type, string Name)[] RegisteredConsoles()
         {
-            if (backends.Length == 0)
-                return false;
-
+            (Consoles Type, string Name)[] result = new (Consoles, string)[backends.Length];
             for (int i = 0; i < backends.Length; i++)
-                backends[i].Backend.Init();
+            {
+                Consoles type = backends[i].Type;
+                string name = ConsoleLibrary.GetRegisteredName(type);
+                result[i] = (type, name.Length == 0 ? type.ToString() : name);
+            }
+            return result;
+        }
 
-            return true;
+        public static string PreInitKey(Consoles type) => "preinit_console_" + (byte)type;
+
+        public static bool EnsureInitialized(Consoles type)
+        {
+            for (int i = 0; i < backends.Length; i++)
+            {
+                if (backends[i].Type != type) continue;
+                if (backends[i].Ready) return true;
+
+                IConsoleBackend backend = backends[i].Backend;
+                backend.Init();
+                // Init() has no return value. A constructed side panel and no
+                // reported error indicate that this backend finished initialization.
+                string error = backend.ReadError();
+                if (backend.SidePanel == null || !string.IsNullOrWhiteSpace(error))
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Console initialization failed: " + type +
+                        (string.IsNullOrWhiteSpace(error) ? string.Empty : " - " + error));
+                    return false;
+                }
+
+                backends[i].Ready = true;
+                if (ActiveConsole == backend) SidePanel = backend.SidePanel;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool Initialize(Consoles? required = null)
+        {
+            if (backends.Length == 0) return false;
+            bool success = true;
+            Dictionary<string, string> configured = Settings.GetAllValues();
+            for (int i = 0; i < backends.Length; i++)
+            {
+                Consoles type = backends[i].Type;
+                if (type != required && configured.TryGetValue(PreInitKey(type), out string? setting) && setting == "0")
+                    continue;
+                if (!EnsureInitialized(type)) success = false;
+            }
+            return success;
         }
 
         public static void TearDown()
         {
             Audio.Stop();
+            Link.Dispose();
             for (int i = 0; i < backends.Length; i++)
-                backends[i].Backend.TearDown();
+                if (backends[i].Ready) backends[i].Backend.TearDown();
         }
     }
 
@@ -98,6 +147,7 @@ namespace PX86
     {
         SidePanel SidePanel { get; }
         IPINE? PINE => null;
+        IConsoleDebugger? DebuggerWindow => null;
         void Init();
         bool LoadGame(string romFile);
         bool LoadFile(string exeFile);
@@ -111,10 +161,26 @@ namespace PX86
         int Restart();
         // The running console receives committed settings directly from Apply.
         void ApplyLiveSettings(bool fpsLimit) { }
+        void ApplyMetricsSettings() { }
         // The side panel's FPS Limit toggle: this session only, nothing saved or reloaded.
         void SetFpsLimit(bool enabled) { }
         string ReadError();
         void TearDown();
+    }
+
+    // The in-process debugger reads the same emulator Debugger backing used by PINE.
+    // Memory offsets are relative to the named backing, not CPU bus addresses.
+    public interface IConsoleDebugger
+    {
+        (string Name, uint Start, int Length, int Processor)[] MemoryRegions();
+        string[] Processors();
+        byte[] ReadMemory(int region, uint offset, int length);
+        bool WriteMemory(int region, uint offset, byte[] data);
+        string ReadRegisters(int processor);
+        bool WriteRegister(int processor, string name, string value);
+        (int Processor, uint Address, byte Type, byte Flags)[] Breakpoints();
+        string Disassemble(int processor, byte[] data, int offset, out int width);
+        bool Paused { get; }
     }
 
     public interface IConsoleRegistration

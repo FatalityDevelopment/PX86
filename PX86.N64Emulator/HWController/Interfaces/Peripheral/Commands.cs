@@ -1,7 +1,47 @@
-﻿namespace PX86.N64Emulator.HWController
+namespace PX86.N64Emulator.HWController
 {
     public sealed unsafe partial class PIF
     {
+        // CIC-NUS-6105 uses two nibble substitution tables for its PIF challenge.
+        private static readonly byte[] Cic6105Lut0 =
+        [
+            0x4, 0x7, 0xa, 0x7, 0xe, 0x5, 0xe, 0x1,
+            0xc, 0xf, 0x8, 0xf, 0x6, 0x3, 0x6, 0x9
+        ];
+        private static readonly byte[] Cic6105Lut1 =
+        [
+            0x4, 0x1, 0xa, 0x7, 0xe, 0x5, 0xe, 0x1,
+            0xc, 0x9, 0x8, 0x5, 0x6, 0x3, 0xc, 0x9
+        ];
+
+        private void ProcessCicChallenge()
+        {
+            // Both challenge and response occupy all 30 nibbles at 0x30..0x3e.
+            int key = 0xb;
+            bool secondTable = false;
+            for (int i = 0; i < 30; i++)
+            {
+                int offset = 0x30 + (i >> 1);
+                byte dataByte = ReadRAM(offset);
+                int challenge = (i & 1) == 0 ? dataByte >> 4 : dataByte & 15;
+                int response = (key + 5 * challenge) & 15;
+                key = (secondTable ? Cic6105Lut1 : Cic6105Lut0)[response];
+                int sign = response >> 3;
+                int magnitude = (sign != 0 ? ~response : response) & 7;
+                bool nextTable = magnitude % 3 == 1 ? sign != 0 : sign == 0;
+                if (secondTable && (response == 1 || response == 9))
+                    nextTable = true;
+                else if (secondTable && (response == 11 || response == 14))
+                    nextTable = false;
+                secondTable = nextTable;
+                WriteRAM(offset, (byte)((i & 1) == 0
+                    ? (dataByte & 0x0f) | (response << 4)
+                    : (dataByte & 0xf0) | response));
+            }
+            WriteRAM(0x2e, 0);
+            WriteRAM(0x2f, 0);
+        }
+
         private static byte ControllerPakAddressCrc(ushort address)
         {
             byte crc = 0;
@@ -29,13 +69,31 @@
             return crc;
         }
 
-        // Joybus command buffer is 63 bytes; byte 63 controls execution.
-        // All accesses use the native-word byte layout of PIF RAM.
+        // The 63-byte Joybus command area is followed by the PIF control byte.
+        // SI writes prepare a command, SI reads collect the device responses.
+        // Each Joybus request must execute once, on the read transfer.
         public void ExecuteCommands(bool readTransfer)
         {
             int control = ROMSize + (0x3f ^ 3);
             byte flags = data[control];
-            if ((flags & 1) == 0 && !readTransfer)
+            if (!readTransfer)
+            {
+                // PIF command acknowledgement belongs to the SI-to-PIF transfer.
+                // Preserve CIC challenge until the matching read, where the response
+                // is generated without interpreting challenge bytes as Joybus data.
+                if ((flags & 0x30) != 0)
+                    data[control] = 0x80;
+                else
+                    data[control] &= unchecked((byte)~0x09);
+                return;
+            }
+            if ((flags & 0x02) != 0)
+            {
+                ProcessCicChallenge();
+                data[control] &= unchecked((byte)~0x02);
+                return;
+            }
+            if ((flags & 0x80) != 0)
                 return;
 
             int cursor = 0;
@@ -173,7 +231,6 @@
                 channel++;
             }
 
-            data[control] &= unchecked((byte)~1);
         }
     }
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using PX86;
 
@@ -40,6 +40,14 @@ namespace PX86.N64Emulator
             {
                 if (pendingNops == 0)
                     return;
+                if (pendingNops == 1)
+                {
+                    x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
+                    x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
+                }
+                else
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, 0);
+                x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
                 x.Add64Imm(p.Count, pendingNops);
                 pendingNops = 0;
             }
@@ -133,6 +141,70 @@ namespace PX86.N64Emulator
                 }
             }
 
+            private static void ConfigureReadOnlyVectorCache(X64Emitter x, ICacheView cache, int[] indices)
+            {
+                byte[] host = readOnlyVectorCache ??= new byte[32];
+                Array.Clear(host, 0, host.Length);
+                int[] reads = new int[32];
+                uint modified = 0;
+
+                // First pass: conservatively collect every architectural vector
+                // destination. A transpose load can write eight registers, so a
+                // block containing LTV never caches any vector source.
+                foreach (int index in indices)
+                {
+                    if ((uint)index >= (uint)cache.Length)
+                        continue;
+                    ref ICacheEntry op = ref cache[index];
+                    if (op.Index >= OpIndexes.ASM_VABS && op.Index <= OpIndexes.ASM_VXOR)
+                    {
+                        modified |= 1u << op.Vd;
+                        reads[op.Vs & 31]++;
+                        reads[op.Vt & 31]++;
+                    }
+                    else if (op.Index == OpIndexes.ASM_MTC2)
+                        modified |= 1u << op.Rd;
+                    else if (op.Index == OpIndexes.ASM_LTV)
+                        modified = uint.MaxValue;
+                    else if (IsVectorLoad(op.Index))
+                        modified |= 1u << op.Rt;
+                    else if (IsVectorStore(op.Index))
+                        reads[op.Rt & 31]++;
+                }
+
+                // Four host XMM registers, with a full Win64 ABI save/restore in
+                // the native chain. No instruction emitter uses XMM6-XMM9 as temps.
+                for (byte hostReg = 6; hostReg < 10; hostReg++)
+                {
+                    int best = -1;
+                    int score = 2; // One preload is worthwhile from three reads.
+                    for (int reg = 0; reg < 32; reg++)
+                    {
+                        if (reads[reg] <= score || (modified & (1u << reg)) != 0)
+                            continue;
+                        score = reads[reg];
+                        best = reg;
+                    }
+                    if (best < 0)
+                        break;
+                    host[best] = hostReg;
+                    reads[best] = 0;
+                    x.MovdquLoad(hostReg, X64Reg.R14, VectorLane(best, 0));
+                }
+            }
+
+            private static bool IsVectorLoad(int op) => op is
+                OpIndexes.ASM_LBV or OpIndexes.ASM_LDV or OpIndexes.ASM_LFV or
+                OpIndexes.ASM_LHV or OpIndexes.ASM_LLV or OpIndexes.ASM_LPV or
+                OpIndexes.ASM_LQV or OpIndexes.ASM_LRV or OpIndexes.ASM_LSV or
+                OpIndexes.ASM_LUV or OpIndexes.ASM_LWV;
+
+            private static bool IsVectorStore(int op) => op is
+                OpIndexes.ASM_SBV or OpIndexes.ASM_SDV or OpIndexes.ASM_SFV or
+                OpIndexes.ASM_SHV or OpIndexes.ASM_SLV or OpIndexes.ASM_SPV or
+                OpIndexes.ASM_SQV or OpIndexes.ASM_SRV or OpIndexes.ASM_SSV or
+                OpIndexes.ASM_STV or OpIndexes.ASM_SUV or OpIndexes.ASM_SWV;
+
             private struct BranchPatch
             {
                 public int Rel32;
@@ -181,6 +253,13 @@ namespace PX86.N64Emulator
                 p.HotAluGpr = 0;
                 p.AllowHotAluReuse = true;
                 p.DeferDirectLoadCount = false;
+
+                // Choose vector sources that NO instruction in this compiled block
+                // can write. Every selected source is read from architectural state
+                // once, then stays resident in a preserved XMM register for the
+                // block. Excluding written registers avoids dirty-state flushes,
+                // branch-merge invalidation, and hidden vector-memory aliasing.
+                ConfigureReadOnlyVectorCache(x, cache, indices);
 
                 int minIndex = indices[0];
                 int maxIndex = indices[0];
@@ -267,12 +346,16 @@ namespace PX86.N64Emulator
                         op.Index != OpIndexes.ASM_SUBU &&
                         op.Index != OpIndexes.ASM_AND &&
                         op.Index != OpIndexes.ASM_OR &&
-                        op.Index != OpIndexes.ASM_XOR)
+                        op.Index != OpIndexes.ASM_XOR &&
+                        op.Index != OpIndexes.ASM_ADDIU &&
+                        op.Index != OpIndexes.ASM_ANDI &&
+                        op.Index != OpIndexes.ASM_ORI &&
+                        op.Index != OpIndexes.ASM_XORI)
                         p.HotAluGpr = 0;
 
                     if (shape.IsInlineBranch(index) || shape.IsElidedAlwaysTakenBranch(index))
                     {
-                        if (pos + 1 >= indices.Length || indices[pos + 1] != index + 1 ||
+                        if (!retained.Contains(index + 1) ||
                             !EmitControlPair(x, p, set, cache, shape, retained, consumedDelays,
                                              patches, startIndex, pos, index, ref op))
                         {
@@ -281,7 +364,10 @@ namespace PX86.N64Emulator
                         }
 
                         result.NativeOpCount += 2;
-                        pos++;
+                        // A joined path may already have retained this slot earlier
+                        // in emission order. It still executes here as a delay slot.
+                        if (pos + 1 < indices.Length && indices[pos + 1] == index + 1)
+                            pos++;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -289,7 +375,7 @@ namespace PX86.N64Emulator
 
                     if (IsRegisterJump(ref op) && shape.IsRegisterJumpDelayExit(index + 1))
                     {
-                        if (pos + 1 >= indices.Length || indices[pos + 1] != index + 1 ||
+                        if (!retained.Contains(index + 1) ||
                             !EmitRegisterJumpPair(x, p, set, cache, pos, index, ref op))
                         {
                             result.TerminalBounceIndex = index;
@@ -297,7 +383,8 @@ namespace PX86.N64Emulator
                         }
 
                         result.NativeOpCount += 2;
-                        pos++;
+                        if (pos + 1 < indices.Length && indices[pos + 1] == index + 1)
+                            pos++;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -451,7 +538,7 @@ namespace PX86.N64Emulator
 
 
                 p.CurrentIndex = delayIndex;
-                if (!EmitDelay(x, p, set, ref delay, out bool terminated))
+                if (!EmitDelay(x, p, set, ref delay, out bool terminated, taken: true))
                     return false;
                 if (terminated)
                     return true;
@@ -540,14 +627,14 @@ namespace PX86.N64Emulator
                     if (constTaken)
                     {
 
-                        if (!EmitDelay(x, p, set, ref delay, out bool delayTerminated))
+                        if (!EmitDelay(x, p, set, ref delay, out bool delayTerminated, taken: true))
                             return false;
                         if (!delayTerminated)
                         {
                             if (terminalTaken)
                                 X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                EmitNativeEdge(x, p, patches, branchIndex, target);
                         }
                     }
                     else
@@ -582,14 +669,14 @@ namespace PX86.N64Emulator
                     if (delayTerminated)
                     {
                         x.PatchRel32(takenRel, x.Position);
-                        if (!EmitDelay(x, p, set, ref delay, out delayTerminated))
+                        if (!EmitDelay(x, p, set, ref delay, out delayTerminated, taken: true))
                             return false;
                         if (!delayTerminated)
                         {
                             if (terminalTaken)
                                 X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                EmitNativeEdge(x, p, patches, branchIndex, target);
                         }
                         return true;
                     }
@@ -605,14 +692,14 @@ namespace PX86.N64Emulator
                     patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = fallthrough });
 
                 x.PatchRel32(takenRel, x.Position);
-                if (!EmitDelay(x, p, set, ref delay, out bool takenDelayTerminated))
+                if (!EmitDelay(x, p, set, ref delay, out bool takenDelayTerminated, taken: true))
                     return false;
                 if (!takenDelayTerminated)
                 {
                     if (terminalTaken)
                         X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                     else
-                        patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                        EmitNativeEdge(x, p, patches, branchIndex, target);
                 }
                 return true;
             }
@@ -652,7 +739,7 @@ namespace PX86.N64Emulator
                 EmitRegisterJumpResolve(x, p, X64Reg.RCX, jumpIndex);
                 ref ICacheEntry redirectedDelay = ref cache[delayIndex];
                 p.CurrentIndex = delayIndex;
-                if (!EmitDelay(x, p, set, ref redirectedDelay, out bool redirectedTerminated))
+                if (!EmitDelay(x, p, set, ref redirectedDelay, out bool redirectedTerminated, taken: true))
                     return false;
                 if (!redirectedTerminated)
                     X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
@@ -661,7 +748,7 @@ namespace PX86.N64Emulator
                 // the scanner-owned continuation label.
                 x.PatchRel32(raMatches, x.Position);
                 ref ICacheEntry inlineDelay = ref cache[delayIndex];
-                if (!EmitDelay(x, p, set, ref inlineDelay, out bool inlineTerminated))
+                if (!EmitDelay(x, p, set, ref inlineDelay, out bool inlineTerminated, taken: true))
                     return false;
                 if (!inlineTerminated && IsBlockEndingInstruction(ref inlineDelay))
                     X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, forcedNext);
@@ -694,7 +781,7 @@ namespace PX86.N64Emulator
                     EmitLinkWrite(x, p, op.Rd, jumpIndex);
 
                 p.CurrentIndex = delayIndex;
-                if (!EmitDelay(x, p, set, ref delay, out bool terminated))
+                if (!EmitDelay(x, p, set, ref delay, out bool terminated, taken: true))
                     return false;
                 if (!terminated)
                     X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
@@ -707,11 +794,12 @@ namespace PX86.N64Emulator
                 X64RegPlan p,
                 X86InstructionSet set,
                 ref ICacheEntry delay,
-                out bool terminated)
+                out bool terminated,
+                bool taken = false)
             {
                 // The branch/jump has succeeded before entering its slot: it retires
                 // here, and a fault in the slot retires only that.
-                X86BlockEmitter.EmitRetireCount(x, p);
+                X86BlockEmitter.EmitRetireCount(x, p, (p.CurrentIndex - 1) & 1023);
                 p.ClearAllConstGpr();
                 p.HotAluGpr = 0;
                 p.EmittingDelaySlot = true;
@@ -726,7 +814,32 @@ namespace PX86.N64Emulator
                 terminated =
                     delay.Width != 4 ||
                     IsControlFlow(delay.Index);
+                if (taken && !terminated)
+                {
+                    x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
+                    x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
+                    x.Add64Imm(p.Count, 1);
+                }
                 return true;
+            }
+
+            // Inline backward edges can otherwise loop inside a compiled block without
+            // visiting the native chain link, which is responsible for stopping each
+            // CPU/RSP slice before the main emulator advances its hardware clocks.
+            // Forward edges retain the original direct native jump.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static void EmitNativeEdge(X64Emitter x, X64RegPlan p, List<BranchPatch> patches, int sourceIndex, int target)
+            {
+                if (target <= sourceIndex)
+                {
+                    x.Cmp64(p.Count, X64Reg.RSP, ChainCycleLimitRsp);
+                    int withinBudget = x.JlRel32Placeholder();
+                    X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
+                    x.PatchRel32(withinBudget, x.Position);
+                }
+
+                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -752,7 +865,7 @@ namespace PX86.N64Emulator
                     (target > sourceIndex || allowBackwardNative);
                 if (nativeTarget)
                 {
-                    patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                    EmitNativeEdge(x, p, patches, sourceIndex, target);
                     return;
                 }
 

@@ -33,6 +33,7 @@ namespace PX86.N64Emulator
         private static readonly int CtxPendingDelay = (int)Marshal.OffsetOf<RspChainContext>(nameof(RspChainContext.PendingDelayCode));
 
         // The shared chain frame: 0..295 is the block ABI (call shadow space, slots).
+        internal const int ChainVectorSaveRsp = 320; // XMM6..XMM9: Win64 nonvolatile register saves
         internal const int ChainSnapshotRsp = 600;      // 16 bytes: a VT the instruction overwrites
         internal const int ChainPendingTargetRsp = 680; // dword: a pending delay slot's branch target
         internal const int ChainCycleLimitRsp = 696;    // qword
@@ -95,6 +96,14 @@ namespace PX86.N64Emulator
             x.Push(X64Reg.R14); x.RecordUnwindPush(X64Reg.R14);
             x.Push(X64Reg.R15); x.RecordUnwindPush(X64Reg.R15);
             x.SubRspImm32(ChainFrameBytes); x.RecordUnwindStackAllocation(ChainFrameBytes);
+            // Block-local read-only vector residency uses the nonvolatile XMM6-XMM9.
+            // Preserve the host caller's values over this entire native chain.
+            for (byte reg = 6; reg < 10; reg++)
+            {
+                int saveOffset = ChainVectorSaveRsp + (reg - 6) * 16;
+                x.MovdquStore(X64Reg.RSP, saveOffset, reg);
+                x.RecordUnwindSaveXmm(reg, saveOffset);
+            }
 
             x.MovReg64Imm64(X64Reg.RSI, context);
             x.MovReg64Imm64(X64Reg.RBX, (long)rsp.State);
@@ -108,11 +117,11 @@ namespace PX86.N64Emulator
             x.MovMem64(X64Reg.RSP, ChainCycleLimitRsp, X64Reg.RCX);
             x.MovMem8Imm8(X64Reg.R14, StateStop, 0);
 
-            // ---- loop: the interpreter's `while (executed < budget && (Status & 3) == 0)` ----
+            // ---- loop: the interpreter's `while (executed < budget && (Status & 1) == 0)` ----
             int loop = x.Position;
             x.Cmp64(X64Reg.R15, X64Reg.RSP, ChainCycleLimitRsp);
             finishJumps.Add(x.JgeRel32Placeholder());
-            x.TestMem32Imm(X64Reg.R14, StateStatus, 3);
+            x.TestMem32Imm(X64Reg.R14, StateStatus, 1);
             finishJumps.Add(x.JnzRel32Placeholder());
             x.CmpMem8Imm8(X64Reg.R14, StateStop, 0);
             finishJumps.Add(x.JnzRel32Placeholder());
@@ -145,7 +154,7 @@ namespace PX86.N64Emulator
             x.MovMem32(X64Reg.R14, StatePC, X64Reg.RAX);
             x.Cmp64(X64Reg.R15, X64Reg.RSP, ChainCycleLimitRsp);
             finishJumps.Add(x.JgeRel32Placeholder());
-            x.TestMem32Imm(X64Reg.R14, StateStatus, 3);
+            x.TestMem32Imm(X64Reg.R14, StateStatus, 1);
             finishJumps.Add(x.JnzRel32Placeholder());
             x.CmpMem8Imm8(X64Reg.R14, StateStop, 0);
             finishJumps.Add(x.JnzRel32Placeholder());
@@ -182,6 +191,8 @@ namespace PX86.N64Emulator
             foreach (int pj in returnJumps) x.PatchRel32(pj, fail);
             x.Movsxd32To64(X64Reg.RAX, X64Reg.RAX);
             x.PatchRel32(common, x.Position);
+            for (byte reg = 6; reg < 10; reg++)
+                x.MovdquLoad(reg, X64Reg.RSP, ChainVectorSaveRsp + (reg - 6) * 16);
             x.AddRspImm32(ChainFrameBytes);
             x.Pop(X64Reg.R15); x.Pop(X64Reg.R14); x.Pop(X64Reg.R13); x.Pop(X64Reg.R12);
             x.Pop(X64Reg.RDI); x.Pop(X64Reg.RSI); x.Pop(X64Reg.RBP); x.Pop(X64Reg.RBX);

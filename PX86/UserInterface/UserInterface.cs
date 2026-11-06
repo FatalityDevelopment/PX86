@@ -99,6 +99,10 @@ namespace PX86
             Show(consoleSettings.Name);
         }
 
+        // Call after every console project has registered so the settings checklist
+        // enumerates the backends actually available in this build.
+        public void CompleteConsoleRegistration() => appSettings.Page.RegisterConsoles();
+
         public void RegisterConsole(Consoles type, string name, string iconResource, ConsoleSettingsPage? settings, ConsoleMenuAction[] actions, string defaultGameArtwork = "", bool enabled = true)
         {
             ConsoleLibrary.Register(type, name, iconResource, defaultGameArtwork, enabled);

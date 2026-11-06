@@ -107,6 +107,17 @@ namespace PX86.Menus
         private readonly Action showDns;
         private readonly Action<int, int> resizeWindow;
         private bool ipExpanded;
+        private (Consoles Type, string Name)[] registeredConsoles = [];
+
+        internal void RegisterConsoles()
+        {
+            if (registeredConsoles.Length != 0) return;
+            registeredConsoles = GameConsole.RegisteredConsoles();
+            (string Label, string Key)[] items = new (string, string)[registeredConsoles.Length];
+            for (int i = 0; i < items.Length; i++)
+                items[i] = (registeredConsoles[i].Name, GameConsole.PreInitKey(registeredConsoles[i].Type));
+            SetCheckList("Pre-Init on startup:", items);
+        }
 
         public ApplicationSettingsPage(Action showDns, Action<int, int> resizeWindow) : base(null, "System Settings")
         {
@@ -119,6 +130,9 @@ namespace PX86.Menus
             Subsection("Background");
             Toggle("ui_animated_background", "Animated Background", true, enabled: () => Is("ui_wallpaper", "Default"));
             Dropdown("ui_wallpaper", "Wallpaper", "Default", WallpaperOptions, AddWallpaper, "Add", "ui_wallpaper_files");
+
+            Section("Consoles");
+            CheckList("Pre-Init on startup:", []);
 
             Section("Network");
             Dropdown("network_driver", "Driver", "Windows Socket", ["Windows Socket"], enabled: () => false);
@@ -195,6 +209,11 @@ namespace PX86.Menus
             Dictionary<string, string> values = new(StringComparer.Ordinal);
             foreach (string key in global::PX86.Settings.GetAllValuesFromString(DefaultSettings).Keys)
                 values[key] = Value(key);
+            foreach (var (type, _) in registeredConsoles)
+            {
+                string key = GameConsole.PreInitKey(type);
+                values[key] = Value(key);
+            }
             if (!NetworkSettings.Save(fields))
             {
                 ShowNotice("Unable to save NetOverride.cfg.");

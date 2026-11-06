@@ -384,6 +384,18 @@ namespace PX86.N64Emulator
             _unwindPrologSize = (byte)Position;
         }
 
+        // Windows x64 nonvolatile SIMD saves use UWOP_SAVE_XMM128 (8).
+        // The stack slot is relative to the established RSP and encoded in
+        // units of 16 bytes in the unwind record.
+        public void RecordUnwindSaveXmm(byte register, int offset)
+        {
+            if (Position > byte.MaxValue || register < 6 || register > 15 ||
+                (offset & 15) != 0 || offset < 0 || offset > 1048560)
+                throw new InvalidOperationException("Invalid x64 nonvolatile XMM save.");
+            _unwindCodes.Add(((byte)Position, 8, register, checked((ushort)(offset >> 4))));
+            _unwindPrologSize = (byte)Position;
+        }
+
         private readonly byte[] _unwindBuffer = new byte[1024];
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -392,7 +404,7 @@ namespace PX86.N64Emulator
             _unwindCodes.Sort((a, b) => b.CodeOffset.CompareTo(a.CodeOffset));
             int slotCount = 0;
             for (int i = 0; i < _unwindCodes.Count; i++)
-                slotCount += _unwindCodes[i].UnwindOp == 1 ? 2 : 1;
+                slotCount += _unwindCodes[i].UnwindOp is 1 or 8 ? 2 : 1;
 
             size = (4 + (slotCount * 2) + 3) & ~3;
             if (_unwindBuffer.Length < size)
@@ -408,7 +420,7 @@ namespace PX86.N64Emulator
                 var c = _unwindCodes[i];
                 data[o++] = c.CodeOffset;
                 data[o++] = (byte)(c.UnwindOp | (c.OpInfo << 4));
-                if (c.UnwindOp == 1)
+                if (c.UnwindOp is 1 or 8)
                 {
                     data[o++] = (byte)c.Extra;
                     data[o++] = (byte)(c.Extra >> 8);

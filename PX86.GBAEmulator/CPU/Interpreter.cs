@@ -2,8 +2,9 @@ namespace PX86.GBAEmulator.CPU
 {
     public unsafe partial class CPU
     {
+        public bool startRec;
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -129,6 +130,25 @@ namespace PX86.GBAEmulator.CPU
             else if ((nextAddress >> 24) != (address >> 24))
                 runState->GlobalIndex = RAMIndex(nextAddress);
             runState->Sequential = true;
+            if (sRec != null)
+            {
+                sRec.Tick(1, address, word, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, address, word, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
+
 
             if (!thumb)
             {
@@ -194,6 +214,7 @@ namespace PX86.GBAEmulator.CPU
                 DecodeMisses++;
             }
 
+
             int result = ExecTable[cached->Index](this, ref *cached);
             if (result < 0)
             {
@@ -207,7 +228,7 @@ namespace PX86.GBAEmulator.CPU
             return 0;
         }
 
-        public long RunX(long cycles, uint stopAddress = uint.MaxValue)
+        public long RunX(long cycles, uint stopAddress = uint.MaxValue, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -334,6 +355,25 @@ namespace PX86.GBAEmulator.CPU
                 else if ((nextAddress >> 24) != (address >> 24))
                     runState->GlobalIndex = RAMIndex(nextAddress);
                 runState->Sequential = true;
+                if (sRec != null)
+                {
+                    sRec.Tick(1, address, word, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, address, word, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
+
 
                 if (!thumb)
                 {
@@ -396,6 +436,7 @@ namespace PX86.GBAEmulator.CPU
                         ARM7TDMI.FetchRegsARM(word, index, cached);
                     DecodeMisses++;
                 }
+
 
                 int result = ExecTable[cached->Index](this, ref *cached);
                 if (result < 0)

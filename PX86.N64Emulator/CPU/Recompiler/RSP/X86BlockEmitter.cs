@@ -8,10 +8,60 @@ namespace PX86.N64Emulator
     {
         public static class X86BlockEmitter
         {
-            // One per completed instruction: R15 = instructions this RunX86Chain call ran.
-            internal static void EmitRetireCount(X64Emitter x, X64RegPlan p)
+            // R15 counts RCP clocks, including scalar pipeline stalls. All
+            // dependency metadata comes from the existing decoded instruction.
+            internal static void EmitRetireCount(X64Emitter x, X64RegPlan p, int index = -1)
             {
+                ref PX86.RSP.ICacheEntry op = ref _view[index < 0 ? p.CurrentIndex : index];
+                int readMask = unchecked((int)op.ScalarReadMask);
+                bool store = (op.Flags & PX86.RSP.PipelineStore) != 0;
+                int waitTwo = 0, waitOne = 0, storeWaitTwo = 0, storeWaitOne = 0;
+                if (readMask != 0)
+                {
+                    x.TestMem32Imm(X64Reg.R14, StateScalarStage0, readMask);
+                    waitTwo = x.JnzRel32Placeholder();
+                    x.TestMem32Imm(X64Reg.R14, StateScalarStage1, readMask);
+                    waitOne = x.JnzRel32Placeholder();
+                }
+                if (store)
+                {
+                    x.TestMem32Imm(X64Reg.R14, StateScalarStage1, 1);
+                    int noLoad = x.JzRel32Placeholder();
+                    x.TestMem32Imm(X64Reg.R14, StateScalarStage0, 1);
+                    storeWaitTwo = x.JnzRel32Placeholder();
+                    storeWaitOne = x.JmpRel32Placeholder();
+                    x.PatchRel32(noLoad, x.Position);
+                }
+
+                x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
+                x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
                 x.Add64Imm(p.Count, 1);
+                if (readMask != 0 || store)
+                {
+                    int issued = x.JmpRel32Placeholder();
+                    if (waitOne != 0) x.PatchRel32(waitOne, x.Position);
+                    if (storeWaitOne != 0) x.PatchRel32(storeWaitOne, x.Position);
+                    int secondLoad = 0;
+                    if (store)
+                    {
+                        x.TestMem32Imm(X64Reg.R14, StateScalarStage0, 1);
+                        secondLoad = x.JnzRel32Placeholder();
+                    }
+                    x.Add64Imm(p.Count, 2);
+                    int stalled = x.JmpRel32Placeholder();
+                    if (waitTwo != 0) x.PatchRel32(waitTwo, x.Position);
+                    if (storeWaitTwo != 0) x.PatchRel32(storeWaitTwo, x.Position);
+                    if (secondLoad != 0) x.PatchRel32(secondLoad, x.Position);
+                    x.Add64Imm(p.Count, 3);
+                    x.PatchRel32(stalled, x.Position);
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, 0);
+                    x.PatchRel32(issued, x.Position);
+                }
+
+                uint result = (op.Flags & PX86.RSP.DelayedScalarResult) != 0
+                    ? (1u << op.Rt) & ~1u : 0;
+                if ((op.Flags & PX86.RSP.PipelineLoad) != 0) result |= 1;
+                x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, unchecked((int)result));
             }
 
             // SP_PC = the instruction at IMEM index `index` (IMEM wraps at 4 KiB).

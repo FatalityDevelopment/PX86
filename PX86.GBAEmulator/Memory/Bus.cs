@@ -144,6 +144,7 @@ namespace PX86.GBAEmulator.Memory
             OpenBus = 0;
             BIOSLatch = 0;
             cpuio.Reset();
+            ResetSerial();
             UpdateWaitStates();
             dmac.Reset();
             timers.Reset();
@@ -423,6 +424,7 @@ namespace PX86.GBAEmulator.Memory
                     elapsed = (int)(soundEventClock - clock);
 
                 clock += elapsed;
+                AdvanceSerial(elapsed);
                 timers.Advance(elapsed);
                 apu.Advance(elapsed);
                 ppu.Advance(cpu, elapsed);

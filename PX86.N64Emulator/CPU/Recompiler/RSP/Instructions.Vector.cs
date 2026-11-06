@@ -63,7 +63,20 @@ namespace PX86.N64Emulator
             x.PxorXmm(dst, other);
         }
 
-        private static void LoadVector(X64Emitter x, byte xmm, int reg) => x.MovdquLoad(xmm, X64Reg.R14, VectorLane(reg, 0));
+        // All block-cached vector registers are read-only for the *entire* block.
+        // No guest store, partial lane update, DMA, or COP2 transfer can stale them.
+        // The block builder preloads the selected values once before the first label.
+        [ThreadStatic] private static byte[]? readOnlyVectorCache;
+
+        private static void LoadVector(X64Emitter x, byte xmm, int reg)
+        {
+            byte[]? cached = readOnlyVectorCache;
+            byte host = cached == null ? (byte)0 : cached[reg & 31];
+            if (host != 0)
+                x.MovdquReg(xmm, host);
+            else
+                x.MovdquLoad(xmm, X64Reg.R14, VectorLane(reg, 0));
+        }
         private static void StoreVector(X64Emitter x, int reg, byte xmm) => x.MovdquStore(X64Reg.R14, VectorLane(reg, 0), xmm);
         private static int AccSlice(int slice) => slice == 2 ? StateAccHigh : slice == 1 ? StateAccMid : StateAccLow;
         private static void LoadAcc(X64Emitter x, byte xmm, int slice) => x.MovdquLoad(xmm, X64Reg.R14, AccSlice(slice));

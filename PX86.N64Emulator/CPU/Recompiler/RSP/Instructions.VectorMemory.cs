@@ -195,7 +195,8 @@ namespace PX86.N64Emulator
                 if (e == 0) x.PatchRel32(fastDone, x.Position);
             });
 
-            // LRV/SRV: count = a & 15 bytes at (a & ~15) + i <-> bytes (e + 16 - count + i) & 15.
+            // LRV/SRV: count = a & 15 bytes at (a & ~15) + i.
+            // Stores wrap the vector element; loads stop at element 15.
             // The byte index depends on the count, so each count is its own unrolled case.
             foreach (bool store in new[] { false, true })
             {
@@ -213,8 +214,9 @@ namespace PX86.N64Emulator
                         int next = x.JnzRel32Placeholder();
                         for (int i = 0; i < count; i++)
                         {
-                            int be = (e + 16 - count + i) & 15;
-                            if (st) StoreVectorByte(x, i, op.Rt, be);
+                            int be = e + 16 - count + i;
+                            if (!st && be >= 16) break;
+                            if (st) StoreVectorByte(x, i, op.Rt, be & 15);
                             else LoadByteToVector(x, i, op.Rt, be);
                         }
                         _vectorDone.Add(x.JmpRel32Placeholder());

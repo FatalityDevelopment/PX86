@@ -945,13 +945,8 @@ namespace PX86.N64Emulator
             }
 
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~7UL, DATA, 64);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result;
-            }
+            int result = cpu.bus.Read_CPU(cpu, address, DATA, 64, unaligned: true);
+            if (result != 0) return result;
 
             int shift = (int)(address & 7) * 8;
             ulong preserved = shift == 0 ? 0 : cpu.GPr[instruction.Rt].u64 & (ulong.MaxValue >> (64 - shift));
@@ -972,13 +967,8 @@ namespace PX86.N64Emulator
             }
 
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~7UL, DATA, 64);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result;
-            }
+            int result = cpu.bus.Read_CPU(cpu, address, DATA, 64, unaligned: true);
+            if (result != 0) return result;
 
             int shift = (7 - (int)(address & 7)) * 8;
             ulong preserved = shift == 0 ? 0 : cpu.GPr[instruction.Rt].u64 & (ulong.MaxValue << (64 - shift));
@@ -1029,13 +1019,8 @@ namespace PX86.N64Emulator
         private static int _ASM_LWL(CPU cpu, ref VR4300.ICacheEntry instruction)
         {
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~3UL, DATA, 32);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result;
-            }
+            int result = cpu.bus.Read_CPU(cpu, address, DATA, 32, unaligned: true);
+            if (result != 0) return result;
 
             int shift = (int)(address & 3) * 8;
             uint preserved = shift == 0 ? 0 : cpu.GPr[instruction.Rt].u32 & (uint.MaxValue >> (32 - shift));
@@ -1047,13 +1032,8 @@ namespace PX86.N64Emulator
         private static int _ASM_LWR(CPU cpu, ref VR4300.ICacheEntry instruction)
         {
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~3UL, DATA, 32);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result;
-            }
+            int result = cpu.bus.Read_CPU(cpu, address, DATA, 32, unaligned: true);
+            if (result != 0) return result;
 
             int shift = (3 - (int)(address & 3)) * 8;
             uint preserved = shift == 0 ? 0 : cpu.GPr[instruction.Rt].u32 & (uint.MaxValue << (32 - shift));
@@ -1173,18 +1153,9 @@ namespace PX86.N64Emulator
             }
 
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~7UL, DATA, 64);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result == AddressLoad ? AddressStore : result;
-            }
-
             int shift = (int)(address & 7) * 8;
-            ulong preserved = shift == 0 ? 0 : cpu.GPr[DATA].u64 & (ulong.MaxValue << (64 - shift));
-            cpu.GPr[DATA].u64 = (cpu.GPr[instruction.Rt].u64 >> shift) | preserved;
-            return cpu.bus.Write_CPU(cpu, address & ~7UL, DATA, 64);
+            cpu.GPr[DATA].u64 = cpu.GPr[instruction.Rt].u64 >> shift;
+            return cpu.bus.Write_CPU(cpu, address, DATA, 64, writeMask: ulong.MaxValue >> shift);
         }
 
         private static int _ASM_SDR(CPU cpu, ref VR4300.ICacheEntry instruction)
@@ -1199,18 +1170,9 @@ namespace PX86.N64Emulator
             }
 
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~7UL, DATA, 64);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result == AddressLoad ? AddressStore : result;
-            }
-
             int shift = (7 - (int)(address & 7)) * 8;
-            ulong preserved = shift == 0 ? 0 : cpu.GPr[DATA].u64 & (ulong.MaxValue >> (64 - shift));
-            cpu.GPr[DATA].u64 = (cpu.GPr[instruction.Rt].u64 << shift) | preserved;
-            return cpu.bus.Write_CPU(cpu, address & ~7UL, DATA, 64);
+            cpu.GPr[DATA].u64 = cpu.GPr[instruction.Rt].u64 << shift;
+            return cpu.bus.Write_CPU(cpu, address, DATA, 64, writeMask: ulong.MaxValue << shift);
         }
 
         private static int _ASM_SH(CPU cpu, ref VR4300.ICacheEntry instruction)
@@ -1304,35 +1266,17 @@ namespace PX86.N64Emulator
         private static int _ASM_SWL(CPU cpu, ref VR4300.ICacheEntry instruction)
         {
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~3UL, DATA, 32);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result == AddressLoad ? AddressStore : result;
-            }
-
             int shift = (int)(address & 3) * 8;
-            uint preserved = shift == 0 ? 0 : cpu.GPr[DATA].u32 & (uint.MaxValue << (32 - shift));
-            cpu.GPr[DATA].u64 = (cpu.GPr[instruction.Rt].u32 >> shift) | preserved;
-            return cpu.bus.Write_CPU(cpu, address & ~3UL, DATA, 32);
+            cpu.GPr[DATA].u64 = cpu.GPr[instruction.Rt].u32 >> shift;
+            return cpu.bus.Write_CPU(cpu, address, DATA, 32, writeMask: uint.MaxValue >> shift);
         }
 
         private static int _ASM_SWR(CPU cpu, ref VR4300.ICacheEntry instruction)
         {
             ulong address = unchecked(cpu.GPr[instruction.Rs].u64 + (ulong)(long)instruction.Imm);
-            int result = cpu.bus.Read_CPU(cpu, address & ~3UL, DATA, 32);
-            if (result != 0)
-            {
-                if (result == AddressLoad)
-                    cpu.CPr[BadVAddr] = address;
-                return result == AddressLoad ? AddressStore : result;
-            }
-
             int shift = (3 - (int)(address & 3)) * 8;
-            uint preserved = shift == 0 ? 0 : cpu.GPr[DATA].u32 & (uint.MaxValue >> (32 - shift));
-            cpu.GPr[DATA].u64 = (cpu.GPr[instruction.Rt].u32 << shift) | preserved;
-            return cpu.bus.Write_CPU(cpu, address & ~3UL, DATA, 32);
+            cpu.GPr[DATA].u64 = cpu.GPr[instruction.Rt].u32 << shift;
+            return cpu.bus.Write_CPU(cpu, address, DATA, 32, writeMask: uint.MaxValue << shift);
         }
 
         private static int _ASM_SYNC(CPU cpu, ref VR4300.ICacheEntry instruction)

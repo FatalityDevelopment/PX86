@@ -34,6 +34,22 @@ namespace PX86.N64Emulator
         // Set while any DMEM word holds decoded VR4300 code: the RSP's stores into DMEM
         // test this one byte, and only then the words they wrote.
         internal static readonly byte* DmemHasCode = (byte*)NativeMemory.AllocZeroed(1);
+        private static int _dmemValidWords;
+
+        // Keep the RSP's one-byte DMEM code guard accurate when decoded CPU code
+        // is invalidated. CodeValid is write-through and remains authoritative.
+        private static void ClearRamCodeValid(int index)
+        {
+            if (CodeValid[index] == 0)
+                return;
+            CodeValid[index] = 0;
+            if ((uint)(index - CPU.RDRAMICacheEntries) < 1024u)
+            {
+                _dmemValidWords--;
+                if (_dmemValidWords == 0)
+                    *DmemHasCode = 0;
+            }
+        }
 
         // Reset is a stopped boundary: drop every compiled block and owner list.
         public static void ResetJitMetadata()
@@ -42,6 +58,7 @@ namespace PX86.N64Emulator
             NativeMemory.Clear(PoolSlots, (nuint)CPU.CodeICacheEntries * sizeof(int));
             _pendingDelaySlot = 0;
             NativeMemory.Clear(CodeValid, (nuint)CPU.CodeICacheEntries);
+            _dmemValidWords = 0;
             *DmemHasCode = 0;
             // The caches were cleared before this: no owner list is reachable.
             Vr4300Owners.ReleaseAll();
@@ -54,9 +71,12 @@ namespace PX86.N64Emulator
             int region = cache.RegionStart + index;
             if ((uint)region < (uint)CPU.CodeICacheEntries)
             {
-                CodeValid[region] = 1;
-                if (region >= CPU.RDRAMICacheEntries)
+                if ((uint)(region - CPU.RDRAMICacheEntries) < 1024u && CodeValid[region] == 0)
+                {
+                    _dmemValidWords++;
                     *DmemHasCode = 1;
+                }
+                CodeValid[region] = 1;
             }
         }
 
@@ -66,6 +86,12 @@ namespace PX86.N64Emulator
                 return false;
 
             ref ICacheEntry entry = ref cache[index];
+            // A changed body instruction must also invalidate every compiled head
+            // that owns it. A newly compiled block must never absorb a stale decode.
+            if (entry.cacheValid && entry.Raw32 != cache.Words[index])
+                InvalidateOverlappingBlocksForWrite(cache.Region, cache.RegionLength,
+                    cache.RegionStart + index, 1);
+
             if (entry.cacheValid)
             {
                 entry.canJIT = CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref entry);
@@ -89,7 +115,7 @@ namespace PX86.N64Emulator
             }
             else
             {
-                // Undecodable: retained, so its native code raises the failure.
+                // Retain reserved encodings so execution raises the guest RI exception.
                 entry.Raw32 = raw;
                 entry.Width = 0;
             }
@@ -315,7 +341,7 @@ namespace PX86.N64Emulator
                 ref ICacheEntry entry = ref region[index];
                 entry.cacheValid = false;
                 if (ramBacking)
-                    CodeValid[index] = 0;
+                    ClearRamCodeValid(index);
 
                 if (entry.isBlockHead)
                 {
@@ -351,7 +377,7 @@ namespace PX86.N64Emulator
                     {
                         region[owner].cacheValid = false;
                         if (ramBacking)
-                            CodeValid[owner] = 0;
+                            ClearRamCodeValid(owner);
                         region[owner].x86DelegatePtr = IntPtr.Zero;
                         if (ramBacking && PoolSlots[owner] != 0)
                         {

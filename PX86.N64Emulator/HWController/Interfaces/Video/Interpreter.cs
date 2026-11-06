@@ -20,17 +20,40 @@ namespace PX86.N64Emulator.HWController
             if (hSync == 0)
                 return 0;
 
-            long halfLinePhase = (long)hSync + 1;
-            scanlinePhase += videoCycles * 2;
-            while (scanlinePhase >= halfLinePhase)
+            scanlinePhase += videoCycles;
+            while (true)
             {
-                scanlinePhase -= halfLinePhase;
-                uint current = (Registers[Current] + 1) % (lines + 1);
-                Registers[Current] = current;
-                if (current == (Registers[Interrupt] & 0x3ff))
-                    mi.Pending |= MI.VI;
-                if (current == 0)
+                uint current = Registers[Current];
+                long lineDuration = hSync + 1;
+                if ((current >> 1) == 1)
+                {
+                    int leap = (int)((Registers[HSync] >> (16 + (int)(Frames % 5))) & 1);
+                    lineDuration = (Registers[Leap] >> (leap * 16)) & 0xfff;
+                }
+                if (scanlinePhase < lineDuration)
+                    break;
+                scanlinePhase -= lineDuration;
+
+                // CURRENT counts full scanlines in bits 1..9. Bit 0 identifies
+                // the field and changes only at an interlaced field boundary.
+                current += 2;
+                if (current >= lines + 1)
+                {
+                    current = (current & 1) ^ ((lines & 1) ^ 1);
                     Frames++;
+                }
+                Registers[Current] = current;
+
+                uint interrupt = Registers[Interrupt] & 0x3ff;
+                bool coincident;
+                if ((lines & 1) != 0 || (interrupt & 1) != 0)
+                    coincident = (current >> 1) == (interrupt >> 1);
+                else if ((current & 1) != 0)
+                    coincident = current + 1 == interrupt;
+                else
+                    coincident = current == interrupt || (current == lines && interrupt == 0);
+                if (coincident)
+                    mi.Pending |= MI.VI;
             }
             return videoCycles;
         }

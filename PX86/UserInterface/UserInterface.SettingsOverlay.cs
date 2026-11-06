@@ -72,6 +72,7 @@ namespace PX86
             if (gameEditorOpen && !mainMenu.ApplyOverlayGameSettings()) return false;
             if (overlayConsolePage != null && !overlayConsolePage.ApplyOverlaySettings()) return false;
             if (!appSettings.Page.Apply()) return false;
+            GameConsole.ActiveConsole?.ApplyMetricsSettings();
             if (overlayConsolePage != null)
             {
                 GameConsole.ActiveConsole.ApplyLiveSettings(overlayConsolePage.FpsLimiterEnabled);

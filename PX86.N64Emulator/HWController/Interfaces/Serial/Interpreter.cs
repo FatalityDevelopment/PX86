@@ -1,22 +1,11 @@
-﻿using PX86.N64Emulator.Memory;
+using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
     public sealed unsafe partial class SI
     {
-        public long RunX(long cycles)
+        private void Transfer(bool toPif)
         {
-            if (cycles <= 0 || cyclesRemaining == 0)
-                return 0;
-            if ((Status & 1u) == 0)
-            {
-                ErrorMessage = "SI DMA has pending transfer clocks without DMA busy status.";
-                return -2;
-            }
-            cyclesRemaining -= cycles;
-            if (cyclesRemaining > 0)
-                return cycles;
-
             if (!toPif)
                 pif.ExecuteCommands(true);
 
@@ -33,12 +22,16 @@ namespace PX86.N64Emulator.HWController
             if (toPif)
                 pif.ExecuteCommands(false);
             else
-                JITx86_VR4300.InvalidatePhysicalWrite(DramAddress & 0x00ffffff, TransferBytes);
+            {
+                uint start = DramAddress & 0x00ffffff;
+                if (start < RAM.InstalledRDRAMSize)
+                    JITx86_VR4300.InvalidatePhysicalWrite(start, Math.Min((uint)TransferBytes, RAM.InstalledRDRAMSize - start));
+                if (start > 0x01000000u - TransferBytes)
+                    JITx86_VR4300.InvalidatePhysicalWrite(0, start + TransferBytes - 0x01000000u);
+            }
 
-            cyclesRemaining = 0;
             Status = (Status & ~1u) | 0x1000;
             mi.Pending |= MI.SI;
-            return cycles;
         }
     }
 }

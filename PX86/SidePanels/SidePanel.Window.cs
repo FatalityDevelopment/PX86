@@ -86,6 +86,8 @@ namespace PX86
             CreateNativeTooltip(windowClass.hInstance);
             CreateStatePopupWindow(windowClass.hInstance);
             CreateVolumePopup(windowClass.hInstance);
+            if (buttons.Exists(button => button.Name == "GameLink"))
+                CreateLinkPopup(windowClass.hInstance);
             CreateSettingsOverlay(windowClass.hInstance);
             Settings.SidePanelSettingsUpdated += ApplySystemSettings;
             ApplySystemSettings();
@@ -163,6 +165,7 @@ namespace PX86
             {
                 ShowWindow(hwnd, SW_HIDE);
                 HideVolumePopup();
+                if (linkPopup != IntPtr.Zero) ShowWindow(linkPopup, SW_HIDE);
                 HideStatePopupWindow();
                 HideSettingsOverlay();
                 ClearNativeTooltips();
@@ -175,6 +178,7 @@ namespace PX86
             {
                 ShowWindow(hwnd, SW_HIDE);
                 HideVolumePopup();
+                if (linkPopup != IntPtr.Zero) ShowWindow(linkPopup, SW_HIDE);
                 HideStatePopupWindow();
                 HideSettingsOverlay();
                 ClearNativeTooltips();
@@ -217,6 +221,7 @@ namespace PX86
             if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             DockStatePopup();
             SyncVolumePopup();
+            DockLinkPopup();
             DockSettingsOverlay();
         }
 
@@ -343,6 +348,7 @@ namespace PX86
             DestroyNativeTooltip();
             DestroyStatePopupWindow();
             DestroyVolumePopup();
+            DestroyLinkPopup();
             DestroySettingsOverlay();
 
             if (hwnd != IntPtr.Zero)

@@ -107,7 +107,7 @@ namespace PX86.N64Emulator.SaveStates
             catch (UnauthorizedAccessException) { return false; }
         }
 
-        private const int FormatVersion = 16;
+        private const int FormatVersion = 23;
         private const int CoverageBytes = 0x800000 / 2 * sizeof(uint);
         private static readonly byte[] FormatHeader = "PX86N64STATE"u8.ToArray();
 

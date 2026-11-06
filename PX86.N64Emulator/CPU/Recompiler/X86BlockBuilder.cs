@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using PX86;
 
@@ -258,9 +258,16 @@ namespace PX86.N64Emulator
 
                     if (!isNop && op.Index != OpIndexes.ASM_ADDU &&
                         op.Index != OpIndexes.ASM_SUBU &&
+                        op.Index != OpIndexes.ASM_DADDU &&
+                        op.Index != OpIndexes.ASM_DSUBU &&
                         op.Index != OpIndexes.ASM_AND &&
                         op.Index != OpIndexes.ASM_OR &&
-                        op.Index != OpIndexes.ASM_XOR)
+                        op.Index != OpIndexes.ASM_XOR &&
+                        op.Index != OpIndexes.ASM_ADDIU &&
+                        op.Index != OpIndexes.ASM_DADDIU &&
+                        op.Index != OpIndexes.ASM_ANDI &&
+                        op.Index != OpIndexes.ASM_ORI &&
+                        op.Index != OpIndexes.ASM_XORI)
                         p.HotAluGpr = 0;
 
                     // The pair emits its delay slot itself. A slot that is also retained on its
@@ -555,7 +562,7 @@ namespace PX86.N64Emulator
                             if (terminalTaken)
                                 { if (remap) X86BlockEmitter.EmitRemapExitBlock(x, p, target); else X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target); }
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                EmitNativeEdge(x, p, patches, branchIndex, target);
                         }
                     }
                     else
@@ -599,7 +606,7 @@ namespace PX86.N64Emulator
                             if (terminalTaken)
                                 { if (remap) X86BlockEmitter.EmitRemapExitBlock(x, p, target); else X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target); }
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                EmitNativeEdge(x, p, patches, branchIndex, target);
                         }
                         return true;
                     }
@@ -624,7 +631,7 @@ namespace PX86.N64Emulator
                     if (terminalTaken)
                         { if (remap) X86BlockEmitter.EmitRemapExitBlock(x, p, target); else X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target); }
                     else
-                        patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                        EmitNativeEdge(x, p, patches, branchIndex, target);
                 }
                 return true;
             }
@@ -747,6 +754,26 @@ namespace PX86.N64Emulator
                 return true;
             }
 
+            // Inline backward edges can otherwise loop inside a compiled block without
+            // visiting the native chain link, which is responsible for stopping each
+            // CPU/RSP slice before the main emulator advances its hardware clocks.
+            // Forward edges retain the original direct native jump.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static void EmitNativeEdge(X64Emitter x, X64RegPlan p, List<BranchPatch> patches, int sourceIndex, int target)
+            {
+                if (target <= sourceIndex)
+                {
+                    x.MovReg64Reg64(X64Reg.RDX, p.Count);
+                    x.Sub64(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
+                    x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+                    int withinBudget = x.JlRel32Placeholder();
+                    X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
+                    x.PatchRel32(withinBudget, x.Position);
+                }
+
+                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+            }
+
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static void EmitEdge(
                 X64Emitter x,
@@ -770,7 +797,7 @@ namespace PX86.N64Emulator
                     (target > sourceIndex || allowBackwardNative);
                 if (nativeTarget)
                 {
-                    patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                    EmitNativeEdge(x, p, patches, sourceIndex, target);
                     return;
                 }
 

@@ -49,11 +49,7 @@ namespace PX86.N64Emulator.HWController
             if (index == Current)
                 mi.Pending &= ~MI.VI;
             else
-            {
                 Registers[index] = value & WriteMasks[index];
-                if (index == HSync)
-                    scanlinePhase = 0;
-            }
         }
     }
 }

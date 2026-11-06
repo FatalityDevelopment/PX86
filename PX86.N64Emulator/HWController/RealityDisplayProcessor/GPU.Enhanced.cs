@@ -203,7 +203,17 @@ namespace PX86.N64Emulator.HWController
                 dstSet = descriptorSet, dstBinding = 7, descriptorCount = 1,
                 descriptorType = VkDescriptorType.StorageImage, pImageInfo = &depth
             };
-            api.vkUpdateDescriptorSets(3, writes, 0, null);
+            // VI and RDP use separate descriptor sets when RDRAM is GPU-local.
+            // Both sets refer to the enhanced images, which were just recreated.
+            // Updating only the VI set leaves RDP accessing destroyed image views.
+            for (int index = 0; index < (rdramLocalEnabled ? 2 : 1); index++)
+            {
+                VkDescriptorSet set = index == 0 ? descriptorSet : rdpDescriptorSet;
+                writes[0].dstSet = set;
+                writes[1].dstSet = set;
+                writes[2].dstSet = set;
+                api.vkUpdateDescriptorSets(3, writes, 0, null);
+            }
             return InitializeUpscaling();
         }
 

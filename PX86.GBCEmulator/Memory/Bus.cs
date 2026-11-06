@@ -20,6 +20,13 @@ namespace PX86.GBCEmulator.Memory
         private int speedPhase, serialClock, serialBits;
         public Action<byte>? SerialOutput;
         public Func<bool, bool>? SerialExchange;
+        public GameLink Link = GameConsole.Link;
+        private bool serialAwaitReply, serialExternalPending, serialExternalFast;
+        private byte serialPeerByte, serialExternalByte;
+        private int serialRequestId, serialPendingRequestId;
+        private bool serialRequestPending, serialPendingFast;
+        private byte serialPendingByte;
+        private int serialExternalRemaining;
         public bool InfraredInput;
         public Action<bool>? InfraredOutput;
         private byte serialOutgoing;
@@ -48,6 +55,14 @@ namespace PX86.GBCEmulator.Memory
             BIOSMapped = useBIOS;
             Cycles = BaseCycles = 0;
             speedPhase = serialClock = serialBits = 0;
+            if (Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+            {
+                if (serialAwaitReply) Link.CancelGB(serialRequestId);
+                if (serialRequestPending) Link.ReplyGB(0xFF, serialPendingRequestId);
+            }
+            serialAwaitReply = serialExternalPending = serialExternalFast = false;
+            serialRequestPending = false;
+            serialExternalRemaining = 0;
             SpeedSwitchCycles = SpeedSwitchPPUMode = 0;
             InterruptEnable = 0;
             InterruptFlags = useBIOS ? (byte)0 : (byte)1;
@@ -161,6 +176,17 @@ namespace PX86.GBCEmulator.Memory
         public void Advance(int cycles)
         {
             controllers.CheckEdge();
+            if (Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+                PumpSerialLink();
+            else
+            {
+                if (serialAwaitReply)
+                {
+                    serialAwaitReply = false;
+                    serialPeerByte = 0xFF;
+                }
+                serialExternalPending = serialRequestPending = false;
+            }
             for (int i = 0; i < cycles; i++)
             {
                 Cycles++;
@@ -179,20 +205,39 @@ namespace PX86.GBCEmulator.Memory
                 }
                 timers.Tick();
                 dmac.TickCPU();
-                if ((Registers[2] & 0x81) == 0x81)
+                if ((Registers[2] & 0x80) != 0 &&
+                    ((Registers[2] & 1) != 0 || serialExternalPending))
                 {
-                    int period = ColorMode && (Registers[2] & 2) != 0 ? 16 : 512;
+                    int period = (Registers[2] & 1) == 0
+                        ? serialExternalFast ? 16 : 512
+                        : ColorMode && (Registers[2] & 2) != 0 ? 16 : 512;
                     if (++serialClock >= period)
                     {
                         serialClock = 0;
-                        bool outgoing = (Registers[1] & 0x80) != 0;
-                        bool incoming = SerialExchange?.Invoke(outgoing) ?? true;
-                        Registers[1] = (byte)((Registers[1] << 1) | (incoming ? 1 : 0));
-                        if (++serialBits == 8)
+                        if ((Registers[2] & 1) != 0)
                         {
-                            Registers[2] &= 0x7F;
-                            InterruptFlags |= 8;
-                            SerialOutput?.Invoke(serialOutgoing);
+                            if (!serialAwaitReply)
+                            {
+                                bool outgoing = (Registers[1] & 0x80) != 0;
+                                bool incoming = Link.Mode == GameLink.LinkMode.Printer
+                                    ? Link.PrinterBit(outgoing)
+                                    : Link.Connected
+                                        ? (serialPeerByte & (0x80 >> serialBits)) != 0
+                                        : SerialExchange?.Invoke(outgoing) ?? true;
+                                Registers[1] = (byte)((Registers[1] << 1) | (incoming ? 1 : 0));
+                                if (++serialBits == 8)
+                                {
+                                    Registers[2] &= 0x7F;
+                                    InterruptFlags |= 8;
+                                    SerialOutput?.Invoke(serialOutgoing);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            ClockSerial((serialExternalByte & 0x80) != 0);
+                            serialExternalByte <<= 1;
+                            if (--serialExternalRemaining <= 0) serialExternalPending = false;
                         }
                     }
                 }
@@ -203,6 +248,55 @@ namespace PX86.GBCEmulator.Memory
                 apu.Tick();
                 dmac.TickVideo();
                 cartridge.Tick();
+            }
+        }
+
+        // The TCP peer may be several guest instructions ahead or behind us.
+        // Do not replace a real pending link byte with 0xFF just because the
+        // receiver has not yet armed SC when the request reaches this console.
+        private void PumpSerialLink()
+        {
+            while (Link.PeekGBEvent(out bool cancel) && (cancel || !serialRequestPending))
+            {
+                if (!Link.ReceiveGBEvent(out byte request, out bool fast, out cancel, out int requestSerial))
+                    break;
+                if (cancel)
+                {
+                    if (serialRequestPending && requestSerial == serialPendingRequestId)
+                        serialRequestPending = false;
+                }
+                else
+                {
+                    serialPendingByte = request;
+                    serialPendingFast = fast;
+                    serialPendingRequestId = requestSerial;
+                    serialRequestPending = true;
+                }
+            }
+
+            // A connected peer is a real serial endpoint, not a disconnected
+            // high data line. Defer the reply until its external-clock port is
+            // ready, preserving the original outgoing byte for this exchange.
+            if (serialRequestPending && (Registers[2] & 0x81) == 0x80 && !serialExternalPending)
+            {
+                Link.ReplyGB(Registers[1], serialPendingRequestId);
+                serialExternalByte = serialPendingByte;
+                serialExternalRemaining = 8;
+                serialExternalPending = true;
+                serialExternalFast = serialPendingFast;
+                serialClock = 0;
+                serialRequestPending = false;
+            }
+
+            // The master consumes only the response for its own current SC
+            // start. Old replies from aborted transfers cannot inject bytes.
+            while (Link.ReceiveGBResponse(out byte reply, out int replySerial))
+            {
+                if (serialAwaitReply && replySerial == serialRequestId)
+                {
+                    serialPeerByte = reply;
+                    serialAwaitReply = false;
+                }
             }
         }
 

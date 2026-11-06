@@ -23,6 +23,13 @@ namespace PX86.GBAEmulator.Memory
             writer.Write(prefetchCount);
             writer.Write(prefetchPhase);
             writer.Write(prefetchClock);
+            writer.Write(sioCycles);
+            writer.Write(sioLocal);
+            writer.Write(sioRemote);
+            writer.Write(sioBusy);
+            writer.Write(sioAwaitPeer);
+            writer.Write(sioMode);
+            writer.Write(sioRequestId);
             return stream.ToArray();
         }
 
@@ -44,6 +51,14 @@ namespace PX86.GBAEmulator.Memory
             prefetchCount = stream.Position < stream.Length ? reader.ReadInt32() : 0;
             prefetchPhase = stream.Position < stream.Length ? reader.ReadInt32() : 0;
             prefetchClock = stream.Position < stream.Length ? reader.ReadInt64() : clock;
+            sioCycles = stream.Position < stream.Length ? reader.ReadInt32() : 0;
+            sioLocal = stream.Position < stream.Length ? reader.ReadUInt32() : 0;
+            sioRemote = stream.Position < stream.Length ? reader.ReadUInt32() : 0;
+            sioBusy = stream.Position < stream.Length && reader.ReadBoolean();
+            sioAwaitPeer = stream.Position < stream.Length && reader.ReadBoolean();
+            sioMode = stream.Position < stream.Length ? reader.ReadByte() : (byte)0;
+            sioRequestId = stream.Position + 4 <= stream.Length ? reader.ReadUInt32() : 0;
+            sioPeerWasConnected = false;
         }
     }
 }

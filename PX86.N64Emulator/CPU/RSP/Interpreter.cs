@@ -5,6 +5,7 @@ namespace PX86.N64Emulator
 {
     public sealed unsafe partial class RSP
     {
+        public bool startRec = false;
         // Each vector element field selects eight source lanes. Decode once
         // with the instruction instead of branching for each of eight lanes.
         internal static readonly uint[] ElementLaneMasks =
@@ -16,12 +17,12 @@ namespace PX86.N64Emulator
         ];
 
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             executed = 0;
             sliceLimit = 1;
             faultCode = 0;
-            if ((State->Status & 3) != 0)
+            if ((State->Status & 1) != 0)
                 return 1;
 
             uint pc = State->PC;
@@ -53,6 +54,26 @@ namespace PX86.N64Emulator
                 decoded.Flags2 = ElementLaneMasks[decoded.Element & 15];
             }
 
+            // Capture the architectural frame before this instruction changes any state.
+            if (sRec != null)
+            {
+                sRec.Tick(1);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
+
             // Resolve a branch only after its delay-slot instruction has run.
             // A branch taken by this instruction is retained for the next one.
             byte doJump = State->IsBranching;
@@ -63,18 +84,43 @@ namespace PX86.N64Emulator
             if (doJump != 0)
                 State->PC = destination;
             gpr[0] = 0;
-            executed++;
+
+            // Scalar loads/coprocessor moves need two intervening issue
+            // stages before a consumer; ALU results bypass these stages.
+            int stalls = (decoded.ScalarReadMask & State->ScalarStage0) != 0 ? 2 :
+                (decoded.ScalarReadMask & State->ScalarStage1) != 0 ? 1 : 0;
+            if ((decoded.Flags & RSPAssembly.PipelineStore) != 0)
+            {
+                if (stalls == 0 && (State->ScalarStage1 & 1) != 0)
+                    stalls = (State->ScalarStage0 & 1) != 0 ? 2 : 1;
+                else if (stalls == 1 && (State->ScalarStage0 & 1) != 0)
+                    stalls = 2;
+            }
+            State->ScalarStage1 = stalls == 0 ? State->ScalarStage0 : 0;
+            State->ScalarStage0 = (decoded.Flags & RSPAssembly.DelayedScalarResult) != 0
+                ? (1u << decoded.Rt) & ~1u : 0;
+            if ((decoded.Flags & RSPAssembly.PipelineLoad) != 0)
+                State->ScalarStage0 |= 1;
+            executed += 1 + stalls;
+
+            // A taken branch inserts a pipeline bubble after its delay slot.
+            if (doJump != 0)
+            {
+                State->ScalarStage1 = State->ScalarStage0;
+                State->ScalarStage0 = 0;
+                executed++;
+            }
 
             return faultCode;
         }
 
-        public int RunX(int budget)
+        public int RunX(int budget, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             executed = 0;
             sliceLimit = budget;
             faultCode = 0;
 
-            while (executed < sliceLimit && (State->Status & 3) == 0)
+            while (executed < sliceLimit && (State->Status & 1) == 0)
             {
                 uint pc = State->PC;
                 uint word = *(uint*)(RAM.SPIMEMPtr + pc);
@@ -105,6 +151,26 @@ namespace PX86.N64Emulator
                     decoded.Flags2 = ElementLaneMasks[decoded.Element & 15];
                 }
 
+                // Capture this frame before advancing PC or executing the instruction.
+                if (sRec != null)
+                {
+                    sRec.Tick(1);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
+
                 // Resolve a branch only after its delay-slot instruction has run.
                 // A branch taken by this instruction is retained for the next one.
                 byte doJump = State->IsBranching;
@@ -115,7 +181,32 @@ namespace PX86.N64Emulator
                 if (doJump != 0)
                     State->PC = destination;
                 gpr[0] = 0;
-                executed++;
+
+                // Scalar loads/coprocessor moves need two intervening issue
+                // stages before a consumer; ALU results bypass these stages.
+                int stalls = (decoded.ScalarReadMask & State->ScalarStage0) != 0 ? 2 :
+                    (decoded.ScalarReadMask & State->ScalarStage1) != 0 ? 1 : 0;
+                if ((decoded.Flags & RSPAssembly.PipelineStore) != 0)
+                {
+                    if (stalls == 0 && (State->ScalarStage1 & 1) != 0)
+                        stalls = (State->ScalarStage0 & 1) != 0 ? 2 : 1;
+                    else if (stalls == 1 && (State->ScalarStage0 & 1) != 0)
+                        stalls = 2;
+                }
+                State->ScalarStage1 = stalls == 0 ? State->ScalarStage0 : 0;
+                State->ScalarStage0 = (decoded.Flags & RSPAssembly.DelayedScalarResult) != 0
+                    ? (1u << decoded.Rt) & ~1u : 0;
+                if ((decoded.Flags & RSPAssembly.PipelineLoad) != 0)
+                    State->ScalarStage0 |= 1;
+                executed += 1 + stalls;
+
+                // A taken branch inserts a pipeline bubble after its delay slot.
+                if (doJump != 0)
+                {
+                    State->ScalarStage1 = State->ScalarStage0;
+                    State->ScalarStage0 = 0;
+                    executed++;
+                }
             }
             return faultCode != 0 ? faultCode : executed;
         }

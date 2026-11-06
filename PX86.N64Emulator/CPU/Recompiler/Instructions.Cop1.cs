@@ -462,29 +462,21 @@ namespace PX86.N64Emulator
         {
             bool fr = (cpu.CPr[CPU.Status] & 0x04000000UL) != 0;
             int result;
-            uint bytes;
             switch (op)
             {
                 case OpIndexes.ASM_SWC1:
                     cpu.GPr[CPU.DATA].u64 = (uint)(fr ? cpu.FPU_REGISTERS[ft] : cpu.FPU_REGISTERS[ft & ~1] >> ((ft & 1) << 5));
                     result = cpu.bus.Write_CPU(cpu, address, CPU.DATA, 32);
-                    bytes = 4;
                     break;
                 case OpIndexes.ASM_SDC1:
                     cpu.GPr[CPU.DATA].u64 = cpu.FPU_REGISTERS[fr ? ft : ft & ~1];
                     result = cpu.bus.Write_CPU(cpu, address, CPU.DATA, 64);
-                    bytes = 8;
                     break;
                 default:
                     cpu.LastError = $"VR4300 recompiler: no slow store for op {op}.";
                     return CPU.HardwareUnavailable;
             }
-            if (result != 0)
-                return result;
-            if (cpu.tlb.Translate(address, true, out uint physical, out _, out byte type) == 0 &&
-                (type == Memory.TLB.BackingRAM || type == Memory.TLB.BackingSP))
-                InvalidatePhysicalWrite(physical, bytes);
-            return 0;
+            return result;
         }
     }
 }

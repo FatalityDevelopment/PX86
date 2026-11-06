@@ -166,15 +166,24 @@ namespace PX86.N64Emulator
             bool useHotRt = kind != 1 && previous != 0 && previous == rt;
             if (!useHotRs && !useHotRt)
                 LoadG(x, rs, X64Reg.RAX);
-            LoadG(x, !useHotRs && useHotRt ? rs : rt, X64Reg.RCX);
-            switch (kind)
+            int other = !useHotRs && useHotRt ? rs : rt;
+            if ((other & 31) == 0)
             {
-                case 0: x.Add32RegReg(X64Reg.RAX, X64Reg.RCX); break;
-                case 1: x.Sub32RegReg(X64Reg.RAX, X64Reg.RCX); break;
-                case 2: x.And32RegReg(X64Reg.RAX, X64Reg.RCX); break;
-                case 3: x.Or32RegReg(X64Reg.RAX, X64Reg.RCX); break;
-                case 4: x.Xor32RegReg(X64Reg.RAX, X64Reg.RCX); break;
-                default: x.Or32RegReg(X64Reg.RAX, X64Reg.RCX); x.Not32(X64Reg.RAX); break;
+                if (kind == 2) x.Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
+                else if (kind == 5) x.Not32(X64Reg.RAX);
+            }
+            else
+            {
+                int offset = GprOffset(other);
+                switch (kind)
+                {
+                    case 0: x.Add32(X64Reg.RAX, X64Reg.RBX, offset); break;
+                    case 1: x.Sub32(X64Reg.RAX, X64Reg.RBX, offset); break;
+                    case 2: x.And32(X64Reg.RAX, X64Reg.RBX, offset); break;
+                    case 3: x.Or32(X64Reg.RAX, X64Reg.RBX, offset); break;
+                    case 4: x.Xor32(X64Reg.RAX, X64Reg.RBX, offset); break;
+                    default: x.Or32(X64Reg.RAX, X64Reg.RBX, offset); x.Not32(X64Reg.RAX); break;
+                }
             }
             StoreG(x, rd, X64Reg.RAX);
             if (kind != 5 && p.AllowHotAluReuse)
@@ -183,7 +192,11 @@ namespace PX86.N64Emulator
 
         private static void EmitAluImm(X64Emitter x, X64RegPlan p, int rs, int rt, int imm, int kind)
         {
-            if ((rt & 31) == 0) return;
+            if ((rt & 31) == 0)
+            {
+                p.HotAluGpr = 0;
+                return;
+            }
             if (p.TryGetConstGpr(rs, out ulong known))
             {
                 uint value = kind switch
@@ -194,9 +207,13 @@ namespace PX86.N64Emulator
                     _ => (uint)known ^ (uint)imm
                 };
                 x.MovMem32Imm32(X64Reg.RBX, GprOffset(rt), unchecked((int)value));
+                p.HotAluGpr = 0;
                 return;
             }
-            LoadG(x, rs, X64Reg.RAX);
+            int previous = p.AllowHotAluReuse ? p.HotAluGpr : 0;
+            p.HotAluGpr = 0;
+            if (previous == 0 || previous != rs)
+                LoadG(x, rs, X64Reg.RAX);
             switch (kind)
             {
                 case 0: x.Add32Imm(X64Reg.RAX, imm); break;
@@ -205,14 +222,18 @@ namespace PX86.N64Emulator
                 default: x.Xor32Imm(X64Reg.RAX, imm); break;
             }
             StoreG(x, rt, X64Reg.RAX);
+            if (p.AllowHotAluReuse)
+                p.HotAluGpr = rt;
         }
 
         private static void EmitSetLess(X64Emitter x, int rs, int rt, int rd, byte setcc)
         {
             if ((rd & 31) == 0) return;
             LoadG(x, rs, X64Reg.RAX);
-            LoadG(x, rt, X64Reg.RCX);
-            x.Cmp32RegReg(X64Reg.RAX, X64Reg.RCX);
+            if ((rt & 31) == 0)
+                x.Cmp32Imm(X64Reg.RAX, 0);
+            else
+                x.Cmp32(X64Reg.RAX, X64Reg.RBX, GprOffset(rt));
             x.SetccReg8(setcc, X64Reg.RAX);
             x.Movzx32FromReg8(X64Reg.RAX, X64Reg.RAX);
             StoreG(x, rd, X64Reg.RAX);
@@ -309,8 +330,16 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void InvalidateDmem(uint offset, uint bytes)
         {
-            for (uint i = 0; i < bytes; i++)
-                JITx86_VR4300.InvalidateDmemWrite((offset + i) & 0xfff, 1);
+            // Invalidate contiguous code ranges in one call rather than walking
+            // each byte. The only split is the physical 4 KiB DMEM wrap.
+            uint start = offset & 0xfff;
+            while (bytes != 0)
+            {
+                uint count = Math.Min(bytes, 0x1000 - start);
+                JITx86_VR4300.InvalidatePhysicalWrite(CPU.SPPhysicalBase + start, count);
+                bytes -= count;
+                start = 0;
+            }
         }
 
         private static void EmitLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool signExtend)
@@ -423,58 +452,71 @@ namespace PX86.N64Emulator
             x.PatchRel32(done, x.Position);
         }
 
-        // LWL: bytes 0..(a & 3) of the aligned word into bits 31.., LWR: bytes (a & 3)..3,
-        // each into bits 24 - 8i (CPU/RSP/Instructions.cs).
+        // Big-endian LWL/LWR shift the selected word into the register's high
+        // or low bytes. The untouched bytes retain their previous register value.
         private static void EmitLoadPartial(X64Emitter x, X64RegPlan p, ref ICacheEntry op, bool left)
         {
             EmitAddress(x, p, op.Rs, op.Imm);
-            LoadG(x, op.Rt, X64Reg.RAX);
             x.MovReg32Reg32(X64Reg.R10, X64Reg.RCX);
-            x.And32Imm(X64Reg.R10, 3);              // a & 3
-            x.And32Imm(X64Reg.RCX, ~3);             // aligned
-            for (int i = 0; i < 4; i++)
+            x.And32Imm(X64Reg.R10, 3);
+            x.And32Imm(X64Reg.RCX, 0xffc);
+            x.Mov32BaseIndex(X64Reg.R8, X64Reg.R12, X64Reg.RCX);
+            LoadG(x, op.Rt, X64Reg.RAX);
+
+            x.MovReg32Reg32(X64Reg.RCX, X64Reg.R10);
+            if (!left) x.Xor32Imm(X64Reg.RCX, 3);
+            x.Shl32Imm(X64Reg.RCX, 3);
+            x.MovReg64Imm32(X64Reg.R9, -1);
+            if (left)
             {
-                // left: i <= a & 3; right: i >= a & 3.
-                x.Cmp32Imm(X64Reg.R10, i);
-                int skip = left ? x.JlRel32Placeholder() : x.JgRel32Placeholder();
-                EmitDmemByte(x, X64Reg.RCX, i, X64Reg.R8);
-                int shift = 24 - i * 8;
-                x.And32Imm(X64Reg.RAX, ~(0xff << shift));
-                if (shift != 0) x.Shl32Imm(X64Reg.R8, (byte)shift);
-                x.Or32RegReg(X64Reg.RAX, X64Reg.R8);
-                x.PatchRel32(skip, x.Position);
+                x.Shl32Cl(X64Reg.R8);
+                x.Shl32Cl(X64Reg.R9);
             }
-            StoreG(x, op.Rt, X64Reg.RAX);
+            else
+            {
+                x.Shr32Cl(X64Reg.R8);
+                x.Shr32Cl(X64Reg.R9);
+            }
+            x.Xor32RegReg(X64Reg.R8, X64Reg.RAX);
+            x.And32RegReg(X64Reg.R8, X64Reg.R9);
+            x.Xor32RegReg(X64Reg.R8, X64Reg.RAX);
+            StoreG(x, op.Rt, X64Reg.R8);
         }
 
+        // SWL/SWR write the corresponding high/low portion of the source
+        // register into one aligned DMEM word, preserving untouched bytes.
         private static void EmitStorePartial(X64Emitter x, X64RegPlan p, ref ICacheEntry op, bool left)
         {
             EmitAddress(x, p, op.Rs, op.Imm);
-            LoadG(x, op.Rt, X64Reg.R11);
+            x.And32Imm(X64Reg.RCX, ~3);
+            EmitDmemCodeCheck(x, 4);
+            // Reconstruct the address after the helper: volatile GPRs may be clobbered.
+            EmitAddress(x, p, op.Rs, op.Imm);
             x.MovReg32Reg32(X64Reg.R10, X64Reg.RCX);
             x.And32Imm(X64Reg.R10, 3);
-            x.And32Imm(X64Reg.RCX, ~3);
-            for (int i = 0; i < 4; i++)
+            x.And32Imm(X64Reg.RCX, 0xffc);
+            x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
+            x.Mov32BaseIndex(X64Reg.R8, X64Reg.R12, X64Reg.RCX);
+            LoadG(x, op.Rt, X64Reg.RAX);
+
+            x.MovReg32Reg32(X64Reg.RCX, X64Reg.R10);
+            if (!left) x.Xor32Imm(X64Reg.RCX, 3);
+            x.Shl32Imm(X64Reg.RCX, 3);
+            x.MovReg64Imm32(X64Reg.R9, -1);
+            if (left)
             {
-                x.Cmp32Imm(X64Reg.R10, i);
-                int skip = left ? x.JlRel32Placeholder() : x.JgRel32Placeholder();
-                // The check may call out: R10 (the lane) and R11 (the value) are volatile.
-                x.Push(X64Reg.RCX);
-                x.Push(X64Reg.R10);
-                x.Push(X64Reg.R11);
-                x.Push(X64Reg.R11);
-                if (i != 0) x.Add32Imm(X64Reg.RCX, i);
-                EmitDmemCodeCheck(x, 1);
-                x.Pop(X64Reg.R11);
-                x.Pop(X64Reg.R11);
-                x.Pop(X64Reg.R10);
-                x.Pop(X64Reg.RCX);
-                x.MovReg32Reg32(X64Reg.R9, X64Reg.R11);
-                int shift = 24 - i * 8;
-                if (shift != 0) x.Shr32Imm(X64Reg.R9, (byte)shift);
-                EmitDmemStoreByte(x, X64Reg.RCX, i, X64Reg.R9);
-                x.PatchRel32(skip, x.Position);
+                x.Shr32Cl(X64Reg.RAX);
+                x.Shr32Cl(X64Reg.R9);
             }
+            else
+            {
+                x.Shl32Cl(X64Reg.RAX);
+                x.Shl32Cl(X64Reg.R9);
+            }
+            x.Xor32RegReg(X64Reg.RAX, X64Reg.R8);
+            x.And32RegReg(X64Reg.RAX, X64Reg.R9);
+            x.Xor32RegReg(X64Reg.R8, X64Reg.RAX);
+            x.MovMem32BaseIndex(X64Reg.R12, X64Reg.R11, X64Reg.R8);
         }
 
         // ------------------------------------------------------------------

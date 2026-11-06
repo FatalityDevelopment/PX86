@@ -1,11 +1,61 @@
 namespace PX86.N64Emulator.HWController
 {
-    public sealed partial class MI
+    public sealed unsafe partial class MI
     {
         public const uint SP = 1, SI = 2, AI = 4, VI = 8, PI = 16, DP = 32;
         public uint Mode;
-        public uint Pending;
-        public uint Mask;
+        private uint pending;
+        private uint mask;
+        private ulong* cpuCause;
+        private ulong* cpuDeadline;
+
+        public uint Pending
+        {
+            get => pending;
+            set
+            {
+                pending = value & 0x3fu;
+                SynchronizeInterrupt();
+            }
+        }
+
+        public uint Mask
+        {
+            get => mask;
+            set
+            {
+                mask = value & 0x3fu;
+                SynchronizeInterrupt();
+            }
+        }
+
+        public void Link(CPU cpu)
+        {
+            cpuCause = cpu.CPr + CPU.Cause;
+            cpuDeadline = &cpu.runState->Deadline;
+            SynchronizeInterrupt();
+        }
+
+        public void SynchronizeCPUInterrupt() => SynchronizeInterrupt();
+
+        public void Unlink()
+        {
+            cpuCause = null;
+            cpuDeadline = null;
+        }
+
+        // MI drives the VR4300's external interrupt line as hardware registers
+        // change, including writes made by the CPU inside a native JIT slice.
+        private void SynchronizeInterrupt()
+        {
+            if (cpuCause == null)
+                return;
+
+            bool asserted = (pending & mask) != 0;
+            *cpuCause = (*cpuCause & ~0x400UL) | (asserted ? 0x400UL : 0UL);
+            if (asserted)
+                *cpuDeadline = 0;
+        }
 
         public void Reset()
         {

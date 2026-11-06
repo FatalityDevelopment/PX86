@@ -4,8 +4,9 @@ namespace PX86.NESEmulator.CPU
 {
     public sealed unsafe partial class CPU
     {
+        public bool startRec;
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return -2;
@@ -82,6 +83,25 @@ namespace PX86.NESEmulator.CPU
 
             ushort sequentialPC = runState->Address;
             runState->GlobalIndex = (instructionIndex + (uint)width) & 0xffff;
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, instructionIndex, raw, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, instructionIndex, raw, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             int result = ExecTable[instruction->Index](this, ref *instruction);
             if (runState->Address != sequentialPC)
                 runState->GlobalIndex = runState->Address;
@@ -96,7 +116,7 @@ namespace PX86.NESEmulator.CPU
             return 0;
         }
 
-        public int RunX(int maxInstructions)
+        public int RunX(int maxInstructions, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             runState->GlobalIndex = runState->Address;
             for (int i = 0; i < maxInstructions; i++)
@@ -171,6 +191,25 @@ namespace PX86.NESEmulator.CPU
 
                 ushort sequentialPC = runState->Address;
                 runState->GlobalIndex = (instructionIndex + (uint)width) & 0xffff;
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, instructionIndex, raw, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, instructionIndex, raw, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 int result = ExecTable[instruction->Index](this, ref *instruction);
                 if (runState->Address != sequentialPC)
                     runState->GlobalIndex = runState->Address;

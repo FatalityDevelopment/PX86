@@ -7,14 +7,10 @@ namespace PX86.N64Emulator.HWController
     public sealed unsafe partial class SI
     {
         private const int TransferBytes = 64;
-        private const int TransferClockPeriod = 64;
         private readonly MI mi;
         private readonly PIF pif;
         public uint DramAddress;
         public uint Status;
-        private long cyclesRemaining;
-        private bool toPif;
-        public bool Running => cyclesRemaining > 0;
         public string ErrorMessage = string.Empty;
 
         public SI(MI interrupts, PIF firmware)
@@ -25,10 +21,8 @@ namespace PX86.N64Emulator.HWController
 
         public void Reset()
         {
-            
             DramAddress = 0;
             Status = 0;
-            cyclesRemaining = 0;
             ErrorMessage = string.Empty;
             mi.Pending &= ~MI.SI;
         }
@@ -67,16 +61,8 @@ namespace PX86.N64Emulator.HWController
 
         private void Begin(bool writeToPif)
         {
-            if (cyclesRemaining != 0)
-            {
-                Status |= 0x8;
-                return;
-            }
-            toPif = writeToPif;
-            cyclesRemaining = TransferClockPeriod;
             Status |= 1;
+            Transfer(writeToPif);
         }
-
-
     }
 }

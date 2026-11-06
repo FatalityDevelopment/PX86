@@ -1,36 +1,42 @@
 namespace PX86.GBAEmulator.Memory
 {
-    // Physical GBA memory backing. The Bus owns address decoding and mirroring;
-    // these arrays hold each physical region only once.
     public static class RAM
     {
-        // ARM7TDMI BIOS: 16 KiB at 0x00000000-0x00003FFF.
-        // BIOS reads outside the BIOS execution region use the latched bus value.
+        //========================================================================================================== BOOT ROM
+        // CPU       : 0x00000000 - 0x00003FFF (16 KiB ARM7TDMI BIOS)
+        // Access is restricted while executing outside BIOS; Bus emulates the BIOS latch.
         public static readonly byte[] BIOS = new byte[0x4000];
 
-        // External Work RAM: 256 KiB at 0x02000000-0x0203FFFF.
-        // Mirrored through the 0x02xxxxxx address region.
+        //---------------------------------------------------------------------------------------------------------- EXTERNAL WORK RAM
+        // CPU       : 0x02000000 - 0x0203FFFF (256 KiB)
+        // Mirror    : remainder of the 0x02xxxxxx region, decoded by Bus.
         public static readonly byte[] EWRAM = new byte[0x40000];
 
-        // Internal Work RAM: 32 KiB at 0x03000000-0x03007FFF.
-        // Mirrored through the 0x03xxxxxx address region.
+        //---------------------------------------------------------------------------------------------------------- INTERNAL WORK RAM
+        // CPU       : 0x03000000 - 0x03007FFF (32 KiB)
+        // Mirror    : remainder of the 0x03xxxxxx region, decoded by Bus.
         public static readonly byte[] IWRAM = new byte[0x8000];
 
-        // Background/OBJ palette RAM: 1 KiB at 0x05000000-0x050003FF.
-        // Stores palette entries; pixel compositing remains on the Vulkan GPU.
+        //---------------------------------------------------------------------------------------------------------- PALETTE RAM
+        // CPU       : 0x05000000 - 0x050003FF (1 KiB BG and OBJ colors)
+        // Mirror    : within the 0x05xxxxxx region through Bus.
         public static readonly byte[] Palette = new byte[0x400];
 
-        // Video RAM: 96 KiB at 0x06000000-0x06017FFF.
-        // The Bus maps the GBA's special 96 KiB VRAM mirror behavior.
-        // The renderer uploads VRAM state; it does not draw pixels on the CPU.
+        //---------------------------------------------------------------------------------------------------------- VIDEO RAM
+        // CPU       : 0x06000000 - 0x06017FFF (96 KiB physical VRAM)
+        // Mirror    : 0x06018000 - 0x0601FFFF aliases the upper 32 KiB.
+        // Mirror    : further 128 KiB windows in the 0x06xxxxxx region.
+        // Bus owns the VRAM mirroring; rendering remains on Vulkan.
         public static readonly byte[] VRAM = new byte[0x18000];
 
-        // Object Attribute Memory: 1 KiB at 0x07000000-0x070003FF.
-        // Contains sprite attributes and affine parameters.
+        //---------------------------------------------------------------------------------------------------------- OBJECT ATTRIBUTE MEMORY
+        // CPU       : 0x07000000 - 0x070003FF (1 KiB sprite/affine OAM)
+        // Mirror    : within the 0x07xxxxxx region through Bus.
         public static readonly byte[] OAM = new byte[0x400];
 
-        // Emulator-only ARM7TDMI register storage: 512 bytes, not GBA-mapped RAM.
-        // The CPU pins this array for registers, banked registers, and CPSR/SPSR.
+        //---------------------------------------------------------------------------------------------------------- CPU REGISTERS
+        // Host-only ARM7TDMI register bank, including banked modes and CPSR/SPSR.
+        // Not mapped into any GBA bus address range.
         public static readonly byte[] CPU_REGISTERS = new byte[0x200];
     }
 }

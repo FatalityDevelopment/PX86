@@ -46,6 +46,14 @@ namespace PX86.GBEmulator.Memory
             serialClock = reader.ReadInt32();
             serialBits = reader.ReadInt32();
             serialOutgoing = reader.ReadByte();
+            if (Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+            {
+                if (serialAwaitReply) Link.CancelGB(serialRequestId);
+                if (serialRequestPending) Link.ReplyGB(0xFF, serialPendingRequestId);
+            }
+            serialAwaitReply = serialExternalPending = serialExternalFast = false;
+            serialRequestPending = false;
+            serialExternalRemaining = 0;
             reader.BaseStream.ReadExactly(Registers);
             reader.BaseStream.ReadExactly(ram.CPU_REGISTERS);
             reader.BaseStream.ReadExactly(ram.WRAM);

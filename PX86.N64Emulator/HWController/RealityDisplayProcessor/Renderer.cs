@@ -1,4 +1,4 @@
-﻿using Vortice.Vulkan;
+using Vortice.Vulkan;
 using static Vortice.Vulkan.Vulkan;
 
 namespace PX86.N64Emulator.HWController
@@ -37,10 +37,29 @@ namespace PX86.N64Emulator.HWController
         private VkCommandBuffer command;
         private VkFence frameFence;
         private VkSemaphore acquireSemaphore;
-        // Operations accumulate across DPC_END writes; past this many they go to
-        // the GPU without waiting, so it works alongside the CPUs.
-        // Fewer partial uploads and Vulkan submissions during long command lists.
-        // Full-sync and buffer-full events still submit immediately.
+        // GPU timestamps measure actual RDP execution, separately from CPU fence waits.
+        // Each existing fenced slot owns four ordered GPU timestamps; no new waits or polling.
+        // Query 0 = batch start; 1 = uploads complete; 2 = draw/load passes complete;
+        // 3 = GPU-local writeback complete. The timestamps are collected after the
+        // existing slot/full-sync fences; profiling does not schedule guest events.
+        private const uint RdpGpuBatchTimestamps = 4;
+        // Low-frequency dispatch samples identify whether load, enhanced,
+        // native, or fill work dominates the existing draw/load GPU timer.
+        // These timestamps are recorded only every 32nd measured RDP batch.
+        // A batch exceeding the bounded query capacity is not reported.
+        private const int RdpGpuProfileMaxDispatches = 128;
+        private const uint RdpGpuTimestampsPerSlot = RdpGpuBatchTimestamps + RdpGpuProfileMaxDispatches * 2u;
+        private const byte ProfileLoad = 1, ProfileEnhanced = 2, ProfileNative = 3, ProfileFill = 4;
+        private readonly byte[] rdpGpuProfileKinds = new byte[CommandSlots * RdpGpuProfileMaxDispatches];
+        private readonly int[] rdpGpuProfileCounts = new int[CommandSlots];
+        private int rdpGpuProfileCounter;
+        private VkQueryPool rdpGpuQueries;
+        private double rdpGpuNsPerTick;
+        private ulong rdpGpuTimestampMask;
+        private readonly bool[] rdpGpuTimed = new bool[CommandSlots];
+        private int lastSubmittedSlot = -1;
+        // Reserve a little space so a long display list can be decoded in
+        // batches without submitting or fence-waiting on every DPC_END write.
         private const int SubmitThreshold = DPC.MaximumOperations - 512;
         private VkSwapchainKHR swapchain;
         private VkImage[] images = [];
@@ -175,6 +194,7 @@ namespace PX86.N64Emulator.HWController
                      CreateRDPBuffers() == 0 && CreateOutputImage() == 0 && CreateEnhancedImage() == 0 && CreateVIPipeline() == 0 && InitializeUpscaling() == 0)
             {
                 initialized = true;
+                InitializeRdpGpuTimestamps();
                 return 0;
             }
 
@@ -226,15 +246,12 @@ namespace PX86.N64Emulator.HWController
             Interlocked.Increment(ref surfaceRevision);
         }
 
-        // Decodes submitted RDP commands. Operations are not executed at each
-        // DPC_END: they accumulate and go to the GPU in one recording. The CPU
-        // observes RDP results after DP's full-sync interrupt, which is raised
-        // once the GPU has finished everything before the full sync; VI
-        // scanout runs on the same queue after every operation submitted
-        // before it.
-        public int ExecuteRDP()
+        // Decode each available DPC DMA range in order. Submit accumulated
+        // drawing operations at full-sync, the capacity threshold, or VI
+        // presentation; DPC_END alone does not imply an RDP completion.
+        public int ExecuteRDP(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
-            if (!active || (dpc.Status & 2u) != 0 || dpc.Current >= dpc.End)
+            if (!active || !dpc.SubmissionPending)
                 return 0;
 
             bool fullSync = false;
@@ -242,7 +259,11 @@ namespace PX86.N64Emulator.HWController
             while (true)
             {
                 int decoded = dpc.OperationCount;
-                int prepared = dpc.Prepare(out uint completedAddress, out bool sync);
+                bool metrics = SystemMetrics.Enabled;
+                long decodeStart = metrics ? FastClock.Now() : 0;
+                int prepared = dpc.Prepare(out uint completedAddress, out bool sync, sRec, sRecLoopMode, sRecAllowInts);
+                if (metrics)
+                    SystemMetrics.Update(ref SystemMetrics.RdpDecode, -1, FastClock.Now() - decodeStart);
                 if (prepared < 0)
                 {
                     ErrorContext = dpc.Error;
@@ -260,23 +281,33 @@ namespace PX86.N64Emulator.HWController
                 }
                 dpc.Complete(completedAddress);
                 fullSync |= sync;
-                if (prepared == 0)
+                if (sync)
                     break;
-                if (SubmitRDP(false) < 0)
+                if (prepared == 0)
+                {
+                    if (!dpc.SubmissionPending)
+                        break;
+                    continue;
+                }
+                // A batch can write guest RDRAM and read guest texture data.
+                // The CPU/RSP must not run while its Vulkan work is still using
+                // that same memory, including the GPU-local RDRAM writeback.
+                if (SubmitRDP(true) < 0)
                     return -2;
             }
 
-            // A full sync completes before DP raises: the RDP finishes its work in the
-            // emulated time the game expects (no GPU queue latency becomes RDP time,
-            // which made games miss VI deadlines and drop frames). Batches submitted
-            // earlier in the frame have overlapped the CPUs.
+            // DPC_END is a DMA pointer update, not a mandatory GPU completion.
+            // Preserve the renderer's batching: the guest-visible completion
+            // point is SyncFull; overflow also requires a finished GPU batch
+            // before its operation slot can be reused. Present flushes any
+            // remaining operations on the existing VI path.
             if (fullSync)
             {
                 if (SubmitRDP(true) < 0)
                     return -2;
                 mi.Pending |= MI.DP;
             }
-            else if (dpc.OperationCount >= SubmitThreshold && SubmitRDP(false) < 0)
+            else if (dpc.OperationCount >= SubmitThreshold && SubmitRDP(true) < 0)
                 return -2;
             return 0;
         }
@@ -295,13 +326,100 @@ namespace PX86.N64Emulator.HWController
             }
             if (!wait || lastFence == VkFence.Null)
                 return 0;
+            bool measureFence = SystemMetrics.Enabled;
+            long fenceStart = measureFence ? FastClock.Now() : 0;
             VkResult result = api.vkWaitForFences(lastFence, true, ulong.MaxValue);
+            if (measureFence)
+                SystemMetrics.Update(ref SystemMetrics.RdpFence, -1, FastClock.Now() - fenceStart);
             if (result != VkResult.Success)
             {
                 ErrorContext = $"N64 RDP GPU execution failed: {result}.";
                 return -2;
             }
+            if (lastSubmittedSlot >= 0)
+                HarvestRdpGpuTimestamp(lastSubmittedSlot);
             return 0;
+        }
+
+        private void InitializeRdpGpuTimestamps()
+        {
+            instanceApi.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, out uint familyCount);
+            var families = new VkQueueFamilyProperties[familyCount];
+            instanceApi.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, families);
+            uint validBits = queueFamily < familyCount ? families[queueFamily].timestampValidBits : 0u;
+            float period = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice).limits.timestampPeriod;
+            if (validBits == 0u || period <= 0f)
+                return;
+            var queryInfo = new VkQueryPoolCreateInfo
+            {
+                queryType = VkQueryType.Timestamp,
+                queryCount = RdpGpuTimestampsPerSlot * CommandSlots
+            };
+            if (api.vkCreateQueryPool(in queryInfo, out rdpGpuQueries) != VkResult.Success)
+                return;
+            rdpGpuNsPerTick = period;
+            rdpGpuTimestampMask = validBits >= 64u ? ulong.MaxValue : (1ul << (int)validBits) - 1ul;
+            SystemMetrics.RdpGpuTimestampAvailable = true;
+        }
+
+        private void HarvestRdpGpuTimestamp(int completedSlot)
+        {
+            if (!rdpGpuTimed[completedSlot] || rdpGpuQueries == VkQueryPool.Null)
+                return;
+            rdpGpuTimed[completedSlot] = false;
+            ulong* timestamps = stackalloc ulong[(int)RdpGpuBatchTimestamps];
+            VkResult result = api.vkGetQueryPoolResults(rdpGpuQueries,
+                (uint)completedSlot * RdpGpuTimestampsPerSlot, RdpGpuBatchTimestamps,
+                (nuint)(RdpGpuBatchTimestamps * sizeof(ulong)), timestamps, sizeof(ulong), VkQueryResultFlags.Bit64);
+            if (result != VkResult.Success)
+                return;
+            // Query values may wrap on adapters with fewer than 64 valid bits.
+            // Reject implausible batch durations rather than poisoning a metrics window.
+            double nsPerTick = rdpGpuNsPerTick;
+            ulong upload = (timestamps[1] - timestamps[0]) & rdpGpuTimestampMask;
+            ulong draw = (timestamps[2] - timestamps[1]) & rdpGpuTimestampMask;
+            ulong writeback = (timestamps[3] - timestamps[2]) & rdpGpuTimestampMask;
+            double uploadNs = upload * nsPerTick;
+            double drawNs = draw * nsPerTick;
+            double writebackNs = writeback * nsPerTick;
+            double totalNs = uploadNs + drawNs + writebackNs;
+            if (totalNs <= 0 || totalNs > 1_000_000_000.0)
+                return;
+            double toTicks = FastClock.Frequency / 1_000_000_000.0;
+            SystemMetrics.Update(ref SystemMetrics.RdpGpuExecution, -1, (long)(totalNs * toTicks));
+            SystemMetrics.Update(ref SystemMetrics.RdpGpuUpload, -1, (long)(uploadNs * toTicks));
+            SystemMetrics.Update(ref SystemMetrics.RdpGpuDraw, -1, (long)(drawNs * toTicks));
+            SystemMetrics.Update(ref SystemMetrics.RdpGpuWriteback, -1, (long)(writebackNs * toTicks));
+
+            int sampleCount = rdpGpuProfileCounts[completedSlot];
+            rdpGpuProfileCounts[completedSlot] = 0;
+            if (sampleCount == 0)
+                return;
+            ulong* samples = stackalloc ulong[RdpGpuProfileMaxDispatches * 2];
+            uint sampleQueries = (uint)(sampleCount * 2);
+            result = api.vkGetQueryPoolResults(rdpGpuQueries,
+                (uint)completedSlot * RdpGpuTimestampsPerSlot + RdpGpuBatchTimestamps,
+                sampleQueries, (nuint)(sampleQueries * sizeof(ulong)), samples,
+                sizeof(ulong), VkQueryResultFlags.Bit64);
+            if (result != VkResult.Success)
+                return;
+            for (int i = 0; i < sampleCount; i++)
+            {
+                ulong ticks = (samples[i * 2 + 1] - samples[i * 2]) & rdpGpuTimestampMask;
+                double ns = ticks * nsPerTick;
+                if (ns <= 0.0 || ns > 1_000_000_000.0)
+                    continue;
+                long elapsed = (long)(ns * toTicks);
+                switch (rdpGpuProfileKinds[completedSlot * RdpGpuProfileMaxDispatches + i])
+                {
+                    case ProfileLoad: SystemMetrics.Update(ref SystemMetrics.RdpGpuLoadSample, -1, elapsed); break;
+                    case ProfileEnhanced: SystemMetrics.Update(ref SystemMetrics.RdpGpuEnhancedSample, -1, elapsed); break;
+                    case ProfileNative: SystemMetrics.Update(ref SystemMetrics.RdpGpuNativeSample, -1, elapsed); break;
+                    case ProfileFill: SystemMetrics.Update(ref SystemMetrics.RdpGpuFillSample, -1, elapsed); break;
+                }
+                SystemMetrics.RdpGpuSampledDispatches++;
+            }
+            SystemMetrics.RdpGpuSampledBatches++;
         }
 
         private void SelectSlot(int index)
@@ -328,6 +446,8 @@ namespace PX86.N64Emulator.HWController
         // slot's previous submission before DPC decodes into its staging.
         private int SubmitCommands(VkSemaphoreSubmitInfo* wait, VkSemaphoreSubmitInfo* signal)
         {
+            bool measureSubmit = SystemMetrics.Enabled;
+            long submitStart = measureSubmit ? FastClock.Now() : 0;
             VkResult result = api.vkEndCommandBuffer(command);
             if (result == VkResult.Success)
                 result = api.vkResetFences(frameFence);
@@ -347,21 +467,29 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 Vulkan submission failed: {result}.";
                 return -2;
             }
+            if (measureSubmit)
+                SystemMetrics.Update(ref SystemMetrics.RdpSubmit, -1, FastClock.Now() - submitStart);
             lastFence = frameFence;
+            lastSubmittedSlot = slot;
             submittedSlots[slot] = true;
             SelectSlot((slot + 1) % CommandSlots);
             if (submittedSlots[slot])
             {
+                bool measureSlot = SystemMetrics.Enabled;
+                long slotStart = measureSlot ? FastClock.Now() : 0;
                 result = api.vkWaitForFences(frameFence, true, ulong.MaxValue);
+                if (measureSlot)
+                    SystemMetrics.Update(ref SystemMetrics.RdpSlot, -1, FastClock.Now() - slotStart);
                 if (result != VkResult.Success)
                 {
                     ErrorContext = $"N64 Vulkan command slot wait failed: {result}.";
                     return -2;
                 }
                 submittedSlots[slot] = false;
+                HarvestRdpGpuTimestamp(slot);
             }
 
-            dpc.Operations = (DPC.DrawOperation*)(stagingMapped + OperationBytes * (ulong)slot);
+            dpc.Operations = (DPC.DrawOperation*)(stagingMapped + SlotBytes * (ulong)slot);
             dpc.OperationCount = 0;
             return 0;
         }
@@ -408,6 +536,9 @@ namespace PX86.N64Emulator.HWController
 
             if (BeginCommands() < 0)
                 return -2;
+            // Presentation also flushes pending RDP operations. Unlike a VI-only
+            // scanout, those operations can overwrite guest CPU-visible RDRAM.
+            bool containsRdp = dpc.OperationCount != 0;
             RecordRDP();
             RecordVI();
             RecordPresentation(imageIndex);
@@ -435,6 +566,11 @@ namespace PX86.N64Emulator.HWController
             }
             if (result is VkResult.Success or VkResult.SuboptimalKHR)
                 PresentedFrames++;
+            // Once the GPU-local RDRAM writeback is queued, do not allow the
+            // next CPU/RSP slice to overwrite memory until that writeback has
+            // completed. VI-only presentations need no RDRAM write barrier.
+            if (containsRdp && SubmitRDP(true) < 0)
+                return -2;
             return 0;
         }
 

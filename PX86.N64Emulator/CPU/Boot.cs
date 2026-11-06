@@ -14,6 +14,14 @@ namespace PX86.N64Emulator
             Reset();
             ulong checksum = 0;
             uint* rom = (uint*)bus.ROMPtr;
+
+            // IPL1 configures the cartridge bus from the first ROM word before
+            // copying IPL3. Preserve that setup when entering IPL3 directly.
+            bus.pi.Registers[5] = rom[0] & 0xff;
+            bus.pi.Registers[6] = (rom[0] >> 8) & 0xff;
+            bus.pi.Registers[7] = (rom[0] >> 16) & 0xf;
+            bus.pi.Registers[8] = (rom[0] >> 20) & 3;
+
             for (int i = 0x40 / 4; i < 0x1000 / 4; i++)
                 checksum += rom[i];
 
@@ -24,6 +32,13 @@ namespace PX86.N64Emulator
                 0x000000D6D5BE5580UL => 0x85, // CIC 6106
                 _ => 0x3F                     // CIC 6101/6102, standard handoff
             };
+
+            // IPL2 places the cartridge CIC seed in PIF RAM before entering IPL3.
+            // PIF RAM uses guest byte order even though its backing is native words.
+            bus.pif.WriteRAM(0x24, 0);
+            bus.pif.WriteRAM(0x25, 0);
+            bus.pif.WriteRAM(0x26, seed);
+            bus.pif.WriteRAM(0x27, 0x3f);
 
             // The cartridge loader stores big-endian ROM words in native
             // uint order, matching the SP DMEM instruction backing.
@@ -56,7 +71,7 @@ namespace PX86.N64Emulator
             CPr[Random] = 31;
             CPr[Status] = 0x34000000;
             CPr[PRId] = 0x00000b00;
-            CPr[Config] = 0x0006e463;
+            CPr[Config] = 0x7006e463;
             runState->GlobalIndex = 0xffffffffa4000040UL >> 2;
             runState->BranchPending = 0;
             runState->Linked = 0;

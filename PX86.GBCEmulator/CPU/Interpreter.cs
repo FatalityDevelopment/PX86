@@ -4,8 +4,9 @@ namespace PX86.GBCEmulator.CPU
 {
     public sealed unsafe partial class CPU
     {
+        public bool startRec;
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return -2;
@@ -132,6 +133,25 @@ namespace PX86.GBCEmulator.CPU
             }
             ushort sequentialPosition = runState->Address;
             runState->GlobalIndex = (instructionIndex + (ushort)(sequentialPosition - instructionAddress)) & 0xffff;
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, instructionAddress, bits, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, instructionAddress, bits, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             ExecTable[cached->Index](this, ref *cached);
             if (runState->Address != sequentialPosition)
                 runState->GlobalIndex = runState->Address;
@@ -141,7 +161,7 @@ namespace PX86.GBCEmulator.CPU
             return 0;
         }
 
-        public long RunX(long cycles)
+        public long RunX(long cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             long start = bus.Cycles;
             runState->GlobalIndex = runState->Address;
@@ -267,6 +287,25 @@ namespace PX86.GBCEmulator.CPU
                 }
                 ushort sequentialPosition = runState->Address;
                 runState->GlobalIndex = (instructionIndex + (ushort)(sequentialPosition - instructionAddress)) & 0xffff;
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, instructionAddress, bits, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, instructionAddress, bits, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 ExecTable[cached->Index](this, ref *cached);
                 if (runState->Address != sequentialPosition)
                     runState->GlobalIndex = runState->Address;

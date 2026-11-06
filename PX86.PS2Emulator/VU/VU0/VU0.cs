@@ -124,7 +124,9 @@ namespace PX86.PS2Emulator.VU.VU0
             return !Running || (stopOnMBit && v0registers->mBitBreak != 0);
         }
 
-        public unsafe uint Run(uint cycles)
+        public bool startRec;
+
+        public unsafe uint Run(uint cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (cycles == 0)
                 return 0;
@@ -250,6 +252,26 @@ namespace PX86.PS2Emulator.VU.VU0
                     AdvancePipeline(1);
                     ran++;
                     continue;
+                }
+
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, pos << 2, lower, upper);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, pos << 2, lower, upper);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
                 }
 
                 v0registers->position = pos + 2;

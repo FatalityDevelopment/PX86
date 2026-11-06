@@ -45,7 +45,12 @@ namespace PX86.N64Emulator
                 int index = op.Index;
                 // The interpreter tests for an interrupt before every instruction.
                 X86BlockEmitter.EmitInstructionCheck(x, p, p.CurrentIndex);
-                if (op.Width != 4 || (p.EmittingDelaySlot && IsControlFlow(index)))
+                if (op.Width != 4)
+                {
+                    X86BlockEmitter.EmitExceptionExitBlock(x, p, p.CurrentIndex, CPU.InstructionModeViolation);
+                    return true;
+                }
+                if (p.EmittingDelaySlot && IsControlFlow(index))
                 {
                     X86BlockEmitter.EmitExceptionExitBlock(x, p, p.CurrentIndex, CPU.UnknownInstruction);
                     return true;

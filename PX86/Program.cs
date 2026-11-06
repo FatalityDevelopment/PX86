@@ -159,7 +159,8 @@ internal static class Program
                 gs = new GraphicsSystem(window);
                 window.OnCloseRequested = () => CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
                 RegisterSupportedConsoles(gs, ui, selectedConsole);
-                GameConsole.Initialize();
+                ui?.CompleteConsoleRegistration();
+                GameConsole.Initialize(selectedConsole);
                 if (selectedConsole.HasValue)
                 {
                     GameConsole.SwitchConsoles(selectedConsole.Value);
@@ -210,6 +211,20 @@ internal static class Program
                     continue;
                 }
                 bool succeeded = true;
+                // Carousel selection and Settings do not allocate console hardware.
+                // Media/launch commands initialize a skipped backend just once.
+                if (command is "insert_game" or "eject_game" or "fast_boot" or "full_boot" or
+                    "play_rom" or "quick_play" or "launch_file" or "boot_file" or "boot_bios" or
+                    "resume" or "restart")
+                {
+                    if (!GameConsole.EnsureInitialized(GameConsole.ActiveType))
+                    {
+                        succeeded = false;
+                        if (command is "insert_game" or "eject_game") CrossThreadCMD.Ack(false);
+                        if (noUI) return 1;
+                        continue;
+                    }
+                }
 
                 switch (command)
                 {
@@ -364,6 +379,7 @@ internal static class Program
                         ui?.StartTracking();
                         int result = console.Start();
                         ui?.StopTracking();
+                        if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
                         GameConsole.Audio.Stop();
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (result != 0)
@@ -384,6 +400,7 @@ internal static class Program
                         ui?.StartTracking();
                         int restartResult = console.Restart();
                         ui?.StopTracking();
+                        if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
                         GameConsole.Audio.Stop();
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (restartResult != 0)
@@ -411,6 +428,7 @@ internal static class Program
                     case "stop":
                         if (noUI) Interlocked.Exchange(ref exitRequested, 1);
                         EjectTemporaryDisc(console, ui, mountedDiscs);
+                        gs.HideDebugger();
                         discord?.StopGamePresence();
                         console.SidePanel.Hide();
                         ui?.Show("MainMenu");
@@ -518,6 +536,7 @@ internal static class Program
         ui?.StartTracking(file);
         int result = fastMode.HasValue ? console.FastStart(file, fastMode.Value) : console.Start();
         ui?.StopTracking();
+        if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
         GameConsole.Audio.Stop();
         console.SidePanel.SetButtonState("Playback", 0);
 
@@ -545,10 +564,10 @@ internal static class Program
             RegisterConsoleProject("PX86.NESEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.SNES)
             RegisterConsoleProject("PX86.SNESEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.PS2)
-            RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.N64)
             RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.PS2)
+            RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
     }
 
     private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface? ui)

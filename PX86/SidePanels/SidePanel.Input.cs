@@ -198,7 +198,8 @@ namespace PX86
                 Dock(true);
             }
 
-            bool inside = stateDialogOpen || IsPointerInsideToolbar() ||
+            UpdateLinkPopup();
+            bool inside = linkVisible || stateDialogOpen || IsPointerInsideToolbar() ||
                 (volumeVisible && (volumeDragging || IsCursorOverVolume()));
             // If capture is lost or the mouse button is no longer held, stop a
             // stranded drag. The popup must never remain pinned on the screen.

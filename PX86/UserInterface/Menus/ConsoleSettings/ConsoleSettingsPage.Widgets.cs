@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, ActionButtons }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons }
 
         private sealed class Row
         {
@@ -24,6 +24,7 @@ namespace PX86.Menus.ConsoleSettings
             public string RightAuxKey = string.Empty;
             public string Hint = string.Empty;
             public string[] Options = [];
+            public string[] DisabledOptions = [];
             public string[] GroupHeaders = [];
             public Func<string[]>? OptionsProvider;
             public (string Label, string Key)[] Bindings = [];
@@ -99,10 +100,10 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Toggle, Key = key, Label = label, EnabledWhen = enabled, VisibleWhen = visible, Hint = hint });
         }
 
-        protected void Choice(string key, string label, string initial, string[] options, Func<bool>? enabled = null, Func<bool>? visible = null)
+        protected void Choice(string key, string label, string initial, string[] options, Func<bool>? enabled = null, Func<bool>? visible = null, string[]? disabledOptions = null)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.Choice, Key = key, Label = label, Options = options, Height = StackChoices(options) ? 58 : 33, EnabledWhen = enabled, VisibleWhen = visible });
+            AddRow(new Row { Type = Kind.Choice, Key = key, Label = label, Options = options, DisabledOptions = disabledOptions ?? [], Height = StackChoices(options) ? 58 : 33, EnabledWhen = enabled, VisibleWhen = visible });
         }
 
         // Collapsed selector. Section headers are display-only; no value is written for them.
@@ -165,6 +166,24 @@ namespace PX86.Menus.ConsoleSettings
         {
             AddRow(new Row { Type = Kind.EntryList, Label = firstColumn, Hint = secondColumn,
                 ListItems = items, SelectedIndex = selectedIndex, SelectItem = selectItem });
+        }
+
+        // Native PX86-rendered checked list; the keys are stable console IDs.
+        protected void CheckList(string label, (string Label, string Key)[] items)
+        {
+            foreach (var (_, key) in items) Register(key, "1");
+            AddRow(new Row { Type = Kind.CheckList, Label = label, Bindings = items,
+                Height = 33 + items.Length * 28 });
+        }
+
+        protected void SetCheckList(string label, (string Label, string Key)[] items)
+        {
+            Row? row = rows.Find(item => item.Type == Kind.CheckList && item.Label == label);
+            if (row == null) return;
+            foreach (var (_, key) in items) Register(key, "1");
+            row.Bindings = items;
+            row.Height = 33 + items.Length * 28;
+            Layout();
         }
 
         protected void ActionButtons(string[] captions, Action[] actions, Func<bool>[] enabled, Func<bool>? visible = null)
@@ -482,6 +501,16 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.EntryList:
                     DrawEntryList(canvas, row, y);
                     return;
+                case Kind.CheckList:
+                    canvas.DrawText(row.Label, new UIRect(51, y + 6, 390, 20), 11, false, SecondaryText, true);
+                    for (int i = 0; i < row.Bindings.Length; i++)
+                    {
+                        float itemY = y + 33 + i * 28;
+                        DrawCheck(canvas, new UIRect(66, itemY + 4, 16, 16), IsOn(row.Bindings[i].Key), enabled);
+                        canvas.DrawText(row.Bindings[i].Label, new UIRect(91, itemY + 2, 346, 22), 11, false,
+                            enabled ? SecondaryText : MutedText, true);
+                    }
+                    return;
                 case Kind.ActionButtons:
                     DrawActionButtons(canvas, row, y, enabled);
                     return;
@@ -763,11 +792,12 @@ namespace PX86.Menus.ConsoleSettings
             {
                 UIRect rect = ChoiceBounds(row, y, i);
                 bool chosen = Is(row.Key, row.Options[i]);
-                uint color = !enabled ? MutedText : chosen ? Accent : SecondaryText;
+                bool selectable = enabled && Array.IndexOf(row.DisabledOptions, row.Options[i]) < 0;
+                uint color = !selectable ? MutedText : chosen ? Accent : SecondaryText;
                 canvas.DrawRing(rect.X + 8, rect.Y + 12, 5.5f, color, 1);
                 if (chosen) canvas.Fill(new UIRect(rect.X + 5, rect.Y + 9, 6, 6), color, 3);
                 canvas.DrawText(row.Options[i], new UIRect(rect.X + 20, rect.Y + 1, rect.Width - 21, 22), 11, false,
-                    !enabled ? MutedText : chosen ? MainText : SecondaryText, true);
+                    !selectable ? MutedText : chosen ? MainText : SecondaryText, true);
             }
         }
 
@@ -912,6 +942,7 @@ namespace PX86.Menus.ConsoleSettings
                         for (int option = 0; option < row.Options.Length; option++)
                         {
                             if (!Contains(ChoiceBounds(row, rowY, option), px, py)) continue;
+                            if (Array.IndexOf(row.DisabledOptions, row.Options[option]) >= 0) break;
                             Set(row.Key, row.Options[option]);
                             break;
                         }
@@ -1010,6 +1041,14 @@ namespace PX86.Menus.ConsoleSettings
                             if (!Contains(PositionField(row, rowY, index), px, py)) continue;
                             BeginCapture(row, row.Positions[index].Key);
                             break;
+                        }
+                        return true;
+                    case Kind.CheckList:
+                        int checkIndex = (int)((py - rowY - 33) / 28);
+                        if (py >= rowY + 33 && checkIndex >= 0 && checkIndex < row.Bindings.Length)
+                        {
+                            string checkKey = row.Bindings[checkIndex].Key;
+                            Set(checkKey, IsOn(checkKey) ? "0" : "1");
                         }
                         return true;
                     case Kind.EntryList:
@@ -1173,7 +1212,7 @@ namespace PX86.Menus.ConsoleSettings
                         || Contains(new UIRect(381, rowY + 4, 74, 25), x, y);
                 case Kind.Choice:
                     for (int i = 0; i < row.Options.Length; i++)
-                        if (Contains(ChoiceBounds(row, rowY, i), x, y)) return true;
+                        if (Array.IndexOf(row.DisabledOptions, row.Options[i]) < 0 && Contains(ChoiceBounds(row, rowY, i), x, y)) return true;
                     return false;
                 case Kind.Path:
                     return Contains(new UIRect(433, rowY + 4, 30, 25), x, y);
@@ -1213,6 +1252,8 @@ namespace PX86.Menus.ConsoleSettings
                     return false;
                 case Kind.EntryList:
                     return Contains(new UIRect(51, rowY + 27, 412, row.Height - 30), x, y);
+                case Kind.CheckList:
+                    return Contains(new UIRect(57, rowY + 33, 400, row.Height - 33), x, y);
                 case Kind.ActionButtons:
                     for (int index = 0; index < row.Options.Length; index++)
                         if (Contains(ActionButtonBounds(rowY, row.Options.Length, index), x, y) &&

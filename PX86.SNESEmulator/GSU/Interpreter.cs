@@ -4,6 +4,7 @@ namespace PX86.SNESEmulator.GSU
 {
     public sealed unsafe partial class GSUProcessor
     {
+        public bool startRec;
         internal void Step(int clocks)
         {
             credit -= clocks;
@@ -69,7 +70,7 @@ namespace PX86.SNESEmulator.GSU
         }
 
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -124,6 +125,25 @@ namespace PX86.SNESEmulator.GSU
                 return UnknownInstruction;
 
             pcWritten = false;
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, ((uint)programBank << 16) | opcodeAddress, opcode, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, ((uint)programBank << 16) | opcodeAddress, opcode, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             int result = ExecTable[index](this, opcode);
             if (result < 0)
                 return result;
@@ -143,7 +163,7 @@ namespace PX86.SNESEmulator.GSU
             return 0;
         }
 
-        public long RunX(long masterCycles)
+        public long RunX(long masterCycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (!Running)
             {
@@ -197,6 +217,25 @@ namespace PX86.SNESEmulator.GSU
                     return UnknownInstruction;
 
                 pcWritten = false;
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, ((uint)programBank << 16) | opcodeAddress, opcode, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, ((uint)programBank << 16) | opcodeAddress, opcode, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 int result = ExecTable[index](this, opcode);
                 if (result < 0)
                     return result;

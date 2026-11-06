@@ -41,6 +41,7 @@ namespace PX86
         public void SetMetrics(string metrics) => window.SetMetrics(metrics);
         public void ShowMetrics() => window.ShowMetrics();
         public void HideMetrics() => window.HideMetrics();
+        public void HideDebugger() => window.HideDebugger();
 
         // The host unlinks console-specific input and resize callbacks;
         // neither the native window nor the independent UI overlay is destroyed.

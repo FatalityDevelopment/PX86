@@ -29,6 +29,13 @@ namespace PX86.N64Emulator.HWController
             w.Write(KeyWidthR); w.Write(ConvertK4); w.Write(ConvertK5);
             w.Write(PrimitiveDelta); w.Write(ConvertK0); w.Write(ConvertK1);
             w.Write(ConvertK2); w.Write(ConvertK3);
+            // Format 18 preserves the DMA cursor separately from RDP packets.
+            w.Write(activeEnd);
+            w.Write(awaitingPacket);
+            w.Write(pendingWordCount);
+            w.Write(pendingCommandAddress);
+            for (int i = 0; i < pendingWords.Length; i++)
+                w.Write(pendingWords[i]);
         }
         internal void ReadState(BinaryReader r, int version)
         {
@@ -84,8 +91,52 @@ namespace PX86.N64Emulator.HWController
                     ConvertK1 = r.ReadUInt32(); ConvertK2 = r.ReadUInt32(); ConvertK3 = r.ReadUInt32();
                 }
             }
+            if (version >= 18)
+            {
+                activeEnd = r.ReadUInt32();
+                awaitingPacket = r.ReadBoolean();
+                pendingWordCount = r.ReadInt32();
+                pendingCommandAddress = r.ReadUInt32();
+                for (int i = 0; i < pendingWords.Length; i++)
+                    pendingWords[i] = r.ReadUInt32();
+                if (pendingWordCount < 0 || pendingWordCount > pendingWords.Length)
+                    pendingWordCount = 0;
+            }
+            else if (version >= 17)
+            {
+                uint acceptedEnd = r.ReadUInt32();
+                _ = r.ReadBoolean();
+                if (Current < acceptedEnd)
+                {
+                    End = acceptedEnd;
+                    Status &= ~0x600u;
+                }
+                else if ((Status & 0x400u) != 0 && (Status & 0x200u) != 0)
+                {
+                    Current = Start;
+                    Status &= ~0x400u;
+                }
+                else if ((Status & 0x400u) != 0)
+                {
+                    End = Current;
+                }
+                else
+                {
+                    End = Current;
+                    Status &= ~0x200u;
+                }
+                activeEnd = End;
+                awaitingPacket = false;
+                pendingWordCount = 0;
+            }
+            else
+            {
+                activeEnd = End;
+                awaitingPacket = false;
+                pendingWordCount = 0;
+            }
             OperationCount = 0;
-            SubmissionPending = Current < End && (Status & 2u) == 0;
+            RefreshSubmission();
             Error = string.Empty;
         }
     }

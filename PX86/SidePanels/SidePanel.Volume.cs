@@ -7,6 +7,7 @@ namespace PX86
 {
     public partial class SidePanel
     {
+        internal Action? DebuggerToggle;
         private IntPtr volumeWindow;
         private NativeWindowProc? volumeWindowProc;
         private bool volumeVisible;
@@ -40,8 +41,13 @@ namespace PX86
                 new ButtonState("\uE74F", "Muted", () => ToggleVolumeMute())
             ], 0, 0, Alignment.Center);
             AddButton("Screenshot", "\uE722", "Screenshot", 1, Alignment.Center, () => CaptureScreenshot());
+            if (console is "GameBoy" or "GameBoy Color" or "GameBoy Advance")
+                AddStateButton("GameLink", [
+                    new ButtonState("Resources/SidePanel/CableDisconnected.png", "Game Link disconnected", ToggleLinkPopup),
+                    new ButtonState("Resources/SidePanel/CableConnected.png", "Game Link connected", ToggleLinkPopup)
+                ], 0, 2, Alignment.Center);
             // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
-            // FPS Limit, Memory Dump, Settings.
+            // FPS Limit, Memory Dump, Debugger, Settings.
             AddStateButton("FpsLimit", [
                 new ButtonState("\uEC4A", "FPS Limit: Off", () => SetFpsLimit(true)),
                 new ButtonState("\uE916", "FPS Limit: On", () => SetFpsLimit(false))
@@ -67,7 +73,11 @@ namespace PX86
             });
             // This is a native in-game popup like Volume and Save States.
             // Never pause the console or transfer its Vulkan swapchain.
-            AddButton("Settings", "\uE713", "Settings", 3, Alignment.Bottom, ToggleSettingsOverlay);
+            AddStateButton("Debugger", [
+                new ButtonState("\uEBE8", "Show Debugger", () => DebuggerToggle?.Invoke()),
+                new ButtonState("\uEBE8", "Hide Debugger", () => DebuggerToggle?.Invoke())
+            ], 0, 3, Alignment.Bottom);
+            AddButton("Settings", "\uE713", "Settings", 4, Alignment.Bottom, ToggleSettingsOverlay);
         }
 
         // The running session's FPS limiter. The console setting is left as it is: the

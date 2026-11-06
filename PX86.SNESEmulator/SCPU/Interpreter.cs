@@ -4,6 +4,7 @@ namespace PX86.SNESEmulator.SCPU
 {
     public unsafe partial class SCPU
     {
+        public bool startRec;
         private const uint NoCache = uint.MaxValue;
 
         private static uint WRAMIndex(byte bank, ushort address)
@@ -16,7 +17,7 @@ namespace PX86.SNESEmulator.SCPU
         }
 
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
-        public int Exec1()
+        public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
                 return HardwareUnavailable;
@@ -128,6 +129,25 @@ namespace PX86.SNESEmulator.SCPU
 
             // ExecTable is fully initialized. No delegate construction or null test
             // belongs in the execution loop.
+
+            if (sRec != null)
+            {
+                sRec.Tick(1, ((uint)*PBR << 16) | oldPC, raw, null);
+                if (startRec)
+                {
+                    sRec.Start(sRecLoopMode, sRecAllowInts, ((uint)*PBR << 16) | oldPC, raw, null);
+                    if (sRec.LimitReached())
+                    {
+                        sRec.Reset();
+                        startRec = false;
+                    }
+                }
+                else if (sRec.IsRecording)
+                {
+                    sRec.Stop(1);
+                    sRec.Reset();
+                }
+            }
             status = ExecTable[icache.Index](this, ref icache);
             if (GPr[PC].u16 != sequentialPC || *PBR != sequentialBank)
                 runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
@@ -150,7 +170,7 @@ namespace PX86.SNESEmulator.SCPU
             return 0;
         }
 
-        public long RunX(long cycles)
+        public long RunX(long cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState->Stopped)
                 return 0;
@@ -276,6 +296,25 @@ namespace PX86.SNESEmulator.SCPU
 
                 // ExecTable is fully initialized. No delegate construction or null test
                 // belongs in the execution loop.
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, ((uint)*PBR << 16) | oldPC, raw, null);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, ((uint)*PBR << 16) | oldPC, raw, null);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
                 status = ExecTable[icache.Index](this, ref icache);
                 if (GPr[PC].u16 != sequentialPC || *PBR != sequentialBank)
                     runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);

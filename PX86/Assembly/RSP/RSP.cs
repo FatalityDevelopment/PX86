@@ -33,7 +33,7 @@ namespace PX86
             [FieldOffset(29)] public byte Vs;
             [FieldOffset(30)] public byte Vt;
             [FieldOffset(31)] public sbyte VectorOffset;
-            [FieldOffset(32)] public uint Condition;
+            [FieldOffset(32)] public uint ScalarReadMask;
             [FieldOffset(36)] public uint Flags2;
 
             [FieldOffset(40)] public IntPtr x86DelegatePtr;
@@ -62,6 +62,9 @@ namespace PX86
         }
 
         public const int INVALID = -1;
+        public const byte DelayedScalarResult = 1;
+        public const byte PipelineLoad = 2;
+        public const byte PipelineStore = 4;
         public const int InstructionCount = 123;
         private static readonly ushort[] Primary =
         [

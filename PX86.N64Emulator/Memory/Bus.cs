@@ -65,17 +65,23 @@ namespace PX86.N64Emulator.Memory
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int Read_CPU(CPU cpu, ulong address, int register, int bits, bool linked = false)
+        public int Read_CPU(CPU cpu, ulong address, int register, int bits, bool linked = false, bool unaligned = false)
         {
             if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
                 return CPU.HardwareUnavailable;
-            if ((address & (ulong)((bits >> 3) - 1)) != 0)
+            if (!unaligned && (address & (ulong)((bits >> 3) - 1)) != 0)
             {
                 cpu.CPr[CPU.BadVAddr] = address;
                 return CPU.AddressLoad;
             }
             int result = cpu.tlb.Translate(address, false, out uint physical, out byte* memory, out byte type);
             if (result != 0) return result;
+            if (unaligned)
+            {
+                uint offset = physical & (uint)((bits >> 3) - 1);
+                physical -= offset;
+                if (memory != null) memory -= offset;
+            }
 
             // Reads outside installed RDRAM return zero; the IPL3 probes for absent modules.
             if (type == TLB.Hardware && physical >= RAM.InstalledRDRAMSize && physical < 0x03F00000)
@@ -179,17 +185,25 @@ namespace PX86.N64Emulator.Memory
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int Write_CPU(CPU cpu, ulong address, int register, int bits, bool conditional = false)
+        public int Write_CPU(CPU cpu, ulong address, int register, int bits, bool conditional = false, ulong writeMask = 0)
         {
             if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
                 return CPU.HardwareUnavailable;
-            if ((address & (ulong)((bits >> 3) - 1)) != 0)
+            if (writeMask == 0 && (address & (ulong)((bits >> 3) - 1)) != 0)
             {
                 cpu.CPr[CPU.BadVAddr] = address;
                 return CPU.AddressStore;
             }
             int result = cpu.tlb.Translate(address, true, out uint physical, out byte* memory, out byte type);
             if (result != 0) return result;
+            // Partial stores carry a nonzero byte mask. Translate the original
+            // address as a store before accessing or aligning the backing word.
+            if (writeMask != 0)
+            {
+                uint offset = physical & (uint)((bits >> 3) - 1);
+                physical -= offset;
+                if (memory != null) memory -= offset;
+            }
             if (conditional && (cpu.runState->Linked == 0 || cpu.CPr[CPU.LLAddr] != (physical >> 4)))
             {
                 cpu.GPr[register].u64 = 0;
@@ -206,7 +220,10 @@ namespace PX86.N64Emulator.Memory
             ulong value = cpu.GPr[register].u64;
             if (type == TLB.Hardware && physical < RAM.InstalledRDRAMSize)
             {
+                if (writeMask != 0)
+                    value = (value & writeMask) | (rdram.ReadData(physical, bits) & ~writeMask);
                 rdram.WriteData(physical, value, bits);
+                JITx86_VR4300.InvalidatePhysicalWrite(physical, (uint)(bits >> 3));
                 cpu.runState->Linked = 0;
                 if (conditional) cpu.GPr[register].u64 = 1;
                 return 0;
@@ -238,6 +255,13 @@ namespace PX86.N64Emulator.Memory
                             return CPU.HardwareUnavailable;
                     }
 
+                    if (writeMask != 0)
+                    {
+                        ulong previous = bits == 32 ? *(uint*)memory :
+                            ((ulong)*(uint*)memory << 32) | *(uint*)(memory + 4);
+                        value = (value & writeMask) | (previous & ~writeMask);
+                    }
+
                     uint lane = physical & 3;
                     switch (bits)
                     {
@@ -257,9 +281,9 @@ namespace PX86.N64Emulator.Memory
                     }
                     if (type == TLB.BackingSRAM)
                         cartridge.Dirty = true;
-                    // The RSP's decoded code in IMEM stops being valid.
-                    if (type == TLB.BackingSP && (physical & 0x1000) != 0)
-                        JITx86_RSP.InvalidateImemWrite(physical & 0xfff, (uint)(bits >> 3));
+                    // All CPU stores invalidate compiled code through this write path.
+                    if (type == TLB.BackingRAM || type == TLB.BackingSP)
+                        JITx86_VR4300.InvalidatePhysicalWrite(physical, (uint)(bits >> 3));
                     break;
                 }
                 case TLB.BackingROM:
@@ -268,6 +292,12 @@ namespace PX86.N64Emulator.Memory
                 {
                     if (bits != 32)
                         return CPU.HardwareUnavailable;
+                    if (writeMask != 0)
+                    {
+                        int read = ReadHardware(physical, out uint previous);
+                        if (read != 0) return read;
+                        value = (value & writeMask) | (previous & ~writeMask);
+                    }
                     bool calibrationPending = rdram.CalibrationPending;
                     int hardware = WriteHardware(physical, (uint)value);
                     if (calibrationPending != rdram.CalibrationPending)

@@ -52,9 +52,19 @@ namespace PX86.GBCEmulator.Memory
                     break;
                 case 1: Registers[1] = value; break;
                 case 2:
+                    if (serialAwaitReply && Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+                        Link.CancelGB(serialRequestId);
                     Registers[2] = (byte)(value & (ColorMode ? 0x83 : 0x81));
                     serialClock = serialBits = 0;
                     serialOutgoing = Registers[1];
+                    serialPeerByte = 0xFF;
+                    serialAwaitReply = serialExternalPending = false;
+                    serialExternalRemaining = 0;
+                    if ((Registers[2] & 0x81) == 0x81 && Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+                    {
+                        serialAwaitReply = true;
+                        serialRequestId = Link.SendGB(serialOutgoing, ColorMode && (Registers[2] & 2) != 0);
+                    }
                     break;
                 case 4: timers.WriteDIV(); break;
                 case 5: timers.WriteTIMA(value); break;

@@ -1,6 +1,5 @@
 <Solution>
   <Project Path="PX86.GBAEmulator/PX86.GBAEmulator.csproj" Id="1905425a-681a-40f7-8189-276d3977d08f" />
-  <Project Path="PX86.GBASPEmulator/PX86.GBASPEmulator.csproj" Id="9038d885-0e4f-477c-ad1a-b6eea97d9b3e" />
   <Project Path="PX86.GBCEmulator/PX86.GBCEmulator.csproj" Id="aa74d85c-824b-493b-acf9-2853285f47dc" />
   <Project Path="PX86.GBEmulator/PX86.GBEmulator.csproj" Id="11160b49-7833-4341-9060-06069bafa266" />
   <Project Path="PX86.N64Emulator/PX86.N64Emulator.csproj" Id="37ed32de-d2c5-41e4-9eff-3e87a91228f9" />

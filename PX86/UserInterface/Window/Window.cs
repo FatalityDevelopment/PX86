@@ -65,6 +65,7 @@ namespace PX86
         private IntPtr windowIconLarge;
         private IntPtr windowIconSmall;
         private MetricsWindow metricsWindow;
+        private DebuggerWindow? debuggerWindow;
         private SidePanel sidePanel;
         private SidePanel requestedPanel;
         private UserInterface? userInterface;
@@ -80,10 +81,11 @@ namespace PX86
             this.width = width;
             this.height = height;
             this.hidden = hidden;
-
             if (!enabled)
                 return;
 
+            Settings.MetricsSettingsUpdated += OnMetricsSettingsUpdated;
+            PX86.PINE.PINE.DebuggerChanged += OnDebuggerChanged;
             running = true;
             thread = new Thread(WindowThread);
             thread.IsBackground = true;
@@ -107,6 +109,9 @@ namespace PX86
             PostMessage(hwnd, WM_RESIZE_CLIENT, IntPtr.Zero, IntPtr.Zero);
         }
 
+        private const uint WM_TOGGLE_DEBUGGER = 0x8010;
+        private const uint WM_REFRESH_DEBUGGER = 0x8011;
+        private const uint WM_HIDE_DEBUGGER = 0x8012;
         private const uint WM_UPDATE_TOOLBAR = 0x8005;
         private const uint WM_UPDATE_USER_INTERFACE = 0x8006;
         private const uint WM_UPDATE_TITLE = 0x8001;
@@ -114,6 +119,14 @@ namespace PX86
         private const uint WM_UPDATE_PLAYING = 0x8004;
         private const uint WM_UPDATE_METRICS_TEXT = 0x8003;
         private const uint WM_UPDATE_METRICS_VISIBILITY = 0x8007;
+        private const uint WM_UPDATE_METRICS_POSITION = 0x800A;
+
+        private void OnMetricsSettingsUpdated()
+        {
+            IntPtr window = hwnd;
+            if (window != IntPtr.Zero)
+                PostMessage(window, WM_UPDATE_METRICS_POSITION, IntPtr.Zero, IntPtr.Zero);
+        }
         private string pendingTitle;
         private string pendingRates;
         private string pendingPlaying;
@@ -207,6 +220,19 @@ namespace PX86
             NotifySidePanel();
         }
 
+        public void HideDebugger()
+        {
+            IntPtr window = hwnd;
+            if (window != IntPtr.Zero) PostMessage(window, WM_HIDE_DEBUGGER, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void OnDebuggerChanged()
+        {
+            IntPtr window = hwnd;
+            if (window != IntPtr.Zero)
+                PostMessage(window, WM_REFRESH_DEBUGGER, IntPtr.Zero, IntPtr.Zero);
+        }
+
         private void NotifySidePanel()
         {
             IntPtr window = hwnd;
@@ -228,9 +254,15 @@ namespace PX86
 
             if (!ReferenceEquals(sidePanel, requested))
             {
+                debuggerWindow?.Hide();
                 sidePanel?.Detach();
                 sidePanel = requested;
-                sidePanel?.Attach(hwnd, NotifySidePanel);
+                if (sidePanel != null)
+                {
+                    sidePanel.DebuggerToggle = () => PostMessage(hwnd, WM_TOGGLE_DEBUGGER, IntPtr.Zero, IntPtr.Zero);
+                    sidePanel.Attach(hwnd, NotifySidePanel);
+                    sidePanel.SetButtonState("Debugger", 0);
+                }
             }
 
             sidePanel?.Sync();
@@ -368,6 +400,7 @@ namespace PX86
                 bool captionActive = GetForegroundWindow() == hwnd;
                 captionRates.SetActive(captionActive);
                 captionPlaying.SetActive(captionActive);
+                debuggerWindow = new DebuggerWindow(hwnd, () => sidePanel?.SetButtonState("Debugger", 0));
                 metricsWindow = new MetricsWindow(hwnd);
                 metricsWindow.SetText(Volatile.Read(ref pendingMetrics));
                 if (metricsRequestedVisible) metricsWindow.Show();
@@ -392,8 +425,12 @@ namespace PX86
             captionPlaying = null;
             captionRates?.Dispose();
             captionRates = null;
+            debuggerWindow?.Dispose();
+            debuggerWindow = null;
             metricsWindow?.Dispose();
             metricsWindow = null;
+            Settings.MetricsSettingsUpdated -= OnMetricsSettingsUpdated;
+            PX86.PINE.PINE.DebuggerChanged -= OnDebuggerChanged;
             sidePanel?.Detach();
             sidePanel = null;
             userInterface?.Detach();
@@ -431,6 +468,17 @@ namespace PX86
                     }
                     return IntPtr.Zero;
 
+                case WM_HIDE_DEBUGGER:
+                    debuggerWindow?.Hide();
+                    return IntPtr.Zero;
+                case WM_REFRESH_DEBUGGER:
+                    debuggerWindow?.RefreshAfterAction();
+                    return IntPtr.Zero;
+                case WM_TOGGLE_DEBUGGER:
+                    if (debuggerWindow?.Visible == true) debuggerWindow.Hide();
+                    else debuggerWindow?.Show();
+                    sidePanel?.SetButtonState("Debugger", debuggerWindow?.Visible == true ? 1 : 0);
+                    return IntPtr.Zero;
                 case WM_UPDATE_TOOLBAR:
                     RefreshSidePanel();
                     return IntPtr.Zero;
@@ -455,6 +503,9 @@ namespace PX86
                 case WM_UPDATE_METRICS_TEXT:
                     Volatile.Write(ref metricsMessagePending, 0);
                     metricsWindow?.SetText(Interlocked.Exchange(ref pendingMetrics, null));
+                    return IntPtr.Zero;
+                case WM_UPDATE_METRICS_POSITION:
+                    metricsWindow?.Dock();
                     return IntPtr.Zero;
                 case WM_UPDATE_METRICS_VISIBILITY:
                     if (metricsRequestedVisible)

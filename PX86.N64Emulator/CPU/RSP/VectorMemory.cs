@@ -164,7 +164,8 @@ namespace PX86.N64Emulator
             uint baseAddress = address & ~15u;
             for (int i = 0; i < count; i++)
             {
-                int byteElement = (element + 16 - count + i) & 15;
+                int byteElement = element + 16 - count + i;
+                if (byteElement >= 16) break;
                 int index = (c.Rt << 3) + (byteElement >> 1);
                 ushort original = r.vector[index];
                 uint value = Bus.Read_RSP(baseAddress + (uint)i, 8);

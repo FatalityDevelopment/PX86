@@ -9,7 +9,7 @@ using MainCPU = PX86.NESEmulator.CPU.CPU;
 
 namespace PX86.NESEmulator
 {
-    public sealed unsafe partial class Program : IConsoleBackend
+    public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
@@ -238,6 +238,7 @@ namespace PX86.NESEmulator
             long now;
             while (true)
             {
+                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -414,6 +415,7 @@ namespace PX86.NESEmulator
 
         public void Stop()
         {
+            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             bus?.cartridge.Flush();
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();

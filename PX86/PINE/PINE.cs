@@ -20,8 +20,9 @@ namespace PX86.PINE
 
         public static IPINE? ActiveConsole => GameConsole.ActivePINE;
         public static bool IsRunning => Socket.IsRunning;
+        internal static event Action? DebuggerChanged;
 
-        // Called only after GameConsole.Initialize has initialized all console backends.
+        // Bind the registered backends, or start an idle host with none registered.
         public static void Init(bool? enabledOverride = null, int? portOverride = null)
         {
             launchEnabled = enabledOverride;
@@ -84,6 +85,27 @@ namespace PX86.PINE
         private static void PINECallback(byte command, byte status, byte[] data)
         {
             Socket.Complete(command, status, data);
+            if (status != Commands.IPC_OK) return;
+            switch (command)
+            {
+                case Commands.MsgWrite8:
+                case Commands.MsgWrite16:
+                case Commands.MsgWrite32:
+                case Commands.MsgWrite64:
+                case Commands.MsgSetBreakpoint:
+                case Commands.MsgClearBreakpoint:
+                case Commands.MsgClearAllBreakpoints:
+                case Commands.MsgSetRegister:
+                case Commands.MsgLoadState:
+                case Commands.MsgLoadStateFile:
+                case Commands.MsgStep:
+                case Commands.MsgStepInto:
+                case Commands.MsgStepOver:
+                case Commands.MsgStepOut:
+                case Commands.MsgReset:
+                    DebuggerChanged?.Invoke();
+                    break;
+            }
         }
 
         // Application-level commands are independent of any active/running console.

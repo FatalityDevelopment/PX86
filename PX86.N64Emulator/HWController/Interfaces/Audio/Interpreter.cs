@@ -6,7 +6,9 @@ namespace PX86.N64Emulator.HWController
     {
         public long RunX(long cycles)
         {
-            if (cycles <= 0 || (status & 0x40000000) == 0)
+            // AI_CONTROL bit 0 gates DMA consumption, including completion IRQs.
+            // Queued buffers and their elapsed time must stay unchanged while disabled.
+            if (cycles <= 0 || (control & 1) == 0 || (status & 0x40000000) == 0)
                 return 0;
             // A zero-length buffer completes at once.
             if (activeLength == 0)
@@ -32,7 +34,7 @@ namespace PX86.N64Emulator.HWController
                         // The DMA address is 24 bits; past the installed RDRAM it reads
                         // no memory (silence), as the hardware does.
                         uint address = (activeAddress + sample * 4) & 0x00ffffffu;
-                        if (address + 4 > RAM.RDRAMSize)
+                        if (address + 4 > RAM.InstalledRDRAMSize)
                         {
                             Output(0, 0);
                             continue;

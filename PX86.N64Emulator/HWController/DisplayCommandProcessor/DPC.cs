@@ -1,4 +1,4 @@
-﻿using PX86.N64Emulator.Memory;
+using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -6,47 +6,6 @@ namespace PX86.N64Emulator.HWController
     // RDP rasterization and texture-memory operations execute on Vulkan.
     public sealed unsafe partial class DPC
     {
-        public uint Start;
-        public uint End;
-        public uint Current;
-        public uint Status;
-        public uint Clock;
-        public uint BufferBusy;
-        public uint PipeBusy;
-        public uint TmemBusy;
-
-        public uint ImageAddress;
-        public uint ImageWidth;
-        public uint ImageSize;
-        public uint DepthAddress;
-        public uint TextureAddress;
-        public uint TextureWidth;
-        public uint TextureSize;
-        public uint TextureFormat;
-        public uint FillColor;
-        public uint PrimitiveColor;
-        public uint PrimitiveLodFraction;
-        public uint PrimitiveDepth;
-        public uint PrimitiveDelta;
-        public uint EnvironmentColor;
-        public uint BlendColor;
-        public uint FogColor;
-        public uint KeyCenter;
-        public uint KeyScale;
-        public uint KeyWidthGB;
-        public uint KeyWidthR;
-        public uint ConvertK0, ConvertK1, ConvertK2, ConvertK3;
-        public uint ConvertK4;
-        public uint ConvertK5;
-        public uint CombineHigh;
-        public uint CombineLow;
-        public uint OtherModes;
-        public uint OtherModesLow;
-        public uint ScissorLeft;
-        public uint ScissorTop;
-        public uint ScissorRight;
-        public uint ScissorBottom;
-
         public struct TileDescriptor
         {
             public uint Format, Size, Line, Tmem, Palette;
@@ -67,8 +26,15 @@ namespace PX86.N64Emulator.HWController
         public int OperationCount;
         // Commands decoded since power-on (the metrics window's RDP rate).
         public long Commands;
+        public bool startRec = false;
         public bool SubmissionPending;
         private bool awaitingPacket;
+        // DMA reads 64-bit units independently of RDP packet decoding. A command
+        // may cross DPC_END submissions (or a wrapped XBUS command buffer).
+        private uint activeEnd;
+        private readonly uint[] pendingWords = new uint[44];
+        private int pendingWordCount;
+        private uint pendingCommandAddress;
         public string Error = string.Empty;
 
         public const uint OperationFill = 1;
@@ -81,7 +47,8 @@ namespace PX86.N64Emulator.HWController
         // reuse its output buffer after completion, including the XBUS DMEM path.
         // The layout is the GPU's: 128 words, fields at the word indices the RDP
         // shaders read (Kind = 0 ... SecondTilePalette = 48, TmemVersion = 49,
-        // TmemWrite = 50, Packet = 64).
+        // TmemWrite = 50, NextTmemEvent = 51, decoded edges = 52..60,
+        // DrawFlags = 61, Packet = 64).
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         public unsafe struct DrawOperation
         {
@@ -99,12 +66,19 @@ namespace PX86.N64Emulator.HWController
             // Set by the renderer: the TMEM state this draw samples, and whether
             // the load pass stores that state at this draw.
             public uint TmemVersion, TmemWrite;
-            public fixed uint Reserved[13];
+            public uint NextTmemEvent;
+            public int YH, YM, YL;
+            public int XH, XM, XL;
+            public int DxH, DxM, DxL;
+            // Bit 0: left major edge; 1: second texel; 2: noise; 3: LOD.
+            public uint DrawFlags;
+            public fixed uint Reserved[2];
             public fixed uint Packet[64];
         }
 
         public DPC()
         {
+            Registers = new RegisterFile();
             Operations = OwnedOperations;
         }
 
@@ -123,7 +97,17 @@ namespace PX86.N64Emulator.HWController
             OperationCount = 0;
             SubmissionPending = false;
             awaitingPacket = false;
+            activeEnd = 0;
+            pendingWordCount = 0;
+            pendingCommandAddress = 0;
             Error = string.Empty;
+        }
+
+        // DP clock increments in RCP cycles even while no commands are active.
+        public void Advance(long rcpCycles)
+        {
+            if (rcpCycles > 0)
+                Clock = (uint)((Clock + (ulong)rcpCycles) & 0x00ffffffu);
         }
 
         public uint Read(uint address)
@@ -136,6 +120,30 @@ namespace PX86.N64Emulator.HWController
             };
         }
 
+        // The written START/END values are pending DMA pointers. The active
+        // range remains intact until its last 64-bit unit has been fetched.
+        private void AcceptPointers()
+        {
+            if ((Status & 2u) != 0 || Current < activeEnd)
+                return;
+            if ((Status & 0x400u) != 0)
+            {
+                Current = Start;
+                activeEnd = Start;
+                Status &= ~0x400u;
+            }
+            if ((Status & 0x200u) != 0)
+            {
+                activeEnd = End;
+                Status &= ~0x200u;
+            }
+        }
+
+        private void RefreshSubmission()
+        {
+            SubmissionPending = (Status & 2u) == 0 && Current < activeEnd;
+        }
+
         public void Write(uint address, uint value)
         {
             switch (address & 0x1f)
@@ -143,17 +151,14 @@ namespace PX86.N64Emulator.HWController
                 case 0x00:
                     Start = value & 0x00fffff8;
                     Status |= 0x400;
+                    AcceptPointers();
+                    RefreshSubmission();
                     break;
                 case 0x04:
                     End = value & 0x00fffff8;
-                    awaitingPacket = false;
-                    if ((Status & 0x400) != 0)
-                    {
-                        Current = Start;
-                        Status &= ~0x400u;
-                    }
                     Status |= 0x200;
-                    SubmissionPending = Current < End && (Status & 2u) == 0;
+                    AcceptPointers();
+                    RefreshSubmission();
                     break;
                 case 0x0c:
                     if ((value & 0x0001) != 0) Status &= ~1u;
@@ -166,53 +171,41 @@ namespace PX86.N64Emulator.HWController
                     if ((value & 0x0080) != 0) PipeBusy = 0;
                     if ((value & 0x0100) != 0) BufferBusy = 0;
                     if ((value & 0x0200) != 0) Clock = 0;
-                    SubmissionPending = Current < End && (Status & 2u) == 0 && !awaitingPacket;
+                    AcceptPointers();
+                    RefreshSubmission();
                     break;
             }
         }
 
-        // Decodes from Current toward End, appending to Operations. Returns 1 when
-        // Operations is full: completedAddress is then the first undecoded command,
-        // and the caller submits the operations and calls again.
-        public int Prepare(out uint completedAddress, out bool fullSync)
+        private uint ReadCommandWord(uint position)
+        {
+            if ((Status & 1u) != 0)
+                return *(uint*)(RAM.SPDMEMPtr + (position & 0xfff));
+            return position <= RAM.InstalledRDRAMSize - 4
+                ? *(uint*)(RAM.RDRAMPtr + position) : 0;
+        }
+
+        // DMA fetches data in 8-byte units, even if the RDP has not yet received
+        // the entire packet. This keeps CURRENT usable by FIFO microcode and
+        // preserves partial commands across DPC_END submissions and XBUS wraps.
+        // The renderer submits when the 4096-operation buffer is full.
+        public int Prepare(out uint completedAddress, out bool fullSync, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             awaitingPacket = false;
             Error = string.Empty;
             fullSync = false;
             completedAddress = Current;
-            if ((Status & 2u) != 0 || Current == End)
-                return 0;
-            // The command fetcher runs while CURRENT is below END: an END written
-            // below CURRENT leaves the RDP idle until a later START/END.
-            if (Current > End)
+            if ((Status & 2u) != 0 || Current >= activeEnd)
                 return 0;
 
             uint position = Current;
-            while (position < End)
+            while (position < activeEnd)
             {
-                if (End - position < 8)
-                {
-                    // The rest of the command arrives with a later DPC_END.
-                    completedAddress = position;
-                    awaitingPacket = true;
-                    return 0;
-                }
-                uint word0, word1;
-                if ((Status & 1u) != 0)
-                {
-                    uint offset = position & 0xfff;
-                    word0 = *(uint*)(RAM.SPDMEMPtr + offset);
-                    word1 = *(uint*)(RAM.SPDMEMPtr + ((offset + 4) & 0xfff));
-                }
-                else
-                {
-                    // Past the end of RDRAM the fetch reads nothing: zero words (NOP).
-                    word0 = position <= RAM.InstalledRDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position) : 0;
-                    word1 = position <= RAM.InstalledRDRAMSize - 8 ? *(uint*)(RAM.RDRAMPtr + position + 4) : 0;
-                }
-
+                bool buffered = pendingWordCount != 0;
+                uint commandAddress = buffered ? pendingCommandAddress : position;
+                uint word0 = buffered ? pendingWords[0] : ReadCommandWord(position);
+                uint word1 = buffered ? pendingWords[1] : ReadCommandWord(position + 4);
                 uint opcode = (word0 >> 24) & 0x3f;
-                Commands++;
                 uint commandBytes = opcode switch
                 {
                     >= 0x08 and <= 0x0f => (uint)(32 + ((opcode & 4) != 0 ? 64 : 0) +
@@ -220,15 +213,56 @@ namespace PX86.N64Emulator.HWController
                     0x24 or 0x25 => 16u,
                     _ => 8u
                 };
-                if (commandBytes > End - position)
+
+                bool drawing = opcode is 0x30 or 0x33 or 0x34 or 0x24 or 0x25 or 0x36 or >= 0x08 and <= 0x0f;
+                if (drawing && OperationCount == MaximumOperations &&
+                    (ImageWidth != 0 || opcode is 0x30 or 0x33 or 0x34))
                 {
-                    // Commands may arrive via additional DPC_END writes.
-                    // Preserve the partial packet until the remainder arrives.
+                    completedAddress = position;
+                    return 1;
+                }
+
+                uint bufferedBytes = (uint)pendingWordCount * 4;
+                uint remaining = commandBytes - bufferedBytes;
+                uint available = activeEnd - position;
+                if (remaining > available)
+                {
+                    if (!buffered)
+                        pendingCommandAddress = position;
+                    uint words = available / 4;
+                    for (uint i = 0; i < words; i++)
+                        pendingWords[pendingWordCount + (int)i] = ReadCommandWord(position + i * 4);
+                    pendingWordCount += (int)words;
+                    position += available;
                     completedAddress = position;
                     awaitingPacket = true;
                     return 0;
                 }
-
+                if (buffered)
+                {
+                    for (uint i = 0; i < remaining / 4; i++)
+                        pendingWords[pendingWordCount + (int)i] = ReadCommandWord(position + i * 4);
+                }
+                // Snapshot the exact RDP packet and pre-command state, not the later GPU submission.
+                if (sRec != null)
+                {
+                    sRec.Tick(1, commandAddress, word0, word1);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, commandAddress, word0, word1);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
+                Commands++;
                 switch (opcode)
                 {
                     case 0x00:
@@ -303,10 +337,19 @@ namespace PX86.N64Emulator.HWController
                         TextureFormat = (word0 >> 21) & 7;
                         break;
                     case 0x3f:
+                    {
+                        uint format = (word0 >> 21) & 7;
                         ImageAddress = word1 & 0x00ffffff;
-                        ImageWidth = (word0 & 0x3ff) + 1;
                         ImageSize = (word0 >> 19) & 3;
+                        // Format values 5-7 are not RDP color-image formats.
+                        // The renderer has no format field in DrawOperation and would
+                        // otherwise treat an invalid 32-bit target as RGBA8888,
+                        // allowing malformed command data to paint guest RDRAM.
+                        // Keep the image registers but do not enqueue draws until
+                        // another valid SetColorImage selects a framebuffer.
+                        ImageWidth = format <= 4 ? (word0 & 0x3ff) + 1 : 0;
                         break;
+                    }
                     case 0x35:
                     {
                         ref TileDescriptor tile = ref Tiles[(int)((word1 >> 24) & 7)];
@@ -353,7 +396,7 @@ namespace PX86.N64Emulator.HWController
                         }
                         ref DrawOperation op = ref Operations[OperationCount++];
                         op = default;
-                        op.Command = position;
+                        op.Command = commandAddress;
                         op.CommandBytes = commandBytes;
                         op.Opcode = opcode;
                         op.Kind = opcode == 0x36 ? OperationFill :
@@ -377,6 +420,29 @@ namespace PX86.N64Emulator.HWController
                         op.CombineLow = CombineLow;
                         op.OtherModesHigh = OtherModes;
                         op.OtherModesLow = OtherModesLow;
+                        uint cycleType = (OtherModes >> 20) & 3u;
+                        if (cycleType == 1u)
+                            op.DrawFlags |= 2u;
+                        if (cycleType < 2u)
+                        {
+                            // These selectors are invariant for every pixel of this draw.
+                            uint rgbA = (CombineHigh >> 5) & 15u;
+                            uint rgbB = (CombineLow >> 24) & 15u;
+                            uint rgbC = CombineHigh & 31u;
+                            uint rgbD = (CombineLow >> 6) & 7u;
+                            uint alphaA = (CombineLow >> 21) & 7u;
+                            uint alphaB = (CombineLow >> 3) & 7u;
+                            uint alphaC = (CombineLow >> 18) & 7u;
+                            uint alphaD = CombineLow & 7u;
+                            if (rgbA == 2u || rgbB == 2u || rgbC is 2u or 9u || rgbD == 2u ||
+                                alphaA == 2u || alphaB == 2u || alphaC == 2u || alphaD == 2u)
+                                op.DrawFlags |= 2u;
+                            if (rgbA == 7u || (cycleType == 1u && ((CombineHigh >> 20) & 15u) == 7u))
+                                op.DrawFlags |= 4u;
+                            if (rgbC == 13u || alphaC == 0u ||
+                                (cycleType == 1u && (((CombineHigh >> 15) & 31u) == 13u || ((CombineHigh >> 9) & 7u) == 0u)))
+                                op.DrawFlags |= 8u;
+                        }
                         op.TextureAddress = TextureAddress;
                         op.TextureWidth = TextureWidth;
                         op.TextureFormat = TextureFormat;
@@ -464,10 +530,7 @@ namespace PX86.N64Emulator.HWController
                         {
                             for (uint i = 0; i < commandBytes / 4; i++)
                             {
-                                if ((Status & 1u) != 0)
-                                    packet[i] = *(uint*)(RAM.SPDMEMPtr + ((position + i * 4) & 0xfff));
-                                else
-                                    packet[i] = position + i * 4 <= RAM.InstalledRDRAMSize - 4 ? *(uint*)(RAM.RDRAMPtr + position + i * 4) : 0;
+                                packet[i] = buffered ? pendingWords[(int)i] : ReadCommandWord(position + i * 4);
                             }
                             packet[44] = op.SecondTileLine;
                             packet[45] = op.SecondTileTmem;
@@ -492,6 +555,19 @@ namespace PX86.N64Emulator.HWController
 
                             if (op.Kind == OperationTriangle)
                             {
+                                // Decode signed edge coefficients once. CPU binning and
+                                // both GPU passes consume these same fixed-point values.
+                                op.YH = (int)(packet[1] << 18) >> 18;
+                                op.YM = (int)(packet[1] >> 16) << 18 >> 18;
+                                op.YL = (int)(packet[0] << 18) >> 18;
+                                op.XH = ((int)(packet[4] << 4) >> 4) & ~1;
+                                op.XM = ((int)(packet[6] << 4) >> 4) & ~1;
+                                op.XL = ((int)(packet[2] << 4) >> 4) & ~1;
+                                op.DxH = ((int)(packet[5] << 2) >> 4) & ~1;
+                                op.DxM = ((int)(packet[7] << 2) >> 4) & ~1;
+                                op.DxL = ((int)(packet[3] << 2) >> 4) & ~1;
+                                if ((packet[0] & 0x00800000u) != 0)
+                                    op.DrawFlags |= 1u;
                                 int ym = ((int)((packet[1] >> 16) & 0x3fffu) << 18) >> 18;
                                 int yh = ((int)(packet[1] << 18)) >> 18;
                                 int yl = ((int)(packet[0] << 18)) >> 18;
@@ -533,7 +609,11 @@ namespace PX86.N64Emulator.HWController
                         // Unassigned opcodes do nothing.
                         break;
                 }
-                position += commandBytes;
+                position += remaining;
+                pendingWordCount = 0;
+                // Complete this batch before consuming commands after SyncFull.
+                if (fullSync)
+                    break;
             }
             completedAddress = position;
             return 0;
@@ -542,9 +622,8 @@ namespace PX86.N64Emulator.HWController
         public void Complete(uint completedAddress)
         {
             Current = completedAddress;
-            if (Current == End)
-                Status &= ~0x200u;
-            SubmissionPending = Current < End && (Status & 2u) == 0 && !awaitingPacket;
+            AcceptPointers();
+            RefreshSubmission();
         }
     }
 }

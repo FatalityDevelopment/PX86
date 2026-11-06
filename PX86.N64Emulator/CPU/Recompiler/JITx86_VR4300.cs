@@ -18,6 +18,7 @@ namespace PX86.N64Emulator
         // RuntimeState is the authoritative execution state of the chain and the
         // interpreter alike; compiled code addresses its fields directly.
         private static int StateOffset(string field) => (int)Marshal.OffsetOf<CPU.RuntimeState>(field);
+        internal static readonly int ICacheRaw32Offset = (int)Marshal.OffsetOf<ICacheEntry>(nameof(ICacheEntry.Raw32));
         internal static readonly int RunStateGlobalIndex = StateOffset(nameof(CPU.RuntimeState.GlobalIndex));
         internal static readonly int RunStateBranchIndex = StateOffset(nameof(CPU.RuntimeState.BranchIndex));
         internal static readonly int RunStateBranchPending = StateOffset(nameof(CPU.RuntimeState.BranchPending));
@@ -179,11 +180,13 @@ namespace PX86.N64Emulator
         // A store that missed the native path, or a DMA, wrote [physical, physical + bytes).
         public static void InvalidatePhysicalWrite(uint physical, uint bytes)
         {
-            if (_cpu == null || bytes == 0)
+            if (bytes == 0)
                 return;
             // A write into IMEM is also over the RSP's code.
             if (physical >= CPU.SPPhysicalBase + 0x1000 && physical < CPU.SPPhysicalBase + 0x2000)
                 JITx86_RSP.InvalidateImemWrite(physical - (CPU.SPPhysicalBase + 0x1000), bytes);
+            if (_cpu == null)
+                return;
             int start;
             if (physical < RAM.RDRAMSize)
                 start = (int)(physical >> 2);
@@ -218,6 +221,14 @@ namespace PX86.N64Emulator
             if ((ulong)windowIndex >= (ulong)cache.Length)
                 return IntPtr.Zero;
             int index = (int)windowIndex;
+
+            // A physical writer can change RDRAM without using the emulated CPU
+            // bus. If the native dispatcher spotted a different instruction word,
+            // invalidate the old decoded entry AND its dependent block heads before
+            // recompiling. Merely overwriting Raw32 would leave stale owners live.
+            if (cache[index].cacheValid && cache[index].Raw32 != cache.Words[index])
+                InvalidateOverlappingBlocksForWrite(cache.Region, cache.RegionLength,
+                    cache.RegionStart + index, 1);
 
             if (scanLimit <= 0)
                 scanLimit = DefaultLinearScanLimit;

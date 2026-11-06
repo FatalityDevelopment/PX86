@@ -1,9 +1,11 @@
-﻿using PX86.N64Emulator.Memory;
-using PX86.N64Emulator;
+using System;
+using System.Runtime.InteropServices;
+using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.HWController
 {
-    // Signal processor DMA and MMIO. RSP instruction execution is separate.
+    // SP DMA transfers complete at the MMIO length write. No host-side
+    // queued copy can outlive the request or delay RSP access to the data.
     public sealed unsafe partial class SP
     {
         private readonly MI mi;
@@ -12,11 +14,20 @@ namespace PX86.N64Emulator.HWController
         public uint DramAddress;
         public uint ReadLength;
         public uint WriteLength;
-        // SP_STATUS and SP_PC live in the RSP's native state (its recompiler reads them).
         internal readonly RSP.RspState* State;
         public uint Semaphore;
         public readonly RSP Processor;
         public bool RDPSubmissionPending => dpc.SubmissionPending;
+
+        private struct DmaTransfer
+        {
+            public uint MemAddress;
+            public uint DramAddress;
+            public uint Length;
+            public uint Count;
+            public uint Skip;
+            public bool ToRdram;
+        }
 
         public SP(MI interrupts, DPC commandProcessor)
         {
@@ -35,8 +46,6 @@ namespace PX86.N64Emulator.HWController
             mi.Pending &= ~MI.SP;
         }
 
-        // The RSP COP0 register file exposes eight SP DMA/control registers and
-        // eight RDP command registers. Decode the register index only once.
         public uint ReadCOP0(int index)
         {
             return index < 8 ? Read(0x04040000u + (uint)(index << 2)) : dpc.Read(0x04100000u + (uint)((index - 8) << 2));
@@ -45,9 +54,13 @@ namespace PX86.N64Emulator.HWController
         public void WriteCOP0(int index, uint value)
         {
             if (index < 8)
+            {
                 Write(0x04040000u + (uint)(index << 2), value);
+            }
             else
+            {
                 dpc.Write(0x04100000u + (uint)((index - 8) << 2), value);
+            }
         }
 
         public uint Read(uint address)
@@ -84,8 +97,12 @@ namespace PX86.N64Emulator.HWController
             }
             switch (address & 0xffff)
             {
-                case 0x00: MemAddress = value & 0x1ff8; break;
-                case 0x04: DramAddress = value & 0x00fffff8; break;
+                case 0x00:
+                    MemAddress = value & 0x1ff8;
+                    break;
+                case 0x04:
+                    DramAddress = value & 0x00fffff8;
+                    break;
                 case 0x08:
                     ReadLength = value;
                     Transfer(false, value);
@@ -95,7 +112,7 @@ namespace PX86.N64Emulator.HWController
                     Transfer(true, value);
                     break;
                 case 0x10:
-                    // A paired clear/set write leaves the flag unchanged.
+                    // DMA_BUSY and DMA_FULL are read-only hardware status bits.
                     if ((value & 3) == 1) State->Status &= ~1u;
                     else if ((value & 3) == 2) State->Status |= 1;
                     if ((value & 0x0004) != 0) State->Status &= ~2u;
@@ -119,52 +136,86 @@ namespace PX86.N64Emulator.HWController
 
         private void Transfer(bool toRdram, uint value)
         {
-            uint length = ((value & 0xfff) | 7u) + 1;
-            uint count = ((value >> 12) & 0xff) + 1;
-            uint skip = (value >> 20) & 0xfff;
-            for (uint block = 0; block < count; block++)
+            DmaTransfer transfer = new()
             {
-                for (uint i = 0; i < length; i++)
-                {
-                    uint mem = (MemAddress + i) & 0xfff;
-                    uint dram = (DramAddress + i) & 0x00ffffff;
-                    // DMA wraps within the selected 4 KiB bank. It must never
-                    // spill from DMEM into IMEM or from IMEM into DMEM.
-                    byte* sp = (MemAddress & 0x1000) != 0 ? RAM.SPIMEMPtr : RAM.SPDMEMPtr;
-                    uint offset = mem ^ 3;
-                    if (dram >= RAM.InstalledRDRAMSize)
-                    {
-                        if (!toRdram)
-                            sp[offset] = 0;
-                        continue;
-                    }
-                    if (toRdram)
-                        RAM.RDRAMPtr[dram ^ 3] = sp[offset];
-                    else
-                        sp[offset] = RAM.RDRAMPtr[dram ^ 3];
-                }
-                // Bytes DMA'd over decoded code stop it being valid.
-                if (toRdram)
-                    JITx86_VR4300.InvalidatePhysicalWrite(DramAddress & 0x00ffffff, length);
-                else
-                {
-                    uint bank = CPU.SPPhysicalBase | (MemAddress & 0x1000);
-                    uint start = MemAddress & 0xfff;
-                    uint first = Math.Min(length, 0x1000 - start);
-                    JITx86_VR4300.InvalidatePhysicalWrite(bank + start, first);
-                    if (first < length)
-                        JITx86_VR4300.InvalidatePhysicalWrite(bank, length - first);
-                    // And the RSP's own code, for a transfer into IMEM.
-                    if ((MemAddress & 0x1000) != 0)
-                    {
-                        JITx86_RSP.InvalidateImemWrite(start, first);
-                        if (first < length)
-                            JITx86_RSP.InvalidateImemWrite(0, length - first);
-                    }
-                }
-                MemAddress = (MemAddress & 0x1000) | ((MemAddress + length) & 0xfff);
-                DramAddress = (DramAddress + length + skip) & 0x00ffffff;
+                MemAddress = MemAddress,
+                DramAddress = DramAddress,
+                Length = ((value & 0xfff) | 7u) + 1,
+                Count = ((value >> 12) & 0xff) + 1,
+                Skip = (value >> 20) & 0xfffu,
+                ToRdram = toRdram
+            };
+            CompleteTransfer(ref transfer);
+        }
+
+        private void CompleteTransfer(ref DmaTransfer transfer)
+        {
+            for (uint i = 0; i < transfer.Count; i++)
+            {
+                TransferBlock(ref transfer);
+                if (i + 1 < transfer.Count)
+                    transfer.DramAddress = (transfer.DramAddress + transfer.Skip) & 0x00ffffff;
             }
+
+            MemAddress = transfer.MemAddress;
+            DramAddress = transfer.DramAddress;
+            if (transfer.ToRdram) WriteLength = 0xff8;
+            else ReadLength = 0xff8;
+            State->Status &= ~12u;
+        }
+
+        private void TransferBlock(ref DmaTransfer transfer)
+        {
+            byte* sp = (transfer.MemAddress & 0x1000) != 0 ? RAM.SPIMEMPtr : RAM.SPDMEMPtr;
+            uint mem = transfer.MemAddress & 0xfff;
+            uint dram = transfer.DramAddress & 0x00ffffff;
+            uint remaining = transfer.Length;
+            while (remaining != 0)
+            {
+                uint bytes = Math.Min(remaining, Math.Min(0x1000u - mem, 0x01000000u - dram));
+                if (dram < RAM.InstalledRDRAMSize)
+                {
+                    bytes = Math.Min(bytes, RAM.InstalledRDRAMSize - dram);
+                    if (((mem | dram | bytes) & 3) == 0)
+                    {
+                        if (transfer.ToRdram) NativeMemory.Copy(sp + mem, RAM.RDRAMPtr + dram, bytes);
+                        else NativeMemory.Copy(RAM.RDRAMPtr + dram, sp + mem, bytes);
+                    }
+                    else
+                    {
+                        for (uint i = 0; i < bytes; i++)
+                        {
+                            if (transfer.ToRdram) RAM.RDRAMPtr[(dram + i) ^ 3] = sp[(mem + i) ^ 3];
+                            else sp[(mem + i) ^ 3] = RAM.RDRAMPtr[(dram + i) ^ 3];
+                        }
+                    }
+                    if (transfer.ToRdram)
+                        JITx86_VR4300.InvalidatePhysicalWrite(dram, bytes);
+                }
+                else if (!transfer.ToRdram)
+                {
+                    if (((mem | bytes) & 3) == 0)
+                        NativeMemory.Clear(sp + mem, bytes);
+                    else
+                        for (uint i = 0; i < bytes; i++) sp[(mem + i) ^ 3] = 0;
+                }
+                remaining -= bytes;
+                mem = (mem + bytes) & 0xfff;
+                dram = (dram + bytes) & 0x00ffffff;
+            }
+
+            if (!transfer.ToRdram)
+            {
+                uint bank = CPU.SPPhysicalBase | (transfer.MemAddress & 0x1000);
+                uint start = transfer.MemAddress & 0xfff;
+                uint first = Math.Min(transfer.Length, 0x1000 - start);
+                JITx86_VR4300.InvalidatePhysicalWrite(bank + start, first);
+                if (first < transfer.Length)
+                    JITx86_VR4300.InvalidatePhysicalWrite(bank, transfer.Length - first);
+            }
+
+            transfer.MemAddress = (transfer.MemAddress & 0x1000) | ((transfer.MemAddress + transfer.Length) & 0xfff);
+            transfer.DramAddress = (transfer.DramAddress + transfer.Length) & 0x00ffffff;
         }
     }
 }

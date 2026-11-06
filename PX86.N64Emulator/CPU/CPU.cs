@@ -101,6 +101,7 @@ namespace PX86.N64Emulator
 
         public void Dispose()
         {
+            bus.mi.Unlink();
             if (runState != null)
                 NativeMemory.Free(runState);
             if (registerPin.IsAllocated)

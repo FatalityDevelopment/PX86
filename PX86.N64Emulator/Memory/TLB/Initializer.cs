@@ -116,7 +116,15 @@ namespace PX86.N64Emulator.Memory
                             // direct lookup table; high regions use sparse page indexes.
                             bool compatibility = (virtualAddress >> 32) == 0 &&
                                 (virtualAddress & 0xc000000000000000UL) == 0;
-                            if (compatibility && (low < 0x80000000 || low >= 0xc0000000))
+                            // EntryHi stores region/VPN2, not the sign-extension of
+                            // the 32-bit kernel VA. Its region-3 FF:xxxxxxxx pages
+                            // are accessed by the CPU at FFFFFFFFC0000000+
+                            // (cksseg/ckseg3), which uses table[] in Translate().
+                            bool compatibilityKernel =
+                                (virtualAddress & 0xffffffff00000000UL) == 0xc00000ff00000000UL &&
+                                low >= 0xc0000000;
+                            if ((compatibility || compatibilityKernel) &&
+                                (low < 0x80000000 || low >= 0xc0000000))
                             {
                                 page.Access = low < 0x80000000 ? (byte)(User | Supervisor | Kernel) :
                                     low < 0xe0000000 ? (byte)(Supervisor | Kernel) : Kernel;

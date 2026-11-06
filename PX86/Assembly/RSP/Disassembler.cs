@@ -64,7 +64,63 @@ namespace PX86
             icache->Vs = (byte)((word >> 11) & 31);
             icache->Vt = (byte)((word >> 16) & 31);
             icache->VectorOffset = unchecked((sbyte)((int)(word << 25) >> 25));
-            icache->Condition = (word >> 16) & 3;
+            // Scalar ALU results bypass the pipeline. Loads and coprocessor
+            // transfers do not; retain their dependencies with the decoded op.
+            uint reads = 0;
+            uint rs = 1u << icache->Rs;
+            uint rt = 1u << icache->Rt;
+            switch (word >> 26)
+            {
+                case 0:
+                    switch (word & 63)
+                    {
+                        case 0: case 2: case 3: reads = rt; break;
+                        case 8: case 9: reads = rs; break;
+                        case 4: case 6: case 7:
+                        case 0x20: case 0x21: case 0x22: case 0x23:
+                        case 0x24: case 0x25: case 0x26: case 0x27:
+                        case 0x2a: case 0x2b: reads = rs | rt; break;
+                    }
+                    break;
+                case 1: case 6: case 7:
+                case 8: case 9: case 10: case 11: case 12: case 13: case 14:
+                    reads = rs;
+                    break;
+                case 4: case 5:
+                    reads = rs | rt;
+                    break;
+                case 16: case 18:
+                    if (icache->Rs == 0 || icache->Rs == 2)
+                        icache->Flags = DelayedScalarResult | PipelineLoad | PipelineStore;
+                    else if (icache->Rs == 4 || icache->Rs == 6)
+                    {
+                        reads = rt;
+                        icache->Flags = PipelineLoad | PipelineStore;
+                    }
+                    break;
+                case 0x20: case 0x21: case 0x23:
+                case 0x24: case 0x25: case 0x27:
+                    reads = rs;
+                    icache->Flags = DelayedScalarResult | PipelineLoad;
+                    break;
+                case 0x22: case 0x26:
+                    reads = rs | rt;
+                    icache->Flags = DelayedScalarResult | PipelineLoad;
+                    break;
+                case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2e:
+                    reads = rs | rt;
+                    icache->Flags = PipelineStore;
+                    break;
+                case 0x32:
+                    reads = rs;
+                    icache->Flags = PipelineLoad;
+                    break;
+                case 0x3a:
+                    reads = rs;
+                    icache->Flags = PipelineStore;
+                    break;
+            }
+            icache->ScalarReadMask = reads & ~1u;
             icache->Flags2 = 0;
             return 4;
         }

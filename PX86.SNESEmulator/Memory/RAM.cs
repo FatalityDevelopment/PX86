@@ -4,35 +4,41 @@ namespace PX86.SNESEmulator.Memory
 {
     public static class RAM
     {
-        //========================================================================================================== Register Memory
-        // CPU register backings remain byte-oriented. Each CPU owns its own register layout.
+        //========================================================================================================== PROCESSOR REGISTERS
+        // Host-only register storage; these arrays are not SNES bus memory regions.
         public static readonly byte[] CPU_REGISTERS_SCPU = new byte[0x40];
         public static readonly byte[] CPU_REGISTERS_SMP = new byte[0x20];
         public static readonly byte[] CPU_REGISTERS_GSU = new byte[0x60];
 
-        //========================================================================================================== Memory Regions
-        // Physical memory only. Mirrored address ranges must not allocate duplicate storage.
-
-        //---------------------------------------------------------------------------------------------------------- S-CPU WRAM
-        // Banks 7E:0000-7F:FFFF, mirrored in 00-3F/80-BF:0000-1FFF.
+        //---------------------------------------------------------------------------------------------------------- S-CPU WORK RAM
+        // CPU       : 0x7E0000 - 0x7FFFFF (128 KiB physical WRAM)
+        // Mirror    : banks 00-3F and 80-BF at offsets 0x0000 - 0x1FFF.
+        // WRAM data port is accessed through 0x2180-0x2183 in mapped I/O banks.
         public const int SIZE_WRAM = 0x20000;
         public static readonly byte[] WRAM = new byte[SIZE_WRAM];
 
-        //---------------------------------------------------------------------------------------------------------- S-SMP ARAM
-        // SMP 0000-FFFF. The 64-byte startup protocol is implemented by SMP.IPLInit() and IPLRunX().
+        //---------------------------------------------------------------------------------------------------------- S-SMP AUDIO RAM
+        // SMP       : 0x0000 - 0xFFFF (64 KiB ARAM, local to the SPC700)
+        // IPL ROM overlays the top 64 bytes when enabled; it is not part of ARAM.
+        // S-CPU communicates with the SMP through I/O ports, not a direct ARAM mapping.
         public const int SIZE_ARAM = 0x10000;
         public static readonly byte[] ARAM = new byte[SIZE_ARAM];
 
-        //---------------------------------------------------------------------------------------------------------- PPU VRAM
-        // PPU-local storage. The S-CPU reaches it through PPU registers, not directly.
+        //---------------------------------------------------------------------------------------------------------- S-PPU VIDEO RAM
+        // PPU-local 64 KiB VRAM; accessed by the S-CPU through PPU data ports.
+        // Does not occupy a direct S-CPU RAM address range.
         public const int SIZE_VRAM = 0x10000;
         public static readonly byte[] VRAM = new byte[SIZE_VRAM];
 
-        //---------------------------------------------------------------------------------------------------------- PPU CGRAM
+        //---------------------------------------------------------------------------------------------------------- S-PPU COLOR GENERATOR RAM
+        // PPU-local 512-byte CGRAM (256 x 15-bit color entries).
+        // S-CPU reaches it through 0x2121/0x2122, not direct bus memory.
         public const int SIZE_CGRAM = 0x200;
         public static readonly byte[] CGRAM = new byte[SIZE_CGRAM];
 
-        //---------------------------------------------------------------------------------------------------------- PPU OAM
+        //---------------------------------------------------------------------------------------------------------- S-PPU OBJECT ATTRIBUTE MEMORY
+        // PPU-local 544-byte OAM (512-byte low table + 32-byte high table).
+        // S-CPU accesses it via 0x2102-0x2104, not a direct RAM mapping.
         public const int SIZE_OAM = 0x220;
         public static readonly byte[] OAM = new byte[SIZE_OAM];
     }

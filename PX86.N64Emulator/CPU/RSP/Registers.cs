@@ -57,6 +57,10 @@ namespace PX86.N64Emulator
             // SP_PC and SP_STATUS (HWController.SP's PC and Status).
             public uint PC;
             public uint Status;
+            // Previous two issue stages: delayed scalar destination mask;
+            // bit zero records a load because GPR zero never has a dependency.
+            public uint ScalarStage0;
+            public uint ScalarStage1;
             // Recompiled vector instructions' spill space (not architectural state).
             public fixed ushort VectorScratch[4 * 8];
         }

@@ -7,7 +7,7 @@ using MainCPU = PX86.GBAEmulator.CPU.CPU;
 
 namespace PX86.GBAEmulator
 {
-    public sealed unsafe partial class Program : IConsoleBackend
+    public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
         public IPINE PINE { get; } = new Debugger.PINE();
 
@@ -278,6 +278,7 @@ namespace PX86.GBAEmulator
             long target;
             while (true)
             {
+                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -424,6 +425,7 @@ namespace PX86.GBAEmulator
 
         public void Stop()
         {
+            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             Save();
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();

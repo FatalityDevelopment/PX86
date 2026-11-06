@@ -15,6 +15,14 @@ namespace PX86.N64Emulator.HWController
             scanlinePhase = r.ReadInt64(); Frames = r.ReadUInt64(); VideoClock = r.ReadInt64();
             if (version < 3)
                 scanlinePhase /= Program.CPUClockHz;
+            if (version < 23)
+            {
+                // Earlier states counted half-lines and used twice the video clock.
+                if ((Registers[Current] & 1) != 0)
+                    scanlinePhase += (Registers[HSync] & 0xfff) + 1;
+                scanlinePhase /= 2;
+                Registers[Current] &= ~1u;
+            }
         }
     }
 }

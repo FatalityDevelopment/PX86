@@ -140,7 +140,8 @@ namespace PX86
             if (!GetWindowRect(owner, out RECT rect))
                 return;
 
-            int x = rect.right;
+            bool dockLeft = Settings.GetString("debug_metrics_position") == "Left";
+            int x = dockLeft ? rect.left : rect.right;
             int y = rect.top;
             int height = rect.bottom - rect.top;
 
@@ -149,22 +150,31 @@ namespace PX86
                 out RECT mainFrame, Marshal.SizeOf<RECT>()) == 0 &&
                 mainFrame.right > mainFrame.left && mainFrame.bottom > mainFrame.top)
             {
-                x = mainFrame.right;
+                x = dockLeft ? mainFrame.left : mainFrame.right;
                 y = mainFrame.top;
                 height = mainFrame.bottom - mainFrame.top;
             }
 
-            if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                out RECT debugFrame, Marshal.SizeOf<RECT>()) == 0 &&
-                debugFrame.right > debugFrame.left && debugFrame.bottom > debugFrame.top &&
-                GetWindowRect(hwnd, out RECT debugOuter))
+            int visibleWidth = 440;
+            int leftInset = 0;
+            int rightInset = 0;
+            if (GetWindowRect(hwnd, out RECT debugOuter))
             {
-                x -= debugFrame.left - debugOuter.left;
-                int topInset = debugFrame.top - debugOuter.top;
-                y -= topInset;
-                if (matchHeight)
-                    height += topInset + debugOuter.bottom - debugFrame.bottom;
+                visibleWidth = debugOuter.right - debugOuter.left;
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                    out RECT debugFrame, Marshal.SizeOf<RECT>()) == 0 &&
+                    debugFrame.right > debugFrame.left && debugFrame.bottom > debugFrame.top)
+                {
+                    visibleWidth = debugFrame.right - debugFrame.left;
+                    leftInset = debugFrame.left - debugOuter.left;
+                    rightInset = debugOuter.right - debugFrame.right;
+                    int topInset = debugFrame.top - debugOuter.top;
+                    y -= topInset;
+                    if (matchHeight)
+                        height += topInset + debugOuter.bottom - debugFrame.bottom;
+                }
             }
+            x = dockLeft ? x - visibleWidth - rightInset : x - leftInset;
 
             if (matchHeight)
             {

@@ -21,7 +21,7 @@ namespace PX86.N64Emulator
     //
     // Chain ABI: RBX = R14 = RSP.RspState (GPRs, vector file, accumulators, flags, SP_PC,
     // SP_STATUS), R12 = DMEM, R13 = the VR4300 code-valid bytes of DMEM, RSI = context,
-    // R15 = instructions run by this call.
+    // R15 = RCP clocks consumed by this call, including pipeline stalls.
     public static unsafe partial class JITx86_RSP
     {
         public static bool EnableTraceLog = false;
@@ -41,6 +41,8 @@ namespace PX86.N64Emulator
         internal static readonly int StateDividerResult = StateOffset(nameof(RSP.RspState.DividerResult));
         internal static readonly int StatePC = StateOffset(nameof(RSP.RspState.PC));
         internal static readonly int StateStatus = StateOffset(nameof(RSP.RspState.Status));
+        internal static readonly int StateScalarStage0 = StateOffset(nameof(RSP.RspState.ScalarStage0));
+        internal static readonly int StateScalarStage1 = StateOffset(nameof(RSP.RspState.ScalarStage1));
         internal static readonly int StateStop = StateOffset(nameof(RSP.RspState.Stop));
         internal static readonly int ICachePCOffset = (int)Marshal.OffsetOf<ICacheEntry>(nameof(ICacheEntry.PC));
 
@@ -281,6 +283,10 @@ namespace PX86.N64Emulator
             X64Emitter x = _pendingDelayEmitter ??= new X64Emitter();
             x.Reset();
             x.DeferredMemoryPlan = p;
+            // Delay-slot stubs are emitted outside X86BlockBuilder and do not
+            // preload its read-only vector cache. Use architectural backing.
+            if (readOnlyVectorCache != null)
+                Array.Clear(readOnlyVectorCache, 0, readOnlyVectorCache.Length);
             // The slot runs with the jump consumed (the interpreter clears it first).
             x.MovMem8Imm8(p.IsBranchingBase, StateIsBranching, 0);
             x.Mov32(X64Reg.RAX, p.IsBranchingBase, StateBranchTarget);
@@ -289,6 +295,10 @@ namespace PX86.N64Emulator
             p.EmittingDelaySlot = false;
             if (IsControlFlowWithDelaySlot(ref op))
                 return IntPtr.Zero;
+            x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
+            x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
+            x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
+            x.Add64Imm(p.Count, 1);
             x.Mov32(X64Reg.RAX, X64Reg.RSP, ChainPendingTargetRsp);
             x.MovMem32(p.IsBranchingBase, StatePC, X64Reg.RAX);
             X86BlockEmitter.EmitReturnBlock(x, p, 0);

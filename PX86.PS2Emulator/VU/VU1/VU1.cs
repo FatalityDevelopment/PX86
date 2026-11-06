@@ -608,7 +608,9 @@ namespace PX86.PS2Emulator.VU.VU1
             vu0.v0registers->vu1Control = control;
         }
 
-        public unsafe uint Run(uint cycles)
+        public bool startRec;
+
+        public unsafe uint Run(uint cycles, SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             uint ran = 0;
 
@@ -769,6 +771,26 @@ namespace PX86.PS2Emulator.VU.VU1
 
                 short upperIndex = ic.UpperIndex;
                 short lowerIndex = ic.LowerIndex;
+
+
+                if (sRec != null)
+                {
+                    sRec.Tick(1, pos << 2, lower, upper);
+                    if (startRec)
+                    {
+                        sRec.Start(sRecLoopMode, sRecAllowInts, pos << 2, lower, upper);
+                        if (sRec.LimitReached())
+                        {
+                            sRec.Reset();
+                            startRec = false;
+                        }
+                    }
+                    else if (sRec.IsRecording)
+                    {
+                        sRec.Stop(1);
+                        sRec.Reset();
+                    }
+                }
 
                 v1registers->position = pos + 2;
 
