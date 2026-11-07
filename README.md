@@ -84,6 +84,34 @@ Open the in-game overlay for supported session controls and game, console, and s
 
 PX86 includes runtime diagnostics and performance metrics to help inspect emulator behavior, track down problems, and monitor execution while games are running. The live performance display also showcases the speed PX86 can achieve when running demanding titles—not just whether a game starts, but how well it performs.
 
+### Memory inspection and disassembly
+
+The built-in debugger provides memory inspection in assembly and aligned data views. The assembly view shows instruction addresses and decoded operations, while the aligned byte view places hexadecimal data alongside its corresponding text representation.
+
+<p align="center">
+  <a href="Screenshots/debugger_ram_asm.png"><img src="Screenshots/debugger_ram_asm.png" alt="PX86 debugger memory view showing instruction disassembly" width="720"></a>
+</p>
+
+<p align="center">
+  <a href="Screenshots/debugger_byteview.png"><img src="Screenshots/debugger_byteview.png" alt="PX86 debugger displaying hexadecimal memory bytes and their text representation" width="720"></a>
+</p>
+
+### Processor inspection
+
+Processor views pair live instruction disassembly with register values for the selected CPU. The screenshots below show the PlayStation 2 EE register view and an N64 development session with its debugger open alongside gameplay.
+
+<p align="center">
+  <a href="Screenshots/debugger_ee.png"><img src="Screenshots/debugger_ee.png" alt="PX86 debugger showing PlayStation 2 EE processor registers and disassembly" width="720"></a>
+</p>
+
+<p align="center">
+  <a href="Screenshots/debugger_n64.png"><img src="Screenshots/debugger_n64.png" alt="Nintendo 64 gameplay displayed alongside the PX86 debugger" width="720"></a>
+</p>
+
+### Live performance metrics
+
+The performance display provides runtime information while a game is running, complementing the debugger's instruction and memory views.
+
 <p align="center">
   <a href="Screenshots/game_metrics_ps2.png"><img src="Screenshots/game_metrics_ps2.png" alt="Gameplay with live emulator debugging and performance metrics" width="720"></a>
 </p>
@@ -102,6 +130,22 @@ From the library to actual gameplay, PX86 brings different generations of games 
 
 <p align="center">
   <a href="Screenshots/game_gba.png"><img src="Screenshots/game_gba.png" alt="Pokémon FireRed running in PX86" width="720"></a>
+</p>
+
+### Graphics scaling
+
+Graphics rendering and scaling settings vary by console. These development screenshots compare the same N64 game scene at its native rendering resolution and with 720p rendering selected.
+
+**Native resolution**
+
+<p align="center">
+  <a href="Screenshots/upscaling_n64_native.png"><img src="Screenshots/upscaling_n64_native.png" alt="Nintendo 64 gameplay shown at native rendering resolution" width="720"></a>
+</p>
+
+**720p rendering**
+
+<p align="center">
+  <a href="Screenshots/upscaling_n64_720p.png"><img src="Screenshots/upscaling_n64_720p.png" alt="The same Nintendo 64 game scene with 720p rendering selected" width="720"></a>
 </p>
 
 ## Getting started
