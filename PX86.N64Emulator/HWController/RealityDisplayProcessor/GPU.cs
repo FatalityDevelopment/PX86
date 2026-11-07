@@ -1220,6 +1220,18 @@ namespace PX86.N64Emulator.HWController
                 return;
             uint startBlock = (uint)(first >> RDRAMWritebackShift);
             uint endBlock = (uint)((Math.Min(end, RAM.RDRAMSize) + RDRAMWritebackBytes - 1ul) >> RDRAMWritebackShift);
+            if (count != 0)
+            {
+                ulong previous = buffer[count - 1];
+                uint previousStart = (uint)(previous >> 32);
+                uint previousEnd = (uint)previous;
+                if (startBlock <= previousEnd && endBlock >= previousStart)
+                {
+                    buffer[count - 1] = ((ulong)Math.Min(startBlock, previousStart) << 32) |
+                        Math.Max(endBlock, previousEnd);
+                    return;
+                }
+            }
             if (count == buffer.Length)
                 Array.Resize(ref buffer, buffer.Length * 2);
             buffer[count++] = ((ulong)startBlock << 32) | endBlock;

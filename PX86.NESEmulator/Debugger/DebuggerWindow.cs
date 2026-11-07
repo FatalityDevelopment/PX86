@@ -25,6 +25,24 @@ namespace PX86.NESEmulator
             ("CHR RAM", 0x0000u, bus.cartridge.CHR.Length * 1, 0),
         ];
 
+        ulong IConsoleDebugger.ExecutionPC(int processor) =>
+            processor == 0 && cpu != null && cpu.runState != null ? cpu.PC : ulong.MaxValue;
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (processor != 0 || cpu == null || cpu.runState == null || bus == null ||
+                address > ushort.MaxValue || length < 1 || length > 4096) return [];
+            byte[] bytes = new byte[length];
+            for (int i = 0; i < length; i++)
+            {
+                int at = (ushort)(address + (uint)i);
+                if (at < 0x2000) bytes[i] = bus.ram.WRAM[at & 0x7FF];
+                else if (at >= 0x4020) bytes[i] = bus.cartridge.ReadCPU(at);
+                else return [];
+            }
+            return bytes;
+        }
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (length < 1 || length > 4096) return [];

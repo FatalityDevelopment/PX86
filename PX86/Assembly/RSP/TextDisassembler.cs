@@ -7,6 +7,7 @@ namespace PX86
     {
         public static string Disassemble(uint word)
         {
+            if (word == 0) return "nop";
             int index = Fetch(word);
             if (index < 0) return "illegal";
             for (int i = 0; i < TextForms.Length; i++)
@@ -19,10 +20,17 @@ namespace PX86
                 int vs = rd, vt = rt, vd = fd;
                 int e = form.Kind == 2 ? (int)((word >> 7) & 15) : (int)((word >> 21) & 15);
                 int off = unchecked((sbyte)((int)(word << 25) >> 25));
-                text = text.Replace("{base}", "$r" + rs).Replace("{vo}", off.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                text = text.Replace("{base}", GetRegStr(rs)).Replace("{vo}", off.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{vd}", "$v" + vd).Replace("{vs}", "$v" + vs).Replace("{vt}", "$v" + vt).Replace("{ve}", e.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{fd}", "$f" + fd).Replace("{fs}", "$f" + fs).Replace("{ft}", "$f" + ft);
-                text = text.Replace("{rs}", "$r" + rs).Replace("{rt}", "$r" + rt).Replace("{rd}", "$r" + rd);
+                bool coprocessorReg = form.Syntax.StartsWith("mfc", StringComparison.Ordinal) ||
+                    form.Syntax.StartsWith("mtc", StringComparison.Ordinal) ||
+                    form.Syntax.StartsWith("dmfc", StringComparison.Ordinal) ||
+                    form.Syntax.StartsWith("dmtc", StringComparison.Ordinal) ||
+                    form.Syntax.StartsWith("cfc", StringComparison.Ordinal) ||
+                    form.Syntax.StartsWith("ctc", StringComparison.Ordinal);
+                text = text.Replace("{rs}", GetRegStr(rs)).Replace("{rt}", GetRegStr(rt))
+                    .Replace("{rd}", coprocessorReg ? "$c" + rd : GetRegStr(rd));
                 text = text.Replace("{sa}", ((word >> 6) & 31).ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{imm}", "$" + ((ushort)word).ToString("X4"));
                 text = text.Replace("{rel}", "$" + ((ushort)word).ToString("X4"));

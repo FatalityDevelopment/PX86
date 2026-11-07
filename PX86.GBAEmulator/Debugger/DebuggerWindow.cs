@@ -26,6 +26,34 @@ namespace PX86.GBAEmulator
             ("CPU Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 1, 0),
         ];
 
+        ulong IConsoleDebugger.ExecutionPC(int processor) =>
+            processor == 0 && cpu != null && cpu.runState != null ? cpu.Position : ulong.MaxValue;
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (processor != 0 || cpu == null || cpu.runState == null || bus == null ||
+                address > uint.MaxValue || length < 1 || length > 4096) return [];
+            byte[] bytes = new byte[length];
+            int count = 0;
+            for (uint at = (uint)address; count < length; at++)
+            {
+                if (at >= 0x08000000u && at < 0x0E000000u)
+                {
+                    uint index = at & 0x1FFFFFFu;
+                    if (index >= (uint)bus.cartridge.ROMSize) break;
+                    bytes[count++] = bus.cartridge.ROM[(int)index];
+                    continue;
+                }
+                if (at >= 0x10000000u) break;
+                ref var entry = ref bus.table[at >> 12];
+                if (entry.mem8 == null || entry.ramType == Memory.Bus.Hardware ||
+                    entry.ramType == Memory.Bus.SaveRAM || entry.ramType == Memory.Bus.Unmapped) break;
+                bytes[count++] = entry.mem8[entry.pBase + (int)(at & 0xFFFu)];
+            }
+            if (count != bytes.Length) Array.Resize(ref bytes, count);
+            return bytes;
+        }
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (length < 1 || length > 4096) return [];

@@ -28,6 +28,78 @@ namespace PX86.SNESEmulator
             ("GSU Registers", 0x00000000u, RAM.CPU_REGISTERS_GSU.Length * 1, 2),
         ];
 
+        ulong IConsoleDebugger.ExecutionPC(int processor) => processor switch
+        {
+            0 when scpu != null && scpu.runState != null => ((uint)*scpu.PBR << 16) | scpu.GPr[SCPU.SCPU.PC].u16,
+            1 when smp != null && smp.runState != null => smp.GPr[SMP.SMP.PC].u16,
+            2 when bus != null && bus.gsu != null && bus.gsu.GPr != null =>
+                ((uint)bus.gsu.programBank << 16) | bus.gsu.GPr[15].u16,
+            _ => ulong.MaxValue
+        };
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (bus == null || address > 0xFFFFFF || length < 1 || length > 4096) return [];
+            byte[] bytes = new byte[length];
+            int count = 0;
+            for (; count < length;)
+            {
+                uint at = processor == 1 ? (ushort)((ushort)address + count)
+                    : ((uint)address & 0xFF0000u) | (ushort)((ushort)address + count);
+                if (processor == 0)
+                {
+                    if (scpu == null || scpu.runState == null || at > 0xFFFFFF) break;
+                    ref var entry = ref bus.table[at >> 12];
+                    if (entry.mem8 == null) break;
+                    int offset = entry.pBase + (int)(at & 0xFFF);
+                    bytes[count++] = entry.mem8[offset < entry.size ? offset : offset % entry.size];
+                }
+                else if (processor == 1)
+                {
+                    if (smp == null || smp.runState == null || at > 0xFFFF) break;
+                    bytes[count++] = bus.AudioIPL && at >= 0xFFC0
+                        ? SMP.SMP.IPLROM[at & 63] : RAM.ARAM[at];
+                }
+                else if (processor == 2)
+                {
+                    if (bus.gsu == null || bus.gsu.GPr == null || at > 0xFFFFFF) break;
+                    int bank = (int)((at >> 16) & 0x7F);
+                    ushort position = (ushort)at;
+                    int cached = (ushort)(position - bus.gsu.cacheBase);
+                    if (cached < 512 && bus.gsu.cacheValid[cached >> 4])
+                    {
+                        bytes[count++] = bus.gsu.cache[cached];
+                        continue;
+                    }
+                    int physical;
+                    if (bank < 0x40) physical = bank << 15 | (position & 0x7FFF);
+                    else if (bank <= 0x5F) physical = (int)(at & 0x1FFFFF);
+                    else if (bank < 0x60 || bank > 0x7F) break;
+                    else
+                    {
+                        if (bus.cartridge.SRAMSize == 0) break;
+                        bytes[count++] = bus.cartridge.SRAM[(int)(at & 0x1FFFFF) % bus.cartridge.SRAMSize];
+                        continue;
+                    }
+                    int size = bus.cartridge.ROMSize;
+                    if (size == 0) break;
+                    int origin = 0;
+                    int bit = 1 << 23;
+                    int remain = size;
+                    while (physical >= remain)
+                    {
+                        while ((physical & bit) == 0) bit >>= 1;
+                        physical -= bit;
+                        if (remain > bit) { remain -= bit; origin += bit; }
+                    }
+                    bytes[count++] = bus.cartridge.ROM[origin + physical];
+                }
+                else break;
+            }
+            if (count != bytes.Length) Array.Resize(ref bytes, count);
+            return bytes;
+        }
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (length < 1 || length > 4096) return [];

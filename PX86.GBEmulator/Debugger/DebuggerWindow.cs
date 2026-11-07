@@ -26,6 +26,18 @@ namespace PX86.GBEmulator
             ("CPU Registers", 0x00000000u, bus.ram.CPU_REGISTERS.Length * 1, 0),
         ];
 
+        ulong IConsoleDebugger.ExecutionPC(int processor) =>
+            processor == 0 && cpu != null && cpu.runState != null ? cpu.Position : ulong.MaxValue;
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (processor != 0 || cpu == null || cpu.runState == null || bus == null ||
+                address > ushort.MaxValue || length < 1 || length > 4096) return [];
+            byte[] bytes = new byte[length];
+            for (int i = 0; i < length; i++) bytes[i] = bus.Read((ushort)(address + (uint)i));
+            return bytes;
+        }
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (length < 1 || length > 4096) return [];

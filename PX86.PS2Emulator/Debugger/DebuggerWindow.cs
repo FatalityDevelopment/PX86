@@ -53,6 +53,74 @@ namespace PX86.PS2Emulator
             ("DEV9", 0x1E000000u, RAM.DEV9.Length * 4, 3),
         ];
 
+        ulong IConsoleDebugger.ExecutionPC(int processor) => processor switch
+        {
+            0 when ee != null && ee.runState != null => (uint)ee.Position,
+            1 when vu0 != null => 0x11000000u + (uint)vu0.Position,
+            2 when vu1 != null => 0x11008000u + (uint)vu1.Position,
+            3 when iop != null && iop.runState != null => (uint)iop.Position,
+            _ => ulong.MaxValue
+        };
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (address > uint.MaxValue || length < 4 || length > 4096 || (address & 3) != 0) return [];
+            byte[] bytes = new byte[length & ~3];
+            int done = 0;
+            for (; done + 4 <= bytes.Length; done += 4)
+            {
+                uint addr = (uint)address + (uint)done;
+                uint value;
+                if (processor == 1 || processor == 2)
+                {
+                    uint origin = processor == 1 ? 0x11000000u : 0x11008000u;
+                    uint[] code = processor == 1 ? RAM.VU0_CODE : RAM.VU1_CODE;
+                    uint offset = addr - origin;
+                    if (addr < origin || (offset >> 2) >= code.Length) break;
+                    value = code[offset >> 2];
+                }
+                else if (processor == 0 && ee != null && ee.runState != null)
+                {
+                    uint current = (uint)ee.Position;
+                    if (ee.execRAM != null && (addr >> 12) == (current >> 12) && addr >= ee.runState->BaseAddress &&
+                        (addr - ee.runState->BaseAddress) / 4 < (uint)ee.execRAM.Length &&
+                        (addr & 0xF0000000u) == (current & 0xF0000000u))
+                        value = ee.execRAM[(addr - ee.runState->BaseAddress) >> 2];
+                    else
+                    {
+                        uint mappedBase = 0, offset = 0;
+                        uint[] backing = null!;
+                        if (ee.tlb.TranslateAddress(addr, ref mappedBase, ref offset, ref backing) != 0 ||
+                            backing == null || (offset >> 2) >= backing.Length) break;
+                        value = backing[offset >> 2];
+                    }
+                }
+                else if (processor == 3 && iop != null && iop.runState != null)
+                {
+                    uint current = (uint)iop.Position;
+                    if (iop.execRAM != null && (addr >> 12) == (current >> 12) && addr >= iop.runState->BaseAddress &&
+                        (addr - iop.runState->BaseAddress) / 4 < (uint)iop.execRAM.Length &&
+                        (addr & 0xF0000000u) == (current & 0xF0000000u))
+                        value = iop.execRAM[(addr - iop.runState->BaseAddress) >> 2];
+                    else
+                    {
+                        uint mappedBase = 0, offset = 0;
+                        uint[] backing = null!;
+                        if (iop.tlb.TranslateAddress(addr, ref mappedBase, ref offset, ref backing) != 0 ||
+                            backing == null || (offset >> 2) >= backing.Length) break;
+                        value = backing[offset >> 2];
+                    }
+                }
+                else break;
+                bytes[done] = (byte)value;
+                bytes[done + 1] = (byte)(value >> 8);
+                bytes[done + 2] = (byte)(value >> 16);
+                bytes[done + 3] = (byte)(value >> 24);
+            }
+            if (done != bytes.Length) Array.Resize(ref bytes, done);
+            return bytes;
+        }
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (length < 1 || length > 4096) return [];

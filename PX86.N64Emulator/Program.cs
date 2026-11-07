@@ -616,18 +616,25 @@ namespace PX86.N64Emulator
                 long vSync = (bus.vi.Registers[VI.VSync] & 0x3ff) + 1L;
                 long framePeriod = (long)Math.Round(Stopwatch.Frequency *
                     (double)(hSync * vSync) / (2.0 * bus.vi.VideoClock));
-                long target = frameTime + Math.Max(framePeriod, 1L);
+                framePeriod = Math.Max(framePeriod, 1L);
+                long target = frameTime + framePeriod;
                 long now = Stopwatch.GetTimestamp();
                 if (now < target)
                 {
-                    while (Stopwatch.GetTimestamp() < target)
-                        Thread.SpinWait(8);
-                    frameTime = target;
+                    // Yield most of the remaining budget and spin only near the deadline.
+                    // This avoids monopolizing a core while the renderer or audio needs it.
+                    while ((now = Stopwatch.GetTimestamp()) < target)
+                    {
+                        if (target - now > Stopwatch.Frequency / 1000)
+                            Thread.Sleep(0);
+                        else
+                            Thread.SpinWait(8);
+                    }
                 }
-                else
-                {
-                    frameTime = now;
-                }
+                // A slow frame must not reset the deadline: the following fast frames
+                // need their unused time to catch up. Only discard a sustained backlog,
+                // so prolonged slow motion cannot build up unlimited pacing debt.
+                frameTime = now - target > framePeriod * 3 ? now : target;
             }
         }
 

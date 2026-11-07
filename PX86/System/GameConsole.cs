@@ -175,6 +175,9 @@ namespace PX86
         (string Name, uint Start, int Length, int Processor)[] MemoryRegions();
         string[] Processors();
         byte[] ReadMemory(int region, uint offset, int length);
+        // Processor-side assembly reads executable bytes by guest PC, not by Memory tab region.
+        ulong ExecutionPC(int processor) => ulong.MaxValue;
+        byte[] ReadExecution(int processor, ulong address, int length) => [];
         bool WriteMemory(int region, uint offset, byte[] data);
         string ReadRegisters(int processor);
         bool WriteRegister(int processor, string name, string value);

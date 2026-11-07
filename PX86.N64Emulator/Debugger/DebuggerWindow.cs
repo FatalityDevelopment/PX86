@@ -50,6 +50,65 @@ namespace PX86.N64Emulator
             }
         }
 
+        ulong IConsoleDebugger.ExecutionPC(int processor)
+        {
+            if (processor == 0 && cpu != null && cpu.runState != null)
+                return cpu.runState->GlobalIndex << 2;
+            if (processor == 1 && bus != null && bus.sp != null && bus.sp.Processor != null && bus.sp.Processor.State != null)
+                return bus.sp.Processor.State->PC & 0xFFCu;
+            return ulong.MaxValue;
+        }
+
+        byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
+        {
+            if (length < 4 || length > 4096 || (address & 3) != 0) return [];
+            if (processor == 1)
+            {
+                if ((bus == null || bus.sp == null || bus.sp.Processor == null || bus.sp.Processor.State == null) || address > 0xFFCu) return [];
+                int words = Math.Min(length / 4, (int)((0x1000UL - address) / 4));
+                byte[] data = new byte[words * 4];
+                for (int i = 0; i < words; i++)
+                {
+                    uint value = RAM.SP_IMEM[(int)(address >> 2) + i];
+                    int pos = i * 4;
+                    data[pos] = (byte)(value >> 24);
+                    data[pos + 1] = (byte)(value >> 16);
+                    data[pos + 2] = (byte)(value >> 8);
+                    data[pos + 3] = (byte)value;
+                }
+                return data;
+            }
+            if (processor != 0 || cpu == null || cpu.runState == null) return [];
+
+            // Use the selected execution page where possible. The host page map is
+            // the same indexed mapping used by the CPU for neighboring instructions.
+            // This read neither changes PC nor raises guest TLB exceptions.
+            byte[] bytes = new byte[(length / 4) * 4];
+            int done = 0;
+            for (; done < bytes.Length; done += 4)
+            {
+                ulong position = address + (uint)done;
+                ulong index = position >> 2;
+                uint word;
+                if (cpu.runState->ExecRAM != null && cpu.runState->ExecPage == (index >> 10))
+                    word = cpu.runState->ExecRAM[(uint)index & 1023];
+                else
+                {
+                    uint low = (uint)position;
+                    if (position != low && position != unchecked((ulong)(long)(int)low)) break;
+                    ref var page = ref cpu.tlb.table[low >> 12];
+                    if ((page.Flags & 3) != 3 || (page.Access & *cpu.tlb.Mode) == 0 || page.Memory == null) break;
+                    word = ((uint*)page.Memory)[(low & 0xFFF) >> 2];
+                }
+                bytes[done] = (byte)(word >> 24);
+                bytes[done + 1] = (byte)(word >> 16);
+                bytes[done + 2] = (byte)(word >> 8);
+                bytes[done + 3] = (byte)word;
+            }
+            if (done != bytes.Length) Array.Resize(ref bytes, done);
+            return bytes;
+        }
+
         private readonly ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
 
         // UI writes are applied on the emulation thread between execution quanta.
@@ -111,6 +170,52 @@ namespace PX86.N64Emulator
             }
         }
 
+        private static readonly string[] VR4300GprNames =
+        [
+            "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"
+        ];
+
+        // Unimplemented/reserved COP0 indices are not CPU registers to edit.
+        private static readonly string?[] VR4300Cop0Names =
+        [
+            "index", "random", "entrylo0", "entrylo1", "context", "pagemask", "wired", null,
+            "badvaddr", "count", "entryhi", "compare", "status", "cause", "epc", "prid",
+            "config", "lladdr", "watchlo", "watchhi", "xcontext", null, null, null,
+            null, null, "parityerr", "cacheerr", "taglo", "taghi", "errorepc", null
+        ];
+
+        // Only the live debugger presentation changes. SessionFrame's encoded names
+        // are retained for save states and recorded frame deltas.
+        private static string FormatVR4300Registers(string raw)
+        {
+            StringBuilder output = new StringBuilder(raw.Length);
+            foreach (string entry in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int equals = entry.IndexOf('=');
+                if (equals <= 0) continue;
+                string name = entry[..equals];
+                if (name.Length > 1 && name[0] == 'r' && int.TryParse(name.AsSpan(1), out int gpr) && (uint)gpr < 32)
+                    name = VR4300GprNames[gpr];
+                else if (name.StartsWith("cp0.", StringComparison.Ordinal) &&
+                    int.TryParse(name.AsSpan(4), out int cp0) && (uint)cp0 < 32)
+                {
+                    string? register = VR4300Cop0Names[cp0];
+                    if (register == null) continue;
+                    name = register;
+                }
+                if ((name is "pc" or "epc" or "errorepc" or "badvaddr") &&
+                    ulong.TryParse(entry.AsSpan(equals + 1), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out ulong address))
+                    output.Append(name).Append('=').Append(((uint)address).ToString("X8")).Append('\n');
+                else
+                    output.Append(name).Append(entry.AsSpan(equals)).Append('\n');
+            }
+            return output.ToString();
+        }
+
         string IConsoleDebugger.ReadRegisters(int processor)
         {
             if (bus == null || cpu == null) return string.Empty;
@@ -120,13 +225,13 @@ namespace PX86.N64Emulator
                 {
                     SessionFrame frame = new SessionFrame(cpu);
                     frame.CaptureFrame();
-                    return frame.ToString().Replace(';', '\n');
+                    return FormatVR4300Registers(frame.ToString());
                 }
                 case 1:
                 {
                     SessionFrame frame = new SessionFrame(bus.sp.Processor);
                     frame.CaptureFrame();
-                    return frame.ToString().Replace(';', '\n');
+                    return FormatVR4300Registers(frame.ToString());
                 }
                 case 2:
                 {
@@ -155,10 +260,14 @@ namespace PX86.N64Emulator
                 if (name == "hi") { cpu.HIlo[0].u64 = number; return true; }
                 if (name == "lo") { cpu.HIlo[1].u64 = number; return true; }
                 if (name == "fcr31") { if (number > uint.MaxValue) return false; cpu.runState->FCR31 = (uint)number; return true; }
-                if (name.StartsWith("cp0.") && int.TryParse(name.AsSpan(4), out int cp) && (uint)cp < 32)
-                { cpu.CPr[cp] = number; return true; }
-                if (name.Length > 1 && name[0] == 'r' && int.TryParse(name.AsSpan(1), out int reg) && reg > 0 && reg < 32)
-                { cpu.GPr[reg].u64 = number; return true; }
+                int cp = Array.IndexOf(VR4300Cop0Names, name);
+                if (cp < 0 && name.StartsWith("cp0.") && int.TryParse(name.AsSpan(4), out int numericCp) && (uint)numericCp < 32)
+                    cp = numericCp;
+                if (cp >= 0) { cpu.CPr[cp] = number; return true; }
+                int reg = Array.IndexOf(VR4300GprNames, name);
+                if (reg < 0 && name.Length > 1 && name[0] == 'r' && int.TryParse(name.AsSpan(1), out int numericReg) && (uint)numericReg < 32)
+                    reg = numericReg;
+                if (reg > 0) { cpu.GPr[reg].u64 = number; return true; }
                 if (name.Length > 1 && name[0] == 'f' && int.TryParse(name.AsSpan(1), out int f) && f >= 0 && f < 32)
                 { cpu.FPU_REGISTERS[f] = number; return true; }
                 return false;
@@ -183,8 +292,11 @@ namespace PX86.N64Emulator
                     state->AccLow[lane] = (ushort)number;
                     return true;
                 }
-                if (name.Length > 1 && name[0] == 'r' && int.TryParse(name.AsSpan(1), out int reg) && reg > 0 && reg < 32 && number <= uint.MaxValue)
-                { state->Gpr[reg] = (uint)number; return true; }
+                int gpr = Array.IndexOf(VR4300GprNames, name);
+                if (gpr < 0 && name.Length > 1 && name[0] == 'r' && int.TryParse(name.AsSpan(1), out int numericGpr) && (uint)numericGpr < 32)
+                    gpr = numericGpr;
+                if (gpr > 0 && number <= uint.MaxValue)
+                { state->Gpr[gpr] = (uint)number; return true; }
                 if (name.StartsWith("v") && name.Contains('[') && name.EndsWith(']'))
                 {
                     int bracket = name.IndexOf('[');

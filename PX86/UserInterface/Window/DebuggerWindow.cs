@@ -16,7 +16,7 @@ namespace PX86
         private const uint WM_ERASEBKGND = 0x0014, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
         private const uint WM_LBUTTONDBLCLK = 0x0203, WM_MOUSEMOVE = 0x0200, WM_MOUSEWHEEL = 0x020A;
         private const uint WM_KEYDOWN = 0x0100, WM_CHAR = 0x0102, WM_CAPTURECHANGED = 0x0215, WM_MOUSELEAVE = 0x02A3;
-        private const int DT_LEFT = 0, DT_CENTER = 1, DT_VCENTER = 4, DT_SINGLELINE = 32;
+        private const int DT_LEFT = 0, DT_CENTER = 1, DT_VCENTER = 4, DT_SINGLELINE = 32, DT_NOPREFIX = 0x0800;
         private const int TRANSPARENT = 1, SW_HIDE = 0, SW_SHOW = 5;
         private const int RowHeight = 22, ScrollWidth = 15;
         private const int SubTabTop = 96, SubTabRowHeight = 29;
@@ -52,14 +52,16 @@ namespace PX86
         private readonly List<(string Name, int X, int Row)> registerHeadings = new();
         private int registerTotalRows, selectedRegister = -1;
         private int processorPaneLeft;
-        private uint processorPC, processorAssemblyOffset, processorAssemblyBase;
+        private ulong processorPC;
+        private ulong processorAssemblyAddress;
         private int processorAssemblyRegion = -1, processorAssemblyStep = 4;
         private bool processorHasPC, processorAssemblyFollowPC = true;
         private long processorAssemblyManualScrollUntil;
         private readonly List<string> processorAssemblyLines = new();
-        private readonly List<uint> processorAssemblyAddresses = new();
+        private readonly List<ulong> processorAssemblyAddresses = new();
         private (int Processor, uint Address, byte Type, byte Flags)[] breakpointEntries = [];
         private int MemoryTextX => 17 + monoWidth + 3;
+        private int MemoryAsciiStartChar => 12 + memoryRowBytes * 3;
 
         private sealed class RegisterCell
         {
@@ -132,6 +134,7 @@ namespace PX86
             hoverX = hoverY = -1; trackingMouse = false;
             settingsVisible = false;
             processorAssemblyFollowPC = true; processorAssemblyRegion = -1;
+            processorAssemblyLines.Clear(); processorAssemblyAddresses.Clear();
             processorAssemblyManualScrollUntil = 0;
             status = string.Empty;
             ShowWindow(hwnd, SW_SHOW);
@@ -209,7 +212,8 @@ namespace PX86
             paintedHeight = Math.Max(1, client.bottom);
             IConsoleDebugger? debugger = GameConsole.ActiveConsole?.DebuggerWindow;
             lines.Clear(); lineOffsets.Clear(); lineWidths.Clear(); registers.Clear(); registerFamilies.Clear(); registerCells.Clear(); registerHeadings.Clear(); registerTotalRows = 0;
-            processorAssemblyLines.Clear(); processorAssemblyAddresses.Clear();
+            // Keep the last complete instruction snapshot until its replacement is ready.
+            // A transient read failure must not blank the processor assembly pane.
             if (debugger == null)
             {
                 lines.Add("No active debugger backend.");
@@ -286,7 +290,8 @@ namespace PX86
                                 hex.Append(b.ToString("X2"));
                                 ascii.Append(b >= 32 && b <= 126 ? (char)b : '.');
                             }
-                            value = address.ToString("X8") + "  " + hex + "  |" + ascii + "|";
+                            // Reserve the full hex width on a partial final row, keeping ASCII in a fixed column.
+                            value = address.ToString("X8") + "  " + hex.ToString().PadRight(memoryRowBytes * 3 - 1) + "  |" + ascii + "|";
                         }
                         else
                         {
@@ -373,8 +378,8 @@ namespace PX86
                             }
                         }
                     }
-                    BuildRegisterLayout();
                     RefreshProcessorAssembly(debugger);
+                    BuildRegisterLayout();
                 }
             }
             textOffset = Math.Clamp(textOffset, 0, Math.Max(0, (group == 2 ? registerTotalRows : lines.Count) - AvailableRows));
@@ -391,6 +396,17 @@ namespace PX86
         {
             string key = name.ToLowerInvariant();
             if (key == "pc") return "PC";
+            if (GameConsole.ActiveType == Consoles.N64 && (processor == 0 || processor == 1))
+            {
+                if (key is "zero" or "at" or "v0" or "v1" or "a0" or "a1" or "a2" or "a3" or
+                    "t0" or "t1" or "t2" or "t3" or "t4" or "t5" or "t6" or "t7" or
+                    "s0" or "s1" or "s2" or "s3" or "s4" or "s5" or "s6" or "s7" or
+                    "t8" or "t9" or "k0" or "k1" or "gp" or "sp" or "fp" or "ra") return "GPR";
+                if (key is "index" or "random" or "entrylo0" or "entrylo1" or "context" or "pagemask" or
+                    "wired" or "badvaddr" or "count" or "entryhi" or "compare" or "status" or "cause" or
+                    "epc" or "prid" or "config" or "lladdr" or "watchlo" or "watchhi" or
+                    "xcontext" or "parityerr" or "cacheerr" or "taglo" or "taghi" or "errorepc") return "COP0";
+            }
             if (key == "sp") return "GPR";
             if (key.StartsWith("cp0.", StringComparison.Ordinal)) return "COP0";
             if (key.StartsWith("vf", StringComparison.Ordinal) && key.Length > 2 && char.IsDigit(key[2])) return "Vector";
@@ -414,13 +430,14 @@ namespace PX86
             bool ee = ps2 && processor == 0;
             bool iop = ps2 && processor == 3;
             bool vu = ps2 && (processor == 1 || processor == 2);
+            bool n64Cpu = GameConsole.ActiveType == Consoles.N64 && processor == 0;
             bool separateSpecials = ee || iop;
             string[][] specialGroups = ee
                 ? new string[][] { new[] { "hi", "lo", "sa" }, new[] { "hi1", "lo1", "sa1" } }
                 : new string[][] { new[] { "hi", "lo", "sa" } };
 
-            // Measure the actual label and value widths rather than reserving a fixed
-            // 720-pixel register pane. The remaining client width belongs to assembly.
+            // Register cells use their own label and value widths; they do not
+            // determine the fixed width of the assembly pane or the window.
             List<(string Name, List<int> Indices, int Width, int LabelWidth, int ValueWidth)> families = new();
             for (int i = 0; i < registers.Count; i++)
             {
@@ -438,6 +455,8 @@ namespace PX86
                 families.Sort((a, b) => EeFamilyOrder(a.Name).CompareTo(EeFamilyOrder(b.Name)));
             else if (vu)
                 families.Sort((a, b) => VuFamilyOrder(a.Name).CompareTo(VuFamilyOrder(b.Name)));
+            else if (n64Cpu)
+                families.Sort((a, b) => N64FamilyOrder(a.Name).CompareTo(N64FamilyOrder(b.Name)));
             for (int f = 0; f < families.Count; f++)
             {
                 var family = families[f];
@@ -452,8 +471,6 @@ namespace PX86
                 families[f] = (family.Name, family.Indices, labelWidth + valueWidth + 13, labelWidth, valueWidth);
             }
 
-            int mainWidth = 0;
-            foreach (var family in families) mainWidth += family.Width;
             int[] specialWidths = [0, 0];
             if (separateSpecials)
             {
@@ -470,26 +487,24 @@ namespace PX86
                     specialWidths[g] = nameChars * monoWidth + 9 + valueChars * monoWidth + 6 + 13;
                 }
             }
-            int preferredWidth = Math.Max(mainWidth, ee ? specialWidths[0] + specialWidths[1] : specialWidths[0]);
-            if (vu && families.Count > 0 && families[0].Name == "Vector")
+            // Fixed per-ISA widths: address (8), raw instruction (8), separators,
+            // and the longest instruction emitted by that processor's disassembler.
+            // These are static pixel widths, never measured from visible rows;
+            // changing processors or resizing does not resize the debugger window.
+            int assemblyWidth = GameConsole.ActiveType switch
             {
-                int secondaryWidth = 0;
-                for (int f = 1; f < families.Count; f++)
-                    secondaryWidth = Math.Max(secondaryWidth, families[f].Width);
-                preferredWidth = families[0].Width + secondaryWidth;
-            }
-            // Keep enough room to read the disassembly. When the window is narrow,
-            // register families flow onto additional lines rather than compressing.
-            int assemblyReserve = Math.Min(440, Math.Max(180, (paintedWidth - ScrollWidth) / 2));
-            int rightEdge = paintedWidth - ScrollWidth - 7;
-            if (vu && families.Count > 1 && families[0].Name == "Vector" &&
-                rightEdge - preferredWidth - 14 >= 320)
-                assemblyReserve = Math.Min(assemblyReserve, rightEdge - preferredWidth - 14);
-            int availableWidth = Math.Max(1, rightEdge - assemblyReserve - 14);
-            int registerWidth = Math.Min(Math.Max(1, preferredWidth), availableWidth);
-            processorPaneLeft = Math.Max(1, rightEdge - 14 - registerWidth);
+                Consoles.PS2 => processor switch { 1 or 2 => 564, 3 => 428, _ => 436 },
+                Consoles.N64 => processor switch { 2 => 328, _ => 436 },
+                Consoles.SNES => processor switch { 1 => 410, 2 => 392, _ => 436 },
+                Consoles.NES => 392,
+                Consoles.GameBoy or Consoles.GameBoyColor => 392,
+                Consoles.GBA => 970,
+                Consoles.PS1 => 436,
+                _ => 436
+            };
+            processorPaneLeft = assemblyWidth;
             int x = processorPaneLeft + 14;
-            int right = rightEdge;
+            int right = paintedWidth - ScrollWidth - 7;
 
             // PC shares the first register line, rather than getting its own heading.
             int firstFamilyRow = 0;
@@ -536,6 +551,55 @@ namespace PX86
                     otherRow += family.Indices.Count + 1;
                 }
                 rowBottom = Math.Max(rowBottom, otherRow);
+            }
+            else if (n64Cpu)
+            {
+                // The VR4300's primary columns are GPR / FPU / COP0. HI/LO
+                // and FCR31 are grouped below COP0 within that same column.
+                int cop0X = x, cop0Bottom = firstFamilyRow;
+                bool hasCop0 = false;
+                int lastColumnX = x, lastColumnBottom = firstFamilyRow;
+                foreach (var family in families)
+                {
+                    if (family.Name != "GPR" && family.Name != "FPU" && family.Name != "COP0") continue;
+                    if (columnX > x && columnX + family.Width > right)
+                    {
+                        columnX = x;
+                        rowStart = rowBottom;
+                    }
+                    registerHeadings.Add((family.Name, columnX, rowStart));
+                    for (int i = 0; i < family.Indices.Count; i++)
+                        registerCells.Add(new RegisterCell { Index = family.Indices[i], X = columnX,
+                            Row = rowStart + i + 1, ValueX = columnX + family.LabelWidth,
+                            ValueWidth = family.ValueWidth, Width = family.Width - 5 });
+                    int bottom = rowStart + family.Indices.Count + 1;
+                    rowBottom = Math.Max(rowBottom, bottom);
+                    lastColumnX = columnX;
+                    lastColumnBottom = bottom;
+                    if (family.Name == "COP0")
+                    {
+                        hasCop0 = true;
+                        cop0X = columnX;
+                        cop0Bottom = bottom;
+                    }
+                    columnX += family.Width;
+                }
+                if (!hasCop0)
+                {
+                    cop0X = lastColumnX;
+                    cop0Bottom = lastColumnBottom;
+                }
+                foreach (var family in families)
+                {
+                    if (family.Name == "GPR" || family.Name == "FPU" || family.Name == "COP0") continue;
+                    registerHeadings.Add((family.Name, cop0X, cop0Bottom));
+                    for (int i = 0; i < family.Indices.Count; i++)
+                        registerCells.Add(new RegisterCell { Index = family.Indices[i], X = cop0X,
+                            Row = cop0Bottom + i + 1, ValueX = cop0X + family.LabelWidth,
+                            ValueWidth = family.ValueWidth, Width = family.Width - 5 });
+                    cop0Bottom += family.Indices.Count + 1;
+                }
+                rowBottom = Math.Max(rowBottom, cop0Bottom);
             }
             else
             {
@@ -587,6 +651,12 @@ namespace PX86
         private static int EeFamilyOrder(string name) => name switch
         {
             "GPR" => 0, "FPU" => 1, "COP0" => 2, _ => 3
+        };
+
+        private static int N64FamilyOrder(string name) => name switch
+        {
+            "GPR" => 0, "FPU" => 1, "COP0" => 2,
+            "Special" => 3, "Status" => 4, _ => 5
         };
 
         private static int VuFamilyOrder(string name) => name switch
@@ -687,131 +757,82 @@ namespace PX86
 
         private void RefreshProcessorAssembly(IConsoleDebugger debugger)
         {
-            processorHasPC = false;
-            foreach (var item in registers)
-                if (item.Name.Equals("pc", StringComparison.OrdinalIgnoreCase) &&
-                    ulong.TryParse(item.Value, System.Globalization.NumberStyles.HexNumber, null, out ulong parsed))
-                {
-                    processorPC = (uint)parsed;
-                    processorHasPC = true;
-                    break;
-                }
-            if (!processorHasPC || regions.Length == 0) return;
-            int index = -1;
-            uint offset = 0;
-            uint physicalPC = CanonicalAddress(processorPC);
-            if (GameConsole.ActiveType == Consoles.PS2 && processor == 3)
-                for (int i = 0; i < regions.Length; i++)
-                    if (regions[i].Name == "IOP RAM" && physicalPC < (uint)regions[i].Length)
-                    {
-                        index = i;
-                        offset = physicalPC;
-                        break;
-                    }
-            for (int i = 0; i < regions.Length && index < 0; i++)
+            ulong pc = debugger.ExecutionPC(processor);
+            processorHasPC = pc != ulong.MaxValue;
+            if (!processorHasPC)
             {
-                var region = regions[i];
-                bool sharedIOPRom = GameConsole.ActiveType == Consoles.PS2 && processor == 3 &&
-                    (region.Name == "ROM0" || region.Name == "ROM1");
-                if ((region.Processor != processor && !sharedIOPRom) || IsCpuRegisterRegion(region.Name)) continue;
-                uint candidate = CanonicalAddress(region.Start);
-                if (physicalPC >= candidate && (ulong)(physicalPC - candidate) < (uint)region.Length)
-                {
-                    if (index >= 0 && !region.Name.Contains("RAM") && !region.Name.Contains("Code")) continue;
-                    index = i; offset = physicalPC - candidate;
-                    if (region.Name.Contains("Code") || region.Name.Contains("RAM")) break;
-                }
+                processorAssemblyLines.Clear(); processorAssemblyAddresses.Clear();
+                return;
             }
-            // The RSP reports a local IMEM byte position, not 0x04001000+PC.
-            if (index < 0 && GameConsole.ActiveType == Consoles.N64 && processor == 1)
-                for (int i = 0; i < regions.Length; i++)
-                    if (regions[i].Name == "RSP IMEM" && processorPC < (uint)regions[i].Length)
-                    { index = i; offset = processorPC; break; }
-            if (index < 0 && GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2))
-                for (int i = 0; i < regions.Length; i++)
-                    if (regions[i].Processor == processor && regions[i].Name == (processor == 1 ? "VU0 Code" : "VU1 Code") &&
-                        processorPC < (uint)regions[i].Length)
-                    { index = i; offset = processorPC; break; }
-            if (index < 0) return;
-            var target = regions[index];
+            processorPC = pc;
             processorAssemblyStep = GameConsole.ActiveType switch
             {
-                Consoles.PS2 or Consoles.N64 or Consoles.PS1 => 4,
-                Consoles.GBA => 2,
+                Consoles.PS2 or Consoles.GBA or Consoles.N64 or Consoles.PS1 => 4,
                 _ => 1
             };
-            if (processorAssemblyRegion != index)
+            if (processorAssemblyRegion != -2)
             {
+                processorAssemblyRegion = -2;
                 processorAssemblyFollowPC = true;
-                processorAssemblyRegion = index;
                 processorAssemblyManualScrollUntil = 0;
+                processorAssemblyAddress = pc;
             }
-            // Mouse-wheel inspection is temporary while running, but remains available
-            // indefinitely while paused. When execution resumes, the PC drives the view.
             if (!processorAssemblyFollowPC && !debugger.Paused &&
                 Environment.TickCount64 >= processorAssemblyManualScrollUntil)
                 processorAssemblyFollowPC = true;
-            uint max = (uint)Math.Max(0, target.Length - 1);
+
+            // Variable-length ISAs have no fixed instruction preceding the PC.
+            // Decode forward from the real PC rather than guessing row boundaries.
+            bool variableLength = GameConsole.ActiveType is Consoles.SNES or Consoles.NES or Consoles.GameBoy or Consoles.GameBoyColor;
             if (processorAssemblyFollowPC)
             {
-                uint step = (uint)processorAssemblyStep;
-                uint alignedPC = offset / step * step;
-                uint visibleBytes = (uint)Math.Max(1, AvailableRows) * step;
-                ulong windowEnd = (ulong)processorAssemblyOffset + visibleBytes;
-                // Keep the viewport steady while PC is visible. When it leaves,
-                // re-center around the current instruction rather than flashing
-                // highlights on an otherwise stationary memory view.
-                if (processorAssemblyOffset > alignedPC || (ulong)alignedPC >= windowEnd ||
-                    processorAssemblyOffset >= (uint)target.Length)
-                {
-                    long start = Math.Max(0L, (long)alignedPC - 3L * processorAssemblyStep);
-                    processorAssemblyOffset = (uint)Math.Min(start / processorAssemblyStep * processorAssemblyStep, max);
-                }
+                if (variableLength || pc < processorAssemblyAddress ||
+                    pc >= processorAssemblyAddress + (ulong)Math.Max(1, AvailableRows) * (ulong)processorAssemblyStep)
+                    processorAssemblyAddress = pc;
             }
-            else processorAssemblyOffset = Math.Min(processorAssemblyOffset, max);
-            processorAssemblyBase = unchecked(processorPC - offset);
-            if (GameConsole.ActiveType == Consoles.N64 && processor == 1)
-                processorAssemblyBase = target.Start;
-            if (GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2))
-                processorAssemblyBase = target.Start;
-            int prefix = GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2)
-                ? (int)(processorAssemblyOffset & 4u) : 0;
-            uint from = processorAssemblyOffset - (uint)prefix;
-            int count = AvailableRows + 1;
-            int fetch = (int)Math.Min((long)target.Length - from, (long)count * 8 + 8);
-            if (fetch < 1) return;
-            byte[] data = new byte[fetch];
-            int received = 0;
-            while (received < fetch)
+            // VU microcode consists of two distinct 32-bit words per pair.
+            // Keep the first read pair-aligned so the lower/upper decoder stays correct.
+            bool vu = GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2);
+            if (vu) processorAssemblyAddress &= ~7UL;
+
+            int fetch = Math.Min(4096, (AvailableRows + 2) * (variableLength ? 4 : 8));
+            byte[] data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch);
+            if (data.Length == 0 && processorAssemblyFollowPC && processorAssemblyAddress != pc)
             {
-                int requested = Math.Min(4096, fetch - received);
-                byte[] block = debugger.ReadMemory(index, from + (uint)received, requested);
-                if (block.Length != requested) break;
-                Buffer.BlockCopy(block, 0, data, received, requested);
-                received += requested;
+                processorAssemblyAddress = vu ? pc & ~7UL : pc;
+                data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch);
             }
-            int position = prefix;
-            for (int row = 0; row < count && position < received; row++)
+            List<string> nextLines = new List<string>(AvailableRows + 1);
+            List<ulong> nextAddresses = new List<ulong>(AvailableRows + 1);
+            for (int pos = 0; pos < data.Length && nextLines.Count <= AvailableRows;)
             {
-                int width;
-                string decoded = debugger.Disassemble(processor, data, position, out width);
-                int step = Math.Clamp(width, 1, Math.Min(8, received - position));
-                uint rowOffset = from + (uint)position;
-                uint address = unchecked(processorAssemblyBase + rowOffset);
-                processorAssemblyAddresses.Add(address);
-                string raw = Convert.ToHexString(data, position, step);
-                processorAssemblyLines.Add(address.ToString("X8") + "  " + raw.PadRight(8) + " " + decoded);
-                position += step;
+                ulong address = processorAssemblyAddress + (uint)pos;
+                if (GameConsole.ActiveType is Consoles.NES or Consoles.GameBoy or Consoles.GameBoyColor)
+                    address &= 0xFFFFUL;
+                else if (GameConsole.ActiveType == Consoles.SNES)
+                    address = (processorAssemblyAddress & ~0xFFFFUL) | (address & 0xFFFFUL);
+                string decoded = debugger.Disassemble(processor, data, pos, out int width);
+                int step = Math.Clamp(width, 1, Math.Min(8, data.Length - pos));
+                string raw = Convert.ToHexString(data, pos, step);
+                nextAddresses.Add(address);
+                nextLines.Add(((uint)address).ToString("X8") + "  " + raw.PadRight(8) + " " + decoded);
+                pos += step;
             }
+            processorAssemblyLines.Clear(); processorAssemblyLines.AddRange(nextLines);
+            processorAssemblyAddresses.Clear(); processorAssemblyAddresses.AddRange(nextAddresses);
         }
 
         private void ScrollProcessorAssembly(int delta)
         {
-            if (processorAssemblyRegion < 0 || (uint)processorAssemblyRegion >= (uint)regions.Length) return;
-            int step = processorAssemblyStep;
-            var region = regions[processorAssemblyRegion];
-            long next = (long)processorAssemblyOffset - (long)delta * step;
-            processorAssemblyOffset = (uint)Math.Clamp(next / step * step, 0, Math.Max(0, (region.Length - 1) / step * step));
+            if (processorAssemblyRegion != -2) return;
+            long move = -(long)delta * processorAssemblyStep;
+            if (move < 0)
+                processorAssemblyAddress = processorAssemblyAddress < (ulong)-move ? 0 : processorAssemblyAddress - (ulong)-move;
+            else
+                processorAssemblyAddress = ulong.MaxValue - processorAssemblyAddress < (ulong)move ?
+                    ulong.MaxValue & ~3UL : processorAssemblyAddress + (ulong)move;
+            if (GameConsole.ActiveType == Consoles.N64 && processor == 1 && processorAssemblyAddress >= 0x1000)
+                processorAssemblyAddress = 0xFFC;
             processorAssemblyFollowPC = false;
             processorAssemblyManualScrollUntil = Environment.TickCount64 + 1500;
             Refresh(true);
@@ -824,15 +845,10 @@ namespace PX86
             {
                 int y = RowTop(i), h = RowBottom(i) - y;
                 if ((i & 1) == 1) Fill(dc, 12, y, processorPaneLeft - 13, h - 1, surface);
-                uint address = processorAssemblyAddresses[i];
-                uint physicalPC = CanonicalAddress(processorPC);
-                bool offsetPC = (GameConsole.ActiveType == Consoles.N64 && processor == 1) ||
-                    (GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2));
-                if (processorHasPC && processorAssemblyRegion >= 0 &&
-                    (offsetPC ? address == unchecked(processorAssemblyBase + processorPC) :
-                        CanonicalAddress(address) == physicalPC))
+                ulong address = processorAssemblyAddresses[i];
+                if (processorHasPC && address == processorPC)
                     Fill(dc, MemoryTextX - 2, y + 1, processorPaneLeft - MemoryTextX - 5, h - 2, selected);
-                PaintBreakpointMarker(dc, 17, y, BreakpointMarker(processor, address));
+                PaintBreakpointMarker(dc, 17, y, BreakpointMarker(processor, (uint)address));
                 DrawTextLine(dc, processorAssemblyLines[i], MemoryTextX, y, width, h - 1, ColorText, monoFont);
                 Fill(dc, 12, y + h - 1, processorPaneLeft - 13, 1, divider);
             }
@@ -844,7 +860,7 @@ namespace PX86
             SelectObject(dc, font);
             SetTextColor(dc, ink);
             RECT rect = new RECT { left = x, top = y, right = x + Math.Max(0, width), bottom = y + height };
-            DrawText(dc, value, -1, ref rect, format | DT_SINGLELINE | DT_VCENTER);
+            DrawText(dc, value, -1, ref rect, format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
 
         private void Fill(IntPtr dc, int x, int y, int width, int height, IntPtr brush)
@@ -1281,7 +1297,7 @@ namespace PX86
                 if (group != 2) Fill(target, 12, DataTop - 4, paintedWidth - 42, 1, divider);
                 if (group == 0 && regions.Length != 0)
                 {
-                    string columns = viewMode == 1 ? "ADDRESS   HEX BYTES".PadRight(12 + memoryRowBytes * 3) + "TEXT" :
+                    string columns = viewMode == 1 ? "ADDRESS   HEX BYTES".PadRight(MemoryAsciiStartChar) + "TEXT" :
                         viewMode == 0 ? "ADDRESS   INSTRUCTION         DISASSEMBLY" : "ADDRESS   DATA";
                     DrawTextLine(target, columns, MemoryTextX, MemoryColumnsTop, paintedWidth - MemoryTextX - 25, 16, ColorMuted, monoFont);
                 }
@@ -1382,6 +1398,7 @@ namespace PX86
             editKind = 0; rowSelected = false; selectedRegister = -1;
             group = next;
             textOffset = 0; processorAssemblyFollowPC = true; processorAssemblyRegion = -1; processorAssemblyManualScrollUntil = 0;
+            processorAssemblyLines.Clear(); processorAssemblyAddresses.Clear();
             selectionActive = false; selectionCopyText = string.Empty;
             Refresh(true);
         }
@@ -1465,6 +1482,7 @@ namespace PX86
                 {
                     processor = i;
                     processorAssemblyFollowPC = true; processorAssemblyRegion = -1; processorAssemblyManualScrollUntil = 0;
+                    processorAssemblyLines.Clear(); processorAssemblyAddresses.Clear();
                     editKind = 0; selectionActive = rowSelected = false; selectedRegister = -1;
                     selectionCopyText = string.Empty; textOffset = 0;
                 }
@@ -1554,7 +1572,7 @@ namespace PX86
                 int start = 10;
                 if (viewMode == 1)
                 {
-                    int asciiStart = 12 + len * 3;
+                    int asciiStart = MemoryAsciiStartChar;
                     int byteIndex;
                     if (column >= asciiStart && column < asciiStart + len)
                     {
@@ -1576,7 +1594,7 @@ namespace PX86
                 editX = MemoryTextX + start * monoWidth; editY = RowTop(row);
                 editWidth = Math.Max(78, (len * 2 + 2) * monoWidth);
                 editHitLeft = viewMode == 1 ? editX - 2 : MemoryTextX + 10 * monoWidth;
-                editHitRight = viewMode == 1 ? (asciiClicked ? MemoryTextX + (12 + lineWidths[row] * 3 + lineWidths[row]) * monoWidth : editX + 3 * monoWidth)
+                editHitRight = viewMode == 1 ? (asciiClicked ? MemoryTextX + (MemoryAsciiStartChar + lineWidths[row]) * monoWidth : editX + 3 * monoWidth)
                     : viewMode == 0 ? MemoryTextX + 29 * monoWidth : paintedWidth - ScrollWidth - 3;
             }
             else if (group == 2)

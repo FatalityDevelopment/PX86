@@ -774,14 +774,7 @@ void cacheFlush() {
         cacheTag5 = cacheTag6 = cacheTag7 = cacheTag8 = 0xffffffffu;
 }
 #endif
-int sign14(uint x) { return int(x << 18u) >> 18; }
 float fixed16(uint x) { return float(int(x)) / 65536.0; }
-// X values are 28-bit signed; slope bits 29:2 are signed 28-bit.
-// The slope is a quarter-scanline increment (YH/YM/YL have two fraction bits).
-// The edge walker uses signed 28-bit X and quarter-scanline slopes.
-// Its low X bit is ignored when the edge starts or increments.
-int edgeFixed(uint word) { return (int(word << 4u) >> 4) & ~1; }
-int edgeStep(uint word) { return (int(word << 2u) >> 4) & ~1; }
 // Span edges are rounded to odd eighths: a nonzero 14-bit fraction
 // raises the low eighth bit. Ordinary floor() drops this hardware
 // sticky bit and can leave visible cracks between adjoining triangles.
@@ -2010,8 +2003,45 @@ bool tileHit(uint op, uint tx0, uint ty0) {
     uint firstY = ty0 / scale;
     uint lastX = (tx0 + TILE_W - 1u) / scale;
     uint lastY = (ty0 + TILE_ROWS - 1u) / scale;
-    return firstX < w && l <= lastX && r > firstX &&
-           t <= lastY && bo > firstY;
+    if (!(firstX < w && l <= lastX && r > firstX &&
+          t <= lastY && bo > firstY)) return false;
+    if (kind == 2u) {
+        // A parent tile covers more rows than one enhanced subtile. Reject
+        // triangles outside this subtile before loading their drawing state.
+        // Include every native coverage point used by the small-triangle path.
+        int yh = int(ops.words[b + 52u]);
+        int ym = int(ops.words[b + 53u]);
+        int yl = int(ops.words[b + 54u]);
+        int start = max(yh, int(firstY * 4u));
+        int end = min(yl, int((lastY + 1u) * 4u));
+        if (end <= start) return false;
+        float baseY = float(yh & ~3);
+        float xh = float(int(ops.words[b + 55u]));
+        float xm = float(int(ops.words[b + 56u]));
+        float xl = float(int(ops.words[b + 57u]));
+        float dxh = float(int(ops.words[b + 58u]));
+        float dxm = float(int(ops.words[b + 59u]));
+        float dxl = float(int(ops.words[b + 60u]));
+        vec2 major = xh + (vec2(start, end) - baseY) * dxh;
+        float low = min(major.x, major.y);
+        float high = max(major.x, major.y);
+        if (start < ym) {
+            vec2 upper = xm + (vec2(start, min(end, ym)) - baseY) * dxm;
+            low = min(low, min(upper.x, upper.y));
+            high = max(high, max(upper.x, upper.y));
+        }
+        if (end > ym) {
+            vec2 lower = xl + (vec2(max(start, ym), end) - float(ym)) * dxl;
+            low = min(low, min(lower.x, lower.y));
+            high = max(high, max(lower.x, lower.y));
+        }
+        // Keep overflow cases on the original rasterizer path. Four pixels
+        // also cover edge rounding and float precision in this rejection test.
+        if (low < -2147480000.0 || high > 2147480000.0) return true;
+        return float(firstX) <= high / 65536.0 + 4.0 &&
+               float(lastX) >= low / 65536.0 - 4.0;
+    }
+    return true;
 #else
     if (tx0 >= w) return false;
     if (t < ty0 + TILE_ROWS && bo > ty0 && l < tx0 + TILE_W + 1u && r > tx0) return true;

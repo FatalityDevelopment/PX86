@@ -568,9 +568,9 @@ namespace PX86.N64Emulator.HWController
                                 op.DxL = ((int)(packet[3] << 2) >> 4) & ~1;
                                 if ((packet[0] & 0x00800000u) != 0)
                                     op.DrawFlags |= 1u;
-                                int ym = ((int)((packet[1] >> 16) & 0x3fffu) << 18) >> 18;
-                                int yh = ((int)(packet[1] << 18)) >> 18;
-                                int yl = ((int)(packet[0] << 18)) >> 18;
+                                int ym = op.YM;
+                                int yh = op.YH;
+                                int yl = op.YL;
                                 double top = (yh & ~3) / 4.0;
                                 double middle = ym / 4.0;
                                 double bottom = yl / 4.0;
