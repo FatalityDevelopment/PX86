@@ -13,9 +13,11 @@ namespace PX86.N64Emulator.HWController
         public uint TileStartX, TileStartY;
         // UINT_MAX means that the shader uses its original command scan.
         public uint BinBase, BinStride, BinTiles;
-        // One-based index of the first TMEM load/snapshot event in this segment.
-        // Each event links to the next through DrawOperation.NextTmemEvent.
+        // Bin word offset of this segment's TMEM event list (GPU.BuildTmemEventLists).
         public uint BinMode;
+        // Optional per-enhanced-subtile command lists; native bins remain intact.
+        // UINT_MAX selects the existing parent-tile replay path.
+        public uint EnhancedBinBase, EnhancedBinTiles;
     }
 
     // Partitions decoded operations into segments, and assigns each draw the
@@ -27,6 +29,13 @@ namespace PX86.N64Emulator.HWController
     {
         // The tile pass's tile, in pixels (the shader's TILE_W x TILE_ROWS).
         public const uint TileWidth = 16, TileHeight = 8;
+
+        // Tile pass variants: each compiles out the features no draw of its segments
+        // uses (GPUShader.TileVariantDefines), so common segments run a shader that
+        // holds far fewer registers. Every variant computes what the full shader does
+        // for the draws it is given.
+        public const int TileVariantFull = 0, TileVariantNoLod = 1, TileVariantNoDepth = 2,
+            TileVariantNoTexture = 3, TileVariantNoTextureDepth = 4, TileVariants = 5;
 
         // The color and depth images a segment draws, by layout and extent.
         private unsafe struct Regions
@@ -75,9 +84,10 @@ namespace PX86.N64Emulator.HWController
             }
         }
 
-        // Returns the segment count; segments and loads hold one entry per segment
-        // (loads: the segment needs the load pass).
-        public static int Build(DPC.DrawOperation* ops, int count, RDPSegment* segments, bool* segmentLoads)
+        // Returns the segment count; segments, loads and variants hold one entry per
+        // segment (loads: the segment needs the load pass; variants: its tile variant).
+        public static int Build(DPC.DrawOperation* ops, int count, RDPSegment* segments, bool* segmentLoads,
+            byte* segmentVariants)
         {
             Regions regions = default;
             int segmentCount = 0;
@@ -87,6 +97,9 @@ namespace PX86.N64Emulator.HWController
             bool loads = false;
             uint versions = 0, version = 0;
             bool newVersion = true;
+            // The tile shader's per-draw feature tests (drawOp), over every non-load
+            // operation of the segment.
+            bool usesTexture = false, usesDepth = false, usesLod = false;
             for (int i = 0; i <= count; i++)
             {
                 bool split = i == count;
@@ -109,10 +122,10 @@ namespace PX86.N64Emulator.HWController
                         ulong end = start + (ulong)rows * stride + (((ulong)(sourceS + columns) * Math.Max(bits, 16u)) >> 3) + 16;
                         split = regions.Overlap((uint)Math.Min(start, RAM.RDRAMSize), (uint)Math.Min(end, RAM.RDRAMSize));
                     }
-                    else if (op.Width != 0 && (op.Size == 2 || op.Size == 3))
+                    else if (op.Width != 0 && op.Size is 1 or 2 or 3)
                     {
                         draw = true;
-                        bpp = op.Size == 2 ? 2u : 4u;
+                        bpp = op.Size == 1 ? 1u : op.Size == 2 ? 2u : 4u;
                         uint bottom = Math.Min(op.Bottom, 1025u);
                         colorStart = op.Address + Math.Min(op.Top, bottom) * op.Width * bpp;
                         colorEnd = op.Address + (bottom * op.Width + 1) * bpp;
@@ -136,6 +149,10 @@ namespace PX86.N64Emulator.HWController
                         TilesY = hasTiles ? endTileY - firstTileY : 0
                     };
                     segmentLoads[segmentCount] = loads;
+                    segmentVariants[segmentCount] = (byte)(!usesTexture ?
+                        (usesDepth ? TileVariantNoTexture : TileVariantNoTextureDepth) :
+                        !usesDepth ? TileVariantNoDepth : !usesLod ? TileVariantNoLod : TileVariantFull);
+                    usesTexture = usesDepth = usesLod = false;
                     segmentCount++;
                     first = i;
                     firstTileX = firstTileY = uint.MaxValue;
@@ -151,6 +168,10 @@ namespace PX86.N64Emulator.HWController
                     newVersion = true;
                     continue;
                 }
+                bool rectangle = op.Opcode is 0x24 or 0x25 or 0x36;
+                usesTexture |= op.Opcode is 0x24 or 0x25 || (!rectangle && (op.Opcode & 2u) != 0);
+                usesDepth |= (!rectangle && (op.Opcode & 1u) != 0) || (op.OtherModesLow & 4u) != 0;
+                usesLod |= (op.DrawFlags & 10u) != 0;
                 if (!draw)
                     continue;
                 regions.Add(op.Address, op.Width, bpp, colorStart, colorEnd);

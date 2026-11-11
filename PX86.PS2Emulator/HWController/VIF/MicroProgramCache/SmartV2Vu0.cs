@@ -364,7 +364,10 @@ internal sealed unsafe partial class VifMicroProgramCache
         program.Published = false;
         // A run that left off inside this program resumes through dispatch instead.
         if (nativeVu0 != null)
+        {
             nativeVu0.runState->SmartResume = 0;
+            nativeVu0.runState->SmartGateRow = 0;
+        }
     }
 
     // Everything published is withdrawn (mode switch, savestate). The catalog stays: a
@@ -378,6 +381,7 @@ internal sealed unsafe partial class VifMicroProgramCache
         if (nativeVu0 == null)
             return;
         nativeVu0.runState->SmartResume = 0;
+        nativeVu0.runState->SmartGateRow = 0;
         uint[]? code = nativeVu0.CodeMem;
         if (code != null)
             Array.Copy(code, smartV2Vu0Seen, SmartV2Vu0WordCount);
@@ -403,6 +407,7 @@ internal sealed unsafe partial class VifMicroProgramCache
         {
             nativeVu0.runState->SmartCacheMap = 0;
             nativeVu0.runState->SmartResume = 0;
+            nativeVu0.runState->SmartGateRow = 0;
         }
     }
 

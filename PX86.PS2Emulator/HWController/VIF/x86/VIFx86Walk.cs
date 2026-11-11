@@ -46,6 +46,8 @@ namespace PX86.PS2Emulator.HWController
         private const int W_Chcr = 0x40, W_TagAddr = 0x44, W_Asp = 0x48, W_Done = 0x4C, W_Safety = 0x50,
             W_Tag0 = 0x54, W_TagQwc = 0x58, W_Id = 0x5C, W_Addr = 0x60, W_NextTag = 0x64, W_NextAfter = 0x68,
             W_PostMadr = 0x6C, W_Remaining = 0x70, W_Drained = 0x74, W_Plain = 0x78, W_Resuming = 0x7C;
+        // Source chain only: the initial payload's resume flag and whether it ends the DMA.
+        private const int C_ResumedPayload = 0xE0, C_InitialTerminal = 0xE4;
         private const int T_Addr = 0x80, T_Qwc = 0x84, T_Next = 0x88, T_Remaining = 0x8C, T_Chunk = 0x90;
         private const int P_Madr = 0x94, P_Tag = 0x98, P_Qwc = 0x9C, P_Skip = 0xA0, P_PayloadResume = 0xA4, P_Plain = 0xA8;
         private const int D_Madr = 0xB0, D_Qwc = 0xB4, D_Scratch = 0xB8, D_ByteOffset = 0xBC, D_StartSlot = 0xC0, D_Drained = 0xC4;
@@ -59,7 +61,8 @@ namespace PX86.PS2Emulator.HWController
 
         private static int Rq(string f) => (int)Marshal.OffsetOf<Dmac.DmaRequestNative>(f);
 
-        internal static nint BuildWalk(VifRuntimeState* state, nint parser, nint openUnpack)
+        // chain: the same walk for a source chain (RunVifDma's tag loop), not the MFIFO drain.
+        internal static nint BuildWalk(VifRuntimeState* state, nint parser, nint openUnpack, bool chain)
         {
             X64Emitter x = new X64Emitter();
             long hwBase = NativeHwRegsBase;
@@ -430,6 +433,410 @@ namespace PX86.PS2Emulator.HWController
                 toPause.Add(x.JmpRel32Placeholder());
             }
 
+            // ================= RunVifDma's source chain (DMA_MODE_CHAIN, not the MFIFO drain) =================
+            // The order is RunVifDma's: the resume or fresh start, the payload CHCR's tag left,
+            // then per tag TADR, QWC and CHCR.TAG before the TTE words, the payload, MADR/TADR/QWC,
+            // TIE. Tags not in main RAM, REFS (its stall-drain test is the DMAC's), a CALL with
+            // both ASRs full and a payload reaching the bus-error region go back to
+            // VifSourceChainTagLoop unwalked.
+            void EmitChainBody()
+            {
+                x.Mov32(RAX, R14, HwD1Chcr);
+                x.MovMem32(RBP, W_Chcr, RAX);
+                x.Mov32(RAX, R14, HwD1Tadr);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                x.Mov32(RAX, R14, HwD1Madr);
+                x.MovMem32(RBP, T_Addr, RAX);
+                x.Mov32(RAX, R14, HwD1Qwc);
+                x.MovMem32(RBP, T_Qwc, RAX);
+                x.MovMem32Imm32(RBP, W_Resuming, 0);
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 0);
+                int cFresh = x.JzRel32Placeholder();
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
+                int cFresh2 = x.JnzRel32Placeholder();
+                x.MovMem32Imm32(RBP, W_Resuming, 1);
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.VifChainTagAddr)));
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.VifChainChcr)));
+                x.MovMem32(RBP, W_Chcr, RAX);
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.Madr)));
+                x.MovMem32(RBP, T_Addr, RAX);
+                // QWC: the request's while a payload resume is owed, otherwise none.
+                x.Xor32RegReg(RAX, RAX);
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                int cNoPayload = x.JzRel32Placeholder();
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)));
+                x.PatchRel32(cNoPayload, x.Position);
+                x.MovMem32(RBP, T_Qwc, RAX);
+                // A finished chain stays finished until the channel completes.
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), 0);
+                int cNotDone = x.JzRel32Placeholder();
+                x.Cmp32Imm(RAX, 0);
+                toComplete.Add(x.JzRel32Placeholder());
+                x.PatchRel32(cNotDone, x.Position);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 0);
+                x.CmpMem32Imm8(RBP, T_Qwc, 0);
+                int cKeepFlags = x.JnzRel32Placeholder();
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), 0);
+                x.PatchRel32(cKeepFlags, x.Position);
+                x.PatchRel32(cFresh, x.Position);
+                x.PatchRel32(cFresh2, x.Position);
+
+                // ---- the payload CHCR's tag left (a fresh start's QWC, or a resume's) ----
+                x.CmpMem32Imm8(RBP, T_Qwc, 0);
+                int cNoInitial = x.JzRel32Placeholder();
+                x.Xor32RegReg(RAX, RAX);
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
+                int cRp0 = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                int cRp1 = x.JzRel32Placeholder();
+                x.MovReg32Imm32(RAX, 1);
+                x.PatchRel32(cRp0, x.Position);
+                x.PatchRel32(cRp1, x.Position);
+                x.MovMem32(RBP, C_ResumedPayload, RAX);
+                // A resume ends the DMA when the chain was done; a fresh start when the
+                // payload's tag (CHCR.TAG) is REFE/END, or TIE with its IRQ.
+                x.CmpMem32Imm8(RBP, W_Resuming, 0);
+                int cTermFresh = x.JzRel32Placeholder();
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)));
+                int cTermDone = x.JmpRel32Placeholder();
+                x.PatchRel32(cTermFresh, x.Position);
+                x.Mov32(RCX, RBP, W_Chcr);
+                ChainTagEnds(RCX, RCX);
+                x.PatchRel32(cTermDone, x.Position);
+                x.MovMem32(RBP, C_InitialTerminal, RAX);
+                PlainTransfer();
+                x.CmpMem32Imm8(RBP, W_Drained, 0);
+                int cInitDrained = x.JnzRel32Placeholder();
+                x.Mov32(RAX, RBP, C_InitialTerminal);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), RAX);
+                PauseFrom(T_Next, 0, T_Remaining, skip: 0, payloadResume: 1, plain: 0);
+                x.PatchRel32(cInitDrained, x.Position);
+                x.CmpMem32Imm8(RBP, C_ResumedPayload, 0);
+                int cNoRp = x.JzRel32Placeholder();
+                x.Mov32(RCX, RBP, T_Next);
+                Align(RCX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Madr)), RCX);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), 0);
+                x.PatchRel32(cNoRp, x.Position);
+                x.CmpMem32Imm8(RBP, C_InitialTerminal, 0);
+                int cInitTerminal = x.JnzRel32Placeholder();
+                Promote();
+                x.Cmp32Imm(RAX, 0);
+                int cInitNoStall = x.JzRel32Placeholder();
+                PauseFrom(T_Next, 0, -1, skip: 0, payloadResume: 0, plain: 0);
+                x.PatchRel32(cInitNoStall, x.Position);
+                int cAfterInitial = x.JmpRel32Placeholder();
+                x.PatchRel32(cInitTerminal, x.Position);
+                ChainTerminalFlags();
+                toComplete.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cNoInitial, x.Position);
+                x.PatchRel32(cAfterInitial, x.Position);
+
+                // ---------------- the tag loop ----------------
+                x.Mov32(RAX, RBP, W_Chcr);
+                x.Shr32Imm(RAX, 4);
+                x.And32Imm(RAX, 3);
+                x.MovMem32(RBP, W_Asp, RAX);
+                x.MovMem32Imm32(RBP, W_Safety, 0);
+                x.MovMem32Imm32(RBP, W_Done, 0);
+                int cLoop = x.Position;
+                x.CmpMem32Imm8(RBP, W_Done, 0);
+                toComplete.Add(x.JnzRel32Placeholder());
+                x.Mov32(RAX, RBP, W_Safety);
+                x.Cmp32Imm(RAX, 4096);
+                int cWalkLimit = x.JgeRel32Placeholder();
+                x.Add32Imm(RAX, 1);
+                x.MovMem32(RBP, W_Safety, RAX);
+                x.Mov32(RCX, RBP, W_TagAddr);
+                Align(RCX);
+                x.MovMem32(RBP, W_TagAddr, RCX);
+                Diag(Diagnostics.WalkCounters + 1); // DIAG
+                // The tag in main RAM, read straight; anything else is the managed loop's.
+                x.Test32Imm(RCX, unchecked((int)0x80000000u));
+                toHandover.Add(x.JnzRel32Placeholder());
+                x.Cmp32Imm(RCX, 0x01FFFFF0);
+                toHandover.Add(x.JaRel32Placeholder());
+                x.MovReg64Imm64(R8, eeRam);
+                x.Mov32BaseIndex(RAX, R8, RCX);
+                x.MovMem32(RBP, W_Tag0, RAX);
+                x.Mov32BaseIndexDisp(RDX, R8, RCX, 4);
+                Align(RDX);
+                x.MovMem32(RBP, W_Addr, RDX);
+                x.MovReg32Reg32(RDX, RAX);
+                x.And32Imm(RDX, 0xFFFF);
+                x.MovMem32(RBP, W_TagQwc, RDX);
+                x.MovReg32Reg32(R9, RAX);
+                x.Shr32Imm(R9, 28);
+                x.And32Imm(R9, 7);
+                x.MovMem32(RBP, W_Id, R9);
+                x.MovReg32Imm32(RDX, 16);
+                Increment(RCX, RDX);
+                x.MovMem32(RBP, W_NextTag, RCX);
+                x.Mov32(RDX, RBP, W_TagQwc);
+                x.Shl32Imm(RDX, 4);
+                Increment(RCX, RDX);
+                x.MovMem32(RBP, W_NextAfter, RCX);
+                // Handed back untouched: REFS, a CALL with both ASRs full, a payload reaching
+                // the bus-error region.
+                x.Mov32(R9, RBP, W_Id);
+                x.Cmp32Imm(R9, 4);
+                toHandover.Add(x.JeRel32Placeholder());
+                x.Cmp32Imm(R9, 5);
+                int cNotFullCall = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(RBP, W_Asp, 2);
+                toHandover.Add(x.JaeRel32Placeholder());
+                x.PatchRel32(cNotFullCall, x.Position);
+                x.Cmp32Imm(R9, 0); int cDataAddr0 = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 3); int cDataAddr3 = x.JeRel32Placeholder();
+                x.Mov32(RAX, RBP, W_NextTag);
+                int cDataPicked = x.JmpRel32Placeholder();
+                x.PatchRel32(cDataAddr0, x.Position);
+                x.PatchRel32(cDataAddr3, x.Position);
+                x.Mov32(RAX, RBP, W_Addr);
+                x.PatchRel32(cDataPicked, x.Position);
+                x.MovMem32(RBP, T_Addr, RAX);
+                x.Mov32(RDX, RBP, W_TagQwc);
+                x.MovMem32(RBP, T_Qwc, RDX);
+                PlainRangeCheck(toHandover);
+
+                // TADR, QWC, then CHCR.TAG latches the tag's upper half (here and in the request).
+                x.Mov32(RCX, RBP, W_TagAddr);
+                x.MovMem32(R14, HwD1Tadr, RCX);
+                x.Mov32(RAX, RBP, W_TagQwc);
+                x.MovMem32(R14, HwD1Qwc, RAX);
+                x.Mov32(RAX, RBP, W_Tag0);
+                x.And32Imm(RAX, unchecked((int)0xFFFF0000u));
+                x.Mov32(RCX, R14, HwD1Chcr);
+                x.And32Imm(RCX, 0xFFFF);
+                x.Or32RegReg(RCX, RAX);
+                x.MovMem32(R14, HwD1Chcr, RCX);
+                x.Mov32(RCX, R15, Rq(nameof(Dmac.DmaRequestNative.Chcr)));
+                x.And32Imm(RCX, 0xFFFF);
+                x.Or32RegReg(RCX, RAX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Chcr)), RCX);
+
+                // TTE: the tag's upper two words go to VIF first, unless a resume already took them.
+                x.Mov32(RCX, RBP, W_TagAddr);
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainSkipTte)), 0);
+                int cNoSkip = x.JzRel32Placeholder();
+                x.Cmp32(RCX, R15, Rq(nameof(Dmac.DmaRequestNative.VifChainTagAddr)));
+                int cNoSkip2 = x.JnzRel32Placeholder();
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainSkipTte)), 0);
+                int cAfterTte = x.JmpRel32Placeholder();
+                x.PatchRel32(cNoSkip, x.Position);
+                x.PatchRel32(cNoSkip2, x.Position);
+                x.Mov32(RAX, RBP, W_Chcr);
+                x.Test32Imm(RAX, 0x40);
+                int cNoTte = x.JzRel32Placeholder();
+                EmitTagWords(x, state, parser, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, RetainedBlocked, stateBase, dmacNative, eeRam, vu1Run);
+                x.CmpMem32Imm8(RBP, TW_Drained, 0);
+                int cTagWordsTaken = x.JnzRel32Placeholder();
+                PauseFrom(-1, HwD1Madr, -1, skip: 0, payloadResume: 0, plain: 0, skipFromAccepted: 1);
+                x.PatchRel32(cTagWordsTaken, x.Position);
+                Promote();
+                x.Cmp32Imm(RAX, 0);
+                int cNoTteStall = x.JzRel32Placeholder();
+                PauseFrom(-1, HwD1Madr, -1, skip: 1, payloadResume: 0, plain: 0);
+                x.PatchRel32(cNoTteStall, x.Position);
+                x.PatchRel32(cNoTte, x.Position);
+                x.PatchRel32(cAfterTte, x.Position);
+
+                // ---- the payload (T_Addr, T_Qwc set above), then where the chain goes ----
+                PlainTransfer();
+                x.Mov32(RAX, RBP, T_Next);
+                x.MovMem32(RBP, W_PostMadr, RAX);
+                x.Mov32(RAX, RBP, T_Remaining);
+                x.MovMem32(RBP, W_Remaining, RAX);
+                var cIdDone = new List<int>();
+                x.Mov32(R9, RBP, W_Id);
+                x.Cmp32Imm(R9, 1); int cIsCnt = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 2); int cIsNext = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 3); int cIsRef = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 5); int cIsCall = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 6); int cIsRet = x.JeRel32Placeholder();
+                x.Cmp32Imm(R9, 0); int cIsRefe = x.JeRel32Placeholder();
+                // END
+                x.MovMem32Imm32(RBP, W_Done, 1);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsRefe, x.Position);
+                x.Mov32(RAX, RBP, W_NextTag);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                x.MovMem32Imm32(RBP, W_Done, 1);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsCnt, x.Position);
+                x.Mov32(RAX, RBP, W_NextAfter);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsNext, x.Position);
+                x.Mov32(RAX, RBP, W_Addr);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsRef, x.Position);
+                x.Mov32(RAX, RBP, W_NextTag);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsCall, x.Position);
+                // ASR[asp] = the tag after this payload; ASP + 1 here and in CHCR; on to ADDR.
+                x.Mov32(RAX, RBP, W_NextAfter);
+                Align(RAX);
+                x.Mov32(RCX, RBP, W_Asp);
+                x.MovReg32Reg32(RDX, RCX);
+                x.Shl32Imm(RDX, 4);
+                x.MovReg64Reg64(R8, R14);
+                x.Add64RegReg(R8, RDX);
+                x.MovMem32(R8, HwD1Asr0, RAX);
+                x.Add32Imm(RCX, 1);
+                x.MovMem32(RBP, W_Asp, RCX);
+                EmitStoreAsp(x);
+                x.Mov32(RAX, RBP, W_Addr);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cIsRet, x.Position);
+                x.Mov32(RCX, RBP, W_Asp);
+                x.Cmp32Imm(RCX, 0);
+                int cRetEnds = x.JzRel32Placeholder();
+                x.Sub32Imm(RCX, 1);
+                x.MovMem32(RBP, W_Asp, RCX);
+                EmitStoreAsp(x);
+                x.Mov32(RCX, RBP, W_Asp);
+                x.Shl32Imm(RCX, 4);
+                x.MovReg64Reg64(R8, R14);
+                x.Add64RegReg(R8, RCX);
+                x.Mov32(RAX, R8, HwD1Asr0);
+                Align(RAX);
+                x.MovMem32(RBP, W_TagAddr, RAX);
+                cIdDone.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(cRetEnds, x.Position);
+                x.MovMem32Imm32(RBP, W_Done, 1);
+                foreach (int j in cIdDone) x.PatchRel32(j, x.Position);
+
+                // MADR / TADR / QWC after the tag; TIE with the tag's IRQ ends the chain.
+                x.Mov32(RAX, RBP, W_PostMadr);
+                Align(RAX);
+                x.MovMem32(R14, HwD1Madr, RAX);
+                x.Mov32(RAX, RBP, W_TagAddr);
+                Align(RAX);
+                x.MovMem32(R14, HwD1Tadr, RAX);
+                x.MovMem32Imm32(R14, HwD1Qwc, 0);
+                x.Mov32(RAX, RBP, W_Tag0);
+                x.Test32Imm(RAX, unchecked((int)0x80000000u));
+                int cNoIrq = x.JzRel32Placeholder();
+                x.Mov32(RAX, RBP, W_Chcr);
+                x.Test32Imm(RAX, 0x80);
+                int cNoTie = x.JzRel32Placeholder();
+                x.MovMem32Imm32(RBP, W_Done, 1);
+                x.PatchRel32(cNoIrq, x.Position);
+                x.PatchRel32(cNoTie, x.Position);
+                x.CmpMem32Imm8(RBP, W_Drained, 0);
+                int cPayloadDrained = x.JnzRel32Placeholder();
+                x.Mov32(RAX, RBP, W_Done);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), RAX);
+                PauseFrom(W_PostMadr, 0, W_Remaining, skip: 0, payloadResume: 1, plain: 0);
+                x.PatchRel32(cPayloadDrained, x.Position);
+                x.CmpMem32Imm8(RBP, W_Done, 0);
+                int cDoneTag = x.JnzRel32Placeholder();
+                Promote();
+                x.Cmp32Imm(RAX, 0);
+                int cNoPayloadStall = x.JzRel32Placeholder();
+                PauseFrom(W_PostMadr, 0, -1, skip: 0, payloadResume: 0, plain: 0);
+                x.PatchRel32(cNoPayloadStall, x.Position);
+                x.PatchRel32(x.JmpRel32Placeholder(), cLoop);
+                // A tag that ends the chain: does it end the DMA (REFE/END, or TIE with IRQ)?
+                x.PatchRel32(cDoneTag, x.Position);
+                x.Mov32(RCX, RBP, W_Tag0);
+                x.Mov32(RDX, RBP, W_Chcr);
+                ChainTagEnds(RCX, RDX);
+                x.Cmp32Imm(RAX, 0);
+                int cNotEnding = x.JzRel32Placeholder();
+                ChainTerminalFlags();
+                x.PatchRel32(cNotEnding, x.Position);
+                x.PatchRel32(x.JmpRel32Placeholder(), cLoop);
+
+                // The walk limit: pause on the next tag and let the DMAC resume it.
+                x.PatchRel32(cWalkLimit, x.Position);
+                x.Mov32(RAX, R14, HwD1Madr);
+                x.MovMem32(RBP, P_Madr, RAX);
+                x.Mov32(RAX, RBP, W_TagAddr);
+                x.MovMem32(RBP, P_Tag, RAX);
+                x.MovMem32Imm32(RBP, P_Qwc, 0);
+                x.MovMem32Imm32(RBP, P_Skip, 0);
+                x.MovMem32Imm32(RBP, P_PayloadResume, 0);
+                x.MovMem32Imm32(RBP, P_Plain, 0);
+                x.MovMem32Imm32(RBP, W_Drained, -1);                        // marks the limit for the pause block
+                toPause.Add(x.JmpRel32Placeholder());
+
+                // ---------------- PauseVifChain (source chain) ----------------
+                foreach (int j in toPause) x.PatchRel32(j, x.Position);
+                Diag(Diagnostics.VifChainPauses + 1); // DIAG
+                x.Mov32(RAX, RBP, P_Madr);
+                Align(RAX);                                                  // storedMadr
+                x.Mov32(RCX, RBP, P_Tag);
+                Align(RCX);                                                  // storedTadr
+                x.MovMem32(R14, HwD1Madr, RAX);
+                x.MovMem32(R14, HwD1Tadr, RCX);
+                x.Mov32(RDX, RBP, P_Qwc);
+                x.MovMem32(R14, HwD1Qwc, RDX);
+                x.Mov32(R8, R14, HwD1Chcr);                                  // storedChcr
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Madr)), RAX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)), RDX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Chcr)), R8);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Tadr)), RCX);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 1);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
+                x.Mov32(RAX, RBP, P_Skip);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainSkipTte)), RAX);
+                x.Xor32RegReg(RAX, RAX);
+                x.CmpMem32Imm8(RBP, P_PayloadResume, 0);
+                int cNoPr = x.JzRel32Placeholder();
+                x.Cmp32Imm(RDX, 0);
+                int cNoPr2 = x.JzRel32Placeholder();
+                x.MovReg32Imm32(RAX, 1);
+                x.PatchRel32(cNoPr, x.Position);
+                x.PatchRel32(cNoPr2, x.Position);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), RAX);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), 0);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainChcr)), R8);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainTagAddr)), RCX);
+                x.CmpMem32Imm8(RBP, W_Drained, -1);
+                toRan.Add(x.JnzRel32Placeholder());
+                Managed(Dmac.NativeScheduleVif1AtomicResumeEntry);
+                toRan.Add(x.JmpRel32Placeholder());
+            }
+            // SourceChainTagEndsDma(tag, chcr) -> EAX: REFE/END, or TIE with the tag's IRQ.
+            void ChainTagEnds(X64Reg tag, X64Reg chcrReg)
+            {
+                x.MovReg32Reg32(RAX, tag);
+                x.Shr32Imm(RAX, 28);
+                x.And32Imm(RAX, 7);
+                x.Cmp32Imm(RAX, 0); int ends0 = x.JeRel32Placeholder();
+                x.Cmp32Imm(RAX, 7); int ends7 = x.JeRel32Placeholder();
+                x.Xor32RegReg(RAX, RAX);
+                x.Test32Imm(tag, unchecked((int)0x80000000u));
+                int notEnds = x.JzRel32Placeholder();
+                x.Test32Imm(chcrReg, 0x80);
+                int notEnds2 = x.JzRel32Placeholder();
+                x.PatchRel32(ends0, x.Position);
+                x.PatchRel32(ends7, x.Position);
+                x.MovReg32Imm32(RAX, 1);
+                x.PatchRel32(notEnds, x.Position);
+                x.PatchRel32(notEnds2, x.Position);
+            }
+            // The terminal tag's payload is delivered: a resume while VIF holds the completion
+            // completes the channel instead of walking the tag again.
+            void ChainTerminalFlags()
+            {
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 1);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), 1);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), 0);
+                x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)), 0);
+            }
+
             // ---------------- entry ----------------
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
@@ -445,7 +852,7 @@ namespace PX86.PS2Emulator.HWController
             x.Test32Imm(RAX, 1);
             toDecline.Add(x.JzRel32Placeholder());
             x.CmpMem32Imm8(R10, 0x50, 1);
-            toDecline.Add(x.JnzRel32Placeholder());
+            toDecline.Add(chain ? x.JzRel32Placeholder() : x.JnzRel32Placeholder());
             x.MovReg32Reg32(RCX, RAX);
             x.Shr32Imm(RCX, 2);
             x.And32Imm(RCX, 3);
@@ -456,6 +863,34 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(R11, sched);
             x.CmpMem32Imm8(R11, 12, 0);                                      // VU1 on its thread
             toDecline.Add(x.JnzRel32Placeholder());
+            if (chain)
+            {
+                // The payload this walk would send first -- a resume's remainder, or a fresh
+                // start's MADR/QWC -- reaching the bus-error region.
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 0);
+                int chkFresh = x.JzRel32Placeholder();
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
+                int chkFresh2 = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
+                int chkOk1 = x.JzRel32Placeholder();
+                x.Mov32(RDX, R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)));
+                x.Cmp32Imm(RDX, 0);
+                int chkOk2 = x.JzRel32Placeholder();
+                x.Mov32(RAX, R15, Rq(nameof(Dmac.DmaRequestNative.Madr)));
+                PlainRangeCheck(toDecline);
+                int chkOk3 = x.JmpRel32Placeholder();
+                x.PatchRel32(chkFresh, x.Position);
+                x.PatchRel32(chkFresh2, x.Position);
+                x.Mov32(RDX, R14, HwD1Qwc);
+                x.Cmp32Imm(RDX, 0);
+                int chkOk4 = x.JzRel32Placeholder();
+                x.Mov32(RAX, R14, HwD1Madr);
+                PlainRangeCheck(toDecline);
+                foreach (int j in new[] { chkOk1, chkOk2, chkOk3, chkOk4 })
+                    x.PatchRel32(j, x.Position);
+            }
+            else
+            {
             // The ring inside main RAM (ReadDma32 of a tag is then a plain load).
             x.Mov32(RCX, R14, HwRbsr);
             x.And32Imm(RCX, 0x1FFFFFF0);
@@ -500,6 +935,7 @@ namespace PX86.PS2Emulator.HWController
             PlainRangeCheck(toDecline);
             foreach (int j in new[] { rangeOk, rangeOk2, rangeOk3, rangeOk4, rangeOk5, rangeOk6 })
                 x.PatchRel32(j, x.Position);
+            }
 
             // ---- the handler runs: HandlerExecuting, and the parser may run VU1 ----
             x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.HandlerExecuting)), 1);
@@ -508,6 +944,10 @@ namespace PX86.PS2Emulator.HWController
             Diag(Diagnostics.WalkNative + Diagnostics.WalkRan); // DIAG
             Diag(Diagnostics.WalkCounters + 0); // DIAG
 
+            if (chain)
+                EmitChainBody();
+            else
+            {
             // ---- RunVif1MfifoDma(MADR, QWC, CHCR, TADR) ----
             x.Mov32(RAX, R14, HwD1Chcr);
             x.MovMem32(RBP, W_Chcr, RAX);
@@ -949,13 +1389,14 @@ namespace PX86.PS2Emulator.HWController
             toRan.Add(x.JnzRel32Placeholder());
             Managed(Dmac.NativeScheduleVif1AtomicResumeEntry);
             toRan.Add(x.JmpRel32Placeholder());
+            }
 
             // ---------------- exits ----------------
             int exitCommon;
             foreach (int j in toHandover) x.PatchRel32(j, x.Position);
             Diag(Diagnostics.WalkNative + Diagnostics.WalkTagHandover); // DIAG
             x.MovReg64Imm64(R10, dmacNative);
-            x.MovMem32Imm32(R10, (int)Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.WalkHandover)), 1);
+            x.MovMem32Imm32(R10, (int)Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.WalkHandover)), chain ? 2 : 1);
             x.Mov32(RAX, RBP, W_TagAddr);
             x.MovMem32(R10, (int)Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.HandoverTagAddr)), RAX);
             x.Mov32(RAX, RBP, W_Chcr);

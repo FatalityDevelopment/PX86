@@ -79,7 +79,7 @@ namespace PX86.PS2Emulator.HWController
             // read, not at the tag after the payload: TADR is the ring's consumer pointer,
             // and producers size their next write from TADR - D8_MADR. Showing the tag after
             // a partly drained payload made the ring look full while the drain was waiting
-            // on the producer -- each side waited on the other (SOCOM II after the hostage).
+            // on the producer -- each side waited on the other.
             // The chain's own next-tag cursor (VifChainTagAddr below) is unchanged.
             RAM.HW_REGS[(baseOffset + TADR) >> 2] = mfifo && payloadResume && !plainPayload && qwcReg != 0
                 ? storedMadr
@@ -220,6 +220,15 @@ namespace PX86.PS2Emulator.HWController
                 }
             }
 
+            return VifSourceChainTagLoop(channel, request, tagAddr, chcr);
+        }
+
+        // RunVifDma's source-chain tag walk, from tagAddr with CHCR chcr (its ASP the call
+        // depth). The emitted VIF1 chain walk (VIFx86Walk) hands a tag it does not take back
+        // here, unwalked.
+        private bool VifSourceChainTagLoop(int channel, DmaRequest request, uint tagAddr, uint chcr)
+        {
+            uint baseOffset = channel == 0 ? DMA0_BASE : DMA1_BASE;
             uint asp = GetSourceChainAsp(chcr);
             int safety = 0;
             bool done = false;

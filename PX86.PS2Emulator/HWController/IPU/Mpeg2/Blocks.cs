@@ -94,8 +94,8 @@ namespace PX86.PS2Emulator.HWController.Mpeg2
                     r.SkipBits(escLen);
                     run = (int)r.ReadBits(6);
                     // Escape level format: an IVF=1 stream is MPEG-2 syntax and its escapes
-                    // carry a 12-bit level regardless of the MP1 bit (SOCOM programs CTRL
-                    // with MP1=1 AND IVF=1 over a pure MPEG-2 stream; the 8-bit MPEG-1 form
+                    // carry a 12-bit level regardless of the MP1 bit (a stream can be decoded
+                    // with CTRL MP1=1 AND IVF=1 over a pure MPEG-2 stream; the 8-bit MPEG-1 form
                     // desynced it by 4 bits, reproduced offline bit-exact). Only a genuine
                     // MPEG-1 stream (MP1=1, IVF=0) uses the 8/16-bit form.
                     mpeg2Escape = !(regs.Mpeg1 && !regs.IntraVlcFormat);

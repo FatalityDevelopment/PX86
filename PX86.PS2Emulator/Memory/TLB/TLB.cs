@@ -25,6 +25,10 @@ namespace PX86.PS2Emulator.Memory
         // (games copy microcode in with LQ/SQ loops) and must reach them like an MPG.
         public const int RAM_TYPE_VU0_CODE = 10;
         public const int RAM_TYPE_VU1_CODE = 11;
+        // VU0 data memory (0x11004000): plain storage, but VU0 may be behind the EE (its
+        // EE gate defers syncs that only register state could need), so an EE access levels
+        // it first.
+        public const int RAM_TYPE_VU0_DATA = 12;
         public TLB(int cpu)
         {
             // Designed after the indexing table I made for the disassembler.

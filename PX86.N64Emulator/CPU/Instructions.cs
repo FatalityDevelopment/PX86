@@ -30,7 +30,7 @@ namespace PX86.N64Emulator
             else if (register == Wired)
                 cpu.CPr[Random] = 31;
             if (register == EntryHi)
-                cpu.tlb.Invalidate();
+                cpu.tlb.Refresh();
             else if (register == Status)
             {
                 ulong current = cpu.CPr[Status];
@@ -68,7 +68,7 @@ namespace PX86.N64Emulator
             else if (register == Wired)
                 cpu.CPr[Random] = 31;
             if (register == EntryHi)
-                cpu.tlb.Invalidate();
+                cpu.tlb.Refresh();
             else if (register == Status)
             {
                 ulong current = cpu.CPr[Status];
@@ -143,7 +143,7 @@ namespace PX86.N64Emulator
             cpu.CPr[EntryHi] = entry.EntryHi & ~(ulong)entry.PageMask;
             cpu.CPr[EntryLo0] = entry.EntryLo0;
             cpu.CPr[EntryLo1] = entry.EntryLo1;
-            cpu.tlb.Invalidate();
+            cpu.tlb.Refresh();
             return 0;
         }
 
@@ -159,7 +159,7 @@ namespace PX86.N64Emulator
             entry.EntryLo0 = (uint)cpu.CPr[EntryLo0] & 0x03ffffff;
             entry.EntryLo1 = (uint)cpu.CPr[EntryLo1] & 0x03ffffff;
             entry.Defined = 1;
-            cpu.tlb.Invalidate();
+            cpu.tlb.Refresh();
             return 0;
         }
 
@@ -175,7 +175,7 @@ namespace PX86.N64Emulator
             entry.EntryLo0 = (uint)cpu.CPr[EntryLo0] & 0x03ffffff;
             entry.EntryLo1 = (uint)cpu.CPr[EntryLo1] & 0x03ffffff;
             entry.Defined = 1;
-            cpu.tlb.Invalidate();
+            cpu.tlb.Refresh();
             return 0;
         }
 

@@ -263,6 +263,7 @@ namespace PX86.N64Emulator.HWController
                     }
                 }
                 Commands++;
+                RdpImageLog.Command(this, opcode, word0, word1); // DIAG
                 switch (opcode)
                 {
                     case 0x00:

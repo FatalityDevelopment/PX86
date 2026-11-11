@@ -68,6 +68,7 @@ namespace PX86.N64Emulator.HWController
                     string? name = Marshal.PtrToStringUTF8((IntPtr)extension.extensionName);
                     hostImport |= name == "VK_EXT_external_memory_host";
                     presentation |= name == "VK_KHR_swapchain";
+                    diagShaderInfoAvailable |= name == "VK_AMD_shader_info"; // DIAG
                 }
                 if (!hostImport || !presentation)
                     continue;
@@ -131,8 +132,33 @@ namespace PX86.N64Emulator.HWController
             {
                 queueFamilyIndex = queueFamily, queueCount = 1, pQueuePriorities = &priority
             };
-            var enabled13 = new VkPhysicalDeviceVulkan13Features { synchronization2 = true };
-            using var deviceExtensions = new VkStringArray(["VK_KHR_swapchain", "VK_EXT_external_memory_host"]);
+            // The tile shaders run one workgroup per tile and walk its operations serially, so
+            // their speed is the latency of one instruction stream: wave32 issues each vector
+            // instruction in one pass where wave64 takes two, and a 64-invocation tile becomes
+            // two waves on two SIMDs. Request it where the device can fix the subgroup size.
+            var supported13 = new VkPhysicalDeviceVulkan13Features();
+            var supportedFeatures = new VkPhysicalDeviceFeatures2 { pNext = &supported13 };
+            instanceApi.vkGetPhysicalDeviceFeatures2(physicalDevice, &supportedFeatures);
+            var properties13 = new VkPhysicalDeviceVulkan13Properties();
+            var properties2 = new VkPhysicalDeviceProperties2 { pNext = &properties13 };
+            instanceApi.vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
+            uint wave = 32;
+            string? waveSetting = Environment.GetEnvironmentVariable("PX86_N64_WAVE"); // DIAG: 32, 64 or 0 (driver's choice)
+            if (waveSetting != null && uint.TryParse(waveSetting, out uint parsedWave))
+                wave = parsedWave;
+            tileSubgroupSize = supported13.subgroupSizeControl && wave != 0 &&
+                (properties13.requiredSubgroupSizeStages & VkShaderStageFlags.Compute) != 0 &&
+                properties13.minSubgroupSize <= wave && wave <= properties13.maxSubgroupSize ? wave : 0u;
+            var enabled13 = new VkPhysicalDeviceVulkan13Features
+            {
+                synchronization2 = true,
+                subgroupSizeControl = tileSubgroupSize != 0
+            };
+            // DIAG: PX86_N64_SHADERINFO=1 enables VK_AMD_shader_info (register/ISA dump per pipeline).
+            diagShaderInfo = diagShaderInfoAvailable && Environment.GetEnvironmentVariable("PX86_N64_SHADERINFO") == "1";
+            using var deviceExtensions = new VkStringArray(diagShaderInfo
+                ? ["VK_KHR_swapchain", "VK_EXT_external_memory_host", "VK_AMD_shader_info"]
+                : ["VK_KHR_swapchain", "VK_EXT_external_memory_host"]);
             var deviceInfo = new VkDeviceCreateInfo
             {
                 pNext = &enabled13,

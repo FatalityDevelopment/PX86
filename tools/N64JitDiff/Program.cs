@@ -90,7 +90,12 @@ unsafe class Program
                 Console.WriteLine($"{d}: int {unchecked((int)d)} long {unchecked((long)d)} float->int {unchecked((int)(float)d)}");
             return 0;
         }
-        string rom = args.Length > 0 ? args[0] : @"G:\ROM\N64\Super Mario 64 (USA).z64";
+        if (args.Length == 0)
+        {
+            Console.WriteLine("usage: N64JitDiff <rom> [warmup] [span] [engine] [trace]");
+            return 1;
+        }
+        string rom = args[0];
         int warmup = args.Length > 1 ? int.Parse(args[1]) : 20000;
         int span = args.Length > 2 ? int.Parse(args[2]) : 20000;
         string engine = args.Length > 3 ? args[3] : "interp";
@@ -137,6 +142,11 @@ unsafe class Program
             return 2;
         }
 
+        // state=<emulator savestate .sav>: start from that state (TMEM and the coverage
+        // buffer are GPU state the capture rebuilds; they are not restored).
+        string statePath = args.FirstOrDefault(a => a.StartsWith("state=", StringComparison.Ordinal));
+        if (statePath != null && LoadSavestate(statePath.Substring(6)) < 0)
+            return 2;
         var sw = Stopwatch.StartNew();
         for (int i = 0; i < warmup; i++)
             if (Iterate(false) < 0) { Console.WriteLine($"warmup failed at {i}: {cpu.LastError}"); return 2; }
@@ -702,6 +712,7 @@ unsafe class Program
     static long statsOps, statsSyncs, statsSegments, statsTiles, statsMaxSegments;
     static readonly RDPSegment[] statsSegmentBuffer = new RDPSegment[DPC.MaximumOperations];
     static readonly bool[] statsLoadBuffer = new bool[DPC.MaximumOperations];
+    static readonly byte[] statsVariantBuffer = new byte[DPC.MaximumOperations];
 
     static readonly Queue<string> rspSteps = new();
     static readonly Queue<string> dpcTrail = new();
@@ -836,8 +847,9 @@ unsafe class Program
                     fixed (DPC.DrawOperation* ops = statsBatch)
                     fixed (RDPSegment* seg = statsSegmentBuffer)
                     fixed (bool* loads = statsLoadBuffer)
+                    fixed (byte* variants = statsVariantBuffer)
                     {
-                        int count = RDPSegments.Build(ops, statsPending, seg, loads);
+                        int count = RDPSegments.Build(ops, statsPending, seg, loads, variants);
                         statsSegments += count;
                         statsMaxSegments = Math.Max(statsMaxSegments, count);
                         for (int k = 0; k < count; k++) statsTiles += (long)seg[k].TilesX * seg[k].TilesY;
@@ -859,11 +871,9 @@ unsafe class Program
         resume = resume && (bus.sp.State->Status & 3u) == 0 && rspCyclesPending > 0 && !bus.dpc.SubmissionPending;
         }
 
-        if (bus.pi.Running && rcpCycles > 0 && bus.pi.RunX(rcpCycles) < 0)
-            return -1;
-        long siCycles = cpuCycles / 6;
-        if (bus.si.Running && siCycles > 0 && bus.si.RunX(siCycles) < 0)
-            return -1;
+        // As the emulator: PI DMA advances by the CPU slice; SI completes at its write.
+        if (bus.pi.Busy)
+            bus.pi.RunX(cpuCycles);
         long videoCycles = cpuCycles * bus.vi.VideoClock / CPUClockHz;
         if (bus.vi.Running && videoCycles > 0 && bus.vi.RunX(videoCycles) < 0)
             return -1;
@@ -872,6 +882,30 @@ unsafe class Program
 
         cpu.CPr[CPU.Cause] = (cpu.CPr[CPU.Cause] & ~0x400UL) |
             ((bus.mi.Pending & bus.mi.Mask) != 0 ? 0x400UL : 0UL);
+        return 0;
+    }
+
+    static int LoadSavestate(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var zip = new System.IO.Compression.ZipArchive(file, System.IO.Compression.ZipArchiveMode.Read);
+        var stateEntry = zip.GetEntry("state.sbin");
+        if (stateEntry == null) { Console.WriteLine("savestate: no state.sbin"); return -1; }
+        using var entry = stateEntry.Open();
+        byte[] expected = new byte[32];
+        entry.ReadExactly(expected);
+        byte[] bytes = new byte[(int)stateEntry.Length - 32];
+        entry.ReadExactly(bytes);
+        using var input = new MemoryStream(bytes, false);
+        using var reader = new BinaryReader(input);
+        if (!reader.ReadBytes(12).AsSpan().SequenceEqual("PX86N64STATE"u8)) { Console.WriteLine("savestate: bad header"); return -1; }
+        int version = reader.ReadInt32();
+        if (!reader.ReadBytes(32).AsSpan().SequenceEqual(System.Security.Cryptography.SHA256.HashData(bus.cartridge.ROM.AsSpan(0, bus.cartridge.ROMSize))))
+        { Console.WriteLine("savestate: made with another ROM"); return -1; }
+        cpu.ReadState(reader);
+        bus.ReadState(reader, version, out long rspPending);
+        cpu.tlb.ConfigureRDRAM();
+        Console.WriteLine($"savestate v{version} loaded: VI frame {bus.vi.Frames}, PC 0x{cpu.runState->GlobalIndex << 2:X16}");
         return 0;
     }
 

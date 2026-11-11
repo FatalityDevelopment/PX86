@@ -23,7 +23,7 @@ namespace PX86.N64Emulator
         // Set from the side panel; read by the loop at each iteration.
         internal static volatile bool Enabled;
 
-        internal static Phase Cpu, Rsp, Rdp, Pi, Si, Vi, Ai, Gpu;
+        internal static Phase Cpu, Rsp, Rdp, Vi, Ai, Gpu;
         internal static Phase RdpDecode, RdpSegments, RdpBins, RdpRecording, RdpSubmit, RdpFence, RdpSlot;
         internal static Phase RdpGpuExecution, RdpGpuUpload, RdpGpuDraw, RdpGpuWriteback;
         internal static Phase RdpGpuLoadSample, RdpGpuEnhancedSample, RdpGpuNativeSample, RdpGpuFillSample;
@@ -110,7 +110,7 @@ namespace PX86.N64Emulator
             string rdpStatus = dpc != null && dpc.Current >= dpc.End ? "PRK" : "RUN";
 
             // Close every phase before formatting this window's rates and totals.
-            EndWindow(ref Cpu); EndWindow(ref Rsp); EndWindow(ref Rdp); EndWindow(ref Pi); EndWindow(ref Si);
+            EndWindow(ref Cpu); EndWindow(ref Rsp); EndWindow(ref Rdp);
             EndWindow(ref Vi); EndWindow(ref Ai); EndWindow(ref Gpu);
             EndWindow(ref RdpDecode); EndWindow(ref RdpSegments); EndWindow(ref RdpBins);
             EndWindow(ref RdpRecording); EndWindow(ref RdpSubmit);
@@ -147,8 +147,6 @@ namespace PX86.N64Emulator
                 Row("cpu", in Cpu, true),
                 Row("rsp", in Rsp, true),
                 Row("rdp", in Rdp, false),
-                Row("pi", in Pi, false),
-                Row("si", in Si, false),
                 Row("vi", in Vi, false),
                 Row("ai", in Ai, false),
                 Row("gpu", in Gpu, false),
@@ -166,14 +164,16 @@ namespace PX86.N64Emulator
                 RdpGpuTimestampAvailable ? RdpDetailRow(" upload", in RdpGpuUpload) : "",
                 RdpGpuTimestampAvailable ? RdpDetailRow(" draw/load", in RdpGpuDraw) : "",
                 RdpGpuTimestampAvailable ? RdpDetailRow(" write", in RdpGpuWriteback) : "",
-                lastGpuDispatchSample,
+                RdpGpuSampledBatches == 0 && lastGpuDispatchSample.Length != 0 ?
+                    "GPU dispatch (previous sample; none completed this window)\n" +
+                    lastGpuDispatchSample : lastGpuDispatchSample,
                 "",
                 $"RDRAM {(RdpMemoryPath == 2 ? "GPU-local RDP copy" : RdpMemoryPath == 1 ? "Direct device-local import" : "Host-visible import")}",
                 "",
                 "RDP tile work (dispatched / unculled)",
                 $"  tiles {RdpDispatchedTiles,10:N0} / {RdpRectangleTiles,10:N0}",
                 $"  scans {RdpDispatchedCommands,10:N0} / {RdpRectangleCommands,10:N0}",
-                $"RDP enhanced {RdpInternalScale}x (dispatched / native-bin replay)",
+                $"RDP enhanced {RdpInternalScale}x (active / native-bin replay)",
                 $"  tiles {RdpEnhancedTiles,10:N0} / {RdpEnhancedOriginalTiles,10:N0}",
                 $"  scans {RdpEnhancedScans,10:N0} / {RdpEnhancedOriginalScans,10:N0}");
             RdpRectangleTiles = RdpDispatchedTiles = RdpRectangleCommands = RdpDispatchedCommands = 0;

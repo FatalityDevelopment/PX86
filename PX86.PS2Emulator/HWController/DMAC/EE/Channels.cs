@@ -48,10 +48,15 @@ namespace PX86.PS2Emulator.HWController
                     ulong beforeDirect = hw.vif.Vif1DirectQwordCount;
                     bool complete;
                     // The emitted walk handed a tag back: the MFIFO tag loop goes on from it.
-                    if (Native->WalkHandover != 0)
+                    if (Native->WalkHandover == 1)
                     {
                         Native->WalkHandover = 0;
                         complete = Vif1MfifoTagLoop(request, Native->HandoverTagAddr, Native->HandoverChcr);
+                    }
+                    else if (Native->WalkHandover == 2)
+                    {
+                        Native->WalkHandover = 0;
+                        complete = VifSourceChainTagLoop(1, request, Native->HandoverTagAddr, Native->HandoverChcr);
                     }
                     else
                         complete = RunVifDma(1,
@@ -102,7 +107,7 @@ namespace PX86.PS2Emulator.HWController
                 // Accepted into the software PATH3 queue is not taken by the GIF. Ending
                 // D2 here told the game its frame was drawn while the draw still sat
                 // queued behind a masked/busy PATH3, and it flipped to a buffer the draw
-                // had not reached -- God of War's every-other-frame trash in cutscenes.
+                // had not reached -- every-other-frame trash.
                 if (complete && hw.gif.Path3Queued)
                 {
                     gifDrainWait = true;

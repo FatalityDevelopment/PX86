@@ -15,6 +15,44 @@ namespace PX86.N64Emulator
                 ref PX86.RSP.ICacheEntry op = ref _view[index < 0 ? p.CurrentIndex : index];
                 int readMask = unchecked((int)op.ScalarReadMask);
                 bool store = (op.Flags & PX86.RSP.PipelineStore) != 0;
+                uint result = (op.Flags & PX86.RSP.DelayedScalarResult) != 0
+                    ? (1u << op.Rt) & ~1u : 0;
+                if ((op.Flags & PX86.RSP.PipelineLoad) != 0) result |= 1;
+
+                // Both masks known at compile time: the stall the code below would
+                // select at run time, with the same stores and clock count. With only
+                // Stage0 known, the two outcomes that never read Stage1 fold as well:
+                // no dependency test at all (one clock), or a read waiting on Stage0.
+                bool s1Irrelevant = p.StageTracking && p.StageS0Known &&
+                    ((readMask == 0 && !store) || ((uint)readMask & p.StageS0) != 0);
+                if (s1Irrelevant || (p.StageTracking && p.StageS0Known && p.StageS1Known))
+                {
+                    uint s0 = p.StageS0, s1 = p.StageS1, mask = (uint)readMask;
+                    int cycles;
+                    if ((mask & s0) != 0)
+                        cycles = 3;
+                    else if ((mask & s1) != 0)
+                        cycles = store && (s0 & 1) != 0 ? 3 : 2;
+                    else if (store && (s1 & 1) != 0)
+                        cycles = (s0 & 1) != 0 ? 3 : 2;
+                    else
+                        cycles = 1;
+                    uint stage1 = cycles == 1 ? s0 : 0;
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, unchecked((int)stage1));
+                    x.Add64Imm(p.Count, cycles);
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, unchecked((int)result));
+                    p.StageS1Known = true;
+                    p.StageS1 = stage1;
+                    p.StageS0 = result;
+                    return;
+                }
+                // Run-time selection. Afterwards Stage1 is known when every path agrees:
+                // no test (it is Stage0's old value) or an old Stage0 of 0 (every path 0).
+                bool tested = readMask != 0 || store;
+                p.StageS1Known = p.StageTracking && p.StageS0Known && (!tested || p.StageS0 == 0);
+                p.StageS1 = p.StageS1Known ? p.StageS0 : 0;
+                p.StageS0Known = p.StageTracking;
+                p.StageS0 = result;
                 int waitTwo = 0, waitOne = 0, storeWaitTwo = 0, storeWaitOne = 0;
                 if (readMask != 0)
                 {
@@ -58,9 +96,6 @@ namespace PX86.N64Emulator
                     x.PatchRel32(issued, x.Position);
                 }
 
-                uint result = (op.Flags & PX86.RSP.DelayedScalarResult) != 0
-                    ? (1u << op.Rt) & ~1u : 0;
-                if ((op.Flags & PX86.RSP.PipelineLoad) != 0) result |= 1;
                 x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, unchecked((int)result));
             }
 

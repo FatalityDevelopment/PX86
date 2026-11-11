@@ -52,6 +52,133 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(nothingCached, x.Position);
         }
 
+        // What the emitted stop reaches outside VU1, as qwords. VIF fills it when it builds
+        // its own code; slot 4 turns the emitted stop on.
+        //   0 VIF1's emitted commit   2 the EE's COUNT   3 VU0's VPU_STAT
+        //   4 enabled   5 fifoDirectionRead   6 vuExecuting   7 deferredWaitForVu
+        internal static readonly long* StopContext = (long*)NativeMemory.AllocZeroed(8, 8);
+
+        // A program's E-bit stop, FinishNativeProgram + NotifyVuMicroStopped as emitted code:
+        // one per microprogram, and VU1 only stops being native here for what is not VU1.
+        // Left to the managed stop, before anything is written: VU1 on its own thread, VIF1
+        // in reverse FIFO mode (its commit is managed), and a transfer the GIF will not take.
+        private static void EmitSmartV2Stop(X64Emitter x)
+        {
+            List<int> managed = new List<int>(5);
+            long context = (long)StopContext;
+            x.MovReg64Imm64(R11, context);
+            x.CmpMem64Imm8(R11, 4 * 8, 0);
+            managed.Add(x.JzRel32Placeholder());
+            x.MovReg64Imm64(RAX, (long)PX86.PS2Emulator.HWController.Vif.SchedulerNative);
+            x.CmpMem32Imm8(RAX, 12, 0);
+            managed.Add(x.JnzRel32Placeholder());
+            x.Mov64(RAX, R11, 5 * 8);
+            x.Test64RegReg(RAX, RAX);
+            int noVif = x.JzRel32Placeholder();
+            x.CmpMem32Imm8(RAX, 0, 0);
+            managed.Add(x.JnzRel32Placeholder());
+            x.PatchRel32(noVif, x.Position);
+
+            // The rest of a transfer the program left in flight: the same drain the program
+            // ran on, with credit for all of it. A forced transfer spends no credit, so the
+            // count goes back. What the GIF will not take now is the managed forced drain's.
+            x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
+            int noTransfer = x.JzRel32Placeholder();
+            x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
+            x.Push(RAX);
+            x.MovMem32Imm32(Reg.State, St.XgkickCycleCredit, 0x40000000);
+            EmitCallRoutine(x, Routine.XgkickDrain);
+            x.Pop(RCX);
+            x.MovMem32(Reg.State, St.XgkickCycleCredit, RCX);
+            x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
+            managed.Add(x.JnzRel32Placeholder());
+            x.PatchRel32(noTransfer, x.Position);
+
+            x.MovMem32Imm32(Reg.State, St.EndsAfterPair, 0);
+            x.MovMem32Imm32(Reg.State, St.TBitPending, 0);
+            x.MovMem32Imm32(Reg.State, St.DBitPending, 0);
+            // The cycle the program stopped at, on VU1's own clock, then the clock levelled.
+            x.Mov32(RAX, Reg.State, St.Count);
+            x.Add32(RAX, Reg.State, St.CyclesRan);
+            x.MovMem32(Reg.State, St.StopCount, RAX);
+            x.MovMem32Imm32(Reg.State, St.StopCountValid, 1);
+            x.MovReg64Imm64(R11, context);
+            x.Mov64(RAX, R11, 2 * 8);
+            x.Mov32(RAX, RAX, 0);
+            x.MovMem32(Reg.State, St.Count, RAX);
+            x.MovMem32Imm32(Reg.State, St.XgkickDrainDue, 0);
+
+            // FlushMicroPipelines.
+            x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+            int noQ = x.JzRel32Placeholder();
+            x.SubRspImm32(8);
+            EmitCallRoutine(x, Routine.CommitQ);
+            x.AddRspImm32(8);
+            x.PatchRel32(noQ, x.Position);
+            x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+            x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.P);
+            x.MovMem32(Reg.State, St.PreviousP, RAX);
+            x.MovMem32Imm32(Reg.State, St.WaitForQ, 0);
+            x.MovMem32Imm32(Reg.State, St.WaitForP, 0);
+            x.MovMem32Imm32(Reg.State, St.VIBackupCycles, 0);
+            x.MovMem32Imm32(Reg.State, St.VIRegNumber, 0);
+            x.MovMem32Imm32(Reg.State, St.VIOldValue, 0);
+            x.PxorXmm(0, 0);
+            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
+            // FillFlagPipe(MAC, STATUS).
+            x.Mov32(RAX, Reg.Vu, Vu.MAC);
+            x.MovMem32(Reg.State, St.CommittedMac, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.MacPipe, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.STATUS);
+            x.MovMem32(Reg.State, St.CommittedStatus, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.StatusPipe, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.CLIP);
+            x.MovMem32(Reg.State, St.CommittedClip, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.ClipPipe, 0);
+            x.Mov64(RAX, Reg.Vu, Vu.FlagCycle);
+            x.MovMem64(Reg.State, St.CommittedFlagReady, RAX);
+            x.MovMem64(Reg.State, St.CommittedClipReady, RAX);
+            x.MovqXmmFromReg64(0, RAX);
+            x.Punpcklqdq(0, 0);
+            x.MovdquStore(Reg.Vu, Vu.FlagReady, 0);
+            x.MovdquStore(Reg.Vu, Vu.FlagReady + 16, 0);
+            x.MovdquStore(Reg.Vu, Vu.ClipReady, 0);
+            x.MovdquStore(Reg.Vu, Vu.ClipReady + 16, 0);
+            x.MovMem32Imm32(Reg.Vu, Vu.NextFlagWrite, 0);
+            x.MovMem32Imm32(Reg.Vu, Vu.NextClipWrite, 0);
+
+            x.AndMem32Imm32(Reg.Vu, Vu.VPU_STAT, unchecked((int)~0x0100u));
+            x.MovReg64Imm64(R11, context);
+            x.Mov64(RAX, R11, 3 * 8);
+            x.Test64RegReg(RAX, RAX);
+            int noVu0 = x.JzRel32Placeholder();
+            x.LockAndMem32Imm32(RAX, 0, unchecked((int)~0x0100u));
+            x.PatchRel32(noVu0, x.Position);
+
+            // VIF's gate opens; queue parsing stays CheckQueue's.
+            x.Mov64(RAX, R11, 6 * 8);
+            x.Test64RegReg(RAX, RAX);
+            int noCommit = x.JzRel32Placeholder();
+            x.MovMem32Imm32(RAX, 0, 0);
+            x.Mov64(RAX, R11, 7 * 8);
+            x.MovMem32Imm32(RAX, 0, 0);
+            x.Mov64(RAX, R11, 0);
+            x.CallReg(RAX);
+            x.PatchRel32(noCommit, x.Position);
+            int done = x.JmpRel32Placeholder();
+
+            foreach (int j in managed) x.PatchRel32(j, x.Position);
+            EmitCallRoutine(x, Routine.ManagedFinish);
+            x.PatchRel32(done, x.Position);
+        }
+
         private static void BuildSmartV2ChainImage()
         {
             X64Emitter x = AcquireCompileEmitter();
@@ -147,6 +274,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovReg32Reg32(Reg.Limit, RCX);              // invocation budget for now
             x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers);
             x.MovReg64Imm64(Reg.State, (long)_vu.runState);
+            // The drain's remembered GIF admission starts unknown; the worker never keeps one.
+            x.MovMem32Imm32(Reg.State, St.XgkickAdmissionOpen, 0);
+            x.MovReg32Imm32(RAX, 1);
+            x.Sub32(RAX, X64Reg.RSP, Reg.WorkerContinuation);
+            x.MovMem32(Reg.State, St.XgkickAdmissionAllowed, RAX);
 
             x.MovdquStore(X64Reg.RSP, Reg.SavedAccXmm, Reg.AccXmm);
             x.MovdquStore(X64Reg.RSP, Reg.SavedQXmm, Reg.QXmm);
@@ -303,7 +435,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Sub32RegReg(RAX, Reg.Limit);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
-            EmitCallRoutine(x, Routine.ManagedFinish);
+            EmitSmartV2Stop(x);
             int stopToExit = x.JmpRel32Placeholder();
 
             int xgkickBlock = x.Position;
@@ -740,7 +872,7 @@ namespace PX86.PS2Emulator.VU.VU1
             EmitCommitQRoutine(x, false);
 
             int xgkickDrain = x.Position;
-            EmitXgkickDrain(x);
+            EmitXgkickDrain(x, admissionCache: XgkickAdmissionCache);
 
             int finishEntry = x.Position;
             EmitFinishRoutine(x, out int finishTargetImm);

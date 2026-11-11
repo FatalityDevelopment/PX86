@@ -158,8 +158,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public static byte[] CompileCompute(string source, string name) => Compile(source, name, VkShaderKind.Compute);
 
+        // Device capabilities the GS shaders compile against (VkHardwareRenderer.Initialize):
+        // "#define GS_LARGE_POINTS 0|1". The scale itself is a runtime value.
+        internal static string ScaleDefine = "#define GS_LARGE_POINTS 0";
+
         public static byte[] Compile(string source, string name, VkShaderKind kind)
         {
+            // After the #version line (which must stay first).
+            int eol = source.IndexOf('\n');
+            if (source.StartsWith("#version", StringComparison.Ordinal) && eol > 0)
+                source = source.Substring(0, eol + 1) + ScaleDefine + "\n" + source.Substring(eol + 1);
             byte[] sourceBytes = System.Text.Encoding.UTF8.GetBytes(source);
             string hash = Convert.ToHexString(SHA256.HashData(sourceBytes));
             string cacheDirectory = Path.Combine(AppContext.BaseDirectory, "vk_shader_cache");

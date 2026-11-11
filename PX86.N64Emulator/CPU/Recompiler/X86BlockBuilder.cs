@@ -763,9 +763,7 @@ namespace PX86.N64Emulator
             {
                 if (target <= sourceIndex)
                 {
-                    x.MovReg64Reg64(X64Reg.RDX, p.Count);
-                    x.Sub64(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
-                    x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+                    x.Cmp64(p.Count, X64Reg.RSP, ChainStopTickRsp);
                     int withinBudget = x.JlRel32Placeholder();
                     X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                     x.PatchRel32(withinBudget, x.Position);

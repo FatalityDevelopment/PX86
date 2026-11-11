@@ -61,6 +61,8 @@ namespace PX86.PS2Emulator.Memory
             ramType = table[memAddr >> 12].ramType;
             if (ramType == RAM_TYPE_VU0_CODE || ramType == RAM_TYPE_VU1_CODE)
                 return Write_VuCode_EE(cpu, ramType == RAM_TYPE_VU1_CODE, memAddr, pAddr, mem32, regIndex, bits);
+            if (ramType == RAM_TYPE_VU0_DATA)
+                global::PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe();
             bool isHwWrite = ramType == RAM_TYPE_EE_HW;
             bool isGsWrite = ramType == RAM_TYPE_GS;
 
@@ -363,6 +365,8 @@ namespace PX86.PS2Emulator.Memory
                 global::PX86.PS2Emulator.HWController.Vif.EeStoreVuCodeWord(ramType == RAM_TYPE_VU1_CODE, pAddr >> 2, cpu.FPr[regIndex].u32);
                 return 0;
             }
+            if (ramType == RAM_TYPE_VU0_DATA)
+                global::PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe();
             bool isHwWrite = ramType == RAM_TYPE_EE_HW;
             bool isGsWrite = ramType == RAM_TYPE_GS;
 

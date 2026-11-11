@@ -74,9 +74,59 @@ namespace PX86.Menus.ConsoleSettings
         spu2_execution = Native
         vif_execution = Native
         gif_execution = Native
+        render_size = Native (No Scaling)
         """;
 
         private bool customizeKeys;
+
+        private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
+
+        // The same three families the N64 offers. The picture's size is the game's (its
+        // display mode), so a choice names a factor or a video height, not pixels:
+        // Dimensional (width and height times N), Standard (the shown picture rendered at a
+        // video height, its own aspect kept) and Pixel Count (N times the pixels).
+        private static string[] RenderSizes()
+        {
+            var sizes = new System.Collections.Generic.List<string> { "Native (No Scaling)", "Dimensional" };
+            for (int scale = 2; scale <= 8; scale++)
+                sizes.Add($"{scale}x (width and height x{scale})");
+            sizes.Add("Standard");
+            (string Name, int Height)[] standards = [("HD", 720), ("FHD", 1080), ("QHD", 1440), ("UHD", 2160)];
+            foreach ((string name, int targetHeight) in standards)
+                sizes.Add($"{name} ({targetHeight}p, aspect kept)");
+            sizes.Add("Pixel Count");
+            for (int count = 2; count <= 8; count++)
+                sizes.Add($"{count}x Pixels ({count}x the pixel count)");
+            return sizes.ToArray();
+        }
+
+        // The fixed internal resolution scale a render_size value names: Dimensional N, Pixel
+        // Count sqrt(N), 1 for native. A Standard size has no fixed scale (RenderLinesOf).
+        public static float RenderScaleOf(string value)
+        {
+            float factor = 1f;
+            if (!string.IsNullOrEmpty(value) && RenderLinesOf(value) == 0)
+            {
+                if (value.Contains("x Pixels", System.StringComparison.Ordinal) && value[0] >= '2' && value[0] <= '8')
+                    factor = System.MathF.Sqrt(value[0] - '0');
+                else if (value[0] >= '2' && value[0] <= '8') factor = value[0] - '0';
+            }
+            return System.Math.Clamp(factor, 1f, 8f);
+        }
+
+        // The video height a Standard render_size value names (0 for the other families): the
+        // shown picture is rendered at exactly that many lines, its width following at the
+        // picture's own aspect. The scale is the height over the picture's content lines,
+        // so it follows the game's display mode.
+        public static int RenderLinesOf(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return 0;
+            if (value.StartsWith("HD (", System.StringComparison.Ordinal)) return 720;
+            if (value.StartsWith("FHD (", System.StringComparison.Ordinal)) return 1080;
+            if (value.StartsWith("QHD (", System.StringComparison.Ordinal)) return 1440;
+            if (value.StartsWith("UHD (", System.StringComparison.Ordinal)) return 2160;
+            return 0;
+        }
 
         public Playstation2() : base(Console,"PlayStation 2 Settings")
         {
@@ -119,6 +169,8 @@ namespace PX86.Menus.ConsoleSettings
 
             Section("Graphics");
             Toggle("fps_limiter_enabled","FPS Limiter",true);
+            Dropdown("render_size","Render Size","Native (No Scaling)",RenderSizes,RenderSizeGroups);
+            Note("Internal resolution; changes take effect at the next frame.");
             Slider("brightness","Brightness",50);
 
             Section("Audio");
@@ -181,6 +233,20 @@ namespace PX86.Menus.ConsoleSettings
             if (IsOn("usb_headset_enabled")) Set("usb_headset_enabled","0");
             if (!Is("vu0_execution","Recompiler") && IsOn("vu0_chain_from_ee")) Set("vu0_chain_from_ee","0");
             if ((!Is("vu1_execution","Recompiler") || IsOn("vu1_threaded")) && IsOn("vu1_chain_from_ee")) Set("vu1_chain_from_ee","0");
+            // A value saved under an older label: keep its family and step.
+            string current = Value("render_size");
+            string name = current.Split('(')[0].Trim();
+            string selected = "Native (No Scaling)";
+            foreach (string option in RenderSizes())
+            {
+                if (option.StartsWith(name + " (", System.StringComparison.Ordinal) ||
+                    (name == "Native" && option == "Native (No Scaling)"))
+                {
+                    selected = option;
+                    break;
+                }
+            }
+            if (selected != current) Set("render_size", selected, false);
         }
 
         protected override void AfterChange(string key)

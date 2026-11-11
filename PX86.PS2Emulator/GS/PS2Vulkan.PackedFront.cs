@@ -200,7 +200,7 @@ namespace PX86.PS2Emulator.GS
                 case GIF_ZBUF_1: case GIF_ZBUF_2:
                     c->ZBUF = value;
                     c->ZBP = (uint)(value & 0x1FFUL);
-                    c->ZPSM = CoupleZbufPsmFront(c->PSM, (uint)((value >> 24) & 0x3FUL));
+                    c->ZPSM = ((uint)(value >> 24) & 0x0Fu) | 0x30u;
                     c->ZMSK = ((value >> 32) & 1UL) != 0;
                     target = textured = untextured = true;
                     break;
@@ -226,7 +226,6 @@ namespace PX86.PS2Emulator.GS
                         c->FBW = fbw * 64u;
                         c->PSM = psm;
                         c->FBMSK = fbmsk;
-                        c->ZPSM = CoupleZbufPsmFront(psm, c->ZPSM);
                         target = textured = untextured = true;
                         break;
                     }
@@ -279,10 +278,6 @@ namespace PX86.PS2Emulator.GS
             run->Flags->TexturedConfigDirty = true;
             return true;
         }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static uint CoupleZbufPsmFront(uint framePsm, uint zbufPsm) =>
-            (framePsm & 0x30u) == 0x30u ? (zbufPsm & ~0x30u) : (zbufPsm | 0x30u);
 
         // The kernel contract in C#: what the emitted kernel does, qword for qword.
         internal static int RunPackedManaged(GsPackedRun* run)

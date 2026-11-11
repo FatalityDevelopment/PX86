@@ -53,6 +53,17 @@ namespace PX86.N64Emulator
             public byte Fr;
             // FPU control/status (CPU.FCR31), here so compiled COP1 addresses it.
             public uint FCR31;
+            // The Status and TLB mode byte the chain's StatusRefresh last derived the
+            // fields above from; equal again, the refresh has nothing to change.
+            // NoRefreshedStatus (never a Status value) forces the next refresh.
+            public ulong RefreshedStatus;
+            public byte RefreshedMode;
+            // Instructions the current RunX86Chain slice has retired, published by a
+            // compiled block just before it calls a bus helper (MemoryLoad/MemoryStore),
+            // so a hardware access can bring the RCP up to the CPU's exact time.
+            public ulong SliceTicks;
         }
+
+        internal const ulong NoRefreshedStatus = ulong.MaxValue;
     }
 }

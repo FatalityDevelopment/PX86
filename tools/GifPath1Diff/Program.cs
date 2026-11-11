@@ -36,6 +36,8 @@ unsafe static class Program
         public readonly uint[] Window = new uint[0xB0 / 4];
     }
 
+    static bool kernelsBoth;
+
     static int Main(string[] args)
     {
         AppDomain.CurrentDomain.AssemblyResolve += (_, e) =>
@@ -50,9 +52,61 @@ unsafe static class Program
     static int Run(string[] args)
     {
         bool selftest = args.Length > 0 && args[0] == "selftest";
-        int cases = !selftest && args.Length > 0 ? int.Parse(args[0]) : 20000;
-        int seed = args.Length > 1 ? int.Parse(args[1]) : 1;
+        // kernels: A calls the emitted kernels too (the old comparison: routing only).
+        kernelsBoth = args.Contains("kernels");
+        int cases = !selftest && args.Length > 0 && args[0] != "bench" ? int.Parse(args[0]) : 20000;
+        int seed = args.Length > 1 && args[0] != "bench" ? int.Parse(args[1]) : 1;
 
+        // bench [nloop] [nreg-layout]: ns per XGKICK through the emitted publish, one typical
+        // drawing kick (PACKED, PRIM preset TRISTRIP, ST/RGBAQ/XYZ2 per vertex) over and over.
+        if (args.Length > 0 && args[0] == "bench")
+        {
+            if (args.Contains("off")) PS2Vulkan.SteadyStripEnabled = false;
+            bool nopub = args.Contains("nopub");
+            Fixture f = Build("bench");
+            uint nloop = args.Length > 1 ? uint.Parse(args[1]) : 8;
+            byte[] desc = args.Length > 2 && args[2] == "2" ? new byte[] { 0x1, 0x5 } : args.Length > 2 && args[2] == "f" ? new byte[] { 0x2, 0x1, 0x4 } : new byte[] { 0x2, 0x1, 0x5 };
+            var q = new List<ulong>();
+            ulong regList = 0;
+            for (int i = 0; i < desc.Length; i++) regList |= (ulong)desc[i] << (i * 4);
+            q.Add(Tag(nloop, true, false, 0, 0, desc.Length)); q.Add(regList);
+            var r = new Random(3);
+            for (int v = 0; v < nloop; v++)
+                foreach (byte d in desc)
+                {
+                    if (d == 0x5 || d == 0x4) { q.Add((ulong)(0x8000 + r.Next(0x800)) | ((ulong)(0x8000 + r.Next(0x800)) << 32)); q.Add((ulong)(uint)r.Next()); }
+                    else if (d == 0x2) { q.Add(0x3F0000003F000000UL); q.Add(0x3F800000UL); }
+                    else { q.Add(0x0000008000800080UL); q.Add(0x3F80000000000080UL); }
+                }
+            int size = q.Count / 2;
+            ulong* src = (ulong*)NativeMemory.AlignedAlloc((nuint)(size * 16), 16);
+            for (int i = 0; i < q.Count; i++) src[i] = q[i];
+            var publish = (delegate* unmanaged[Cdecl]<int, ulong*, void>)f.Gif.PublishPath1X86;
+            Activate(f);
+            double best = double.MaxValue;
+            long primsPer = 0;
+            for (int rep = 0; rep < 7; rep++)
+            {
+                const int Kicks = 200000;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                for (int k = 0; k < Kicks; k++)
+                {
+                    Prepare(f, true, 4);
+                    SetGates(f, true, true, false);
+                    f.VuState->XgkickEndPacket = 1;
+                    f.VuState->XgkickTransferable = size;
+                    f.VuState->XgkickQwordsRemaining = size;
+                    f.VuState->XgkickCountPending = 0;
+                    if (!nopub) publish(size, src);
+                }
+                sw.Stop();
+                primsPer = f.Gs.front->PendCount;
+                best = Math.Min(best, sw.Elapsed.TotalMilliseconds * 1e6 / Kicks);
+            }
+            Console.WriteLine($"steady-state strip iterations: {*PX86.PS2Emulator.Diagnostics.SteadyStripIterations}");
+            Console.WriteLine($"{size} qwords, {primsPer} primitives per kick: {best:0.0} ns per kick (best of 7, incl. fixture reset)");
+            return 0;
+        }
         Fixture a = Build("A");
         Fixture b = Build("B");
         if (b.Gif.PublishPath1X86 == null)
@@ -70,7 +124,7 @@ unsafe static class Program
         var rng = new Random(seed);
         long batches = 0, qwords = 0, prims = 0;
         long nativeBefore = PX86.PS2Emulator.Diagnostics.NativeXgkick[0];
-        long handoversBefore = PX86.PS2Emulator.Diagnostics.XgkickNativeHandovers;
+        long handoversBefore = PX86.PS2Emulator.Diagnostics.Emu.XgkickNativeHandovers;
         for (int c = 0; c < cases; c++)
         {
             bool draw = rng.Next(4) == 0;
@@ -103,7 +157,12 @@ unsafe static class Program
                     src[i] = stream[pos * 2 + i];
 
                 Activate(a);
+                // A runs the managed front end (RunPackedManaged): the emitted kernels B's
+                // publish calls are then compared against it, not against themselves.
+                var packedKernel = PS2Vulkan.PackedKernel; var adKernel = PS2Vulkan.AdKernel;
+                if (!kernelsBoth) { PS2Vulkan.PackedKernel = null; PS2Vulkan.AdKernel = null; }
                 ((delegate* unmanaged[Cdecl]<int, ulong*, void>)&VU1_JITx86.NativeXgkickPublish)(size, src);
+                PS2Vulkan.PackedKernel = packedKernel; PS2Vulkan.AdKernel = adKernel;
                 Save(a);
                 Activate(b);
                 // The selftest feeds B one qword short once: the comparison must see it.
@@ -148,7 +207,8 @@ unsafe static class Program
             return 1;
         }
         long native = PX86.PS2Emulator.Diagnostics.NativeXgkick[0] - nativeBefore;
-        long handovers = PX86.PS2Emulator.Diagnostics.XgkickNativeHandovers - handoversBefore;
+        long handovers = PX86.PS2Emulator.Diagnostics.Emu.XgkickNativeHandovers - handoversBefore;
+        Console.WriteLine($"steady-state strip iterations: {*PX86.PS2Emulator.Diagnostics.SteadyStripIterations}");
         Console.WriteLine($"PASS {cases} cases, {batches} batches, {qwords} qwords identical; " +
             $"the emitted publish took {native} batches whole and handed {handovers} back at a run boundary; {prims} primitives queued");
         return 0;
@@ -187,7 +247,7 @@ unsafe static class Program
     // Statics follow the fixture about to run, and its register window is put back.
     static void Activate(Fixture f)
     {
-        typeof(Gif).GetProperty("Instance", All)!.SetValue(null, f.Gif);
+        Gif.instance = f.Gif;
         PS2Vulkan.instance = f.Gs;
         VU1.instance = f.Vu;
         typeof(VU1_JITx86).GetField("_vu", All)!.SetValue(null, f.Vu);
@@ -441,9 +501,15 @@ unsafe static class Program
         for (int t = 0; t < tags; t++)
         {
             bool eop = t == tags - 1;
-            int layout = rng.Next(3);
-            byte[] desc = layout == 0 ? new byte[] { 0x1, 0x5 } : layout == 1 ? new byte[] { 0x1, 0x2, 0x5 } : new byte[] { 0x3, 0x1, 0x4 };
-            uint nloop = (uint)(1 + rng.Next(30));
+            byte[][] layouts = {
+                new byte[] { 0x1, 0x5 }, new byte[] { 0x1, 0x2, 0x5 }, new byte[] { 0x3, 0x1, 0x4 }, new byte[] { 0x2, 0x1, 0x5 },
+                new byte[] { 0x2, 0x1, 0x4 }, new byte[] { 0x1, 0x4 }, new byte[] { 0x3, 0x5 }, new byte[] { 0x2, 0x4 },
+                new byte[] { 0x1, 0x3, 0x5 }, new byte[] { 0x3, 0x1, 0x5 }, new byte[] { 0x1, 0x3, 0x4 }, new byte[] { 0x2, 0x5 },
+                new byte[] { 0x3, 0x4 }, new byte[] { 0x1, 0x2, 0x4 },
+                new byte[] { 0x2, 0xF, 0x1, 0x5 }, new byte[] { 0xA, 0x2, 0x1, 0x4 }, new byte[] { 0xF, 0x5 },
+                new byte[] { 0x1, 0x1, 0x5 }, new byte[] { 0x3, 0xF, 0xA, 0x4 }, new byte[] { 0x2, 0x2, 0x1, 0x5 } };
+            byte[] desc = layouts[rng.Next(layouts.Length)];
+            uint nloop = (uint)(1 + rng.Next(rng.Next(2) == 0 ? 6 : 30));
             ulong regList = 0;
             for (int i = 0; i < desc.Length; i++)
                 regList |= (ulong)desc[i] << (i * 4);

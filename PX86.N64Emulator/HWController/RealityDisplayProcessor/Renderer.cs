@@ -58,9 +58,34 @@ namespace PX86.N64Emulator.HWController
         private ulong rdpGpuTimestampMask;
         private readonly bool[] rdpGpuTimed = new bool[CommandSlots];
         private int lastSubmittedSlot = -1;
+        // Deferred full sync (asynchronous batches only): the guest learns that the RDP
+        // finished from MI.DP, so a SyncFull submits without blocking the emulation
+        // thread and DP is raised once the GPU has finished the synced batch, as the
+        // hardware raises it when the RDP finishes. Each slot's submissions are
+        // numbered: a slot that was resubmitted has completed its synced batch.
+        private readonly ulong[] slotSequence = new ulong[CommandSlots];
+        private ulong submitSequence;
+        private bool syncPending;
+        private int syncSlot;
+        private ulong syncSequence;
+        private long syncAge;
+        private long syncPollCycles;
+        // CPU cycles between fence polls, and the longest the DP interrupt may wait
+        // for the GPU before the thread blocks on it: 4 ms of emulated time, about as
+        // long as the hardware RDP takes to drain its tail after the last command.
+        // Longer bounds let a slow GPU look like a slow RDP (games then miss frames).
+        private const long SyncPollCycles = 8192;
+        private static readonly long SyncMaximumCycles =
+            long.TryParse(Environment.GetEnvironmentVariable("PX86_N64_SYNC_DEFER"), out long defer) ? defer : 375000; // DIAG override
+        public bool SyncPending => syncPending;
         // Reserve a little space so a long display list can be decoded in
         // batches without submitting or fence-waiting on every DPC_END write.
         private const int SubmitThreshold = DPC.MaximumOperations - 512;
+        // An asynchronous batch (frozen inputs, diff writeback) needs no CPU wait, so submit
+        // one once this many operations are queued: the GPU then draws while the RSP is still
+        // producing the frame, instead of receiving the whole frame at its full sync.
+        private static readonly int EarlySubmitThreshold =
+            int.TryParse(Environment.GetEnvironmentVariable("PX86_N64_EARLY_SUBMIT"), out int early) ? early : 128; // DIAG override
         private VkSwapchainKHR swapchain;
         private VkImage[] images = [];
         private VkSemaphore[] presentSemaphores = [];
@@ -289,10 +314,10 @@ namespace PX86.N64Emulator.HWController
                         break;
                     continue;
                 }
-                // A batch can write guest RDRAM and read guest texture data.
-                // The CPU/RSP must not run while its Vulkan work is still using
-                // that same memory, including the GPU-local RDRAM writeback.
-                if (SubmitRDP(true) < 0)
+                // A batch can write guest RDRAM and read guest texture data. An
+                // asynchronous batch froze its inputs and writes back only what it
+                // drew, so the CPU/RSP run on; the full sync waits for all of them.
+                if (SubmitRDP(false) < 0)
                     return -2;
             }
 
@@ -303,17 +328,87 @@ namespace PX86.N64Emulator.HWController
             // remaining operations on the existing VI path.
             if (fullSync)
             {
-                if (SubmitRDP(true) < 0)
+                // An earlier deferred sync still outstanding completes first.
+                diagFenceSite = 2; // DIAG
+                if (syncPending && CompleteSync(true) < 0)
                     return -2;
-                mi.Pending |= MI.DP;
+                if (SubmitRDP(!asyncRdp) < 0)
+                    return -2;
+                if (!asyncRdp || lastFence == VkFence.Null || lastSubmittedSlot < 0 || !submittedSlots[lastSubmittedSlot])
+                    mi.Pending |= MI.DP;
+                else
+                {
+                    syncPending = true;
+                    syncSlot = lastSubmittedSlot;
+                    syncSequence = slotSequence[syncSlot];
+                    syncAge = 0;
+                    syncPollCycles = 0;
+                }
             }
-            else if (dpc.OperationCount >= SubmitThreshold && SubmitRDP(true) < 0)
+            else if (dpc.OperationCount >= (asyncRdp ? EarlySubmitThreshold : SubmitThreshold) && SubmitRDP(false) < 0)
                 return -2;
             return 0;
         }
 
-        // Submits the accumulated operations; with wait, returns once the GPU
-        // has finished everything submitted.
+        // Called by the main loop with the CPU cycles since the last call while a
+        // full sync is deferred: polls the synced batch's fence every SyncPollCycles
+        // and raises DP once it has finished, blocking only past SyncMaximumCycles.
+        private int diagFenceSite; // DIAG: which caller waited (see Diagnostics.NoteFence)
+        private static readonly bool DiagNoPresent = Environment.GetEnvironmentVariable("PX86_N64_NOPRESENT") == "1";
+        public int PollSync(long cpuCycles)
+        {
+            syncAge += cpuCycles;
+            syncPollCycles += cpuCycles;
+            if (syncPollCycles < SyncPollCycles && syncAge < SyncMaximumCycles)
+                return 0;
+            syncPollCycles = 0;
+            diagFenceSite = 1; // DIAG
+            return CompleteSync(syncAge >= SyncMaximumCycles);
+        }
+
+        private int CompleteSync(bool block)
+        {
+            bool done = !submittedSlots[syncSlot] || slotSequence[syncSlot] != syncSequence;
+            if (!done)
+            {
+                VkResult status = api.vkGetFenceStatus(fences[syncSlot]);
+                if (status == VkResult.Success)
+                    done = true;
+                else if (status != VkResult.NotReady)
+                {
+                    ErrorContext = $"N64 RDP GPU execution failed: {status}.";
+                    return -2;
+                }
+            }
+            if (!done && block)
+            {
+                bool measureFence = SystemMetrics.Enabled;
+                long fenceStart = measureFence ? FastClock.Now() : 0;
+                VkResult result = api.vkWaitForFences(fences[syncSlot], true, ulong.MaxValue);
+                if (measureFence)
+                {
+                    SystemMetrics.Update(ref SystemMetrics.RdpFence, -1, FastClock.Now() - fenceStart);
+                    Diagnostics.NoteFence(diagFenceSite, FastClock.Now() - fenceStart); // DIAG
+                }
+                if (result != VkResult.Success)
+                {
+                    ErrorContext = $"N64 RDP GPU execution failed: {result}.";
+                    return -2;
+                }
+                done = true;
+            }
+            if (done)
+            {
+                syncPending = false;
+                mi.Pending |= MI.DP;
+            }
+            return 0;
+        }
+
+        // Submits the accumulated operations. With wait (a full sync or a present: the
+        // guest sees the RDP's results) it returns once the GPU has finished everything
+        // submitted; so does every synchronous batch (no GPU-local RDRAM, or inputs too
+        // large to freeze).
         private int SubmitRDP(bool wait)
         {
             if (dpc.OperationCount != 0)
@@ -324,13 +419,19 @@ namespace PX86.N64Emulator.HWController
                 if (SubmitCommands(null, null) < 0)
                     return -2;
             }
-            if (!wait || lastFence == VkFence.Null)
+            if (lastFence == VkFence.Null)
+                return 0;
+            if (!wait && asyncRdp && !lastBatchSync)
                 return 0;
             bool measureFence = SystemMetrics.Enabled;
             long fenceStart = measureFence ? FastClock.Now() : 0;
             VkResult result = api.vkWaitForFences(lastFence, true, ulong.MaxValue);
             if (measureFence)
+            {
                 SystemMetrics.Update(ref SystemMetrics.RdpFence, -1, FastClock.Now() - fenceStart);
+                Diagnostics.NoteFence(wait ? (diagFenceSite == 5 ? 5 : 3) : 4, FastClock.Now() - fenceStart); // DIAG
+            }
+            diagFenceSite = 0; // DIAG
             if (result != VkResult.Success)
             {
                 ErrorContext = $"N64 RDP GPU execution failed: {result}.";
@@ -338,6 +439,12 @@ namespace PX86.N64Emulator.HWController
             }
             if (lastSubmittedSlot >= 0)
                 HarvestRdpGpuTimestamp(lastSubmittedSlot);
+            // Everything submitted has finished, a deferred full sync included.
+            if (syncPending)
+            {
+                syncPending = false;
+                mi.Pending |= MI.DP;
+            }
             return 0;
         }
 
@@ -383,7 +490,9 @@ namespace PX86.N64Emulator.HWController
             double drawNs = draw * nsPerTick;
             double writebackNs = writeback * nsPerTick;
             double totalNs = uploadNs + drawNs + writebackNs;
-            if (totalNs <= 0 || totalNs > 1_000_000_000.0)
+            // Long stalls are precisely the cases a GPU profiler must retain.
+            // Reject only implausibly large wrapped-query intervals.
+            if (totalNs <= 0 || totalNs > 10_000_000_000.0)
                 return;
             double toTicks = FastClock.Frequency / 1_000_000_000.0;
             SystemMetrics.Update(ref SystemMetrics.RdpGpuExecution, -1, (long)(totalNs * toTicks));
@@ -407,9 +516,11 @@ namespace PX86.N64Emulator.HWController
             {
                 ulong ticks = (samples[i * 2 + 1] - samples[i * 2]) & rdpGpuTimestampMask;
                 double ns = ticks * nsPerTick;
-                if (ns <= 0.0 || ns > 1_000_000_000.0)
+                if (ns <= 0.0 || ns > 10_000_000_000.0)
                     continue;
                 long elapsed = (long)(ns * toTicks);
+                Diagnostics.NoteDispatch(ns, rdpGpuProfileKinds[completedSlot * RdpGpuProfileMaxDispatches + i],
+                    DiagDispatchInfo[completedSlot * RdpGpuProfileMaxDispatches + i]); // DIAG
                 switch (rdpGpuProfileKinds[completedSlot * RdpGpuProfileMaxDispatches + i])
                 {
                     case ProfileLoad: SystemMetrics.Update(ref SystemMetrics.RdpGpuLoadSample, -1, elapsed); break;
@@ -472,6 +583,7 @@ namespace PX86.N64Emulator.HWController
             lastFence = frameFence;
             lastSubmittedSlot = slot;
             submittedSlots[slot] = true;
+            slotSequence[slot] = ++submitSequence;
             SelectSlot((slot + 1) % CommandSlots);
             if (submittedSlots[slot])
             {
@@ -518,6 +630,10 @@ namespace PX86.N64Emulator.HWController
                     return resized < 0 ? -2 : 0;
             }
 
+            // DIAG: PX86_N64_NOPRESENT=1 skips VI scanout and presentation (RDP batches still
+            // run), to measure emulation speed beyond the display's refresh rate.
+            if (DiagNoPresent)
+                return dpc.OperationCount != 0 && SubmitRDP(!asyncRdp) < 0 ? -2 : 0;
             VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphore, VkFence.Null, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
@@ -564,12 +680,17 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 Vulkan presentation failed: {result}.";
                 return -2;
             }
+            DiagWriteFrameDump(); // DIAG
             if (result is VkResult.Success or VkResult.SuboptimalKHR)
                 PresentedFrames++;
-            // Once the GPU-local RDRAM writeback is queued, do not allow the
-            // next CPU/RSP slice to overwrite memory until that writeback has
-            // completed. VI-only presentations need no RDRAM write barrier.
-            if (containsRdp && SubmitRDP(true) < 0)
+            // A synchronous batch's RDRAM writeback must complete before the next
+            // CPU/RSP slice can write memory. An asynchronous batch froze its inputs
+            // and writes back only the words it drew (CPU writes made meanwhile
+            // survive), so the emulation thread runs on while the GPU draws; the
+            // next full sync, overflow or capture waits for it. VI-only
+            // presentations need no RDRAM write barrier.
+            diagFenceSite = 5; // DIAG
+            if (containsRdp && SubmitRDP(!asyncRdp) < 0)
                 return -2;
             return 0;
         }

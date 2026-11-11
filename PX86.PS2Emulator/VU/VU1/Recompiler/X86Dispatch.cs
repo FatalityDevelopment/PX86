@@ -98,8 +98,8 @@ namespace PX86.PS2Emulator.VU.VU1
             if (endsTransfer)
                 state->XgkickEnabled = 0;
 
-            Diagnostics.XgkickPublishes++; // DIAG
-            Diagnostics.XgkickPublishQwords += qwords; // DIAG
+            Diagnostics.Emu.XgkickPublishes++; // DIAG
+            Diagnostics.Emu.XgkickPublishQwords += qwords; // DIAG
             gif.XgkickPath1Staged(source, qwords, state->XgkickCountPending != 0);
             state->XgkickCountPending = 0;
 
@@ -116,9 +116,9 @@ namespace PX86.PS2Emulator.VU.VU1
         internal static void NativeXgkickPublishResume(int qwords, ulong* source, int consumed, int flags)
         {
             PX86.PS2Emulator.HWController.Gif gif = PX86.PS2Emulator.HWController.Gif.instance;
-            Diagnostics.XgkickPublishes++; // DIAG
-            Diagnostics.XgkickPublishQwords += qwords; // DIAG
-            Diagnostics.XgkickNativeHandovers++; // DIAG
+            Diagnostics.Emu.XgkickPublishes++; // DIAG
+            Diagnostics.Emu.XgkickPublishQwords += qwords; // DIAG
+            Diagnostics.Emu.XgkickNativeHandovers++; // DIAG
             gif.ContinueStagedPath1(source, qwords, consumed, (flags & 1) != 0, (flags & 4) != 0);
             _vu.runState->XgkickCountPending = 0;
             if ((flags & 2) != 0)

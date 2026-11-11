@@ -58,7 +58,8 @@ namespace PX86.N64Emulator
         internal const int ChainCountStartRsp = 688; // qword: R15 at chain entry
         internal const int ChainCycleLimitRsp = 696; // qword
         internal const int ChainResultRsp = 704;     // qword
-        private const int ChainFrameBytes = 712;     // 8 mod 16
+        internal const int ChainStopTickRsp = 712;   // qword: CountStart + CycleLimit
+        private const int ChainFrameBytes = 728;     // 8 mod 16
 
         private const long CompareWrap = 1L << 33;
 
@@ -92,6 +93,7 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int ChainRecompile()
         {
+            Diagnostics.CountRecompile++; // DIAG
             CPU cpu = _cpu;
             // Blocks leave only by jumping to the dispatcher, which is what called us: no
             // compiled block is running or on the stack, so the places parked since the
@@ -131,6 +133,7 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int ChainSelect()
         {
+            Diagnostics.CountSelect++; // DIAG
             CPU cpu = _cpu;
             ulong address = cpu.runState->GlobalIndex << 2;
             int translated = cpu.tlb.Translate(address, false, out uint physical, out byte* memory, out _);
@@ -240,6 +243,11 @@ namespace PX86.N64Emulator
             x.And32Imm(X64Reg.RAX, 1);
             x.Or64RegReg(X64Reg.R15, X64Reg.RAX);
             x.MovMem64(X64Reg.RSP, ChainCountStartRsp, X64Reg.R15);
+            // The slice ends at this tick: one compare at each block link, where
+            // (R15 - CountStart) >= CycleLimit took a subtract as well.
+            x.MovReg64Reg64(X64Reg.RDX, X64Reg.R15);
+            x.Add64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+            x.MovMem64(X64Reg.RSP, ChainStopTickRsp, X64Reg.RDX);
             x.MovMem64(X64Reg.R14, RunStateRandomAnchor, X64Reg.R15);
             statusRefreshCalls.Add(x.CallRel32Placeholder());
             compareRefreshCalls.Add(x.CallRel32Placeholder());
@@ -247,9 +255,7 @@ namespace PX86.N64Emulator
 
             // ---- generic loop ----
             int loop = x.Position;
-            x.MovReg64Reg64(X64Reg.RDX, X64Reg.R15);
-            x.Sub64(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
-            x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+            x.Cmp64(X64Reg.R15, X64Reg.RSP, ChainStopTickRsp);
             finishJumps.Add(x.JgeRel32Placeholder());
 
             // The interpreter tests for an interrupt before every fetch.
@@ -339,9 +345,7 @@ namespace PX86.N64Emulator
             normalChainLinkOffset = x.Position;
             staticBranchChainLinkOffset = x.Position;
             x.MovMem64(X64Reg.R14, RunStateGlobalIndex, X64Reg.R11);
-            x.MovReg64Reg64(X64Reg.RDX, X64Reg.R15);
-            x.Sub64(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
-            x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+            x.Cmp64(X64Reg.R15, X64Reg.RSP, ChainStopTickRsp);
             finishJumps.Add(x.JgeRel32Placeholder());
             x.Movzx32FromMem8(X64Reg.RAX, X64Reg.R10, EntryCacheValid);
             x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
@@ -539,6 +543,19 @@ namespace PX86.N64Emulator
             statusRefreshOffset = x.Position;
             foreach (int pj in statusRefreshCalls) x.PatchRel32(pj, statusRefreshOffset);
             x.Mov64(X64Reg.RAX, X64Reg.R13, statusOffset);
+            // Every chain entry refreshes, yet Status rarely changes between slices.
+            // The derived fields depend only on Status; the mode byte is also compared
+            // because managed code (the interpreter, exceptions, boot) writes it too.
+            x.Cmp64(X64Reg.RAX, X64Reg.R14, RunStateRefreshedStatus);
+            int statusChanged = x.JnzRel32Placeholder();
+            x.MovReg64Imm64(X64Reg.RDX, (long)cpu.tlb.Mode);
+            x.Movzx32FromMem8(X64Reg.RCX, X64Reg.RDX, 0);
+            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateRefreshedMode);
+            x.Cmp32RegReg(X64Reg.RCX, X64Reg.RDX);
+            int modeChanged = x.JnzRel32Placeholder();
+            x.Ret();
+            x.PatchRel32(statusChanged, x.Position);
+            x.PatchRel32(modeChanged, x.Position);
             x.MovReg32Imm32(X64Reg.RCX, TLB.Kernel);
             x.Test32Imm(X64Reg.RAX, 6);
             int modeKernel = x.JnzRel32Placeholder();
@@ -604,6 +621,9 @@ namespace PX86.N64Emulator
             x.PatchRel32(statusDone0, statusDone); x.PatchRel32(statusDone1, statusDone);
             x.PatchRel32(statusDone2, statusDone); x.PatchRel32(statusDone3, statusDone);
             x.PatchRel32(statusDone4, statusDone); x.PatchRel32(statusDone5, statusDone);
+            // RAX = Status and CL = the mode written above (neither changed since).
+            x.MovMem64(X64Reg.R14, RunStateRefreshedStatus, X64Reg.RAX);
+            x.MovMem8FromReg8(X64Reg.R14, RunStateRefreshedMode, X64Reg.RCX);
             x.Ret();
 
             // ---- RandomSync: fold the ticks since RandomAnchor into CPr[Random] (one
@@ -630,10 +650,28 @@ namespace PX86.N64Emulator
             x.PatchRel32(inCycle, x.Position);
             x.PatchRel32(moreSteps, x.Position);
             // Within the cycle Wired..31: position (Random - Wired) steps down n mod period.
+            // Runs at every chain exit. Wired is 0 unless a game pins TLB entries: the
+            // period is then 32 and the remainder a mask. Otherwise a slice's tick count
+            // fits a 32-bit divide, far cheaper than the 64-bit one kept for the rest.
             x.MovReg32Imm32(X64Reg.RCX, 32);
             x.Sub32RegReg(X64Reg.RCX, X64Reg.R8);
+            x.Test32RegReg(X64Reg.R8, X64Reg.R8);
+            int wired = x.JnzRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
+            x.And32Imm(X64Reg.RDX, 31);
+            int periodDone = x.JmpRel32Placeholder();
+            x.PatchRel32(wired, x.Position);
+            // RDX = the count's high half: zero (as EDX:EAX needs) when it fits.
+            x.MovReg64Reg64(X64Reg.RDX, X64Reg.RAX);
+            x.Shr64Imm(X64Reg.RDX, 32);
+            int wide = x.JnzRel32Placeholder();
+            x.Div32Reg(X64Reg.RCX);
+            int divided = x.JmpRel32Placeholder();
+            x.PatchRel32(wide, x.Position);
             x.Xor32RegReg(X64Reg.RDX, X64Reg.RDX);
             x.Div64Reg(X64Reg.RCX);
+            x.PatchRel32(divided, x.Position);
+            x.PatchRel32(periodDone, x.Position);
             x.MovReg32Reg32(X64Reg.RAX, X64Reg.R9);
             x.Sub32RegReg(X64Reg.RAX, X64Reg.R8);
             x.Sub32RegReg(X64Reg.RAX, X64Reg.RDX);

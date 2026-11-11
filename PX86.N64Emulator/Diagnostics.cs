@@ -13,14 +13,98 @@ namespace PX86.N64Emulator
     // that has not finished within a second: the phase and the machine's state.
     internal static unsafe class Diagnostics
     {
-        internal const int PhaseCpu = 0, PhaseRsp = 1, PhaseRdp = 2, PhasePi = 3, PhaseSi = 4,
-            PhaseVi = 5, PhaseAi = 6, PhasePresent = 7, PhasePacing = 8, PhaseCommands = 9;
+        internal const int PhaseCpu = 0, PhaseRsp = 1, PhaseRdp = 2,
+            PhaseVi = 3, PhaseAi = 4, PhasePresent = 5, PhasePacing = 6, PhaseCommands = 7;
         private static readonly string[] PhaseNames =
-            { "cpu (RunX86Chain)", "rsp (RSP chain / RDP decode loop)", "rdp (ExecuteRDP)", "pi", "si", "vi",
+            { "cpu (RunX86Chain)", "rsp (RSP chain / RDP decode loop)", "rdp (ExecuteRDP)", "vi",
               "ai", "present", "pacing (frame limiter)", "commands" };
 
         internal static volatile int Phase;
         internal static long Iterations;
+
+        // The metrics overlay, logged each window to dumps/n64_metrics.txt (the last 120
+        // windows), so a slow scene can be read after the fact. Only while the overlay is on.
+        private static readonly System.Collections.Generic.Queue<string> metricWindows = new();
+        // Exits from compiled VR4300 code per metrics window (emulation thread only).
+        private static long lastCompileTicks;
+        internal static long CountTlbInvalidate, TlbInvalidateTicks, CountTlbOp, CountTlbRefresh, TlbRefreshTicks;
+        internal static long CountBatches, CountSegments, CountOps, CountLoadSegments, FrozenBytes, FrozenRegions, FreezeTicks, FreezeFailed;
+        internal static long CountLoad, CountStore, CountLoadKuseg, CountStoreKuseg, CountHardware,
+            CountSelect, CountRecompile, CountSync, CountSyncRun;
+        // DIAG: PX86_N64_GPUPROF=1 times every RDP batch's dispatches (not 1 in 32);
+        // each metrics window lists its slowest sampled dispatches with their segments.
+        internal static readonly bool GpuProfileAll = Environment.GetEnvironmentVariable("PX86_N64_GPUPROF") == "1";
+        private static readonly System.Collections.Generic.List<(double Ns, byte Kind, string? Info)> slowDispatches = new();
+        private static double dispatchNsTotal;
+        private static long dispatchCount;
+        internal static void NoteDispatch(double ns, byte kind, string? info)
+        {
+            dispatchNsTotal += ns;
+            dispatchCount++;
+            slowDispatches.Add((ns, kind, info));
+            if (slowDispatches.Count > 64)
+            {
+                slowDispatches.Sort((a, b) => b.Ns.CompareTo(a.Ns));
+                slowDispatches.RemoveRange(16, slowDispatches.Count - 16);
+            }
+        }
+        // DIAG: fence-wait time by caller: 1 deferred sync past its bound, 2 a new full sync
+        // finishing the previous one, 3 synchronous full sync, 4 batch that could not freeze its
+        // inputs, 5 Present.
+        private static readonly long[] fenceTicks = new long[6];
+        private static readonly long[] fenceCounts = new long[6];
+        internal static void NoteFence(int site, long ticks)
+        {
+            fenceTicks[site] += ticks;
+            fenceCounts[site]++;
+        }
+        internal static void LogMetrics(string text)
+        {
+            {
+                var fb = new System.Text.StringBuilder(Environment.NewLine + "FENCE by site:");
+                for (int i = 0; i < 6; i++)
+                {
+                    fb.Append($"  {i}: {fenceCounts[i]} / {fenceTicks[i] * 1000.0 / FastClock.Frequency:0.0} ms");
+                    fenceTicks[i] = 0;
+                    fenceCounts[i] = 0;
+                }
+                text += fb.ToString();
+            }
+            if (dispatchCount != 0)
+            {
+                slowDispatches.Sort((a, b) => b.Ns.CompareTo(a.Ns));
+                var sb = new System.Text.StringBuilder();
+                sb.Append(Environment.NewLine).Append($"GPU dispatches sampled {dispatchCount:N0}, {dispatchNsTotal / 1e6:0.0} ms; slowest:");
+                for (int i = 0; i < Math.Min(10, slowDispatches.Count); i++)
+                {
+                    var d = slowDispatches[i];
+                    string kind = d.Kind switch { 1 => "load", 2 => "enhanced", 3 => "native", 4 => "fill", _ => "kind" + d.Kind };
+                    sb.Append(Environment.NewLine).Append($"  {d.Ns / 1e6,7:0.000} ms {kind,-8} {d.Info}");
+                }
+                text += sb.ToString();
+                slowDispatches.Clear();
+                dispatchNsTotal = 0;
+                dispatchCount = 0;
+            }
+            text += Environment.NewLine +
+                $"EXITS load {CountLoad:N0} (kuseg {CountLoadKuseg:N0})  store {CountStore:N0} (kuseg {CountStoreKuseg:N0})  hw {CountHardware:N0}" +
+                Environment.NewLine +
+                $"      select {CountSelect:N0}  recompile {CountRecompile:N0} ({(JITx86_VR4300.CompileTicks - lastCompileTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.0} ms)  sync {CountSync:N0} (ran {CountSyncRun:N0})" + Environment.NewLine +
+                $"      tlb invalidate {CountTlbInvalidate:N0} ({TlbInvalidateTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.0} ms)  refresh {CountTlbRefresh:N0} ({TlbRefreshTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.0} ms)  tlb ops {CountTlbOp:N0}" + Environment.NewLine +
+                $"      rdp batches {CountBatches:N0}  segments {CountSegments:N0} (with loads {CountLoadSegments:N0})  ops {CountOps:N0}  verify {Memory.TLB.VerifyChecks:N0} mismatches {Memory.TLB.VerifyMismatches:N0}" + Environment.NewLine +
+                $"      frozen {FrozenBytes / 1048576.0:0.0} MB in {FrozenRegions:N0} regions ({FreezeTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.0} ms, {FreezeFailed} too large)";
+            CountBatches = CountSegments = CountOps = CountLoadSegments = FrozenBytes = FrozenRegions = FreezeTicks = FreezeFailed = 0;
+            CountTlbInvalidate = TlbInvalidateTicks = CountTlbOp = CountTlbRefresh = TlbRefreshTicks = 0;
+            CountLoad = CountStore = CountLoadKuseg = CountStoreKuseg = CountHardware = 0;
+            CountSelect = CountRecompile = CountSync = CountSyncRun = 0;
+            lastCompileTicks = JITx86_VR4300.CompileTicks;
+            metricWindows.Enqueue("==== " + DateTime.Now.ToString("HH:mm:ss") + Environment.NewLine + text);
+            if (metricWindows.Count > 120)
+                metricWindows.Dequeue();
+            string root = System.IO.Path.GetFullPath("dumps");
+            System.IO.Directory.CreateDirectory(root);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(root, "n64_metrics.txt"), string.Join(Environment.NewLine, metricWindows));
+        }
 
         private static Thread? watchdog;
         private static volatile bool running;
@@ -53,7 +137,7 @@ namespace PX86.N64Emulator
             {
                 Thread.Sleep(250);
                 long now = Environment.TickCount64;
-                long iterations = Interlocked.Read(ref Iterations);
+                long iterations = Volatile.Read(ref Iterations);
                 if (iterations != seen)
                 {
                     seen = iterations;

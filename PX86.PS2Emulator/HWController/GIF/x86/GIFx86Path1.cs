@@ -153,6 +153,8 @@ namespace PX86.PS2Emulator.HWController
             internal static readonly int VTransferable = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickTransferable));
             internal static readonly int VEnabled = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickEnabled));
             internal static readonly int VCountPending = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickCountPending));
+            internal static readonly int VAdmissionOpen = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickAdmissionOpen));
+            internal static readonly int VAdmissionAllowed = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickAdmissionAllowed));
         }
 
         // GIF_REG_A_D / NOP, the A+D barriers SIGNAL/FINISH/LABEL (0x60-0x62), and the
@@ -582,6 +584,30 @@ namespace PX86.PS2Emulator.HWController
             x.CallReg(RAX);
 
             foreach (int j in toEpilogues) x.PatchRel32(j, x.Position);
+            // The GIF's PATH1 admission as it now stands, for VU1's drain (which cleared its
+            // remembered one before calling): open exactly when CanAcceptPath1X86 would return
+            // the whole 16-qword window -- no consumer (or PATH1 masked), or nothing pending,
+            // owned, or queued. Read after everything this call did, so it is what the drain's
+            // own admission call would read next.
+            {
+                var open = new List<int>();
+                var closed = new List<int>();
+                x.Xor32RegReg(RAX, RAX);
+                x.CmpMem32Imm8(R15, P1.NoRenderSink, 0); open.Add(x.JnzRel32Placeholder());
+                x.Mov32(RCX, R15, P1.DisabledPathMask);
+                x.Test32Imm(RCX, 1 << 1); open.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(R15, P1.PendingPath1Publications, 0); closed.Add(x.JnzRel32Placeholder());
+                x.Mov32(RCX, R15, P1.Stat);
+                x.Shr32Imm(RCX, STAT_APATH_SHIFT);
+                x.And32Imm(RCX, 3);
+                x.Cmp32Imm(RCX, 2); closed.Add(x.JgeRel32Placeholder());
+                x.Mov32(RCX, R15, P1.Path1Count);
+                x.Add32(RCX, R15, P1.Path2Count); closed.Add(x.JnzRel32Placeholder());
+                foreach (int j in open) x.PatchRel32(j, x.Position);
+                x.Mov32(RAX, RDI, P1.VAdmissionAllowed);
+                foreach (int j in closed) x.PatchRel32(j, x.Position);
+                x.MovMem32(RDI, P1.VAdmissionOpen, RAX);
+            }
             x.AddRspImm32(40);
             x.Pop(R15); x.Pop(R14); x.Pop(R13); x.Pop(R12);
             x.Pop(RDI); x.Pop(RSI); x.Pop(RBP); x.Pop(RBX);
@@ -880,13 +906,13 @@ namespace PX86.PS2Emulator.HWController
         // R8 holds RAM.HW_REGS; the value is loaded from loadFrom (or is in r already).
         private static void EmitCommitRegister(X64Emitter x, X64Reg r, int committed, int hwOffset, int loadFrom)
         {
+            // Stored whether or not it changed: the register file then holds the same value
+            // the compare-and-store left, without a branch on values (TAG, CNT) that change
+            // every packet and do not predict.
             if (loadFrom >= 0)
                 x.Mov32(r, R15, loadFrom);
-            x.Cmp32(r, R15, committed);
-            int same = x.JeRel32Placeholder();
             x.MovMem32(R8, hwOffset, r);
             x.MovMem32(R15, committed, r);
-            x.PatchRel32(same, x.Position);
         }
 
         // WriteFifo128ForPath(tag qword at EBX, PATH1): WriteQword128 -> CaptureTagWords,

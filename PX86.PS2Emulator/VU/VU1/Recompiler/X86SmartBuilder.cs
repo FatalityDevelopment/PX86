@@ -26,9 +26,17 @@ namespace PX86.PS2Emulator.VU.VU1
         // In-image JR/JALR landing and dead MAC-flag elision, switchable so the offline
         // VU1 tool can compare each against the original codegen on real microcode.
         public static bool SmartJrDirectEnabled = true;
-        // smartV2: compile a Q/P interlock pair predicted to wait 3+ cycles for the drained
-        // FMAC pipe it then leaves (X86SmartV2Builder fDrain). Off only to compare in tools.
+        // smartV2: compile a Q/P interlock pair for the FMAC pipe its predicted wait leaves
+        // (X86SmartV2Builder fWait). Off only to compare in tools.
         public static bool SmartV2PredictDrain = true;
+        // Read when the chain is built: the drain's mid-packet fast path (offline A/B only).
+        public static bool XgkickAdmissionCache = true;
+        // The live copy's FMAC RAW scan as one SSE pass (EmitSmartFmacInterlock). Off only
+        // to compare in tools.
+        public static bool SmartVectorInterlock = true;
+        // smartV2: charge a straight line as one budget block (X86SmartV2Builder), or each
+        // pair by itself. Off only to compare in tools.
+        public static bool SmartV2BudgetBlocks = false;
         public static bool SmartMacElisionEnabled = true;
         // Register-direct peepholes (FTOI/SQ/VI0 integer forms); switchable for the diff tool.
         public static bool SmartPeepholeEnabled = true;
@@ -3665,32 +3673,70 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Test32Imm(RAX, 0x02000200);
             int pipeEmpty = x.JzRel32Placeholder();
 
-            for (int stage = 0; stage < 3; stage++)
+            if (!SmartVectorInterlock)
             {
-                x.Mov32(R8, Reg.Vu, Vu.FmacPipe + stage * 4);
-                x.Test32Imm(R8, 0x02000200);
-                int stageEmpty = x.JzRel32Placeholder();
-
-                for (int half = 0; half < 2; half++)
+                for (int stage = 0; stage < 3; stage++)
                 {
-                    x.MovReg32Reg32(RAX, R8);
-                    if (half == 1) x.Shr32Imm(RAX, 16);
-                    x.Test32Imm(RAX, 0x200);
-                    int noProducer = x.JzRel32Placeholder();
+                    x.Mov32(R8, Reg.Vu, Vu.FmacPipe + stage * 4);
+                    x.Test32Imm(R8, 0x02000200);
+                    int stageEmpty = x.JzRel32Placeholder();
 
-                    x.MovReg32Reg32(R9, RAX);
-                    x.And32Imm(R9, 0x1F);
-                    for (int g = 0; g < groupCount; g++)
+                    for (int half = 0; half < 2; half++)
                     {
-                        x.Cmp32Imm(R9, groupRegister[g]);
-                        int otherRegister = x.JnzRel32Placeholder();
-                        x.Test32Imm(RAX, groupFields[g]);
-                        stagePatches[stage * 8 + stageCounts[stage]++] = x.JnzRel32Placeholder();
-                        x.PatchRel32(otherRegister, x.Position);
+                        x.MovReg32Reg32(RAX, R8);
+                        if (half == 1) x.Shr32Imm(RAX, 16);
+                        x.Test32Imm(RAX, 0x200);
+                        int noProducer = x.JzRel32Placeholder();
+
+                        x.MovReg32Reg32(R9, RAX);
+                        x.And32Imm(R9, 0x1F);
+                        for (int g = 0; g < groupCount; g++)
+                        {
+                            x.Cmp32Imm(R9, groupRegister[g]);
+                            int otherRegister = x.JnzRel32Placeholder();
+                            x.Test32Imm(RAX, groupFields[g]);
+                            stagePatches[stage * 8 + stageCounts[stage]++] = x.JnzRel32Placeholder();
+                            x.PatchRel32(otherRegister, x.Position);
+                        }
+                        x.PatchRel32(noProducer, x.Position);
                     }
-                    x.PatchRel32(noProducer, x.Position);
+                    x.PatchRel32(stageEmpty, x.Position);
                 }
-                x.PatchRel32(stageEmpty, x.Position);
+            }
+            else
+            {
+                // The six producer halves of stages 0-2 at once: a half is a hazard when it
+                // is valid (0x200), names the register and shares a field with the read.
+                // pmovmskb gives four mask bits per stage; the newest stage hit stalls most.
+                x.MovdquLoad(0, Reg.Vu, Vu.FmacPipe);
+                x.PxorXmm(3, 3);
+                x.PxorXmm(4, 4);
+                x.MovReg32Imm32(RAX, 0x021F021F);
+                x.MovdXmmFromReg32(5, RAX);
+                x.Pshufd(5, 5, 0x00);
+                for (int g = 0; g < groupCount; g++)
+                {
+                    x.Pshufd(1, 0, 0xE4);
+                    x.PandXmm(1, 5);
+                    x.MovReg32Imm32(RAX, (0x200 | groupRegister[g]) * 0x10001);
+                    x.MovdXmmFromReg32(2, RAX);
+                    x.Pshufd(2, 2, 0x00);
+                    x.Pcmpeqw(1, 2);
+                    x.MovReg32Imm32(RAX, groupFields[g] * 0x10001);
+                    x.MovdXmmFromReg32(2, RAX);
+                    x.Pshufd(2, 2, 0x00);
+                    x.PandXmm(2, 0);
+                    x.Pcmpeqw(2, 3);
+                    x.PandnXmm(2, 1);
+                    x.PorXmm(4, 2);
+                }
+                x.Pmovmskb(RAX, 4);
+                x.Test32Imm(RAX, 0x00F);
+                stagePatches[stageCounts[0]++] = x.JnzRel32Placeholder();
+                x.Test32Imm(RAX, 0x0F0);
+                stagePatches[8 + stageCounts[1]++] = x.JnzRel32Placeholder();
+                x.Test32Imm(RAX, 0xF00);
+                stagePatches[16 + stageCounts[2]++] = x.JnzRel32Placeholder();
             }
 
             int noStall = x.JmpRel32Placeholder();

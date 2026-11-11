@@ -77,7 +77,7 @@ namespace PX86.PS2Emulator.VU.VU0
         // largest normal and saturates to +/-max BY ITS SIGN -- as the interpreter and
         // the EE's macro clamp (ClampVuFloatBits) do. MINPS/MAXPS cannot: they read any
         // exponent-255 pattern as NaN and return +max, so a negative one (integer bits a
-        // game feeds through float ops, e.g. 0xFFFFxxxx) flipped to +max and Hitman 2's
+        // game feeds through float ops, e.g. 0xFFFFxxxx) flipped to +max and
         // vertices landed at 0x7FFFFFFF instead of 0x80000000. As integers, PMINSD
         // against 0x7F7FFFFF caps the positives and PMINUD against 0xFF7FFFFF the
         // negatives, each leaving the other sign alone. With every operand and result
@@ -92,7 +92,7 @@ namespace PX86.PS2Emulator.VU.VU0
         // The FMAC adder aligns the smaller-exponent addend to the larger one's LSB by
         // truncation -- no guard bits -- and only then adds, rounding toward zero. x86
         // rounds the exact sum instead, which differs whenever the signs differ and the
-        // smaller addend has bits below that LSB (VU1's AlignAddends has the GUN case).
+        // smaller addend has bits below that LSB (VU1's AlignAddends describes the GIF tag case).
         // Per lane, d = max(e_other - e_self, 0) and the keep mask is cvttps2dq(-2^d):
         // the bits at or above the other addend's LSB, all ones for the larger addend,
         // 0x80000000 from d = 31 up. An addend wholly below the other's LSB (d >= 24)
@@ -270,13 +270,15 @@ namespace PX86.PS2Emulator.VU.VU0
             if (!toFloat)
             {
                 // Out-of-range magnitudes saturate to the signed 32-bit limit rather
-                // than producing the x86 integer indefinite value.
+                // than producing the x86 integer indefinite value. CVTTPS2DQ already gives
+                // 0x80000000 -- the negative limit -- for every out-of-range or NaN lane, so
+                // only a positive lane past 2^31 needs fixing: its bits, as a signed
+                // integer, exceed 0x4EFFFFFF exactly then, and XOR with that all-ones
+                // compare turns 0x80000000 into 0x7FFFFFFF.
                 x.Cvttps2dq(1, 0);
-                x.MovdquReg(2, 0); x.PsradImm(2, 31);
-                x.PxorMem(2, Reg.Routines, Routine.ConstAbsMask);
-                x.MovdquReg(3, 0); x.PandMem(3, Reg.Routines, Routine.ConstAbsMask);
+                x.MovdquReg(3, 0);
                 x.PcmpgtdMem(3, Reg.Routines, Routine.ConstFtoiLimit);
-                x.PandXmm(2, 3); x.PandnXmm(3, 1); x.PorXmm(2, 3); x.MovdquReg(0, 2);
+                x.PxorXmm(1, 3); x.MovdquReg(0, 1);
             }
             StoreVector(x, p.U_FT, p.U_DEST);
         }

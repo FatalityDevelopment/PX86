@@ -157,6 +157,22 @@ namespace PX86.PS2Emulator.HWController
         //  The one place the rest of the emulator asks for VU1 to be level. Inline mode
         //  enters the chain for whatever VU1 owes; thread mode waits for the worker,
         //  which is a load and a compare when it has already caught up.
+        // VU0 brought level with the EE, for what reaches VU0 data memory from outside.
+        internal static unsafe void SyncVu0ToEe()
+        {
+            Vif instance = Vif.instance;
+            PX86.PS2Emulator.VU.VU0.VU0 vu0 = linkedVu0;
+            if (instance == null || vu0 == null || !vu0.Running ||
+                (int)(instance.hw.ee.CPr[9] - vu0.runState->Count) <= 0)
+                return;
+            if (instance.vu0SmartV2Mode)
+                vu0.SmartV2SyncX86();
+            else if (instance.vu0RecompilerMode)
+                vu0.SyncX86();
+            else
+                PX86.PS2Emulator.VU.VU0.VU0.SyncToEe();
+        }
+
         internal static unsafe void SyncVu1ToEe()
         {
             Vif instance = Vif.instance;
@@ -325,6 +341,7 @@ namespace PX86.PS2Emulator.HWController
             {
                 GetVu0MicroProgramCache(vu).SmartV2Vu0ProgramStart(vu.CodeMem, (int)(vu.v0registers->position >> 1));
                 vu.runState->SmartResume = 0;
+                vu.runState->SmartGateRow = 0;
             }
 
             // smartVU: the program runs in the current image state. Selecting it is

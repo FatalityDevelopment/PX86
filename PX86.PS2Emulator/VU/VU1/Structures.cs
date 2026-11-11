@@ -139,6 +139,12 @@ namespace PX86.PS2Emulator.VU.VU1
             [FieldOffset(0xC8)] public int XgkickStreamed;
             [FieldOffset(0xCC)] public int XgkickTransferable;
             [FieldOffset(0xD0)] public int XgkickBoundary;
+            // The GIF's admission as the drain last read it, while nothing can have closed
+            // it since: 1 = the whole FIFO free (no limit), 0 = read it again. Only this
+            // run's own publishes can close it, so each publish and each run entry clear
+            // it. Allowed is 0 where the GIF runs beside VU1 (thread mode): never kept.
+            [FieldOffset(0xD4)] public int XgkickAdmissionOpen;
+            [FieldOffset(0xD8)] public int XgkickAdmissionAllowed;
 
             // ---- per-cycle gate block ----
             // These are read by the chain as THREE 8-byte loads OR'd together, so

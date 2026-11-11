@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices;
 using PX86.N64Emulator.Memory;
 using Vortice.Vulkan;
@@ -45,11 +46,21 @@ namespace PX86.N64Emulator.HWController
         private VkDescriptorSet descriptorSet;
         private VkPipelineLayout pipelineLayout;
         private VkPipeline viPipeline;
-        private VkPipeline rdpTilePipeline;
+        // One tile pipeline per RDPSegments tile variant, native and enhanced: a segment
+        // runs the variant RDPSegments.Build chose from the features its draws use.
+        private readonly VkPipeline[] rdpTilePipelines = new VkPipeline[RDPSegments.TileVariants];
         private VkPipeline rdpFillPipeline;
         private VkPipeline enhancedFillPipeline;
-        private VkPipeline enhancedTilePipeline;
+        private readonly VkPipeline[] enhancedTilePipelines = new VkPipeline[RDPSegments.TileVariants];
         private VkPipeline rdpLoadPipeline;
+        // Upscaled: the native RDRAM a segment draws, resolved from the high-resolution
+        // samples instead of rasterized a second time (RDPResolveCompute).
+        private VkPipeline rdpResolvePipeline;
+        // A segment's resolve regions: kind (0 color, 1 depth), address, width (pixels),
+        // left, top, right, bottom, scale; at most ResolveRegionLimit.
+        private const int ResolveRegionLimit = 16;
+        private readonly uint[] resolveRegions = new uint[ResolveRegionLimit * 8];
+        private int resolveRegionCount;
         // Decoded operations: DPC writes them into a host staging slot; a
         // submission copies them to the device-local operation buffer that
         // the RDP passes read. TMEM versions are device-local only.
@@ -58,12 +69,36 @@ namespace PX86.N64Emulator.HWController
         // enhanced subtiles reuse that same list rather than scanning the full
         // segment independently. The original shader remains the overflow path.
         private const ulong BinBytes = 4UL * 1024 * 1024;
-        private const ulong SlotBytes = OperationBytes + BinBytes;
+        // A batch's RDRAM inputs, copied when it is recorded (asynchronous batches).
+        private const ulong UploadBytes = 2UL * 1024 * 1024;
+        private const ulong SlotBytes = OperationBytes + BinBytes + UploadBytes;
+        // Asynchronous RDP: a batch's RDRAM inputs are frozen when it is recorded (copied
+        // into its slot's staging) and it writes back only the words it changed, so the
+        // CPU/RSP run on while the GPU draws; the DP interrupt is raised when the full
+        // sync's batch completes. Needs GPU-local RDRAM and its pre-batch copy.
+        private bool asyncRdp;
+        // The most recently recorded batch could not freeze its inputs (too large): it is
+        // waited for, as every batch once was.
+        private bool lastBatchSync;
+        private VkBuffer rdramBeforeBuffer;
+        private VkDeviceMemory rdramBeforeMemory;
+        private VkPipeline rdpWritebackPipeline;
+        // The regions each slot's batch writes back, while it may still be running.
+        private readonly VkBufferCopy[][] slotWriteback = new VkBufferCopy[CommandSlots][];
+        private readonly int[] slotWritebackCount = new int[CommandSlots];
+        private VkBufferCopy[] snapshotRegions = new VkBufferCopy[4096];
+        // FreezeRDRAMUploads: running batches' writeback ranges, (start << 32) | end.
+        private ulong[] runningRanges = new ulong[4096];
         private const int BinWordCapacity = (int)(BinBytes / sizeof(uint));
         private VkBuffer tileBinBuffer;
         private VkDeviceMemory tileBinMemory;
         private readonly uint[] tileBinCounts = new uint[128 * 128];
         private readonly uint[] tileBinCursors = new uint[128 * 128];
+        // Used by the original compact-list path for scales above 4x.
+        private readonly int[] enhancedBinCounts = new int[128 * 128 * 64];
+        // Packed native-tile X ranges, cached across the count and fill passes.
+        // DrawOperation indices are bounded by MaximumOperations; Y is [0,128).
+        private readonly uint[] triangleBinRanges = new uint[DPC.MaximumOperations * 128];
         private const ulong VersionBytes = (ulong)DPC.MaximumOperations * 4096;
         private VkBuffer operationBuffer;
         private VkDeviceMemory operationMemory;
@@ -233,6 +268,18 @@ namespace PX86.N64Emulator.HWController
                 if (result == VkResult.Success)
                 {
                     rdramLocalEnabled = true;
+                    // The words a batch may write back, as they were before it: the
+                    // writeback stores only what the batch changed. Without it the RDP
+                    // stays synchronous.
+                    if (api.vkCreateBuffer(in info, out rdramBeforeBuffer) == VkResult.Success)
+                    {
+                        api.vkGetBufferMemoryRequirements(rdramBeforeBuffer, out VkMemoryRequirements beforeReq);
+                        var beforeAlloc = new VkMemoryAllocateInfo { allocationSize = beforeReq.size, memoryTypeIndex = type };
+                        if ((beforeReq.memoryTypeBits & (1u << (int)type)) != 0 &&
+                            api.vkAllocateMemory(&beforeAlloc, out rdramBeforeMemory) == VkResult.Success &&
+                            api.vkBindBufferMemory(rdramBeforeBuffer, rdramBeforeMemory, 0) == VkResult.Success)
+                            asyncRdp = true;
+                    }
                     return;
                 }
             }
@@ -677,7 +724,7 @@ namespace PX86.N64Emulator.HWController
 
         private int CreateVIPipeline()
         {
-            var bindings = stackalloc VkDescriptorSetLayoutBinding[9];
+            var bindings = stackalloc VkDescriptorSetLayoutBinding[11];
             bindings[0] = new VkDescriptorSetLayoutBinding
             {
                 binding = 0, descriptorType = VkDescriptorType.StorageBuffer,
@@ -723,7 +770,18 @@ namespace PX86.N64Emulator.HWController
                 binding = 8, descriptorType = VkDescriptorType.StorageBuffer,
                 descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
             };
-            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 9, pBindings = bindings };
+            // 9: GPU-local RDRAM, 10: its pre-batch copy (the writeback pass).
+            bindings[9] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 9, descriptorType = VkDescriptorType.StorageBuffer,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            bindings[10] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 10, descriptorType = VkDescriptorType.StorageBuffer,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 11, pBindings = bindings };
             VkResult result = api.vkCreateDescriptorSetLayout(in layout, out setLayout);
             if (result != VkResult.Success)
             {
@@ -732,7 +790,7 @@ namespace PX86.N64Emulator.HWController
             }
 
             VkDescriptorSetLayout descriptorLayout = setLayout;
-            var push = new VkPushConstantRange { size = (uint)sizeof(VIParameters), stageFlags = VkShaderStageFlags.Compute };
+            var push = new VkPushConstantRange { size = (uint)Math.Max(sizeof(VIParameters), sizeof(RDPSegment)), stageFlags = VkShaderStageFlags.Compute };
             var pipelineInfo = new VkPipelineLayoutCreateInfo
             {
                 setLayoutCount = 1, pSetLayouts = &descriptorLayout,
@@ -747,7 +805,7 @@ namespace PX86.N64Emulator.HWController
 
             var sizes = stackalloc VkDescriptorPoolSize[2];
             uint setCount = rdramLocalEnabled ? 2u : 1u;
-            sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = 6u * setCount };
+            sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = 8u * setCount };
             sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = 3u * setCount };
             var pool = new VkDescriptorPoolCreateInfo { maxSets = setCount, poolSizeCount = 2, pPoolSizes = sizes };
             result = api.vkCreateDescriptorPool(in pool, out descriptorPool);
@@ -776,7 +834,15 @@ namespace PX86.N64Emulator.HWController
             var bins = new VkDescriptorBufferInfo { buffer = tileBinBuffer, range = BinBytes };
             var enhanced = new VkDescriptorImageInfo { imageView = enhancedView, imageLayout = VkImageLayout.General };
             var depth = new VkDescriptorImageInfo { imageView = enhancedDepthView, imageLayout = VkImageLayout.General };
-            var writes = stackalloc VkWriteDescriptorSet[9];
+            var writes = stackalloc VkWriteDescriptorSet[11];
+            var localWords = new VkDescriptorBufferInfo
+            {
+                buffer = rdramLocalEnabled ? rdramLocalBuffer : rdramBuffer, range = RAM.RDRAMSize
+            };
+            var beforeWords = new VkDescriptorBufferInfo
+            {
+                buffer = asyncRdp ? rdramBeforeBuffer : rdramBuffer, range = RAM.RDRAMSize
+            };
             writes[0] = new VkWriteDescriptorSet
             {
                 dstSet = descriptorSet, dstBinding = 0, descriptorCount = 1,
@@ -822,7 +888,17 @@ namespace PX86.N64Emulator.HWController
                 dstSet = descriptorSet, dstBinding = 8, descriptorCount = 1,
                 descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &bins
             };
-            api.vkUpdateDescriptorSets(9, writes, 0, null);
+            writes[9] = new VkWriteDescriptorSet
+            {
+                dstSet = descriptorSet, dstBinding = 9, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &localWords
+            };
+            writes[10] = new VkWriteDescriptorSet
+            {
+                dstSet = descriptorSet, dstBinding = 10, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &beforeWords
+            };
+            api.vkUpdateDescriptorSets(11, writes, 0, null);
             if (rdramLocalEnabled)
             {
                 // The two compatible sets differ only in binding 0: RDP and
@@ -830,9 +906,9 @@ namespace PX86.N64Emulator.HWController
                 // scans the CPU-visible RDRAM containing the completed writes.
                 var localBuffer = new VkDescriptorBufferInfo { buffer = rdramLocalBuffer, range = RAM.RDRAMSize };
                 writes[0].pBufferInfo = &localBuffer;
-                for (int binding = 0; binding < 9; binding++)
+                for (int binding = 0; binding < 11; binding++)
                     writes[binding].dstSet = rdpDescriptorSet;
-                api.vkUpdateDescriptorSets(9, writes, 0, null);
+                api.vkUpdateDescriptorSets(11, writes, 0, null);
             }
 
             if (GPUShader.CompileVI(out byte[] bytecode, out string context) < 0)
@@ -866,13 +942,33 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 Vulkan VI pipeline creation failed: {result}.";
                 return -2;
             }
-            if (GPUShader.CompileRDPTiles(out byte[] tileBytes, out string tileError) < 0)
+            if (asyncRdp)
             {
-                ErrorContext = tileError;
-                return -2;
+                if (GPUShader.CompileRDPWriteback(out byte[] writebackBytes, out string writebackError) < 0)
+                {
+                    ErrorContext = writebackError;
+                    return -2;
+                }
+                if (CreateComputePipeline(writebackBytes, out rdpWritebackPipeline, "writeback") < 0)
+                    return -2;
             }
-            if (CreateComputePipeline(tileBytes, out rdpTilePipeline, "tile") < 0)
-                return -2;
+            for (int variant = 0; variant < RDPSegments.TileVariants; variant++)
+            {
+                if (GPUShader.CompileRDPTiles(variant, out byte[] tileBytes, out string tileError) < 0)
+                {
+                    ErrorContext = tileError;
+                    return -2;
+                }
+                if (CreateComputePipeline(tileBytes, out rdpTilePipelines[variant], "tile", tileSubgroupSize) < 0)
+                    return -2;
+                if (GPUShader.CompileEnhancedRDPTiles(rdramLocalEnabled, variant, out byte[] enhancedBytes, out string enhancedError) < 0)
+                {
+                    ErrorContext = enhancedError;
+                    return -2;
+                }
+                if (CreateComputePipeline(enhancedBytes, out enhancedTilePipelines[variant], "enhanced tile", tileSubgroupSize) < 0)
+                    return -2;
+            }
             if (GPUShader.CompileRDPFills(out byte[] fillBytes, out string fillError) < 0)
             {
                 ErrorContext = fillError;
@@ -887,22 +983,53 @@ namespace PX86.N64Emulator.HWController
             }
             if (CreateComputePipeline(enhancedFillBytes, out enhancedFillPipeline, "enhanced fill") < 0)
                 return -2;
-            if (GPUShader.CompileEnhancedRDPTiles(rdramLocalEnabled, out byte[] enhancedBytes, out string enhancedError) < 0)
-            {
-                ErrorContext = enhancedError;
-                return -2;
-            }
-            if (CreateComputePipeline(enhancedBytes, out enhancedTilePipeline, "enhanced tile") < 0)
-                return -2;
             if (GPUShader.CompileRDPLoads(out byte[] loadBytes, out string loadError) < 0)
             {
                 ErrorContext = loadError;
                 return -2;
             }
+            if (GPUShader.CompileRDPResolve(out byte[] resolveBytes, out string resolveError) < 0)
+            {
+                ErrorContext = resolveError;
+                return -2;
+            }
+            if (CreateComputePipeline(resolveBytes, out rdpResolvePipeline, "resolve") < 0)
+                return -2;
             return CreateComputePipeline(loadBytes, out rdpLoadPipeline, "texture-load");
         }
 
-        private int CreateComputePipeline(byte[] spirv, out VkPipeline pipeline, string name)
+        // DIAG: register usage (and ISA) of every compute pipeline, to dumps/n64_shaders*.txt.
+        private bool diagShaderInfoAvailable, diagShaderInfo;
+        private int diagShaderIndex;
+        private void DiagShaderInfo(VkPipeline pipeline, string name)
+        {
+            try
+            {
+                string root = System.IO.Path.Combine(Environment.CurrentDirectory, "dumps");
+                System.IO.Directory.CreateDirectory(root);
+                VkShaderStatisticsInfoAMD stats;
+                nuint size = (nuint)sizeof(VkShaderStatisticsInfoAMD);
+                VkResult r = api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)0, &size, &stats);
+                string line = $"#{diagShaderIndex} {name}: {r} vgpr {stats.numPhysicalVgprs}/{stats.numAvailableVgprs} used {stats.resourceUsage.numUsedVgprs} " +
+                    $"sgpr used {stats.resourceUsage.numUsedSgprs} lds {stats.resourceUsage.ldsUsageSizeInBytes} scratch {stats.resourceUsage.scratchMemUsageInBytes}";
+                System.IO.File.AppendAllText(System.IO.Path.Combine(root, "n64_shaders.txt"), line + Environment.NewLine);
+                nuint textSize = 0;
+                if (api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)2, &textSize, null) == VkResult.Success && textSize != 0)
+                {
+                    byte[] text = new byte[(int)textSize];
+                    fixed (byte* t = text)
+                        api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)2, &textSize, t);
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(root, $"n64_shader_{diagShaderIndex}_{name.Replace(' ', '_')}.txt"), text);
+                }
+            }
+            catch { }
+            diagShaderIndex++;
+        }
+
+        // Subgroup size required of the tile pipelines (0: the driver's choice); see CreateDevice.
+        private uint tileSubgroupSize;
+
+        private int CreateComputePipeline(byte[] spirv, out VkPipeline pipeline, string name, uint subgroupSize = 0)
         {
             pipeline = VkPipeline.Null;
             VkResult result;
@@ -913,11 +1040,13 @@ namespace PX86.N64Emulator.HWController
                 result = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule module);
                 if (result == VkResult.Success)
                 {
+                    var required = new VkPipelineShaderStageRequiredSubgroupSizeCreateInfo { requiredSubgroupSize = subgroupSize };
                     var info = new VkComputePipelineCreateInfo
                     {
                         layout = pipelineLayout,
                         stage = new VkPipelineShaderStageCreateInfo
                         {
+                            pNext = subgroupSize != 0 ? &required : null,
                             stage = VkShaderStageFlags.Compute, module = module, pName = entry
                         }
                     };
@@ -926,7 +1055,10 @@ namespace PX86.N64Emulator.HWController
                 }
             }
             if (result == VkResult.Success)
+            {
+                if (diagShaderInfo) DiagShaderInfo(pipeline, name); // DIAG
                 return 0;
+            }
 
             ErrorContext = $"N64 Vulkan RDP {name} pipeline creation failed: {result}.";
             return -2;
@@ -935,6 +1067,7 @@ namespace PX86.N64Emulator.HWController
         private readonly bool[] nativeFillSegments = new bool[DPC.MaximumOperations];
         private readonly RDPSegment[] segments = new RDPSegment[DPC.MaximumOperations];
         private readonly bool[] segmentLoads = new bool[DPC.MaximumOperations];
+        private readonly byte[] segmentVariants = new byte[DPC.MaximumOperations];
 
         // Conservatively reject a triangle from tiles outside its edge-walker's
         // horizontal range for this tile row. The decoder's bounding rectangle
@@ -1039,16 +1172,323 @@ namespace PX86.N64Emulator.HWController
         // ordered-command offset, count). GPU dispatches only these tiles;
         // empty tiles in the rectangular segment bounding box are skipped.
         // Overflow or unprofitable bins retain the original shader walk.
-        private int BuildTileBins(int segmentCount)
+        // Conservative native-space bounds for an enhanced subtile. A false
+        // positive only retains the shader's old tileHit rejection; false
+        // negatives would drop pixels and are not permitted.
+        private static bool EnhancedSubtileHits(ref DPC.DrawOperation op, uint x, uint y,
+            uint subtileX, uint subtileY, uint scale)
         {
-            const uint tileWidth = RDPSegments.TileWidth;
-            const uint tileHeight = RDPSegments.TileHeight;
+            uint px = (x * RDPSegments.TileWidth * scale + subtileX * RDPSegments.TileWidth) / scale;
+            uint py = (y * RDPSegments.TileHeight * scale + subtileY * RDPSegments.TileHeight) / scale;
+            uint lastX = (x * RDPSegments.TileWidth * scale +
+                (subtileX + 1u) * RDPSegments.TileWidth - 1u) / scale;
+            uint lastY = (y * RDPSegments.TileHeight * scale +
+                (subtileY + 1u) * RDPSegments.TileHeight - 1u) / scale;
+            if (px >= op.Width || op.Left > lastX || op.Right <= px ||
+                op.Top > lastY || op.Bottom <= py)
+                return false;
+            if (op.Kind != DPC.OperationTriangle)
+                return true;
+
+            // Same edge extrema as the native triangle bins, restricted to
+            // this subtile's quarter-scanline interval. Eight-pixel slack is
+            // deliberately wider than the GPU's four-pixel coverage fallback.
+            int start = Math.Max(op.YH, (int)(py * 4u));
+            int end = Math.Min(op.YL, (int)((lastY + 1u) * 4u));
+            if (end <= start)
+                return false;
+            int baseY = op.YH & ~3;
+            long xh = op.XH, xm = op.XM, xl = op.XL;
+            long dxh = op.DxH, dxm = op.DxM, dxl = op.DxL;
+            long a = xh + (start - baseY) * dxh;
+            long b = xh + (end - baseY) * dxh;
+            long low = Math.Min(a, b), high = Math.Max(a, b);
+            if (start < op.YM)
+            {
+                a = xm + (start - baseY) * dxm;
+                b = xm + (Math.Min(end, op.YM) - baseY) * dxm;
+                low = Math.Min(low, Math.Min(a, b));
+                high = Math.Max(high, Math.Max(a, b));
+            }
+            if (end > op.YM)
+            {
+                a = xl + (Math.Max(start, op.YM) - op.YM) * dxl;
+                b = xl + (end - op.YM) * dxl;
+                low = Math.Min(low, Math.Min(a, b));
+                high = Math.Max(high, Math.Max(a, b));
+            }
+            // The shader keeps extremal/overflowing triangles. Use its
+            // deliberately conservative float guard, not Int32.Min/Max.
+            if (low < -2147480000L || high > 2147480000L)
+                return true;
+            return (low >> 16) - 8 <= lastX && (high >> 16) + 8 >= px;
+        }
+
+        // When a native tile is already binned, retain its ordered operation
+        // list and encode the occupied enhanced subtiles in each list word.
+        // 16 low bits hold the operation index (MaximumOperations = 4096),
+        // and the high 16 bits hold a 2x/3x/4x subtile-intersection mask.
+        // This adds no new GPU buffer or command-list upload and performs
+        // the conservative triangle test once on the CPU, not 64 times in
+        // each GPU workgroup. The native rasterizer ignores the upper bits.
+        private void MaskEnhancedTileBins(ref RDPSegment segment, uint* words, int active,
+            out long activeSubtiles, out long acceptedScans)
+        {
+            int scale = renderScale;
+            int subtiles = scale * scale;
+            int nativeBase = (int)segment.BinBase;
+            activeSubtiles = acceptedScans = 0;
+            for (int tile = 0; tile < active; tile++)
+            {
+                int descriptor = nativeBase + tile * 3;
+                uint tileIndex = words[descriptor];
+                uint tileX = segment.TileStartX + tileIndex % segment.BinStride;
+                uint tileY = segment.TileStartY + tileIndex / segment.BinStride;
+                int first = (int)words[descriptor + 1];
+                int count = (int)words[descriptor + 2];
+                uint union = 0;
+                for (int n = 0; n < count; n++)
+                {
+                    uint command = words[first + n];
+                    ref DPC.DrawOperation op = ref dpc.Operations[(int)command];
+                    uint mask = 0;
+                    // Entirely covered rectangular tiles are common during
+                    // clears and full-screen passes. No subtile tests needed.
+                    uint firstX = tileX * RDPSegments.TileWidth;
+                    uint firstY = tileY * RDPSegments.TileHeight;
+                    if (op.Kind != DPC.OperationTriangle && op.Left <= firstX &&
+                        op.Right >= firstX + RDPSegments.TileWidth &&
+                        op.Top <= firstY && op.Bottom >= firstY + RDPSegments.TileHeight &&
+                        op.Width >= firstX + RDPSegments.TileWidth)
+                        mask = (1u << subtiles) - 1u;
+                    else
+                        for (int sy = 0; sy < scale; sy++)
+                            for (int sx = 0; sx < scale; sx++)
+                                if (EnhancedSubtileHits(ref op, tileX, tileY, (uint)sx, (uint)sy, (uint)scale))
+                                    mask |= 1u << (sy * scale + sx);
+                    words[first + n] = command | (mask << 16);
+                    union |= mask;
+                    acceptedScans += BitOperations.PopCount(mask);
+                }
+                words[descriptor] = tileIndex | (union << 16);
+                activeSubtiles += BitOperations.PopCount(union);
+            }
+        }
+
+        // A compact dispatch can further avoid launching empty subtiles. The
+        // masks above already encode the complete ordered native-bin lists,
+        // so building compact lists now requires only bit tests, not a second
+        // round of triangle-edge evaluation. Dense scenes keep the mask path.
+        private int CompactEnhancedTileBins(ref RDPSegment segment, uint* words, int used,
+            int active, long activeSubtiles, long acceptedScans, long replayScans)
+        {
+            if (activeSubtiles == 0 || acceptedScans == 0 ||
+                activeSubtiles > int.MaxValue / 3 || acceptedScans > int.MaxValue)
+                return used;
+            long compactWords = activeSubtiles * 3 + acceptedScans;
+            // An extra list upload pays for itself only when its descriptors
+            // and indices are substantially smaller than parent-bin replay.
+            // Otherwise the packed masks reject nonintersecting operations
+            // without a second buffer range or any additional GPU traffic.
+            if (compactWords * 2 >= replayScans || used + compactWords > BinWordCapacity)
+                return used;
+
+            int scale = renderScale;
+            int subtiles = scale * scale;
+            int nativeBase = (int)segment.BinBase;
+            int baseWord = used;
+            int cursor = baseWord + (int)activeSubtiles * 3;
+            int packed = 0;
+            for (int tile = 0; tile < active; tile++)
+            {
+                int descriptor = nativeBase + tile * 3;
+                uint tileIndex = words[descriptor] & 65535u;
+                uint union = words[descriptor] >> 16;
+                int first = (int)words[descriptor + 1];
+                int count = (int)words[descriptor + 2];
+                for (int sub = 0; sub < subtiles; sub++)
+                {
+                    uint bit = 1u << sub;
+                    if ((union & bit) == 0u)
+                        continue;
+                    int meta = baseWord + packed++ * 3;
+                    words[meta] = tileIndex * (uint)subtiles + (uint)sub;
+                    words[meta + 1] = (uint)cursor;
+                    int before = cursor;
+                    for (int i = 0; i < count; i++)
+                    {
+                        uint entry = words[first + i];
+                        if (((entry >> 16) & bit) != 0u)
+                            words[cursor++] = entry & 65535u;
+                    }
+                    words[meta + 2] = (uint)(cursor - before);
+                }
+            }
+            segment.EnhancedBinBase = (uint)baseWord;
+            segment.EnhancedBinTiles = (uint)activeSubtiles;
+            return cursor;
+        }
+
+        // For internal scales above 4x, a 16-bit mask cannot represent every
+        // subtile. Keep the original ordered compact-list implementation rather
+        // than regressing those resolutions to unconditional parent replay.
+        // Build ordered lists for *occupied enhanced subtiles* from the native
+        // tile bins. The native list is never rewritten and remains the normal
+        // 1x RDP path. If extra CPU work or staging traffic would exceed the
+        // saved traversal, reuse the old parent-list shader path instead.
+        private int BuildEnhancedTileBins(ref RDPSegment segment, uint* words, int used,
+            int active, ref int testBudgetRemaining)
+        {
+            int scale = renderScale;
+            if (scale <= 1 || scale > 8 || active == 0)
+                return used;
+            int subtiles = scale * scale;
+            int nativeBase = (int)segment.BinBase;
+            // Do not turn an already dense batch into millions of CPU tests.
+            // The untouched parent-bin path is preferable above this budget.
+            long testBudget = 0;
+            for (int tile = 0; tile < active; tile++)
+            {
+                testBudget += (long)words[nativeBase + tile * 3 + 2] * subtiles;
+                if (testBudget > testBudgetRemaining)
+                    return used;
+            }
+            testBudgetRemaining -= (int)testBudget;
+            int countLength = active * subtiles;
+            Array.Clear(enhancedBinCounts, 0, countLength);
+            int compactTiles = 0;
+            long compactEntries = 0;
+            long replayEntries = 0;
+            for (int tile = 0; tile < active; tile++)
+            {
+                int descriptor = nativeBase + tile * 3;
+                uint nativeTile = words[descriptor];
+                uint x = segment.TileStartX + nativeTile % segment.BinStride;
+                uint y = segment.TileStartY + nativeTile / segment.BinStride;
+                int first = (int)words[descriptor + 1];
+                int count = (int)words[descriptor + 2];
+                replayEntries += (long)count * subtiles;
+                for (int i = 0; i < count; i++)
+                {
+                    ref DPC.DrawOperation op = ref dpc.Operations[(int)words[first + i]];
+                    for (int sy = 0; sy < scale; sy++)
+                        for (int sx = 0; sx < scale; sx++)
+                            if (EnhancedSubtileHits(ref op, x, y, (uint)sx, (uint)sy, (uint)scale))
+                                enhancedBinCounts[tile * subtiles + sy * scale + sx]++;
+                }
+            }
+            for (int i = 0; i < countLength; i++)
+            {
+                if (enhancedBinCounts[i] == 0)
+                    continue;
+                compactTiles++;
+                compactEntries += enhancedBinCounts[i];
+            }
+            // No extra GPU traffic for dense screens or tiny command lists.
+            // A 25% reduction is required before uploading a second bin set.
+            if (compactEntries == 0 ||
+                (compactEntries + compactTiles * 3L) * 4 >= replayEntries * 3 ||
+                (long)used + compactTiles * 3 + compactEntries > BinWordCapacity)
+                return used;
+
+            int baseWord = used;
+            int cursor = used + compactTiles * 3;
+            int packed = 0;
+            for (int tile = 0; tile < active; tile++)
+            {
+                int descriptor = nativeBase + tile * 3;
+                uint nativeTile = words[descriptor];
+                uint x = segment.TileStartX + nativeTile % segment.BinStride;
+                uint y = segment.TileStartY + nativeTile / segment.BinStride;
+                int first = (int)words[descriptor + 1];
+                int count = (int)words[descriptor + 2];
+                for (int sy = 0; sy < scale; sy++)
+                {
+                    for (int sx = 0; sx < scale; sx++)
+                    {
+                        int sub = sy * scale + sx;
+                        int hits = enhancedBinCounts[tile * subtiles + sub];
+                        if (hits == 0)
+                            continue;
+                        int meta = baseWord + packed++ * 3;
+                        words[meta] = nativeTile * (uint)subtiles + (uint)sub;
+                        words[meta + 1] = (uint)cursor;
+                        words[meta + 2] = (uint)hits;
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint index = words[first + i];
+                            ref DPC.DrawOperation op = ref dpc.Operations[(int)index];
+                            if (EnhancedSubtileHits(ref op, x, y, (uint)sx, (uint)sy, (uint)scale))
+                                words[cursor++] = index;
+                        }
+                    }
+                }
+            }
+            segment.EnhancedBinBase = (uint)baseWord;
+            segment.EnhancedBinTiles = (uint)compactTiles;
+            return cursor;
+        }
+
+        // Each segment's TMEM events, in RDP order, as a list at the start of the bin
+        // words: the event count, then each event's operation index. An event is a
+        // texture load, or the textured draw that stores the TMEM it samples
+        // (TmemWrite). Of two consecutive identical loads only the later is listed:
+        // both leave exactly the same TMEM. BinMode is the list's word offset; the
+        // load pass reads only the lists of segments with loads. Returns the words used.
+        private int BuildTmemEventLists(int segmentCount)
+        {
             uint* binWords = (uint*)(stagingMapped + SlotBytes * (ulong)slot + OperationBytes);
             int used = 0;
             for (int s = 0; s < segmentCount; s++)
             {
                 ref RDPSegment segment = ref segments[s];
+                segment.BinMode = 0;
+                if (!segmentLoads[s])
+                    continue;
+                int listAt = used++;
+                for (int i = (int)segment.First; i < (int)segment.End; i++)
+                {
+                    ref DPC.DrawOperation op = ref dpc.Operations[i];
+                    if (op.Kind != DPC.OperationLoad && op.TmemWrite == 0)
+                        continue;
+                    if (op.Kind == DPC.OperationLoad && i + 1 < (int)segment.End)
+                    {
+                        ref DPC.DrawOperation following = ref dpc.Operations[i + 1];
+                        if (following.Kind == DPC.OperationLoad &&
+                            op.Opcode == following.Opcode &&
+                            op.Left == following.Left && op.Right == following.Right &&
+                            op.Top == following.Top && op.Bottom == following.Bottom &&
+                            op.TextureAddress == following.TextureAddress &&
+                            op.TextureWidth == following.TextureWidth &&
+                            op.TextureSize == following.TextureSize &&
+                            op.TileSize == following.TileSize &&
+                            op.TileLine == following.TileLine &&
+                            op.TileTmem == following.TileTmem &&
+                            op.LoadDxt == following.LoadDxt)
+                            continue;
+                    }
+                    binWords[used++] = (uint)i;
+                }
+                binWords[listAt] = (uint)(used - listAt - 1);
+                segment.BinMode = (uint)listAt;
+            }
+            return used;
+        }
+
+        // The tile bins follow the TMEM event lists (eventWords words).
+        private int BuildTileBins(int segmentCount, int eventWords)
+        {
+            const uint tileWidth = RDPSegments.TileWidth;
+            const uint tileHeight = RDPSegments.TileHeight;
+            uint* binWords = (uint*)(stagingMapped + SlotBytes * (ulong)slot + OperationBytes);
+            int used = eventWords;
+            int enhancedTestBudget = 250_000;
+            for (int s = 0; s < segmentCount; s++)
+            {
+                ref RDPSegment segment = ref segments[s];
                 segment.BinBase = uint.MaxValue;
+                segment.EnhancedBinBase = uint.MaxValue;
+                segment.EnhancedBinTiles = 0;
                 segment.BinStride = segment.TilesX;
                 segment.BinTiles = 0;
                 uint tileCount = segment.TilesX * segment.TilesY;
@@ -1088,7 +1528,7 @@ namespace PX86.N64Emulator.HWController
                     {
                         ref DPC.DrawOperation op = ref dpc.Operations[command];
                         if (op.Kind is not (DPC.OperationFill or DPC.OperationRectangle or DPC.OperationTriangle) ||
-                            op.Size is not (2 or 3) || op.Width == 0 ||
+                            op.Size is not (1 or 2 or 3) || op.Width == 0 ||
                             op.Right <= op.Left || op.Bottom <= op.Top)
                             continue;
 
@@ -1125,7 +1565,21 @@ namespace PX86.N64Emulator.HWController
                             int row = (int)((y - segment.TileStartY) * segment.TilesX);
                             uint triangleFirst = 0, triangleEnd = 128;
                             if (op.Kind == DPC.OperationTriangle)
-                                TriangleTileRange(ref op, y, out triangleFirst, out triangleEnd);
+                            {
+                                if (pass == 0 || y >= 128u)
+                                {
+                                    TriangleTileRange(ref op, y, out triangleFirst, out triangleEnd);
+                                    if (y < 128u)
+                                        triangleBinRanges[command * 128 + (int)y] =
+                                            (triangleFirst << 16) | triangleEnd;
+                                }
+                                else
+                                {
+                                    uint packedTriangleRange = triangleBinRanges[command * 128 + (int)y];
+                                    triangleFirst = packedTriangleRange >> 16;
+                                    triangleEnd = packedTriangleRange & 65535u;
+                                }
+                            }
                             if (y >= bodyStartY)
                             {
                                 for (uint x = Math.Max(bodyStartX, triangleFirst);
@@ -1160,11 +1614,20 @@ namespace PX86.N64Emulator.HWController
                         entries += tileBinCounts[tile];
                     }
                     int commands = (int)(segment.End - segment.First);
-                    // Dense short segments are cheaper to walk directly than to
-                    // generate/upload a redundant list. Sparse segments and
-                    // longer command lists benefit from compact bins.
+                    // Dense short segments remain direct at 1x. At enhanced
+                    // resolutions, triangles benefit from native lists even
+                    // when those lists are dense: their per-subtile masks can
+                    // remove expensive rasterizer edge tests and draws.
+                    bool enhancedTriangles = false;
+                    if (renderScale > 1 && renderScale <= 4)
+                        for (int command = (int)segment.First; command < (int)segment.End; command++)
+                            if (dpc.Operations[command].Kind == DPC.OperationTriangle)
+                            {
+                                enhancedTriangles = true;
+                                break;
+                            }
                     long rectangularWork = (long)tiles * commands;
-                    if (commands < 24 && active * 4 >= tiles * 3 &&
+                    if (!enhancedTriangles && commands < 24 && active * 4 >= tiles * 3 &&
                         entries * 4 >= rectangularWork * 3)
                         break;
                     int metadataWords = active * 3;
@@ -1189,6 +1652,19 @@ namespace PX86.N64Emulator.HWController
                     segment.BinTiles = (uint)active;
                     used = cursor;
                 }
+                long maskedTiles = 0, maskedScans = 0;
+                if (segment.BinBase != uint.MaxValue && renderScale > 1 && renderScale <= 4)
+                {
+                    // One triangle/subtile coverage pass regardless of whether
+                    // an additional compact list turns out to be worthwhile.
+                    MaskEnhancedTileBins(ref segment, binWords, active,
+                        out maskedTiles, out maskedScans);
+                    used = CompactEnhancedTileBins(ref segment, binWords, used, active,
+                        maskedTiles, maskedScans, entries * renderScale * renderScale);
+                }
+                else if (segment.BinBase != uint.MaxValue && renderScale > 4)
+                    used = BuildEnhancedTileBins(ref segment, binWords, used, active,
+                        ref enhancedTestBudget);
                 // Work counters measure actual tile dispatch dimensions and
                 // ordered command indices. Unlike game FPS, they directly show
                 // whether geometry compaction eliminated rasterizer work.
@@ -1204,10 +1680,26 @@ namespace PX86.N64Emulator.HWController
                     {
                         long enhancedTiles = (segment.BinBase != uint.MaxValue ? active : tiles) * (long)renderScale * renderScale;
                         long enhancedScans = dispatchedCommands * renderScale * renderScale;
-                        SystemMetrics.RdpEnhancedTiles += enhancedTiles;
                         SystemMetrics.RdpEnhancedOriginalTiles += enhancedTiles;
-                        SystemMetrics.RdpEnhancedScans += enhancedScans;
                         SystemMetrics.RdpEnhancedOriginalScans += enhancedScans;
+                        if (segment.BinBase != uint.MaxValue && renderScale <= 4)
+                        {
+                            // A masked workgroup dispatches but returns before
+                            // raster work if its subtile union is empty.
+                            SystemMetrics.RdpEnhancedTiles += maskedTiles;
+                            SystemMetrics.RdpEnhancedScans += maskedScans;
+                        }
+                        else if (segment.EnhancedBinBase != uint.MaxValue)
+                        {
+                            SystemMetrics.RdpEnhancedTiles += segment.EnhancedBinTiles;
+                            for (uint n = 0; n < segment.EnhancedBinTiles; n++)
+                                SystemMetrics.RdpEnhancedScans += binWords[segment.EnhancedBinBase + n * 3u + 2u];
+                        }
+                        else
+                        {
+                            SystemMetrics.RdpEnhancedTiles += enhancedTiles;
+                            SystemMetrics.RdpEnhancedScans += enhancedScans;
+                        }
                     }
                 }
             }
@@ -1262,7 +1754,15 @@ namespace PX86.N64Emulator.HWController
         {
             if (count == 0)
                 return 0;
-            Array.Sort(intervals, 0, count);
+            // Region collection already produces increasing addresses for
+            // ordered scanlines and merged framebuffer writebacks. Skip the
+            // comparison sort in that case; texture loads and target changes
+            // can still arrive out of order and take the original sort path.
+            int ordered = 1;
+            while (ordered < count && intervals[ordered - 1] <= intervals[ordered])
+                ordered++;
+            if (ordered != count)
+                Array.Sort(intervals, 0, count);
             uint first = (uint)(intervals[0] >> 32);
             uint last = (uint)intervals[0];
             int output = 0;
@@ -1295,6 +1795,65 @@ namespace PX86.N64Emulator.HWController
             return output;
         }
 
+        // The color and depth rectangles a segment's draws write, merged per image, for the
+        // native resolve. False when the segment needs the native pass instead: a 32-bit
+        // color image (its alpha is not in the samples) or more images than the limit.
+        private bool BuildResolveRegions(in RDPSegment segment)
+        {
+            resolveRegionCount = 0;
+            for (int i = (int)segment.First; i < (int)segment.End; i++)
+            {
+                ref DPC.DrawOperation op = ref dpc.Operations[i];
+                if (op.Kind is not (DPC.OperationFill or DPC.OperationRectangle or DPC.OperationTriangle) ||
+                    op.Width == 0 || op.Size is not (1 or 2 or 3) ||
+                    op.Right <= op.Left || op.Bottom <= op.Top || op.Top > 1024u)
+                    continue;
+                // 32-bit images keep alpha the samples lack; 8-bit images have no
+                // enhanced samples at all (they draw only in the native pass).
+                if (op.Size != 2)
+                    return false;
+                uint left = Math.Max(op.Left, op.ScissorLeft);
+                uint right = Math.Min(op.Right, Math.Min(op.ScissorRight, op.Width));
+                uint top = Math.Max(op.Top, op.ScissorTop);
+                uint bottom = Math.Min(op.Bottom, Math.Min(op.ScissorBottom, 1024u));
+                if (left >= right || top >= bottom)
+                    continue;
+                if (!AddResolveRegion(0, op.Address, op.Width, left, top, right, bottom))
+                    return false;
+                if (op.Depth != 0 && (op.OtherModesLow & 0x30u) != 0 &&
+                    !AddResolveRegion(1, op.Depth, op.Width, left, top, right, bottom))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool AddResolveRegion(uint kind, uint address, uint width, uint left, uint top, uint right, uint bottom)
+        {
+            for (int r = 0; r < resolveRegionCount; r++)
+            {
+                int o = r * 8;
+                if (resolveRegions[o] != kind || resolveRegions[o + 1] != address || resolveRegions[o + 2] != width)
+                    continue;
+                resolveRegions[o + 3] = Math.Min(resolveRegions[o + 3], left);
+                resolveRegions[o + 4] = Math.Min(resolveRegions[o + 4], top);
+                resolveRegions[o + 5] = Math.Max(resolveRegions[o + 5], right);
+                resolveRegions[o + 6] = Math.Max(resolveRegions[o + 6], bottom);
+                return true;
+            }
+            if (resolveRegionCount == ResolveRegionLimit)
+                return false;
+            int n = resolveRegionCount++ * 8;
+            resolveRegions[n] = kind;
+            resolveRegions[n + 1] = address;
+            resolveRegions[n + 2] = width;
+            resolveRegions[n + 3] = left;
+            resolveRegions[n + 4] = top;
+            resolveRegions[n + 5] = right;
+            resolveRegions[n + 6] = bottom;
+            resolveRegions[n + 7] = (uint)renderScale;
+            return true;
+        }
+
         private int BuildRDRAMWriteback(int count)
         {
             int intervals = 0;
@@ -1302,7 +1861,7 @@ namespace PX86.N64Emulator.HWController
             {
                 ref DPC.DrawOperation op = ref dpc.Operations[i];
                 if (op.Kind is not (DPC.OperationFill or DPC.OperationRectangle or DPC.OperationTriangle) ||
-                    op.Width == 0 || op.Size is not (2 or 3) ||
+                    op.Width == 0 || op.Size is not (1 or 2 or 3) ||
                     op.Right <= op.Left || op.Bottom <= op.Top || op.Top > 1024u)
                     continue;
 
@@ -1320,7 +1879,7 @@ namespace PX86.N64Emulator.HWController
                 // Packed 16-bit pixels share four-byte backing words. The
                 // interval helper rounds each row outward to those words; no
                 // additional padding into adjacent guest memory is necessary.
-                AddRDRAMRows(ref intervals, op.Address, op.Width, op.Size == 3 ? 4u : 2u,
+                AddRDRAMRows(ref intervals, op.Address, op.Width, op.Size == 3 ? 4u : op.Size == 2 ? 2u : 1u,
                     left, right, top, bottom);
                 if (op.Depth != 0 && (op.OtherModesLow & 0x30u) != 0)
                     AddRDRAMRows(ref intervals, op.Depth, op.Width, 2u, left, right, top, bottom);
@@ -1328,6 +1887,77 @@ namespace PX86.N64Emulator.HWController
             if (rdramWritebackRegions.Length < intervals)
                 Array.Resize(ref rdramWritebackRegions, intervals);
             return MergeRDRAMIntervals(rdramWritebackIntervals, intervals, rdramWritebackRegions);
+        }
+
+        // Copies this batch's RDRAM inputs into its slot's staging now and points the
+        // upload regions at the copies. A range a still-running batch writes back is left
+        // out: GPU-local RDRAM already holds that batch's result there (guest RDRAM gets it
+        // only at its writeback). Returns the region count, or -1 when they do not fit.
+        private int FreezeRDRAMUploads(int uploadCount)
+        {
+            ulong slotBase = SlotBytes * (ulong)slot + OperationBytes + BinBytes;
+            byte* staging = stagingMapped + slotBase;
+            // Every range a still-running batch writes back (fences checked once), as
+            // one sorted list of disjoint ranges. Each slot's list is already sorted and
+            // disjoint, and so are the upload regions: one sweep over both replaces a scan
+            // of every running range for every region (quadratic in the batch's rows).
+            int rangeCount = 0;
+            for (int s = 0; s < CommandSlots; s++)
+            {
+                if (s == slot || !submittedSlots[s] || slotWritebackCount[s] == 0 ||
+                    api.vkGetFenceStatus(fences[s]) == VkResult.Success)
+                    continue;
+                if (runningRanges.Length < rangeCount + slotWritebackCount[s])
+                    Array.Resize(ref runningRanges, Math.Max(runningRanges.Length * 2, rangeCount + slotWritebackCount[s]));
+                VkBufferCopy[] ranges = slotWriteback[s];
+                for (int w = 0; w < slotWritebackCount[s]; w++)
+                    runningRanges[rangeCount++] = (ranges[w].srcOffset << 32) | (ranges[w].srcOffset + ranges[w].size);
+            }
+            if (rangeCount > 1)
+            {
+                Array.Sort(runningRanges, 0, rangeCount);
+                int merged = 0;
+                for (int i = 1; i < rangeCount; i++)
+                {
+                    ulong current = runningRanges[merged];
+                    ulong next = runningRanges[i];
+                    if ((next >> 32) <= (uint)current)
+                        runningRanges[merged] = (current & 0xFFFFFFFF00000000UL) | Math.Max((uint)current, (uint)next);
+                    else
+                        runningRanges[++merged] = next;
+                }
+                rangeCount = merged + 1;
+            }
+            ulong used = 0;
+            int frozen = 0;
+            int k = 0;
+            for (int r = 0; r < uploadCount; r++)
+            {
+                ulong start = rdramUploadRegions[r].srcOffset;
+                ulong end = start + rdramUploadRegions[r].size;
+                while (start < end)
+                {
+                    // Skip what a running writeback covers here; otherwise copy up to the
+                    // next running range.
+                    while (k < rangeCount && (uint)runningRanges[k] <= start)
+                        k++;
+                    if (k < rangeCount && (runningRanges[k] >> 32) <= start)
+                    {
+                        start = Math.Min(end, (uint)runningRanges[k]);
+                        continue;
+                    }
+                    ulong next = k < rangeCount ? Math.Min(end, runningRanges[k] >> 32) : end;
+                    ulong bytes = next - start;
+                    if (used + bytes > UploadBytes || frozen == snapshotRegions.Length)
+                        return -1;
+                    Buffer.MemoryCopy(RAM.RDRAMPtr + start, staging + used, bytes, bytes);
+                    Diagnostics.FrozenBytes += (long)bytes; // DIAG
+                    snapshotRegions[frozen++] = new VkBufferCopy { srcOffset = slotBase + used, dstOffset = start, size = bytes };
+                    used += bytes;
+                    start = next;
+                }
+            }
+            return frozen;
         }
 
         private int BuildRDRAMUpload(int count, int writebackCount)
@@ -1383,6 +2013,40 @@ namespace PX86.N64Emulator.HWController
         // Query pairs surround a dispatch and its existing dependency barrier.
         // Work remains on the same Vulkan queue and is harvested after the
         // original fence, without changing any guest-visible completion event.
+        // DIAG: the shape of each sampled dispatch's segment, for the slow-dispatch log.
+        internal readonly string?[] DiagDispatchInfo = new string?[CommandSlots * RdpGpuProfileMaxDispatches];
+        private string? diagSegment;
+        private string DescribeSegment(in RDPSegment segment, int index, int total)
+        {
+            uint ops = segment.End - segment.First, tiles = 0, maxBin = 0, sumBin = 0;
+            if (segment.BinBase != uint.MaxValue)
+            {
+                uint* binWords = (uint*)(stagingMapped + SlotBytes * (ulong)slot + OperationBytes);
+                tiles = segment.BinTiles;
+                for (uint t = 0; t < tiles; t++)
+                {
+                    uint n = binWords[segment.BinBase + t * 3 + 2];
+                    sumBin += n;
+                    maxBin = Math.Max(maxBin, n);
+                }
+            }
+            else
+                tiles = segment.TilesX * segment.TilesY;
+            int tris = 0, rects = 0, fills = 0, loads = 0, eight = 0, thirtyTwo = 0;
+            for (uint i = segment.First; i < segment.End; i++)
+            {
+                ref DPC.DrawOperation op = ref dpc.Operations[i];
+                if (op.Kind == DPC.OperationLoad) { loads++; continue; }
+                if (op.Kind == DPC.OperationTriangle) tris++;
+                else if (op.Kind == DPC.OperationFill) fills++;
+                else rects++;
+                if (op.Size == 1) eight++;
+                if (op.Size == 3) thirtyTwo++;
+            }
+            return $"seg {index + 1}/{total} ops {ops} (tri {tris} rect {rects} fill {fills} load {loads} 8b {eight} 32b {thirtyTwo}) " +
+                $"tiles {tiles} ({segment.TilesX}x{segment.TilesY}) bins sum {sumBin} max {maxBin} variant {segmentVariants[index]} scale {renderScale}";
+        }
+
         private uint BeginRdpDispatchProfile(bool enabled, uint batchBase, int count)
         {
             if (!enabled || count >= RdpGpuProfileMaxDispatches)
@@ -1402,6 +2066,7 @@ namespace PX86.N64Emulator.HWController
             }
             api.vkCmdWriteTimestamp2(command, VkPipelineStageFlags2.AllCommands, rdpGpuQueries, query + 1u);
             rdpGpuProfileKinds[slot * RdpGpuProfileMaxDispatches + count] = kind;
+            DiagDispatchInfo[slot * RdpGpuProfileMaxDispatches + count] = diagSegment; // DIAG
             count++;
         }
 
@@ -1414,7 +2079,7 @@ namespace PX86.N64Emulator.HWController
             if (metrics) SystemMetrics.RdpInternalScale = renderScale;
             bool measureGpu = metrics && rdpGpuQueries != VkQueryPool.Null;
             uint gpuQuery = (uint)slot * RdpGpuTimestampsPerSlot;
-            bool sampleDispatches = measureGpu && (++rdpGpuProfileCounter % 32) == 0;
+            bool sampleDispatches = measureGpu && (++rdpGpuProfileCounter % (Diagnostics.GpuProfileAll ? 1 : 32)) == 0; // DIAG: every batch
             int profileCount = 0;
             rdpGpuProfileCounts[slot] = 0;
             if (measureGpu)
@@ -1428,30 +2093,16 @@ namespace PX86.N64Emulator.HWController
             int segmentCount;
             fixed (RDPSegment* segmentPointer = segments)
             fixed (bool* loadPointer = segmentLoads)
-                segmentCount = RDPSegments.Build(dpc.Operations, count, segmentPointer, loadPointer);
+            fixed (byte* variantPointer = segmentVariants)
+                segmentCount = RDPSegments.Build(dpc.Operations, count, segmentPointer, loadPointer, variantPointer);
+            Diagnostics.CountBatches++; Diagnostics.CountSegments += segmentCount; Diagnostics.CountOps += count; for (int sl = 0; sl < segmentCount; sl++) if (segmentLoads[sl]) Diagnostics.CountLoadSegments++; // DIAG
 
             if (metrics)
                 phaseStart = SystemMetrics.Mark(ref SystemMetrics.RdpSegments, -1, phaseStart);
-            // Encode only real TMEM events. NextTmemEvent (operation word 51) is
-            // the next event's one-based index; BinMode is the first event.
-            // The load shader no longer serially scans every non-texture draw.
-            for (int s = 0; s < segmentCount; s++)
-            {
-                ref RDPSegment segment = ref segments[s];
-                uint next = 0;
-                for (int i = (int)segment.End - 1; i >= (int)segment.First; i--)
-                {
-                    ref DPC.DrawOperation op = ref dpc.Operations[i];
-                    if (op.Kind != DPC.OperationLoad && op.TmemWrite == 0)
-                        continue;
-                    dpc.Operations[i].NextTmemEvent = next;
-                    next = (uint)i + 1u;
-                }
-                segment.BinMode = next;
-            }
+            int eventWords = BuildTmemEventLists(segmentCount);
             for (int s = 0; s < segmentCount; s++)
                 nativeFillSegments[s] = AlignedFillSegment(in segments[s], segmentLoads[s]);
-            int binWordCount = BuildTileBins(segmentCount);
+            int binWordCount = BuildTileBins(segmentCount, eventWords);
             int writebackCount = rdramLocalEnabled ? BuildRDRAMWriteback(count) : 0;
             // Conservative byte envelopes cover every texture DMA source,
             // including its padded/unaligned final word. Unknown formats
@@ -1469,20 +2120,53 @@ namespace PX86.N64Emulator.HWController
             };
             var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &before };
             api.vkCmdPipelineBarrier2(command, &dependency);
+            lastBatchSync = !asyncRdp;
             if (rdramLocalEnabled)
             {
-                if (uploadCount < 0)
+                // Asynchronous: the inputs as they are now, so the CPU/RSP may write RDRAM
+                // while the batch waits to run.
+                long diagFreeze = System.Diagnostics.Stopwatch.GetTimestamp(); // DIAG
+                int frozen = asyncRdp && uploadCount >= 0 ? FreezeRDRAMUploads(uploadCount) : -1;
+                Diagnostics.FreezeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - diagFreeze; if (frozen < 0) Diagnostics.FreezeFailed++; else Diagnostics.FrozenRegions += frozen; // DIAG
+                if (frozen < 0)
                 {
-                    var rdramCopy = new VkBufferCopy { size = RAM.RDRAMSize };
-                    api.vkCmdCopyBuffer(command, rdramBuffer, rdramLocalBuffer, 1, &rdramCopy);
+                    lastBatchSync = true;
+                    if (uploadCount < 0)
+                    {
+                        var rdramCopy = new VkBufferCopy { size = RAM.RDRAMSize };
+                        api.vkCmdCopyBuffer(command, rdramBuffer, rdramLocalBuffer, 1, &rdramCopy);
+                    }
+                    else if (uploadCount != 0)
+                    {
+                        // Only framebuffer/Z ranges and texture DMA sources are
+                        // read by this batch. Do not transfer unrelated guest RAM.
+                        fixed (VkBufferCopy* regions = rdramUploadRegions)
+                            api.vkCmdCopyBuffer(command, rdramBuffer, rdramLocalBuffer, (uint)uploadCount, regions);
+                    }
                 }
-                else if (uploadCount != 0)
+                else if (frozen != 0)
                 {
-                    // Only framebuffer/Z ranges and texture DMA sources are
-                    // read by this batch. Do not transfer unrelated guest RAM.
-                    fixed (VkBufferCopy* regions = rdramUploadRegions)
-                        api.vkCmdCopyBuffer(command, rdramBuffer, rdramLocalBuffer, (uint)uploadCount, regions);
+                    fixed (VkBufferCopy* regions = snapshotRegions)
+                        api.vkCmdCopyBuffer(command, stagingBuffer, rdramLocalBuffer, (uint)frozen, regions);
                 }
+                if (asyncRdp && writebackCount != 0)
+                {
+                    // The pre-batch value of every word the batch may write back.
+                    var uploadsDone = new VkMemoryBarrier2
+                    {
+                        srcStageMask = VkPipelineStageFlags2.AllTransfer, srcAccessMask = VkAccessFlags2.TransferWrite,
+                        dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferRead
+                    };
+                    var uploadsDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &uploadsDone };
+                    api.vkCmdPipelineBarrier2(command, &uploadsDependency);
+                    fixed (VkBufferCopy* regions = rdramWritebackRegions)
+                        api.vkCmdCopyBuffer(command, rdramLocalBuffer, rdramBeforeBuffer, (uint)writebackCount, regions);
+                }
+                // The regions this batch writes back while it runs.
+                if (slotWriteback[slot] == null || slotWriteback[slot].Length < writebackCount)
+                    slotWriteback[slot] = new VkBufferCopy[Math.Max(64, writebackCount)];
+                Array.Copy(rdramWritebackRegions, slotWriteback[slot], writebackCount);
+                slotWritebackCount[slot] = writebackCount;
             }
             var copy = new VkBufferCopy
             {
@@ -1535,13 +2219,14 @@ namespace PX86.N64Emulator.HWController
             for (int s = 0; s < segmentCount; s++)
             {
                 RDPSegment segment = segments[s];
+                if (sampleDispatches) diagSegment = DescribeSegment(in segment, s, segmentCount); // DIAG
                 api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
                     (uint)sizeof(RDPSegment), &segment);
                 if (segmentLoads[s])
                 {
                     uint profileQuery = BeginRdpDispatchProfile(sampleDispatches, gpuQuery, profileCount);
                     api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpLoadPipeline);
-                    api.vkCmdDispatch(command, 1, 1, 1);
+                    api.vkCmdDispatch(command, GPUShader.LoadGroups, 1, 1);
                     api.vkCmdPipelineBarrier2(command, &dependency);
                     EndRdpDispatchProfile(profileQuery, ProfileLoad, ref profileCount);
                 }
@@ -1583,11 +2268,18 @@ namespace PX86.N64Emulator.HWController
                         RDPSegment enhancedSegment = segment;
                         enhancedSegment.TilesX = (uint)renderScale;
                         enhancedSegment.TilesY = BitConverter.SingleToUInt32Bits((float)renderScale);
+                        if (segment.EnhancedBinBase != uint.MaxValue)
+                        {
+                            enhancedSegment.BinBase = segment.EnhancedBinBase;
+                            enhancedSegment.BinTiles = segment.EnhancedBinTiles;
+                        }
                         api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
                             (uint)sizeof(RDPSegment), &enhancedSegment);
                         uint profileQuery = BeginRdpDispatchProfile(sampleDispatches, gpuQuery, profileCount);
-                        api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, enhancedTilePipeline);
-                        if (segment.BinBase != uint.MaxValue)
+                        api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, enhancedTilePipelines[segmentVariants[s]]);
+                        if (segment.EnhancedBinBase != uint.MaxValue)
+                            api.vkCmdDispatch(command, segment.EnhancedBinTiles, 1, 1);
+                        else if (segment.BinBase != uint.MaxValue)
                             api.vkCmdDispatch(command, segment.BinTiles, (uint)(renderScale * renderScale), 1);
                         else
                             api.vkCmdDispatch(command, segment.TilesX * (uint)renderScale,
@@ -1596,10 +2288,37 @@ namespace PX86.N64Emulator.HWController
                         EndRdpDispatchProfile(profileQuery, ProfileEnhanced, ref profileCount);
                     }
 
+                    if (renderScale > 1 && BuildResolveRegions(in segment))
+                    {
+                        // Rasterized once, at the internal resolution: the native RDRAM is
+                        // resolved from its samples, colors first (a fill's hidden word),
+                        // then depth (its delta bits).
+                        uint profileQueryResolve = BeginRdpDispatchProfile(sampleDispatches, gpuQuery, profileCount);
+                        api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpResolvePipeline);
+                        for (uint kind = 0; kind < 2; kind++)
+                        {
+                            if (kind == 1)
+                                api.vkCmdPipelineBarrier2(command, &dependency);
+                            for (int r = 0; r < resolveRegionCount; r++)
+                            {
+                                if (resolveRegions[r * 8] != kind)
+                                    continue;
+                                fixed (uint* region = &resolveRegions[r * 8])
+                                {
+                                    api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0, 32, region);
+                                    api.vkCmdDispatch(command, (region[5] - region[3] + 7u) / 8u, (region[6] - region[4] + 7u) / 8u, 1);
+                                }
+                            }
+                        }
+                        if (s + 1 < segmentCount)
+                            api.vkCmdPipelineBarrier2(command, &dependency);
+                        EndRdpDispatchProfile(profileQueryResolve, ProfileNative, ref profileCount);
+                        continue;
+                    }
                     api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
                         (uint)sizeof(RDPSegment), &segment);
                     uint profileQueryNative = BeginRdpDispatchProfile(sampleDispatches, gpuQuery, profileCount);
-                    api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpTilePipeline);
+                    api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpTilePipelines[segmentVariants[s]]);
                     if (segment.BinBase != uint.MaxValue)
                         api.vkCmdDispatch(command, segment.BinTiles, 1, 1);
                     else
@@ -1628,16 +2347,40 @@ namespace PX86.N64Emulator.HWController
                     dstStageMask = VkPipelineStageFlags2.AllTransfer,
                     dstAccessMask = VkAccessFlags2.TransferRead
                 };
+                if (asyncRdp)
+                {
+                    // Only the words this batch changed reach guest RDRAM: a CPU write made
+                    // while the batch ran survives wherever the RDP did not draw.
+                    writesDone.dstStageMask = VkPipelineStageFlags2.ComputeShader;
+                    writesDone.dstAccessMask = VkAccessFlags2.ShaderStorageRead;
+                }
                 dependency.pMemoryBarriers = &writesDone;
                 api.vkCmdPipelineBarrier2(command, &dependency);
-                fixed (VkBufferCopy* regions = rdramWritebackRegions)
-                    api.vkCmdCopyBuffer(command, rdramLocalBuffer, rdramBuffer, (uint)writebackCount, regions);
+                if (asyncRdp)
+                {
+                    VkDescriptorSet guestSet = descriptorSet;
+                    api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &guestSet, 0, null);
+                    api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpWritebackPipeline);
+                    uint* range = stackalloc uint[2];
+                    for (int r = 0; r < writebackCount; r++)
+                    {
+                        range[0] = (uint)(rdramWritebackRegions[r].srcOffset >> 2);
+                        range[1] = (uint)(rdramWritebackRegions[r].size >> 2);
+                        api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0, 8, range);
+                        api.vkCmdDispatch(command, (range[1] + 255u) / 256u, 1, 1);
+                    }
+                }
+                else
+                {
+                    fixed (VkBufferCopy* regions = rdramWritebackRegions)
+                        api.vkCmdCopyBuffer(command, rdramLocalBuffer, rdramBuffer, (uint)writebackCount, regions);
+                }
                 var writebackDone = new VkMemoryBarrier2
                 {
-                    srcStageMask = VkPipelineStageFlags2.AllTransfer,
-                    srcAccessMask = VkAccessFlags2.TransferWrite,
-                    dstStageMask = VkPipelineStageFlags2.Host | VkPipelineStageFlags2.ComputeShader,
-                    dstAccessMask = VkAccessFlags2.HostRead | VkAccessFlags2.ShaderStorageRead
+                    srcStageMask = asyncRdp ? VkPipelineStageFlags2.ComputeShader : VkPipelineStageFlags2.AllTransfer,
+                    srcAccessMask = asyncRdp ? VkAccessFlags2.ShaderStorageWrite : VkAccessFlags2.TransferWrite,
+                    dstStageMask = VkPipelineStageFlags2.Host | VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.AllTransfer,
+                    dstAccessMask = VkAccessFlags2.HostRead | VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.TransferRead
                 };
                 dependency.pMemoryBarriers = &writebackDone;
                 api.vkCmdPipelineBarrier2(command, &dependency);
@@ -1743,6 +2486,7 @@ namespace PX86.N64Emulator.HWController
             dependency.pMemoryBarriers = null;
             api.vkCmdPipelineBarrier2(command, &dependency);
             outputLayout = VkImageLayout.TransferSrcOptimal;
+            DiagRecordFrameDump((int)MathF.Ceiling(scanoutWidth * renderFactor), (int)MathF.Ceiling(scanoutHeight * renderFactor)); // DIAG
         }
 
         private void RecordPresentation(uint imageIndex)
@@ -1828,12 +2572,17 @@ namespace PX86.N64Emulator.HWController
             rdpGpuQueries = VkQueryPool.Null;
             ReleaseUpscaling();
             ReleaseEnhancedImage();
-            if (enhancedTilePipeline != VkPipeline.Null) api.vkDestroyPipeline(enhancedTilePipeline);
+            for (int variant = 0; variant < RDPSegments.TileVariants; variant++)
+            {
+                if (enhancedTilePipelines[variant] != VkPipeline.Null) api.vkDestroyPipeline(enhancedTilePipelines[variant]);
+                if (rdpTilePipelines[variant] != VkPipeline.Null) api.vkDestroyPipeline(rdpTilePipelines[variant]);
+                enhancedTilePipelines[variant] = rdpTilePipelines[variant] = VkPipeline.Null;
+            }
             if (viPipeline != VkPipeline.Null) api.vkDestroyPipeline(viPipeline);
-            if (rdpTilePipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpTilePipeline);
             if (rdpFillPipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpFillPipeline);
             if (enhancedFillPipeline != VkPipeline.Null) api.vkDestroyPipeline(enhancedFillPipeline);
             if (rdpLoadPipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpLoadPipeline);
+            if (rdpResolvePipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpResolvePipeline);
             if (stagingMapped != null)
             {
                 // DPC decodes into its own block again.
@@ -1864,6 +2613,9 @@ namespace PX86.N64Emulator.HWController
             if (outputView != VkImageView.Null) api.vkDestroyImageView(outputView);
             if (outputImage != VkImage.Null) api.vkDestroyImage(outputImage);
             if (outputMemory != VkDeviceMemory.Null) api.vkFreeMemory(outputMemory);
+            if (rdpWritebackPipeline != VkPipeline.Null) api.vkDestroyPipeline(rdpWritebackPipeline);
+            if (rdramBeforeBuffer != VkBuffer.Null) api.vkDestroyBuffer(rdramBeforeBuffer);
+            if (rdramBeforeMemory != VkDeviceMemory.Null) api.vkFreeMemory(rdramBeforeMemory);
             if (rdramLocalBuffer != VkBuffer.Null) api.vkDestroyBuffer(rdramLocalBuffer);
             if (rdramLocalMemory != VkDeviceMemory.Null) api.vkFreeMemory(rdramLocalMemory);
             if (rdramBuffer != VkBuffer.Null) api.vkDestroyBuffer(rdramBuffer);

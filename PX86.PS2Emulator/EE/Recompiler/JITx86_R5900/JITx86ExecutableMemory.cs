@@ -628,7 +628,7 @@ namespace PX86.PS2Emulator.EE
                         return $"{where} +0x{offset:X}";
                     }
                 }
-                return InArena(address) ? "JIT arena, unrecorded block" : null;
+                return InArena(address) ? "JIT arena, unrecorded block" : PX86.PS2Emulator.HWController.X86.NativeBuilder.DescribeInstalled(address); // DIAG
             }
 
             /// <summary>

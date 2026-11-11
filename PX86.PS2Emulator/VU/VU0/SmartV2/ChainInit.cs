@@ -68,6 +68,52 @@ namespace PX86.PS2Emulator.VU.VU0
             return table;
         }
 
+        // Every VF and VI a pair could touch, over-approximated from its fields: more
+        // registers only ever means more syncs. VF00 is a constant no pair can change, so
+        // nothing a pair does depends on when the EE transfers it: its lane is the distance
+        // to the next event alone.
+        private static ulong TouchedRegisters(in VU0.VU_ICacheEntry d)
+        {
+            ulong touched = 0;
+            if (d.UpperIndex != global::PX86.MicroUpperAsm.OpIndexes.ASM_UPPER_NOP)
+                touched |= (1UL << d.U_FS) | (1UL << d.U_FT) | (1UL << d.U_FD);
+            if (!d.I_BIT && d.LowerIndex >= 0)
+            {
+                if (!SupportsLower(d.LowerIndex))
+                    touched = ~0UL;
+                touched |= (1UL << d.L_FS) | (1UL << d.L_FT);
+                touched |= (1UL << (32 + d.L_IS)) | (1UL << (32 + d.L_IT)) | (1UL << (32 + d.L_ID)) | (1UL << 33);
+            }
+            touched |= 1UL << 32;                  // VI00 is never deferred
+            return touched & ~1UL;
+        }
+
+        // A VU0 parked in a spin loop (Builder.SpinIterationCost) repeats the same iteration
+        // until something outside it changes a register the loop reads, and the only thing
+        // that can is the EE's transfer of that register, which syncs. So while it is parked
+        // no other transfer depends on when VU0 runs: the row the EE's gate reads holds 0 for
+        // what the loop touches and "as far as a row can say" for the rest. One row per
+        // distinct register set, for the life of the process; a set past the capacity simply
+        // does not park.
+        private const int SpinRowCapacity = 64;
+        private static readonly ulong[] _spinRowTouched = new ulong[SpinRowCapacity];
+        private static int _spinRowCount;
+        private static byte* _spinRows;
+
+        internal static byte* SpinGateRow(ulong touched)
+        {
+            for (int i = 0; i < _spinRowCount; i++)
+                if (_spinRowTouched[i] == touched)
+                    return _spinRows + i * TouchDistanceStride;
+            if (_spinRowCount == SpinRowCapacity)
+                return null;
+            byte* row = _spinRows + _spinRowCount * TouchDistanceStride;
+            for (int r = 0; r < TouchDistanceStride; r++)
+                row[r] = r < 48 && ((touched >> r) & 1) == 0 ? (byte)255 : (byte)0;
+            _spinRowTouched[_spinRowCount++] = touched;
+            return row;
+        }
+
         // Refresh after the words of [firstPair, endPair) changed: their own facts (and the
         // pair after, whose successors depend on whether this one branches), then the
         // whole table, since a branch carries a change anywhere.
@@ -75,6 +121,8 @@ namespace PX86.PS2Emulator.VU.VU0
         {
             if (TouchDistance == null || _vu == null)
                 return;
+            // The words a parked spin was proven from may be the ones that changed.
+            _vu.runState->SmartGateRow = 0;
             int hi = Math.Min(PairIndexMask, endPair);
             int lo = Math.Max(0, firstPair);
             bool factsChanged = !_touchValid;
@@ -83,7 +131,7 @@ namespace PX86.PS2Emulator.VU.VU0
             bool prevE = false, prevBranch = false;
             for (int p = lo > 0 ? lo - 1 : lo; p <= hi; p++)
             {
-                // A pair's facts are a function of its two words. MGS3 swaps VU0 programs
+                // A pair's facts are a function of its two words. Code that swaps VU0 programs
                 // in and out of the same micro memory constantly: two remembered word
                 // pairs per pair index serve the swap without decoding again.
                 ulong words = code[p * 2] | ((ulong)code[p * 2 + 1] << 32);
@@ -103,31 +151,12 @@ namespace PX86.PS2Emulator.VU.VU0
                 {
                     VU0.VU_ICacheEntry d = _vu.DecodeCyclePair(p);
 
-                    // Every VF and VI the pair could touch, over-approximated from its fields:
-                    // more registers only ever means more syncs.
-                    touched = 0;
-                    if (d.UpperIndex != global::PX86.MicroUpperAsm.OpIndexes.ASM_UPPER_NOP)
-                        touched |= (1UL << d.U_FS) | (1UL << d.U_FT) | (1UL << d.U_FD);
-                    if (!d.I_BIT && d.LowerIndex >= 0)
-                    {
-                        if (!SupportsLower(d.LowerIndex))
-                            touched = ~0UL;
-                        touched |= (1UL << d.L_FS) | (1UL << d.L_FT);
-                        touched |= (1UL << (32 + d.L_IS)) | (1UL << (32 + d.L_IT)) | (1UL << (32 + d.L_ID)) | (1UL << 33);
-                    }
-                    touched |= (1UL << 0) | (1UL << 32);   // VF00 / VI00 are never deferred
+                    touched = TouchedRegisters(d);
 
+                    // VU0 data memory is no event: everything else that reaches it levels
+                    // VU0 first (Vif.SyncVu0ToEe: the EE's accesses, VIF0; SPR DMA finishes
+                    // it). TOP and ITOP belong to VIF0, which runs on its own.
                     bool memoryPair = !d.I_BIT && d.LowerIndex is
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQ or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQD or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQI or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQ or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQD or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQI or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILW or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILWR or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISW or
-                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISWR or
                         global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XTOP or
                         global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XITOP;
                     // A delay pair ends the line: what follows is the branch's to decide.
@@ -195,7 +224,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // Rows above hi kept their facts and successors. Below lo, the first row that
             // comes out unchanged ends it: every row under it depends on nothing else that
             // moved. (This ran a full reset and two whole-table sweeps on every VU0 code
-            // upload -- 4% of the emulation thread in MGS3, which swaps VU0 code constantly.)
+            // upload -- 4% of the emulation thread when VU0 code is swapped constantly.)
             System.Runtime.Intrinsics.Vector128<byte> one = System.Runtime.Intrinsics.Vector128.Create((byte)1);
             for (int p = wasValid ? hi : PairIndexMask; p >= 0; p--)
             {
@@ -259,6 +288,7 @@ namespace PX86.PS2Emulator.VU.VU0
             vu.SmartV2_Table = _smartV2Rows;
             TouchDistance = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 2) * TouchDistanceStride));
             _touchKeep = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * TouchDistanceStride));
+            _spinRows = (byte*)NativeMemory.AllocZeroed((nuint)(SpinRowCapacity * TouchDistanceStride));
             for (int p = 0; p <= PairIndexMask; p++)
             {
                 _touchNext[p] = -2;
@@ -363,7 +393,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // Only the control bits decide: the saved word also carries the sticky
             // exception-status flags (precision is set by nearly every float op), which made
             // this test fail on every entry and every exit paid two serializing LDMXCSRs.
-            x.Mov32(RAX, X64Reg.RSP, Reg.MxcsrSaved);
+            // EAX still holds the word just saved.
             x.And32Imm(RAX, 0xFFC0);
             x.Cmp32Imm(RAX, 0xFFC0);
             int mxcsrAlreadySet = x.JzRel32Placeholder();
@@ -376,6 +406,8 @@ namespace PX86.PS2Emulator.VU.VU0
             x.MovReg32Reg32(Reg.Limit, RCX);              // invocation budget for now
             x.MovReg64Imm64(Reg.Vu, (long)_vu.v0registers);
             x.MovReg64Imm64(Reg.State, (long)_vu.runState);
+            // Parked only until the next run: a spin it stays in parks again at its back edge.
+            x.MovMem64Imm32(Reg.State, St.SmartGateRow, 0);
 
             // XMM6 is the host's: it goes to the frame. ACC comes from memory on every way
             // in -- the EE may have run since the last run left. VU0 caches no VF register
@@ -403,7 +435,9 @@ namespace PX86.PS2Emulator.VU.VU0
             // CycleLimit is the unsigned invocation budget. SmartLimit is the run's 64-bit
             // unwrapped deadline; flagCycle, the Q/P age and the VI backup window become
             // absolute cycles on it, so nothing per pair has to count them.
-            x.Mov32(RAX, Reg.State, St.CycleLimit);
+            // CycleLimit (the unsigned budget) + now, unwrapped: the budget is still in
+            // RCX (Reg.Limit took a copy of it and was advanced by now).
+            x.MovReg32Reg32(RAX, RCX);
             x.Add64RegReg(RAX, Reg.Cycles);
             x.MovMem64(Reg.State, St.SmartLimit, RAX);
             x.Mov64(RAX, Reg.Vu, Vu.FlagCycle);
@@ -419,6 +453,7 @@ namespace PX86.PS2Emulator.VU.VU0
             int dispatch = x.Position;
             x.Mov64(RAX, Reg.State, St.SmartLimit);
             x.Cmp64RegReg(Reg.Cycles, RAX);
+            // RAX = SmartLimit from here to the event set below (nothing between writes it).
             int noBudget = x.JaeRel32Placeholder();
             x.CmpMem32Imm8(Reg.State, St.Running, 0);
             int notRunning = x.JzRel32Placeholder();
@@ -429,7 +464,10 @@ namespace PX86.PS2Emulator.VU.VU0
             // resumes -- after the gates, so a call which executes nothing keeps it.
             x.MovMem32Imm32(Reg.Vu, Vu.MBitBreak, 0);
             x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
-            EmitSmartSetEvent(x);
+            // EmitSmartSetEvent with SmartLimit already in RAX.
+            x.MovMem64(Reg.State, St.SmartEventLimit, RAX);
+            x.MovReg64Reg64(R10, RAX);
+            x.Sub64RegReg(R10, Reg.Cycles);
 
             // Where the last run left off, exactly -- the live gate of that pair.
             x.Mov64(RAX, Reg.State, St.SmartResume);

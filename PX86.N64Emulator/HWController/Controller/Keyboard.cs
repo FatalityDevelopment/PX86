@@ -7,21 +7,24 @@ namespace PX86.N64Emulator.HWController
     {
         private readonly Controller controller;
         private readonly bool[] pressed = new bool[256];
-        private readonly int[][] bindingKeys = new int[18][];
+        private readonly int[][] bindingKeys = new int[19][];
+        private int analogInputLevel = 100;
+        private int analogPartialLevel = 50;
 
         private static readonly string[] BindingNames =
         [
             "key_a", "key_b", "key_z", "key_start", "key_l", "key_r",
             "key_dpad_up", "key_dpad_down", "key_dpad_left", "key_dpad_right",
             "key_analog_up", "key_analog_down", "key_analog_left", "key_analog_right",
-            "key_c_up", "key_c_down", "key_c_left", "key_c_right"
+            "key_c_up", "key_c_down", "key_c_left", "key_c_right",
+            "key_analog_partial"
         ];
 
         private static readonly string[] DefaultKeys =
         [
             "K", "J", "Space", "Enter", "E", "U",
             "Up", "Down", "Left", "Right",
-            "W", "S", "A", "D", "Num5", "Num2", "Num1", "Num3"
+            "W", "S", "A", "D", "Num5", "Num2", "Num1", "Num3", "Shift"
         ];
 
         private static readonly ushort[] Buttons =
@@ -30,7 +33,7 @@ namespace PX86.N64Emulator.HWController
             Controller.L, Controller.R, Controller.Up, Controller.Down,
             Controller.Left, Controller.Right,
             0, 0, 0, 0,
-            Controller.CUp, Controller.CDown, Controller.CLeft, Controller.CRight
+            Controller.CUp, Controller.CDown, Controller.CLeft, Controller.CRight, 0
         ];
 
         public Keyboard(Controller controller)
@@ -62,6 +65,15 @@ namespace PX86.N64Emulator.HWController
 
                 bindingKeys[i] = valid ? resolved : Array.Empty<int>();
             }
+
+            analogInputLevel = ReadPercent("analog_input_level", 100);
+            analogPartialLevel = ReadPercent("analog_partial_level", 50);
+        }
+
+        private static int ReadPercent(string key, int defaultPercent)
+        {
+            string value = Settings.GetString(key, "Nintendo 64");
+            return int.TryParse(value, out int percent) ? Math.Clamp(percent, 0, 100) : defaultPercent;
         }
 
         public void KeyDown(int key, IntPtr lParam, bool control)
@@ -95,6 +107,7 @@ namespace PX86.N64Emulator.HWController
             ushort buttons = 0;
             int analogX = 0;
             int analogY = 0;
+            bool partialHeld = false;
             for (int i = 0; i < bindingKeys.Length; i++)
             {
                 int[] keys = bindingKeys[i];
@@ -114,17 +127,26 @@ namespace PX86.N64Emulator.HWController
 
                 if (!active)
                     continue;
+                if (i == 18)
+                {
+                    partialHeld = true;
+                    continue;
+                }
                 buttons |= Buttons[i];
                 switch (i)
                 {
-                    case 10: analogY += 80; break;
-                    case 11: analogY -= 80; break;
-                    case 12: analogX -= 80; break;
-                    case 13: analogX += 80; break;
+                    case 10: analogY++; break;
+                    case 11: analogY--; break;
+                    case 12: analogX--; break;
+                    case 13: analogX++; break;
                 }
             }
 
-            controller.SetState(buttons, (sbyte)analogX, (sbyte)analogY);
+            // The N64 stick's keyboard maximum is 80 units per axis.
+            // Holding the partial-input binding reduces deflection only while held;
+            // opposite directions cancel and releasing the modifier restores full input.
+            int strength = (80 * (partialHeld ? analogPartialLevel : analogInputLevel) + 50) / 100;
+            controller.SetState(buttons, (sbyte)(analogX * strength), (sbyte)(analogY * strength));
         }
 
         private static int NormalizeKey(int key)

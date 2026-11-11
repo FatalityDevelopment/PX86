@@ -40,7 +40,7 @@ namespace PX86.PS2Emulator.EE
 
         // Memory base reuse. When false EVERY load/store performs a full MapEntry
         // resolve: no cached MapEntry* slot, no range revalidation, no lineage seed.
-        // Restored after the SOCOM/memory-card bisect. Reuse remains runtime-validated
+        // Restored after the memory-card bisect. Reuse remains runtime-validated
         // and is invalidated whenever the architectural base GPR is modified.
         public static bool EnableMemoryBaseReuse = true;
 
@@ -291,6 +291,7 @@ namespace PX86.PS2Emulator.EE
         internal const int TlbMapEntryMem8Offset = 12;
         internal const int TlbMapEntryMem16Offset = 12;
         internal const int TlbMapEntryMem32Offset = 12;
+        internal const int TlbMapEntryICacheOffset = 20;
         internal const int TlbMapEntryMem64Offset = 12;
         internal static readonly int TlbMapEntrySize = sizeof(PX86.PS2Emulator.Memory.TLB.MapEntry);
 
@@ -1235,10 +1236,19 @@ namespace PX86.PS2Emulator.EE
         internal static readonly IntPtr NativeVu0CodeStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeVu0CodeStore;
         internal static readonly IntPtr NativeVu1CodeLoadPtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeVu1CodeLoad;
         internal static readonly IntPtr NativeVu1CodeStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeVu1CodeStore;
+        internal static readonly IntPtr NativeVu0DataLoadPtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeVu0DataLoad;
+        internal static readonly IntPtr NativeVu0DataStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeVu0DataStore;
+        internal static readonly IntPtr NativeCop1Vu0DataLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu0DataLoad32;
+        internal static readonly IntPtr NativeCop1Vu0DataStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu0DataStore32;
         internal static readonly IntPtr NativeCop1Vu0CodeLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu0CodeLoad32;
         internal static readonly IntPtr NativeCop1Vu0CodeStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu0CodeStore32;
         internal static readonly IntPtr NativeCop1Vu1CodeLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu1CodeLoad32;
         internal static readonly IntPtr NativeCop1Vu1CodeStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1Vu1CodeStore32;
+        // RAM_TYPE_VU0_DATA: `a` is the offset into VU0 data memory; the handlers level VU0.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeVu0DataLoad(Register128* g, uint a, int r, int bits) { return _ee.tlb.TLB_Read_EE(_ee, 0x11004000u + a, r, bits); }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeVu0DataStore(Register128* g, uint a, int r, int bits) { return _ee.tlb.TLB_Write_EE(_ee, 0x11004000u + a, r, bits); }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1Vu0DataLoad32(RegisterFloat* f, uint a, int r) { PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe(); f[r].u32 = PX86.PS2Emulator.Memory.RAM.VU0_DATA[(a >> 2) & (PX86.PS2Emulator.Memory.RAM.SIZE_VU0_DATA / 4 - 1)]; return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1Vu0DataStore32(RegisterFloat* f, uint a, int r) { PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe(); PX86.PS2Emulator.Memory.RAM.VU0_DATA[(a >> 2) & (PX86.PS2Emulator.Memory.RAM.SIZE_VU0_DATA / 4 - 1)] = f[r].u32; return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeVu0CodeLoad(Register128* g, uint a, int r, int bits) { return _ee.tlb.TLB_Read_EE(_ee, 0x11000000u + a, r, bits); }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeVu0CodeStore(Register128* g, uint a, int r, int bits) { return _ee.tlb.TLB_Write_EE(_ee, 0x11000000u + a, r, bits); }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeVu1CodeLoad(Register128* g, uint a, int r, int bits) { return _ee.tlb.TLB_Read_EE(_ee, 0x11008000u + a, r, bits); }
@@ -1508,6 +1518,7 @@ namespace PX86.PS2Emulator.EE
 
         private static bool EnsureDecoded(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index)
         {
+            WidenEeCodeBounds(index);
             if ((uint)index >= (uint)cache.Length || ee == null)
                 return false;
 
@@ -1787,11 +1798,13 @@ namespace PX86.PS2Emulator.EE
             if ((uint)start >= (uint)cache.Length || xcache == null || xcache.Length != cache.Length || retainedIndices == null || retainedIndices.Length == 0)
                 return;
 
+            WidenEeCodeBounds(start);
             for (int n = 0; n < retainedIndices.Length; n++)
             {
                 int i = retainedIndices[n];
                 if ((uint)i >= (uint)cache.Length)
                     continue;
+                WidenEeCodeBounds(i);
 
                 // cacheValid is the sole freshness authority. A cache-valid head remains a
                 // live head regardless of delegate nullness; an invalid entry is stale regardless

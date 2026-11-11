@@ -103,7 +103,7 @@ namespace PX86.PS2Emulator.EE
                 //   QMTC2 : vu0Sync(); optional .I wait; then write VF
                 //   CTC2  : vu0Sync(); optional .I wait; then write VI/control
                 //
-                // Do not move write transfers ahead of the sync. Ratchet uses a non-.I
+                // Do not move write transfers ahead of the sync. Code may issue a non-.I
                 // CTC2 to VI1 immediately before VCALLMS; publishing VI1 before SyncX86
                 // lets the running microprogram overwrite it again during the catch-up and
                 // leaves the following VCALLMS stuck in the VI1 polling loop.
@@ -458,8 +458,27 @@ namespace PX86.PS2Emulator.EE
                 return;
 
             bool interlock = (op.u32 & 1u) != 0u;
-            X86BlockEmitter.LoadVu0RunningPtr(x, X64Reg.R11);
-            x.TestMem8Imm8(X64Reg.R11, 0, 1);
+            // Running, Count and SmartGateRow are fields of VU0's one run-state block: one
+            // base for all three instead of an absolute address each.
+            int runningOff = (int)System.Runtime.InteropServices.Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.RuntimeState>(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.Running));
+            int gateRowOff = (int)System.Runtime.InteropServices.Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.RuntimeState>(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.SmartGateRow));
+            long vu0State = (long)NativeVu0Running - runningOff;
+            long countDelta = (long)NativeVu0Count - vu0State;
+            // Only when the three really are one block (as the JIT binds them, from the same
+            // VU0); otherwise each by its own address, as before.
+            bool sharedState = countDelta >= 0 && countDelta < sizeof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState) &&
+                _ee != null && _ee.VectorUnit0 != null && (long)_ee.VectorUnit0.runState == vu0State;
+            int countOff = (int)countDelta;
+            if (sharedState)
+            {
+                x.MovReg64Imm64(X64Reg.R11, vu0State);
+                x.TestMem8Imm8(X64Reg.R11, runningOff, 1);
+            }
+            else
+            {
+                X86BlockEmitter.LoadVu0RunningPtr(x, X64Reg.R11);
+                x.TestMem8Imm8(X64Reg.R11, 0, 1);
+            }
             int vu0Idle = x.JzRel32Placeholder();
 
             if (gate == MacroGateFinish)
@@ -487,7 +506,17 @@ namespace PX86.PS2Emulator.EE
             }
             else
             {
-                X86BlockEmitter.EmitOwedToVu(x, p, (long)NativeVu0Count);
+                // What VU0 owes: COUNT minus its clock (EmitOwedToVu, R11 already the base).
+                if (!sharedState)
+                    X86BlockEmitter.EmitOwedToVu(x, p, (long)NativeVu0Count);
+                else
+                {
+                    if (p.CompileMode == X86CompileMode.Chain)
+                        x.MovReg32Reg32(X64Reg.RAX, X86BlockEmitter.ChainCountReg);
+                    else
+                        x.Mov32(X64Reg.RAX, p.CPrBase, p.CprOffsetFromBase(X64RegPlan.CprOffset(9)));
+                    x.Sub32(X64Reg.RAX, X64Reg.R11, countOff);
+                }
                 x.Cmp32Imm(X64Reg.RAX, 0);
                 int noVu0SyncDebt = x.JleRel32Placeholder();
 
@@ -515,21 +544,47 @@ namespace PX86.PS2Emulator.EE
                         int id = (int)((word >> 11) & 31u);
                         transferRegister = id is > 0 and < 16 ? 32 + id : -1;
                     }
-                    if (transferRegister == 0)
-                        transferRegister = -1;
+                }
+                // A park holds while the EE leaves what the spin reads alone: the sync below
+                // cannot tell, because this write lands after it (and the sync parks VU0
+                // again on the value about to change).
+                int parkedWrite = -1;
+                if (Vu0RunsSmartV2 && NativeVu0Position != 0)
+                {
+                    uint word = op.u32;
+                    if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_QMTC2)
+                        parkedWrite = (int)((word >> 11) & 31u);
+                    else if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_LQC2)
+                        parkedWrite = (int)((word >> 16) & 31u);
+                    else if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_CTC2)
+                    {
+                        int id = (int)((word >> 11) & 31u);
+                        parkedWrite = id is > 0 and < 16 ? 32 + id : -1;
+                    }
                 }
                 int vu0Untouched = -1;
                 if (transferRegister >= 0)
                 {
-                    // RDX = TouchDistance row of VU0's next pair, R11 = its byte for the register.
+                    // R11 = the row: a parked spin's, or the TouchDistance row of VU0's next
+                    // pair ((Position >> 1) & mask) * 64, taken as (Position & mask << 1) << 5.
+                    // RDX = its byte for the register.
+                    if (sharedState)
+                        x.Mov64(X64Reg.R11, X64Reg.R11, gateRowOff);
+                    else
+                    {
+                        x.MovReg64Imm64(X64Reg.R11, (long)&_ee.VectorUnit0.runState->SmartGateRow);
+                        x.Mov64(X64Reg.R11, X64Reg.R11, 0);
+                    }
+                    x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+                    int vu0Parked = x.JnzRel32Placeholder();
                     x.MovReg64Imm64(X64Reg.R11, (long)NativeVu0Position);
                     x.Mov32(X64Reg.RDX, X64Reg.R11, 0);
-                    x.Shr32Imm(X64Reg.RDX, 1);
-                    x.And32Imm(X64Reg.RDX, PX86.PS2Emulator.VU.VU0.VU0_V2.PairIndexMask);
-                    x.Shl32Imm(X64Reg.RDX, 6);
-                    x.MovReg64Imm64(X64Reg.R11, (long)PX86.PS2Emulator.VU.VU0.VU0_V2.TouchDistance + transferRegister);
+                    x.And32Imm(X64Reg.RDX, PX86.PS2Emulator.VU.VU0.VU0_V2.PairIndexMask << 1);
+                    x.Shl32Imm(X64Reg.RDX, 5);
+                    x.MovReg64Imm64(X64Reg.R11, (long)PX86.PS2Emulator.VU.VU0.VU0_V2.TouchDistance);
                     x.Add64RegReg(X64Reg.R11, X64Reg.RDX);
-                    x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R11, 0);
+                    x.PatchRel32(vu0Parked, x.Position);
+                    x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R11, transferRegister);
                     x.Cmp32RegReg(X64Reg.RDX, X64Reg.RAX);
                     vu0Untouched = x.JgRel32Placeholder();
                 }
@@ -572,6 +627,19 @@ namespace PX86.PS2Emulator.EE
                     x.PatchRel32(vu0WaitSatisfied, x.Position);
 
                     x.PatchRel32(vu0IdleAfterSync, x.Position);
+                }
+
+                if (parkedWrite >= 0)
+                {
+                    x.MovReg64Imm64(X64Reg.R11, (long)&_ee.VectorUnit0.runState->SmartGateRow);
+                    x.Mov64(X64Reg.RDX, X64Reg.R11, 0);
+                    x.Test64RegReg(X64Reg.RDX, X64Reg.RDX);
+                    int notParked = x.JzRel32Placeholder();
+                    x.CmpMem8Imm8(X64Reg.RDX, parkedWrite, 0);
+                    int loopIgnoresIt = x.JnzRel32Placeholder();
+                    x.MovMem64Imm32(X64Reg.R11, 0, 0);
+                    x.PatchRel32(notParked, x.Position);
+                    x.PatchRel32(loopIgnoresIt, x.Position);
                 }
             }
 

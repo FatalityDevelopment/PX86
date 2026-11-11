@@ -457,7 +457,7 @@ namespace PX86.PS2Emulator.HWController
             // A VU0 window is only accessible while VU0 is stopped: the program runs to its
             // E-bit before the transfer reads or writes its memory, and the EE pays that
             // time. Levelling to EE time is not enough -- our EE gets more done per cycle
-            // than the real one, so the EE can kick the next fromSPR batch (Hitman 2:
+            // than the real one, so the EE can kick the next fromSPR batch (e.g. to
             // 0x11004A00 straight before VCALLMS) while the program that reads the
             // previous batch is still running, and the program's input is overwritten mid-run.
             // Each finish entry is one bounded slice that answers non-zero while the

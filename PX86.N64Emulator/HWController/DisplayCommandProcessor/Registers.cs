@@ -5,7 +5,8 @@ namespace PX86.N64Emulator.HWController
         public struct RegisterFile
         {
             public readonly uint[] u32;
-            public RegisterFile() { u32 = new uint[42]; }
+            // Pinned: compiled RSP MFC0 reads the DP registers directly.
+            public RegisterFile() { u32 = GC.AllocateArray<uint>(42, pinned: true); }
         }
 
         public readonly RegisterFile Registers;

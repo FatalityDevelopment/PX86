@@ -238,6 +238,8 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int VIRegNumber = Off(nameof(VU1.RuntimeState.VIRegNumber));
             internal static readonly int VIOldValue = Off(nameof(VU1.RuntimeState.VIOldValue));
             internal static readonly int CommittedMac = Off(nameof(VU1.RuntimeState.CommittedMac));
+            internal static readonly int StopCount = Off(nameof(VU1.RuntimeState.StopCount));
+            internal static readonly int StopCountValid = Off(nameof(VU1.RuntimeState.StopCountValid));
             internal static readonly int CommittedStatus = Off(nameof(VU1.RuntimeState.CommittedStatus));
             internal static readonly int CommittedClip = Off(nameof(VU1.RuntimeState.CommittedClip));
             internal static readonly int CommittedFlagReady = Off(nameof(VU1.RuntimeState.CommittedFlagReady));
@@ -257,6 +259,8 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int XgkickStreamed = Off(nameof(VU1.RuntimeState.XgkickStreamed));
             internal static readonly int XgkickTransferable = Off(nameof(VU1.RuntimeState.XgkickTransferable));
             internal static readonly int XgkickBoundary = Off(nameof(VU1.RuntimeState.XgkickBoundary));
+            internal static readonly int XgkickAdmissionOpen = Off(nameof(VU1.RuntimeState.XgkickAdmissionOpen));
+            internal static readonly int XgkickAdmissionAllowed = Off(nameof(VU1.RuntimeState.XgkickAdmissionAllowed));
             internal static readonly int SmartCache = Off(nameof(VU1.RuntimeState.SmartCache));
             internal static readonly int SmartResume = Off(nameof(VU1.RuntimeState.SmartResume));
             internal static readonly int SmartEventLimit = Off(nameof(VU1.RuntimeState.SmartEventLimit));

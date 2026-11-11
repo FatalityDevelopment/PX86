@@ -216,6 +216,7 @@ namespace PX86.PS2Emulator.VU.VU0
             internal static readonly int SmartViExpire = Off(nameof(VU0.RuntimeState.SmartViExpire));
             internal static readonly int SmartCacheMap = Off(nameof(VU0.RuntimeState.SmartCacheMap));
             internal static readonly int SmartCarryOn = Off(nameof(VU0.RuntimeState.SmartCarryOn));
+            internal static readonly int SmartGateRow = Off(nameof(VU0.RuntimeState.SmartGateRow));
             private static int Off(string field) => (int)Marshal.OffsetOf<VU0.RuntimeState>(field);
         }
     }

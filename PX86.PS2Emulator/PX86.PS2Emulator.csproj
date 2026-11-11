@@ -13,6 +13,8 @@
     <InternalsVisibleTo Include="GifPath1Diff" />
     <InternalsVisibleTo Include="Vif1WalkDiff" />
     <InternalsVisibleTo Include="Vu1V2Diff" />
+    <InternalsVisibleTo Include="EeBlockDump" />
+    <InternalsVisibleTo Include="EeMacroDiff" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../PX86/PX86.csproj" />

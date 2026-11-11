@@ -654,6 +654,13 @@ namespace PX86.PS2Emulator.VU.VU1
             // kernels, so weight every pair in their loop body heavily. Nested loops stack
             // naturally but are capped to keep the score stable.
             int[] pairHotWeight = ReuseSmartScratch(ref arrayScratch.Ints, 0, PairCount);
+            // How many loops hold each pair, uncapped: the weight saturates at 128 under a
+            // few nested loops, and a pair one loop deeper must still count as hotter.
+            int[] loopDepth = new int[PairCount];
+            // The loop head each loop's back edge (its branch's delay pair) returns to, or -1.
+            int[] backEdgeHead = new int[PairCount];
+            for (int i = 0; i < PairCount; i++)
+                backEdgeHead[i] = -1;
             for (int i = 0; i < PairCount; i++)
                 pairHotWeight[i] = inProgram[i] ? 1 : 0;
             for (int b = 0; b < PairCount; b++)
@@ -662,13 +669,33 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (!inProgram[b] || !isBranch[b] || t < 0 || t > b || !inProgram[t])
                     continue;
 
+                // A backward branch from past a loop's back edge into that loop's middle is a
+                // rejoin, not a loop: out-of-line code (a side case the loop branched out to)
+                // coming back. Loops nest or stand apart; a range that starts inside another
+                // loop and ends beyond it covers that loop's tail and everything after it, and
+                // weighting it made the rarely run side path as hot as the loop it returns to.
+                bool rejoin = false;
+                for (int a = 0; a < PairCount && !rejoin; a++)
+                {
+                    int ta = staticTarget[a];
+                    rejoin = a != b && inProgram[a] && isBranch[a] && ta >= 0 && ta <= a &&
+                        ta < t && t < a && a < b;
+                }
+                if (rejoin)
+                    continue;
+
                 // The delay pair belongs to the loop iteration too. 32x is intentionally
                 // aggressive: these loops are where VU1 spends almost all of its runtime,
                 // and cache selection has zero guest-visible semantics.
                 int end = b + 1 < PairCount && inProgram[b + 1] ? b + 1 : b;
                 for (int i = t; i <= end; i++)
                     if (inProgram[i])
+                    {
                         pairHotWeight[i] = System.Math.Min(128, pairHotWeight[i] + 31);
+                        loopDepth[i]++;
+                    }
+                if (end > b)
+                    backEdgeHead[end] = t;
             }
 
             // A BAL subroutine runs once per call: a routine called from more than one site
@@ -878,15 +905,15 @@ namespace PX86.PS2Emulator.VU.VU1
             int[] landHead = ReuseSmartScratch(ref arrayScratch.Ints, 5, PairCount);       // delay pairs whose branch lands here (linked)
             int[] landNext = ReuseSmartScratch(ref arrayScratch.Ints, 6, PairCount);
             // Q/P prediction, for speed only: the cycles still left on Q and P as each pair
-            // issues, along the same hottest way in. A Q/P interlock pair the model sees
-            // waiting 3 cycles or more is compiled to leave a DRAINED FMAC pipe (fDrain):
-            // a run-time wait of 3+ cycles retires every stage, so the drained pipe is then
-            // exactly the run-time one and the fast copy carries on; a shorter wait goes
-            // live as any wait did before. Every fast stall after the pair follows from the
-            // pipe it leaves, so a wrong prediction only costs the live stretch.
+            // issues, along the same hottest way in. A Q/P interlock pair is compiled to
+            // leave the FMAC pipe aged by the wait the model sees there (fWait, 0..3; 3 means
+            // 3 or more, which retires every stage). The fast copy carries on when the
+            // run-time wait gives exactly that pipe and goes live otherwise, as any wait did
+            // before. Every fast stall after the pair follows from the pipe it leaves, so a
+            // wrong prediction only costs the live stretch.
             int[] qIn = ReuseSmartScratch(ref arrayScratch.Ints, 40, PairCount), pIn = ReuseSmartScratch(ref arrayScratch.Ints, 41, PairCount);
             int[] qOut = ReuseSmartScratch(ref arrayScratch.Ints, 42, PairCount), pOut = ReuseSmartScratch(ref arrayScratch.Ints, 43, PairCount);
-            bool[] fDrain = ReuseSmartScratch(ref arrayScratch.Bools, 40, PairCount);
+            int[] fWait = ReuseSmartScratch(ref arrayScratch.Ints, 45, PairCount);
             for (int i = 0; i < PairCount; i++) { landHead[i] = -1; landNext[i] = -1; }
             for (int b = 0; b < PairCount; b++)
             {
@@ -913,9 +940,18 @@ namespace PX86.PS2Emulator.VU.VU1
                         !(j > 1 && inProgram[j - 2] && ((isBranch[j - 2] && isUnconditional[j - 2]) || d[j - 2].E_BIT)))
                         best = j - 1;
                     for (int k = landHead[j]; k >= 0; k = landNext[k])
-                        if (fHas[k] && (best < 0 || pairHotWeight[k] > pairHotWeight[best] ||
-                                        (pairHotWeight[k] == pairHotWeight[best] && k > best)))
+                    {
+                        // A loop's own back edge decides its head (the loop's steady state);
+                        // then the deeper way in, the hotter, the later.
+                        bool kBack = backEdgeHead[k] == j, bestBack = best >= 0 && backEdgeHead[best] == j;
+                        if (fHas[k] && (best < 0 || (kBack && !bestBack) ||
+                                        (kBack == bestBack &&
+                                         (loopDepth[k] > loopDepth[best] ||
+                                          (loopDepth[k] == loopDepth[best] &&
+                                           (pairHotWeight[k] > pairHotWeight[best] ||
+                                            (pairHotWeight[k] == pairHotWeight[best] && k > best)))))))
                             best = k;
+                    }
                     uint a0 = best >= 0 ? fOut0[best] : 0u;
                     uint a1 = best >= 0 ? fOut1[best] : 0u;
                     uint a2 = best >= 0 ? fOut2[best] : 0u;
@@ -955,7 +991,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     bool pLock = jop >= 0 && (LowerWritesP(jop) || jop == L.ASM_LOWER_WAITP);
                     int qr = Math.Max(0, qa - s), pr = Math.Max(0, pa - s);
                     int wait = qLock ? qr : pLock ? pr : 0;
-                    bool drain = SmartV2PredictDrain && (qLock || pLock) && wait >= 3;
+                    int aged = SmartV2PredictDrain ? Math.Min(wait, 3) : 0;
                     qr = qLock ? 0 : Math.Max(0, qr - wait);
                     pr = pLock ? 0 : Math.Max(0, pr - wait);
                     if (jop >= 0 && LowerWritesQ(jop))
@@ -970,13 +1006,15 @@ namespace PX86.PS2Emulator.VU.VU1
                         };
                     qIn[j] = qa; pIn[j] = pa;
                     qOut[j] = Math.Max(0, qr - 1); pOut[j] = Math.Max(0, pr - 1);
-                    fDrain[j] = drain;
+                    fWait[j] = aged;
 
                     fIn0[j] = a0; fIn1[j] = a1; fIn2[j] = a2;
+                    if (Diagnostics.SmartV2FastBest != null) Diagnostics.SmartV2FastBest[j] = best; // DIAG
                     fMid0[j] = m0; fMid1[j] = m1; fMid2[j] = m2;
-                    // A Q/P wait is taken as zero here (one that waited goes live), or, for a
-                    // pair predicted to wait 3+ cycles, as long enough to drain every stage.
-                    fOut0[j] = producerWord[j]; fOut1[j] = drain ? 0u : m0; fOut2[j] = drain ? 0u : m1;
+                    // The pipe after the predicted wait; another wait goes live.
+                    uint w0 = m0, w1 = m1;
+                    for (int c = 0; c < aged; c++) { w1 = w0; w0 = 0; }
+                    fOut0[j] = producerWord[j]; fOut1[j] = w0; fOut2[j] = w1;
                     fStall[j] = s;
                     fHas[j] = true;
                     fChanged = true;
@@ -985,6 +1023,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     break;
             }
 
+            if (Diagnostics.SmartV2FastPipes != null) for (int i = 0; i < PairCount; i++) { if (inProgram[i]) { Diagnostics.SmartV2FastPipes[i * 3] = fIn0[i]; Diagnostics.SmartV2FastPipes[i * 3 + 1] = fIn1[i]; Diagnostics.SmartV2FastPipes[i * 3 + 2] = fIn2[i]; } } // DIAG
             // ---- compile-time flag reads -------------------------------------------
             // A CLIP or MAC read sees the newest producer whose result is at least four
             // cycles old. Walking back from the reader through straight-line code -- no pair
@@ -1399,7 +1438,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 for (int i = 0; i < PairCount; i++)
                 {
                     blockOf[i] = -1;
-                    if (!inProgram[i] || QpInterlock(i))
+                    if (!SmartV2BudgetBlocks || !inProgram[i] || QpInterlock(i))
                     {
                         open = -1;
                         continue;
@@ -1458,7 +1497,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // really waited. Both continue in the live copy (livePostWait: past the wait).
             int[] stallLivePatch = ReuseSmartScratch(ref arrayScratch.Ints, 18, PairCount);
             int[] waitedPatch = ReuseSmartScratch(ref arrayScratch.Ints, 19, PairCount);
-            // A drained-pipe pair whose pipes were idle (no wait at all): it goes live too.
+            // A pair compiled for a wait whose pipes were idle (no wait at all): it goes live too.
             int[] waitedIdlePatch = ReuseSmartScratch(ref arrayScratch.Ints, 44, PairCount);
             int[] livePostWait = ReuseSmartScratch(ref arrayScratch.Ints, 20, PairCount);
             List<int> jumpPos = collections.JumpPos;     // rel32 to a pair's code, resolved at the end
@@ -1651,8 +1690,8 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.Mov64(RAX, Reg.State, St.SmartEventLimit);
                     x.Sub64RegReg(RAX, R10);
                     x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
-                    bool drainedFast = !live && fDrain[i];
-                    if (drainedFast)
+                    bool predictedWait = !live && fWait[i] != 0;
+                    if (predictedWait)
                         x.Xor32RegReg(RAX, RAX);          // waited 0 cycles: the live stub below
                     int pipesIdleDone = x.JmpRel32Placeholder();
                     x.PatchRel32(pipesBusy, x.Position);
@@ -1678,13 +1717,14 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.Sub64RegReg(R10, RAX);
                         livePostWait[i] = x.Position;
                     }
-                    else if (drainedFast)
+                    else if (predictedWait)
                     {
-                        // Compiled for a drained pipe: a wait of 3+ cycles retired every
-                        // stage, so this copy carries on, charged the wait. A shorter one
-                        // (or none, from the idle path) goes live.
-                        x.Cmp64Imm(RAX, 3);
-                        waitedPatch[i] = x.JbRel32Placeholder();
+                        // Compiled for the pipe this wait leaves: exactly fWait cycles, or for
+                        // 3, any wait of 3+ (every stage retired). This copy carries on,
+                        // charged the wait. Any other wait (or none, from the idle path) goes
+                        // live.
+                        x.Cmp64Imm(RAX, fWait[i]);
+                        waitedPatch[i] = fWait[i] == 3 ? x.JbRel32Placeholder() : x.JnzRel32Placeholder();
                         x.Sub64RegReg(R10, RAX);
                     }
                     else
@@ -1693,7 +1733,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.Test64RegReg(RAX, RAX);
                         waitedPatch[i] = x.JnzRel32Placeholder();
                     }
-                    if (drainedFast)
+                    if (predictedWait)
                         waitedIdlePatch[i] = pipesIdleDone;
                     else
                         x.PatchRel32(pipesIdleDone, x.Position);
@@ -2634,6 +2674,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int i = jrLo; i <= jrHi; i++) x.Code.AddI64(0);
 
             IntPtr image = SmartV2Arena.Take(x.Position);
+            if (Diagnostics.SmartV2FastPipes != null) { Diagnostics.SmartV2LastImage = image; Diagnostics.SmartV2LastLength = x.Position; Diagnostics.SmartV2LastCodePos = (int[])codePos.Clone(); Diagnostics.SmartV2LastPairs = PairCount; Diagnostics.SmartV2LastColdPos = (int[])coldPos.Clone(); } // DIAG
             x.Code.CopyTo(image);
             {
                 long jrTable = (long)(image + jrTableOffset);

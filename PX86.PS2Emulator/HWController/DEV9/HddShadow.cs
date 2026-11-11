@@ -109,7 +109,7 @@ namespace PX86.PS2Emulator.HWController
             }
             else
             {
-                // A raw HDLoader partition can be multiple GiB. Index sequentially
+                // A raw game partition can be multiple GiB. Index sequentially
                 // without retaining its sector payloads in host RAM.
                 byte[] chunk = new byte[RecordSize * 8192];
                 stream.Position = HeaderSize;

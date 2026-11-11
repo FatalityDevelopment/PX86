@@ -17,12 +17,15 @@ namespace PX86.PS2Emulator.VU.VU1
         public EE.EE Cpu;
 
         internal const int XgkickCyclesPerQword = 2;
-        internal const int XgkickPublishBatchQwords = 16;
+        // A packet goes to the GIF at its end, at the data-memory wrap, or every this many
+        // qwords, whichever comes first -- while nothing else is queued at the GIF (see
+        // the drain's admission). With other paths queued the 16-qword FIFO holds as before.
+        internal const int XgkickPublishBatchQwords = 128;
 
         // Batch ordinary transfer events. Native memory stores also drain elapsed
         // credit before overwriting DMEM, capturing eligible bytes into staging even
         // when the publication batch is not yet full.
-        internal const int XgkickDrainCreditThreshold = XgkickPublishBatchQwords * XgkickCyclesPerQword;
+        internal const int XgkickDrainCreditThreshold = 16 * XgkickCyclesPerQword;
         // Data must leave mutable DataMem the moment a qword becomes credit-eligible
         // (else the still-running microprogram can overwrite it before it's ever
         // published -- see TransferXgkick), but calling GIF's own publish/drain
@@ -194,8 +197,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     int transferable = runState->XgkickTransferable;
                     runState->XgkickTransferable = -1;
-                    Diagnostics.XgkickForcedPublishes++; // DIAG
-                    Diagnostics.XgkickForcedQwords += xgkickStagingQwords; // DIAG
+                    Diagnostics.Emu.XgkickForcedPublishes++; // DIAG
+                    Diagnostics.Emu.XgkickForcedQwords += xgkickStagingQwords; // DIAG
                     ((delegate* unmanaged[Cdecl]<int, ulong*, void>)gif.PublishPath1X86)(xgkickStagingQwords, (ulong*)runState->XgkickStagingBase);
                     runState->XgkickTransferable = transferable;
                 }
@@ -273,8 +276,8 @@ namespace PX86.PS2Emulator.VU.VU1
                             // Through the emitted publish, as the staged flush above.
                             int chunk = runState->XgkickTransferable;
                             runState->XgkickTransferable = -1;
-                            Diagnostics.XgkickForcedPublishes++; // DIAG
-                            Diagnostics.XgkickForcedQwords += transferable; // DIAG
+                            Diagnostics.Emu.XgkickForcedPublishes++; // DIAG
+                            Diagnostics.Emu.XgkickForcedQwords += transferable; // DIAG
                             ((delegate* unmanaged[Cdecl]<int, ulong*, void>)gif.PublishPath1X86)(transferable, (ulong*)(dataBase + ((nint)xgkickQwordAddress << 4)));
                             runState->XgkickTransferable = chunk;
                         }

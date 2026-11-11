@@ -2080,6 +2080,18 @@ namespace PX86.PS2Emulator.EE
             ModRmDisp32((byte)(xmm & 7), baseReg, disp);
         }
 
+        // PREFETCHW [base + disp]: the line into this core's cache for writing. A hint: no
+        // architectural effect and no fault. Windows 10/11 x64 requires it of the CPU.
+        public void PrefetchW(X64Reg baseReg, int disp)
+        {
+            if (High(baseReg)) U8(0x41);
+            U8(0x0F); U8(0x0D);
+            ModRmDisp32(1, baseReg, disp);
+        }
+
+        // PSHUFB xmm, [base + disp] (SSSE3).
+        public void PshufbMem(byte xmm, X64Reg baseReg, int disp) => XmmMem38Op(0x00, xmm, baseReg, disp);
+
         // 66 [REX] 0F 38 op /r with a memory operand (SSE4.1 integer forms).
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private void XmmMem38Op(byte opcode, byte xmm, X64Reg baseReg, int disp)
@@ -2150,6 +2162,13 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        // SHUFPS dst, src, imm: lanes 0-1 from dst, 2-3 from src (a pure bit move).
+        public void Shufps(byte dstXmm, byte srcXmm, byte imm)
+        {
+            XmmRegOp(0x00, 0xC6, dstXmm, srcXmm);
+            U8(imm);
+        }
+
         public void Pshufd(byte dstXmm, byte srcXmm, byte imm)
         {
             U8(0x66);

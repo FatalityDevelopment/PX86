@@ -5,7 +5,8 @@ namespace PX86.N64Emulator.HWController
     public sealed unsafe partial class PI
     {
         private readonly Bus bus;
-        public readonly uint[] Registers = new uint[13];
+        // Pinned: compiled VR4300 loads read these words directly (HardwareRegisterWord).
+        public readonly uint[] Registers = GC.AllocateArray<uint>(13, pinned: true);
         private uint remaining;
         private bool toCartridge;
         private long dmaCycles;

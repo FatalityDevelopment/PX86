@@ -6,7 +6,8 @@ namespace PX86.N64Emulator.HWController
         public const int Current = 4, Burst = 5, VSync = 6, HSync = 7, Leap = 8;
         public const int HVideo = 9, VVideo = 10, VBurst = 11, XScale = 12, YScale = 13;
 
-        public readonly uint[] Registers = new uint[14];
+        // Pinned: compiled VR4300 loads read these words directly (HardwareRegisterWord).
+        public readonly uint[] Registers = GC.AllocateArray<uint>(14, pinned: true);
         private readonly MI mi;
         private long scanlinePhase;
         public ulong Frames;

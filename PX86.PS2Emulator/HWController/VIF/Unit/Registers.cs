@@ -267,8 +267,8 @@ namespace PX86.PS2Emulator.HWController
                 // Reverse FIFO (FDR): FQC is the GS image download still waiting in the FIFO,
                 // min(16, remaining) -- it empties as DMA1 (DIR=0) drains the image, and
                 // reads 0 once the image is fully read. Taking the larger of this and the
-                // count latched when FDR was set kept FQC at 16 after the drain; GUN spins
-                // at its post-download "STAT & 0x1F000003 == 0" wait forever.
+                // count latched when FDR was set kept FQC at 16 after the drain; the EE spins
+                // at a post-download "STAT & 0x1F000003 == 0" wait forever.
                 if (id == 1 && fifoDirectionRead)
                 {
                     uint downloadQwords = PX86.PS2Emulator.GS.PS2Vulkan.instance?.PendingImageDownloadQwords() ?? 0u;

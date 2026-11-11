@@ -465,20 +465,14 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitSeedResolvedICacheBase(X64Emitter x, int baseReg)
         {
-            // The code cache of this backing, for the stores through this lineage. Chosen
-            // here, once per lineage, from the EE's code-cached RAMs by backing identity
-            // (mem32); the first is the default, every further one replaces it on a match.
-            // Only ramType 0 stores ever read the slot. R10 (MapEntry*) is spent by now.
+            // The code cache of this backing, for the stores through this lineage, once per
+            // lineage: the MapEntry carries it (BindCodeCachedRams filled every entry with
+            // the code cache of its backing, main RAM's where no other one matches -- the
+            // same choice the backing comparison made here). R10 is still the MapEntry*.
+            // Only ramType 0 stores ever read the slot.
             if (CodeCachedRamCount == 0)
                 BindCodeCachedRams(_ee);
-            x.MovReg64Imm64(X64Reg.RAX, CodeCachedRamICache[0]);
-            for (int i = 1; i < CodeCachedRamCount; i++)
-            {
-                x.MovReg64Imm64(X64Reg.R10, CodeCachedRamBacking[i]);
-                x.Cmp64RegReg(X64Reg.R11, X64Reg.R10);
-                x.MovReg64Imm64(X64Reg.R10, CodeCachedRamICache[i]);
-                x.Cmove64RegReg(X64Reg.RAX, X64Reg.R10);
-            }
+            x.Mov64(X64Reg.RAX, X64Reg.R10, TlbMapEntryICacheOffset);
             x.MovMem64(X86BlockEmitter.FrameBase,
                 X86BlockEmitter.LocalResolvedICacheBaseRsp + ((baseReg & 31) * X86BlockEmitter.LocalResolvedICacheStride),
                 X64Reg.RAX);
@@ -499,6 +493,22 @@ namespace PX86.PS2Emulator.EE
             CodeCachedRamICache[CodeCachedRamCount++] = (long)ee.ICacheRAMPtr;
             CodeCachedRamBacking[CodeCachedRamCount] = (long)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM, 0);
             CodeCachedRamICache[CodeCachedRamCount++] = (long)ee.ICacheExpansionPtr;
+
+            // Each page's code cache into its MapEntry, chosen exactly as the store's own
+            // backing comparison chose it: the first code-cached RAM by default, a further
+            // one when it is that page's backing.
+            PX86.PS2Emulator.Memory.TLB.MapEntry[] table = ee.tlb?.table;
+            if (table != null)
+            {
+                for (int page = 0; page < table.Length; page++)
+                {
+                    long icache = CodeCachedRamICache[0];
+                    for (int i = 1; i < CodeCachedRamCount; i++)
+                        if ((long)table[page].mem32 == CodeCachedRamBacking[i])
+                            icache = CodeCachedRamICache[i];
+                    table[page].icache = (byte*)icache;
+                }
+            }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -858,7 +868,13 @@ namespace PX86.PS2Emulator.EE
                 new SpecialMemoryTarget(32, NativeVu1CodeStorePtr), new SpecialMemoryTarget(64, NativeVu1CodeStorePtr),
                 new SpecialMemoryTarget(128, NativeVu1CodeStorePtr), new SpecialMemoryTarget(-32, NativeVu1CodeStorePtr),
                 new SpecialMemoryTarget(-33, NativeVu1CodeStorePtr), new SpecialMemoryTarget(-64, NativeVu1CodeStorePtr),
-                new SpecialMemoryTarget(-65, NativeVu1CodeStorePtr))
+                new SpecialMemoryTarget(-65, NativeVu1CodeStorePtr)),
+            new SpecialMemoryRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA,
+                new SpecialMemoryTarget(8, NativeVu0DataStorePtr), new SpecialMemoryTarget(16, NativeVu0DataStorePtr),
+                new SpecialMemoryTarget(32, NativeVu0DataStorePtr), new SpecialMemoryTarget(64, NativeVu0DataStorePtr),
+                new SpecialMemoryTarget(128, NativeVu0DataStorePtr), new SpecialMemoryTarget(-32, NativeVu0DataStorePtr),
+                new SpecialMemoryTarget(-33, NativeVu0DataStorePtr), new SpecialMemoryTarget(-64, NativeVu0DataStorePtr),
+                new SpecialMemoryTarget(-65, NativeVu0DataStorePtr))
         };
 
         private static readonly SpecialMemoryRegion[] LoadSpecialMemoryRegions =
@@ -905,7 +921,14 @@ namespace PX86.PS2Emulator.EE
                 new SpecialMemoryTarget(32, NativeVu1CodeLoadPtr), new SpecialMemoryTarget(33, NativeVu1CodeLoadPtr),
                 new SpecialMemoryTarget(-32, NativeVu1CodeLoadPtr), new SpecialMemoryTarget(-33, NativeVu1CodeLoadPtr),
                 new SpecialMemoryTarget(64, NativeVu1CodeLoadPtr), new SpecialMemoryTarget(-64, NativeVu1CodeLoadPtr),
-                new SpecialMemoryTarget(-65, NativeVu1CodeLoadPtr), new SpecialMemoryTarget(128, NativeVu1CodeLoadPtr))
+                new SpecialMemoryTarget(-65, NativeVu1CodeLoadPtr), new SpecialMemoryTarget(128, NativeVu1CodeLoadPtr)),
+            new SpecialMemoryRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA,
+                new SpecialMemoryTarget(8, NativeVu0DataLoadPtr), new SpecialMemoryTarget(9, NativeVu0DataLoadPtr),
+                new SpecialMemoryTarget(16, NativeVu0DataLoadPtr), new SpecialMemoryTarget(17, NativeVu0DataLoadPtr),
+                new SpecialMemoryTarget(32, NativeVu0DataLoadPtr), new SpecialMemoryTarget(33, NativeVu0DataLoadPtr),
+                new SpecialMemoryTarget(-32, NativeVu0DataLoadPtr), new SpecialMemoryTarget(-33, NativeVu0DataLoadPtr),
+                new SpecialMemoryTarget(64, NativeVu0DataLoadPtr), new SpecialMemoryTarget(-64, NativeVu0DataLoadPtr),
+                new SpecialMemoryTarget(-65, NativeVu0DataLoadPtr), new SpecialMemoryTarget(128, NativeVu0DataLoadPtr))
         };
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1062,7 +1085,8 @@ namespace PX86.PS2Emulator.EE
             // consume width.
             if (region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_HLE ||
                 region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_CODE ||
-                region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU1_CODE)
+                region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU1_CODE ||
+                region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA)
                 x.MovReg64Imm32(X64Reg.R9, bits);
 
             x.MovReg64Imm64(X64Reg.RAX, pointer);
@@ -1175,6 +1199,8 @@ namespace PX86.PS2Emulator.EE
             int vu0Code = x.JeRel32Placeholder();
             x.Cmp32Imm(X64Reg.R11, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU1_CODE);
             int vu1Code = x.JeRel32Placeholder();
+            x.Cmp32Imm(X64Reg.R11, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA);
+            int vu0Data = x.JeRel32Placeholder();
             x.MovEaxImm32(EXC_BusError_Data);
             x.Ret();
 
@@ -1192,6 +1218,8 @@ namespace PX86.PS2Emulator.EE
             EmitDirectHardwareTarget(x, p, (store ? NativeCop1Vu0CodeStore32Ptr : NativeCop1Vu0CodeLoad32Ptr).ToInt64());
             x.PatchRel32(vu1Code, x.Position);
             EmitDirectHardwareTarget(x, p, (store ? NativeCop1Vu1CodeStore32Ptr : NativeCop1Vu1CodeLoad32Ptr).ToInt64());
+            x.PatchRel32(vu0Data, x.Position);
+            EmitDirectHardwareTarget(x, p, (store ? NativeCop1Vu0DataStore32Ptr : NativeCop1Vu0DataLoad32Ptr).ToInt64());
         }
 
         private const int MemoryBitsTableBias = 65;

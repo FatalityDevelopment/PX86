@@ -316,6 +316,16 @@ namespace PX86.PS2Emulator.HWController
             Off<SPU2VoiceRegs>(nameof(SPU2VoiceRegs.VOLXR), 0x0E);
         }
 
+        // Offline tools only: the block decoder alone, called as the module calls it
+        // (RCX ram, EDX address, R8 the voice state).
+        internal static nint BuildStandaloneDecodeBlock(short[] gauss)
+        {
+            InitializeNativeTables(gauss);
+            X64Emitter x = new X64Emitter();
+            EmitDecodeBlock(x, (long)_f0Native, (long)_f1Native);
+            return (nint)JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
+        }
+
         private static void InitializeNativeTables(short[] gauss)
         {
             if (_nativeTablesReady)
@@ -630,16 +640,17 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Reg64(RDX, RDI);
             x.Add64Imm(RDX, 14);                             // one past the last
 
+            var saturations = new System.Collections.Generic.List<(int Jump, int Back)>(2);
             int loopTop = x.Position;
             x.Movzx32FromMem8(R14, RDI, 0);
 
             x.MovReg32Reg32(RAX, R14);
             x.And32Imm(RAX, 0x0F);
-            EmitDecodeNibble(x);
+            EmitDecodeNibble(x, saturations);
 
             x.MovReg32Reg32(RAX, R14);
             x.Shr32Imm(RAX, 4);
-            EmitDecodeNibble(x);
+            EmitDecodeNibble(x, saturations);
 
             x.Add64Imm(RDI, 1);
             x.Cmp64RegReg(RDI, RDX);
@@ -655,34 +666,52 @@ namespace PX86.PS2Emulator.HWController
             x.Pop(RSI);
             x.Pop(RBX);
             x.Ret();
+
+            // A sample past 16 bits: the clamp, then back into the loop. Out of the loop body
+            // so the common sample's chain to the next one carries no clamp at all.
+            foreach (var (jump, back) in saturations)
+            {
+                x.PatchRel32(jump, x.Position);
+                EmitClamp16(x, R13, R12);
+                x.PatchRel32(x.JmpRel32Placeholder(), back);
+            }
         }
 
         // EAX = nibble in, one decoded sample out. Advances R9 by one short.
-        private static void EmitDecodeNibble(X64Emitter x)
+        //
+        // sample = clamp16(s + ((hist1*f0 + hist2*f1) >> 6)) with s the scaled nibble. s is
+        // whole, so s << 6 is a multiple of 64 and joins the sum before the shift without
+        // changing the result: (hist1*f0 + (hist2*f1 + (s << 6))) >> 6. Everything but
+        // hist1*f0 is known a sample early, so one sample hands the next only
+        // imul -> add -> sar; the clamp is a test that does not feed the next sample unless
+        // it saturates (taken out of line).
+        private static void EmitDecodeNibble(X64Emitter x, System.Collections.Generic.List<(int Jump, int Back)> saturations)
         {
-            // Filter term first, so the scaled nibble never has to be spilled.
-            x.MovReg32Reg32(R13, RBX);
-            x.Imul32RegReg(R13, R10);                        // hist1 * f0
+            // s = (short)((nibble << 12) & 0xF000) >> shift, then << 6
+            x.Shl32Imm(RAX, 28);
+            x.Sar32Imm(RAX, 16);                             // the nibble as a signed 16-bit high nibble
+            x.Sar32Cl(RAX);
+            x.Shl32Imm(RAX, 6);
             x.MovReg32Reg32(R12, RSI);
             x.Imul32RegReg(R12, R11);                        // hist2 * f1
+            x.Add32RegReg(R12, RAX);
+
+            x.MovReg32Reg32(R13, RBX);
+            x.Imul32RegReg(R13, R10);                        // hist1 * f0
             x.Add32RegReg(R13, R12);
             x.Sar32Imm(R13, 6);
 
-            // sample = (short)((nibble << 12) & 0xF000) >> shift
-            x.Shl32Imm(RAX, 12);
-            x.And32Imm(RAX, unchecked((int)0xF000));
-            x.Shl32Imm(RAX, 16);                             // sign-extend the 16-bit value
-            x.Sar32Imm(RAX, 16);
-            x.Sar32Cl(RAX);
-
-            x.Add32RegReg(RAX, R13);
-            EmitClamp16(x, RAX, R12);
+            x.Lea64(RAX, R13, 0x8000);
+            x.Cmp32Imm(RAX, 0xFFFF);
+            int saturated = x.JaRel32Placeholder();
+            int back = x.Position;
+            saturations.Add((saturated, back));
 
             // hist2 = hist1; hist1 = sample
             x.MovReg32Reg32(RSI, RBX);
-            x.MovReg32Reg32(RBX, RAX);
+            x.MovReg32Reg32(RBX, R13);
 
-            x.MovMem16FromReg16(R9, 0, RAX);
+            x.MovMem16FromReg16(R9, 0, R13);
             x.Add64Imm(R9, 2);
         }
 

@@ -25,7 +25,7 @@ namespace PX86.N64Emulator.Memory
         internal readonly MapEntry[] table = new MapEntry[1 << 20];
         private readonly MapEntry[] physicalTable = new MapEntry[1 << 17];
         private readonly Dictionary<ulong, MapEntry> extendedTable = new();
-        private readonly List<int> mappedPages = new();
+        private readonly HashSet<int> mappedPages = new();
         // Native, so the recompiler's emitted code reads and writes the same byte.
         internal readonly byte* Mode = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(1);
         public uint Generation = 1;

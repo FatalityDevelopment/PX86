@@ -13,6 +13,36 @@ namespace PX86.PS2Emulator.EE
         // that is still a block head is invalidated. Leaf; volatile registers only.
         private static readonly X64Emitter _invalidateRangeEmitter = new X64Emitter();
 
+        // Lowest and highest word index ever given a decoded instruction or a block owner, in
+        // either EE cache. They only widen: a word inside may hold nothing, a word outside
+        // never held anything.
+        internal static readonly int* EeCodeBounds = NewEeCodeBounds();
+
+        private static int* NewEeCodeBounds()
+        {
+            int* bounds = (int*)System.Runtime.InteropServices.NativeMemory.Alloc(8);
+            bounds[0] = int.MaxValue;
+            bounds[1] = -1;
+            return bounds;
+        }
+
+        // Per 4 KB page (1024 words) of either EE cache: set once a word in it is given a
+        // decoded instruction or a block owner, never cleared. A DMA range invalidation
+        // skips every page never set -- DMA buffers -- without touching its 80-byte entries.
+        // Only DMA reads it; EE stores do not.
+        private const int EeCodePageShift = 10;
+        private const int EeCodePageCount = (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE / 4) >> EeCodePageShift;
+        internal static readonly byte* EeCodePages =
+            (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)EeCodePageCount);
+
+        private static void WidenEeCodeBounds(int index)
+        {
+            if (index < EeCodeBounds[0]) EeCodeBounds[0] = index;
+            if (index > EeCodeBounds[1]) EeCodeBounds[1] = index;
+            if ((uint)index < (uint)(EeCodePageCount << EeCodePageShift))
+                EeCodePages[index >> EeCodePageShift] = 1;
+        }
+
         internal static System.ReadOnlySpan<byte> EmitNativeInvalidateRange()
         {
             X64Emitter x = _invalidateRangeEmitter;
@@ -23,10 +53,53 @@ namespace PX86.PS2Emulator.EE
             x.Cmp32Imm(X64Reg.R8, 0);
             int doneEmpty = x.JleRel32Placeholder();
 
+            // Nothing was ever decoded in this range of words: no entry in it can be valid
+            // or own anything, and a DMA buffer costs no walk of 80-byte entries.
+            x.MovReg64Imm64(X64Reg.R9, (long)EeCodeBounds);
+            x.Cmp32(X64Reg.RDX, X64Reg.R9, 4);
+            int aboveCode = x.JgRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
+            x.Add32RegReg(X64Reg.RAX, X64Reg.R8);
+            x.Sub32Imm(X64Reg.RAX, 1);
+            x.Cmp32(X64Reg.RAX, X64Reg.R9, 0);
+            int belowCode = x.JlRel32Placeholder();
+
+            // EBX = the word index walked (RBX preserved around the walk).
+            x.Push(X64Reg.RBX);
+            x.MovReg32Reg32(X64Reg.RBX, X64Reg.RDX);
             x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
             x.Movsxd32To64(X64Reg.RAX, X64Reg.RAX);
             x.Imul64RegImm32(X64Reg.RAX, size);
             x.Add64RegReg(X64Reg.RAX, X64Reg.R10);
+
+            // At each page: a page that never held code is passed over whole.
+            int pageCheck = x.Position;
+            x.MovReg32Reg32(X64Reg.R9, X64Reg.RBX);
+            x.Shr32Imm(X64Reg.R9, EeCodePageShift);
+            x.Cmp32Imm(X64Reg.R9, EeCodePageCount);
+            int pageOutside = x.JaeRel32Placeholder();
+            x.MovReg64Imm64(X64Reg.R11, (long)EeCodePages);
+            x.Add64RegReg(X64Reg.R11, X64Reg.R9);
+            x.CmpMem8Imm8(X64Reg.R11, 0, 0);
+            int pageHasCode = x.JnzRel32Placeholder();
+            // R11D = words left in this page, at most the words left to do.
+            x.MovReg32Reg32(X64Reg.R9, X64Reg.RBX);
+            x.And32Imm(X64Reg.R9, (1 << EeCodePageShift) - 1);
+            x.MovReg32Imm32(X64Reg.R11, 1 << EeCodePageShift);
+            x.Sub32RegReg(X64Reg.R11, X64Reg.R9);
+            x.Cmp32RegReg(X64Reg.R11, X64Reg.R8);
+            int pageFits = x.JleRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.R11, X64Reg.R8);
+            x.PatchRel32(pageFits, x.Position);
+            x.Add32RegReg(X64Reg.RBX, X64Reg.R11);
+            x.Sub32RegReg(X64Reg.R8, X64Reg.R11);
+            x.Imul64RegImm32(X64Reg.R11, size);
+            x.Add64RegReg(X64Reg.RAX, X64Reg.R11);
+            x.Cmp32Imm(X64Reg.R8, 0);
+            x.PatchRel32(x.JgRel32Placeholder(), pageCheck);
+            int skippedToEnd = x.JmpRel32Placeholder();
+            x.PatchRel32(pageOutside, x.Position);
+            x.PatchRel32(pageHasCode, x.Position);
 
             int wordLoop = x.Position;
             x.Movzx32FromMem8(X64Reg.R9, X64Reg.RAX, ICacheCacheValidOffset);
@@ -65,11 +138,19 @@ namespace PX86.PS2Emulator.EE
             x.PatchRel32(nextWordIdle, x.Position);
             x.PatchRel32(nextWordNoOwners, x.Position);
             x.Add64Imm(X64Reg.RAX, size);
+            x.Add32Imm(X64Reg.RBX, 1);
             x.Sub32Imm(X64Reg.R8, 1);
-            int wordBack = x.JnzRel32Placeholder();
-            x.PatchRel32(wordBack, wordLoop);
+            int wordsDone = x.JzRel32Placeholder();
+            x.Test32Imm(X64Reg.RBX, (1 << EeCodePageShift) - 1);
+            x.PatchRel32(x.JzRel32Placeholder(), pageCheck);
+            x.PatchRel32(x.JmpRel32Placeholder(), wordLoop);
+            x.PatchRel32(wordsDone, x.Position);
+            x.PatchRel32(skippedToEnd, x.Position);
+            x.Pop(X64Reg.RBX);
 
             x.PatchRel32(doneEmpty, x.Position);
+            x.PatchRel32(aboveCode, x.Position);
+            x.PatchRel32(belowCode, x.Position);
             x.Ret();
             return x.Code.AsSpan();
         }

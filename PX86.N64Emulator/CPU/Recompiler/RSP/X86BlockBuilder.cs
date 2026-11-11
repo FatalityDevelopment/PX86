@@ -40,15 +40,27 @@ namespace PX86.N64Emulator
             {
                 if (pendingNops == 0)
                     return;
-                if (pendingNops == 1)
+                if (pendingNops == 1 && !(p.StageTracking && p.StageS0Known))
                 {
                     x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
                     x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
                 }
                 else
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, 0);
+                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, pendingNops == 1 ? unchecked((int)p.StageS0) : 0);
                 x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
                 x.Add64Imm(p.Count, pendingNops);
+                if (pendingNops == 1)
+                {
+                    p.StageS1Known = p.StageTracking && p.StageS0Known;
+                    p.StageS1 = p.StageS0;
+                }
+                else
+                {
+                    p.StageS1Known = p.StageTracking;
+                    p.StageS1 = 0;
+                }
+                p.StageS0Known = p.StageTracking;
+                p.StageS0 = 0;
                 pendingNops = 0;
             }
 
@@ -253,6 +265,10 @@ namespace PX86.N64Emulator
                 p.HotAluGpr = 0;
                 p.AllowHotAluReuse = true;
                 p.DeferDirectLoadCount = false;
+                // Pipeline masks are folded only along straight-line emission; every
+                // merge point (where constants are cleared) forgets them.
+                p.StageTracking = true;
+                p.ForgetStage();
 
                 // Choose vector sources that NO instruction in this compiled block
                 // can write. Every selected source is read from architectural state
@@ -338,7 +354,7 @@ namespace PX86.N64Emulator
                         (pos > 0 && indices[pos - 1] + 1 != index);
                     if (constMergePoint)
                     {
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                     }
 
@@ -355,6 +371,7 @@ namespace PX86.N64Emulator
 
                     if (shape.IsInlineBranch(index) || shape.IsElidedAlwaysTakenBranch(index))
                     {
+                        p.StageTracking = false;
                         if (!retained.Contains(index + 1) ||
                             !EmitControlPair(x, p, set, cache, shape, retained, consumedDelays,
                                              patches, startIndex, pos, index, ref op))
@@ -368,13 +385,14 @@ namespace PX86.N64Emulator
                         // in emission order. It still executes here as a delay slot.
                         if (pos + 1 < indices.Length && indices[pos + 1] == index + 1)
                             pos++;
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
 
                     if (IsRegisterJump(ref op) && shape.IsRegisterJumpDelayExit(index + 1))
                     {
+                        p.StageTracking = false;
                         if (!retained.Contains(index + 1) ||
                             !EmitRegisterJumpPair(x, p, set, cache, pos, index, ref op))
                         {
@@ -385,13 +403,14 @@ namespace PX86.N64Emulator
                         result.NativeOpCount += 2;
                         if (pos + 1 < indices.Length && indices[pos + 1] == index + 1)
                             pos++;
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
 
                     if (shape.IsInlineReturnDelay(index))
                     {
+                        p.StageTracking = false;
                         if (!EmitInlineReturnDelay(x, p, set, cache, shape, retained,
                                                    consumedDelays, patches, startIndex, pos, index))
                         {
@@ -400,7 +419,7 @@ namespace PX86.N64Emulator
                         }
 
                         result.NativeOpCount++;
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
@@ -435,7 +454,7 @@ namespace PX86.N64Emulator
 
                     if (terminalInstruction)
                     {
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
@@ -446,7 +465,7 @@ namespace PX86.N64Emulator
                     {
                         FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitNormalBlockExitBlock(x, p, index, 0);
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
@@ -461,7 +480,7 @@ namespace PX86.N64Emulator
                     {
                         FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitVerticalBlockExitBlock(x, p, index, 0);
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                         continue;
                     }
@@ -479,7 +498,7 @@ namespace PX86.N64Emulator
                     {
                         FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitNormalBlockExitBlock(x, p, index, 0);
-                        p.ClearAllConstGpr();
+                        p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
                     }
                 }

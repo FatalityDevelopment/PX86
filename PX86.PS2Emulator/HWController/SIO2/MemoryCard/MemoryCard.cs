@@ -54,7 +54,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
         // sees "no PS2 card" and cannot find its save. Our PS2-formatted card must
         // therefore refuse PS1 commands (0xFF / no ack) so mcman moves on to PS2
         // auth. Verified: with this on, mcman runs F3/F7/F0 auth, reads the
-        // superblock/FAT/root dir, and SOCOM II finds its BASCUS-97275SOCOMII save.
+        // superblock/FAT/root dir, and the game finds its save directory.
         // (Set false only for a future, genuinely PS1-formatted card.)
         private bool ps2CardIgnoresPs1 = true;
 

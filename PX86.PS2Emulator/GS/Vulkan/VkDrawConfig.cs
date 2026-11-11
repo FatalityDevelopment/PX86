@@ -60,6 +60,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Misc raster state.
         public uint ScanMask;           // SCANMSK: 2=skip even lines, 3=skip odd
+        public bool InterlacedFieldMode; // SMODE2.INT/FFMD: interlaced field display
         public bool DitherEnabled;      // DTHE (Phase 4 dither matrix)
         public ulong Dimx;
         public bool Aa1Enabled;          // PRIM.AA1 coverage alpha
@@ -114,7 +115,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             hash = MixSignature(hash, unchecked((uint)ScissorY0));
             hash = MixSignature(hash, unchecked((uint)ScissorX1));
             hash = MixSignature(hash, unchecked((uint)ScissorY1));
-            hash = MixSignature(hash, ScanMask); hash = MixSignature(hash, DitherEnabled);
+            hash = MixSignature(hash, ScanMask); hash = MixSignature(hash, InterlacedFieldMode);
+            hash = MixSignature(hash, DitherEnabled);
             hash = MixSignature(hash, Aa1Enabled);
             hash = MixSignature(hash, PrimClass);
             hash = MixSignature(hash, TextureEnabled);
@@ -188,7 +190,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 || Gouraud != o.Gouraud || FogEnabled != o.FogEnabled
                 || ScissorX0 != o.ScissorX0 || ScissorY0 != o.ScissorY0
                 || ScissorX1 != o.ScissorX1 || ScissorY1 != o.ScissorY1
-                || ScanMask != o.ScanMask || DitherEnabled != o.DitherEnabled
+                || ScanMask != o.ScanMask || InterlacedFieldMode != o.InterlacedFieldMode
+                || DitherEnabled != o.DitherEnabled
                 || Aa1Enabled != o.Aa1Enabled
                 || PrimClass != o.PrimClass
                 || TextureEnabled != o.TextureEnabled)

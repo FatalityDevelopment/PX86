@@ -42,7 +42,7 @@ namespace PX86.PS2Emulator.HWController
 
         // Frame: eight pushes, then 32 bytes of shadow space, the fifth-argument slot at
         // +0x20, and the spills (RBP-based) above it.
-        private const int FrameBytes = 232;
+        private const int FrameBytes = 248;
         private const int SpillVectors = 48;      // UNPACK vector count
         private const int SpillWordIndex = 52;    // destination word in VU data memory
         private const int SpillSourceBytes = 56;  // source bytes per vector
@@ -78,6 +78,7 @@ namespace PX86.PS2Emulator.HWController
         private const int SpillSaveR15 = 216;
         private const int SpillOpenUnpack = 224;  // entered with the UNPACK already open (ParseOpenUnpack)
         private const int SpillRetryHeld = 228;   // entered with a held VU-synchronised command (RetryHeld)
+        private const int SpillPlain = 232;       // generic UNPACK: every lane code 0 and MODE 0 (plain stores)
 
         // How an owned UNPACK is written.
         private const int UnpackDirect = 0;       // 1:1 direct kernel, or the V4-32 copy (16 source bytes)
@@ -991,6 +992,18 @@ namespace PX86.PS2Emulator.HWController
             for (int row = 0; row < 4; row++)
                 x.MovMem32Imm32(RBP, SpillCodes + row * 4, 0);
             x.PatchRel32(codesDone, x.Position);
+            // Plain: no lane of any row masked (code 0 everywhere) and MODE 0 -- every lane
+            // is written as its value, decided here once rather than per lane per vector.
+            x.Mov32(RAX, RBP, SpillCodes);
+            x.Or32(RAX, RBP, SpillCodes + 4);
+            x.Or32(RAX, RBP, SpillCodes + 8);
+            x.Or32(RAX, RBP, SpillCodes + 12);
+            x.Or32(RAX, RBP, SpillMode);
+            x.MovReg32Imm32(RCX, 0);
+            x.MovReg32Imm32(RDX, 1);
+            x.Cmp32Imm(RAX, 0);
+            x.Cmove32RegReg(RCX, RDX);
+            x.MovMem32(RBP, SpillPlain, RCX);
 
             x.MovMem32(RBP, SpillSaveR12, R12);
             x.MovMem32(RBP, SpillSaveR13, R13);
@@ -1050,6 +1063,11 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Reg64(RAX, R10);
                 x.Add64RegReg(RAX, R9);
                 int readComps = vn == 2 ? 4 : comps;                      // V3 peeks a fourth
+                // The whole vector (with V3's peeked fourth) inside the payload, as nearly
+                // every vector is: read straight. Only the payload's last vectors test each
+                // component against its end.
+                void EmitComponents(bool bounded)
+                {
                 for (int k = 0; k < readComps; k++)
                 {
                     x.Xor32RegReg(RDX, RDX);
@@ -1088,10 +1106,14 @@ namespace PX86.PS2Emulator.HWController
                             zeroNarrowW.Add(x.JnzRel32Placeholder());
                         }
                         x.Xor32RegReg(RDX, RDX);
-                        x.MovReg32Reg32(RCX, R9);
-                        x.Add32Imm(RCX, 4 * cb);
-                        x.Cmp32RegReg(RCX, R8);
-                        int pastNarrowW = x.JaRel32Placeholder();
+                        int pastNarrowW = -1;
+                        if (bounded)
+                        {
+                            x.MovReg32Reg32(RCX, R9);
+                            x.Add32Imm(RCX, 4 * cb);
+                            x.Cmp32RegReg(RCX, R8);
+                            pastNarrowW = x.JaRel32Placeholder();
+                        }
                         if (cb == 2 && zx) x.Movzx32FromMem16(RDX, RAX, 6);
                         else if (cb == 2) x.Movsx32FromMem16(RDX, RAX, 6);
                         else if (zx) x.Movzx32FromMem8(RDX, RAX, 3);
@@ -1099,7 +1121,7 @@ namespace PX86.PS2Emulator.HWController
                         int narrowWDone = x.JmpRel32Placeholder();
                         foreach (int j in zeroNarrowW) x.PatchRel32(j, x.Position);
                         x.Xor32RegReg(RDX, RDX);
-                        x.PatchRel32(pastNarrowW, x.Position);
+                        if (bounded) x.PatchRel32(pastNarrowW, x.Position);
                         x.PatchRel32(narrowWDone, x.Position);
                         x.MovMem32(RBP, SpillLanes + 12, RDX);
                         continue;
@@ -1112,28 +1134,46 @@ namespace PX86.PS2Emulator.HWController
                         x.Xor32(RCX, RBX, Off(nameof(VifRuntimeState.UnpackStartAligned)));
                         x.And32Imm(RCX, 1);
                         int zeroW = x.JnzRel32Placeholder();
-                        x.MovReg32Reg32(RCX, R9);
-                        x.Add32Imm(RCX, 16);
-                        x.Cmp32RegReg(RCX, R8);
-                        int pastW = x.JaRel32Placeholder();
+                        int pastW = -1;
+                        if (bounded)
+                        {
+                            x.MovReg32Reg32(RCX, R9);
+                            x.Add32Imm(RCX, 16);
+                            x.Cmp32RegReg(RCX, R8);
+                            pastW = x.JaRel32Placeholder();
+                        }
                         x.Mov32(RDX, RAX, 12);
                         x.PatchRel32(zeroW, x.Position);
-                        x.PatchRel32(pastW, x.Position);
+                        if (bounded) x.PatchRel32(pastW, x.Position);
                         x.MovMem32(RBP, SpillLanes + 12, RDX);
                         continue;
                     }
-                    x.MovReg32Reg32(RCX, R9);
-                    x.Add32Imm(RCX, (k + 1) * cb);
-                    x.Cmp32RegReg(RCX, R8);
-                    int past = x.JaRel32Placeholder();
+                    int past = -1;
+                    if (bounded)
+                    {
+                        x.MovReg32Reg32(RCX, R9);
+                        x.Add32Imm(RCX, (k + 1) * cb);
+                        x.Cmp32RegReg(RCX, R8);
+                        past = x.JaRel32Placeholder();
+                    }
                     if (cb == 4) x.Mov32(RDX, RAX, k * 4);
                     else if (cb == 2 && (zx || v45)) x.Movzx32FromMem16(RDX, RAX, k * 2);
                     else if (cb == 2) x.Movsx32FromMem16(RDX, RAX, k * 2);
                     else if (zx) x.Movzx32FromMem8(RDX, RAX, k);
                     else { x.Movsx64FromMem8(RDX, RAX, k); x.MovReg32Reg32(RDX, RDX); }
-                    x.PatchRel32(past, x.Position);
+                    if (bounded) x.PatchRel32(past, x.Position);
                     x.MovMem32(RBP, SpillLanes + k * 4, RDX);
                 }
+                }
+                x.MovReg32Reg32(RCX, R9);
+                x.Add32Imm(RCX, readComps * cb);
+                x.Cmp32RegReg(RCX, R8);
+                int vectorAtEnd = x.JaRel32Placeholder();
+                EmitComponents(false);
+                int componentsRead = x.JmpRel32Placeholder();
+                x.PatchRel32(vectorAtEnd, x.Position);
+                EmitComponents(true);
+                x.PatchRel32(componentsRead, x.Position);
                 if (v45)
                 {
                     // 5/5/5/1: x = R << 3, y = G << 3, z = B << 3, w = A << 7.
@@ -1195,52 +1235,78 @@ namespace PX86.PS2Emulator.HWController
                 x.MovMem32(RBP, SpillMaskRow, RDX);
                 x.Mov32BaseIndexScale4Disp32(R8, RBP, RDX, SpillCodes);
 
+                // Plain stores: the four values as they are.
+                x.CmpMem32Imm8(RBP, SpillPlain, 0);
+                int laneChain = x.JeRel32Placeholder();
                 for (int lane = 0; lane < 4; lane++)
                 {
                     x.Mov32(RAX, RBP, SpillLanes + lane * 4);
-                    var toStore = new System.Collections.Generic.List<int>();
-                    x.MovReg32Reg32(RDX, R8);
-                    if (lane != 0) x.Shr32Imm(RDX, (byte)(lane * 8));
-                    x.And32Imm(RDX, 0xFF);
-                    int valueLane = x.JeRel32Placeholder();               // code 0: the value
-                    x.Cmp32Imm(RDX, 3);
-                    int skipLane = x.JeRel32Placeholder();                // code 3: not written
-                    x.Cmp32Imm(RDX, 1);
-                    int colLane = x.JnzRel32Placeholder();
-                    x.Mov32(RAX, RBX, St.Row + lane * 4);                 // code 1: ROW
-                    toStore.Add(x.JmpRel32Placeholder());
-                    x.PatchRel32(colLane, x.Position);
-                    x.Mov32(RDX, RBP, SpillMaskRow);                      // code 2: COL[row]
-                    x.Mov32BaseIndexScale4Disp32(RAX, RBX, RDX, St.Col);
-                    toStore.Add(x.JmpRel32Placeholder());
-
-                    x.PatchRel32(valueLane, x.Position);
-                    if (!v45)
-                    {
-                        x.Mov32(RDX, RBP, SpillMode);
-                        x.Cmp32Imm(RDX, 0);
-                        toStore.Add(x.JeRel32Placeholder());
-                        x.Cmp32Imm(RDX, 3);
-                        int notM3 = x.JnzRel32Placeholder();
-                        x.MovMem32(RBX, St.Row + lane * 4, RAX);          // MODE 3: ROW = value
-                        toStore.Add(x.JmpRel32Placeholder());
-                        x.PatchRel32(notM3, x.Position);
-                        x.Cmp32Imm(RDX, 1);
-                        int mode1 = x.JeRel32Placeholder();
-                        x.Mov32(RDX, RBX, St.Row + lane * 4);             // MODE 2: ROW += value
-                        x.Add32RegReg(RAX, RDX);
-                        x.MovMem32(RBX, St.Row + lane * 4, RAX);
-                        toStore.Add(x.JmpRel32Placeholder());
-                        x.PatchRel32(mode1, x.Position);
-                        x.Mov32(RDX, RBX, St.Row + lane * 4);             // MODE 1: value + ROW
-                        x.Add32RegReg(RAX, RDX);
-                    }
-
-                    foreach (int t in toStore)
-                        x.PatchRel32(t, x.Position);
                     x.MovMem32BaseIndexScale4Disp32(R14, RCX, lane * 4, RAX);
-                    x.PatchRel32(skipLane, x.Position);
                 }
+                int lanesStored = x.JmpRel32Placeholder();
+                x.PatchRel32(laneChain, x.Position);
+
+                // The lanes under the mask, one copy per MODE (constant for the UNPACK): the
+                // MODE is chosen once per vector, not tested per lane. V4-5-5-5-1 ignores it.
+                var modeEntries = new int[4];
+                var modesDone = new System.Collections.Generic.List<int>();
+                if (!v45)
+                {
+                    // As the per-lane chain had it: 0, 1, 3, and anything else is MODE 2.
+                    x.Mov32(RDX, RBP, SpillMode);
+                    x.Cmp32Imm(RDX, 0); modeEntries[0] = x.JeRel32Placeholder();
+                    x.Cmp32Imm(RDX, 1); modeEntries[1] = x.JeRel32Placeholder();
+                    x.Cmp32Imm(RDX, 3); modeEntries[3] = x.JeRel32Placeholder();
+                    modeEntries[2] = x.JmpRel32Placeholder();
+                }
+                for (int m = 0; m < (v45 ? 1 : 4); m++)
+                {
+                    if (!v45) x.PatchRel32(modeEntries[m], x.Position);
+                    for (int lane = 0; lane < 4; lane++)
+                    {
+                        x.Mov32(RAX, RBP, SpillLanes + lane * 4);
+                        var toStore = new System.Collections.Generic.List<int>();
+                        x.MovReg32Reg32(RDX, R8);
+                        if (lane != 0) x.Shr32Imm(RDX, (byte)(lane * 8));
+                        x.And32Imm(RDX, 0xFF);
+                        int valueLane = x.JeRel32Placeholder();               // code 0: the value
+                        x.Cmp32Imm(RDX, 3);
+                        int skipLane = x.JeRel32Placeholder();                // code 3: not written
+                        x.Cmp32Imm(RDX, 1);
+                        int colLane = x.JnzRel32Placeholder();
+                        x.Mov32(RAX, RBX, St.Row + lane * 4);                 // code 1: ROW
+                        toStore.Add(x.JmpRel32Placeholder());
+                        x.PatchRel32(colLane, x.Position);
+                        x.Mov32(RDX, RBP, SpillMaskRow);                      // code 2: COL[row]
+                        x.Mov32BaseIndexScale4Disp32(RAX, RBX, RDX, St.Col);
+                        toStore.Add(x.JmpRel32Placeholder());
+
+                        x.PatchRel32(valueLane, x.Position);
+                        if (m == 3)
+                            x.MovMem32(RBX, St.Row + lane * 4, RAX);          // MODE 3: ROW = value
+                        else if (m == 2)
+                        {
+                            x.Mov32(RDX, RBX, St.Row + lane * 4);             // MODE 2: ROW += value
+                            x.Add32RegReg(RAX, RDX);
+                            x.MovMem32(RBX, St.Row + lane * 4, RAX);
+                        }
+                        else if (m == 1)
+                        {
+                            x.Mov32(RDX, RBX, St.Row + lane * 4);             // MODE 1: value + ROW
+                            x.Add32RegReg(RAX, RDX);
+                        }
+
+                        foreach (int t in toStore)
+                            x.PatchRel32(t, x.Position);
+                        x.MovMem32BaseIndexScale4Disp32(R14, RCX, lane * 4, RAX);
+                        x.PatchRel32(skipLane, x.Position);
+                    }
+                    modesDone.Add(x.JmpRel32Placeholder());
+                }
+                foreach (int d in modesDone)
+                    x.PatchRel32(d, x.Position);
+
+                x.PatchRel32(lanesStored, x.Position);
 
                 // Next destination and write cycle; skip mode steps past CL - WL.
                 x.Add32Imm(R15, 1);

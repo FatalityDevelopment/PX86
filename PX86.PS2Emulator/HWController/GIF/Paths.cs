@@ -1,5 +1,6 @@
-using PX86;
+﻿using PX86;
 using PX86.PS2Emulator.Memory;
+using PX86.PS2Emulator.GS;
 using PX86.PS2Emulator.HWController.X86;
 using System;
 using System.Buffers;
@@ -1227,7 +1228,7 @@ namespace PX86.PS2Emulator.HWController
             if (onVuThread || inlineDrainInProgress || stopped || signalSchedulerYieldPending || presentMark >= 0 ||
                 path1Queue.Count != 0 || (activePath != 0 && activePath != 1))
             {
-                Diagnostics.XgkickStagedQueued++; // DIAG
+                Diagnostics.Emu.XgkickStagedQueued++; // DIAG
                 ulong enqueueSeq = ReserveEnqueueSequence(qwordCount);
                 path1Queue.EnqueueBulkFromPointer((uint*)staged, qwordCount, ref enqueueSeq);
                 path1Queued = true;
@@ -1520,6 +1521,9 @@ namespace PX86.PS2Emulator.HWController
 
             if ((value & 0x1u) != 0)
             {
+                // The packet FIFO is reset, not GS VRAM. Rebind GPU state at the
+                // next ordered draw boundary so cached views follow the new stream.
+                PS2Vulkan.instance?.NotifyGifReset();
                 Reset();
                 return;
             }

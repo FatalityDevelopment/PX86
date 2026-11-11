@@ -100,7 +100,7 @@ namespace PX86.PS2Emulator.Memory
 
             // VU0
             MapRegion(0x11000000u, RAM.SIZE_VU0_CODE, RAM.VU0_CODE, RAM_TYPE_VU0_CODE);
-            MapRegion(0x11004000u, RAM.SIZE_VU0_DATA, RAM.VU0_DATA, RAM_TYPE_UNCACHED);
+            MapRegion(0x11004000u, RAM.SIZE_VU0_DATA, RAM.VU0_DATA, RAM_TYPE_VU0_DATA);
 
             // VU1
             MapRegion(0x11008000u, RAM.SIZE_VU1_CODE, RAM.VU1_CODE, RAM_TYPE_VU1_CODE);

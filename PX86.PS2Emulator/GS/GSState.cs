@@ -89,7 +89,7 @@ namespace PX86.PS2Emulator.GS
             public uint Height => 1u << (int)Math.Min(TH, 10u);
             // TBW 0 is a legal buffer width, not "no texture": the GS addresses page
             // (y / pageH) * TBW + x / pageW, so a texture inside one page row samples
-            // exactly as with TBW 1 (Hitman 2's 32x32 CT32 button icons use TBW 0).
+            // exactly as with TBW 1 (e.g. a 32x32 CT32 texture uploaded with TBW 0).
             public bool Enabled => Width != 0 && Height != 0;
         }
 
@@ -226,7 +226,8 @@ namespace PX86.PS2Emulator.GS
                     SCAY0 = 0,
                     SCAY1 = 4095,
                     FBW = 0,
-                    PSM = GSPsm.PSMCT32
+                    PSM = GSPsm.PSMCT32,
+                    ZPSM = GSPsm.PSMZ32
                 };
                 Display[i] = new DisplayCircuit { Width = 640, Height = 480, PSM = GSPsm.PSMCT32 };
             }
@@ -263,7 +264,6 @@ namespace PX86.PS2Emulator.GS
             c.FBW = fbw * 64u;
             c.PSM = psm;
             c.FBMSK = fbmsk;
-            c.ZPSM = CoupleZbufPsmToFrame(c.PSM, c.ZPSM);
         }
 
         public void SetZbuf(int ctx, ulong value)
@@ -271,15 +271,10 @@ namespace PX86.PS2Emulator.GS
             ref FrameContext c = ref Context[ctx];
             c.ZBUF = value;
             c.ZBP = (uint)(value & 0x1FFUL);
-            c.ZPSM = CoupleZbufPsmToFrame(c.PSM, (uint)((value >> 24) & 0x3FUL));
+            // ZBUF.PSM is independent of FRAME.PSM. Its encoded four bits select
+            // the Z-buffer storage mode; the full GS PSMZ value includes 0x30.
+            c.ZPSM = ((uint)(value >> 24) & 0x0Fu) | 0x30u;
             c.ZMSK = ((value >> 32) & 1UL) != 0;
-        }
-
-        private static uint CoupleZbufPsmToFrame(uint framePsm, uint zbufPsm)
-        {
-            return (framePsm & 0x30u) == 0x30u
-                ? (zbufPsm & ~0x30u)
-                : (zbufPsm | 0x30u);
         }
 
         public void SetXYOffset(int ctx, ulong value)
@@ -443,8 +438,10 @@ namespace PX86.PS2Emulator.GS
             uint dh = (uint)((value >> 44) & 0x7FFUL);
             uint width = dw + 1;
             uint height = dh + 1;
-            if (magh != 0) width = (uint)Math.Max(1, (int)((dw + 1) / (magh + 1)));
-            if (magv != 0) height = (uint)Math.Max(1, (int)((dh + 1) / (magv + 1)));
+            // DISPLAY.DW/DH are inclusive raster extents. A partial final
+            // magnified texel remains visible rather than truncating a source row.
+            if (magh != 0) width = (dw + 1 + magh) / (magh + 1);
+            if (magv != 0) height = (dh + 1 + magv) / (magv + 1);
             d.Width = width == 0 ? 640 : (int)Math.Min(width, 2048u);
             d.Height = height == 0 ? 480 : (int)Math.Min(height, 2048u);
             Display[circuit] = d;
@@ -852,7 +849,7 @@ namespace PX86.PS2Emulator.GS
                 c.PSM = ReadUInt32(stateData, ref offset);
                 c.FBMSK = ReadUInt32(stateData, ref offset);
                 c.ZBP = ReadUInt32(stateData, ref offset);
-                c.ZPSM = ReadUInt32(stateData, ref offset);
+                c.ZPSM = (ReadUInt32(stateData, ref offset) & 0x0Fu) | 0x30u;
 
                 c.ZMSK = stateData[offset++] != 0;
 

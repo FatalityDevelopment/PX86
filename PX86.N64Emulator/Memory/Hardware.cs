@@ -31,16 +31,22 @@ namespace PX86.N64Emulator.Memory
                 value = address == 0x05000508 ? 0xffffffff : (address & 0xffff) * 0x10001;
                 return 0;
             }
+            Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)
             {
+                // RSP-visible registers: the RSP is brought up to the CPU first (RcpSync).
+                // An SP_SEMAPHORE read also acquires it, so that read is exact.
                 case 0x04040000:
                 case 0x04080000:
+                    RcpSync.Access(address == 0x0404001c);
                     value = sp.Read(address);
                     return 0;
                 case 0x04100000:
+                    RcpSync.Access(false);
                     value = dpc.Read(address);
                     return 0;
                 case 0x04300000:
+                    RcpSync.Access(false);
                     value = mi.Read(address);
                     return 0;
                 case 0x04600000:
@@ -81,16 +87,20 @@ namespace PX86.N64Emulator.Memory
             // No 64DD attached: its registers take no writes.
             if (address >= 0x05000000 && address < 0x08000000)
                 return 0;
+            Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)
             {
                 case 0x04040000:
                 case 0x04080000:
+                    RcpSync.Access(true);
                     sp.Write(address, value);
                     return 0;
                 case 0x04100000:
+                    RcpSync.Access(true);
                     dpc.Write(address, value);
                     return 0;
                 case 0x04300000:
+                    RcpSync.Access(true);
                     mi.Write(address, value);
                     return 0;
                 case 0x04600000:

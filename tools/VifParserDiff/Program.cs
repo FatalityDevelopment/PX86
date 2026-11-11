@@ -112,7 +112,7 @@ unsafe class Program
             var run = (delegate* unmanaged<uint*, int, int, int, byte*, int>)(IntPtr)parser;
             var orng = new Random(7);
             newKinds = args.Contains("kinds");
-        tekken = args.Contains("tekken");
+        fillCycles = args.Contains("fill");
             geometryOnly = args.Contains("geometry");
             long total = 0, taken = 0;
             byte[] fresh = new byte[0x18000];
@@ -337,7 +337,7 @@ unsafe class Program
 
     static bool geometryOnly;
     static bool newKinds;
-    static bool tekken;
+    static bool fillCycles;
     static bool noVuSync;   // VIF0: no VU-synchronised commands (VU0 is not in the fixture)
     static uint cycle;
     static uint mode;
@@ -352,7 +352,7 @@ unsafe class Program
         {
             int pick = rng.Next(100);
             uint ibit = rng.Next(100) < 6 ? 0x80000000u : 0u;
-            if (tekken)
+            if (fillCycles)
             {
                 ibit = 0;
                 if (pick < 10) { cycle = rng.Next(2) == 0 ? 0x0401u : 0x0204u; w.Add(0x01000000u | cycle); continue; }

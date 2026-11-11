@@ -705,6 +705,28 @@ namespace PX86.PS2Emulator.EE
                     x.PorXmm(xmm, 4);
                 }
 
+                // An arithmetic operand or result. A chain block runs under MXCSR 0xFFC0 (DAZ +
+                // FTZ): the FPU reads a denormal operand as the zero of its sign -- which is what
+                // the full clamp flushes it to, and AlignAddends sees exponent 0 either way -- and
+                // never produces a denormal or a NaN from clamped operands. What is left of the
+                // clamp is exponent 255 to +/-max by sign: PMINSD 0x7F7FFFFF caps the positive
+                // patterns, PMINUD 0xFF7FFFFF the negative ones, exactly as the micro code clamps.
+                // XMM3 is scratch here (the full clamp clobbers XMM3 and XMM4). Elsewhere (no
+                // DAZ/FTZ guarantee) the full clamp.
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+                private static void EmitPackedClampArithmetic(X64Emitter x, X64RegPlan p, byte xmm)
+                {
+                    if (p.CompileMode != X86CompileMode.Chain)
+                    {
+                        EmitPackedClampVuFloatBitsWithConstants(x, xmm);
+                        return;
+                    }
+                    x.MovdquReg(3, 14);
+                    x.PorXmm(3, 13);
+                    x.Pminsd(xmm, 14);
+                    x.Pminud(xmm, 3);
+                }
+
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 private static void EmitPackedClampVuFloatBits(X64Emitter x, byte xmm)
                 {
@@ -831,7 +853,7 @@ namespace PX86.PS2Emulator.EE
                 // by truncation -- no guard bits -- and only then adds, rounding toward
                 // zero; x86 rounds the exact sum instead, which differs whenever the signs
                 // differ and the smaller addend has bits below that LSB (VU1's AlignAddends
-                // has the GUN case). Per lane, d = max(e_other - e_self, 0) and the keep
+                // describes the GIF tag case). Per lane, d = max(e_other - e_self, 0) and the keep
                 // mask is cvttps2dq(-2^d): all ones for the larger addend, 0x80000000 from
                 // d = 31 up; an addend wholly below the other's LSB (d >= 24) becomes zero.
                 // XMM12 is the exponent mask and XMM15 zero (the resident macro constants).
@@ -886,9 +908,9 @@ namespace PX86.PS2Emulator.EE
                     // for a register an earlier arithmetic macro just stored clamped, and
                     // for I/Q, which EmitLoadPackedRhs already clamped.
                     if (((p.Vu0ClampedVf >> fs) & 1u) == 0)
-                        EmitPackedClampVuFloatBitsWithConstants(x, 0);
+                        EmitPackedClampArithmetic(x, p, 0);
                     if (scalarPtr == 0 && ((p.Vu0ClampedVf >> ft) & 1u) == 0)
-                        EmitPackedClampVuFloatBitsWithConstants(x, 1);
+                        EmitPackedClampArithmetic(x, p, 1);
 
                     if (opKind == 0)
                     {
@@ -904,7 +926,7 @@ namespace PX86.PS2Emulator.EE
 
                     // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
                     x.MovdquReg(5, 0);
-                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
+                    EmitPackedClampArithmetic(x, p, 0);
                     if (dest == 0xF)
                     {
                         if (writeAcc && !p.SuppressVu0DestWrite)
@@ -965,18 +987,18 @@ namespace PX86.PS2Emulator.EE
                     // the binary path. ACC is the common one: VMULA/VMADDA chains reread
                     // the ACC the previous op just stored clamped.
                     if (!p.Vu0ClampedAcc)
-                        EmitPackedClampVuFloatBitsWithConstants(x, 0);
+                        EmitPackedClampArithmetic(x, p, 0);
                     if (((p.Vu0ClampedVf >> fs) & 1u) == 0)
-                        EmitPackedClampVuFloatBitsWithConstants(x, 1);
+                        EmitPackedClampArithmetic(x, p, 1);
                     if (scalarPtr == 0 && ((p.Vu0ClampedVf >> ft) & 1u) == 0)
-                        EmitPackedClampVuFloatBitsWithConstants(x, 2);
+                        EmitPackedClampArithmetic(x, p, 2);
                     x.Mulps(1, 2);
                     EmitVu0AlignAddends(x, 0, 1, 2, 3, 4);
                     if (subtract) x.Subps(0, 1);
                     else x.Addps(0, 1);
                     // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
                     x.MovdquReg(5, 0);
-                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
+                    EmitPackedClampArithmetic(x, p, 0);
 
                     if (dest == 0xF)
                     {
@@ -1037,8 +1059,8 @@ namespace PX86.PS2Emulator.EE
                     x.MovdquLoad(1, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0));
                     // Operand clamps (vuDouble) — lane-wise, so applying before the
                     // cross-product shuffles is equivalent.
-                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
-                    EmitPackedClampVuFloatBitsWithConstants(x, 1);
+                    EmitPackedClampArithmetic(x, p, 0);
+                    EmitPackedClampArithmetic(x, p, 1);
                     x.Pshufd(0, 0, 0xC9);
                     x.Pshufd(1, 1, 0xD2);
                     x.Mulps(0, 1);
@@ -1051,7 +1073,7 @@ namespace PX86.PS2Emulator.EE
                     {
                         x.MovdquLoad(2, X64Reg.RBP, Vu0RegistersACCOffset + AccOff(0));
                         // ACC operand clamp for VOPMSUB.
-                        EmitPackedClampVuFloatBitsWithConstants(x, 2);
+                        EmitPackedClampArithmetic(x, p, 2);
                         EmitVu0AlignAddends(x, 2, 0, 1, 3, 4);
                         x.Subps(2, 0);
                         resultXmm = 2;
@@ -1059,7 +1081,7 @@ namespace PX86.PS2Emulator.EE
 
                     // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
                     x.MovdquReg(5, resultXmm);
-                    EmitPackedClampVuFloatBitsWithConstants(x, resultXmm);
+                    EmitPackedClampArithmetic(x, p, resultXmm);
                     if (!p.SuppressVu0DestWrite)
                     {
                         if (subtractFromAcc && fd != 0)
@@ -1808,10 +1830,10 @@ namespace PX86.PS2Emulator.EE
                     if (op.Rt == 0)
                         return true;
 
-                    x.Mov64(X64Reg.RAX, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4));
-                    x.Mov64(X64Reg.RCX, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4) + 8);
-                    x.MovMem64(p.GPrBase, X64RegPlan.GprOffset(op.Rt), X64Reg.RAX);
-                    x.MovMem64(p.GPrBase, X64RegPlan.GprOffset(op.Rt) + 8, X64Reg.RCX);
+                    // One 16-byte move: the GPR is read back whole by the 128-bit ops, which a
+                    // pair of 8-byte stores cannot forward to.
+                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4));
+                    x.MovdquStore(p.GPrBase, X64RegPlan.GprOffset(op.Rt), 0);
                     return true;
                 }
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1822,11 +1844,8 @@ namespace PX86.PS2Emulator.EE
 
                     // Bit move: QMTC2 transfers the RAW 128-bit GPR into VF (no clamp;
                     // matches hardware and the interpreter).
-                    x.Mov64(X64Reg.RAX, p.GPrBase, X64RegPlan.GprOffset(op.Rt));
-                    x.Mov64(X64Reg.RCX, p.GPrBase, X64RegPlan.GprOffset(op.Rt) + 8);
-                    x.MovqXmmFromReg64(0, X64Reg.RAX);
-                    x.MovqXmmFromReg64(1, X64Reg.RCX);
-                    x.Punpcklqdq(0, 1);
+                    // One 16-byte move (the GPR was most often just written whole by a 128-bit op).
+                    x.MovdquLoad(0, p.GPrBase, X64RegPlan.GprOffset(op.Rt));
                     x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4), 0);
                     return true;
                 }

@@ -57,6 +57,8 @@ unsafe class Program
     {
         int caseCount = args.Length > 0 ? int.Parse(args[0]) : 5000;
         bool verbose = args.Contains("verbose");
+        // chain: source chains (DMA_MODE_CHAIN off the MFIFO drain) through the chain walk.
+        bool chainMode = args.Contains("chain");
         uint[] ee = RAM.EE, hwRegs = RAM.HW_REGS, vu1Data = RAM.VU1_DATA, spr = RAM.EE_SCRATCHPAD;
         hwRegs[0xE000 >> 2] = 1;
 
@@ -78,7 +80,7 @@ unsafe class Program
         eeCpr = eeCore.CPr;
         typeof(HWController).GetField("ee", Any)!.SetValue(hw, eeCore);
         vu1.Cpu = eeCore;
-        Vu0.DiagInstance = vu0;
+        typeof(Vu0).GetField("instance", Any)!.SetValue(null, vu0);
         var gif = new Gif(hw);
         typeof(HWController).GetField("gif", Any)!.SetValue(hw, gif);
         var rows = (Vu1.SmartV2_IndexEntry*)NativeMemory.AllocZeroed(2048, (nuint)sizeof(Vu1.SmartV2_IndexEntry));
@@ -99,7 +101,8 @@ unsafe class Program
         var state0 = (VifRuntimeState*)Pointer.Unbox(runStateField.GetValue(unit0)!);
         var state1 = (VifRuntimeState*)Pointer.Unbox(runStateField.GetValue(unit1)!);
         VIFx86.Initialize(vif, state0, state1, vu0.runState, vu1.runState);
-        delegate* unmanaged<int> walk = Dmac.Vif1WalkX86;
+        delegate* unmanaged<int> mfifoWalk = Dmac.Vif1WalkX86, chainWalk = Dmac.Vif1ChainWalkX86;
+        delegate* unmanaged<int> walk = chainMode ? chainWalk : mfifoWalk;
         delegate* unmanaged<int> checkQueue = Vif.Vif1CheckQueueX86;
         if (walk == null)
         {
@@ -139,8 +142,8 @@ unsafe class Program
             uint ringBase = 0x200000u;
             uint ringSize = rng.Next(3) switch { 0 => 0x800u, 1 => 0x2000u, _ => 0x8000u };
             uint ringMask = ringSize - 16u;
-            uint Wrap(uint a) => ringBase + (a & ringMask);
-            uint start = ringBase + (uint)rng.Next((int)(ringSize / 16)) * 16u;
+            uint Wrap(uint a) => chainMode ? a & 0x1FFFFFF0u : ringBase + (a & ringMask);
+            uint start = chainMode ? ringBase : ringBase + (uint)rng.Next((int)(ringSize / 16)) * 16u;
             List<uint> stream = BuildStream(rng);
             int si = 0;
             uint NextWord() => si < stream.Count ? stream[si++] : 0u;
@@ -222,7 +225,7 @@ unsafe class Program
             hwRegs[0x9040 >> 2] = 0; hwRegs[0x9050 >> 2] = 0;
             hwRegs[0xE040 >> 2] = ringMask; hwRegs[0xE050 >> 2] = ringBase; hwRegs[0xD010 >> 2] = producer;
             hwRegs[0xE010 >> 2] = 0;
-            Dmac.Native->MfifoDrainChannel = 1;
+            Dmac.Native->MfifoDrainChannel = chainMode ? -1 : 1;
             NativeMemory.Clear(request.N, 0x60);
             request.Sequence = 1; request.Channel = 1; request.Chcr = chcr; request.Tadr = firstTag; request.Started = true;
             Marshal.Copy(baseState, 0, (nint)state1, StateBytes);
@@ -271,7 +274,8 @@ unsafe class Program
                 vu0.v0registers->VPU_STAT = 0;
                 *batchSlot = -1;
                 active[1] = request;
-                Dmac.Vif1WalkX86 = pass == 0 ? null : walk;
+                Dmac.Vif1WalkX86 = pass == 0 ? null : mfifoWalk;
+                Dmac.Vif1ChainWalkX86 = pass == 0 ? null : chainWalk;
                 Vif.Vif1CheckQueueX86 = pass == 0 ? null : checkQueue;
                 Vif.SchedulerNative[1] = sliceStart;
                 var results = outs[pass].Results;
@@ -335,7 +339,8 @@ unsafe class Program
                 Array.Copy(vu1Data, o.VuData, vu1Data.Length);
                 outs[pass] = o with { Vu0Stat = vu0.v0registers->VPU_STAT, Batch = *batchSlot };
             }
-            Dmac.Vif1WalkX86 = walk;
+            Dmac.Vif1WalkX86 = mfifoWalk;
+            Dmac.Vif1ChainWalkX86 = chainWalk;
             Vif.Vif1CheckQueueX86 = checkQueue;
 
             string diff = null;

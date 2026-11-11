@@ -126,6 +126,9 @@ namespace PX86.PS2Emulator.VU.VU0
             [FieldOffset(0xD8)] public ulong SmartViExpire;    // cycle the VI backup window closes at
             [FieldOffset(0xE0)] public ulong SmartCacheMap;    // the running program's cached-VF home slots, 0 = none
             [FieldOffset(0xE8)] public ulong SmartCarryOn;     // in-run continuation of an event, 0 = through the reload
+            // The EE gate's touch-distance row while VU0 is parked in a spin loop, 0 = the
+            // row of the pair at Position. See VU0_V2.SpinGateRow.
+            [FieldOffset(0xF0)] public ulong SmartGateRow;
             // Where unused cached-XMM slots flush to (VU0 caches none; the builder's map
             // stays for its shape).
             [FieldOffset(0x100)] public ulong SmartCacheDummy;

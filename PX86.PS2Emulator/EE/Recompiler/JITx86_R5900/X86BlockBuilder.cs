@@ -2055,7 +2055,7 @@ namespace PX86.PS2Emulator.EE
             // only at inline depth 0. An inlined JAL body runs under its CALL's return
             // address (RSP = frame base - 16) and leaves through ADD RSP,8 / RET, so a jump
             // between the caller and a body skips that CALL or that RET: the body's RET then
-            // pops a frame slot (the S2-via-HDLoader crash, RET into the stack). Scanner
+            // pops a frame slot (RET into the stack). Scanner
             // index events carry their depth in bits 24-30; skip/stop markers are negative.
             ArrayIndexSet flatIndices = workspace.FlatIndices;
             if (shape != null && p.CompileMode == X86CompileMode.Chain)

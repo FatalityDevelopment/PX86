@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace PX86.PS2Emulator.GS
 {

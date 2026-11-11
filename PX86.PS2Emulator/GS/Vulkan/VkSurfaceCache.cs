@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Vortice.Vulkan;
@@ -23,10 +23,66 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public int SrcX0, SrcY0;
         public bool Rgb;
         public bool Alpha;
+        public bool GpuDraw; // runtime-only provenance: written by another live color attachment
+        public byte GpuChannels; // CT32 channels actually written, bits RGBA; zero means VRAM fallback
+        public byte ImportChannels; // optional exact channel mask when importing native VRAM
+        public VkColorTarget GpuSource; // exact producer, not a similarly addressed older cached view
+    }
+
+    // Exact drawn rectangles awaiting a GPU->GS local-memory resolve. A single union
+    // bounding box can contain untouched pages (or another view's newer pixels).
+    // RGB/alpha ownership also differs between FRAME-mask and AFAIL passes.
+    internal struct ResolveRegion
+    {
+        public int X0, Y0, X1, Y1;
+        public byte Channels; // CT32: one bit per RGBA byte; 16-bit depth/color: all
+
+        public static void Add(List<ResolveRegion> regions, int x0, int y0, int x1, int y1, byte channels)
+        {
+            if (x1 <= x0 || y1 <= y0 || channels == 0)
+                return;
+
+            var region = new ResolveRegion { X0 = x0, Y0 = y0, X1 = x1, Y1 = y1, Channels = channels };
+            for (int i = 0; i < regions.Count; i++)
+            {
+                ResolveRegion old = regions[i];
+                // Same pixels: both byte masks can be materialized together.
+                if (old.X0 == region.X0 && old.Y0 == region.Y0 &&
+                    old.X1 == region.X1 && old.Y1 == region.Y1)
+                    region.Channels |= old.Channels;
+                else if (old.Channels != region.Channels)
+                    continue;
+                else
+                {
+                    bool sameRows = old.Y0 == region.Y0 && old.Y1 == region.Y1 &&
+                        old.X0 <= region.X1 && region.X0 <= old.X1;
+                    bool sameColumns = old.X0 == region.X0 && old.X1 == region.X1 &&
+                        old.Y0 <= region.Y1 && region.Y0 <= old.Y1;
+                    bool oldInside = old.X0 >= region.X0 && old.Y0 >= region.Y0 &&
+                        old.X1 <= region.X1 && old.Y1 <= region.Y1;
+                    bool newInside = region.X0 >= old.X0 && region.Y0 >= old.Y0 &&
+                        region.X1 <= old.X1 && region.Y1 <= old.Y1;
+                    if (!sameRows && !sameColumns && !oldInside && !newInside)
+                        continue;
+                }
+                region.X0 = Math.Min(region.X0, old.X0);
+                region.Y0 = Math.Min(region.Y0, old.Y0);
+                region.X1 = Math.Max(region.X1, old.X1);
+                region.Y1 = Math.Max(region.Y1, old.Y1);
+                regions.RemoveAt(i);
+                i = -1; // Expanded rectangles may now join earlier neighbors.
+            }
+            regions.Add(region);
+        }
     }
 
     internal sealed class VkColorTarget
     {
+        // The image's own size: Width/Height (GS pixels) at the renderer's scale.
+        public int PhysWidth, PhysHeight;
+        // When the image last entered the pool (VkSurfaceCache.poolClock): a full pool
+        // gives up the image that has waited longest.
+        public ulong PooledAt;
         public VkImage Image;
         public VkDeviceMemory Memory;
         public VkImageView View;
@@ -39,19 +95,243 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public uint Fbw;
         public uint Psm;
         public bool Initialized;       // false until first clear/draw/preload
+        // Another surface's draw wrote GS pages this target holds; the writers still own
+        // those pixels (resolved on the next use). The blocks they wrote are in Dirty
+        // (translated into this target), unless a write could not be translated:
+        // AliasWhole, and the whole target is re-read.
         public bool AliasPending;
+        public bool AliasWhole;
 
         public int ValidX0, ValidY0, ValidX1, ValidY1;
         public bool HasValid;
+
+        // Exact per-channel coverage of GS pixels, compressed as four 64-bit masks
+        // for each 8x8 tile. A rectangular bounding union cannot prove ownership
+        // of the holes between draws or of RGB bytes written in separate passes.
+        // This is CPU-side metadata, not a copy of GS VRAM or Vulkan image pixels.
+        //
+        // Summaries keep the queries off the per-tile masks: validTileFull holds, per
+        // tile, the channels set at every in-image pixel of the tile, and
+        // incompleteTiles[c] counts the tiles where channel c is not. A fully owned
+        // rect (the common case: a drawn framebuffer sampled or presented) then
+        // answers from the counters, and a partly owned one skips its full tiles.
+        private ulong[] validPixelChannels;
+        private byte[] validTileFull;
+        private readonly int[] incompleteTiles = new int[4];
+        private int validTilesX, validTilesY;
+        private const int ValidTileSize = 8;
+
+        private void EnsureValidPixels()
+        {
+            int tilesX = (Width + ValidTileSize - 1) / ValidTileSize;
+            int tilesY = (Height + ValidTileSize - 1) / ValidTileSize;
+            int count = tilesX * tilesY * 4;
+            if (validPixelChannels == null || validPixelChannels.Length != count)
+            {
+                validPixelChannels = new ulong[count];
+                validTileFull = new byte[tilesX * tilesY];
+                for (int c = 0; c < 4; c++)
+                    incompleteTiles[c] = tilesX * tilesY;
+            }
+            validTilesX = tilesX;
+            validTilesY = tilesY;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static ulong ValidBits(int x0, int y0, int x1, int y1, int tileX, int tileY)
+        {
+            int left = Math.Max(0, x0 - tileX * ValidTileSize);
+            int right = Math.Min(ValidTileSize, x1 - tileX * ValidTileSize);
+            int top = Math.Max(0, y0 - tileY * ValidTileSize);
+            int bottom = Math.Min(ValidTileSize, y1 - tileY * ValidTileSize);
+            if (left >= right || top >= bottom)
+                return 0;
+            if (left == 0 && right == ValidTileSize && top == 0 && bottom == ValidTileSize)
+                return ulong.MaxValue;
+            ulong row = ((1UL << (right - left)) - 1UL) << left;
+            ulong bits = 0;
+            for (int y = top; y < bottom; y++)
+                bits |= row << (y * ValidTileSize);
+            return bits;
+        }
+
+        // Recompute one tile's summary after its masks changed.
+        private void UpdateTileSummary(int tile)
+        {
+            int ty = tile / validTilesX, tx = tile - ty * validTilesX;
+            ulong need = ValidBits(0, 0, Width, Height, tx, ty); // its in-image pixels
+            int index = tile * 4;
+            byte full = 0;
+            for (int c = 0; c < 4; c++)
+                if ((validPixelChannels[index + c] & need) == need)
+                    full |= (byte)(1 << c);
+            byte old = validTileFull[tile];
+            if (old == full)
+                return;
+            byte changed = (byte)(old ^ full);
+            for (int c = 0; c < 4; c++)
+                if ((changed & (1 << c)) != 0)
+                    incompleteTiles[c] += (full & (1 << c)) != 0 ? -1 : 1;
+            validTileFull[tile] = full;
+        }
+
+        private void RebuildTileSummaries()
+        {
+            int tiles = validTilesX * validTilesY;
+            for (int c = 0; c < 4; c++)
+                incompleteTiles[c] = tiles;
+            Array.Clear(validTileFull, 0, validTileFull.Length);
+            for (int t = 0; t < tiles; t++)
+                UpdateTileSummary(t);
+        }
+
+        public void MarkValidRect(int x0, int y0, int x1, int y1, byte channels)
+        {
+            if (channels == 0)
+                return;
+            x0 = Math.Clamp(x0, 0, Width); x1 = Math.Clamp(x1, x0, Width);
+            y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
+            if (x0 == x1 || y0 == y1)
+                return;
+            EnsureValidPixels();
+            for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
+                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+                {
+                    int tile = ty * validTilesX + tx;
+                    // Nothing to add to channels already full here.
+                    byte add = (byte)(channels & ~validTileFull[tile]);
+                    if (add == 0)
+                        continue;
+                    ulong bits = ValidBits(x0, y0, x1, y1, tx, ty);
+                    int index = tile * 4;
+                    for (int channel = 0; channel < 4; channel++)
+                        if ((add & (1 << channel)) != 0)
+                            validPixelChannels[index + channel] |= bits;
+                    UpdateTileSummary(tile);
+                }
+        }
+
+        public void InvalidateValidRect(int x0, int y0, int x1, int y1, byte channels)
+        {
+            if (channels == 0 || validPixelChannels == null)
+                return;
+            x0 = Math.Clamp(x0, 0, Width); x1 = Math.Clamp(x1, x0, Width);
+            y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
+            if (x0 == x1 || y0 == y1)
+                return;
+            for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
+                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+                {
+                    ulong bits = ~ValidBits(x0, y0, x1, y1, tx, ty);
+                    int tile = ty * validTilesX + tx;
+                    int index = tile * 4;
+                    for (int channel = 0; channel < 4; channel++)
+                        if ((channels & (1 << channel)) != 0)
+                            validPixelChannels[index + channel] &= bits;
+                    UpdateTileSummary(tile);
+                }
+        }
+
+        // Which requested channels are missing in at least one pixel of the rect?
+        public byte MissingValidChannels(int x0, int y0, int x1, int y1, byte channels = 15)
+        {
+            if (x0 < 0 || y0 < 0 || x1 > Width || y1 > Height || x0 >= x1 || y0 >= y1)
+                return channels;
+            if (validPixelChannels == null)
+                return channels;
+            // Channels complete in every tile of the image are complete in the rect.
+            byte check = 0;
+            for (int c = 0; c < 4; c++)
+                if ((channels & (1 << c)) != 0 && incompleteTiles[c] != 0)
+                    check |= (byte)(1 << c);
+            if (check == 0)
+                return 0;
+            byte missing = 0;
+            for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
+            {
+                int rowTile = ty * validTilesX;
+                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+                {
+                    int tile = rowTile + tx;
+                    byte open = (byte)(check & ~validTileFull[tile] & ~missing);
+                    if (open == 0)
+                        continue;
+                    ulong bits = ValidBits(x0, y0, x1, y1, tx, ty);
+                    int index = tile * 4;
+                    for (int channel = 0; channel < 4; channel++)
+                        if ((open & (1 << channel)) != 0 &&
+                            (validPixelChannels[index + channel] & bits) != bits)
+                            missing |= (byte)(1 << channel);
+                    if (missing == check)
+                        return missing;
+                }
+            }
+            return missing;
+        }
+
+        // The requested channels missing at one GS pixel inside the image.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public byte MissingValidChannelsAt(int x, int y, byte channels)
+        {
+            if (validPixelChannels == null)
+                return channels;
+            int tile = (y >> 3) * validTilesX + (x >> 3);
+            byte open = (byte)(channels & ~validTileFull[tile]);
+            if (open == 0)
+                return 0;
+            int bit = ((y & 7) << 3) | (x & 7);
+            int index = tile * 4;
+            byte missing = 0;
+            for (int channel = 0; channel < 4; channel++)
+                if ((open & (1 << channel)) != 0 && ((validPixelChannels[index + channel] >> bit) & 1UL) == 0)
+                    missing |= (byte)(1 << channel);
+            return missing;
+        }
+
+        // True when the 8x8 tile containing (x, y) holds the channels at every pixel.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public bool TileFullAt(int x, int y, byte channels) =>
+            validPixelChannels != null && (validTileFull[(y >> 3) * validTilesX + (x >> 3)] & channels) == channels;
+
+        public void CopyValidPixelsFrom(VkColorTarget other)
+        {
+            CopyGpuTilesFrom(other);
+            if (other.validPixelChannels == null)
+                return;
+            EnsureValidPixels();
+            int copyX = Math.Min(validTilesX, other.validTilesX);
+            int copyY = Math.Min((Height + ValidTileSize - 1) / ValidTileSize,
+                (other.Height + ValidTileSize - 1) / ValidTileSize);
+            for (int y = 0; y < copyY; y++)
+                Array.Copy(other.validPixelChannels, y * other.validTilesX * 4,
+                    validPixelChannels, y * validTilesX * 4, copyX * 4);
+            // After trimming, pixels in the last tile beyond the new extent are
+            // irrelevant; after growing, the new area remains unowned until import.
+            RebuildTileSummaries();
+        }
+
+        public void ClearValidPixels()
+        {
+            ClearGpuTiles();
+            if (validPixelChannels != null)
+            {
+                Array.Clear(validPixelChannels, 0, validPixelChannels.Length);
+                RebuildTileSummaries();
+            }
+        }
+
 
         public readonly List<DirtyRect> Dirty = new(128);
 
         public void AddDirtyRect(DirtyRect rect)
         {
+            int originalX0 = rect.X0, originalY0 = rect.Y0;
             rect.X0 = Math.Max(0, rect.X0);
             rect.Y0 = Math.Max(0, rect.Y0);
             rect.X1 = Math.Min(Width, rect.X1);
             rect.Y1 = Math.Min(Height, rect.Y1);
+            rect.SrcX0 += rect.X0 - originalX0;
+            rect.SrcY0 += rect.Y0 - originalY0;
             if (rect.X1 <= rect.X0 || rect.Y1 <= rect.Y0)
                 return;
 
@@ -60,42 +340,70 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // coordinate; interpreting it as "not initialized" silently redirects
             // imports to the destination target and changes the source format.
 
+            byte channels = rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
+                rect.ImportChannels != 0 ? rect.ImportChannels :
+                (byte)((rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
+            InvalidateValidRect(rect.X0, rect.Y0, rect.X1, rect.Y1, channels);
+
+            // Join adjacent rectangles from the same producer when that join
+            // cannot move an earlier write past an overlapping newer writer.
+            // GS block traversal is not spatially ordered: restricting joins to
+            // the list tail creates thousands of 8x8 dirty blocks and forces a
+            // full native-memory import for otherwise enhanced framebuffers.
             int rectSourceDx = rect.SrcX0 - rect.X0;
             int rectSourceDy = rect.SrcY0 - rect.Y0;
-            for (int i = 0; i < Dirty.Count; i++)
+            for (int i = Dirty.Count - 1; i >= 0; i--)
             {
                 DirtyRect d = Dirty[i];
                 if (d.SrcBaseBytes != rect.SrcBaseBytes ||
-                    d.SrcWidthPixels != rect.SrcWidthPixels ||
-                    d.SrcPsm != rect.SrcPsm ||
-                    d.SrcX0 - d.X0 != rectSourceDx ||
-                    d.SrcY0 - d.Y0 != rectSourceDy ||
-                    d.Rgb != rect.Rgb ||
-                    d.Alpha != rect.Alpha ||
-                    rect.X0 > d.X1 || d.X0 > rect.X1 ||
-                    rect.Y0 > d.Y1 || d.Y0 > rect.Y1)
+                    d.SrcWidthPixels != rect.SrcWidthPixels || d.SrcPsm != rect.SrcPsm ||
+                    d.SrcX0 - d.X0 != rectSourceDx || d.SrcY0 - d.Y0 != rectSourceDy ||
+                    d.Rgb != rect.Rgb || d.Alpha != rect.Alpha ||
+                    d.GpuDraw != rect.GpuDraw || d.GpuChannels != rect.GpuChannels ||
+                    d.ImportChannels != rect.ImportChannels ||
+                    !ReferenceEquals(d.GpuSource, rect.GpuSource))
+                    continue;
+
+                bool sameRows = d.Y0 == rect.Y0 && d.Y1 == rect.Y1 &&
+                    d.X0 <= rect.X1 && rect.X0 <= d.X1;
+                bool sameColumns = d.X0 == rect.X0 && d.X1 == rect.X1 &&
+                    d.Y0 <= rect.Y1 && rect.Y0 <= d.Y1;
+                bool contains = rect.X0 <= d.X0 && rect.Y0 <= d.Y0 &&
+                    rect.X1 >= d.X1 && rect.Y1 >= d.Y1;
+                bool contained = d.X0 <= rect.X0 && d.Y0 <= rect.Y0 &&
+                    d.X1 >= rect.X1 && d.Y1 >= rect.Y1;
+                if (!sameRows && !sameColumns && !contains && !contained)
+                    continue;
+
+                int ux0 = Math.Min(rect.X0, d.X0), uy0 = Math.Min(rect.Y0, d.Y0);
+                int ux1 = Math.Max(rect.X1, d.X1), uy1 = Math.Max(rect.Y1, d.Y1);
+                byte mergedChannels = rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
+                    (byte)(rect.ImportChannels != 0 ? rect.ImportChannels :
+                        (rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
+                bool conflicts = false;
+                for (int j = i + 1; j < Dirty.Count; j++)
                 {
-                    continue;
+                    DirtyRect later = Dirty[j];
+                    byte laterChannels = later.GpuDraw && later.GpuChannels != 0 ? later.GpuChannels :
+                        (byte)(later.ImportChannels != 0 ? later.ImportChannels :
+                            (later.Rgb ? 7 : 0) | (later.Alpha ? 8 : 0));
+                    if ((mergedChannels & laterChannels) != 0 &&
+                        ux0 < later.X1 && later.X0 < ux1 &&
+                        uy0 < later.Y1 && later.Y0 < uy1)
+                    {
+                        conflicts = true;
+                        break;
+                    }
                 }
-
-                bool sameX = rect.X0 == d.X0 && rect.X1 == d.X1;
-                bool sameY = rect.Y0 == d.Y0 && rect.Y1 == d.Y1;
-                bool rectContainsD = rect.X0 <= d.X0 && rect.Y0 <= d.Y0 &&
-                                     rect.X1 >= d.X1 && rect.Y1 >= d.Y1;
-                bool dContainsRect = d.X0 <= rect.X0 && d.Y0 <= rect.Y0 &&
-                                     d.X1 >= rect.X1 && d.Y1 >= rect.Y1;
-                if (!sameX && !sameY && !rectContainsD && !dContainsRect)
+                if (conflicts)
                     continue;
 
-                rect.X0 = Math.Min(rect.X0, d.X0);
-                rect.Y0 = Math.Min(rect.Y0, d.Y0);
-                rect.X1 = Math.Max(rect.X1, d.X1);
-                rect.Y1 = Math.Max(rect.Y1, d.Y1);
-                Dirty.RemoveAt(i--);
+                rect.X0 = ux0; rect.Y0 = uy0; rect.X1 = ux1; rect.Y1 = uy1;
+                rect.SrcX0 = rect.X0 + rectSourceDx;
+                rect.SrcY0 = rect.Y0 + rectSourceDy;
+                Dirty.RemoveAt(i);
+                i = Dirty.Count; // The new rectangle may join other safe neighbors.
             }
-
-            rect.SrcX0 = rect.X0 + rectSourceDx;
-            rect.SrcY0 = rect.Y0 + rectSourceDy;
             Dirty.Add(rect);
         }
 
@@ -203,10 +511,132 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
 
         public bool DrawnSinceResolve;
+        // A draw since the last resolve wrote RGB (not only the alpha byte). Without one,
+        // the resolve writes only the alpha byte: the image's RGB holds nothing newer
+        // than GS memory, which may hold newer bits there (a Z24 buffer on the same pages).
+        public bool RgbDrawnSinceResolve;
+        public readonly List<ResolveRegion> ResolveRegions = new(32);
         public int ResolveX0, ResolveY0, ResolveX1, ResolveY1;
 
-        public void MarkDrawnRect(int x0, int y0, int x1, int y1)
+        // Every pending import is RGB only (a 24-bit write over this view's pages).
+        public bool DirtyRgbOnly()
         {
+            for (int i = 0; i < Dirty.Count; i++)
+                if (!Dirty[i].Rgb || Dirty[i].Alpha)
+                    return false;
+            return true;
+        }
+
+        // Per 8x8 tile: the image holds GPU-rendered pixels there (a draw or a GPU page
+        // copy) that no later native-VRAM import fully replaced. A tile without them
+        // holds exactly the GS-memory bytes, so an 8/4-bit overlay read of it adds
+        // nothing over the decoded texture and only samples it differently.
+        private bool[] gpuTiles;
+        private int gpuTilesX;
+        private int gpuTileCount;
+
+        private void EnsureGpuTiles()
+        {
+            int tilesX = (Width + ValidTileSize - 1) / ValidTileSize;
+            int tilesY = (Height + ValidTileSize - 1) / ValidTileSize;
+            if (gpuTiles == null || gpuTiles.Length != tilesX * tilesY || gpuTilesX != tilesX)
+            {
+                gpuTiles = new bool[tilesX * tilesY];
+                gpuTilesX = tilesX;
+                gpuTileCount = 0;
+            }
+        }
+
+        public void MarkGpuRect(int x0, int y0, int x1, int y1)
+        {
+            x0 = Math.Clamp(x0, 0, Width); x1 = Math.Clamp(x1, x0, Width);
+            y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
+            if (x0 == x1 || y0 == y1)
+                return;
+            EnsureGpuTiles();
+            for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
+            {
+                int row = ty * gpuTilesX;
+                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+                    if (!gpuTiles[row + tx])
+                    {
+                        gpuTiles[row + tx] = true;
+                        gpuTileCount++;
+                    }
+            }
+        }
+
+        // A native-VRAM import replaced every channel of the rect: tiles entirely
+        // inside it no longer hold GPU-rendered pixels.
+        public void ClearGpuRect(int x0, int y0, int x1, int y1)
+        {
+            if (gpuTileCount == 0)
+                return;
+            x0 = Math.Clamp(x0, 0, Width); x1 = Math.Clamp(x1, x0, Width);
+            y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
+            // Tiles fully covered (the image edge closes a partial last tile).
+            int tx0 = (x0 + ValidTileSize - 1) / ValidTileSize;
+            int ty0 = (y0 + ValidTileSize - 1) / ValidTileSize;
+            int tx1 = x1 == Width ? (x1 + ValidTileSize - 1) / ValidTileSize : x1 / ValidTileSize;
+            int ty1 = y1 == Height ? (y1 + ValidTileSize - 1) / ValidTileSize : y1 / ValidTileSize;
+            for (int ty = ty0; ty < ty1; ty++)
+            {
+                int row = ty * gpuTilesX;
+                for (int tx = tx0; tx < tx1; tx++)
+                    if (gpuTiles[row + tx])
+                    {
+                        gpuTiles[row + tx] = false;
+                        gpuTileCount--;
+                    }
+            }
+        }
+
+        public bool AnyGpuIn(int x0, int y0, int x1, int y1)
+        {
+            if (gpuTileCount == 0)
+                return false;
+            x0 = Math.Clamp(x0, 0, Width); x1 = Math.Clamp(x1, x0, Width);
+            y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
+            if (x0 == x1 || y0 == y1)
+                return false;
+            for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
+            {
+                int row = ty * gpuTilesX;
+                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+                    if (gpuTiles[row + tx])
+                        return true;
+            }
+            return false;
+        }
+
+        public void CopyGpuTilesFrom(VkColorTarget other)
+        {
+            if (other.gpuTileCount == 0)
+                return;
+            int tilesY = (Math.Min(Height, other.Height) + ValidTileSize - 1) / ValidTileSize;
+            int tilesX = (Math.Min(Width, other.Width) + ValidTileSize - 1) / ValidTileSize;
+            EnsureGpuTiles();
+            for (int ty = 0; ty < tilesY; ty++)
+                for (int tx = 0; tx < tilesX; tx++)
+                    if (other.gpuTiles[ty * other.gpuTilesX + tx] && !gpuTiles[ty * gpuTilesX + tx])
+                    {
+                        gpuTiles[ty * gpuTilesX + tx] = true;
+                        gpuTileCount++;
+                    }
+        }
+
+        public void ClearGpuTiles()
+        {
+            if (gpuTileCount != 0)
+                Array.Clear(gpuTiles, 0, gpuTiles.Length);
+            gpuTileCount = 0;
+        }
+
+        public void MarkDrawnRect(int x0, int y0, int x1, int y1, byte channels)
+        {
+            ResolveRegion.Add(ResolveRegions, x0, y0, x1, y1, channels);
+            MarkValidRect(x0, y0, x1, y1, channels);
+            MarkGpuRect(x0, y0, x1, y1);
             if (!HasValid)
             {
                 HasValid = true;
@@ -255,6 +685,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
     internal sealed class VkDepthTarget
     {
+        // The image's own size: Width/Height (GS pixels) at the renderer's scale.
+        public int PhysWidth, PhysHeight;
+        public ulong PooledAt;
         public VkImage Image;
         public VkDeviceMemory Memory;
         public VkImageView View;          // depth+stencil aspects (attachment)
@@ -270,6 +703,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public uint CandidateStamp;          // renderer page-index dedupe without HashSet
         public bool Initialized;
         public bool AliasPending;
+        public bool AliasWhole;
         // Local-memory writes which overlap this resident depth image are reconciled
         // lazily on the GPU before the depth attachment is used again.
         public readonly List<DirtyRect> Dirty = new(128);
@@ -279,6 +713,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // since the last resolve so depth-as-texture/local-copy reads stay regional.
         public bool DrawnSinceResolve;
         public int ResolveX0, ResolveY0, ResolveX1, ResolveY1;
+        public readonly List<ResolveRegion> ResolveRegions = new(32);
 
         public void AddDirtyRect(DirtyRect rect)
         {
@@ -293,6 +728,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (x1 <= x0 || y1 <= y0)
                 return;
 
+            ResolveRegion.Add(ResolveRegions, x0, y0, x1, y1, 15);
             if (!DrawnSinceResolve)
             {
                 ResolveX0 = x0;
@@ -362,6 +798,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly VkDepthTarget[] depthPool = new VkDepthTarget[DepthPoolCap];
         private int pooledColors;
         private int pooledDepths;
+        private ulong poolClock;
 
         public VkSurfaceCache(VkGsDevice device) => this.device = device;
 
@@ -615,10 +1052,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
                    retiredColors.Peek().SafeAfterFrame <= completedBoundary)
             {
                 VkColorTarget target = retiredColors.Dequeue().Target;
+                target.PooledAt = ++poolClock;
                 if (pooledColors >= ColorPoolCap)
                 {
-                    Diagnostics.SurfaceEvent(7, target.BaseBytes, target.Width, target.Height, target.Fbw, target.Psm, 0); // DIAG
-                    DestroyColorImmediate(target);
+                    // Full: the image that has waited longest goes, so the sizes being
+                    // retired and rented now stay pooled. Dropping the arriving one kept
+                    // sizes nothing asks for anymore and made every new one a fresh
+                    // allocation (and every drop a free).
+                    int oldest = 0;
+                    for (int i = 1; i < pooledColors; i++)
+                        if (colorPool[i].PooledAt < colorPool[oldest].PooledAt)
+                            oldest = i;
+                    VkColorTarget evicted = colorPool[oldest];
+                    Diagnostics.SurfaceEvent(7, evicted.BaseBytes, evicted.Width, evicted.Height, evicted.Fbw, evicted.Psm, 0); // DIAG
+                    DestroyColorImmediate(evicted);
+                    colorPool[oldest] = target;
                     continue;
                 }
 
@@ -629,10 +1077,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
                    retiredDepths.Peek().SafeAfterFrame <= completedBoundary)
             {
                 VkDepthTarget target = retiredDepths.Dequeue().Target;
+                target.PooledAt = ++poolClock;
                 if (pooledDepths >= DepthPoolCap)
                 {
-                    Diagnostics.SurfaceEvent(8, target.BaseBytes, target.Width, target.Height, target.Fbw, target.Psm, 0); // DIAG
-                    DestroyDepthImmediate(target);
+                    int oldest = 0;
+                    for (int i = 1; i < pooledDepths; i++)
+                        if (depthPool[i].PooledAt < depthPool[oldest].PooledAt)
+                            oldest = i;
+                    VkDepthTarget evicted = depthPool[oldest];
+                    Diagnostics.SurfaceEvent(8, evicted.BaseBytes, evicted.Width, evicted.Height, evicted.Fbw, evicted.Psm, 0); // DIAG
+                    DestroyDepthImmediate(evicted);
+                    depthPool[oldest] = target;
                     continue;
                 }
 
@@ -646,7 +1101,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int i = pooledColors - 1; i >= 0; i--)
             {
                 VkColorTarget target = colorPool[i];
-                if (target.Width != width || target.Height != height)
+                // Its image must also be this size at the current scale (one pooled before a
+                // scale change is not; the pool's eviction disposes of it).
+                if (target.Width != width || target.Height != height ||
+                    target.PhysWidth != Phys(width) || target.PhysHeight != Phys(height))
                     continue;
 
                 colorPool[i] = colorPool[--pooledColors];
@@ -656,19 +1114,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 target.Psm = 0;
                 target.Initialized = false;
                 target.AliasPending = false;
+                target.AliasWhole = false;
                 target.HasValid = false;
                 target.ValidX0 = target.ValidY0 = target.ValidX1 = target.ValidY1 = 0;
                 target.Dirty.Clear();
                 target.ValidRgb = false;
                 target.ValidAlpha = false;
+                target.ClearValidPixels();
                 target.MaxDrawnY = 0;
                 target.DisplayHeight = 0;
                 target.Age = 0;
                 target.PendingSampleBarrier = false;
                 target.ShadowValid = false;
+                target.RgbDrawnSinceResolve = false;
                 target.ShadowStaleAny = false;
                 target.ClearShadowDirtyTiles();
                 target.DrawnSinceResolve = false;
+                target.ResolveRegions.Clear();
                 target.ResolveX0 = target.ResolveY0 = target.ResolveX1 = target.ResolveY1 = 0;
                 return target;
             }
@@ -682,7 +1144,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int i = pooledDepths - 1; i >= 0; i--)
             {
                 VkDepthTarget target = depthPool[i];
-                if (target.Width != width || target.Height != height)
+                // Its image must also be this size at the current scale (one pooled before a
+                // scale change is not; the pool's eviction disposes of it).
+                if (target.Width != width || target.Height != height ||
+                    target.PhysWidth != Phys(width) || target.PhysHeight != Phys(height))
                     continue;
 
                 depthPool[i] = depthPool[--pooledDepths];
@@ -694,8 +1159,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 target.Age = 0;
                 target.Initialized = false;
                 target.AliasPending = false;
+                target.AliasWhole = false;
                 target.Dirty.Clear();
                 target.DrawnSinceResolve = false;
+                target.ResolveRegions.Clear();
                 target.ResolveX0 = target.ResolveY0 = target.ResolveX1 = target.ResolveY1 = 0;
                 return target;
             }
@@ -787,17 +1254,20 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     {
                         replacement = CreateColor(w, h, fbw, psm, cmd);
                         replacement.BaseBytes = key;
+                        // A new view has no resident contents. Import its GS memory.
+                        replacement.AddDirtyRect(new DirtyRect
+                        {
+                            X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(replacement.Height, h),
+                            SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
+                            SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
+                        });
                     }
-
-                    // The previously active same-base view may have resolved newer pixels
-                    // to GS local memory while this view was inactive. Re-import the full
-                    // requested extent before the promoted view is used again.
-                    replacement.AddDirtyRect(new DirtyRect
-                    {
-                        X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(replacement.Height, h),
-                        SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
-                        SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
-                    });
+                    // A promoted alternate already owns its physical pixels. Writers to
+                    // overlapping GS memory mark its dirty regions while it is inactive;
+                    // a full import here would erase untouched enhanced-resolution data.
+                    // CT24 and CT32 share GS storage, but the active FRAME format must
+                    // still match the GS register even when the cached view was reused.
+                    replacement.Psm = psm;
 
                     colorTargets[key] = replacement;
                     existing = replacement;
@@ -815,14 +1285,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     existing = CreateColor(w, h, fbw, psm, cmd);
                     existing.BaseBytes = key;
+                    existing.AddDirtyRect(new DirtyRect
+                    {
+                        X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(existing.Height, h),
+                        SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
+                        SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
+                    });
                 }
-
-                existing.AddDirtyRect(new DirtyRect
-                {
-                    X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(existing.Height, h),
-                    SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
-                    SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
-                });
+                existing.Psm = psm;
                 colorTargets[key] = existing;
                 Generation++;
             }
@@ -837,6 +1307,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CopyColor(cmd, existing, grown);
             grown.Initialized = existing.Initialized;
             grown.AliasPending = existing.AliasPending;
+            grown.AliasWhole = existing.AliasWhole;
             grown.HasValid = existing.HasValid;
             grown.ValidX0 = existing.ValidX0; grown.ValidY0 = existing.ValidY0;
             grown.ValidX1 = existing.ValidX1; grown.ValidY1 = existing.ValidY1;
@@ -846,7 +1317,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             grown.PendingSampleBarrier = existing.PendingSampleBarrier;
             grown.ValidRgb = existing.ValidRgb;
             grown.ValidAlpha = existing.ValidAlpha;
+            grown.CopyValidPixelsFrom(existing);
             grown.DrawnSinceResolve = existing.DrawnSinceResolve;
+            grown.RgbDrawnSinceResolve = existing.RgbDrawnSinceResolve;
+            grown.ResolveRegions.AddRange(existing.ResolveRegions);
             grown.ResolveX0 = existing.ResolveX0; grown.ResolveY0 = existing.ResolveY0;
             grown.ResolveX1 = existing.ResolveX1; grown.ResolveY1 = existing.ResolveY1;
             grown.Dirty.AddRange(existing.Dirty);
@@ -876,6 +1350,50 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return grown;
         }
 
+        // Shrink a stale allocation only after the renderer verifies that its
+        // overhang collides with a different resident GS surface. All unresolved
+        // GPU draws and active display pixels must fit the smaller view; copies
+        // retain the enhanced image instead of resolving it through native VRAM.
+        public void TrimColorHeight(uint key, int height, VkCommandBuffer cmd)
+        {
+            if (!colorTargets.TryGetValue(key, out VkColorTarget old) ||
+                height <= 0 || height >= old.Height || old.AliasPending ||
+                old.Dirty.Count != 0 || old.MaxDrawnY > height ||
+                old.DisplayHeight > height || old.ResolveY1 > height)
+                return;
+
+            VkColorTarget trimmed = CreateColor(old.Width, height, old.Fbw, old.Psm, cmd);
+            trimmed.BaseBytes = key;
+            CopyColor(cmd, old, trimmed);
+            trimmed.Initialized = old.Initialized;
+            trimmed.HasValid = old.HasValid && old.ValidY0 < height;
+            trimmed.ValidX0 = old.ValidX0;
+            trimmed.ValidY0 = Math.Min(old.ValidY0, height);
+            trimmed.ValidX1 = old.ValidX1;
+            trimmed.ValidY1 = Math.Min(old.ValidY1, height);
+            trimmed.MaxDrawnY = old.MaxDrawnY;
+            trimmed.DisplayHeight = old.DisplayHeight;
+            trimmed.Age = old.Age;
+            trimmed.PendingSampleBarrier = old.PendingSampleBarrier;
+            trimmed.ValidRgb = old.ValidRgb;
+            trimmed.ValidAlpha = old.ValidAlpha;
+            trimmed.CopyValidPixelsFrom(old);
+            trimmed.DrawnSinceResolve = old.DrawnSinceResolve;
+            trimmed.RgbDrawnSinceResolve = old.RgbDrawnSinceResolve;
+            trimmed.ResolveRegions.AddRange(old.ResolveRegions);
+            trimmed.ResolveX0 = old.ResolveX0;
+            trimmed.ResolveY0 = old.ResolveY0;
+            trimmed.ResolveX1 = old.ResolveX1;
+            trimmed.ResolveY1 = old.ResolveY1;
+            // The overhang held no uncommitted GPU draws. If it is needed later,
+            // the ordinary grow path imports its authoritative GS-memory bytes.
+            if (!trimmed.HasValid)
+                trimmed.ValidX0 = trimmed.ValidY0 = trimmed.ValidX1 = trimmed.ValidY1 = 0;
+            DestroyColor(old);
+            colorTargets[key] = trimmed;
+            Generation++;
+        }
+
         public VkDepthTarget GetOrCreateDepth(uint key, int width, int height, uint fbw, uint zpsm, VkCommandBuffer cmd)
         {
             int w = Math.Clamp(width, 1, 2048);
@@ -891,14 +1409,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     alternateDepthTargets.Add(existing);
 
                     if (replacement == null)
-                        replacement = CreateDepth(key, w, h, fbw, zpsm, cmd);
-
-                    replacement.AddDirtyRect(new DirtyRect
                     {
-                        X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(replacement.Height, h),
-                        SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = zpsm,
-                        SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
-                    });
+                        replacement = CreateDepth(key, w, h, fbw, zpsm, cmd);
+                        replacement.AddDirtyRect(new DirtyRect
+                        {
+                            X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(replacement.Height, h),
+                            SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = zpsm,
+                            SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
+                        });
+                    }
+                    // The previous depth view keeps its resident values until a real
+                    // overlapping write marks the affected pages dirty.
 
                     depthTargets[key] = replacement;
                     existing = replacement;
@@ -909,14 +1430,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 existing = TakeAlternateDepth(key, fbw, zpsm);
                 if (existing == null)
-                    existing = CreateDepth(key, w, h, fbw, zpsm, cmd);
-
-                existing.AddDirtyRect(new DirtyRect
                 {
-                    X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(existing.Height, h),
-                    SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = zpsm,
-                    SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
-                });
+                    existing = CreateDepth(key, w, h, fbw, zpsm, cmd);
+                    existing.AddDirtyRect(new DirtyRect
+                    {
+                        X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(existing.Height, h),
+                        SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = zpsm,
+                        SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
+                    });
+                }
                 depthTargets[key] = existing;
                 Generation++;
             }
@@ -932,7 +1454,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             grown.Age = existing.Age;
             grown.Initialized = existing.Initialized;
             grown.AliasPending = existing.AliasPending;
+            grown.AliasWhole = existing.AliasWhole;
             grown.DrawnSinceResolve = existing.DrawnSinceResolve;
+            grown.ResolveRegions.AddRange(existing.ResolveRegions);
             grown.ResolveX0 = existing.ResolveX0; grown.ResolveY0 = existing.ResolveY0;
             grown.ResolveX1 = existing.ResolveX1; grown.ResolveY1 = existing.ResolveY1;
             grown.Dirty.AddRange(existing.Dirty);
@@ -957,6 +1481,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return grown;
         }
 
+        // Internal resolution: every target image is its GS size times this (1 = native, and
+        // then every physical size, rectangle and sample is the GS one exactly). Any value:
+        // image pixel px samples GS position px/S + 0.05/16, so the image pixels of GS pixel
+        // x are exactly those sampling inside [x, x+1). Changed only between frames
+        // (VkHardwareRenderer.ApplyRequestedRenderScale).
+        internal static float RenderScale = 1f;
+
+        // What the settings ask for: a fixed scale, or (RequestedRenderLines != 0) the video
+        // height the shown picture is rendered at, the scale following its content lines.
+        internal static float RequestedRenderScale = 1f;
+        internal static int RequestedRenderLines;
+
+        // A GS size -> the image's size, rounded up so the image holds every scaled GS pixel.
+        internal static int Phys(int gs) => RenderScale == 1f ? gs : (int)Math.Ceiling(gs * (double)RenderScale);
+
         private VkColorTarget CreateColor(int w, int h, uint fbw, uint psm, VkCommandBuffer cmd, [CallerLineNumber] int line = 0)
         {
             VkColorTarget t = RentColorTarget(w, h);
@@ -968,10 +1507,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return t;
             }
 
-            t = new VkColorTarget { Width = w, Height = h, Fbw = fbw, Psm = psm };
+            t = new VkColorTarget { Width = w, Height = h, PhysWidth = Phys(w), PhysHeight = Phys(h), Fbw = fbw, Psm = psm };
             VkImageUsageFlags colorUsage = ColorTargetUsage(device);
 
-            t.Image = device.CreateImage2D(ColorFormat, w, h, colorUsage, out t.Memory);
+            t.Image = device.CreateImage2D(ColorFormat, t.PhysWidth, t.PhysHeight, colorUsage, out t.Memory);
             t.View = device.CreateImageView(t.Image, ColorFormat, VkImageAspectFlags.Color);
             
             // One-time Undefined -> General; the image stays in GENERAL for life.
@@ -998,12 +1537,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 Width = w,
                 Height = h,
+                PhysWidth = Phys(w),
+                PhysHeight = Phys(h),
                 BaseBytes = key,
                 Fbw = fbw,
                 Psm = zpsm,
                 MaxDrawnY = 0,
             };
-            t.Image = device.CreateImage2D(DepthFormat, w, h, DepthTargetUsage, out t.Memory);
+            t.Image = device.CreateImage2D(DepthFormat, t.PhysWidth, t.PhysHeight, DepthTargetUsage, out t.Memory);
             t.View = device.CreateImageView(t.Image, DepthFormat, VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil);
             t.DepthReadView = device.CreateImageView(t.Image, DepthFormat, VkImageAspectFlags.Depth);
             
@@ -1017,19 +1558,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private void CopyColor(VkCommandBuffer cmd, VkColorTarget src, VkColorTarget dst)
         {
-            device.ImageCopy(src.Image, dst.Image, Math.Min(src.Width, dst.Width), Math.Min(src.Height, dst.Height));
+            device.ImageCopy(src.Image, dst.Image, Math.Min(src.PhysWidth, dst.PhysWidth), Math.Min(src.PhysHeight, dst.PhysHeight));
         }
 
         private void CopyDepth(VkDepthTarget src, VkDepthTarget dst)
         {
             device.ImageCopyDepthStencil(src.Image, dst.Image,
-                Math.Min(src.Width, dst.Width), Math.Min(src.Height, dst.Height));
+                Math.Min(src.PhysWidth, dst.PhysWidth), Math.Min(src.PhysHeight, dst.PhysHeight));
         }
 
         private void DestroyColor(VkColorTarget t, [CallerLineNumber] int line = 0)
         {
             if (t != null) // DIAG
                 Diagnostics.SurfaceEvent(5, t.BaseBytes, t.Width, t.Height, t.Fbw, t.Psm, line); // DIAG
+            if (t != null) // DIAG
+                Diagnostics.TargetEvent(4, t.BaseBytes, 0, 0, t.Width, t.Height, 0, 0, line); // DIAG
             RetireColor(t);
         }
 
@@ -1056,9 +1599,40 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // CSR RESET retains alternate GPU target views. A new game cannot:
         // those views still contain the previous game's frame/depth pixels.
+        // The depth attachment of draws that neither read nor write Z over their own color
+        // target (VkHardwareRenderer.DepthFreeOverColor): an image that is no view of GS
+        // memory, never imported, resolved or aliased. Its contents are never tested.
+        private VkDepthTarget detachedDepth;
+
+        public VkDepthTarget GetDetachedDepth(int width, int height, uint fbw, uint zpsm, VkCommandBuffer cmd)
+        {
+            int w = Math.Clamp(width, 1, 2048);
+            int h = Math.Clamp(height, 1, 2048);
+            VkDepthTarget t = detachedDepth;
+            if (t != null && (t.Width < w || t.Height < h || t.PhysWidth != Phys(t.Width) || t.PhysHeight != Phys(t.Height)))
+            {
+                RetireDepth(t);
+                detachedDepth = t = null;
+            }
+            if (t == null)
+            {
+                t = CreateDepth(uint.MaxValue, w, h, fbw, zpsm, cmd);
+                t.Initialized = false;
+                t.AliasPending = false;
+                t.AliasWhole = false;
+                t.Dirty.Clear();
+                detachedDepth = t;
+            }
+            t.Fbw = fbw;
+            t.Psm = zpsm;
+            return t;
+        }
+
         public void ClearForColdBoot()
         {
             ClearDeferred();
+            RetireDepth(detachedDepth);
+            detachedDepth = null;
 
             foreach (VkColorTarget target in alternateColorTargets)
                 RetireColor(target);
@@ -1071,6 +1645,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void Dispose()
         {
+            if (detachedDepth != null)
+                DestroyDepthImmediate(detachedDepth);
+            detachedDepth = null;
             foreach (VkColorTarget target in colorTargets.Values)
                 DestroyColorImmediate(target);
             colorTargets.Clear();

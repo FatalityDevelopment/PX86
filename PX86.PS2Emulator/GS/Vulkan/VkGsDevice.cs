@@ -63,6 +63,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private volatile bool swapchainDirty;
         private VkResult lastAcquireFailure = VkResult.Success;
         private int swapchainRequestedWidth, swapchainRequestedHeight;
+        // Points wider than one pixel can be drawn (VkPhysicalDeviceFeatures.largePoints).
+        public bool LargePoints;
+        // Lines wider than one pixel can be drawn (VkPhysicalDeviceFeatures.wideLines), up to
+        // MaxLineWidth.
+        public bool WideLines;
+        public float MaxLineWidth = 1f;
 
         // Per frame-in-flight resources.
         private readonly VkCommandPool[] commandPools = new VkCommandPool[FramesInFlight];
@@ -70,7 +76,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Every command buffer a frame slot has handed out (index 0 = the slot's first);
         // commandBuffers[slot] is the one being recorded. All come from the slot's pool, so
         // the slot's vkResetCommandPool recycles them together.
-        // 32 was reached around the middle of a heavy frame (SOCOM ~50 overlap submits a
+        // 32 was reached around the middle of a heavy frame (~50 overlap submits a
         // frame): from there the frame's work stayed unsubmitted until the next readback or
         // present, which then waited for all of it on the GPU.
         public const int MaxSubmitsPerSlot = 256;
@@ -221,6 +227,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader.AsSpan(12), bestProps.deviceID);
             new ReadOnlySpan<byte>(bestProps.pipelineCacheUUID, 16).CopyTo(pipelineCacheHeader.AsSpan(16));
             UboOffsetAlignment = Math.Max(16, bestProps.limits.minUniformBufferOffsetAlignment);
+            MaxLineWidth = Math.Max(1f, bestProps.limits.lineWidthRange[1]);
         }
 
         private int FindQueueFamily(VkPhysicalDevice candidate)
@@ -295,8 +302,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 fragmentStoresAndAtomics = probe2.features.fragmentStoresAndAtomics,
                 dualSrcBlend = probe2.features.dualSrcBlend,
+                // A GS point is one GS pixel: above native scale that is wider than one.
+                largePoints = probe2.features.largePoints,
+                // A GS line is one GS pixel wide: above native scale that is wider than one.
+                wideLines = probe2.features.wideLines,
                 geometryShader = false,
             };
+            LargePoints = probe2.features.largePoints;
+            WideLines = probe2.features.wideLines;
             var enable12 = new VkPhysicalDeviceVulkan12Features
             {
                 timelineSemaphore = true,

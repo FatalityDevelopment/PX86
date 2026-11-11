@@ -1632,7 +1632,7 @@ namespace PX86.PS2Emulator.EE
             // SSE2 8-lane signed half multiply: pmullw/pmulhw + unpack to dword products.
             int rs = op.Rs << GprShift, rt = op.Rt << GprShift;
             EmitPackedHalfProductsToHilo(x, p, rs, rt, false, false);
-            EmitStoreHiloWordsToRd(x, p, op.Rd);
+            EmitHalfProductsToRd(x, p, op.Rd);
             return true;
         }
 
@@ -1642,7 +1642,7 @@ namespace PX86.PS2Emulator.EE
             // SSE2 product vector, then packed dword add against the LO/HI pairs already in HI/LO state.
             int rs = op.Rs << GprShift, rt = op.Rt << GprShift;
             EmitPackedHalfProductsToHilo(x, p, rs, rt, true, false);
-            EmitStoreHiloWordsToRd(x, p, op.Rd);
+            EmitHalfProductsToRd(x, p, op.Rd);
             return true;
         }
 
@@ -1652,7 +1652,7 @@ namespace PX86.PS2Emulator.EE
             // SSE2 product vector, then packed dword subtract against the LO/HI pairs already in HI/LO state.
             int rs = op.Rs << GprShift, rt = op.Rt << GprShift;
             EmitPackedHalfProductsToHilo(x, p, rs, rt, true, true);
-            EmitStoreHiloWordsToRd(x, p, op.Rd);
+            EmitHalfProductsToRd(x, p, op.Rd);
             return true;
         }
 
@@ -2118,6 +2118,19 @@ namespace PX86.PS2Emulator.EE
                 x.MovMem32(hiloBase, hiloBankOffset + (hiloRegBase + 0), p.T1);
                 x.MovMem32(hiloBase, hiloBankOffset + (hiloRegBase + 4), p.T0);
             }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void EmitHalfProductsToRd(X64Emitter x, X64RegPlan p, int rdReg)
+        {
+            // After EmitPackedHalfProductsToHilo, XMM2 = [LO0.lo, LO0.hi, HI0.lo, HI0.hi] and
+            // XMM3 = [LO1.lo, LO1.hi, HI1.lo, HI1.hi] -- the values just stored to HI/LO. rd is
+            // their even words, [LO0.lo, HI0.lo, LO1.lo, HI1.lo]: taken from the registers
+            // rather than read back through the four stores that wrote them.
+            if (rdReg == 0) return;
+            x.MovdquReg(0, 2);
+            x.Shufps(0, 3, 0x88);
+            x.MovdquStore(p.GPrBase, rdReg << GprShift, 0);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

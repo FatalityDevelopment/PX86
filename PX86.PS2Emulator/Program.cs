@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -294,6 +294,12 @@ namespace PX86.PS2Emulator
         {
             Dictionary<string, string> values = ReadConsoleSettings();
 
+            // Internal resolution: the GS renderer applies a change between frames.
+            PX86.PS2Emulator.GS.Vulkan.VkSurfaceCache.RequestedRenderScale =
+                PX86.Menus.ConsoleSettings.Playstation2.RenderScaleOf(Setting(values, "render_size"));
+            PX86.PS2Emulator.GS.Vulkan.VkSurfaceCache.RequestedRenderLines =
+                PX86.Menus.ConsoleSettings.Playstation2.RenderLinesOf(Setting(values, "render_size"));
+
             string selectedBios = AbsolutePath(Setting(values, "bios_file"));
             if (selectedBios != biosPath && !running)
                 LoadBios(selectedBios);
@@ -465,6 +471,16 @@ namespace PX86.PS2Emulator
             bool useUsb = Enabled(values, "usb_keyboard_enabled", true) &&
                 Setting(values, "usb_keyboard_mode") == "Virtual Keyboard";
             KeyboardPad.SetInputMode(useUsb ? KeyboardInputMode.UsbKeyboard : KeyboardInputMode.Controller);
+            int leftLevel = int.TryParse(Setting(values, "left_stick_input_level"), out int ll) ? ll : 100;
+            int rightLevel = int.TryParse(Setting(values, "right_stick_input_level"), out int rl) ? rl : 100;
+            int leftPartial = int.TryParse(Setting(values, "left_stick_partial_level"), out int lp) ? lp : 50;
+            int rightPartial = int.TryParse(Setting(values, "right_stick_partial_level"), out int rp) ? rp : 50;
+            KeyboardPad.ConfigureSticks(leftLevel, rightLevel,
+                Setting(values, "key_left_stick_partial", "Shift"), leftPartial,
+                Setting(values, "key_right_stick_partial", "Shift"), rightPartial,
+                Enabled(values, "usb_keyboard_enabled", true) &&
+                    Setting(values, "usb_keyboard_mode") == "Hot-Key Swap Inputs"
+                    ? Setting(values, "usb_keyboard_hotkey", "Ctrl+F12") : string.Empty);
             settingsPending = true;
             if (!running)
                 LoadSettings();
@@ -637,11 +653,19 @@ namespace PX86.PS2Emulator
             graphics.LinkResize(() => renderer.vkRenderer?.NoteSurfaceResized());
             graphics.LinkInput((key, lParam, control) =>
             {
+                // One-shot GS cache rebuild at the current resolution (Ctrl+F9).
+                if (key == 0x78 && control)
+                {
+                    if ((lParam.ToInt64() & (1L << 30)) == 0)
+                        renderer.RequestSameScaleRebuild();
+                    return;
+                }
                 if (Diagnostics.HandleKey(key, control)) // DIAG
                     return; // DIAG
                 RouteKey(key, lParam, true);
             },
                 (key, lParam) => RouteKey(key, lParam, false), KeyboardPad.ClearPressed, null);
+            rawShiftAvailable = graphics.LinkPhysicalShift((key, down) => KeyboardPad.RouteHostKey(key, down));
             if (GameConsole.Audio.Init(48000) < 0)
             {
                 error = "PX86 audio initialization failed.";
@@ -663,13 +687,19 @@ namespace PX86.PS2Emulator
             running = true;
             return 0;
         }
+        private static volatile bool rawShiftAvailable;
+
         private static void RouteKey(int key, IntPtr lParam, bool down)
         {
             int scanCode = (int)((lParam.ToInt64() >> 16) & 0xFF);
             bool extended = (lParam.ToInt64() & (1L << 24)) != 0;
             string? name = KeyboardPadKeyNames.FromWindowsKey(key, scanCode, extended);
-            if (name != null)
-                KeyboardPad.RouteHostKey(name, down);
+            if (name == null) return;
+
+            // Physical Shift transitions are supplied by raw keyboard input, which does
+            // not include the simulated Shift releases Windows inserts for NumPad keys.
+            if (rawShiftAvailable && (name == "LeftShift" || name == "RightShift")) return;
+            KeyboardPad.RouteHostKey(name, down);
         }
 
         //============================================================================================================================================================== Start Emulator
@@ -963,7 +993,11 @@ namespace PX86.PS2Emulator
 
                 //---------------------------------------------------------------------------------------------------------------- VU0 Runner
                 long vuRan = 0;
-                if (!(eeRecompiler && JITx86.ChainVu0Emitted) && vu0.Running)
+                // A VU0 parked in a spin is left behind until something it reads changes
+                // (the EE chain tail does the same; X86ChainInit).
+                bool vu0Parked = vu0.runState->SmartGateRow != 0 &&
+                    unchecked(ee.CPr[9] - vu0.runState->Count) < 0x40000000u;
+                if (!(eeRecompiler && JITx86.ChainVu0Emitted) && vu0.Running && !vu0Parked)
                 {
                     if (hw.vif.vu0SmartV2Mode)
                         vuRan = vu0.SmartV2RunX86Chain();

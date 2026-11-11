@@ -43,6 +43,7 @@ namespace PX86.N64Emulator
             runState->CountPhase = reader.ReadByte();
             runState->ExceptionCoprocessor = reader.ReadByte();
             *tlb.Mode = reader.ReadByte();
+            runState->RefreshedStatus = NoRefreshedStatus;
             for (int i = 0; i < tlb.Entries.Length; i++)
             {
                 tlb.Entries[i] = new TLB.Entry

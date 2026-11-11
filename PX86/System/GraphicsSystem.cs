@@ -30,6 +30,8 @@ namespace PX86
             window.OnMouseMessage = mouse;
         }
 
+        public bool LinkPhysicalShift(Action<string, bool>? callback) => window.LinkPhysicalShift(callback);
+
         public void LinkGameCursor(Func<int, int, bool>? callback) => window.OnGameCursor = callback;
 
         // The console owns the panel; this host only attaches its native window.

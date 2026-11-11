@@ -68,6 +68,24 @@ namespace PX86.N64Emulator
             // COP0 is the SP and DP registers: the hardware's own handlers.
             s.Set(OpIndexes.ASM_MFC0, (X64Emitter x, X64RegPlan p, ref ICacheEntry op) =>
             {
+                // Microcode polls SP_STATUS, SP_DMA_FULL/BUSY and the DP registers in
+                // wait loops. Those reads have no side effects (SP_SEMAPHORE's does), so
+                // they read the word in place of calling ReadCop0.
+                if (op.Rd is 4 or 5 or 6 || op.Rd is >= 8 and <= 15)
+                {
+                    if (op.Rt == 0) return;
+                    if (op.Rd == 4)
+                        x.Mov32(X64Reg.RAX, X64Reg.R14, StateStatus);
+                    else if (op.Rd is 5 or 6)
+                        x.Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
+                    else
+                    {
+                        x.MovReg64Imm64(X64Reg.RAX, (long)Unsafe.AsPointer(ref _rsp.Controller.DpcRegisters[op.Rd - 8]));
+                        x.Mov32(X64Reg.RAX, X64Reg.RAX, 0);
+                    }
+                    x.MovMem32(X64Reg.RBX, GprOffset(op.Rt), X64Reg.RAX);
+                    return;
+                }
                 x.MovReg32Imm32(X64Reg.RCX, op.Rd);
                 x.MovReg64Imm64(X64Reg.RAX, (long)(delegate* unmanaged[Cdecl]<int, uint>)&ReadCop0);
                 x.CallReg(X64Reg.RAX);

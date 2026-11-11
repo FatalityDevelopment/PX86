@@ -1,4 +1,4 @@
-namespace PX86.PS2Emulator.GS.Vulkan
+﻿namespace PX86.PS2Emulator.GS.Vulkan
 {
     internal static class VkShaders
     {
@@ -33,8 +33,8 @@ layout(std140, set = 0, binding = 0) uniform DrawConstants {
     uvec4 u_tex0;      // x=TBP0 (256B units), y=TBW (64px units), z=PSM, w=(width | height<<16)
     uvec4 u_tex1;      // x=TCC, y=TFX, z=CBP (256B units), w=CPSM
     uvec4 u_tex2;      // x=CSA, y=CSM, z=TEXCLUT CBW px, w=(COU px | COV<<16)
-    uvec4 u_clamp;     // x=(WMS | WMT<<16), y=(MINU | MAXU<<16), z=(MINV | MAXV<<16), w=(texEn | useUV<<1 | linear<<2 | fromTarget<<3)
-    uvec4 u_texa;      // x=TA0, y=TA1, z=AEM, w=alphaPassMode (0=single, 1=keep pass, 2=keep fail)
+    uvec4 u_clamp;     // x=(WMS | WMT<<16), y=(MINU | MAXU<<16), z=(MINV | MAXV<<16), w=(texEn | useUV<<1 | linear<<2 | fromTarget<<3 ... | nativeIndexedSample<<8)
+    uvec4 u_texa;      // x=TA0, y=TA1, z=AEM, w unused
     uvec4 u_rtTex;     // x=source width, y=height, z=TEX1.MMAG, w=TEX1.MMIN
     uvec4 u_mip0;       // TBP1, TBW1, TBP2, TBW2
     uvec4 u_mip1;       // TBP3, TBW3, TBP4, TBW4
@@ -45,7 +45,20 @@ layout(std140, set = 0, binding = 0) uniform DrawConstants {
     uvec4 u_blend2;    // x=FIX, y=flags (readDst|PABE<<1|FBA<<2|COLCLAMP<<3|DATE<<4|DATM<<5|DITHER<<6|ABE<<7), z=partial FBMSK, w=frame PSM
     uvec4 u_dimx;      // x=DIMX lo32, y=DIMX hi32
     uvec4 u_depth;     // x=ZPSM, y=fragment depth clamp, z=AA1 interior Z, w=reserved
-};";
+    vec4 u_resolution; // x=internal resolution scale (target images are their GS size times it), y=point/line centre shift, z=sprites snap to native pixels, w unused
+};
+#define GS_SCALE u_resolution.x
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
+// The texture image is a render target (image-sourced, not a decoded GS texture): only a
+// target is held at the internal resolution; a decoded texture is at its own texel size.
+#define GS_TEX_SCALE (((u_clamp.w & 24u) == 8u) ? GS_SCALE : 1.0)
+";
 
         public const string GsTextureFilterGlsl = @"
 float GsRawLod(float q)
@@ -64,6 +77,22 @@ bool UseLinearFilter(float q)
         return u_rtTex.z != 0u;
     uint mmin = u_rtTex.w;
     return mmin == 1u || mmin == 4u || mmin == 5u;
+}
+
+// CT16/CT16S render targets store bit 15 as 0/1 alpha. A 16-bit TEX0 read
+// expands that bit with TEXA (TA0/TA1/AEM), including transparent black.
+// Expand each texel BEFORE filtering: expanding a filtered bit-15 result would
+// give different alpha values and break the GS's alpha-test/blending behavior.
+vec4 ExpandResident16Texa(vec4 c)
+{
+    if ((u_clamp.w & 512u) != 0u)
+    {
+        bool bit15 = c.a >= 0.5;
+        bool rgbZero = all(lessThan(c.rgb, vec3(0.5 / 255.0)));
+        uint a = bit15 ? u_texa.y : ((u_texa.z != 0u && rgbZero) ? 0u : u_texa.x);
+        c.a = float(a) / 128.0;
+    }
+    return c;
 }
 ";
 
@@ -392,7 +421,16 @@ void WriteGsDepth()
 {
 #ifdef GS_FRAGMENT_DEPTH_CLAMP
     // Clamp the interpolated GS Z, not the endpoints of its plane.
-    gl_FragDepth = min(v_gsDepth, 1.0);
+    // Z interpolates as an unsigned 32-bit GS value. A 16/24-bit ZBUF stores
+    // only its low bits; clamping to 1.0 before the format conversion turns
+    // valid wrapped values into a fully saturated depth surface instead.
+    float raw = max(floor(v_gsDepth + 0.5), 0.0);
+    if (u_depth.x == 0x31u)
+        gl_FragDepth = mod(raw, 16777216.0) / 16777215.0;
+    else if (u_depth.x == 0x32u || u_depth.x == 0x3Au)
+        gl_FragDepth = mod(raw, 65536.0) / 65535.0;
+    else
+        gl_FragDepth = min(raw / 4294967295.0, 1.0);
 #endif
 }
 ";
@@ -413,20 +451,41 @@ layout(location = 2) out vec3 v_stq;
 layout(location = 3) out vec2 v_uv;
 layout(location = 4) noperspective out vec3 v_bary;
 layout(location = 5) out float v_gsDepth;
+layout(location = 6) flat out uint v_alphaPass; // the draw's firstInstance: 0=single, 1=keep pass, 2=keep fail
 
 void main()
 {
     vec2 a_pos = vec2(a_pos_fixed) * (1.0 / 16.0) + vec2(u_rtScale.w);
+    // A point or line covers one GS pixel across: centred on its image pixels.
+    if (u_misc.w <= 1u)
+        a_pos += vec2(u_resolution.y);
+    // A sprite above scale 1 covers exactly the GS pixels the GS covers (pixel x when
+    // x + 0.05/16 is inside it): each corner moves to that edge, so neighbouring sprites
+    // meet without a gap or an overlap at any scale. v_bary keeps the corner's GS
+    // position for the fragment's texture mapping.
+    else if (u_misc.w == 3u && u_resolution.z != 0.0)
+        a_pos = ceil(vec2(a_pos_fixed) * (1.0 / 16.0) - vec2(0.003125)) + vec2(u_rtScale.w);
     vec2 a_uv = vec2(a_uv_fixed) * (1.0 / 16.0);
-    v_gsDepth = float(a_z) * u_rtScale.z;
-    float z = min(v_gsDepth, 1.0);
+    // ZBUF.PSM determines the stored Z bit-width independently of FRAME.PSM.
+    // XYZ2 can supply a full 32-bit Z even with a 16/24-bit ZBUF. Preserve
+    // the unmasked value for interpolation in the fragment-depth path, but
+    // map constant/in-range Z into Vulkan depth using its stored low bits.
+    uint zMask = u_depth.x == 0x31u ? 0x00FFFFFFu :
+        (u_depth.x == 0x32u || u_depth.x == 0x3Au ? 0x0000FFFFu : 0xFFFFFFFFu);
+    v_gsDepth = float(a_z);
+    float z = min(float(a_z & zMask) * u_rtScale.z, 1.0);
     gl_Position = vec4(a_pos.x * u_rtScale.x - 1.0, a_pos.y * u_rtScale.y - 1.0, z, 1.0);
+#if GS_LARGE_POINTS
+    gl_PointSize = GS_SCALE; // one GS pixel
+#else
     gl_PointSize = 1.0;
+#endif
     v_color = vec4(vec3(a_color.rgb) / 255.0, float(a_color.a) / 128.0);
     v_fog = float(a_fog) / 255.0;
     v_stq = a_stq;
     v_uv = a_uv;
     v_bary = a_bary;
+    v_alphaPass = uint(gl_InstanceIndex);
 }";
 
         // Specialized fast path for the common hardware-renderer case:
@@ -441,16 +500,20 @@ vec4 SafeRtFetch(ivec2 p)
     ivec2 sz = textureSize(u_rtTexture, 0);
     if (sz.x <= 0 || sz.y <= 0)
         return vec4(0.0);
+    // p is a GS texel of the image. A render target holds it GS_SCALE times larger; a
+    // decoded texture holds it as it is.
+    p = ivec2(floor((vec2(p) + 0.496875) * GS_TEX_SCALE + 0.5));
     vec4 c = texelFetch(u_rtTexture, clamp(p, ivec2(0), sz - ivec2(1)), 0);
     // Recover stored GS bytes before filtering; RGBA16F cannot represent n/255 exactly.
     c.rgb = round(c.rgb * 255.0) / 255.0;
-    return c;
+    return ExpandResident16Texa(c);
 }
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in float v_fog;
 layout(location = 2) in vec3 v_stq;
 layout(location = 3) in vec2 v_uv;
 layout(location = 4) noperspective in vec3 v_bary;
+layout(location = 6) flat in uint v_alphaPass;
 layout(location = 0) out vec4 o_color;
 #ifdef GS_DUAL_SOURCE
 layout(location = 0, index = 1) out vec4 o_color1;
@@ -472,8 +535,183 @@ int FastClampCoord(int c, int size, uint mode, uint minv, uint maxv)
     return m < 0 ? m + size : m;
 }
 
+
+// A render target sampled above scale 1, keeping what was drawn at the internal resolution.
+// The GS's own sampling is evaluated at this pixel's native sample (its GS pixel's x +
+// 0.05/16): the texel nearest picks, or bilinear's four texels and 4-bit weights. Each of
+// those GS texels is then read at the image pixel as far inside it as this sample is from
+// the native one (counted from its last image pixel where the texture runs backwards).
+// So a filter keeps its GS footprint and weights (a blur spreads as far as on the GS), a
+// 1:1 copy reads its own image pixels whatever sub-texel offset it carries, and wrap and
+// clamp choose GS texels as the GS does. At scale 1 it is the GS sampling.
+int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
+{
+    int a = int(floor(float(px) / GS_SCALE + 0.003125));
+    int q = a - off;
+    int qc = FastClampCoord(q, size, mode, minv, maxv);
+    if (qc == q)
+        return px;
+    int lo = int(ceil((float(qc + off) - 0.003125) * GS_SCALE));
+    int hi = max(lo, int(ceil((float(qc + off + 1) - 0.003125) * GS_SCALE)) - 1);
+    // Clamped: the clamped-to texel's near edge. Repeated: the same place in the texel.
+    if (mode == 1u || mode == 2u)
+        return qc > q ? lo : hi;
+    int first = int(ceil((float(a) - 0.003125) * GS_SCALE));
+    return clamp(lo + (px - first), lo, hi);
+}
+
+vec4 HiResRtFetch(int x, int y)
+{
+    ivec2 sz = textureSize(u_rtTexture, 0);
+    if (sz.x <= 0 || sz.y <= 0)
+        return vec4(0.0);
+    vec4 c = texelFetch(u_rtTexture, clamp(ivec2(x, y), ivec2(0), sz - ivec2(1)), 0);
+    // Recover stored GS bytes before filtering; RGBA16F cannot represent n/255 exactly.
+    c.rgb = round(c.rgb * 255.0) / 255.0;
+    return ExpandResident16Texa(c);
+}
+
+// A sampled resident render target already contains physical enhanced-resolution
+// pixels. Preserve its continuously interpolated UV coordinates throughout copy,
+// resize, and post-processing draws. Reconstructing those UVs from the destination's
+// *native GS pixel* makes a source-coordinate discontinuity every time the source
+// moves by a non-integral number of GS texels (notably in successive BIOS image
+// reduction passes). Sampling physical pixels directly avoids those seams.
+//
+// TEX0 samples a resident image in physical pixel space. A snapped 1:1 sprite
+// interpolates UV=(physicalPixel+0.5)/GS_SCALE at each destination pixel centre;
+// bilinear sampling must remove half a PHYSICAL pixel before fetching. Native
+// texel-centre offsets must not be multiplied by the internal resolution scale.
+vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
+    uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv, bool linear)
+{
+    if (!linear)
+    {
+        ivec2 p = ivec2(floor(pixel + vec2(0.5)));
+        return HiResRtFetch(
+            HiResTexel(p.x, ox, texW, wms, minu, maxu),
+            HiResTexel(p.y, oy, texH, wmt, minv, maxv));
+    }
+
+    ivec2 p = ivec2(floor(pixel));
+    vec2 f = fract(pixel);
+    int x0 = HiResTexel(p.x, ox, texW, wms, minu, maxu);
+    int y0 = HiResTexel(p.y, oy, texH, wmt, minv, maxv);
+    vec4 c00 = HiResRtFetch(x0, y0);
+    if (f.x < 0.00001 && f.y < 0.00001)
+        return c00;
+    if (f.y < 0.00001)
+    {
+        int x1 = HiResTexel(p.x + 1, ox, texW, wms, minu, maxu);
+        return mix(c00, HiResRtFetch(x1, y0), f.x);
+    }
+    int y1 = HiResTexel(p.y + 1, oy, texH, wmt, minv, maxv);
+    if (f.x < 0.00001)
+        return mix(c00, HiResRtFetch(x0, y1), f.y);
+    int x1 = HiResTexel(p.x + 1, ox, texW, wms, minu, maxu);
+    vec4 c10 = HiResRtFetch(x1, y0);
+    vec4 c01 = HiResRtFetch(x0, y1);
+    vec4 c11 = HiResRtFetch(x1, y1);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// A resident Vulkan target is a physical high-resolution image. Its texels must
+// not be grouped back into GS-sized blocks: doing that makes postprocessed 1:1
+// copies lose their previously rendered detail (notably the BIOS background).
+//
+// The other case is real minification. When one destination image pixel covers
+// multiple PHYSICAL source pixels, selecting one bilinear sample aliases that
+// source. In particular, a 448-to-224 line conversion is a 2:1 minification even
+// when both images are internally enhanced. Filter the source footprint in that
+// case, without applying another native-texel filter on top of the image.
+// Nearest above scale 1: the GS texel this pixel's native sample selects, read at the
+// image pixel as far inside that texel as this pixel is inside its own GS pixel. A
+// continuous physical mapping instead lets a GS pixel's far physical rows/columns read
+// the next texel at a fractional scale -- across a strip or page boundary of a texture
+// shuffle that is another pass's data (Splinter Cell PT's shadow: dashes at 720p).
+vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
+    uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv)
+{
+    vec2 gPhys = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+    vec2 gCell = floor(gPhys);
+    vec2 d = (gCell + vec2(0.003125) - gPhys) * GS_SCALE;
+    vec2 uvN = uvTexel + dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
+    int tu = FastClampCoord(int(floor(uvN.x)), texW, wms, minu, maxu) + ox;
+    int tv = FastClampCoord(int(floor(uvN.y)), texH, wmt, minv, maxv) + oy;
+    ivec2 destLo = ivec2(ceil((gCell - vec2(0.003125)) * GS_SCALE));
+    ivec2 off = ivec2(floor(gl_FragCoord.xy)) - destLo;
+    int lox = int(ceil((float(tu) - 0.003125) * GS_SCALE));
+    int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
+    int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
+    int hiy = max(loy, int(ceil((float(tv + 1) - 0.003125) * GS_SCALE)) - 1);
+    return HiResRtFetch(clamp(lox + off.x, lox, hix), clamp(loy + off.y, loy, hiy));
+}
+
+vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
+{
+    uint wms = u_clamp.x & 0xFFFFu, wmt = u_clamp.x >> 16;
+    uint minu = u_clamp.y & 0xFFFFu, maxu = u_clamp.y >> 16;
+    uint minv = u_clamp.z & 0xFFFFu, maxv = u_clamp.z >> 16;
+    int ox = int(u_texSource.x), oy = int(u_texSource.y);
+    // GS bilinear sampling is based on the source texel's half-texel center,
+    // not half of one upscaled Vulkan pixel. Subtract that GS texel-center
+    // origin before mapping the continuous UV into physical source pixels.
+    // The 0.05/16 GS subpixel bias is already present in the interpolated UV;
+    // keeping it in this origin aligns 1:1 copies and offset reduction passes.
+    // Nearest selection uses the GS subpixel rule without the half texel.
+    float sampleOrigin = linear ? 0.503125 : 0.003125;
+    vec2 source = (uvTexel + vec2(ox, oy) - vec2(sampleOrigin)) * GS_SCALE;
+    if (!linear)
+        return NearestTexelLocal(uvTexel, ox, oy, texW, texH, wms, wmt, minu, maxu, minv, maxv);
+
+    vec2 dx = dFdx(source);
+    vec2 dy = dFdy(source);
+    // Each destination physical fragment advances by this many source-image
+    // pixels along the X/Y texture axis. 1:1 copies have footprint (1,1).
+    vec2 footprint = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
+    // The GS specifies the source position for each field. Keep that position:
+    // shifting an individual resident-texture read by a whole native row
+    // misaligns it with other passes drawing into the same target.
+    vec2 reduction = max(footprint - vec2(1.0), vec2(0.0));
+    if (reduction.x < 0.001 && reduction.y < 0.001)
+        return HiResFilteredFetch(source, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true);
+
+    // Minification is performed in physical image pixels. Do not recenter the
+    // lookup on native GS texels: a 2:1 copy would then interpolate between
+    // native pixel centres, discarding the enhanced subpixel positions drawn
+    // into the source target. Preserve the continuous source coordinate and
+    // filter only over the physical footprint of the destination fragment.
+    vec2 center = source;
+    vec2 radius = reduction * 0.5;
+    vec2 horiz = vec2(radius.x, 0.0), vert = vec2(0.0, radius.y);
+    // Use two symmetric samples in each truly minified axis. A 2:1 vertical
+    // reduction consequently combines physical source rows rather than skipping
+    // every second row; a 1:1 sprite never receives these extra samples.
+    if (radius.x < 0.001)
+        return 0.5 * (HiResFilteredFetch(center - vert, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true) +
+            HiResFilteredFetch(center + vert, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true));
+    if (radius.y < 0.001)
+        return 0.5 * (HiResFilteredFetch(center - horiz, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true) +
+            HiResFilteredFetch(center + horiz, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true));
+    return 0.25 * (HiResFilteredFetch(center - horiz - vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center - horiz + vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center + horiz - vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center + horiz + vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true));
+}
+
 vec4 FastSampleImage(vec2 uvTexel, int texW, int texH, bool linear)
 {
+    if (GS_TEX_SCALE != 1.0)
+        return SampleTargetHiRes(uvTexel, texW, texH, linear);
     uint wms = u_clamp.x & 0xFFFFu;
     uint wmt = u_clamp.x >> 16;
     if (!linear)
@@ -551,7 +789,7 @@ void main()
 
     if (u_misc.x >= 2u)
     {
-        uint line = uint(gl_FragCoord.y) & 1u;
+        uint line = uint(GS_PIXEL_OF(gl_FragCoord.xy).y) & 1u;
         if ((u_misc.x == 2u && line == 0u) || (u_misc.x == 3u && line == 1u))
             discard;
     }
@@ -566,6 +804,31 @@ void main()
             float q = v_stq.z == 0.0 ? 1.0 : v_stq.z;
             uvTexel = vec2(v_stq.x / q * float(u_tex0.w & 0xFFFFu),
                            v_stq.y / q * float(u_tex0.w >> 16));
+        }
+        // Snapping a sprite's corners preserves GS coverage, but its texture must
+        // still advance at every physical fragment. Quantizing texture coordinates
+        // back to the native GS sample repeats one low-resolution texel across the
+        // enlarged image, discarding the detail internal resolution is meant to keep.
+        // Rebuild the continuous UV from the sprite's original (unsnapped) corners.
+        if (u_resolution.z != 0.0 && u_misc.w == 3u)
+        {
+            float bx = dFdx(v_bary.x), by = dFdy(v_bary.y);
+            vec2 slope = vec2(bx != 0.0 ? dFdx(uvTexel.x) / bx : 0.0, by != 0.0 ? dFdy(uvTexel.y) / by : 0.0);
+            vec2 g = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+            uvTexel += (g - v_bary.xy) * slope;
+        }
+        // Bit 256: an 8/4-bit texture whose pages hold a render target -- framebuffer
+        // bytes read back as indices (channel extraction, palette color grading). Each
+        // GS pixel reads the bytes at its own native sample; the texel pitch is not the
+        // pixel pitch there (two T8 texels per CT32 pixel), so sampling every physical
+        // fragment reads its neighbour's bytes -- another channel -- across part of the
+        // pixel. Evaluate the GS's own sample point, as the GS does.
+        if ((u_clamp.w & 256u) != 0u)
+        {
+            vec2 gPhysical = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+            vec2 gNative = floor(gPhysical) + vec2(0.003125);
+            vec2 d = (gNative - gPhysical) * GS_SCALE;
+            uvTexel += dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
         }
 
         int texW = int(u_tex0.w & 0xFFFFu);
@@ -603,7 +866,7 @@ void main()
             case 6u: pass = a > aref; break;
             default: pass = a != aref; break;
         }
-        uint mode = u_texa.w;
+        uint mode = v_alphaPass;
         if (mode < 2u) { if (!pass) discard; }
         else { if (pass) discard; }
     }
@@ -611,7 +874,7 @@ void main()
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
 
-    o_color = FinishGsPixel(c, vec4(0.0), ivec2(gl_FragCoord.xy));
+    o_color = FinishGsPixel(c, vec4(0.0), GS_PIXEL_OF(gl_FragCoord.xy));
 #ifdef GS_DUAL_SOURCE
     o_color1 = gsBlendSrc1;
 #endif
@@ -642,10 +905,13 @@ vec4 SafeRtFetch(ivec2 p)
     ivec2 sz = textureSize(u_rtTexture, 0);
     if (sz.x <= 0 || sz.y <= 0)
         return vec4(0.0);
+    // p is a GS texel of the image. A render target holds it GS_SCALE times larger; a
+    // decoded texture holds it as it is.
+    p = ivec2(floor((vec2(p) + 0.496875) * GS_TEX_SCALE + 0.5));
     vec4 c = texelFetch(u_rtTexture, clamp(p, ivec2(0), sz - ivec2(1)), 0);
     // Recover stored GS bytes before filtering; RGBA16F cannot represent n/255 exactly.
     c.rgb = round(c.rgb * 255.0) / 255.0;
-    return c;
+    return ExpandResident16Texa(c);
 }
 layout(set = 2, binding = 0) uniform sampler2D u_feedback;  // bound RT (DATE / software blend / FBMSK)
 " + VramGlsl + ClutAddressGlsl + @"
@@ -654,6 +920,7 @@ layout(location = 1) in float v_fog;
 layout(location = 2) in vec3 v_stq;
 layout(location = 3) in vec2 v_uv;
 layout(location = 4) noperspective in vec3 v_bary;
+layout(location = 6) flat in uint v_alphaPass;
 
 layout(location = 0) out vec4 o_color;
 #ifdef GS_DUAL_SOURCE
@@ -701,8 +968,8 @@ int ClampCoord(int c, int size, uint mode, uint minv, uint maxv)
         return (c & int(minv)) | int(maxv);
     // REPEAT (mode 0): GS wraps a power-of-2 texture by bitmask (size is always 1<<TW).
     // This is well-defined for NEGATIVE coordinates (two's complement), unlike GLSL's
-    // integer % which is UNDEFINED for negative operands -- V-flipped sprites (SOCOM's
-    // dialog/button frames send T in [-0.99,-0.01], so v maps to negative texels) hit
+    // integer % which is UNDEFINED for negative operands -- V-flipped sprites (dialog/button
+    // frames that send T in [-0.99,-0.01], so v maps to negative texels) hit
     // exactly that undefined path and collapsed to a single row = solid fill, no border.
     if ((size & (size - 1)) == 0)
         return c & (size - 1);
@@ -759,7 +1026,7 @@ uint TexRead8(uint byteAddr)
                 (((w >> 2) << 1) | (w & 1u));
             uint y = (page / pitchPages) * 32u + ((((b >> 1) & 1u) | ((b >> 2) & 2u)) << 3) +
                 (((o >> 6) & 3u) << 1) + ((w >> 1) & 1u);
-            vec4 c = texelFetch(u_rtTexture, ivec2(x, y), 0);
+            vec4 c = texelFetch(u_rtTexture, GS_NATIVE_SAMPLE(vec2(x, y)), 0);
             uint lane = byteAddr & 3u;
             if (lane == 3u)
                 return min(255u, uint(round(clamp(c.a, 0.0, 2.0) * 128.0)));
@@ -903,6 +1170,179 @@ vec4 DecodeLiveHighLane(vec4 source)
     return NativeToFloat(ReadClut(idx));
 }
 
+
+// A render target sampled above scale 1, keeping what was drawn at the internal resolution.
+// The GS's own sampling is evaluated at this pixel's native sample (its GS pixel's x +
+// 0.05/16): the texel nearest picks, or bilinear's four texels and 4-bit weights. Each of
+// those GS texels is then read at the image pixel as far inside it as this sample is from
+// the native one (counted from its last image pixel where the texture runs backwards).
+// So a filter keeps its GS footprint and weights (a blur spreads as far as on the GS), a
+// 1:1 copy reads its own image pixels whatever sub-texel offset it carries, and wrap and
+// clamp choose GS texels as the GS does. At scale 1 it is the GS sampling.
+int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
+{
+    int a = int(floor(float(px) / GS_SCALE + 0.003125));
+    int q = a - off;
+    int qc = ClampCoord(q, size, mode, minv, maxv);
+    if (qc == q)
+        return px;
+    int lo = int(ceil((float(qc + off) - 0.003125) * GS_SCALE));
+    int hi = max(lo, int(ceil((float(qc + off + 1) - 0.003125) * GS_SCALE)) - 1);
+    // Clamped: the clamped-to texel's near edge. Repeated: the same place in the texel.
+    if (mode == 1u || mode == 2u)
+        return qc > q ? lo : hi;
+    int first = int(ceil((float(a) - 0.003125) * GS_SCALE));
+    return clamp(lo + (px - first), lo, hi);
+}
+
+vec4 HiResRtFetch(int x, int y)
+{
+    ivec2 sz = textureSize(u_rtTexture, 0);
+    if (sz.x <= 0 || sz.y <= 0)
+        return vec4(0.0);
+    vec4 c = texelFetch(u_rtTexture, clamp(ivec2(x, y), ivec2(0), sz - ivec2(1)), 0);
+    // Recover stored GS bytes before filtering; RGBA16F cannot represent n/255 exactly.
+    c.rgb = round(c.rgb * 255.0) / 255.0;
+    return ExpandResident16Texa(c);
+}
+
+// A sampled resident render target already contains physical enhanced-resolution
+// pixels. Preserve its continuously interpolated UV coordinates throughout copy,
+// resize, and post-processing draws. Reconstructing those UVs from the destination's
+// *native GS pixel* makes a source-coordinate discontinuity every time the source
+// moves by a non-integral number of GS texels (notably in successive BIOS image
+// reduction passes). Sampling physical pixels directly avoids those seams.
+//
+// TEX0 samples a resident image in physical pixel space. A snapped 1:1 sprite
+// interpolates UV=(physicalPixel+0.5)/GS_SCALE at each destination pixel centre;
+// bilinear sampling must remove half a PHYSICAL pixel before fetching. Native
+// texel-centre offsets must not be multiplied by the internal resolution scale.
+vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
+    uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv, bool linear)
+{
+    if (!linear)
+    {
+        ivec2 p = ivec2(floor(pixel + vec2(0.5)));
+        return HiResRtFetch(
+            HiResTexel(p.x, ox, texW, wms, minu, maxu),
+            HiResTexel(p.y, oy, texH, wmt, minv, maxv));
+    }
+
+    ivec2 p = ivec2(floor(pixel));
+    vec2 f = fract(pixel);
+    int x0 = HiResTexel(p.x, ox, texW, wms, minu, maxu);
+    int y0 = HiResTexel(p.y, oy, texH, wmt, minv, maxv);
+    vec4 c00 = HiResRtFetch(x0, y0);
+    if (f.x < 0.00001 && f.y < 0.00001)
+        return c00;
+    if (f.y < 0.00001)
+    {
+        int x1 = HiResTexel(p.x + 1, ox, texW, wms, minu, maxu);
+        return mix(c00, HiResRtFetch(x1, y0), f.x);
+    }
+    int y1 = HiResTexel(p.y + 1, oy, texH, wmt, minv, maxv);
+    if (f.x < 0.00001)
+        return mix(c00, HiResRtFetch(x0, y1), f.y);
+    int x1 = HiResTexel(p.x + 1, ox, texW, wms, minu, maxu);
+    vec4 c10 = HiResRtFetch(x1, y0);
+    vec4 c01 = HiResRtFetch(x0, y1);
+    vec4 c11 = HiResRtFetch(x1, y1);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// A resident Vulkan target is a physical high-resolution image. Its texels must
+// not be grouped back into GS-sized blocks: doing that makes postprocessed 1:1
+// copies lose their previously rendered detail (notably the BIOS background).
+//
+// The other case is real minification. When one destination image pixel covers
+// multiple PHYSICAL source pixels, selecting one bilinear sample aliases that
+// source. In particular, a 448-to-224 line conversion is a 2:1 minification even
+// when both images are internally enhanced. Filter the source footprint in that
+// case, without applying another native-texel filter on top of the image.
+// Nearest above scale 1: the GS texel this pixel's native sample selects, read at the
+// image pixel as far inside that texel as this pixel is inside its own GS pixel. A
+// continuous physical mapping instead lets a GS pixel's far physical rows/columns read
+// the next texel at a fractional scale -- across a strip or page boundary of a texture
+// shuffle that is another pass's data (Splinter Cell PT's shadow: dashes at 720p).
+vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
+    uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv)
+{
+    vec2 gPhys = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+    vec2 gCell = floor(gPhys);
+    vec2 d = (gCell + vec2(0.003125) - gPhys) * GS_SCALE;
+    vec2 uvN = uvTexel + dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
+    int tu = ClampCoord(int(floor(uvN.x)), texW, wms, minu, maxu) + ox;
+    int tv = ClampCoord(int(floor(uvN.y)), texH, wmt, minv, maxv) + oy;
+    ivec2 destLo = ivec2(ceil((gCell - vec2(0.003125)) * GS_SCALE));
+    ivec2 off = ivec2(floor(gl_FragCoord.xy)) - destLo;
+    int lox = int(ceil((float(tu) - 0.003125) * GS_SCALE));
+    int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
+    int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
+    int hiy = max(loy, int(ceil((float(tv + 1) - 0.003125) * GS_SCALE)) - 1);
+    return HiResRtFetch(clamp(lox + off.x, lox, hix), clamp(loy + off.y, loy, hiy));
+}
+
+vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
+{
+    uint wms = u_clamp.x & 0xFFFFu, wmt = u_clamp.x >> 16;
+    uint minu = u_clamp.y & 0xFFFFu, maxu = u_clamp.y >> 16;
+    uint minv = u_clamp.z & 0xFFFFu, maxv = u_clamp.z >> 16;
+    int ox = int(u_texSource.x), oy = int(u_texSource.y);
+    // GS bilinear sampling is based on the source texel's half-texel center,
+    // not half of one upscaled Vulkan pixel. Subtract that GS texel-center
+    // origin before mapping the continuous UV into physical source pixels.
+    // The 0.05/16 GS subpixel bias is already present in the interpolated UV;
+    // keeping it in this origin aligns 1:1 copies and offset reduction passes.
+    // Nearest selection uses the GS subpixel rule without the half texel.
+    float sampleOrigin = linear ? 0.503125 : 0.003125;
+    vec2 source = (uvTexel + vec2(ox, oy) - vec2(sampleOrigin)) * GS_SCALE;
+    if (!linear)
+        return NearestTexelLocal(uvTexel, ox, oy, texW, texH, wms, wmt, minu, maxu, minv, maxv);
+
+    vec2 dx = dFdx(source);
+    vec2 dy = dFdy(source);
+    // Each destination physical fragment advances by this many source-image
+    // pixels along the X/Y texture axis. 1:1 copies have footprint (1,1).
+    vec2 footprint = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
+    // The GS specifies the source position for each field. Keep that position:
+    // shifting an individual resident-texture read by a whole native row
+    // misaligns it with other passes drawing into the same target.
+    vec2 reduction = max(footprint - vec2(1.0), vec2(0.0));
+    if (reduction.x < 0.001 && reduction.y < 0.001)
+        return HiResFilteredFetch(source, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true);
+
+    // Minification is performed in physical image pixels. Do not recenter the
+    // lookup on native GS texels: a 2:1 copy would then interpolate between
+    // native pixel centres, discarding the enhanced subpixel positions drawn
+    // into the source target. Preserve the continuous source coordinate and
+    // filter only over the physical footprint of the destination fragment.
+    vec2 center = source;
+    vec2 radius = reduction * 0.5;
+    vec2 horiz = vec2(radius.x, 0.0), vert = vec2(0.0, radius.y);
+    // Use two symmetric samples in each truly minified axis. A 2:1 vertical
+    // reduction consequently combines physical source rows rather than skipping
+    // every second row; a 1:1 sprite never receives these extra samples.
+    if (radius.x < 0.001)
+        return 0.5 * (HiResFilteredFetch(center - vert, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true) +
+            HiResFilteredFetch(center + vert, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true));
+    if (radius.y < 0.001)
+        return 0.5 * (HiResFilteredFetch(center - horiz, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true) +
+            HiResFilteredFetch(center + horiz, ox, oy, texW, texH,
+            wms, wmt, minu, maxu, minv, maxv, true));
+    return 0.25 * (HiResFilteredFetch(center - horiz - vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center - horiz + vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center + horiz - vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true) +
+        HiResFilteredFetch(center + horiz + vert, ox, oy, texW, texH,
+        wms, wmt, minu, maxu, minv, maxv, true));
+}
+
 vec4 SampleDecodedGsTextureLinear(vec2 uvTexel, int texW, int texH)
 {
     vec2 fixed16 = uvTexel * 16.0 - vec2(8.0, 8.0);
@@ -986,7 +1426,7 @@ void main()
     // SCANMSK: 2 = skip even lines, 3 = skip odd lines (interlaced field draws).
     if (u_misc.x >= 2u)
     {
-        uint line = uint(gl_FragCoord.y) & 1u;
+        uint line = uint(GS_PIXEL_OF(gl_FragCoord.xy).y) & 1u;
         if ((u_misc.x == 2u && line == 0u) || (u_misc.x == 3u && line == 1u))
             discard;
     }
@@ -1001,6 +1441,31 @@ void main()
         {
             uvTexel = vec2(v_stq.x / textureQ * float(u_tex0.w & 0xFFFFu),
                            v_stq.y / textureQ * float(u_tex0.w >> 16));
+        }
+        // Snapping a sprite's corners preserves GS coverage, but its texture must
+        // still advance at every physical fragment. Quantizing texture coordinates
+        // back to the native GS sample repeats one low-resolution texel across the
+        // enlarged image, discarding the detail internal resolution is meant to keep.
+        // Rebuild the continuous UV from the sprite's original (unsnapped) corners.
+        if (u_resolution.z != 0.0 && u_misc.w == 3u)
+        {
+            float bx = dFdx(v_bary.x), by = dFdy(v_bary.y);
+            vec2 slope = vec2(bx != 0.0 ? dFdx(uvTexel.x) / bx : 0.0, by != 0.0 ? dFdy(uvTexel.y) / by : 0.0);
+            vec2 g = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+            uvTexel += (g - v_bary.xy) * slope;
+        }
+        // Bit 256: an 8/4-bit texture whose pages hold a render target -- framebuffer
+        // bytes read back as indices (channel extraction, palette color grading). Each
+        // GS pixel reads the bytes at its own native sample; the texel pitch is not the
+        // pixel pitch there (two T8 texels per CT32 pixel), so sampling every physical
+        // fragment reads its neighbour's bytes -- another channel -- across part of the
+        // pixel. Evaluate the GS's own sample point, as the GS does.
+        if ((u_clamp.w & 256u) != 0u)
+        {
+            vec2 gPhysical = (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125);
+            vec2 gNative = floor(gPhysical) + vec2(0.003125);
+            vec2 d = (gNative - gPhysical) * GS_SCALE;
+            uvTexel += dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
         }
         vec4 tex;
         bool decodedMip = (u_clamp.w & 128u) != 0u;
@@ -1020,7 +1485,9 @@ void main()
             int texW = int(u_tex0.w & 0xFFFFu);
             int texH = int(u_tex0.w >> 16);
             bool useLinear = UseLinearFilter(textureQ);
-            if (useLinear)
+            if (GS_TEX_SCALE != 1.0)
+                tex = SampleTargetHiRes(uvTexel, texW, texH, useLinear);
+            else if (useLinear)
             {
                 // Decoded GS textures still use GS 12.4 bilinear coordinates and 4-bit
                 // interpolation weights. Host sampler filtering does not reproduce this.
@@ -1049,7 +1516,7 @@ void main()
     c = ApplyAa1Coverage(c);
 
     // GS alpha test: integer compare of the 0..255 source alpha against AREF.
-    // u_texa.w selects the AFAIL two-pass role: 0 = single pass (AFAIL=KEEP
+    // v_alphaPass selects the AFAIL two-pass role: 0 = single pass (AFAIL=KEEP
     // semantics), 1 = keep passing fragments, 2 = keep failing fragments (the
     // renderer restricts pass-2 writes per AFAIL via write masks/depth-write).
     if (u_test.x != 0u)
@@ -1068,7 +1535,7 @@ void main()
             case 6u: pass = a > aref; break;         // GREATER
             default: pass = a != aref; break;        // NOTEQUAL
         }
-        uint mode = u_texa.w;
+        uint mode = v_alphaPass;
         if (mode == 0u) { if (!pass) discard; }
         else if (mode == 1u) { if (!pass) discard; }
         else { if (pass) discard; }
@@ -1094,7 +1561,7 @@ void main()
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
 
-    o_color = FinishGsPixel(c, dst, pix);
+    o_color = FinishGsPixel(c, dst, GS_PIXEL_OF(gl_FragCoord.xy));
 #ifdef GS_DUAL_SOURCE
     o_color1 = gsBlendSrc1;
 #endif
@@ -1240,7 +1707,16 @@ layout(push_constant) uniform RawImageImportPush {
     uint p_qwordBase;
     uint p_targetWidth;
     uint p_targetHeight;
+    float p_scale;
 };
+#define GS_SCALE p_scale
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 layout(location = 0) out vec4 o_color;
 
 uint QwordLo(uint q) { return g_data[(p_qwordBase + q) * 2u]; }
@@ -1280,7 +1756,7 @@ uint LoadTransferPixel(uint psm, uint pixelIndex)
 
 void main()
 {
-    ivec2 dst = ivec2(gl_FragCoord.xy);
+    ivec2 dst = GS_PIXEL_OF(gl_FragCoord.xy);
     int lx = dst.x - int(p_dstX);
     int ly = dst.y - int(p_dstY);
     if (lx < 0 || ly < 0 || uint(lx) >= p_width || uint(ly) >= p_height)
@@ -1312,7 +1788,17 @@ layout(push_constant) uniform ResolvePush {
     uint p_y;
     uint p_width;
     uint p_height;
+    float p_scale;
+    uint p_channels;
 };
+#define GS_SCALE p_scale
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 " + VramGlsl + VramWriteGlsl + @"
 
 void main()
@@ -1321,7 +1807,7 @@ void main()
     if (local.x >= p_width || local.y >= p_height)
         return;
     uvec2 xy = uvec2(p_x, p_y) + local;
-    vec4 c = texelFetch(u_source, ivec2(xy), 0);
+    vec4 c = texelFetch(u_source, GS_NATIVE_SAMPLE(xy), 0);
     uint r = uint(round(clamp(c.r, 0.0, 1.0) * 255.0));
     uint g = uint(round(clamp(c.g, 0.0, 1.0) * 255.0));
     uint b = uint(round(clamp(c.b, 0.0, 1.0) * 255.0));
@@ -1331,6 +1817,22 @@ void main()
         pixel = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80u) << 8);
     else
         pixel = r | (g << 8) | (b << 16) | (a << 24);
+    if (p_psm == 0x00u || p_psm == 0x01u)
+    {
+        uint lanes = p_channels & (p_psm == 0x01u ? 7u : 15u);
+        uint mask = ((lanes & 1u) != 0u ? 0x000000FFu : 0u) |
+                    ((lanes & 2u) != 0u ? 0x0000FF00u : 0u) |
+                    ((lanes & 4u) != 0u ? 0x00FF0000u : 0u) |
+                    ((lanes & 8u) != 0u ? 0xFF000000u : 0u);
+        uint bp = (p_baseBytes >> 8) & 0x3FFFu;
+        uint bw = max(1u, p_widthPixels >> 6);
+        uint addr = PixelAddress32Ex(int(xy.x), int(xy.y), bp, bw, false);
+        if (mask == 0xFFFFFFFFu)
+            VramStore(addr, pixel);
+        else if (mask != 0u)
+            VramStoreMasked(addr, ~mask, pixel & mask);
+        return;
+    }
     StoreGsPixel(p_baseBytes, p_widthPixels, p_psm, xy.x, xy.y, pixel);
 }";
 
@@ -1349,7 +1851,17 @@ layout(push_constant) uniform ResolvePush {
     uint p_y;
     uint p_width;
     uint p_height;
+    float p_scale;
+    uint p_channels;
 };
+#define GS_SCALE p_scale
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 " + VramGlsl + VramWriteGlsl + @"
 
 uint QuantizeGsDepth(float z, uint psm)
@@ -1371,7 +1883,7 @@ void main()
         return;
 
     uvec2 xy = uvec2(p_x, p_y) + local;
-    float z = texelFetch(u_source, ivec2(xy), 0).r;
+    float z = texelFetch(u_source, GS_NATIVE_SAMPLE(xy), 0).r;
     StoreGsPixel(p_baseBytes, p_widthPixels, p_psm, xy.x, xy.y, QuantizeGsDepth(z, p_psm));
 }";
 
@@ -1383,13 +1895,22 @@ layout(push_constant) uniform ImportPush {
     uint p_psm;
     int p_sourceX;
     int p_sourceY;
+    float p_scale;
 };
+#define GS_SCALE p_scale
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 layout(location = 0) out vec4 o_color;
 " + VramGlsl + @"
 
 void main()
 {
-    ivec2 dst = ivec2(gl_FragCoord.xy);
+    ivec2 dst = GS_PIXEL_OF(gl_FragCoord.xy);
     ivec2 src = dst + ivec2(p_sourceX, p_sourceY);
     uint sx = uint(max(src.x, 0));
     uint sy = uint(max(src.y, 0));
@@ -1421,12 +1942,21 @@ layout(push_constant) uniform ImportPush {
     uint p_psm;
     int p_sourceX;
     int p_sourceY;
+    float p_scale;
 };
+#define GS_SCALE p_scale
+// Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
+// point). GS_PIXEL_OF: the GS pixel an image pixel (its gl_FragCoord) belongs to.
+// GS_NATIVE_SAMPLE: first physical fragment belonging to a GS pixel (x + 0.05/16).
+// The same origin is used by GS_PIXEL_OF during rendering; using the midpoint here
+// samples a different enhanced-resolution subpixel when resolving or reading bytes.
+#define GS_PIXEL_OF(fc) ivec2(floor(((fc) - vec2(0.5)) / GS_SCALE + vec2(0.003125)))
+#define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 " + VramGlsl + @"
 
 void main()
 {
-    ivec2 dst = ivec2(gl_FragCoord.xy);
+    ivec2 dst = GS_PIXEL_OF(gl_FragCoord.xy);
     ivec2 src = dst + ivec2(p_sourceX, p_sourceY);
     uint sx = uint(max(src.x, 0));
     uint sy = uint(max(src.y, 0));
@@ -1695,6 +2225,34 @@ void main() { o_color = vec4(1.0); }";
         public const string ColorClampLowFrag = @"#version 450
 layout(location = 0) out vec4 o_color;
 void main() { o_color = vec4(0.0); }";
+
+        // Copies a resident GS color page between views of the same physical GS memory.
+        // The two Vulkan images can have different GS pitches and fractional host scales.
+        public const string GpuPageCopyFrag = @"#version 450
+layout(set = 0, binding = 0) uniform sampler2D u_source;
+layout(push_constant) uniform CopyPush {
+    vec4 p_origin; // destination GS xy, source GS xy
+    vec4 p_image;  // internal scale, source image physical width/height
+};
+layout(location = 0) out vec4 o_color;
+void main()
+{
+    // Each GS page starts on a separately rounded host-pixel boundary.
+    // Translating by (sourceGS - destGS) * scale alone can miss the first
+    // physical texel of a page when that scale is fractional (e.g. 720p).
+    // Map the complete page spans, keeping their endpoints exact.
+    vec2 pageSize = vec2(64.0, 32.0);
+    vec2 epsilon = vec2(0.05 / 16.0);
+    vec2 destStart = ceil((p_origin.xy - epsilon) * p_image.x);
+    vec2 destEnd = ceil((p_origin.xy + pageSize - epsilon) * p_image.x);
+    vec2 sourceStart = ceil((p_origin.zw - epsilon) * p_image.x);
+    vec2 sourceEnd = ceil((p_origin.zw + pageSize - epsilon) * p_image.x);
+    vec2 u = (gl_FragCoord.xy - destStart) / max(destEnd - destStart, vec2(1.0));
+    ivec2 pixel = ivec2(floor(sourceStart + u * (sourceEnd - sourceStart)));
+    pixel = clamp(pixel, ivec2(sourceStart), ivec2(sourceEnd) - ivec2(1));
+    pixel = clamp(pixel, ivec2(0), ivec2(p_image.yz) - ivec2(1));
+    o_color = texelFetch(u_source, pixel, 0);
+}";
 
         public const string PresentVert = @"#version 450
 layout(location = 0) out vec2 v_uv;
@@ -2015,7 +2573,7 @@ void main()
     bool enabled1 = u_mode.x != 0u && all(greaterThanEqual(coord1, vec2(0))) && all(lessThan(coord1, vec2(1)));
     bool enabled2 = u_mode.y != 0u && all(greaterThanEqual(coord2, vec2(0))) && all(lessThan(coord2, vec2(1)));
     if (enabled2 && u_mode.z == 0u)
-        lower = SampleCircuit(u_mode.y, u_rect2, u_vram2, 1, coord2).rgb;
+        lower = SampleCircuit(1u, u_rect2, u_vram2, 1, coord2).rgb;
 
     vec4 baseColor;
     if (!enabled1)
@@ -2024,7 +2582,7 @@ void main()
     }
     else
     {
-        vec4 c1 = SampleCircuit(u_mode.x, u_rect1, u_vram1, 0, coord1);
+        vec4 c1 = SampleCircuit(1u, u_rect1, u_vram1, 0, coord1);
         // MMOD selects the blend alpha: ALP constant or circuit 1 alpha (0x80 = 1.0).
         float alpha = u_mode.w != 0u ? u_bg.w : clamp(c1.a, 0.0, 1.0);
         vec3 merged = (u_mode.y != 0u || u_mode.z != 0u) ? mix(lower, c1.rgb, alpha) : c1.rgb;

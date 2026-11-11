@@ -126,6 +126,17 @@ namespace PX86.PS2Emulator.HWController
             BuildUnit(vif, unit0, id: 0, maxFqc: 8, hwRegsUnitBase: Vif.VIF0_BASE);
             BuildUnit(vif, unit1, id: 1, maxFqc: 16, hwRegsUnitBase: Vif.VIF1_BASE);
             VuSyncContext.Capture();
+            if (VuSyncContext.Available)
+            {
+                long* stop = PX86.PS2Emulator.VU.VU1.VU1_JITx86.StopContext;
+                stop[0] = unitCommit[1];
+                stop[2] = (long)VuSyncContext.EeCount;
+                stop[3] = (long)VuSyncContext.Vu0VpuStat;
+                stop[5] = (long)&unit1->FifoDirectionRead;
+                stop[6] = (long)&unit1->VuExecuting;
+                stop[7] = (long)&unit1->DeferredWaitForVu;
+                stop[4] = 1;
+            }
             nint parser0 = BuildParser(unit0, 0, out nint open0, out _);
             nint parser1 = BuildParser(unit1, 1, out nint open1, out nint retry1);
             vif.PublishNativeParser(0, (delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int>)parser0,
@@ -135,7 +146,8 @@ namespace PX86.PS2Emulator.HWController
             // The VIF1 MFIFO walk calls VIF1's parser and launches VU1 through it.
             if (VuSyncContext.Available)
             {
-                Dmac.Vif1WalkX86 = (delegate* unmanaged<int>)BuildWalk(unit1, parser1, open1);
+                Dmac.Vif1WalkX86 = (delegate* unmanaged<int>)BuildWalk(unit1, parser1, open1, chain: false);
+                Dmac.Vif1ChainWalkX86 = (delegate* unmanaged<int>)BuildWalk(unit1, parser1, open1, chain: true);
                 Vif.Vif1CheckQueueX86 = (delegate* unmanaged<int>)BuildCheckQueue(unit1, parser1, retry1);
             }
 

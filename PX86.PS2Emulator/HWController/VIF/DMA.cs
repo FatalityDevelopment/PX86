@@ -11,6 +11,8 @@ namespace PX86.PS2Emulator.HWController
     {
         public bool DmaVif0(uint madr, uint qwc, uint chcr)
         {
+            // VIF0 writes VU0 data memory.
+            SyncVu0ToEe();
             bool complete = vif0.DmaTransfer(madr, qwc, chcr);
             return complete;
         }
@@ -24,7 +26,10 @@ namespace PX86.PS2Emulator.HWController
         public bool DmaVifTagWords(int unit, uint w0, uint w1, uint tagAddr)
         {
             if (unit == 0)
+            {
+                SyncVu0ToEe();
                 return vif0.DmaTransferWords(w0, w1, tagAddr);
+            }
 
             return vif1.DmaTransferWords(w0, w1, tagAddr);
         }

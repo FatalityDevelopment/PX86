@@ -172,6 +172,23 @@ namespace PX86.PS2Emulator.EE
                 x.MovReg64Imm64(X64Reg.R10, (long)&vu0.runState->Running);
                 x.CmpMem32Imm8(X64Reg.R10, 0, 0);
                 int vu0Idle = x.JzRel32Placeholder();
+                // A VU0 parked in a spin (SmartGateRow) goes round the same iteration until
+                // something it reads changes, and whatever changes it syncs VU0 first (the
+                // EE gate, VIF0, DMA). Running it here would only enter, go round once and
+                // park again: it is left behind instead and its catch-up charges the whole
+                // iterations at once. Below 2^30 cycles of debt, so COUNT minus its clock
+                // never wraps.
+                x.MovReg64Imm64(X64Reg.R10, (long)&vu0.runState->SmartGateRow);
+                x.Mov64(X64Reg.R11, X64Reg.R10, 0);
+                x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+                int vu0NotParked = x.JzRel32Placeholder();
+                x.MovReg64Imm64(X64Reg.R10, (long)&vu0.runState->Count);
+                x.Mov32(X64Reg.RAX, X64Reg.R10, 0);
+                x.MovReg32Reg32(X64Reg.R11, X86BlockEmitter.ChainCountReg);
+                x.Sub32RegReg(X64Reg.R11, X64Reg.RAX);
+                x.Cmp32Imm(X64Reg.R11, 0x40000000);
+                int vu0ParkedBehind = x.JbRel32Placeholder();
+                x.PatchRel32(vu0NotParked, x.Position);
                 // RunX86Chain derives its debt from the COUNT already published by EE.
                 x.MovReg64Imm64(X64Reg.RAX, vu0RunTarget);
                 x.CallReg(X64Reg.RAX);
@@ -186,6 +203,7 @@ namespace PX86.PS2Emulator.EE
                 x.MovMem32(X64Reg.R11, 0, X86BlockEmitter.ChainCountReg);
                 x.PatchRel32(vu0StillRunning, x.Position);
                 x.PatchRel32(vu0Idle, x.Position);
+                x.PatchRel32(vu0ParkedBehind, x.Position);
             }
 
             if (driveVu1)

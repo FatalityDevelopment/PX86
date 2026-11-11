@@ -578,7 +578,7 @@ namespace PX86.PS2Emulator.HWController
         // atomic DMA activation and will call DrainPath3Deferred() once at the end.
         // Without this, a transfer chained across many small tags (routine for texture/
         // geometry streaming) drained once per TAG instead of once per activation --
-        // measured on real SOCOM2 gameplay at 100,000+ drain calls/s carrying ~3.5
+        // measured in real gameplay at 100,000+ drain calls/s carrying ~3.5
         // qwords each (PS2_GIF_PERF), the same per-call-overhead-multiplication bug
         // already fixed once for VIF1 DIRECT (see WritePath2Fifo128Deferred).
         public void WritePath3Fifo128BulkFromWordsDeferred(uint[] words, int wordOffset, int qwordPairs)

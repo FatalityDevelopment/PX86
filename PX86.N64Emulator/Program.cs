@@ -13,7 +13,13 @@ namespace PX86.N64Emulator
 
         public static Program? instance;
 
+        // DIAG: PX86_N64_RENDER_SIZE overrides the render_size setting (for measurements).
+        private static string RenderSizeSetting() =>
+            Environment.GetEnvironmentVariable("PX86_N64_RENDER_SIZE") ?? Settings.GetString("render_size", "Nintendo 64");
         private const int CPUCycleLimit = 2040;
+        // The CPU slice while the RSP runs. Register handoffs are exact at any slice
+        // length (RcpSync); this bounds when an unpolled RSP interrupt reaches the CPU.
+        private const int RspActiveCycleLimit = 512;
         internal const long CPUClockHz = 93750000;
         private readonly GraphicsSystem gs;
         private Bus bus = null!;
@@ -41,7 +47,7 @@ namespace PX86.N64Emulator
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
-            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
+            renderer.SetRenderSize(RenderSizeSetting());
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             bus.pif.controller.keyboard.LoadBindings();
@@ -94,7 +100,7 @@ namespace PX86.N64Emulator
             SidePanel = new SidePanel("Nintendo 64", "N64");
             SetupSidePanel();
             renderer = new RDPVulkan(gs, bus.vi, bus.dpc, bus.mi);
-            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
+            renderer.SetRenderSize(RenderSizeSetting());
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             int result = renderer.Init();
@@ -232,7 +238,7 @@ namespace PX86.N64Emulator
                 bus.Reset();
                 cpu.tlb.ConfigureRDRAM();
                 renderer.InvalidateTMEM();
-                if (renderer.ResetGraphics(Settings.GetString("render_size", "Nintendo 64")) < 0)
+                if (renderer.ResetGraphics(RenderSizeSetting()) < 0)
                 {
                     ErrorMessageString = "N64 graphics reset failed: " + renderer.ErrorContext;
                     return CPU.HardwareUnavailable;
@@ -256,7 +262,7 @@ namespace PX86.N64Emulator
                 }
             }
 
-            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
+            renderer.SetRenderSize(RenderSizeSetting());
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             if (renderer.Activate() < 0)
@@ -276,6 +282,7 @@ namespace PX86.N64Emulator
             GameConsole.Audio.Clear();
             audioSampleRate = 0;
             limitFPS = Settings.GetString("fps_limiter_enabled", "Nintendo 64") != "0";
+            if (Environment.GetEnvironmentVariable("PX86_N64_NOLIMIT") == "1") limitFPS = false; // DIAG
             gs.SetCaptionPlaying("[N64] " + bus.cartridge.Title);
             if (SystemMetrics.Enabled)
                 gs.ShowMetrics();
@@ -332,22 +339,38 @@ namespace PX86.N64Emulator
 
         private int RunEmulator()
         {
-            ulong lastVBlank = bus.vi.Frames;
+            // The machine is mutated in place (save states included), never replaced,
+            // while this loop runs: keep its parts in locals rather than reloading the
+            // field chains on every iteration.
+            Bus bus = this.bus;
+            CPU cpu = this.cpu;
+            RDPVulkan renderer = this.renderer;
+            SP sp = bus.sp;
+            RSP rsp = sp.Processor;
+            RSP.RspState* rspState = sp.State;
+            PI pi = bus.pi;
+            DPC dpc = bus.dpc;
+            VI vi = bus.vi;
+            AI ai = bus.ai;
+            MI mi = bus.mi;
+            ulong lastVBlank = vi.Frames;
             ulong frameCount = 0;
             ulong rateFrames = 0;
             ulong rateVBlanks = lastVBlank;
             ulong scanoutWrites = renderer.ScanoutWrites;
-            uint scanoutOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+            uint scanoutOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
             long frameTime = Stopwatch.GetTimestamp();
             long rateTime = frameTime;
-            long rcpRemainder = 0;
+            rcpRemainder = 0;
             long videoRemainder = 0;
 
             Diagnostics.StartHangLocator(cpu, bus); // DIAG
+            Profiler.Start(); // DIAG
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
-                System.Threading.Interlocked.Increment(ref Diagnostics.Iterations); // DIAG
+                if (debuggerWritesQueued) ApplyDebuggerMemoryWrites();
+                // Only this thread writes the counter; the watchdog only needs to see it move.
+                Diagnostics.Iterations++; // DIAG
                 Diagnostics.Phase = Diagnostics.PhaseCommands; // DIAG
                 switch (CrossThreadCMD.GameCMD)
                 {
@@ -378,12 +401,12 @@ namespace PX86.N64Emulator
                         bool loaded = SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending);
                         if (loaded)
                         {
-                            lastVBlank = bus.vi.Frames;
+                            lastVBlank = vi.Frames;
                             frameCount = 0;
                             rateFrames = 0;
                             rateVBlanks = lastVBlank;
                             scanoutWrites = renderer.ScanoutWrites;
-                            scanoutOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+                            scanoutOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                             frameTime = Stopwatch.GetTimestamp();
                             rateTime = frameTime;
                             rcpRemainder = 0;
@@ -422,12 +445,25 @@ namespace PX86.N64Emulator
                 Diagnostics.Phase = Diagnostics.PhaseCpu; // DIAG
                 bool metrics = SystemMetrics.Enabled;
                 long phaseStart = metrics ? FastClock.Now() : 0;
-                // Keep CPU/RSP semaphore ownership visible to both processors.
-                // Outside a handoff the original large native quantum is preserved.
-                int cpuBudget = bus.sp.Semaphore != 0 && (bus.sp.State->Status & 1u) == 0
-                    ? 1 : (bus.sp.State->Status & 1u) == 0 || bus.pi.Busy ? 32 : CPUCycleLimit;
-                bool piBusyAtStart = bus.pi.Busy;
+                // CPU/RSP handoffs (SP/DPC/MI register accesses, the semaphore included)
+                // synchronize the RSP to the accessing instruction (RcpSync), so a running
+                // RSP needs no tiny slices; its slice only bounds the latency of an RSP
+                // interrupt the CPU does not poll for. PI DMA keeps its short slices.
+                int cpuBudget = pi.Busy ? 32 : (rspState->Status & 1u) == 0 ? RspActiveCycleLimit : CPUCycleLimit;
+                bool piBusyAtStart = pi.Busy;
+                sliceSynced = 0;
+                nestedRcpTicks = 0;
+                nestedRdpTicks = 0;
+                cpu.runState->SliceTicks = 0;
+                RcpSync.Owner = this;
                 long cpuCycles = cpu.RunX86Chain(cpuBudget);
+                RcpSync.Owner = null;
+                if (rcpFault < 0)
+                {
+                    int fault = rcpFault;
+                    rcpFault = 0;
+                    return Crash(fault);
+                }
                 if (cpuCycles < 0)
                 {
                     ErrorMessageString = cpu.LastError.Length != 0 ? cpu.LastError :
@@ -442,69 +478,26 @@ namespace PX86.N64Emulator
                 // An MMIO write can start PI DMA partway through this CPU slice.
                 // Do not charge that new transfer for time before it was issued.
                 if (piBusyAtStart)
-                    bus.pi.RunX(cpuCycles);
+                    pi.RunX(cpuCycles);
 
                 if (metrics)
                 {
                     SystemMetrics.CpuCycles += cpuCycles;
-                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phaseStart);
+                    // Synchronizations inside the slice ran the RSP/RDP, not the CPU.
+                    long syncTicks = nestedRcpTicks;
+                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phaseStart + syncTicks);
+                    nestedRcpTicks = 0;
+                    phaseStart -= syncTicks;
                 }
 
                 Diagnostics.Phase = Diagnostics.PhaseRsp; // DIAG
                 // RSP time belongs to the RCP clock domain. Work unexecuted
                 // at a DPC submission remains pending until the RDP consumes it.
-                long rcpNumerator = cpuCycles * 2 + rcpRemainder;
-                long rcpCycles = rcpNumerator / 3;
-                rcpRemainder = rcpNumerator % 3;
-                bus.dpc.Advance(rcpCycles);
-                rspCyclesPending += rcpCycles;
-                long nestedRdpTicks = 0;
-                if ((bus.sp.State->Status & 1u) != 0)
-                    rspCyclesPending = 0;
-                else
-                {
-                    // The RSP stops at each RDP submission (DPC_END). The RDP takes the
-                    // commands at once, so the RSP resumes on the rest of its budget in
-                    // the same slice: a microcode that submits per command is not held
-                    // to one command per slice while the CPU runs ahead of it.
-                    while (!bus.dpc.SubmissionPending && rspCyclesPending > 0)
-                    {
-                        int rspBudget = (int)Math.Min(rspCyclesPending, int.MaxValue);
-                        int rspCycles = (int)bus.sp.Processor.RunX86Chain(rspBudget);
-                        if (rspCycles < 0)
-                        {
-                            ErrorMessageString = $"N64 RSP execution failed ({rspCycles}): index={bus.sp.Processor.FaultIndex}, " +
-                                $"word=0x{bus.sp.Processor.FaultInstruction:X8}, SP IMEM=0x{bus.sp.Processor.FaultPC:X3}; " +
-                                $"VR4300 PC=0x{cpu.runState->GlobalIndex << 2:X16}.";
-                            return Crash(rspCycles);
-                        }
-                        rspCyclesPending -= rspCycles;
-                        if (metrics)
-                            SystemMetrics.RspCycles += rspCycles;
-                        if ((bus.sp.State->Status & 3u) == 3u && (bus.sp.State->Status & 0x40u) != 0)
-                            bus.mi.Pending |= MI.SP;
-                        if ((bus.sp.State->Status & 1u) != 0)
-                        {
-                            rspCyclesPending = 0;
-                            break;
-                        }
-                        if (!bus.dpc.SubmissionPending)
-                            break;
-                        long rdpStart = metrics ? FastClock.Now() : 0;
-                        int rdpResult = renderer.ExecuteRDP();
-                        if (metrics)
-                        {
-                            long ticks = FastClock.Now() - rdpStart;
-                            nestedRdpTicks += ticks;
-                            SystemMetrics.Update(ref SystemMetrics.Rdp, -1, ticks);
-                        }
-                        if (rdpResult < 0)
-                        {
-                            ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
-                            return Crash(CPU.HardwareUnavailable);
-                        }
-                    }
-                }
+                // The RCP already has the cycles synchronized inside the slice.
+                int rspResult = RunRsp(cpuCycles - sliceSynced, metrics);
+                sliceSynced = 0;
+                if (rspResult < 0)
+                    return Crash(rspResult);
 
                 if (metrics)
                 {
@@ -515,7 +508,7 @@ namespace PX86.N64Emulator
 
                 Diagnostics.Phase = Diagnostics.PhaseRdp; // DIAG
                 // Service submitted commands before executing more RSP work.
-                if (renderer.ExecuteRDP() < 0)
+                if (renderer.ExecuteRDP() < 0 || renderer.SyncPending && renderer.PollSync(cpuCycles) < 0)
                 {
                     ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
                     return Crash(CPU.HardwareUnavailable);
@@ -523,32 +516,26 @@ namespace PX86.N64Emulator
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Rdp, -1, phaseStart);
 
-                Diagnostics.Phase = Diagnostics.PhasePi; // DIAG
-                if (metrics)
-                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Pi, -1, phaseStart);
-                Diagnostics.Phase = Diagnostics.PhaseSi; // DIAG
-                if (metrics)
-                    phaseStart = SystemMetrics.Mark(ref SystemMetrics.Si, -1, phaseStart);
                 Diagnostics.Phase = Diagnostics.PhaseVi; // DIAG
                 // VI and AI share the cartridge region's video clock.
-                long videoNumerator = cpuCycles * bus.vi.VideoClock + videoRemainder;
+                long videoNumerator = cpuCycles * vi.VideoClock + videoRemainder;
                 long videoCycles = videoNumerator / CPUClockHz;
                 videoRemainder = videoNumerator % CPUClockHz;
-                if (bus.vi.Running && videoCycles > 0)
+                if (vi.Running && videoCycles > 0)
                 {
-                    long viCycles = bus.vi.RunX(videoCycles);
+                    long viCycles = vi.RunX(videoCycles);
                     if (viCycles < 0)
                     {
-                        ErrorMessageString = "N64 VI execution failed: " + bus.vi.ErrorMessage;
+                        ErrorMessageString = "N64 VI execution failed: " + vi.ErrorMessage;
                         return Crash((int)viCycles);
                     }
                 }
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vi, -1, phaseStart);
                 Diagnostics.Phase = Diagnostics.PhaseAi; // DIAG
-                if (bus.ai.Running() && videoCycles > 0)
+                if (ai.Running() && videoCycles > 0)
                 {
-                    int sampleRate = bus.ai.SampleRate();
+                    int sampleRate = ai.SampleRate();
                     if (sampleRate != audioSampleRate && sampleRate >= 8000 && sampleRate <= 96000)
                     {
                         if (GameConsole.Audio.Init(sampleRate) < 0)
@@ -558,10 +545,10 @@ namespace PX86.N64Emulator
                         }
                         audioSampleRate = sampleRate;
                     }
-                    long aiCycles = bus.ai.RunX(videoCycles);
+                    long aiCycles = ai.RunX(videoCycles);
                     if (aiCycles < 0)
                     {
-                        ErrorMessageString = "N64 AI execution failed: " + bus.ai.ErrorMessage;
+                        ErrorMessageString = "N64 AI execution failed: " + ai.ErrorMessage;
                         return Crash((int)aiCycles);
                     }
                 }
@@ -569,11 +556,12 @@ namespace PX86.N64Emulator
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Ai, -1, phaseStart);
 
-                if (lastVBlank == bus.vi.Frames)
+                if (lastVBlank == vi.Frames)
                     continue;
 
-                lastVBlank = bus.vi.Frames;
-                uint currentOrigin = bus.vi.Registers[VI.Origin] & 0x00fffff8u;
+                lastVBlank = vi.Frames;
+                RdpImageLog.FrameBoundary(); // DIAG
+                uint currentOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                 ulong currentWrites = renderer.ScanoutWrites;
                 if (currentOrigin != scanoutOrigin || currentWrites != scanoutWrites)
                     frameCount++;
@@ -597,9 +585,13 @@ namespace PX86.N64Emulator
                     double vbs = (lastVBlank - rateVBlanks) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     if (SystemMetrics.Enabled)
-                        gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS));
+                    {
+                        string metricsText = SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS);
+                        gs.SetMetrics(metricsText);
+                        Diagnostics.LogMetrics(metricsText); // DIAG
+                    }
                     rateFrames = frameCount;
-                    rateVBlanks = bus.vi.Frames;
+                    rateVBlanks = vi.Frames;
                     rateTime = rateNow;
                 }
 
@@ -612,10 +604,10 @@ namespace PX86.N64Emulator
 
                 // The VI timing registers define the regional retrace rate.
                 // NTSC is approximately 60 Hz; PAL is approximately 50 Hz.
-                long hSync = (bus.vi.Registers[VI.HSync] & 0xfff) + 1L;
-                long vSync = (bus.vi.Registers[VI.VSync] & 0x3ff) + 1L;
+                long hSync = (vi.Registers[VI.HSync] & 0xfff) + 1L;
+                long vSync = (vi.Registers[VI.VSync] & 0x3ff) + 1L;
                 long framePeriod = (long)Math.Round(Stopwatch.Frequency *
-                    (double)(hSync * vSync) / (2.0 * bus.vi.VideoClock));
+                    (double)(hSync * vSync) / (2.0 * vi.VideoClock));
                 framePeriod = Math.Max(framePeriod, 1L);
                 long target = frameTime + framePeriod;
                 long now = Stopwatch.GetTimestamp();

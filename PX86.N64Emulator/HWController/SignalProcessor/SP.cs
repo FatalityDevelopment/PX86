@@ -18,6 +18,8 @@ namespace PX86.N64Emulator.HWController
         public uint Semaphore;
         public readonly RSP Processor;
         public bool RDPSubmissionPending => dpc.SubmissionPending;
+        // DPC_START..DPC_TMEM_BUSY (RSP COP0 8-15), pinned for compiled MFC0.
+        internal uint[] DpcRegisters => dpc.Registers.u32;
 
         private struct DmaTransfer
         {

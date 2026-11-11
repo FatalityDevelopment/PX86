@@ -128,7 +128,7 @@ namespace PX86.PS2Emulator.HWController
         // conditional form gated on GS.DedicatedGifWorkerEnabled) on the theory that
         // every call site's existing `if (UseWorker && !IsWorkerThread)` marshaling
         // made it safe. It is NOT safe as this file/GS.cs stand today: live-tested
-        // against real SOCOM2 boot+navigation and it produced real visible texture
+        // against a real boot+navigation and it produced real visible texture
         // corruption AND a deadlock within the first ~minute. Something in the 785
         // lines that changed in this file during the Vulkan/GPU-worker rewrite
         // (git aab4c38e -> current) broke an invariant the marshaling depended on --

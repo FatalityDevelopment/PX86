@@ -29,6 +29,9 @@ namespace PX86.Menus.ConsoleSettings
         key_analog_down = S
         key_analog_left = A
         key_analog_right = D
+        analog_input_level = 100
+        key_analog_partial = Shift
+        analog_partial_level = 50
         key_c_up = Num5
         key_c_down = Num2
         key_c_left = Num1
@@ -104,6 +107,8 @@ namespace PX86.Menus.ConsoleSettings
                 ("Stick Right", "key_analog_right", 255, 285),
                 ("Stick Down", "key_analog_down", 190, 325),
                 ("Z", "key_z", 365, 285));
+            Slider("analog_input_level", "Analog Stick Input", 100, visible: () => customizeKeys);
+            PartialStick("key_analog_partial", "analog_partial_level", () => customizeKeys);
             Section("Hardware");
             Toggle("expansion_pak_enabled", "Expansion Pak (8 MB)", true);
             Dropdown("controller_1_pak", "Controller 1 Accessory", "None", ["None", "Controller Pak"]);

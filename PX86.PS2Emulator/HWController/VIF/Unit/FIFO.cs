@@ -30,6 +30,9 @@ namespace PX86.PS2Emulator.HWController
 
             public void WriteFifo128(uint w0, uint w1, uint w2, uint w3)
             {
+                // VIF0 writes VU0 data memory.
+                if (runState->Id == 0)
+                    Vif.SyncVu0ToEe();
                 fqc = fqc + 1 > maxFqc ? maxFqc : fqc + 1;
                 vps = (int)STAT_VPS_DECODE;
                 // CPU writes share the stream with retained DMA input. Leave the

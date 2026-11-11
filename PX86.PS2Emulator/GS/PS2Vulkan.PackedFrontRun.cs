@@ -14,8 +14,8 @@ namespace PX86.PS2Emulator.GS
         // Vulkan path (no trace, rasterizing, Vulkan up).
         private void WritePackedFront(ulong* words, int payloadIndex, int qwordCount, byte* regs, int regCount, int startRegIndex)
         {
-            Diagnostics.FrontPackedCalls++; // DIAG
-            Diagnostics.FrontPackedQwords += qwordCount; // DIAG
+            Diagnostics.Emu.FrontPackedCalls++; // DIAG
+            Diagnostics.Emu.FrontPackedQwords += qwordCount; // DIAG
             RunFront(0, words + payloadIndex, qwordCount, regs, regCount, startRegIndex);
         }
 
@@ -39,7 +39,7 @@ namespace PX86.PS2Emulator.GS
                     WriteGifRegister((uint)pairs[i * 2 + 1], pairs[i * 2]);
                 return;
             }
-            Diagnostics.FrontRegisterWrites += count; // DIAG
+            Diagnostics.Emu.FrontRegisterWrites += count; // DIAG
             RunFront(1, pairs, count, null, 0, 0);
         }
 
@@ -99,7 +99,7 @@ namespace PX86.PS2Emulator.GS
         {
             if (exit == PackedExitPrepare)
             {
-                Diagnostics.FrontExitPrepare++; // DIAG
+                Diagnostics.Emu.FrontExitPrepare++; // DIAG
                 bool prepared = false;
                 if (PreparePackedVulkanBatch(ref prepared, false))
                     run->Prepared = 1;
@@ -108,20 +108,20 @@ namespace PX86.PS2Emulator.GS
             }
             else if (exit == PackedExitBatchFull)
             {
-                Diagnostics.FrontExitFull++; // DIAG
+                Diagnostics.Emu.FrontExitFull++; // DIAG
                 VkFlushPendingPrims();
             }
             else if (exit == PackedExitMark)
             {
                 // An A+D primitive marks its frame when it is drawn, as AcceptVertex
                 // does: the context or FRAME may change before the run ends.
-                Diagnostics.FrontExitMark++; // DIAG
+                Diagnostics.Emu.FrontExitMark++; // DIAG
                 MarkFrameDirty();
             }
             else if (mode == 1)
             {
                 // An A+D register that changes something, or an A+D vertex.
-                Diagnostics.FrontExitRegister++; // DIAG
+                Diagnostics.Emu.FrontExitRegister++; // DIAG
                 ulong value = run->Words[run->Q * 2];
                 uint adReg = (uint)(run->Words[run->Q * 2 + 1] & 0x7FUL);
                 Diagnostics.FrontExitByRegister[adReg]++; // DIAG
@@ -133,7 +133,7 @@ namespace PX86.PS2Emulator.GS
                 // The register the kernel does not own, as the per-register loop
                 // writes it: PRIM and the draw-environment registers end the
                 // prepared run.
-                Diagnostics.FrontExitRegister++; // DIAG
+                Diagnostics.Emu.FrontExitRegister++; // DIAG
                 uint r = run->Regs[run->RegIndex];
                 Diagnostics.FrontExitByRegister[0x80 | (r & 0x7Fu)]++; // DIAG
                 ulong lo = run->Words[run->Q * 2];

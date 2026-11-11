@@ -758,6 +758,9 @@ namespace PX86.N64Emulator
                     x.Mov64(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
                     x.Add64RegReg(X64Reg.RDX, X64Reg.RCX);
                     x.MovMem64(X64Reg.RSP, ChainCountStartRsp, X64Reg.RDX);
+                    x.Mov64(X64Reg.RDX, X64Reg.RSP, ChainStopTickRsp);
+                    x.Add64RegReg(X64Reg.RDX, X64Reg.RCX);
+                    x.MovMem64(X64Reg.RSP, ChainStopTickRsp, X64Reg.RDX);
                     x.MovReg64Reg64(p.Count, X64Reg.RAX);
                     x.MovMem64(p.IsBranchingBase, RunStateRandomAnchor, p.Count);
                     EmitCallChainRoutine(x, CompareRefreshPtr);
@@ -814,12 +817,13 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void TlbInvalidate()
         {
-            _cpu.tlb.Invalidate();
+            _cpu.tlb.Refresh();
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void TlbOperation(int op)
         {
+            Diagnostics.CountTlbOp++; // DIAG
             CPU cpu = _cpu;
             ulong* cpr = cpu.CPr;
             switch (op)
@@ -850,7 +854,7 @@ namespace PX86.N64Emulator
                     cpr[CPU.EntryHi] = entry.EntryHi & ~(ulong)entry.PageMask;
                     cpr[CPU.EntryLo0] = entry.EntryLo0;
                     cpr[CPU.EntryLo1] = entry.EntryLo1;
-                    cpu.tlb.Invalidate();
+                    cpu.tlb.Refresh();
                     return;
                 }
                 default:
@@ -862,7 +866,7 @@ namespace PX86.N64Emulator
                     entry.EntryLo0 = (uint)cpr[CPU.EntryLo0] & 0x03ffffff;
                     entry.EntryLo1 = (uint)cpr[CPU.EntryLo1] & 0x03ffffff;
                     entry.Defined = 1;
-                    cpu.tlb.Invalidate();
+                    cpu.tlb.Refresh();
                     return;
                 }
             }
@@ -950,8 +954,118 @@ namespace PX86.N64Emulator
             _slowEntry0 = _slowEntry1 = _slowEntry2 = 0;
         }
 
+        // Polling loops read VI_CURRENT and PI_STATUS through constant
+        // KSEG0/KSEG1 addresses, millions of times a second. Those registers are plain
+        // words whose reads have no side effects (VI and PI advance only between
+        // CPU slices), so the load reads the word itself instead of leaving compiled
+        // code for MemoryLoad -> Read_CPU -> Translate -> ReadHardware. SP_STATUS is
+        // not read here: the RSP runs behind the CPU within a slice, and the bus brings
+        // it up to the reading instruction first. The page's live flags are still tested: a mode that cannot reach the kernel segments takes
+        // the ordinary slow path and raises its exception there.
+        private static uint* HardwareRegisterWord(uint physical)
+        {
+            Bus bus = _cpu.bus;
+            if (physical - 0x04400000u < (uint)bus.vi.Registers.Length * 4)
+                return (uint*)Unsafe.AsPointer(ref bus.vi.Registers[(physical - 0x04400000u) >> 2]);
+            if (physical - 0x04600000u < (uint)bus.pi.Registers.Length * 4)
+                return (uint*)Unsafe.AsPointer(ref bus.pi.Registers[(physical - 0x04600000u) >> 2]);
+            return null;
+        }
+
+        private static bool TryEmitHardwareRegisterLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, bool signExtend)
+        {
+            if (!p.TryGetConstGpr(op.Rs, out ulong baseAddress))
+                return false;
+            ulong address = unchecked(baseAddress + (ulong)(long)op.Imm);
+            if (address < 0xffffffff80000000UL || address >= 0xffffffffc0000000UL || (address & 3) != 0)
+                return false;
+            uint* word = HardwareRegisterWord((uint)address & 0x1fffffffu);
+            if (word == null)
+                return false;
+            // The RDRAM fast path's test with the backing type Hardware (0) in place of
+            // BackingRAM (1): present, valid and accessible in the current mode.
+            x.MovReg64Imm64(X64Reg.RAX, MapTablePtr + ((long)((uint)address >> 12) << 4));
+            x.Mov32(X64Reg.RDX, X64Reg.RAX, MapEntryFlagsOffset);
+            x.And32(X64Reg.RDX, p.IsBranchingBase, RunStateLoadMask);
+            x.Add32Imm(X64Reg.RDX, 0x10000);
+            x.Cmp32(X64Reg.RDX, p.IsBranchingBase, RunStateLoadExpect);
+            int notFast = x.JnzRel32Placeholder();
+            x.MovReg64Imm64(X64Reg.RAX, (long)word);
+            if (signExtend) x.Movsxd64FromMem32(X64Reg.RAX, X64Reg.RAX, 0);
+            else x.Mov32(X64Reg.RAX, X64Reg.RAX, 0);
+            StoreGpr(x, p, op.Rt, X64Reg.RAX);
+            _slowEntry0 = 0;
+            _slowEntry1 = 0;
+            _slowEntry2 = notFast;
+            AddSlowPath(x, p, ref op, DeferredLoadSlow);
+            return true;
+        }
+
+        // The slow path's native front for a word load whose address is only known at
+        // run time (a polling loop's base register set in an earlier block). RCX = the
+        // effective address. Reads the same registers as HardwareRegisterWord and
+        // jumps to resume; any other address falls through to MemoryLoad. Clobbers
+        // RAX and RDX.
+        private static void EmitHardwareRegisterSlowLoad(X64Emitter x, X64RegPlan p, bool signExtend, int rt, int resume)
+        {
+            Bus bus = _cpu.bus;
+            // A sign-extended, word-aligned KSEG0/KSEG1 address.
+            x.Movsxd32To64(X64Reg.RDX, X64Reg.RCX);
+            x.Cmp64RegReg(X64Reg.RDX, X64Reg.RCX);
+            int notCompatible = x.JnzRel32Placeholder();
+            x.Test32Imm(X64Reg.RCX, 3);
+            int misaligned = x.JnzRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+            x.Add32Imm(X64Reg.RDX, int.MinValue);
+            x.Cmp32Imm(X64Reg.RDX, 0x40000000);
+            int notKernelSegment = x.JaeRel32Placeholder();
+            // The page is a present, valid Hardware page in the current mode.
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+            x.Shr32Imm(X64Reg.RDX, 12);
+            x.Shl64Imm(X64Reg.RDX, 4);
+            x.Add64RegReg(X64Reg.RDX, p.TlbMapBase);
+            x.Mov32(X64Reg.RDX, X64Reg.RDX, MapEntryFlagsOffset);
+            x.And32(X64Reg.RDX, p.IsBranchingBase, RunStateLoadMask);
+            x.Add32Imm(X64Reg.RDX, 0x10000);
+            x.Cmp32(X64Reg.RDX, p.IsBranchingBase, RunStateLoadExpect);
+            int notHardware = x.JnzRel32Placeholder();
+            // VI and PI register words, then SP_STATUS.
+            x.MovReg32Reg32(X64Reg.RAX, X64Reg.RCX);
+            x.And32Imm(X64Reg.RAX, 0x1fffffff);
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
+            x.Add32Imm(X64Reg.RDX, -0x04400000);
+            x.Cmp32Imm(X64Reg.RDX, bus.vi.Registers.Length * 4);
+            int isVi = x.JbRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
+            x.Add32Imm(X64Reg.RDX, -0x04600000);
+            x.Cmp32Imm(X64Reg.RDX, bus.pi.Registers.Length * 4);
+            int isPi = x.JbRel32Placeholder();
+            // Anything else (SP_STATUS included: the bus first synchronizes the RSP
+            // to this instruction) goes to MemoryLoad.
+            int notStatus = x.JmpRel32Placeholder();
+            x.PatchRel32(isVi, x.Position);
+            x.MovReg64Imm64(X64Reg.RAX, (long)Unsafe.AsPointer(ref bus.vi.Registers[0]));
+            int haveVi = x.JmpRel32Placeholder();
+            x.PatchRel32(isPi, x.Position);
+            x.MovReg64Imm64(X64Reg.RAX, (long)Unsafe.AsPointer(ref bus.pi.Registers[0]));
+            x.PatchRel32(haveVi, x.Position);
+            x.Add64RegReg(X64Reg.RAX, X64Reg.RDX);
+            if (signExtend) x.Movsxd64FromMem32(X64Reg.RAX, X64Reg.RAX, 0);
+            else x.Mov32(X64Reg.RAX, X64Reg.RAX, 0);
+            StoreGpr(x, p, rt, X64Reg.RAX);
+            x.PatchRel32(x.JmpRel32Placeholder(), resume);
+            int toBus = x.Position;
+            x.PatchRel32(notCompatible, toBus);
+            x.PatchRel32(misaligned, toBus);
+            x.PatchRel32(notKernelSegment, toBus);
+            x.PatchRel32(notHardware, toBus);
+            x.PatchRel32(notStatus, toBus);
+        }
+
         private static void EmitLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool signExtend, bool fpu = false)
         {
+            if (bits == 32 && !fpu && TryEmitHardwareRegisterLoad(x, p, ref op, signExtend))
+                return;
             EmitAddressAndPage(x, p, ref op, (bits >> 3) - 1, DeferredLoadSlow);
             x.Mov64(X64Reg.RAX, X64Reg.RAX, MapEntryMemoryOffset);
             x.And32Imm(X64Reg.RCX, 0xfff);
@@ -1145,6 +1259,7 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int MemoryLoad(ulong address, int op, int rt)
         {
+            Diagnostics.CountLoad++; if ((long)address >= 0) Diagnostics.CountLoadKuseg++; // DIAG
             CPU cpu = _cpu;
             Bus bus = cpu.bus;
             CPU.Register* gpr = cpu.GPr;
@@ -1235,6 +1350,7 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int MemoryStore(ulong address, int op, int rt)
         {
+            Diagnostics.CountStore++; if ((long)address >= 0) Diagnostics.CountStoreKuseg++; // DIAG
             CPU cpu = _cpu;
             Bus bus = cpu.bus;
             CPU.Register* gpr = cpu.GPr;
@@ -1396,6 +1512,16 @@ namespace PX86.N64Emulator
                         LoadGprUntracked(x, p, path.Base, X64Reg.RCX);
                         if (path.Imm != 0)
                             x.Add64Imm(X64Reg.RCX, path.Imm);
+                        if (path.Kind == DeferredLoadSlow && (path.Op == OpIndexes.ASM_LW || path.Op == OpIndexes.ASM_LWU))
+                            EmitHardwareRegisterSlowLoad(x, p, path.Op == OpIndexes.ASM_LW, path.Reg, path.Resume);
+                        // Instructions retired this slice before this access, for the bus's
+                        // RCP synchronization (MTC0 Count rebases R15 and CountStart alike).
+                        if (p.Count == X64Reg.R15)
+                        {
+                            x.MovReg64Reg64(X64Reg.RAX, X64Reg.R15);
+                            x.Sub64(X64Reg.RAX, X64Reg.RSP, ChainCountStartRsp);
+                            x.MovMem64(p.IsBranchingBase, RunStateSliceTicks, X64Reg.RAX);
+                        }
                         x.MovReg32Imm32(X64Reg.RDX, path.Op);
                         x.MovReg32Imm32(X64Reg.R8, path.Reg);
                         if (path.Kind == DeferredLoadSlow)

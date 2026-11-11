@@ -110,11 +110,15 @@ namespace PX86.N64Emulator
         }
 
         private readonly ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
+        // Set after each enqueue, cleared before draining: the emulation loop tests this
+        // flag every iteration instead of the queue's IsEmpty.
+        private volatile bool debuggerWritesQueued;
 
         // UI writes are applied on the emulation thread between execution quanta.
         // This keeps live RAM editing safe for recompiler code-cache invalidation.
         private void ApplyDebuggerMemoryWrites()
         {
+            debuggerWritesQueued = false;
             while (pendingDebuggerWrites.TryDequeue(out var write))
                 WriteDebuggerMemory(write.Region, write.Offset, write.Data);
         }
@@ -128,6 +132,7 @@ namespace PX86.N64Emulator
                 if ((uint)region >= (uint)regions.Length ||
                     (ulong)offset + (uint)data.Length > (uint)regions[region].Length) return false;
                 pendingDebuggerWrites.Enqueue((region, offset, (byte[])data.Clone()));
+                debuggerWritesQueued = true;
                 return true;
             }
             return WriteDebuggerMemory(region, offset, data);

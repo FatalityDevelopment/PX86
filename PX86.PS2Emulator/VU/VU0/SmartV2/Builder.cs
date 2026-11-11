@@ -14,6 +14,9 @@ namespace PX86.PS2Emulator.VU.VU0
 {
     public static unsafe partial class VU0_V2
     {
+        // Compile a Q/P interlock pair for the FMAC pipe its predicted wait leaves (fWait).
+        // Off only to compare in tools.
+        public static bool SmartV2PredictDrain = true;
         // ====================================================================
         //  smartV2 (VU0 mode 3) program compiler: VU1 smartV2's, with VU0's rules.
         //
@@ -644,6 +647,13 @@ namespace PX86.PS2Emulator.VU.VU0
             // kernels, so weight every pair in their loop body heavily. Nested loops stack
             // naturally but are capped to keep the score stable.
             int[] pairHotWeight = ReuseSmartScratch(ref arrayScratch.Ints, 0, PairCount);
+            // How many loops hold each pair, uncapped: the weight saturates at 128 under a
+            // few nested loops, and a pair one loop deeper must still count as hotter.
+            int[] loopDepth = new int[PairCount];
+            // The loop head each loop's back edge (its branch's delay pair) returns to, or -1.
+            int[] backEdgeHead = new int[PairCount];
+            for (int i = 0; i < PairCount; i++)
+                backEdgeHead[i] = -1;
             for (int i = 0; i < PairCount; i++)
                 pairHotWeight[i] = inProgram[i] ? 1 : 0;
             for (int b = 0; b < PairCount; b++)
@@ -652,13 +662,33 @@ namespace PX86.PS2Emulator.VU.VU0
                 if (!inProgram[b] || !isBranch[b] || t < 0 || t > b || !inProgram[t])
                     continue;
 
+                // A backward branch from past a loop's back edge into that loop's middle is a
+                // rejoin, not a loop: out-of-line code (a side case the loop branched out to)
+                // coming back. Loops nest or stand apart; a range that starts inside another
+                // loop and ends beyond it covers that loop's tail and everything after it, and
+                // weighting it made the rarely run side path as hot as the loop it returns to.
+                bool rejoin = false;
+                for (int a = 0; a < PairCount && !rejoin; a++)
+                {
+                    int ta = staticTarget[a];
+                    rejoin = a != b && inProgram[a] && isBranch[a] && ta >= 0 && ta <= a &&
+                        ta < t && t < a && a < b;
+                }
+                if (rejoin)
+                    continue;
+
                 // The delay pair belongs to the loop iteration too. 32x is intentionally
                 // aggressive: these loops are where VU1 spends almost all of its runtime,
                 // and cache selection has zero guest-visible semantics.
                 int end = b + 1 < PairCount && inProgram[b + 1] ? b + 1 : b;
                 for (int i = t; i <= end; i++)
                     if (inProgram[i])
+                    {
                         pairHotWeight[i] = System.Math.Min(128, pairHotWeight[i] + 31);
+                        loopDepth[i]++;
+                    }
+                if (end > b)
+                    backEdgeHead[end] = t;
             }
 
             // A BAL subroutine runs once per call: a routine called from more than one site
@@ -872,6 +902,16 @@ namespace PX86.PS2Emulator.VU.VU0
             bool[] fHas = ReuseSmartScratch(ref arrayScratch.Bools, 10, PairCount);
             int[] landHead = ReuseSmartScratch(ref arrayScratch.Ints, 5, PairCount);       // delay pairs whose branch lands here (linked)
             int[] landNext = ReuseSmartScratch(ref arrayScratch.Ints, 6, PairCount);
+            // Q/P prediction, for speed only: the cycles still left on Q and P as each pair
+            // issues, along the same hottest way in. A Q/P interlock pair is compiled to
+            // leave the FMAC pipe aged by the wait the model sees there (fWait, 0..3; 3 means
+            // 3 or more, which retires every stage). The fast copy carries on when the
+            // run-time wait gives exactly that pipe and goes live otherwise, as any wait did
+            // before. Every fast stall after the pair follows from the pipe it leaves, so a
+            // wrong prediction only costs the live stretch.
+            int[] qIn = ReuseSmartScratch(ref arrayScratch.Ints, 40, PairCount), pIn = ReuseSmartScratch(ref arrayScratch.Ints, 41, PairCount);
+            int[] qOut = ReuseSmartScratch(ref arrayScratch.Ints, 42, PairCount), pOut = ReuseSmartScratch(ref arrayScratch.Ints, 43, PairCount);
+            int[] fWait = ReuseSmartScratch(ref arrayScratch.Ints, 45, PairCount);
             for (int i = 0; i < PairCount; i++) { landHead[i] = -1; landNext[i] = -1; }
             for (int b = 0; b < PairCount; b++)
             {
@@ -898,13 +938,23 @@ namespace PX86.PS2Emulator.VU.VU0
                         !(j > 1 && inProgram[j - 2] && ((isBranch[j - 2] && isUnconditional[j - 2]) || d[j - 2].E_BIT)))
                         best = j - 1;
                     for (int k = landHead[j]; k >= 0; k = landNext[k])
-                        if (fHas[k] && (best < 0 || pairHotWeight[k] > pairHotWeight[best] ||
-                                        (pairHotWeight[k] == pairHotWeight[best] && k > best)))
+                    {
+                        // A loop's own back edge decides its head (the loop's steady state);
+                        // then the deeper way in, the hotter, the later.
+                        bool kBack = backEdgeHead[k] == j, bestBack = best >= 0 && backEdgeHead[best] == j;
+                        if (fHas[k] && (best < 0 || (kBack && !bestBack) ||
+                                        (kBack == bestBack &&
+                                         (loopDepth[k] > loopDepth[best] ||
+                                          (loopDepth[k] == loopDepth[best] &&
+                                           (pairHotWeight[k] > pairHotWeight[best] ||
+                                            (pairHotWeight[k] == pairHotWeight[best] && k > best)))))))
                             best = k;
+                    }
                     uint a0 = best >= 0 ? fOut0[best] : 0u;
                     uint a1 = best >= 0 ? fOut1[best] : 0u;
                     uint a2 = best >= 0 ? fOut2[best] : 0u;
-                    if (fHas[j] && a0 == fIn0[j] && a1 == fIn1[j] && a2 == fIn2[j])
+                    int qa = best >= 0 ? qOut[best] : 0, pa = best >= 0 ? pOut[best] : 0;
+                    if (fHas[j] && a0 == fIn0[j] && a1 == fIn1[j] && a2 == fIn2[j] && qa == qIn[j] && pa == pIn[j])
                         continue;
 
                     // The stall, exactly as the live scan finds it: the youngest stage
@@ -933,10 +983,35 @@ namespace PX86.PS2Emulator.VU.VU0
                     uint m0 = a0, m1 = a1, m2 = a2;
                     for (int c = 0; c < s; c++) { m2 = m1; m1 = m0; m0 = 0; }
 
+                    // The predicted Q/P wait at this pair, after its FMAC stall.
+                    int jop = pj.I_BIT ? -1 : pj.LowerIndex;
+                    bool qLock = jop >= 0 && (LowerWritesQ(jop) || jop == L.ASM_LOWER_WAITQ);
+                    bool pLock = jop >= 0 && (LowerWritesP(jop) || jop == L.ASM_LOWER_WAITP);
+                    int qr = Math.Max(0, qa - s), pr = Math.Max(0, pa - s);
+                    int wait = qLock ? qr : pLock ? pr : 0;
+                    int aged = SmartV2PredictDrain ? Math.Min(wait, 3) : 0;
+                    qr = qLock ? 0 : Math.Max(0, qr - wait);
+                    pr = pLock ? 0 : Math.Max(0, pr - wait);
+                    if (jop >= 0 && LowerWritesQ(jop))
+                        qr = jop == L.ASM_LOWER_RSQRT ? 13 : 7;
+                    if (jop >= 0 && LowerWritesP(jop))
+                        pr = jop switch
+                        {
+                            L.ASM_LOWER_ESADD => 11,
+                            L.ASM_LOWER_ERLENG => 24,
+                            L.ASM_LOWER_ELENG or L.ASM_LOWER_ERSADD or L.ASM_LOWER_ERSQRT => 18,
+                            _ => 12,
+                        };
+                    qIn[j] = qa; pIn[j] = pa;
+                    qOut[j] = Math.Max(0, qr - 1); pOut[j] = Math.Max(0, pr - 1);
+                    fWait[j] = aged;
+
                     fIn0[j] = a0; fIn1[j] = a1; fIn2[j] = a2;
                     fMid0[j] = m0; fMid1[j] = m1; fMid2[j] = m2;
-                    // A Q/P wait is taken as zero here; one that waited goes live.
-                    fOut0[j] = producerWord[j]; fOut1[j] = m0; fOut2[j] = m1;
+                    // The pipe after the predicted wait; another wait goes live.
+                    uint w0 = m0, w1 = m1;
+                    for (int c = 0; c < aged; c++) { w1 = w0; w0 = 0; }
+                    fOut0[j] = producerWord[j]; fOut1[j] = w0; fOut2[j] = w1;
                     fStall[j] = s;
                     fHas[j] = true;
                     fChanged = true;
@@ -1255,6 +1330,8 @@ namespace PX86.PS2Emulator.VU.VU0
             // really waited. Both continue in the live copy (livePostWait: past the wait).
             int[] stallLivePatch = ReuseSmartScratch(ref arrayScratch.Ints, 18, PairCount);
             int[] waitedPatch = ReuseSmartScratch(ref arrayScratch.Ints, 19, PairCount);
+            // A pair compiled for a wait whose pipes were idle (no wait at all): it goes live too.
+            int[] waitedIdlePatch = ReuseSmartScratch(ref arrayScratch.Ints, 44, PairCount);
             int[] livePostWait = ReuseSmartScratch(ref arrayScratch.Ints, 20, PairCount);
             List<int> jumpPos = collections.JumpPos;     // rel32 to a pair's code, resolved at the end
             List<int> jumpPair = collections.JumpPair;    // a codePos index for kinds 0/1, a pair for 2
@@ -1284,6 +1361,7 @@ namespace PX86.PS2Emulator.VU.VU0
             {
                 stallLivePatch[i] = -1;
                 waitedPatch[i] = -1;
+                waitedIdlePatch[i] = -1;
                 livePostWait[i] = -1;
             }
 
@@ -1321,6 +1399,63 @@ namespace PX86.PS2Emulator.VU.VU0
             // way: one that did not leave never will within the run, and each one costs the
             // same cycles on the fast line. Returns that cost, or 0 when [head, delay] is not
             // such a loop or does not stay on fast code all the way round.
+            // The spin [head, delay] stays: the VI backup window has closed, so every branch
+            // reads the registers themselves, and each decides to stay (the back branch taken,
+            // any other not). Jumps to `leaves` otherwise; falls through with the park's row
+            // stored when one exists. RAX/RCX are free.
+            void EmitSpinStays(int head, int delay, List<int> leaves)
+            {
+                int back = delay - 1;
+                x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                x.Sub64RegReg(RAX, R10);
+                x.Cmp64(RAX, Reg.State, St.SmartViExpire);
+                leaves.Add(x.JbRel32Placeholder());
+                ulong touched = 0;
+                for (int k = head; k <= delay; k++)
+                {
+                    touched |= TouchedRegisters(d[k]);
+                    if (d[k].I_BIT)
+                        continue;
+                    bool leaveOnTaken = k != back;
+                    switch (d[k].LowerIndex)
+                    {
+                        case L.ASM_LOWER_IBEQ:
+                        case L.ASM_LOWER_IBNE:
+                            ReadVI(x, RAX, d[k].L_IS);
+                            ReadVI(x, RCX, d[k].L_IT);
+                            x.Cmp32RegReg(RAX, RCX);
+                            leaves.Add((d[k].LowerIndex == L.ASM_LOWER_IBEQ) == leaveOnTaken ? x.JzRel32Placeholder() : x.JnzRel32Placeholder());
+                            break;
+                        case L.ASM_LOWER_IBGEZ:
+                            ReadVI(x, RAX, d[k].L_IS);
+                            x.Cmp32Imm(RAX, 0);
+                            leaves.Add(leaveOnTaken ? x.JgeRel32Placeholder() : x.JlRel32Placeholder());
+                            break;
+                        case L.ASM_LOWER_IBGTZ:
+                            ReadVI(x, RAX, d[k].L_IS);
+                            x.Cmp32Imm(RAX, 0);
+                            leaves.Add(leaveOnTaken ? x.JgRel32Placeholder() : x.JleRel32Placeholder());
+                            break;
+                        case L.ASM_LOWER_IBLEZ:
+                            ReadVI(x, RAX, d[k].L_IS);
+                            x.Cmp32Imm(RAX, 0);
+                            leaves.Add(leaveOnTaken ? x.JleRel32Placeholder() : x.JgRel32Placeholder());
+                            break;
+                        case L.ASM_LOWER_IBLTZ:
+                            ReadVI(x, RAX, d[k].L_IS);
+                            x.Cmp32Imm(RAX, 0);
+                            leaves.Add(leaveOnTaken ? x.JlRel32Placeholder() : x.JgeRel32Placeholder());
+                            break;
+                    }
+                }
+                byte* row = SpinGateRow(touched);
+                if (row != null)
+                {
+                    x.MovReg64Imm64(RAX, (long)row);
+                    x.MovMem64(Reg.State, St.SmartGateRow, RAX);
+                }
+            }
+
             int SpinIterationCost(int head, int delay)
             {
                 int back = delay - 1;
@@ -1498,6 +1633,9 @@ namespace PX86.PS2Emulator.VU.VU0
                     x.Mov64(RAX, Reg.State, St.SmartEventLimit);
                     x.Sub64RegReg(RAX, R10);
                     x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
+                    bool predictedWait = !live && fWait[i] != 0;
+                    if (predictedWait)
+                        x.Xor32RegReg(RAX, RAX);          // waited 0 cycles: the live stub below
                     int pipesIdleDone = x.JmpRel32Placeholder();
                     x.PatchRel32(pipesBusy, x.Position);
 
@@ -1522,13 +1660,26 @@ namespace PX86.PS2Emulator.VU.VU0
                         x.Sub64RegReg(R10, RAX);
                         livePostWait[i] = x.Position;
                     }
+                    else if (predictedWait)
+                    {
+                        // Compiled for the pipe this wait leaves: exactly fWait cycles, or for
+                        // 3, any wait of 3+ (every stage retired). This copy carries on,
+                        // charged the wait. Any other wait (or none, from the idle path) goes
+                        // live.
+                        x.Cmp64Imm(RAX, fWait[i]);
+                        waitedPatch[i] = fWait[i] == 3 ? x.JbRel32Placeholder() : x.JnzRel32Placeholder();
+                        x.Sub64RegReg(R10, RAX);
+                    }
                     else
                     {
                         // No wait: the compile-time pipe still holds. A wait goes live.
                         x.Test64RegReg(RAX, RAX);
                         waitedPatch[i] = x.JnzRel32Placeholder();
                     }
-                    x.PatchRel32(pipesIdleDone, x.Position);
+                    if (predictedWait)
+                        waitedIdlePatch[i] = pipesIdleDone;
+                    else
+                        x.PatchRel32(pipesIdleDone, x.Position);
                 }
 
                 int cost = EmitSmartPair(x, in p, i, staticStall, needsMacStatus[i],
@@ -1672,6 +1823,17 @@ namespace PX86.PS2Emulator.VU.VU0
             }
             // Profile labels only: where each pair's cold code starts, per copy.
             int[] coldPos = new int[2 * PairCount];
+
+            // The spin each pair sits in ([spinHead, spinDelay], SpinIterationCost > 0), or -1.
+            int[] spinHead = new int[PairCount], spinDelay = new int[PairCount];
+            for (int k = 0; k < PairCount; k++) { spinHead[k] = -1; spinDelay[k] = -1; }
+            for (int bb = 0; bb + 1 < PairCount; bb++)
+            {
+                int tt = staticTarget[bb];
+                if (!inProgram[bb] || !isBranch[bb] || tt < 0 || tt > bb || SpinIterationCost(tt, bb + 1) <= 0)
+                    continue;
+                for (int k = tt; k <= bb + 1; k++) { spinHead[k] = tt; spinDelay[k] = bb + 1; }
+            }
             for (int mode = 0; mode < 2; mode++)
             for (int i = 0; i < PairCount; i++)
             {
@@ -1758,6 +1920,8 @@ namespace PX86.PS2Emulator.VU.VU0
                     if (waitedPatch[i] >= 0)
                     {
                         x.PatchRel32(waitedPatch[i], x.Position);
+                        if (waitedIdlePatch[i] >= 0)
+                            x.PatchRel32(waitedIdlePatch[i], x.Position);
                         x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fMid1[i] << 32) | fMid0[i])));
                         x.MovMem64(Reg.State, St.FmacPipe, RCX);
                         x.MovReg64Imm64(RCX, fMid2[i]);
@@ -1884,6 +2048,14 @@ namespace PX86.PS2Emulator.VU.VU0
 
                 // ---- budget / event, M bit -----------------------------------------
                 x.PatchRel32(leavePatch, x.Position);
+                // Leaving inside a spin that stays parks here, as its back edge would: the run
+                // otherwise ends unparked partway round its first iteration.
+                if (leave == 0 && spinHead[i] >= 0)
+                {
+                    List<int> notParked = new List<int>(4);
+                    EmitSpinStays(spinHead[i], spinDelay[i], notParked);
+                    foreach (int j in notParked) x.PatchRel32(j, x.Position);
+                }
                 if (!live)
                 {
                     x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
@@ -2217,6 +2389,13 @@ namespace PX86.PS2Emulator.VU.VU0
                     {
                     x.Test64RegReg(R10, R10);
                     int hasBudget = x.JgRel32Placeholder();
+                    // A spin's back edge out of budget parks as it would going round.
+                    if (staticIn && target <= b && SpinIterationCost(target, i) > 0)
+                    {
+                        List<int> landNotParked = new List<int>(4);
+                        EmitSpinStays(target, i, landNotParked);
+                        foreach (int j in landNotParked) x.PatchRel32(j, x.Position);
+                    }
                     if (!live)
                     {
                         x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
@@ -2240,42 +2419,42 @@ namespace PX86.PS2Emulator.VU.VU0
                         // fast copy when this pipe is the one it assumes (a loop's back edge),
                         // otherwise the pipe goes to the run-time pipe and the target's live copy.
                         int tkCode = PairCount + target;
+                        bool fastRound = !live && fOut0[i] == fIn0[target] && fOut1[i] == fIn1[target] &&
+                            fOut2[i] == fIn2[target];
+                        // A spin loop's back edge (SpinIterationCost). Once the VI backup window
+                        // has closed, every branch reads the registers themselves; when those
+                        // keep it in the loop it goes round until something outside changes
+                        // them:
+                        //   - the run parks, in either copy: it ends inside the loop, and the
+                        //     EE's gate reads the loop's row (SpinGateRow) until then;
+                        //   - the fast copy charges the run's remaining whole iterations at once
+                        //     and goes round only for the part of an iteration left, leaving at
+                        //     exactly the pair and cycle it would have.
+                        int spinCost = target <= b ? SpinIterationCost(target, i) : 0;
+                        if (spinCost > 0)
+                        {
+                            List<int> spinLeaves = new List<int>(4);
+                            EmitSpinStays(target, i, spinLeaves);
+                            if (fastRound)
+                            {
+                                x.Cmp64Imm(R10, spinCost);
+                                spinLeaves.Add(x.JleRel32Placeholder());
+                                // R10 -= ((R10 - 1) / cost) * cost: 0 < R10 <= cost after.
+                                x.MovReg64Reg64(RAX, R10);
+                                x.Add64Imm(RAX, -1);
+                                x.Xor32RegReg(RDX, RDX);
+                                x.MovReg32Imm32(RCX, spinCost);
+                                x.Idiv64Reg(RCX);
+                                x.Imul64RegImm32(RAX, spinCost);
+                                x.Sub64RegReg(R10, RAX);
+                            }
+                            foreach (int leave in spinLeaves)
+                                x.PatchRel32(leave, x.Position);
+                        }
                         if (!live)
                         {
-                            if (fOut0[i] == fIn0[target] && fOut1[i] == fIn1[target] && fOut2[i] == fIn2[target])
-                            {
+                            if (fastRound)
                                 tkCode = target;
-                                // A spin loop's back edge (SpinIterationCost): the run's
-                                // remaining whole iterations repeat the one just run, so they
-                                // are charged at once and the loop goes round only for the
-                                // part of an iteration left -- leaving at exactly the pair and
-                                // cycle it would have. Only once the iteration just run read
-                                // settled VIs: a VI backup still live at its start (a write
-                                // before the loop) may have decided its branches differently
-                                // from the ones after.
-                                int spinCost = target <= b ? SpinIterationCost(target, i) : 0;
-
-                                if (spinCost > 0)
-                                {
-                                    x.Mov64(RAX, Reg.State, St.SmartEventLimit);
-                                    x.Sub64RegReg(RAX, R10);
-                                    x.Add64Imm(RAX, -spinCost);
-                                    x.Cmp64(RAX, Reg.State, St.SmartViExpire);
-                                    int backupLive = x.JbRel32Placeholder();
-                                    x.Cmp64Imm(R10, spinCost);
-                                    int lastIteration = x.JleRel32Placeholder();
-                                    // R10 -= ((R10 - 1) / cost) * cost: 0 < R10 <= cost after.
-                                    x.MovReg64Reg64(RAX, R10);
-                                    x.Add64Imm(RAX, -1);
-                                    x.Xor32RegReg(RDX, RDX);
-                                    x.MovReg32Imm32(RCX, spinCost);
-                                    x.Idiv64Reg(RCX);
-                                    x.Imul64RegImm32(RAX, spinCost);
-                                    x.Sub64RegReg(R10, RAX);
-                                    x.PatchRel32(backupLive, x.Position);
-                                    x.PatchRel32(lastIteration, x.Position);
-                                }
-                            }
                             else
                             {
                                 x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));

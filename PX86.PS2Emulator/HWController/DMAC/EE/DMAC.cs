@@ -36,7 +36,7 @@ namespace PX86.PS2Emulator.HWController
         // previously walked its ENTIRE source chain in one activation ("full enqueue"),
         // so while channel 1 (VIF1 DIRECT) sat stalled on FLUSH/FLUSHA, ch2 could push
         // every texture upload of a frame. Games that stream several textures through one
-        // staging address and interleave upload->draw->upload->draw (SOCOM 2 menus, via
+        // staging address and interleave upload->draw->upload->draw (e.g. via
         // 0x3BF700) then had all uploads land before any draw read them: only the last
         // survived and the earlier draws decoded the wrong bytes -> speckled garbage.
         // Slicing lets ch1 interleave, restoring the game's ordering.
@@ -496,6 +496,8 @@ namespace PX86.PS2Emulator.HWController
         // The emitted VIF1 MFIFO walk (VIFx86Walk), published by VIFx86.Initialize: channel 1's
         // handler for the MFIFO drain, run by ResumeChannel below.
         internal static delegate* unmanaged<int> Vif1WalkX86;
+        // The same walk for a source chain (not the MFIFO drain channel).
+        internal static delegate* unmanaged<int> Vif1ChainWalkX86;
 
         [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
         private static void NativeFireMfifoEmpty() => instance.FireMfifoEmpty();
@@ -533,9 +535,11 @@ namespace PX86.PS2Emulator.HWController
             ulong movedBefore = qwordsToDeviceCount[1]; // DIAG
             try
             {
-                // VIF1's MFIFO drain runs the emitted walk; it declines (0) before any write,
-                // or hands a tag back (3), and the managed handler then runs.
-                int walked = channel == 1 && Vif1WalkX86 != null ? Vif1WalkX86() : 0;
+                // VIF1 runs the emitted walk, the MFIFO drain's or the source chain's; it
+                // declines (0) before any write, or hands a tag back (3), and the managed
+                // handler then runs.
+                delegate* unmanaged<int> vif1Walk = Native->MfifoDrainChannel == 1 ? Vif1WalkX86 : Vif1ChainWalkX86;
+                int walked = channel == 1 && vif1Walk != null ? vif1Walk() : 0;
                 if (walked == 1 || walked == 2)
                 {
                     RecordVifGifAllAtOnceTransferBytes((hw.vif.Vif1DirectQwordCount - beforeDirect) * 16ul);

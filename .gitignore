@@ -23,3 +23,6 @@
 *.rar
 *.7z
 *.bat
+
+# local diff/debug tools
+tools/

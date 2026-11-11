@@ -41,6 +41,9 @@ namespace PX86.N64Emulator
         internal static readonly int RunStateCop1Usable = StateOffset(nameof(CPU.RuntimeState.Cop1Usable));
         internal static readonly int RunStateFr = StateOffset(nameof(CPU.RuntimeState.Fr));
         internal static readonly int RunStateFCR31 = StateOffset(nameof(CPU.RuntimeState.FCR31));
+        internal static readonly int RunStateRefreshedStatus = StateOffset(nameof(CPU.RuntimeState.RefreshedStatus));
+        internal static readonly int RunStateRefreshedMode = StateOffset(nameof(CPU.RuntimeState.RefreshedMode));
+        internal static readonly int RunStateSliceTicks = StateOffset(nameof(CPU.RuntimeState.SliceTicks));
         internal static readonly int ICachePCOffset = (int)Marshal.OffsetOf<ICacheEntry>(nameof(ICacheEntry.PC));
 
         // TLB.MapEntry: byte* Memory @0, uint Physical @8, Flags @12, Access @13, Type @14.

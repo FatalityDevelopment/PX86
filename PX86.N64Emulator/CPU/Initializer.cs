@@ -32,6 +32,7 @@ namespace PX86.N64Emulator
             Array.Clear(tlb.Entries);
             InvalidateInstructionCache();
             *runState = default;
+            runState->RefreshedStatus = NoRefreshedStatus;
             runState->GlobalIndex = 0xffffffffbfc00000UL >> 2;
             
             CPr[1] = 31;

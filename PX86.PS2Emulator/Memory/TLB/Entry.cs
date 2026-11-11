@@ -22,6 +22,11 @@ namespace PX86.PS2Emulator.Memory
             [FieldOffset(12)] public ushort* mem16;
             [FieldOffset(12)] public uint* mem32;
             [FieldOffset(12)] public ulong* mem64;
+            // The EE code cache (ICache entries) covering this backing, for the stores'
+            // self-modifying-code test: filled once when the EE JIT binds its code-cached
+            // RAMs (main RAM's for every page no other code-cached RAM backs, as the
+            // store's own backing choice defaulted). Lives in the entry's padding.
+            [FieldOffset(20)] public byte* icache;
         }
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         public unsafe struct MapEntry2

@@ -47,6 +47,8 @@ namespace PX86
         // Platform-specific handling is installed by the selected console.
         public Action<int, IntPtr, bool> OnKeyDown;
         public Action<int, IntPtr> OnKeyUp;
+        private volatile Action<string, bool>? onPhysicalShift;
+        private bool rawKeyboardRegistered;
         public Action OnFocusLost;
         public Action<IntPtr, uint, IntPtr, IntPtr> OnMouseMessage;
         public Func<int, int, bool> OnGameCursor;
@@ -180,9 +182,51 @@ namespace PX86
         }
 
 
+        public bool LinkPhysicalShift(Action<string, bool>? callback)
+        {
+            if (callback == null)
+            {
+                onPhysicalShift = null;
+                return false;
+            }
+            if (!rawKeyboardRegistered && hwnd != IntPtr.Zero)
+            {
+                RAWINPUTDEVICE device = new RAWINPUTDEVICE
+                {
+                    UsagePage = 1,
+                    Usage = 6,
+                    Target = hwnd
+                };
+                rawKeyboardRegistered = RegisterRawInputDevices(ref device, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+            }
+            onPhysicalShift = rawKeyboardRegistered ? callback : null;
+            return rawKeyboardRegistered;
+        }
+
+        private unsafe void RoutePhysicalShift(IntPtr handle)
+        {
+            if (onPhysicalShift == null || ModalInputBlocked || userInterface?.IsVisible() == true)
+                return;
+
+            RAWINPUT input = default;
+            uint size = (uint)sizeof(RAWINPUT);
+            if (GetRawInputData(handle, 0x10000003, &input, ref size, (uint)sizeof(RAWINPUTHEADER)) != size ||
+                size < (uint)sizeof(RAWINPUT) || input.Header.Type != 1)
+                return;
+
+            // E0/E1 Shift events are generated for NumPad navigation, not physical
+            // Shift transitions. Only the unprefixed 0x2A/0x36 make/break codes count.
+            if ((input.Keyboard.Flags & 0x06) != 0) return;
+            if (input.Keyboard.MakeCode == 0x2A)
+                onPhysicalShift("LeftShift", (input.Keyboard.Flags & 0x01) == 0);
+            else if (input.Keyboard.MakeCode == 0x36)
+                onPhysicalShift("RightShift", (input.Keyboard.Flags & 0x01) == 0);
+        }
+
         public void ClearConsoleCallbacks()
         {
             OnFocusLost?.Invoke();
+            onPhysicalShift = null;
             OnSurfaceResized = null;
             OnKeyDown = null;
             OnKeyUp = null;
@@ -525,6 +569,10 @@ namespace PX86
                     captionPlaying?.SetActive(active);
                     return DefWindowProc(hWnd, msg, wParam, lParam);
 
+                case WM_INPUT:
+                    RoutePhysicalShift(lParam);
+                    return DefWindowProc(hWnd, msg, wParam, lParam);
+
                 // Console-specific key mapping belongs to the selected renderer.
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN:
@@ -723,6 +771,7 @@ namespace PX86
         private const uint WM_MOUSE_XBUTTONDBLCLK = 0x020D;
         private const uint WM_MOUSE_HWHEEL = 0x020E;
 
+        private const uint WM_INPUT = 0x00FF;
         private const uint WM_KEYDOWN = 0x0100;
         private const uint WM_CHAR = 0x0102;
         private const uint WM_KEYUP = 0x0101;
@@ -819,6 +868,42 @@ namespace PX86
         private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICE
+        {
+            public ushort UsagePage;
+            public ushort Usage;
+            public uint Flags;
+            public IntPtr Target;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTHEADER
+        {
+            public uint Type;
+            public uint Size;
+            public IntPtr Device;
+            public IntPtr WParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWKEYBOARD
+        {
+            public ushort MakeCode;
+            public ushort Flags;
+            public ushort Reserved;
+            public ushort VKey;
+            public uint Message;
+            public uint ExtraInformation;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUT
+        {
+            public RAWINPUTHEADER Header;
+            public RAWKEYBOARD Keyboard;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private struct MSG
         {
             public IntPtr hwnd;
@@ -866,6 +951,10 @@ namespace PX86
         private static extern bool AdjustWindowRectEx(ref RECT lpRect, uint dwStyle, bool bMenu, uint dwExStyle);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr CreateWindowEx(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterRawInputDevices(ref RAWINPUTDEVICE devices, uint count, uint size);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern unsafe uint GetRawInputData(IntPtr handle, uint command, void* data, ref uint size, uint headerSize);
         [DllImport("user32.dll")]
         private static extern bool GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
         [DllImport("user32.dll")]
