@@ -659,6 +659,16 @@ namespace PX86.PS2Emulator.EE
                             int at = eeAttributionOffsets[atStart + k];
                             sb.AppendLine($"  {((uint)index << 2) | eeBase:X8}  {word}  x64 +0x{at:X}");
                         }
+                        // DIAG: the block's x64 bytes, for offline disassembly.
+                        unsafe
+                        {
+                            long codeLength = regionEnd[i] - regionStart[i];
+                            byte* code = (byte*)regionStart[i];
+                            var hex = new System.Text.StringBuilder((int)codeLength * 2);
+                            for (long b = 0; b < codeLength; b++)
+                                hex.Append(code[b].ToString("X2"));
+                            sb.AppendLine($"  code @0x{regionStart[i]:X} {hex}");
+                        }
                         return;
                     }
                 }
