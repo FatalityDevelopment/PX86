@@ -2254,6 +2254,87 @@ void main()
     o_color = texelFetch(u_source, pixel, 0);
 }";
 
+        // GPU conversion between the CT32 and CT16/CT16S views of the same GS pages at
+        // the internal resolution (the native-VRAM round trip it replaces lost every
+        // enhanced pixel). One destination page per draw. p_image.w = mode:
+        //   0/1: CT32 destination from a CT16/CT16S source (both halfwords of each pixel)
+        //   2/3: CT16/CT16S destination from a CT32 source (one halfword of each pixel)
+        // Each destination fragment reads the source fragment at the same position inside
+        // the corresponding GS pixel, so sub-pixel detail moves with its GS pixel.
+        // Target encoding: CT32 r,g,b = byte/255, a = byte/128; CT16 5-bit fields << 3
+        // over 255 and bit 15 as alpha 0x80.
+        public static string ViewConvertFrag => @"#version 450
+layout(set = 0, binding = 0) uniform sampler2D u_source;
+layout(push_constant) uniform CopyPush {
+    vec4 p_origin; // destination page GS xy, source page GS xy
+    vec4 p_image;  // internal scale, source physical width/height, mode
+};
+layout(location = 0) out vec4 o_color;
+" + GSVram.ViewConvertGlslTables() + @"
+const float EPS = 0.003125;
+ivec2 SourcePixel(vec2 sourceGs, vec2 frac, float s)
+{
+    // The source fragment at the same position inside its GS pixel, kept inside it.
+    float lo0 = ceil((sourceGs.x - EPS) * s), hi0 = ceil((sourceGs.x + 1.0 - EPS) * s) - 1.0;
+    float lo1 = ceil((sourceGs.y - EPS) * s), hi1 = ceil((sourceGs.y + 1.0 - EPS) * s) - 1.0;
+    vec2 p = floor((sourceGs + frac - vec2(EPS)) * s + vec2(0.5));
+    p = clamp(p, vec2(lo0, lo1), vec2(max(lo0, hi0), max(lo1, hi1)));
+    return clamp(ivec2(p), ivec2(0), ivec2(p_image.yz) - ivec2(1));
+}
+uint Halfword(vec4 c)
+{
+    uint r = uint(round(clamp(c.r, 0.0, 1.0) * 255.0));
+    uint g = uint(round(clamp(c.g, 0.0, 1.0) * 255.0));
+    uint b = uint(round(clamp(c.b, 0.0, 1.0) * 255.0));
+    uint a = min(255u, uint(round(clamp(c.a, 0.0, 2.0) * 128.0)));
+    return (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a & 0x80u) << 8);
+}
+void main()
+{
+    float s = p_image.x;
+    uint mode = uint(p_image.w + 0.5);
+    vec2 q = (gl_FragCoord.xy - vec2(0.5)) / s + vec2(EPS);
+    vec2 gpx = floor(q);
+    vec2 frac = q - gpx;
+    ivec2 local = ivec2(gpx - p_origin.xy);
+    if (mode <= 1u)
+    {
+        int X = local.x, Y = local.y;
+        if (X < 0 || Y < 0 || X >= 64 || Y >= 32) discard;
+        uint w = B32[(Y >> 3) * 8 + (X >> 3)] * 64u + C32[(Y & 7) * 8 + (X & 7)];
+        uint half16[2];
+        for (int h = 0; h < 2; h++)
+        {
+            uint hw = w * 2u + uint(h);
+            uint bl = mode == 1u ? IB16S[hw >> 7] : IB16[hw >> 7];
+            uint co = IC16[hw & 127u];
+            vec2 src = p_origin.zw + vec2(float((bl & 255u) * 16u + (co & 255u)), float((bl >> 8) * 8u + (co >> 8)));
+            half16[h] = Halfword(texelFetch(u_source, SourcePixel(src, frac, s), 0));
+        }
+        o_color = vec4(float(half16[0] & 0xFFu) / 255.0, float(half16[0] >> 8) / 255.0,
+                       float(half16[1] & 0xFFu) / 255.0, float(half16[1] >> 8) / 128.0);
+    }
+    else
+    {
+        int x = local.x, y = local.y;
+        if (x < 0 || y < 0 || x >= 64 || y >= 64) discard;
+        uint bi = mode == 3u ? B16S[(y >> 3) * 4 + (x >> 4)] : B16[(y >> 3) * 4 + (x >> 4)];
+        uint hw = bi * 128u + C16[(y & 7) * 16 + (x & 15)];
+        uint w = hw >> 1;
+        uint bl = IB32[w >> 6];
+        uint co = IC32[w & 63u];
+        vec2 src = p_origin.zw + vec2(float((bl & 255u) * 8u + (co & 255u)), float((bl >> 8) * 8u + (co >> 8)));
+        vec4 c = texelFetch(u_source, SourcePixel(src, frac, s), 0);
+        uint r = uint(round(clamp(c.r, 0.0, 1.0) * 255.0));
+        uint g = uint(round(clamp(c.g, 0.0, 1.0) * 255.0));
+        uint b = uint(round(clamp(c.b, 0.0, 1.0) * 255.0));
+        uint a = min(255u, uint(round(clamp(c.a, 0.0, 2.0) * 128.0)));
+        uint v = (hw & 1u) != 0u ? (b | (a << 8)) : (r | (g << 8));
+        o_color = vec4(float((v & 31u) << 3) / 255.0, float(((v >> 5) & 31u) << 3) / 255.0,
+                       float(((v >> 10) & 31u) << 3) / 255.0, (v & 0x8000u) != 0u ? 1.0 : 0.0);
+    }
+}";
+
         public const string PresentVert = @"#version 450
 layout(location = 0) out vec2 v_uv;
 void main()

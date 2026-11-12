@@ -43,8 +43,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
 
             var region = new ResolveRegion { X0 = x0, Y0 = y0, X1 = x1, Y1 = y1, Channels = channels };
+            Diagnostics.RegionAdds++; // DIAG
             for (int i = 0; i < regions.Count; i++)
             {
+                Diagnostics.RegionScans++; // DIAG
                 ResolveRegion old = regions[i];
                 // Same pixels: both byte masks can be materialized together.
                 if (old.X0 == region.X0 && old.Y0 == region.Y0 &&
@@ -76,8 +78,83 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
     }
 
+    // The writer rectangles a pending alias view has already taken into its dirty list
+    // (DeferDrawAliases), valid while nothing else touched that list (DirtyVersion): a
+    // draw inside one of them adds blocks already marked, in the same order, so it is
+    // skipped. Area 51's scene pass re-marked four views over its Z buffer per draw.
+    internal sealed class AliasSkipState
+    {
+        public int Version = -1;
+        public ulong Key;
+        public object Source;
+        public int Count;
+        public readonly int[] Rects = new int[16];
+
+        public bool Covers(int version, ulong key, object source, int x0, int y0, int x1, int y1)
+        {
+            if (version != Version || key != Key || !ReferenceEquals(source, Source))
+                return false;
+            for (int i = 0; i < Count; i++)
+            {
+                int o = i * 4;
+                if (x0 >= Rects[o] && y0 >= Rects[o + 1] && x1 <= Rects[o + 2] && y1 <= Rects[o + 3])
+                    return true;
+            }
+            return false;
+        }
+
+        public void Record(int versionBefore, int versionAfter, ulong key, object source, int x0, int y0, int x1, int y1)
+        {
+            if (versionBefore != Version || key != Key || !ReferenceEquals(source, Source))
+                Count = 0;
+            // A rectangle the new one contains is no longer needed.
+            for (int i = 0; i < Count; i++)
+            {
+                int o = i * 4;
+                if (Rects[o] >= x0 && Rects[o + 1] >= y0 && Rects[o + 2] <= x1 && Rects[o + 3] <= y1)
+                {
+                    int last = (Count - 1) * 4;
+                    Rects[o] = Rects[last]; Rects[o + 1] = Rects[last + 1];
+                    Rects[o + 2] = Rects[last + 2]; Rects[o + 3] = Rects[last + 3];
+                    Count--;
+                    i--;
+                }
+            }
+            if (Count == 4)
+            {
+                // Keep the larger ones: they cover more of what follows.
+                int smallest = 0;
+                long smallestArea = long.MaxValue;
+                for (int i = 0; i < 4; i++)
+                {
+                    int o = i * 4;
+                    long area = (long)(Rects[o + 2] - Rects[o]) * (Rects[o + 3] - Rects[o + 1]);
+                    if (area < smallestArea) { smallestArea = area; smallest = i; }
+                }
+                if ((long)(x1 - x0) * (y1 - y0) <= smallestArea)
+                {
+                    Version = versionAfter; Key = key; Source = source;
+                    return;
+                }
+                int so = smallest * 4;
+                Rects[so] = x0; Rects[so + 1] = y0; Rects[so + 2] = x1; Rects[so + 3] = y1;
+            }
+            else
+            {
+                int o = Count * 4;
+                Rects[o] = x0; Rects[o + 1] = y0; Rects[o + 2] = x1; Rects[o + 3] = y1;
+                Count++;
+            }
+            Version = versionAfter; Key = key; Source = source;
+        }
+    }
+
     internal sealed class VkColorTarget
     {
+        // Bumped on every change to Dirty (AddDirtyRect, ClearDirty).
+        public int DirtyVersion;
+        public readonly AliasSkipState AliasSkip = new();
+        public void ClearDirty() { Dirty.Clear(); DirtyVersion++; }
         // The image's own size: Width/Height (GS pixels) at the renderer's scale.
         public int PhysWidth, PhysHeight;
         // When the image last entered the pool (VkSurfaceCache.poolClock): a full pool
@@ -222,13 +299,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
                 for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
                 {
-                    ulong bits = ~ValidBits(x0, y0, x1, y1, tx, ty);
                     int tile = ty * validTilesX + tx;
                     int index = tile * 4;
+                    // Nothing valid left in these channels here: nothing to clear (a draw
+                    // re-marking pages an earlier draw already left stale).
+                    ulong any = 0;
+                    for (int channel = 0; channel < 4; channel++)
+                        if ((channels & (1 << channel)) != 0)
+                            any |= validPixelChannels[index + channel];
+                    if (any == 0)
+                        continue;
+                    ulong bits = ~ValidBits(x0, y0, x1, y1, tx, ty);
                     for (int channel = 0; channel < 4; channel++)
                         if ((channels & (1 << channel)) != 0)
                             validPixelChannels[index + channel] &= bits;
-                    UpdateTileSummary(tile);
+                    // Clearing can only end "full" for these channels.
+                    if ((validTileFull[tile] & channels) != 0)
+                        UpdateTileSummary(tile);
                 }
         }
 
@@ -323,8 +410,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public readonly List<DirtyRect> Dirty = new(128);
 
+        private static readonly bool NoDirtyTailContain = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRTYTAIL") == "1"; // DIAG
+        private static readonly bool NoDirtySupersede = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRTYSUPERSEDE") == "1"; // DIAG
+
         public void AddDirtyRect(DirtyRect rect)
         {
+            DirtyVersion++;
             int originalX0 = rect.X0, originalY0 = rect.Y0;
             rect.X0 = Math.Max(0, rect.X0);
             rect.Y0 = Math.Max(0, rect.Y0);
@@ -345,6 +436,25 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 (byte)((rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
             InvalidateValidRect(rect.X0, rect.Y0, rect.X1, rect.Y1, channels);
 
+
+            // Inside the newest rectangle of the same producer: the join below would only
+            // take that rectangle out and put the same one back (nothing follows it to
+            // conflict with, and whatever could join it already did when it was added).
+            // Every draw over a depth buffer's color views re-marks the same pages.
+            if (Dirty.Count != 0 && !NoDirtyTailContain)
+            {
+                DirtyRect last = Dirty[Dirty.Count - 1];
+                if (last.X0 <= rect.X0 && last.Y0 <= rect.Y0 && last.X1 >= rect.X1 && last.Y1 >= rect.Y1 &&
+                    last.SrcBaseBytes == rect.SrcBaseBytes && last.SrcWidthPixels == rect.SrcWidthPixels &&
+                    last.SrcPsm == rect.SrcPsm &&
+                    last.SrcX0 - last.X0 == rect.SrcX0 - rect.X0 && last.SrcY0 - last.Y0 == rect.SrcY0 - rect.Y0 &&
+                    last.Rgb == rect.Rgb && last.Alpha == rect.Alpha &&
+                    last.GpuDraw == rect.GpuDraw && last.GpuChannels == rect.GpuChannels &&
+                    last.ImportChannels == rect.ImportChannels &&
+                    ReferenceEquals(last.GpuSource, rect.GpuSource))
+                    return;
+            }
+
             // Join adjacent rectangles from the same producer when that join
             // cannot move an earlier write past an overlapping newer writer.
             // GS block traversal is not spatially ordered: restricting joins to
@@ -352,18 +462,25 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // full native-memory import for otherwise enhanced framebuffers.
             int rectSourceDx = rect.SrcX0 - rect.X0;
             int rectSourceDy = rect.SrcY0 - rect.Y0;
+            // What every import path is sure to write for this rect (the GPU copy its
+            // GpuChannels, the GS-memory import its ImportChannels, else its Rgb/Alpha bytes);
+            // none for 16-bit views and high-lane writes, whose channel bits are not whole bytes.
+            int sureChannels = (Psm == GSPsm.PSMCT32 || Psm == GSPsm.PSMCT24) &&
+                rect.SrcPsm != GSPsm.PSMT8H && rect.SrcPsm != GSPsm.PSMT4HL && rect.SrcPsm != GSPsm.PSMT4HH
+                ? ((rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0)) &
+                  (rect.ImportChannels != 0 ? rect.ImportChannels : 15) &
+                  (rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels : 15)
+                : 0;
+            byte mergedChannels = rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
+                (byte)(rect.ImportChannels != 0 ? rect.ImportChannels :
+                    (rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
             for (int i = Dirty.Count - 1; i >= 0; i--)
             {
-                DirtyRect d = Dirty[i];
-                if (d.SrcBaseBytes != rect.SrcBaseBytes ||
-                    d.SrcWidthPixels != rect.SrcWidthPixels || d.SrcPsm != rect.SrcPsm ||
-                    d.SrcX0 - d.X0 != rectSourceDx || d.SrcY0 - d.Y0 != rectSourceDy ||
-                    d.Rgb != rect.Rgb || d.Alpha != rect.Alpha ||
-                    d.GpuDraw != rect.GpuDraw || d.GpuChannels != rect.GpuChannels ||
-                    d.ImportChannels != rect.ImportChannels ||
-                    !ReferenceEquals(d.GpuSource, rect.GpuSource))
-                    continue;
-
+                // By reference: a copy of each 72-byte record per step was most of the cost
+                // with the long lists of Area 51's views (~65 steps per add, 400k adds/s).
+                Span<DirtyRect> list = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Dirty);
+                ref DirtyRect d = ref list[i];
+                // The geometry first: it rejects nearly every rectangle with four compares.
                 bool sameRows = d.Y0 == rect.Y0 && d.Y1 == rect.Y1 &&
                     d.X0 <= rect.X1 && rect.X0 <= d.X1;
                 bool sameColumns = d.X0 == rect.X0 && d.X1 == rect.X1 &&
@@ -374,25 +491,47 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     d.X1 >= rect.X1 && d.Y1 >= rect.Y1;
                 if (!sameRows && !sameColumns && !contains && !contained)
                     continue;
+                // Covered whole, at the same source mapping, in channels this rect is sure to
+                // write: imports run in order, so this one overwrites everything d would write
+                // and d is dead. (Area 51: every draw at the top of one display buffer marks
+                // the 513th row of the other; RGB, alpha and full marks of that same row piled
+                // up to ~1000 entries, each add scanning them all.)
+                if (contains && sureChannels != 0 && !NoDirtySupersede &&
+                    d.SrcBaseBytes == rect.SrcBaseBytes && d.SrcWidthPixels == rect.SrcWidthPixels &&
+                    d.SrcPsm == rect.SrcPsm && d.SrcX0 - d.X0 == rectSourceDx && d.SrcY0 - d.Y0 == rectSourceDy)
+                {
+                    int may = (d.Rgb ? 7 : 0) | (d.Alpha ? 8 : 0) | d.ImportChannels | (d.GpuDraw ? d.GpuChannels : 0);
+                    if ((may & ~sureChannels) == 0)
+                    {
+                        Dirty.RemoveAt(i);
+                        continue;
+                    }
+                }
+                if (d.SrcBaseBytes != rect.SrcBaseBytes ||
+                    d.SrcWidthPixels != rect.SrcWidthPixels || d.SrcPsm != rect.SrcPsm ||
+                    d.SrcX0 - d.X0 != rectSourceDx || d.SrcY0 - d.Y0 != rectSourceDy ||
+                    d.Rgb != rect.Rgb || d.Alpha != rect.Alpha ||
+                    d.GpuDraw != rect.GpuDraw || d.GpuChannels != rect.GpuChannels ||
+                    d.ImportChannels != rect.ImportChannels ||
+                    !ReferenceEquals(d.GpuSource, rect.GpuSource))
+                    continue;
 
                 int ux0 = Math.Min(rect.X0, d.X0), uy0 = Math.Min(rect.Y0, d.Y0);
                 int ux1 = Math.Max(rect.X1, d.X1), uy1 = Math.Max(rect.Y1, d.Y1);
-                byte mergedChannels = rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
-                    (byte)(rect.ImportChannels != 0 ? rect.ImportChannels :
-                        (rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
                 bool conflicts = false;
-                for (int j = i + 1; j < Dirty.Count; j++)
+                for (int j = i + 1; j < list.Length; j++)
                 {
-                    DirtyRect later = Dirty[j];
-                    byte laterChannels = later.GpuDraw && later.GpuChannels != 0 ? later.GpuChannels :
-                        (byte)(later.ImportChannels != 0 ? later.ImportChannels :
-                            (later.Rgb ? 7 : 0) | (later.Alpha ? 8 : 0));
-                    if ((mergedChannels & laterChannels) != 0 &&
-                        ux0 < later.X1 && later.X0 < ux1 &&
-                        uy0 < later.Y1 && later.Y0 < uy1)
+                    ref DirtyRect later = ref list[j];
+                    if (ux0 < later.X1 && later.X0 < ux1 && uy0 < later.Y1 && later.Y0 < uy1)
                     {
-                        conflicts = true;
-                        break;
+                        byte laterChannels = later.GpuDraw && later.GpuChannels != 0 ? later.GpuChannels :
+                            (byte)(later.ImportChannels != 0 ? later.ImportChannels :
+                                (later.Rgb ? 7 : 0) | (later.Alpha ? 8 : 0));
+                        if ((mergedChannels & laterChannels) != 0)
+                        {
+                            conflicts = true;
+                            break;
+                        }
                     }
                 }
                 if (conflicts)
@@ -406,6 +545,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             Dirty.Add(rect);
         }
+
 
         // Per-channel validity: false means "local memory (VRAM) is authoritative for
         // this channel, not the GPU image" — drives whether Update() must pull a
@@ -706,6 +846,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public bool AliasWhole;
         // Local-memory writes which overlap this resident depth image are reconciled
         // lazily on the GPU before the depth attachment is used again.
+        public int DirtyVersion;
+        public readonly AliasSkipState AliasSkip = new();
+        public void ClearDirty() { Dirty.Clear(); DirtyVersion++; }
         public readonly List<DirtyRect> Dirty = new(128);
 
         // GPU-written Z remains resident in the depth image until a GS-local-memory
@@ -717,6 +860,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void AddDirtyRect(DirtyRect rect)
         {
+            DirtyVersion++;
             if (rect.X1 <= rect.X0 || rect.Y1 <= rect.Y0)
                 return;
 
@@ -1020,6 +1164,44 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 Generation++;
         }
 
+        // Remove exactly this view. Views of other pitches/formats at the same base (the
+        // displayed frame buffer, say) stay.
+        public void RemoveColorTarget(VkColorTarget target, [CallerLineNumber] int line = 0)
+        {
+            bool changed = false;
+            if (colorTargets.TryGetValue(target.BaseBytes, out VkColorTarget active) && ReferenceEquals(active, target))
+            {
+                DestroyColor(active, line);
+                colorTargets.Remove(target.BaseBytes);
+                changed = true;
+                // Another view of the same base becomes the active one.
+                for (int i = alternateColorTargets.Count - 1; i >= 0; i--)
+                {
+                    if (alternateColorTargets[i].BaseBytes == target.BaseBytes)
+                    {
+                        colorTargets[target.BaseBytes] = alternateColorTargets[i];
+                        alternateColorTargets.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = alternateColorTargets.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(alternateColorTargets[i], target))
+                    {
+                        DestroyColor(target, line);
+                        alternateColorTargets.RemoveAt(i);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed)
+                Generation++;
+        }
+
         public void RemoveDepth(uint key, [CallerLineNumber] int line = 0)
         {
             bool changed = false;
@@ -1117,7 +1299,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 target.AliasWhole = false;
                 target.HasValid = false;
                 target.ValidX0 = target.ValidY0 = target.ValidX1 = target.ValidY1 = 0;
-                target.Dirty.Clear();
+                target.ClearDirty();
                 target.ValidRgb = false;
                 target.ValidAlpha = false;
                 target.ClearValidPixels();
@@ -1160,7 +1342,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 target.Initialized = false;
                 target.AliasPending = false;
                 target.AliasWhole = false;
-                target.Dirty.Clear();
+                target.ClearDirty();
                 target.DrawnSinceResolve = false;
                 target.ResolveRegions.Clear();
                 target.ResolveX0 = target.ResolveY0 = target.ResolveX1 = target.ResolveY1 = 0;
@@ -1214,10 +1396,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             FreeResolveSet(ref target.ResolveSet);
             if (target.View != VkImageView.Null) device.Api.vkDestroyImageView(target.View);
-            if (target.Image != VkImage.Null) device.Api.vkDestroyImage(target.Image);
+            if (target.Image != VkImage.Null) device.DestroyImage(target.Image);
             if (target.Memory != VkDeviceMemory.Null) device.Api.vkFreeMemory(target.Memory);
             if (target.ShadowView != VkImageView.Null) device.Api.vkDestroyImageView(target.ShadowView);
-            if (target.ShadowImage != VkImage.Null) device.Api.vkDestroyImage(target.ShadowImage);
+            if (target.ShadowImage != VkImage.Null) device.DestroyImage(target.ShadowImage);
             if (target.ShadowMemory != VkDeviceMemory.Null) device.Api.vkFreeMemory(target.ShadowMemory);
         }
 
@@ -1226,7 +1408,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             FreeResolveSet(ref target.ResolveSet);
             if (target.View != VkImageView.Null) device.Api.vkDestroyImageView(target.View);
             if (target.DepthReadView != VkImageView.Null) device.Api.vkDestroyImageView(target.DepthReadView);
-            if (target.Image != VkImage.Null) device.Api.vkDestroyImage(target.Image);
+            if (target.Image != VkImage.Null) device.DestroyImage(target.Image);
             if (target.Memory != VkDeviceMemory.Null) device.Api.vkFreeMemory(target.Memory);
         }
 
@@ -1235,7 +1417,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // 640x448-class targets into a 1024x512 power-of-two backing: Vulkan images do
         // not require power-of-two extents, and draw coordinates are scaled against
         // this extent by the vertex shader.
-        public VkColorTarget GetOrCreateColor(uint key, int width, int height, uint fbw, uint psm, VkCommandBuffer cmd)
+        public VkColorTarget GetOrCreateColor(uint key, int width, int height, uint fbw, uint psm, VkCommandBuffer cmd, int importHeight = int.MaxValue)
         {
             int w = Math.Clamp(width, 1, 2048);
             int h = Math.Clamp(height, 1, 2048);
@@ -1257,7 +1439,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         // A new view has no resident contents. Import its GS memory.
                         replacement.AddDirtyRect(new DirtyRect
                         {
-                            X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(replacement.Height, h),
+                            X0 = 0, Y0 = 0, X1 = Math.Min(replacement.Width, w), Y1 = Math.Min(Math.Min(replacement.Height, h), importHeight),
                             SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
                             SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
                         });
@@ -1287,7 +1469,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     existing.BaseBytes = key;
                     existing.AddDirtyRect(new DirtyRect
                     {
-                        X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(existing.Height, h),
+                        X0 = 0, Y0 = 0, X1 = Math.Min(existing.Width, w), Y1 = Math.Min(Math.Min(existing.Height, h), importHeight),
                         SrcBaseBytes = key, SrcWidthPixels = pitch, SrcPsm = psm,
                         SrcX0 = 0, SrcY0 = 0, Rgb = true, Alpha = true
                     });
@@ -1620,7 +1802,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 t.Initialized = false;
                 t.AliasPending = false;
                 t.AliasWhole = false;
-                t.Dirty.Clear();
+                t.ClearDirty();
                 detachedDepth = t;
             }
             t.Fbw = fbw;

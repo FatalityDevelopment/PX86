@@ -14,6 +14,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private string name;
 
         public VkBuffer Buffer { get; private set; }
+
+        // The host address of a buffer offset this stream returned (to read back what was
+        // written there: the memory is write-combined, so use streaming loads).
+        public byte* HostPointer(ulong bufferOffset) => mapped + bufferOffset;
         public VkStreamBuffer(VkGsDevice device, ulong sizePerFrame, VkBufferUsageFlags usage, string name)
         {
             this.device = device;

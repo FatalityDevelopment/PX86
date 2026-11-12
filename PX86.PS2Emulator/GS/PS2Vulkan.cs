@@ -2963,6 +2963,8 @@ namespace PX86.PS2Emulator.GS
 
         private unsafe void SetTrxdir(ulong value)
         {
+            if (Diagnostics.GifTrace.On) // DIAG
+                Diagnostics.GifTrace.Add($"TRXDIR {value} dbp 0x{((bitbltbuf >> 32) & 0x3FFF) << 8:X6} dbw {(bitbltbuf >> 48) & 0x3F} trxreg {trxreg & 0xFFF}x{(trxreg >> 32) & 0xFFF}");
             if (noRender)
             {
                 trxdir = value;

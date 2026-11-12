@@ -1534,6 +1534,8 @@ namespace PX86.PS2Emulator.HWController
 
         private void WriteMode(uint value)
         {
+            if (Diagnostics.GifTrace.On) // DIAG
+                Diagnostics.GifTrace.Add($"GIF_MODE {value:X}");
             uint oldMode = mode;
             mode = value & 0x00000005u;
             CommitStat();
@@ -1744,6 +1746,8 @@ namespace PX86.PS2Emulator.HWController
 
         private void CompletePathPayload(int path)
         {
+            if (Diagnostics.GifTrace.On && path != 2) // DIAG
+                Diagnostics.GifTrace.Add($"END p{path}");
             GifPathState ps = paths[path];
             if (ps.Nloop != 0)
                 return;

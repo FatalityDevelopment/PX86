@@ -120,6 +120,18 @@ namespace PX86.PS2Emulator.EE
         // Compile-time only: the architectural MAC mirror is overwritten by the next
         // arithmetic macro before any observer. Flag-pipe publication still occurs.
         public bool SuppressVu0MacMirrorWrite;
+        // This flag-writing macro's MAC/STATUS publication and flag-pipe entry are dead:
+        // four more flag writers follow in straight-line, VU0-idle code before anything
+        // that can read the flags. Only its sticky STATUS bits are kept.
+        public bool Vu0FlagsDead;
+        // Flag-pipe slots the dead writers skipped; the next live publication (or an
+        // explicit flush) advances NextFlagWrite by this many first.
+        public int Vu0PendingFlagAdvance;
+        // Memory emission: the access being emitted is a merge store (SWL/SWR/SDL/SDR),
+        // whose shifts take R10; and R10 still holds this store's MapEntry at its
+        // invalidation test (a single-use store that skipped seeding its ICache slot).
+        public bool PendingMergeStore;
+        public bool StoreMapEntryInR10;
         public bool UseTlbMapBase;
         // True when the block contains any non-SP TLB memory operation. When VU0 owns
         // RBP the pointer is kept in the local frame instead of RBP.
@@ -353,6 +365,8 @@ namespace PX86.PS2Emulator.EE
             Vu0FlagStateCacheActive = false;
             SuppressVu0DestWrite = false;
             SuppressVu0MacMirrorWrite = false;
+            Vu0FlagsDead = false;
+            Vu0PendingFlagAdvance = 0;
             UseTlbMapBase = false;
             UseTlbMapPointer = false;
             RuntimeStatePtr = 0;

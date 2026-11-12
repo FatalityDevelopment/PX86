@@ -15,7 +15,7 @@ namespace PX86.PS2Emulator.VU.VU0
     {
         // Compile-time diagnostics only: every compiled program's pairs and native image
         // under dumps/microVU0.
-        public static bool SmartProgramDumpEnabled = false;
+        public static bool SmartProgramDumpEnabled = System.Environment.GetEnvironmentVariable("PX86_PS2_VUDUMP") == "1"; // DIAG
         private static int SmartProgramDumpSequence;
 
         // The compilation workspace; a program's bytes are copied into the arena.

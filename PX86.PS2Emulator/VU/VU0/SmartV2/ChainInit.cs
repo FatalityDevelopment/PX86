@@ -325,6 +325,15 @@ namespace PX86.PS2Emulator.VU.VU0
             return (long)(ee.CPr + 9);
         }
 
+        // DIAG: one emitted increment of a Diagnostics.Headless native counter (R11 scratch).
+        private static void EmitDiagCount(X64Emitter x, int index)
+        {
+            if (PX86.PS2Emulator.Diagnostics.Headless.NativeCounters == null)
+                return;
+            x.MovReg64Imm64(R11, (long)(PX86.PS2Emulator.Diagnostics.Headless.NativeCounters + index));
+            x.AddMem64Imm8(R11, 0, 1);
+        }
+
         private static void BuildSmartV2ChainImage()
         {
             X64Emitter x = AcquireCompileEmitter();
@@ -333,6 +342,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // SyncX86 owns its running/re-entrancy gate and derives the EE->VU debt, then
             // joins the shared prologue.
             int syncEntry = x.Position;
+            EmitDiagCount(x, 0);
             x.MovReg64Imm64(R11, (long)_vu.runState);
             x.CmpMem32Imm8(R11, St.Running, 0);
             int syncIdle = x.JzRel32Placeholder();
@@ -363,9 +373,11 @@ namespace PX86.PS2Emulator.VU.VU0
             x.Xor32RegReg(RAX, RAX);
             x.Ret();
             x.PatchRel32(syncOwes, x.Position);
+            EmitDiagCount(x, 1);
             int syncBudgetReady = x.JmpRel32Placeholder();
 
             int runEntry = x.Position;
+            EmitDiagCount(x, 2);
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
             x.MovReg64Imm64(R11, (long)_vu.runState);
@@ -380,6 +392,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // macro that called them, enter here directly.
             int budgetEntry = x.Position;
             x.PatchRel32(syncBudgetReady, budgetEntry);
+            EmitDiagCount(x, 3);
 
             EmitPrologue(x);
 

@@ -423,7 +423,12 @@ namespace PX86.PS2Emulator.EE
                 return;
 
             if (p.CompileMode == X86CompileMode.Chain)
+            {
+                x.LastRetireStart = x.Position;
                 x.Add32Imm(ChainCountReg, instructionCycles);
+                x.LastRetireEnd = x.Position;
+                x.LastRetireCycles = instructionCycles;
+            }
             else
                 x.AddMem32Imm32(p.CPrBase, p.CprOffsetFromBase(X64RegPlan.CprOffset(9)), instructionCycles);
         }
@@ -546,7 +551,7 @@ namespace PX86.PS2Emulator.EE
                 //   XMM14 = VU max finite           (0x7F7FFFFF)
                 //   XMM11 = canonical VF0            (0,0,0,1.0f)
                 //   XMM15 = zero vector
-                //   XMM10 = all-ones vector          (destination-mask inverse)
+                //   XMM10 = negative max (0xFF7FFFFF, XMM14 | XMM13): the clamp's PMINUD bound
                 //   XMM9  = 1.0f vector              (unwritten-lane MAC neutral)
                 if (p.UseVu0NonvolatileXmm && NativeVu0PackedClampConstants != 0)
                 {
@@ -557,8 +562,9 @@ namespace PX86.PS2Emulator.EE
                     x.MovdquLoad(11, X64Reg.RDX, 48);
                     x.MovdquLoad(6, X64Reg.RDX, 64);
                     x.PxorXmm(15, 15);
-                    x.MovdquReg(10, 15);
-                    x.Pcmpeqd(10, 10);
+                    // XMM10 = XMM14 | XMM13 = 0xFF7FFFFF, the clamp's PMINUD bound (negative max).
+                    x.MovdquReg(10, 14);
+                    x.PorXmm(10, 13);
                     x.MovReg32Imm32(X64Reg.RAX, 0x3F800000);
                     x.MovdXmmFromReg32(9, X64Reg.RAX);
                     x.Pshufd(9, 9, 0x00);
@@ -576,6 +582,22 @@ namespace PX86.PS2Emulator.EE
         {
             p.Vu0FlagStateCacheActive = false;
         }
+
+        // Safety net for the dead-flag elision: advance NextFlagWrite by the slots dead
+        // writers skipped. The liveness walk guarantees a live writer applies them first,
+        // so this normally emits nothing.
+        internal static void EmitFlushVu0PendingFlagAdvance(X64Emitter x, X64RegPlan p)
+        {
+            if (p.Vu0PendingFlagAdvance == 0)
+                return;
+            x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersNextFlagWriteOffset);
+            x.Add32Imm(X64Reg.RAX, p.Vu0PendingFlagAdvance);
+            x.And32Imm(X64Reg.RAX, 3);
+            x.MovMem32(X64Reg.RBP, Vu0RegistersNextFlagWriteOffset, X64Reg.RAX);
+            p.Vu0PendingFlagAdvance = 0;
+            System.Threading.Interlocked.Increment(ref FlagAdvanceFlushes); // DIAG
+        }
+        internal static long FlagAdvanceFlushes; // DIAG: should stay 0
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void EmitFlushVu0FlagStateCacheRun(X64Emitter x, X64RegPlan p)
@@ -1131,17 +1153,21 @@ namespace PX86.PS2Emulator.EE
         // overflow exit this replaces committed the block's end + 1, so Position reported
         // whatever instruction followed the block.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static void EmitOverflowExitBlock(X64Emitter x, int excArithmeticOverflow)
+        public static void EmitOverflowExitBlock(X64Emitter x, X64RegPlan p, int excArithmeticOverflow)
         {
             for (int i = 0; i < x.OverflowPatches.Count; i++)
             {
                 x.PatchRel32(x.OverflowPatches[i], x.Position);
+                // The earlier instructions whose COUNT was still batched at this site retire
+                // before the exception observes COUNT (the faulting one does not).
+                EmitRetireCount(x, p, x.OverflowPending[i]);
                 x.MovEaxImm32(excArithmeticOverflow);
                 x.MovReg32Imm32(X64Reg.R8, x.OverflowIndices[i]);
                 x.MemoryExceptionJumpPatches.Add(x.JmpRel32Placeholder());
             }
             x.OverflowPatches.Clear();
             x.OverflowIndices.Clear();
+            x.OverflowPending.Clear();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

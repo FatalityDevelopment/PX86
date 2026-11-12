@@ -554,6 +554,14 @@ namespace PX86.PS2Emulator.EE
                 private static void EmitPublishVu0FlagWrite(X64Emitter x, X64RegPlan p, X64Reg mac, X64Reg status, X64Reg vu0Base)
                 {
                     x.Mov32(X64Reg.RAX, vu0Base, Vu0RegistersNextFlagWriteOffset);
+                    if (p.Vu0PendingFlagAdvance != 0)
+                    {
+                        // Slots dead writers before this one skipped (their entries were
+                        // overwritten before anything could read them).
+                        x.Add32Imm(X64Reg.RAX, p.Vu0PendingFlagAdvance);
+                        x.And32Imm(X64Reg.RAX, 3);
+                        p.Vu0PendingFlagAdvance = 0;
+                    }
                     x.MovMem32BaseIndexScale4Disp32(vu0Base, X64Reg.RAX, Vu0RegistersMacFlagPipeOffset, mac);
                     x.MovMem32BaseIndexScale4Disp32(vu0Base, X64Reg.RAX, Vu0RegistersStatusFlagPipeOffset, status);
                     x.Mov64(X64Reg.RDX, vu0Base, Vu0RegistersFlagCycleOffset);
@@ -566,6 +574,19 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 private static void EmitCommitVu0MacStatus(X64Emitter x, X64RegPlan p, X64Reg packedMacStatus)
                 {
+                    if (p.Vu0FlagsDead)
+                    {
+                        // MAC, the non-sticky STATUS bits and this pipe entry are all rewritten
+                        // by later writers before any read: keep only what accumulates. ORing the
+                        // whole new STATUS adds its sticky bits; its Z/S/U/O bits are replaced by
+                        // the next live writer's (old & 0xFF0) merge.
+                        x.Shr64Imm(packedMacStatus, 32);
+                        x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersStatusOffset);
+                        x.Or32RegReg(X64Reg.RDX, packedMacStatus);
+                        x.MovMem32(X64Reg.RBP, Vu0RegistersStatusOffset, X64Reg.RDX);
+                        p.Vu0PendingFlagAdvance++;
+                        return;
+                    }
                     x.MovReg32Reg32(X64Reg.RCX, packedMacStatus);
                     if (!p.SuppressVu0MacMirrorWrite)
                         x.MovMem32(X64Reg.RBP, Vu0RegistersMacOffset, X64Reg.RCX);
@@ -586,6 +607,12 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 private static void EmitCommitVu0MacStatusZero(X64Emitter x, X64RegPlan p)
                 {
+                    if (p.Vu0FlagsDead)
+                    {
+                        // Nothing accumulates from an empty write: only the pipe slot advances.
+                        p.Vu0PendingFlagAdvance++;
+                        return;
+                    }
                     if (!p.SuppressVu0MacMirrorWrite)
                         x.MovMem32Imm32(X64Reg.RBP, Vu0RegistersMacOffset, 0);
                     x.Xor32RegReg(X64Reg.R8, X64Reg.R8);
@@ -721,10 +748,8 @@ namespace PX86.PS2Emulator.EE
                         EmitPackedClampVuFloatBitsWithConstants(x, xmm);
                         return;
                     }
-                    x.MovdquReg(3, 14);
-                    x.PorXmm(3, 13);
                     x.Pminsd(xmm, 14);
-                    x.Pminud(xmm, 3);
+                    x.Pminud(xmm, 10); // XMM10 = 0xFF7FFFFF, pinned with the chain's constants
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1767,6 +1792,68 @@ namespace PX86.PS2Emulator.EE
                         EmitFillVu0FlagPipes(x);
                     return true;
                 }
+                // LQC2/SQC2 address resolution: one table row per 32 MB (addr >> 25) holding the
+                // host base, the in-region mask and the limit the masked offset must stay below.
+                // Scratchpad (0x70000000, 16 KB) and main RAM through segments 0/2/3/8/A with
+                // address bits 27..25 clear -- exactly the ranges the branchy decode accepted;
+                // every other row has limit 0, the bus error it raised. 16-byte aligned like it.
+                private static long _cop2AddressTable;
+                private static ulong _cop2AddressTableRam, _cop2AddressTableSpr;
+
+                private static long Cop2AddressTable()
+                {
+                    if (_cop2AddressTable != 0 && _cop2AddressTableRam == NativeEeRamMem64 &&
+                        _cop2AddressTableSpr == NativeEeScratchMem64)
+                        return _cop2AddressTable;
+                    byte* t = _cop2AddressTable != 0 ? (byte*)_cop2AddressTable
+                        : (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 16);
+                    for (int i = 0; i < 128; i++)
+                    {
+                        ulong host = 0; uint mask = 0, limit = 0;
+                        int top = i >> 3;
+                        if (i == 0x38)
+                        {
+                            host = NativeEeScratchMem64; mask = 0x01FFFFF0u; limit = 0x4000u;
+                        }
+                        else if ((i & 7) == 0 && ((0x50Du >> top) & 1u) != 0)
+                        {
+                            host = NativeEeRamMem64; mask = 0x01FFFFF0u; limit = 0xFFFFFFFFu;
+                        }
+                        *(ulong*)(t + i * 16) = host;
+                        *(uint*)(t + i * 16 + 8) = mask;
+                        *(uint*)(t + i * 16 + 12) = limit;
+                    }
+                    _cop2AddressTableRam = NativeEeRamMem64;
+                    _cop2AddressTableSpr = NativeEeScratchMem64;
+                    _cop2AddressTable = (long)t;
+                    return _cop2AddressTable;
+                }
+
+                // RDX = in-region offset, R11 = host base on return; faults inline.
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+                private static void EmitCop2Address(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
+                {
+                    x.Mov32(X64Reg.RDX, p.GPrBase, X64RegPlan.GprOffset(op.Rs));
+                    if (op.MacroOffset16 != 0)
+                        x.Add32Imm(X64Reg.RDX, op.MacroOffset16);
+                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
+                    x.Shr32Imm(X64Reg.RAX, 25);
+                    x.Shl32Imm(X64Reg.RAX, 4);
+                    x.MovReg64Imm64(X64Reg.R11, Cop2AddressTable());
+                    x.Mov32BaseIndexDisp(X64Reg.R8, X64Reg.R11, X64Reg.RAX, 8);
+                    x.And32RegReg(X64Reg.RDX, X64Reg.R8);
+                    x.Mov32BaseIndexDisp(X64Reg.R8, X64Reg.R11, X64Reg.RAX, 12);
+                    x.Cmp32RegReg(X64Reg.RDX, X64Reg.R8);
+                    int fault = x.JaeRel32Placeholder();
+                    x.Mov64BaseIndex(X64Reg.R11, X64Reg.R11, X64Reg.RAX);
+                    int resolved = x.JmpRel32Placeholder();
+                    x.PatchRel32(fault, x.Position);
+                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
+                    x.MovEaxImm32(EXC_BusError_Data);
+                    x.JmpToNegativeReturnRel32Placeholder();
+                    x.PatchRel32(resolved, x.Position);
+                }
+
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_LQC2(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
@@ -1776,51 +1863,12 @@ namespace PX86.PS2Emulator.EE
                     if (NativeEeRamMem64 == 0 || NativeEeScratchMem64 == 0)
                         return false;
 
-                    x.Mov32(X64Reg.RDX, p.GPrBase, X64RegPlan.GprOffset(op.Rs));
-                    x.Add32Imm(X64Reg.RDX, op.MacroOffset16);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.Sub32Imm(X64Reg.RAX, unchecked((int)0x70000000u));
-                    x.Cmp32Imm(X64Reg.RAX, 0x4000);
-                    int ramPath = x.JaeRel32Placeholder();
-
-                    x.And32Imm(X64Reg.RAX, 0x3FF0); // 16-byte-align LQC2/SQC2 (HW address-errors on misalign); keeps the 16-byte access inside the 16 KB scratchpad
-                    x.MovReg64Imm64(X64Reg.R11, (long)NativeEeScratchMem64);
-                    x.Add64RegReg(X64Reg.R11, X64Reg.RAX);
-                    int load = x.JmpRel32Placeholder();
-
-                    x.PatchRel32(ramPath, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.Shr32Imm(X64Reg.RAX, 28);
-                    x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
-                    x.MovReg64Imm32(X64Reg.RAX, 1);
-                    x.Shl32Cl(X64Reg.RAX);
-                    x.Test32Imm(X64Reg.RAX, 0x50D);
-                    int validRamTop = x.JnzRel32Placeholder();
-                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    x.JmpToNegativeReturnRel32Placeholder();
-
-                    x.PatchRel32(validRamTop, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.And32Imm(X64Reg.RAX, unchecked((int)0x0E000000u));
-                    x.Cmp32Imm(X64Reg.RAX, 0);
-                    int validRamPath = x.JzRel32Placeholder();
-                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    x.JmpToNegativeReturnRel32Placeholder();
-
-                    x.PatchRel32(validRamPath, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.And32Imm(X64Reg.RAX, 0x01FFFFF0); // 16-byte-align LQC2/SQC2; a 16-byte access at 0x01FFFFFC overran the pinned 32 MB RAM buffer
-                    x.MovReg64Imm64(X64Reg.R11, (long)NativeEeRamMem64);
-                    x.Add64RegReg(X64Reg.R11, X64Reg.RAX);
-
-                    x.PatchRel32(load, x.Position);
+                    EmitCop2Address(x, p, ref op);
                     // Bit move: LQC2 loads RAW 128-bit data into VF (games memcpy
-                    // arbitrary data through VF via LQC2/SQC2 — clamping here turned
+                    // arbitrary data through VF via LQC2/SQC2 -- clamping here turned
                     // small integers into 0 and 0xFFxxxxxx words into 0xFF7FFFFF,
                     // i.e. "kernel overwritten with float garbage").
-                    x.MovdquLoad(0, X64Reg.R11, 0);
+                    x.MovdquLoadBaseIndex(0, X64Reg.R11, X64Reg.RDX);
                     x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0), 0);
                     return true;
                 }
@@ -1855,50 +1903,9 @@ namespace PX86.PS2Emulator.EE
                     if (NativeEeRamMem64 == 0 || NativeEeScratchMem64 == 0)
                         return false;
 
-                    x.Mov32(X64Reg.RDX, p.GPrBase, X64RegPlan.GprOffset(op.Rs));
-                    x.Add32Imm(X64Reg.RDX, op.MacroOffset16);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.Sub32Imm(X64Reg.RAX, unchecked((int)0x70000000u));
-                    x.Cmp32Imm(X64Reg.RAX, 0x4000);
-                    int ramPath = x.JaeRel32Placeholder();
-
-                    x.And32Imm(X64Reg.RAX, 0x3FF0); // 16-byte-align LQC2/SQC2 (HW address-errors on misalign); keeps the 16-byte access inside the 16 KB scratchpad
-                    x.MovReg64Imm64(X64Reg.R11, (long)NativeEeScratchMem64);
-                    x.Add64RegReg(X64Reg.R11, X64Reg.RAX);
-                    int store = x.JmpRel32Placeholder();
-
-                    x.PatchRel32(ramPath, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.Shr32Imm(X64Reg.RAX, 28);
-                    x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
-                    x.MovReg64Imm32(X64Reg.RAX, 1);
-                    x.Shl32Cl(X64Reg.RAX);
-                    x.Test32Imm(X64Reg.RAX, 0x50D);
-                    int validRamTop = x.JnzRel32Placeholder();
-                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    x.JmpToNegativeReturnRel32Placeholder();
-
-                    x.PatchRel32(validRamTop, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.And32Imm(X64Reg.RAX, unchecked((int)0x0E000000u));
-                    x.Cmp32Imm(X64Reg.RAX, 0);
-                    int validRamPath = x.JzRel32Placeholder();
-                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    x.JmpToNegativeReturnRel32Placeholder();
-
-                    x.PatchRel32(validRamPath, x.Position);
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.And32Imm(X64Reg.RAX, 0x01FFFFF0); // 16-byte-align LQC2/SQC2; a 16-byte access at 0x01FFFFFC overran the pinned 32 MB RAM buffer
-                    x.MovReg64Imm64(X64Reg.R11, (long)NativeEeRamMem64);
-                    x.Add64RegReg(X64Reg.R11, X64Reg.RAX);
-
-                    x.PatchRel32(store, x.Position);
-                    x.Mov64(X64Reg.RAX, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
-                    x.Mov64(X64Reg.RCX, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 2));
-                    x.MovMem64(X64Reg.R11, 0, X64Reg.RAX);
-                    x.MovMem64(X64Reg.R11, 8, X64Reg.RCX);
+                    EmitCop2Address(x, p, ref op);
+                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
+                    x.MovdquStoreBaseIndex(X64Reg.R11, X64Reg.RDX, 0);
 
                     // SQC2 is a VU0 vector data-store path.  Do not invalidate EE instruction-cache
                     // metadata here: executable-code writes are owned by normal EE store paths

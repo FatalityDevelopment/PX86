@@ -240,6 +240,8 @@ namespace PX86.PS2Emulator.EE
             uint directBit = op.Rs == 0 ? 0u : 1u << (op.Rs & 31);
             bool directReuse = (p.DirectMemoryReuseMask & directBit) != 0;
             bool directSeeded = (p.DirectMemorySeedMask & directBit) != 0;
+            p.PendingMergeStore = store && bits < 0;
+            p.StoreMapEntryInR10 = false;
 
             if (directReuse && directSeeded)
             {
@@ -330,6 +332,8 @@ namespace PX86.PS2Emulator.EE
                 Reg = op.Rt, Bits = bits, Store = true, OpIndex = op.iIndex,
                 FastAt = InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0
             });
+            p.StoreMapEntryInR10 = false;
+            p.PendingMergeStore = false;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -367,6 +371,8 @@ namespace PX86.PS2Emulator.EE
             uint directBit = op.Rs == 0 ? 0u : 1u << (op.Rs & 31);
             bool directReuse = (p.DirectMemoryReuseMask & directBit) != 0;
             bool directSeeded = (p.DirectMemorySeedMask & directBit) != 0;
+            p.PendingMergeStore = false;
+            p.StoreMapEntryInR10 = false;
 
             if (directReuse && directSeeded)
             {
@@ -422,6 +428,7 @@ namespace PX86.PS2Emulator.EE
                 Kind = 3, Entry = specialStore, Resume = storeDone,
                 Reg = op.Ft, Bits = 32, Store = true, OpIndex = op.iIndex
             });
+            p.StoreMapEntryInR10 = false;
         }
 
         // NOTE: the compile-time "known memory" classifier that used to live here
@@ -518,10 +525,16 @@ namespace PX86.PS2Emulator.EE
             if ((p.MemoryResolveCacheMask & cacheBit) == 0)
             {
                 EmitResolveMapEntryAddressShared(x, p, store, opIndex, ramTypeReg);
-                // A single-use store still needs its correct ICache backing, but must
-                // not pay for three translation-cache writes it will never reuse.
+                // A single-use store reads its ICache backing straight from the MapEntry,
+                // still in R10 when the invalidation test runs (plain stores only: a merge
+                // store's shifts take R10). Merge stores seed the slot as before.
                 if (store && baseReg != 0)
-                    EmitSeedResolvedICacheBase(x, baseReg);
+                {
+                    if (p.PendingMergeStore || NoDirectICache)
+                        EmitSeedResolvedICacheBase(x, baseReg);
+                    else
+                        p.StoreMapEntryInR10 = true;
+                }
                 return;
             }
 
@@ -592,13 +605,18 @@ namespace PX86.PS2Emulator.EE
                 x.Add64RegReg(X64Reg.R10, X64Reg.R11);
             }
             x.Mov64(X64Reg.R11, X64Reg.R10, TlbMapEntryMem32Offset);
-            x.Test64RegReg(X64Reg.R11, X64Reg.R11);
-            // Unmapped page: the bus error exits from the end of the block.
-            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            if (!UnmappedTyped)
             {
-                    PendingCount = p.PendingCountCycles,
-                Kind = 6, Entry = x.JzRel32Placeholder(), Store = store, OpIndex = opIndex
-            });
+                x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+                // Unmapped page: the bus error exits from the end of the block.
+                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+                {
+                        PendingCount = p.PendingCountCycles,
+                    Kind = 6, Entry = x.JzRel32Placeholder(), Store = store, OpIndex = opIndex
+                });
+            }
+            // Otherwise an unmapped page carries RAM_TYPE_UNMAPPED: the caller's ramType test
+            // sends it to the rare path, which raises the same bus error (EmitUnmappedBusError).
 
             // A populated fast-map entry is authoritative. mem32 == null is the only
             // failed-translation sentinel; once mapped, pAddr is simply vAddr - vBase.
@@ -682,6 +700,7 @@ namespace PX86.PS2Emulator.EE
                 }
                 else if (d.Kind == 2)
                 {
+                    EmitUnmappedBusError(x, p, X64Reg.R8, d);
                     if (d.FastAt != 0)
                         EmitEeHwStorageShortcut(x, d.FastAt, d.Store);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
@@ -694,6 +713,7 @@ namespace PX86.PS2Emulator.EE
                 }
                 else if (d.Kind == 3)
                 {
+                    EmitUnmappedBusError(x, p, X64Reg.R9, d);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
                     EmitSlowCop1MemoryCallShared(x, p, d.Reg, d.Store, d.OpIndex);
                     X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
@@ -718,6 +738,27 @@ namespace PX86.PS2Emulator.EE
             }
             x.DeferredMemoryPathCount = 0;
             p.PendingCountCycles = savedPendingCount;
+        }
+
+        // The EE table types unmapped pages (TLB.RAM_TYPE_UNMAPPED) unless the DIAG switch
+        // turned it off; read once from the bound EE's table.
+        private static readonly bool NoDirectICache = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRECTICACHE") == "1"; // DIAG
+        private static readonly bool NoUnmappedType = Environment.GetEnvironmentVariable("PX86_PS2_NO_UNMAPPEDTYPE") == "1"; // DIAG
+        private static bool UnmappedTyped => !NoUnmappedType && _ee != null && _ee.tlb != null;
+
+        // In a rare path entered on ramType > CACHED: an unmapped page raises exactly what the
+        // resolver's own null test raised (Kind 6). RDX is still the virtual address.
+        private static void EmitUnmappedBusError(X64Emitter x, X64RegPlan p, X64Reg ramTypeReg, X64Emitter.DeferredMemoryPath d)
+        {
+            if (!UnmappedTyped)
+                return;
+            x.Cmp32Imm(ramTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_UNMAPPED);
+            int mapped = x.JnzRel32Placeholder();
+            X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
+            x.MovMem32(p.GPrBase, X64RegPlan.CprBankOffset + (8 * 4), X64Reg.RDX);
+            x.MovEaxImm32(EXC_BusError_Data);
+            EmitMemoryExceptionExitShared(x, d.OpIndex);
+            x.PatchRel32(mapped, x.Position);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1780,7 +1821,12 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             // backing's ICache. The ICache base comes from the base register's resolved
             // slot, filled when the lineage was seeded. A $zero base is a compile-time
             // address: its backing, and so its ICache, is known now.
-            if (baseReg != 0)
+            if (baseReg != 0 && p.StoreMapEntryInR10)
+            {
+                // R10 is still this store's MapEntry: its ICache backing directly.
+                x.Mov64(X64Reg.R10, X64Reg.R10, TlbMapEntryICacheOffset);
+            }
+            else if (baseReg != 0)
             {
                 x.Mov64(X64Reg.R10, X86BlockEmitter.FrameBase,
                     X86BlockEmitter.LocalResolvedICacheBaseRsp + ((baseReg & 31) * X86BlockEmitter.LocalResolvedICacheStride));
@@ -2027,7 +2073,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             }
             GprCache.Read32(x, p, p.T0, op.Rs);
             GprCache.Add32(x, p, p.T0, op.Rt);
-            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex);
+            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles);
             x.SignExtend32To64(p.T0);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
@@ -2049,7 +2095,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static void Emitx86_ADDI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } if (op.Imm == 0) { GprCache.ReadSx32(x, p, p.T0, op.Rs); GprCache.Write64(x, p, op.Rt, p.T0); return; } GprCache.Read32(x, p, p.T0, op.Rs); x.Add32Imm(p.T0, op.Imm); if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex); x.SignExtend32To64(p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
+        public static void Emitx86_ADDI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } if (op.Imm == 0) { GprCache.ReadSx32(x, p, p.T0, op.Rs); GprCache.Write64(x, p, op.Rt, p.T0); return; } GprCache.Read32(x, p, p.T0, op.Rs); x.Add32Imm(p.T0, op.Imm); if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles); x.SignExtend32To64(p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void Emitx86_ADDIU(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } GprCache.Read32(x, p, p.T0, op.Rs); if (op.Imm != 0) x.Add32Imm(p.T0, op.Imm); x.SignExtend32To64(p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2076,7 +2122,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             }
             GprCache.Read64(x, p, p.T0, op.Rs);
             GprCache.Add64(x, p, p.T0, op.Rt);
-            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex);
+            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2097,7 +2143,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static void Emitx86_DADDI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } if (op.Imm == 0) { if (op.Rt == op.Rs) return; GprCache.Read64(x, p, p.T0, op.Rs); GprCache.Write64(x, p, op.Rt, p.T0); return; } GprCache.Read64(x, p, p.T0, op.Rs); x.Add64Imm(p.T0, op.Imm); if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex); GprCache.Write64(x, p, op.Rt, p.T0); }
+        public static void Emitx86_DADDI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } if (op.Imm == 0) { if (op.Rt == op.Rs) return; GprCache.Read64(x, p, p.T0, op.Rs); GprCache.Write64(x, p, op.Rt, p.T0); return; } GprCache.Read64(x, p, p.T0, op.Rs); x.Add64Imm(p.T0, op.Imm); if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles); GprCache.Write64(x, p, op.Rt, p.T0); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void Emitx86_DADDIU(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm); return; } if (op.Imm == 0 && op.Rt == op.Rs) return; GprCache.Read64(x, p, p.T0, op.Rs); if (op.Imm != 0) x.Add64Imm(p.T0, op.Imm); GprCache.Write64(x, p, op.Rt, p.T0); }
 
@@ -2114,7 +2160,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             }
             GprCache.Read32(x, p, p.T0, op.Rs);
             GprCache.Sub32(x, p, p.T0, op.Rt);
-            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex);
+            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles);
             x.SignExtend32To64(p.T0);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
@@ -2148,7 +2194,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             }
             GprCache.Read64(x, p, p.T0, op.Rs);
             GprCache.Sub64(x, p, p.T0, op.Rt);
-            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex);
+            if (p.CheckOverflow) x.JoRel32Placeholder(p.CurrentInstructionIndex, p.PendingCountCycles);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

@@ -20,7 +20,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // Compile-time diagnostics only. These never execute from a native VU hot path.
         // Generic program dumps contain the exact microcode words/disassembly and emitted
         // x64 image. Requested dumps contain the emitted exact-budget image plus metadata.
-        public static bool SmartProgramDumpEnabled = false;
+        public static bool SmartProgramDumpEnabled = System.Environment.GetEnvironmentVariable("PX86_PS2_VUDUMP") == "1"; // DIAG
         // Compile-time diagnostic: record every taken branch edge in RuntimeState's
         // 64-entry ring. Off: it cost every taken branch an extra load/add/and/store pair.
         // In-image JR/JALR landing and dead MAC-flag elision, switchable so the offline
@@ -36,7 +36,7 @@ namespace PX86.PS2Emulator.VU.VU1
         public static bool SmartVectorInterlock = true;
         // smartV2: charge a straight line as one budget block (X86SmartV2Builder), or each
         // pair by itself. Off only to compare in tools.
-        public static bool SmartV2BudgetBlocks = false;
+        public static bool SmartV2BudgetBlocks = System.Environment.GetEnvironmentVariable("PX86_PS2_VU1_BUDGETBLOCKS") == "1"; // DIAG A/B
         public static bool SmartMacElisionEnabled = true;
         // Register-direct peepholes (FTOI/SQ/VI0 integer forms); switchable for the diff tool.
         public static bool SmartPeepholeEnabled = true;

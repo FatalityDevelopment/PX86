@@ -48,7 +48,7 @@ namespace PX86.PS2Emulator
             private static long pad0, pad1, pad2, pad3, pad4, pad5, pad6, pad7;
             internal static long AnalysesClampTwoWay;
             internal static long WaveBatchesClamped, WavesClamped, WaveBatchesAfail, WavesAfail, WaveBatchesFeedback, WavesFeedback;
-            internal static long WavePrimsAfail, WaveBatchesAfailOneWave;
+            internal static long WavePrimsAfail, WaveBatchesAfailOneWave, WavePackedBatches, PackCoverageTests;
             internal static long UploadBarriersWithoutFragmentWait, UploadBarriersElided;
             private static long pad8, pad9, pad10, pad11, pad12, pad13, pad14, pad15;
             internal static long Touch() => pad0 + pad1 + pad2 + pad3 + pad4 + pad5 + pad6 + pad7 + pad8 + pad9 + pad10 + pad11 + pad12 + pad13 + pad14 + pad15;
@@ -203,8 +203,14 @@ namespace PX86.PS2Emulator
         // Texture decode dispatches by why, then (+8) the texels they cover.
         internal static readonly long[] DecodeReasons = new long[16];
         // "data changed" decodes: [0] content identified by an upload but new to this key, [1] no upload identity.
-        internal static readonly long[] ContentDecodes = new long[2];
-        private static readonly long[] contentDecodesBefore = new long[2];
+        internal static readonly long[] ContentDecodes = new long[8];
+        private static readonly long[] contentDecodesBefore = new long[8];
+        private static readonly string[] ContentDecodeNames = { null, null,
+            "parked image of this content+palette brought back and grown (decode of the rest)",
+            "CLUT loads named by upload content", "CLUT loads named by VRAM generation",
+            "palette-changed decodes of a mip chain (no content path)",
+            "palette-changed decodes: no parked image of this content+palette",
+            "parked image of this content+palette found, window differs" };
         private static readonly string[] DecodeReasonNames = { "new entry", "palette new to this entry", "palette ping-pong (the one before)",
             "data changed", "grew valid rect", "window replaced", "streaming texture: sampled from VRAM, not decoded (draws)",
             "content seen before: decoded image reused, no decode" };
@@ -236,6 +242,8 @@ namespace PX86.PS2Emulator
                 sb.AppendLine($"{(long)((DecodeReasons[i] - decodesBefore[i]) / seconds),12:N0} decodes {(long)((DecodeReasons[8 + i] - decodesBefore[8 + i]) / seconds),14:N0} texels  {DecodeReasonNames[i]}");
             sb.AppendLine($"{(long)((ContentDecodes[0] - contentDecodesBefore[0]) / seconds),12:N0}   of the data-changed decodes: upload-hashed content new to its TEX0 key");
             sb.AppendLine($"{(long)((ContentDecodes[1] - contentDecodesBefore[1]) / seconds),12:N0}   of the data-changed decodes: no upload hash covers the texels (format reinterpreted, split or GPU-written)");
+            for (int i = 2; i < ContentDecodeNames.Length; i++)
+                sb.AppendLine($"{(long)((ContentDecodes[i] - contentDecodesBefore[i]) / seconds),12:N0}   {ContentDecodeNames[i]}");
             sb.AppendLine();
             sb.AppendLine();
             sb.AppendLine("===== AFAIL two-pass batches per second, by signature (top by primitives)");
@@ -286,6 +294,14 @@ namespace PX86.PS2Emulator
         // Draw render-pass breaks by the VkHardwareRenderer.cs line that ended the pass,
         // and pipeline barriers by the line that asked for them.
         internal static readonly long[] RenderBreakByLine = new long[16384];
+        // AddTranslatedDirtyBlocks calls and per-block iterations, by caller line (DIAG).
+        internal static readonly long[] TranslatedDirtyCalls = new long[16384];
+        internal static readonly long[] TranslatedDirtyBlocks = new long[16384];
+        // UpdateTargetIfDirty imports (and their dirty rects), by caller line; depth at 16384 + line (DIAG).
+        internal static readonly long[] TargetUpdateCalls = new long[32768];
+        internal static readonly long[] TargetUpdateRects = new long[32768];
+        // Mid-frame rollovers (a new frame slot before present), by caller line (DIAG).
+        internal static readonly long[] RolloverByLine = new long[32768];
         internal static readonly long[] BarrierByLine = new long[32768];
 
         // GS local->host readbacks (enqueuing thread): reads served from the cached
@@ -428,8 +444,14 @@ namespace PX86.PS2Emulator
         private static VkQueryPool timestampPool;
         private static double timestampNsPerTick;
         private static ulong timestampMask;
-        private static readonly int[] slotFirstTimed = { -1, -1 };
-        private static readonly int[] slotLastOpened = { -1, -1 };
+        private static readonly int[] slotFirstTimed = NewSlotArray();
+        private static readonly int[] slotLastOpened = NewSlotArray();
+        private static int[] NewSlotArray()
+        {
+            int[] a = new int[VkGsDevice.FramesInFlight];
+            System.Array.Fill(a, -1);
+            return a;
+        }
         private static readonly int[] slotTimedEnd = new int[VkGsDevice.FramesInFlight];
         private static readonly ulong[] timestampScratch = new ulong[2 * VkGsDevice.MaxSubmitsPerSlot];
         private static ulong gpuBusyEnd;
@@ -457,9 +479,14 @@ namespace PX86.PS2Emulator
         private static readonly ulong[] markScratch = new ulong[MarksPerSlot];
         private static int currentGpuCat;
 
+        // Per-category GPU time ("GPU ms: draws/imports/..."): a timestamp at every category
+        // switch, read back per frame slot. Opt-in: with thousands of switches a frame (Area 51)
+        // the readback took ~40% of the GPU worker and the profile measured mostly itself.
+        private static readonly bool GpuCategoryMarks = Environment.GetEnvironmentVariable("PX86_PS2_PROFILE_GPUCAT") == "1";
+
         internal static void GpuCategory(VkGsDevice device, int cat)
         {
-            if (!timestampsArmed || markPool == VkQueryPool.Null || cat == currentGpuCat)
+            if (!timestampsArmed || !GpuCategoryMarks || markPool == VkQueryPool.Null || cat == currentGpuCat)
                 return;
             currentGpuCat = cat;
             WriteMark(device, device.CurrentCommandBuffer, device.CurrentFrameSlot, (byte)cat);
@@ -537,7 +564,7 @@ namespace PX86.PS2Emulator
             uint q = TimestampQuery(slot, index);
             device.Api.vkCmdResetQueryPool(cmd, timestampPool, q, 2);
             device.Api.vkCmdWriteTimestamp2(cmd, VkPipelineStageFlags2.TopOfPipe, timestampPool, q);
-            if (markPool != VkQueryPool.Null)
+            if (markPool != VkQueryPool.Null && GpuCategoryMarks)
                 WriteMark(device, cmd, slot, (byte)currentGpuCat);
         }
 
@@ -548,7 +575,7 @@ namespace PX86.PS2Emulator
                 return;
             device.Api.vkCmdWriteTimestamp2(cmd, VkPipelineStageFlags2.AllCommands, timestampPool, TimestampQuery(slot, index) + 1);
             slotTimedEnd[slot] = index + 1;
-            if (markPool != VkQueryPool.Null)
+            if (markPool != VkQueryPool.Null && GpuCategoryMarks)
                 WriteMark(device, cmd, slot, 255);
         }
 
@@ -942,7 +969,7 @@ namespace PX86.PS2Emulator
                 }
                 if (r.Kind == 2)
                 {
-                    sb.AppendLine($"{i - start,5} UPLOAD 0x{r.FrameKey:X6} fbw {r.Fbw} psm {r.FramePsm:X2} rect ({r.MinX},{r.MinY}) {r.MaxX}x{r.MaxY} skip {r.Flags & 1} direct {(r.Flags >> 1) & 1}");
+                    sb.AppendLine($"{i - start,5} UPLOAD 0x{r.FrameKey:X6} fbw {r.Fbw} psm {r.FramePsm:X2} rect ({r.MinX},{r.MinY}) {r.MaxX}x{r.MaxY} skip {r.Flags & 1} direct {(r.Flags >> 1) & 1} pixels {r.BoundBase} from {r.Flags >> 2}");
                     continue;
                 }
                 if (r.Kind == 3)
@@ -969,6 +996,16 @@ namespace PX86.PS2Emulator
                 {
                     string[] sk = { "?", "new color", "pooled color", "new depth", "pooled depth", "color retired", "depth retired", "color destroyed", "depth destroyed", "write-retire", "?", "?" };
                     sb.AppendLine($"{i - start,5} SURFACE {sk[Math.Min(11, (int)r.BoundBase)]} 0x{r.FrameKey:X6} fbw {r.Fbw} psm {r.FramePsm:X2} {r.MinX}x{r.MinY} line {r.MaxX} extra {r.MaxY:X}/{r.Flags:X}");
+                    continue;
+                }
+                if (r.Kind == 10)
+                {
+                    sb.AppendLine($"{i - start,5} TEXFLUSH");
+                    continue;
+                }
+                if (r.Kind == 9)
+                {
+                    sb.AppendLine($"{i - start,5} UPDATE 0x{r.FrameKey:X6} fbw {r.Fbw} psm {r.FramePsm:X2} rects {r.MinY} aliasPending {r.MaxX} from line {r.MinX}");
                     continue;
                 }
                 if (r.Kind == 4)
@@ -1226,6 +1263,11 @@ namespace PX86.PS2Emulator
             long[] countersBefore = ReadCounters();
             long[] breaksBefore = (long[])RenderBreakByLine.Clone();
             long[] barriersBefore = (long[])BarrierByLine.Clone();
+            long[] tdcBefore = (long[])TranslatedDirtyCalls.Clone();
+            long[] tdbBefore = (long[])TranslatedDirtyBlocks.Clone();
+            long[] tucBefore = (long[])TargetUpdateCalls.Clone();
+            long[] rolBefore = (long[])RolloverByLine.Clone();
+            long[] turBefore = (long[])TargetUpdateRects.Clone();
             long[] exitsBefore = (long[])FrontExitByRegister.Clone();
             long[] unpacksBefore = (long[])VifManagedUnpack.Clone();
             long[] stopsBefore = (long[])VifParserStops.Clone();
@@ -1234,7 +1276,7 @@ namespace PX86.PS2Emulator
             AfailRow[] afailBefore = (AfailRow[])AfailRows.Clone();
             long[] outcomesBefore = (long[])AfailOutcomes.Clone();
             long[] decodesBefore = (long[])DecodeReasons.Clone();
-            System.Array.Copy(ContentDecodes, contentDecodesBefore, 2);
+            System.Array.Copy(ContentDecodes, contentDecodesBefore, ContentDecodes.Length);
             long[] surfaceKindsBefore = (long[])surfaceEventKinds.Clone();
             surfaceEventCount = 0;
             long windowStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1269,6 +1311,11 @@ namespace PX86.PS2Emulator
             long[] countersAfter = ReadCounters();
             long[] breaksAfter = (long[])RenderBreakByLine.Clone();
             long[] barriersAfter = (long[])BarrierByLine.Clone();
+            long[] tdcAfter = (long[])TranslatedDirtyCalls.Clone();
+            long[] tdbAfter = (long[])TranslatedDirtyBlocks.Clone();
+            long[] tucAfter = (long[])TargetUpdateCalls.Clone();
+            long[] rolAfter = (long[])RolloverByLine.Clone();
+            long[] turAfter = (long[])TargetUpdateRects.Clone();
             long[] exitsAfter = (long[])FrontExitByRegister.Clone();
             long[] unpacksAfter = (long[])VifManagedUnpack.Clone();
             long[] stopsAfter = (long[])VifParserStops.Clone();
@@ -1285,6 +1332,16 @@ namespace PX86.PS2Emulator
                 breaksBefore, breaksAfter, seconds, 30, i => $"line {i}");
             AppendByIndex(sb, "pipeline barriers per second, by the line that asked for them (VkHardwareRenderer.cs, nearly all)",
                 barriersBefore, barriersAfter, seconds, 30, i => $"line {i}");
+            AppendByIndex(sb, "mid-frame rollovers (frame slot advanced before present) per second, by caller line",
+                rolBefore, rolAfter, seconds, 12, i => $"line {i}");
+            AppendByIndex(sb, "UpdateTargetIfDirty imports per second, by caller line (depth: separate)",
+                tucBefore, tucAfter, seconds, 16, i => i >= 16384 ? $"line {i - 16384} depth" : $"line {i}");
+            AppendByIndex(sb, "UpdateTargetIfDirty dirty rects imported per second, by caller line",
+                turBefore, turAfter, seconds, 16, i => i >= 16384 ? $"line {i - 16384} depth" : $"line {i}");
+            AppendByIndex(sb, "AddTranslatedDirtyBlocks calls per second, by caller line",
+                tdcBefore, tdcAfter, seconds, 12, i => $"line {i}");
+            AppendByIndex(sb, "AddTranslatedDirtyBlocks per-block iterations per second, by caller line",
+                tdbBefore, tdbAfter, seconds, 12, i => $"line {i}");
             AppendByIndex(sb, "destination-reading batches per second, by why they read the destination",
                 feedbackBefore, feedbackAfter, seconds, 24, FeedbackReasonLabel);
             AppendSelfSamples(sb, selfBefore, seconds);
@@ -1328,8 +1385,11 @@ namespace PX86.PS2Emulator
             "IMAGE upload barriers that did not wait on fragment work", "IMAGE upload runs that needed no barrier",
             "draw states with a two-way clamp",
             "batches drawn as two-way clamped waves", "  their waves", "batches drawn as AFAIL two-pass waves", "  their waves",
-            "  their primitives", "  of them drawn as one wave",
+            "  their primitives", "  of them drawn as one wave", "  of them packed out of order", "  packer coverage tests (span walks)",
             "batches drawn as destination-reading feedback waves", "  their waves",
+            "GS-memory reads over unresolved GPU draws (PX86_PS2_STALEREAD)",
+            "alias dirty marks skipped (draw inside a rect the view already took)",
+            "resolve-region adds", "  regions scanned",
             "GS front end: PACKED calls (native kernel)", "GS front end: PACKED qwords (native kernel)", "GS front end: PACKED calls on the old paths",
             "GS front end: kernel exits for a register", "GS front end: kernel exits to prepare", "GS front end: kernel exits for a full batch",
             "GS front end: kernel exits to mark an A+D frame",
@@ -1356,6 +1416,10 @@ namespace PX86.PS2Emulator
             "GPU ns: present", "GPU ns: color clamps",
         };
 
+        public static long StaleVramReads; // DIAG
+        public static long AliasMarksSkipped; // DIAG
+        public static long RegionAdds, RegionScans; // DIAG
+
         private static long[] ReadCounters() => new long[]
         {
             VkHardwareRenderer.DrawCount, VkGsDevice.CmdRenderPassCount, VkGsDevice.CmdBarrierCount, VkGsDevice.CmdDispatchCount,
@@ -1367,8 +1431,9 @@ namespace PX86.PS2Emulator
             GpuExecNs, ReadbackTailGpuNs, ReadbackGpuIdleNs, ReadbackTimedCount, GpuIntervalsDropped, GpuTimelineNs,
             Worker.UploadBarriersWithoutFragmentWait, Worker.UploadBarriersElided,
             Worker.AnalysesClampTwoWay,
-            Worker.WaveBatchesClamped, Worker.WavesClamped, Worker.WaveBatchesAfail, Worker.WavesAfail, Worker.WavePrimsAfail, Worker.WaveBatchesAfailOneWave,
+            Worker.WaveBatchesClamped, Worker.WavesClamped, Worker.WaveBatchesAfail, Worker.WavesAfail, Worker.WavePrimsAfail, Worker.WaveBatchesAfailOneWave, Worker.WavePackedBatches, Worker.PackCoverageTests,
             Worker.WaveBatchesFeedback, Worker.WavesFeedback,
+            StaleVramReads, AliasMarksSkipped, RegionAdds, RegionScans,
             Emu.FrontPackedCalls, Emu.FrontPackedQwords, Emu.FrontPackedFallbackCalls,
             Emu.FrontExitRegister, Emu.FrontExitPrepare, Emu.FrontExitFull, Emu.FrontExitMark,
             Emu.FrontPrimsQueued, Emu.FrontBatchesFlushed,
@@ -1601,7 +1666,7 @@ namespace PX86.PS2Emulator
             hotBlocks.Sort((a, b) => b.Value.CompareTo(a.Value));
             if (hotBlocks.Count != 0)
                 sb.AppendLine("--- guest words of the hottest EE blocks (PC  word  x64 offset)");
-            for (int i = 0; i < hotBlocks.Count && i < 5; i++)
+            for (int i = 0; i < hotBlocks.Count && i < 40; i++)
                 EE.JITx86.JITx86ExecutableMemory.AppendEeBlockWords(sb, hotBlocks[i].Key);
         }
 
@@ -1798,12 +1863,32 @@ namespace PX86.PS2Emulator
         //   PX86_PS2_PADSCRIPT   "v:button:value,...": PINE pad button index (0 Up .. 15 R3)
         //   PX86_PS2_PROFILE_AT  VBlank count that starts the Ctrl+F10 native profile
         //   PX86_PS2_EXIT_AFTER  VBlank count that ends the process (after pending dumps)
+        // DIAG: PX86_PS2_GIFTRACE="from:to" vblanks -- GIF tags by path, TRXDIR (upload start)
+        // and MSKPATH3 changes in arrival order, written as <prefix>_giftrace.txt.
+        internal static class GifTrace
+        {
+            private static readonly string? spec = Environment.GetEnvironmentVariable("PX86_PS2_GIFTRACE");
+            internal static readonly bool Enabled = spec != null;
+            internal static readonly long From = Enabled ? long.Parse(spec!.Split(':')[0]) : 0;
+            internal static readonly long To = Enabled ? long.Parse(spec!.Split(':')[1]) : 0;
+            private static readonly StringBuilder sb = new();
+            internal static bool On => Enabled && Headless.VBlankNow >= From && Headless.VBlankNow <= To;
+            internal static unsafe void Add(string s)
+            {
+                uint count = PX86.PS2Emulator.EE.EE.instance != null ? PX86.PS2Emulator.EE.EE.instance.CPr[9] : 0u;
+                lock (sb) sb.Append(Headless.VBlankNow).Append(' ').Append(count).Append(' ').AppendLine(s);
+            }
+            internal static void Write(string path) { lock (sb) try { System.IO.File.WriteAllText(path, sb.ToString()); } catch { } }
+        }
+
         internal static class Headless
         {
             internal static readonly bool FlushBarrier = Environment.GetEnvironmentVariable("PX86_PS2_FLUSH_BARRIER") == "1";
             internal static readonly bool NoMappedPage = Environment.GetEnvironmentVariable("PX86_PS2_NO_MAPPED_PAGE") == "1";
             internal static readonly bool NoOverlay = Environment.GetEnvironmentVariable("PX86_PS2_NO_OVERLAY") == "1";
             internal static readonly bool OverlayAnyBlocks = Environment.GetEnvironmentVariable("PX86_PS2_OVERLAY_ANY") == "1";
+            internal static readonly bool NoVu0Carry = Environment.GetEnvironmentVariable("PX86_PS2_NO_VU0CARRY") == "1";
+            internal static readonly bool NoMacroGprKeep = Environment.GetEnvironmentVariable("PX86_PS2_NO_MACROGPR") == "1";
             internal static readonly string? MetricsLog = Environment.GetEnvironmentVariable("PX86_PS2_METRICSLOG");
             private static readonly long[] dumpAt = ParseList(Environment.GetEnvironmentVariable("PX86_PS2_FRAMEDUMP"));
             internal static readonly string DumpPrefix = Environment.GetEnvironmentVariable("PX86_PS2_DUMPPREFIX") ??
@@ -1814,6 +1899,7 @@ namespace PX86.PS2Emulator
             private static readonly long exitAfter = ParseOne(Environment.GetEnvironmentVariable("PX86_PS2_EXIT_AFTER"));
             internal static readonly bool Active = Environment.GetEnvironmentVariable("PX86_PS2_DUMPRANGE") != null || MetricsLog != null || drawDumpAt.Length != 0 || Environment.GetEnvironmentVariable("PX86_PS2_SETSIZE") != null || TargetDump.Active || dumpAt.Length != 0 || pad.Length != 0 || profileAt > 0 || exitAfter > 0;
             private static long vblanks;
+            internal static long VBlankNow => vblanks;
             private static int padPos, dumpPos;
             private static readonly long rangeStart = ParseOne(Environment.GetEnvironmentVariable("PX86_PS2_DUMPRANGE")?.Split(':')[0]);
             private static readonly int rangeCount = (int)ParseOne(Environment.GetEnvironmentVariable("PX86_PS2_DUMPRANGE")?.Split(':').ElementAtOrDefault(1));
@@ -1902,8 +1988,12 @@ namespace PX86.PS2Emulator
                 if (Array.IndexOf(drawDumpAt, v) >= 0)
                 {
                     drawRingFile = System.IO.Path.GetFullPath($"{DumpPrefix}_draws_{v}.txt");
+                    if (DrawRing.Length < 262144)
+                        DrawRing = new DrawRecord[262144];
                     DrawRingArmed = 3;
                 }
+                if (GifTrace.Enabled && v == GifTrace.To + 1)
+                    GifTrace.Write($"{DumpPrefix}_giftrace.txt");
                 if (exitAfter > 0 && v >= exitAfter)
                 {
                     for (int i = 0; i < 400 && (Volatile.Read(ref DumpsPending) != 0 || Volatile.Read(ref profiling) != 0); i++)
@@ -1934,13 +2024,29 @@ namespace PX86.PS2Emulator
                 try { System.IO.File.AppendAllText(DumpPrefix + "_log.txt", $"v{vblanks} {line}{Environment.NewLine}"); } catch { }
             }
             private static readonly string? setSize = Environment.GetEnvironmentVariable("PX86_PS2_SETSIZE");
+            // DIAG: event counters incremented by emitted code (null unless the metrics log is on).
+            // 0 VU0 sync entries, 1 of them with debt (ran), 2 VU0 run entries, 3 VU0 budget
+            // entries (all runs, incl. finish/wait), 4 EE gate sync calls, 5 EE gate finish calls,
+            // 6 EE gate wait calls.
+            internal static readonly unsafe long* NativeCounters = Environment.GetEnvironmentVariable("PX86_PS2_NATIVECOUNTERS") == "1"
+                ? (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(16, 8) : null;
+            internal static readonly string[] NativeCounterNames =
+                { "vu0Sync", "vu0SyncDebt", "vu0Run", "vu0Budget", "eeGateSync", "eeGateFinish", "eeGateWait", "eeGateRunning", "eeGateDebt" };
+            internal static unsafe string TakeNativeCounters()
+            {
+                if (NativeCounters == null) return "";
+                var sb = new StringBuilder();
+                for (int i = 0; i < NativeCounterNames.Length; i++)
+                    sb.Append(' ').Append(NativeCounterNames[i]).Append(' ').Append(Interlocked.Exchange(ref NativeCounters[i], 0));
+                return sb.ToString();
+            }
             internal static void LogSecond(double vbs, double fps, string metrics, string gpu)
             {
                 if (MetricsLog == null) return;
                 try
                 {
                     System.IO.File.AppendAllText(MetricsLog,
-                        $"=== vblank {vblanks} VBS {vbs:0.0} FPS {fps:0.0} scale {GS.Vulkan.VkSurfaceCache.RenderScale:0.0000} scaleChanges {ScaleChanges} pipelines {Interlocked.Exchange(ref PipelineCompiles, 0)} compileMs {Interlocked.Exchange(ref PipelineCompileTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0} maxCompileMs {Interlocked.Exchange(ref PipelineCompileMaxTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0} fallbacks {Interlocked.Exchange(ref PipelineFallbacks, 0)} syncCompiles {Interlocked.Exchange(ref SyncPipelineCompiles, 0)}\n{metrics}\n{gpu}\n");
+                        $"=== vblank {vblanks} VBS {vbs:0.0} FPS {fps:0.0} scale {GS.Vulkan.VkSurfaceCache.RenderScale:0.0000} scaleChanges {ScaleChanges} pipelines {Interlocked.Exchange(ref PipelineCompiles, 0)} compileMs {Interlocked.Exchange(ref PipelineCompileTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0} maxCompileMs {Interlocked.Exchange(ref PipelineCompileMaxTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0} fallbacks {Interlocked.Exchange(ref PipelineFallbacks, 0)} syncCompiles {Interlocked.Exchange(ref SyncPipelineCompiles, 0)}{TakeNativeCounters()} flagFlushes {EE.JITx86.X86BlockEmitter.FlagAdvanceFlushes}\n{metrics}\n{gpu}\n");
                 }
                 catch { }
             }

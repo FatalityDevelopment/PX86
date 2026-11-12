@@ -1,5 +1,6 @@
 using PX86;
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -893,14 +894,146 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             CheckResult(Api.vkCreateImage(in imageInfo, out VkImage image), "vkCreateImage");
             Api.vkGetImageMemoryRequirements(image, out VkMemoryRequirements req);
+            uint memoryType = FindMemoryType(req.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
+            if (!NoImageSuballocation && req.size <= ImageSubAllocMaxBytes &&
+                TrySubAllocate(memoryType, req.size, req.alignment, out VkDeviceMemory block, out ulong offset, out int blockIndex))
+            {
+                CheckResult(Api.vkBindImageMemory(image, block, offset), "vkBindImageMemory(sub)");
+                lock (subAllocLock)
+                    imageSubAllocs[image] = new ImageSubAlloc { Block = blockIndex, Offset = offset, Size = req.size };
+                // No memory of its own: the owner's vkFreeMemory(Null) is a no-op and
+                // DestroyImage returns the range.
+                memory = VkDeviceMemory.Null;
+                return image;
+            }
             var allocInfo = new VkMemoryAllocateInfo
             {
                 allocationSize = req.size,
-                memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal),
+                memoryTypeIndex = memoryType,
             };
             CheckResult(Api.vkAllocateMemory(&allocInfo, out memory), "vkAllocateMemory(image)");
             CheckResult(Api.vkBindImageMemory(image, memory, 0), "vkBindImageMemory");
             return image;
+        }
+
+        // Image memory sub-allocation. A dedicated vkAllocateMemory/vkFreeMemory per image
+        // is a WDDM kernel round trip each way (allocation, VA map/unmap, a CPU wait on a
+        // paging fence): Tekken 5's stages create and retire decoded textures and small
+        // targets continuously, and those calls took ~64% of the GS worker (20 VBS).
+        // Small images go into 64 MiB device-local blocks instead; big ones (full
+        // internal-resolution targets) keep their own allocation.
+        private static readonly bool NoImageSuballocation = Environment.GetEnvironmentVariable("PX86_PS2_NO_SUBALLOC") == "1"; // DIAG
+        private const ulong ImageSubAllocBlockBytes = 64ul << 20;
+        private const ulong ImageSubAllocMaxBytes = 16ul << 20;
+
+        private struct ImageSubAlloc { public int Block; public ulong Offset, Size; }
+
+        private sealed class SubAllocBlock
+        {
+            public VkDeviceMemory Memory;
+            public uint MemoryType;
+            // Free ranges sorted by offset, coalesced.
+            public readonly List<(ulong Offset, ulong Size)> Free = new();
+        }
+
+        private readonly object subAllocLock = new();
+        private readonly List<SubAllocBlock> subAllocBlocks = new();
+        private readonly Dictionary<VkImage, ImageSubAlloc> imageSubAllocs = new();
+
+        private bool TrySubAllocate(uint memoryType, ulong size, ulong alignment, out VkDeviceMemory memory,
+            out ulong offset, out int blockIndex)
+        {
+            if (alignment == 0) alignment = 1;
+            lock (subAllocLock)
+            {
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int b = 0; b < subAllocBlocks.Count; b++)
+                    {
+                        SubAllocBlock block = subAllocBlocks[b];
+                        if (block.MemoryType != memoryType)
+                            continue;
+                        List<(ulong Offset, ulong Size)> free = block.Free;
+                        for (int i = 0; i < free.Count; i++)
+                        {
+                            (ulong fo, ulong fs) = free[i];
+                            ulong aligned = (fo + alignment - 1) / alignment * alignment;
+                            ulong pad = aligned - fo;
+                            if (pad + size > fs)
+                                continue;
+                            // [fo, aligned) stays free, [aligned, aligned + size) is taken,
+                            // the rest stays free.
+                            ulong tail = fs - pad - size;
+                            free.RemoveAt(i);
+                            if (tail != 0) free.Insert(i, (aligned + size, tail));
+                            if (pad != 0) free.Insert(i, (fo, pad));
+                            memory = block.Memory;
+                            offset = aligned;
+                            blockIndex = b;
+                            return true;
+                        }
+                    }
+                    if (pass == 1)
+                        break;
+                    var allocInfo = new VkMemoryAllocateInfo
+                    {
+                        allocationSize = ImageSubAllocBlockBytes,
+                        memoryTypeIndex = memoryType,
+                    };
+                    if (Api.vkAllocateMemory(&allocInfo, out VkDeviceMemory blockMemory) != VkResult.Success)
+                        break;
+                    var nb = new SubAllocBlock { Memory = blockMemory, MemoryType = memoryType };
+                    nb.Free.Add((0ul, ImageSubAllocBlockBytes));
+                    subAllocBlocks.Add(nb);
+                }
+            }
+            memory = VkDeviceMemory.Null;
+            offset = 0;
+            blockIndex = -1;
+            return false;
+        }
+
+        // Destroys an image made by CreateImage2D, returning a sub-allocated range.
+        public void DestroyImage(VkImage image)
+        {
+            if (image == VkImage.Null)
+                return;
+            Api.vkDestroyImage(image);
+            lock (subAllocLock)
+            {
+                if (!imageSubAllocs.Remove(image, out ImageSubAlloc a))
+                    return;
+                List<(ulong Offset, ulong Size)> free = subAllocBlocks[a.Block].Free;
+                int i = 0;
+                while (i < free.Count && free[i].Offset < a.Offset)
+                    i++;
+                ulong o = a.Offset, s = a.Size;
+                // Coalesce with the following and the preceding free range.
+                if (i < free.Count && o + s == free[i].Offset)
+                {
+                    s += free[i].Size;
+                    free.RemoveAt(i);
+                }
+                if (i > 0 && free[i - 1].Offset + free[i - 1].Size == o)
+                {
+                    o = free[i - 1].Offset;
+                    s += free[i - 1].Size;
+                    free.RemoveAt(i - 1);
+                    i--;
+                }
+                free.Insert(i, (o, s));
+            }
+        }
+
+        private void FreeSubAllocBlocks()
+        {
+            lock (subAllocLock)
+            {
+                foreach (SubAllocBlock b in subAllocBlocks)
+                    Api.vkFreeMemory(b.Memory);
+                subAllocBlocks.Clear();
+                imageSubAllocs.Clear();
+            }
         }
 
         public VkImageView CreateImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect)
@@ -1064,7 +1197,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 if (d.Set != VkDescriptorSet.Null) { VkDescriptorSet set = d.Set; Api.vkFreeDescriptorSets(d.SetPool, 1, &set); }
                 if (d.View1 != VkImageView.Null) Api.vkDestroyImageView(d.View1);
                 if (d.View2 != VkImageView.Null) Api.vkDestroyImageView(d.View2);
-                if (d.Image != VkImage.Null) Api.vkDestroyImage(d.Image);
+                if (d.Image != VkImage.Null) DestroyImage(d.Image);
                 if (d.Memory != VkDeviceMemory.Null) Api.vkFreeMemory(d.Memory);
             }
         }
@@ -1228,6 +1361,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 Diagnostics.GpuTimestampsDestroy(this); // DIAG
                 DestroySwapchainViews();
                 if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
+                FreeSubAllocBlocks();
                 Api.vkDestroyDevice();
                 Device = VkDevice.Null;
             }

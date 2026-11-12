@@ -29,6 +29,10 @@ namespace PX86.PS2Emulator.Memory
         // EE gate defers syncs that only register state could need), so an EE access levels
         // it first.
         public const int RAM_TYPE_VU0_DATA = 12;
+        // EE table only: a page nothing maps (mem32 == null). Positive like the hardware
+        // types, so the EE JIT's one ramType test diverts it to the rare path, which raises
+        // the bus error the separate null test used to; Translate still checks mem32 first.
+        public const int RAM_TYPE_UNMAPPED = 13;
         public TLB(int cpu)
         {
             // Designed after the indexing table I made for the disassembler.
@@ -43,6 +47,13 @@ namespace PX86.PS2Emulator.Memory
                 table = new MapEntry[1 << 20]; //MapEntry[4096];
                 tableHandles = new MapEntry2[1 << 20];
                 Initialize_EE_Table();
+                if (Environment.GetEnvironmentVariable("PX86_PS2_NO_UNMAPPEDTYPE") != "1") // DIAG
+                    unsafe
+                    {
+                        for (int i = 0; i < table.Length; i++)
+                            if (table[i].mem32 == null)
+                                table[i].ramType = RAM_TYPE_UNMAPPED;
+                    }
             }
             else if (cpu == 1) // IOP
             {

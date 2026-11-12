@@ -69,14 +69,16 @@ namespace PX86.N64Emulator.HWController
         private int syncSlot;
         private ulong syncSequence;
         private long syncAge;
-        private long syncPollCycles;
-        // CPU cycles between fence polls, and the longest the DP interrupt may wait
-        // for the GPU before the thread blocks on it: 4 ms of emulated time, about as
-        // long as the hardware RDP takes to drain its tail after the last command.
-        // Longer bounds let a slow GPU look like a slow RDP (games then miss frames).
-        private const long SyncPollCycles = 8192;
+        // Emulated CPU cycles between a full sync and its DP interrupt. DP is raised at
+        // exactly this emulated time (the thread blocks on the GPU there if needed) and
+        // never earlier or later depending on how fast the host GPU finishes: raising it
+        // when the fence signals made emulated time depend on host GPU speed, so heavy
+        // or upscaled scenes looked like a slow RDP and games dropped frames (GoldenEye's
+        // intro fell to 30-40 FPS at 60 VBS). 0 raises DP at the sync itself, as the
+        // renderer always did before; the emulation thread runs far ahead of real time,
+        // so a small emulated delay would buy almost no GPU overlap anyway.
         private static readonly long SyncMaximumCycles =
-            long.TryParse(Environment.GetEnvironmentVariable("PX86_N64_SYNC_DEFER"), out long defer) ? defer : 375000; // DIAG override
+            long.TryParse(Environment.GetEnvironmentVariable("PX86_N64_SYNC_DEFER"), out long defer) ? Math.Max(defer, 0) : 0; // DIAG override
         public bool SyncPending => syncPending;
         // Reserve a little space so a long display list can be decoded in
         // batches without submitting or fence-waiting on every DPC_END write.
@@ -332,9 +334,9 @@ namespace PX86.N64Emulator.HWController
                 diagFenceSite = 2; // DIAG
                 if (syncPending && CompleteSync(true) < 0)
                     return -2;
-                if (SubmitRDP(!asyncRdp) < 0)
+                if (SubmitRDP(!asyncRdp || SyncMaximumCycles == 0) < 0)
                     return -2;
-                if (!asyncRdp || lastFence == VkFence.Null || lastSubmittedSlot < 0 || !submittedSlots[lastSubmittedSlot])
+                if (!asyncRdp || SyncMaximumCycles == 0 || lastFence == VkFence.Null || lastSubmittedSlot < 0 || !submittedSlots[lastSubmittedSlot])
                     mi.Pending |= MI.DP;
                 else
                 {
@@ -342,7 +344,6 @@ namespace PX86.N64Emulator.HWController
                     syncSlot = lastSubmittedSlot;
                     syncSequence = slotSequence[syncSlot];
                     syncAge = 0;
-                    syncPollCycles = 0;
                 }
             }
             else if (dpc.OperationCount >= (asyncRdp ? EarlySubmitThreshold : SubmitThreshold) && SubmitRDP(false) < 0)
@@ -351,19 +352,18 @@ namespace PX86.N64Emulator.HWController
         }
 
         // Called by the main loop with the CPU cycles since the last call while a
-        // full sync is deferred: polls the synced batch's fence every SyncPollCycles
-        // and raises DP once it has finished, blocking only past SyncMaximumCycles.
+        // full sync is deferred: raises DP once SyncMaximumCycles of emulated time have
+        // passed, waiting for the synced batch's fence then if it has not signalled.
+        // The fence is not polled earlier: DP timing must not depend on the host GPU.
         private int diagFenceSite; // DIAG: which caller waited (see Diagnostics.NoteFence)
         private static readonly bool DiagNoPresent = Environment.GetEnvironmentVariable("PX86_N64_NOPRESENT") == "1";
         public int PollSync(long cpuCycles)
         {
             syncAge += cpuCycles;
-            syncPollCycles += cpuCycles;
-            if (syncPollCycles < SyncPollCycles && syncAge < SyncMaximumCycles)
+            if (syncAge < SyncMaximumCycles)
                 return 0;
-            syncPollCycles = 0;
             diagFenceSite = 1; // DIAG
-            return CompleteSync(syncAge >= SyncMaximumCycles);
+            return CompleteSync(true);
         }
 
         private int CompleteSync(bool block)

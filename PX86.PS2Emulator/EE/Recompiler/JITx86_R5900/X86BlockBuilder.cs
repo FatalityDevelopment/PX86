@@ -707,13 +707,72 @@ namespace PX86.PS2Emulator.EE
         // which never observes COUNT, and the TLB memory ops, whose only COUNT observers
         // (hardware handlers, faults, invalidation) sit on rare paths that add the exact
         // pending count themselves (Instructions.EE.EmitDeferredMemoryPaths).
+        private static readonly bool NoDelayRetireMerge = Environment.GetEnvironmentVariable("PX86_PS2_NO_DELAYMERGE") == "1"; // DIAG
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static bool IsCountDeferrable(int opIndex) =>
-            IsCountBatchable(opIndex) || IsTlbMemoryOp(opIndex);
+            IsCountBatchable(opIndex) || IsTlbMemoryOp(opIndex) || IsCountFreeRegisterOp(opIndex) ||
+            IsTrappingAdd(opIndex);
+
+        // ADD/ADDI/DADD/DADDI/SUB/DSUB: plain ALU ops whose only COUNT observer is the
+        // overflow exception, whose per-site stub adds the cycles pending at that site
+        // (X86BlockEmitter.EmitOverflowExitBlock). Their emitters read and write through
+        // GprCache like the ALU set.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsTrappingAdd(int opIndex) =>
+            !NoTrapBatch && (opIndex == R5900.OpIndexes.ASM_ADD || opIndex == R5900.OpIndexes.ASM_ADDI ||
+            opIndex == R5900.OpIndexes.ASM_DADD || opIndex == R5900.OpIndexes.ASM_DADDI ||
+            opIndex == R5900.OpIndexes.ASM_SUB || opIndex == R5900.OpIndexes.ASM_DSUB);
+        private static readonly bool NoTrapBatch = Environment.GetEnvironmentVariable("PX86_PS2_NO_TRAPBATCH") == "1"; // DIAG
+
+        // Register-only instructions that neither observe COUNT nor fault nor leave the
+        // block: the packed MMI set and the COP1 register ops (not the BC1 branches; R5900
+        // FPU never traps). Their retirement joins the pending batch like the ALU set's,
+        // instead of one ADD per instruction plus a flush of the batch before each.
+        private static readonly bool[] CountFreeRegisterOps = BuildCountFreeRegisterOps();
+
+        private static bool[] BuildCountFreeRegisterOps()
+        {
+            bool[] table = new bool[CompileOpcodeTableSize];
+            for (int i = 0; i < table.Length; i++)
+                table[i] = (OpcodeMetadata[i] & OpcodeFlagPacked) != 0;
+            int[] cop1 =
+            {
+                R5900.OpIndexes.ASM_ADD_S, R5900.OpIndexes.ASM_SUB_S, R5900.OpIndexes.ASM_MUL_S,
+                R5900.OpIndexes.ASM_DIV_S, R5900.OpIndexes.ASM_SQRT_S, R5900.OpIndexes.ASM_RSQRT_S,
+                R5900.OpIndexes.ASM_ADDA_S, R5900.OpIndexes.ASM_SUBA_S, R5900.OpIndexes.ASM_MULA_S,
+                R5900.OpIndexes.ASM_MADD_S, R5900.OpIndexes.ASM_MSUB_S,
+                R5900.OpIndexes.ASM_MADDA_S, R5900.OpIndexes.ASM_MSUBA_S,
+                R5900.OpIndexes.ASM_ABS_S, R5900.OpIndexes.ASM_MOV_S, R5900.OpIndexes.ASM_NEG_S,
+                R5900.OpIndexes.ASM_MIN_S, R5900.OpIndexes.ASM_MAX_S,
+                R5900.OpIndexes.ASM_CVT_S_W, R5900.OpIndexes.ASM_CVT_W_S,
+                R5900.OpIndexes.ASM_C_EQ_S, R5900.OpIndexes.ASM_C_LE_S, R5900.OpIndexes.ASM_C_LT_S,
+                R5900.OpIndexes.ASM_C_F_S,
+                R5900.OpIndexes.ASM_MFC1, R5900.OpIndexes.ASM_MTC1,
+            };
+            for (int i = 0; i < cop1.Length; i++)
+                if ((uint)cop1[i] < (uint)table.Length)
+                    table[cop1[i]] = true;
+            if (Environment.GetEnvironmentVariable("PX86_PS2_NO_COUNTBATCH") == "1") // DIAG
+                Array.Clear(table);
+            return table;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsCountFreeRegisterOp(int opIndex) =>
+            (uint)opIndex < (uint)CountFreeRegisterOps.Length && CountFreeRegisterOps[opIndex];
+
+        // Register-only EE instructions that cannot start, stop or reach VU0 (no memory
+        // access, no control flow, no COP2): the ALU batch set, the packed MMI set and the
+        // COP1 register ops. Compile-time VU0 knowledge (idle, clamped VF/ACC) carries
+        // across them from one COP2 macro to the next.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsVu0NeutralOp(int opIndex) =>
+            IsCountBatchable(opIndex) || IsCountFreeRegisterOp(opIndex) || IsTrappingAdd(opIndex);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         internal static bool IsGprCacheAware(int opIndex) =>
-            IsCountBatchable(opIndex) || IsTlbMemoryOp(opIndex);
+            IsCountBatchable(opIndex) || IsTlbMemoryOp(opIndex) || IsTrappingAdd(opIndex);
 
         // A COP1 or MMI emitter may consume/write the authoritative register bank
         // without touching R12/RDI, which hold the two write-through GPR mappings.
@@ -1023,7 +1082,7 @@ namespace PX86.PS2Emulator.EE
 
             if (p.CheckOverflow && x.OverflowPatches.Count != 0)
             {
-                X86BlockEmitter.EmitOverflowExitBlock(x, excArithmeticOverflow);
+                X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
@@ -1547,6 +1606,94 @@ namespace PX86.PS2Emulator.EE
         {
             return (uint)macroIndex < (uint)MacroCompileFlags.Length &&
                    (MacroCompileFlags[macroIndex] & MacroFlagReadsAcc) != 0;
+        }
+
+        // Macros that neither read nor write MAC/STATUS/the flag pipe and cannot start VU0,
+        // fault or leave the block: a flag-liveness walk steps over them.
+        private static bool MacroIsFlagNeutral(int macroIndex) => macroIndex switch
+        {
+            global::PX86.OpIndexes.ASM_MACRO_QMFC2 or
+            // LQC2/SQC2 touch only VF and memory; their one exit is the bus error a crashing
+            // game takes, after which the flag pipe index is moot.
+            global::PX86.OpIndexes.ASM_MACRO_LQC2 or global::PX86.OpIndexes.ASM_MACRO_SQC2 or
+            global::PX86.OpIndexes.ASM_MACRO_QMTC2 or
+            global::PX86.OpIndexes.ASM_MACRO_VMOVE or
+            global::PX86.OpIndexes.ASM_MACRO_VMR32 or
+            global::PX86.OpIndexes.ASM_MACRO_VNOP or
+            global::PX86.OpIndexes.ASM_MACRO_VMFIR or
+            global::PX86.OpIndexes.ASM_MACRO_VMTIR or
+            global::PX86.OpIndexes.ASM_MACRO_VIADD or
+            global::PX86.OpIndexes.ASM_MACRO_VIADDI or
+            global::PX86.OpIndexes.ASM_MACRO_VISUB or
+            global::PX86.OpIndexes.ASM_MACRO_VIAND or
+            global::PX86.OpIndexes.ASM_MACRO_VIOR or
+            global::PX86.OpIndexes.ASM_MACRO_VFTOI0 or
+            global::PX86.OpIndexes.ASM_MACRO_VFTOI4 or
+            global::PX86.OpIndexes.ASM_MACRO_VFTOI12 or
+            global::PX86.OpIndexes.ASM_MACRO_VFTOI15 or
+            global::PX86.OpIndexes.ASM_MACRO_VITOF0 or
+            global::PX86.OpIndexes.ASM_MACRO_VITOF4 or
+            global::PX86.OpIndexes.ASM_MACRO_VITOF12 or
+            global::PX86.OpIndexes.ASM_MACRO_VITOF15 or
+            global::PX86.OpIndexes.ASM_MACRO_VABS or
+            global::PX86.OpIndexes.ASM_MACRO_VMAX or
+            global::PX86.OpIndexes.ASM_MACRO_VMAXi or
+            global::PX86.OpIndexes.ASM_MACRO_VMAXx or
+            global::PX86.OpIndexes.ASM_MACRO_VMAXy or
+            global::PX86.OpIndexes.ASM_MACRO_VMAXz or
+            global::PX86.OpIndexes.ASM_MACRO_VMAXw or
+            global::PX86.OpIndexes.ASM_MACRO_VMINI or
+            global::PX86.OpIndexes.ASM_MACRO_VMINIi or
+            global::PX86.OpIndexes.ASM_MACRO_VMINIx or
+            global::PX86.OpIndexes.ASM_MACRO_VMINIy or
+            global::PX86.OpIndexes.ASM_MACRO_VMINIz or
+            global::PX86.OpIndexes.ASM_MACRO_VMINIw => true,
+            _ => false
+        };
+
+        internal static readonly bool NoFlagLiveness = Environment.GetEnvironmentVariable("PX86_PS2_NO_FLAGLIVE") == "1"; // DIAG
+
+        // Is the flag-writing macro at indices[pos] dead? Four more flag writers follow in
+        // emission order, each contiguous with the one before, with nothing in between that
+        // can read the flags (CFC2, VCALLMS, any other macro, memory access, control flow,
+        // an entering label). Only register-only EE ops and flag-neutral macros may sit
+        // between them. The current writer leaves VU0 idle (its finish gate) and nothing in
+        // the walk can restart it, so no later gate can leave the block before the last
+        // writers' live publications apply the skipped pipe slots.
+        private static bool Vu0FlagsDeadAhead(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, int pos,
+            ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
+        {
+            if (NoFlagLiveness)
+                return false;
+            int writers = 0;
+            for (int j = pos + 1; j < indices.Length; j++)
+            {
+                int idx = indices[j];
+                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Length ||
+                    jumpTargets.Contains(idx) || inlineFooterTargets.Contains(idx))
+                    return false;
+                if (shape != null && (shape.IsElidedAlwaysTakenBranch(idx) || shape.IsInlineBranch(idx) ||
+                    shape.IsInlineReturnDelay(idx) || shape.IsInlineReturnJump(idx) || shape.IsRegisterJumpDelayExit(idx)))
+                    return false;
+                ref R5900.ICacheEntry op = ref cache[idx];
+                if (!op.cacheValid || op.breakPointOpType != 0)
+                    return false;
+                if (op.Index == -2)
+                {
+                    if (MacroSupportsFlagStateCache(op.MacroIndex))
+                    {
+                        if (++writers >= 4)
+                            return true;
+                        continue;
+                    }
+                    if (MacroIsFlagNeutral(op.MacroIndex))
+                        continue;
+                    return false;
+                }
+                if (!IsVu0NeutralOp(op.Index))
+                    return false;
+            }
+            return false;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2199,6 +2346,15 @@ namespace PX86.PS2Emulator.EE
                     !IsCountDeferrable(cache[cacheIndex].Index) || jumpTargets.Contains(cacheIndex) ||
                     (shape != null && shape.IsInlineReturnDelay(cacheIndex)))
                     FlushNopCycles(x, p, ref pendingNopCycles);
+                // Skipped flag-pipe slots never cross anything but the flag-neutral run the
+                // liveness walk accepted (safety net: normally nothing is pending here).
+                if (p.Vu0PendingFlagAdvance != 0 &&
+                    ((uint)cacheIndex >= (uint)cache.Length || !previousPlain || jumpTargets.Contains(cacheIndex) ||
+                     inlineFooterTargets.Contains(cacheIndex) || (i > 0 && indices[i - 1] + 1 != cacheIndex) ||
+                     (cache[cacheIndex].Index == -2
+                        ? !MacroSupportsFlagStateCache(cache[cacheIndex].MacroIndex) && !MacroIsFlagNeutral(cache[cacheIndex].MacroIndex)
+                        : !IsVu0NeutralOp(cache[cacheIndex].Index))))
+                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                 labels[cacheIndex] = x.Position;
                 // Another path can enter here: nothing proven about VU0 survives the merge.
                 if (jumpTargets.Contains(cacheIndex) || inlineFooterTargets.Contains(cacheIndex))
@@ -2334,7 +2490,12 @@ namespace PX86.PS2Emulator.EE
                 p.GprCacheWantMask = GprCacheWantAfter(cache, cacheIndex, p);
                 p.FpuOperandCacheWantMask = FpuOperandWantAfter(cache, cacheIndex, p);
                 p.PendingCountCycles = pendingNopCycles;
-                if (!set.TryEmit(x, p, ref cache[cacheIndex]))
+                p.Vu0FlagsDead = cache[cacheIndex].Index == -2 &&
+                    MacroSupportsFlagStateCache(cache[cacheIndex].MacroIndex) &&
+                    Vu0FlagsDeadAhead(cache, indices, i, jumpTargets, inlineFooterTargets, shape);
+                bool emittedPlain = set.TryEmit(x, p, ref cache[cacheIndex]);
+                p.Vu0FlagsDead = false;
+                if (!emittedPlain)
                 {
                     result.NativeComplete = false;
                     result.TerminalBounceIndex = cacheIndex;
@@ -2358,6 +2519,7 @@ namespace PX86.PS2Emulator.EE
                     cacheIndex + 1 == shape.VerticalBranchIndex)
                 {
                     FlushNopCycles(x, p, ref pendingNopCycles);
+                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                     X86BlockEmitter.EmitVerticalBlockExitBlock(x, p, cacheIndex, normalReturnValue);
                     previousPlain = false;
                     continue;
@@ -2381,11 +2543,13 @@ namespace PX86.PS2Emulator.EE
                 if (i + 1 < indices.Length && indices[i + 1] != cacheIndex + 1 && !gapIsElidedInlineReturn)
                 {
                     FlushNopCycles(x, p, ref pendingNopCycles);
+                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                     X86BlockEmitter.EmitNormalBlockExitBlock(x, p, cacheIndex, normalReturnValue);
                 }
             }
 
             FlushNopCycles(x, p, ref pendingNopCycles);
+            X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
 
             for (int i = 0; i < patches.Count; i++)
             {
@@ -2436,7 +2600,7 @@ namespace PX86.PS2Emulator.EE
 
             if (p.CheckOverflow && x.OverflowPatches.Count != 0)
             {
-                X86BlockEmitter.EmitOverflowExitBlock(x, excArithmeticOverflow);
+                X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
@@ -2999,18 +3163,32 @@ namespace PX86.PS2Emulator.EE
 
             terminated = false;
             // The controlling branch/jump was already retired before entering the slot,
-            // so MFC0 COUNT in the slot observes exactly that prior instruction.
+            // so MFC0 COUNT in the slot observes exactly that prior instruction. A slot
+            // whose only COUNT observers are its rare paths (which add the pending cycles
+            // themselves) takes the branch's retirement, emitted just before, into its own:
+            // one ADD for the pair.
+            int carried = 0;
+            if (p.CompileMode == X86CompileMode.Chain && !NoDelayRetireMerge &&
+                x.LastRetireEnd == x.Position && x.LastRetireStart >= 0 && x.LastRetireCycles > 0 &&
+                IsCountDeferrable(delay.Index))
+            {
+                carried = x.LastRetireCycles;
+                x.Code.TruncateTo(x.LastRetireStart);
+                x.LastRetireStart = x.LastRetireEnd = -1;
+            }
             EmitChainInstructionBases(x, p, ref delay);
             p.CurrentInstructionIndex = delayIndex;
             p.FpuOperandCacheWantMask = 0;
             p.FpuOperandCacheRepeatMask = 0;
             p.DelaySlotBranchIndex = delayIndex - 1;
+            p.PendingCountCycles = carried;
             bool emitted = set.TryEmit(x, p, ref delay);
             p.DelaySlotBranchIndex = -1;
+            p.PendingCountCycles = 0;
             if (!emitted)
                 return false;
             InvalidateResolvedMemoryBasesAfterWrite(x, p, ref delay);
-            X86BlockEmitter.EmitRetireCount(x, p, 1);
+            X86BlockEmitter.EmitRetireCount(x, p, 1 + carried);
             return true;
         }
 

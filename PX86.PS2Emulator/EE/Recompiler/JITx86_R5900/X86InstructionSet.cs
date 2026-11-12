@@ -123,7 +123,13 @@ namespace PX86.PS2Emulator.EE
                     p.Vu0ClampedAcc = false;
                 }
                 p.Vu0ClampProducer = -1;
-                // Macros are not GPR-cache aware (QMFC2/CFC2 write a GPR through the bank).
+                // Macros read GPRs from the bank (authoritative: the cache writes through) and
+                // never touch R12/RDI; the VU chains a gate calls preserve them. The cache
+                // stays valid across a macro; QMFC2/CFC2 drop the GPR they rewrite in the bank.
+                bool keepGprCache = p.CompileMode == X86CompileMode.Chain && !Diagnostics.Headless.NoMacroGprKeep &&
+                    p.GprCacheProducer >= 0 && p.GprCacheProducer == p.CurrentInstructionIndex - 1;
+                if (!keepGprCache)
+                    GprCache.Clear(p);
                 p.GprCacheProducer = -1;
                 p.FpuNormalizedProducer = -1;
                 FpuOperandCache.Clear(p);
@@ -133,6 +139,13 @@ namespace PX86.PS2Emulator.EE
                 // A clamp-aware emitter sets Vu0ClampProducer; any other leaves it -1,
                 // which discards the knowledge for the next instruction.
                 bool emitted = macroEmitter(x, p, ref op);
+                if (emitted && p.CompileMode == X86CompileMode.Chain && !Diagnostics.Headless.NoMacroGprKeep)
+                {
+                    if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_QMFC2 ||
+                        macroIndex == global::PX86.OpIndexes.ASM_MACRO_CFC2)
+                        GprCache.Drop(p, 1u << (op.Rt & 31));
+                    p.GprCacheProducer = p.CurrentInstructionIndex;
+                }
                 p.Vu0KnownIdle = !startsVu0 && (knownIdle || gate == MacroGateFinish);
                 p.Vu0KnownIdleProducer = p.CurrentInstructionIndex;
                 if (emitted)
@@ -173,8 +186,24 @@ namespace PX86.PS2Emulator.EE
             if (emitter == null)
                 return false;
 
-            p.Vu0KnownIdle = false;
-            p.Vu0ClampProducer = -1;
+            if (X86BlockBuilder.IsVu0NeutralOp(index) && !Diagnostics.Headless.NoVu0Carry) // DIAG switch
+            {
+                // Carry what the previous instruction left proven about VU0 one instruction on.
+                int previous = p.CurrentInstructionIndex - 1;
+                if (p.Vu0KnownIdle && p.Vu0KnownIdleProducer >= 0 && p.Vu0KnownIdleProducer == previous)
+                    p.Vu0KnownIdleProducer = p.CurrentInstructionIndex;
+                else
+                    p.Vu0KnownIdle = false;
+                if (p.Vu0ClampProducer >= 0 && p.Vu0ClampProducer == previous)
+                    p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                else
+                    p.Vu0ClampProducer = -1;
+            }
+            else
+            {
+                p.Vu0KnownIdle = false;
+                p.Vu0ClampProducer = -1;
+            }
 
             // GPR cache: trusted only straight from the previous instruction.
             if (p.GprCacheProducer < 0 || p.GprCacheProducer != p.CurrentInstructionIndex - 1)
@@ -450,6 +479,16 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
+        // DIAG: one emitted increment of a Diagnostics.Headless native counter (R11 scratch;
+        // every use sits right before a call, where R11 is dead).
+        private static unsafe void EmitDiagCount(X64Emitter x, int index)
+        {
+            if (PX86.PS2Emulator.Diagnostics.Headless.NativeCounters == null)
+                return;
+            x.MovReg64Imm64(X64Reg.R11, (long)(PX86.PS2Emulator.Diagnostics.Headless.NativeCounters + index));
+            x.AddMem64Imm8(X64Reg.R11, 0, 1);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitVu0MacroGate(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, byte gate, int macroIndex)
         {
@@ -483,6 +522,7 @@ namespace PX86.PS2Emulator.EE
 
             if (gate == MacroGateFinish)
             {
+                EmitDiagCount(x, 5);
                 X86BlockEmitter.EmitPublishChainCount(x, p);
                 x.SubRspImm32(32);
                 x.MovReg64Imm64(X64Reg.RAX, Vu0FinishTarget.ToInt64());
@@ -507,6 +547,12 @@ namespace PX86.PS2Emulator.EE
             else
             {
                 // What VU0 owes: COUNT minus its clock (EmitOwedToVu, R11 already the base).
+                if (PX86.PS2Emulator.Diagnostics.Headless.NativeCounters != null) // DIAG: gate ran with VU0 running
+                {
+                    x.Push(X64Reg.R11);
+                    EmitDiagCount(x, 7);
+                    x.Pop(X64Reg.R11);
+                }
                 if (!sharedState)
                     X86BlockEmitter.EmitOwedToVu(x, p, (long)NativeVu0Count);
                 else
@@ -519,6 +565,12 @@ namespace PX86.PS2Emulator.EE
                 }
                 x.Cmp32Imm(X64Reg.RAX, 0);
                 int noVu0SyncDebt = x.JleRel32Placeholder();
+                if (PX86.PS2Emulator.Diagnostics.Headless.NativeCounters != null) // DIAG: and with debt
+                {
+                    x.Push(X64Reg.R11);
+                    EmitDiagCount(x, 8);
+                    x.Pop(X64Reg.R11);
+                }
 
                 // smartV2 (vu0 mode 3): a plain transfer of one VF or VI needs VU0 level
                 // first only if VU0 could reach a pair touching that register -- or ending
@@ -563,7 +615,32 @@ namespace PX86.PS2Emulator.EE
                     }
                 }
                 int vu0Untouched = -1;
-                if (transferRegister >= 0)
+                int vu0UntouchedNotParked = -1;
+                if (transferRegister >= 0 && sharedState)
+                {
+                    // R11 = VU0's run state. A parked spin's row, else the TouchDistance row of
+                    // VU0's next pair, read straight off the position RBP (the VU0 register
+                    // base) holds. Not parked and untouched: nothing below can change the
+                    // park either (no sync ran), so the park-write check is skipped too.
+                    x.Mov64(X64Reg.R11, X64Reg.R11, gateRowOff);
+                    x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+                    int vu0Parked = x.JnzRel32Placeholder();
+                    x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersPositionOffset);
+                    x.And32Imm(X64Reg.RDX, PX86.PS2Emulator.VU.VU0.VU0_V2.PairIndexMask << 1);
+                    x.Shl32Imm(X64Reg.RDX, 5);
+                    x.MovReg64Imm64(X64Reg.R11, (long)PX86.PS2Emulator.VU.VU0.VU0_V2.TouchDistance + transferRegister);
+                    x.Add64RegReg(X64Reg.R11, X64Reg.RDX);
+                    x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R11, 0);
+                    x.Cmp32RegReg(X64Reg.RDX, X64Reg.RAX);
+                    vu0UntouchedNotParked = x.JgRel32Placeholder();
+                    int toSync = x.JmpRel32Placeholder();
+                    x.PatchRel32(vu0Parked, x.Position);
+                    x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R11, transferRegister);
+                    x.Cmp32RegReg(X64Reg.RDX, X64Reg.RAX);
+                    vu0Untouched = x.JgRel32Placeholder();
+                    x.PatchRel32(toSync, x.Position);
+                }
+                else if (transferRegister >= 0)
                 {
                     // R11 = the row: a parked spin's, or the TouchDistance row of VU0's next
                     // pair ((Position >> 1) & mask) * 64, taken as (Position & mask << 1) << 5.
@@ -590,6 +667,7 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 // Publish before VU0 consumes the elapsed time preceding this transfer.
+                EmitDiagCount(x, 4);
                 X86BlockEmitter.EmitPublishChainCount(x, p);
                 x.SubRspImm32(32);
                 x.MovReg64Imm64(X64Reg.RAX, Vu0SyncTarget.ToInt64());
@@ -605,6 +683,7 @@ namespace PX86.PS2Emulator.EE
                     X86BlockEmitter.LoadVu0RunningPtr(x, X64Reg.R11);
                     x.TestMem8Imm8(X64Reg.R11, 0, 1);
                     int vu0IdleAfterSync = x.JzRel32Placeholder();
+                    EmitDiagCount(x, 6);
                     X86BlockEmitter.EmitPublishChainCount(x, p);
                     x.SubRspImm32(32);
                     x.MovReg64Imm64(X64Reg.RAX, (gate == MacroGateSyncWait ? Vu0WaitTarget : Vu0FinishTarget).ToInt64());
@@ -641,6 +720,8 @@ namespace PX86.PS2Emulator.EE
                     x.PatchRel32(notParked, x.Position);
                     x.PatchRel32(loopIgnoresIt, x.Position);
                 }
+                if (vu0UntouchedNotParked >= 0)
+                    x.PatchRel32(vu0UntouchedNotParked, x.Position);
             }
 
             x.PatchRel32(vu0Idle, x.Position);

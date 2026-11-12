@@ -796,6 +796,38 @@ namespace PX86.PS2Emulator.GS
             { 4, 6, 20, 22 }, { 5, 7, 21, 23 }, { 12, 14, 28, 30 }, { 13, 15, 29, 31 }
         };
 
+        // GLSL constant tables for the in-page CT16 <-> CT32 permutation (one 8 KiB page:
+        // CT32 64x32, CT16/CT16S 64x64). B32[by*8+bx], C32[cy*8+cx] give a CT32 pixel's
+        // word; B16/B16S[by*4+bx], C16[cy*16+cx] a CT16 pixel's halfword; the IB*/IC*
+        // inverses give block/column positions as x | y << 8.
+        internal static string ViewConvertGlslTables()
+        {
+            var sb = new System.Text.StringBuilder(8192);
+            void Arr(string name, int n, Func<int, int> f)
+            {
+                sb.Append("const uint ").Append(name).Append('[').Append(n).Append("] = uint[](");
+                for (int i = 0; i < n; i++)
+                    sb.Append(i == 0 ? "" : ",").Append(f(i)).Append('u');
+                sb.Append(");\n");
+            }
+            Arr("B32", 32, i => Block32[i / 8, i % 8]);
+            Arr("C32", 64, i => Column32[i / 8, i % 8]);
+            Arr("B16", 32, i => Block16[i / 4, i % 4]);
+            Arr("B16S", 32, i => Block16S[i / 4, i % 4]);
+            Arr("C16", 128, i => Column16[i / 16, i % 16]);
+            int[] ib32 = new int[32], ic32 = new int[64], ib16 = new int[32], ib16s = new int[32], ic16 = new int[128];
+            for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) ib32[Block32[y, x]] = x | (y << 8);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) ic32[Column32[y, x]] = x | (y << 8);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 4; x++) { ib16[Block16[y, x]] = x | (y << 8); ib16s[Block16S[y, x]] = x | (y << 8); }
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 16; x++) ic16[Column16[y, x]] = x | (y << 8);
+            Arr("IB32", 32, i => ib32[i]);
+            Arr("IC32", 64, i => ic32[i]);
+            Arr("IB16", 32, i => ib16[i]);
+            Arr("IB16S", 32, i => ib16s[i]);
+            Arr("IC16", 128, i => ic16[i]);
+            return sb.ToString();
+        }
+
         private static readonly byte[,] Block8 = Block32;
         private static readonly byte[,] Block4 = Block16;
 

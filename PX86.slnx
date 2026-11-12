@@ -2,6 +2,7 @@
   <Project Path="PX86.GBAEmulator/PX86.GBAEmulator.csproj" Id="1905425a-681a-40f7-8189-276d3977d08f" />
   <Project Path="PX86.GBCEmulator/PX86.GBCEmulator.csproj" Id="aa74d85c-824b-493b-acf9-2853285f47dc" />
   <Project Path="PX86.GBEmulator/PX86.GBEmulator.csproj" Id="11160b49-7833-4341-9060-06069bafa266" />
+  <Project Path="PX86.GCEmulator/PX86.GCEmulator.csproj" Id="c68b40f9-a8d2-49d6-b1c8-b1944f3fc65e" />
   <Project Path="PX86.N64Emulator/PX86.N64Emulator.csproj" Id="37ed32de-d2c5-41e4-9eff-3e87a91228f9" />
   <Project Path="PX86.NDSEmulator/PX86.NDSEmulator.csproj" Id="90185dde-84fc-4532-afbb-bc9ef711c85a" />
   <Project Path="PX86.NESEmulator/PX86.NESEmulator.csproj" Id="4537ab9b-910a-4e15-827e-493f0514047b" />

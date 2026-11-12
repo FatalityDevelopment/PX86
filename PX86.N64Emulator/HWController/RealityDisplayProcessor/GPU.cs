@@ -96,6 +96,7 @@ namespace PX86.N64Emulator.HWController
         private readonly uint[] tileBinCursors = new uint[128 * 128];
         // Used by the original compact-list path for scales above 4x.
         private readonly int[] enhancedBinCounts = new int[128 * 128 * 64];
+        private ulong[] enhancedEntryMasks = new ulong[4096];
         // Packed native-tile X ranges, cached across the count and fill passes.
         // DrawOperation indices are bounded by MaximumOperations; Y is [0,128).
         private readonly uint[] triangleBinRanges = new uint[DPC.MaximumOperations * 128];
@@ -1175,53 +1176,86 @@ namespace PX86.N64Emulator.HWController
         // Conservative native-space bounds for an enhanced subtile. A false
         // positive only retains the shader's old tileHit rejection; false
         // negatives would drop pixels and are not permitted.
-        private static bool EnhancedSubtileHits(ref DPC.DrawOperation op, uint x, uint y,
-            uint subtileX, uint subtileY, uint scale)
+        // Every subtile of native tile (x, y) the operation may touch, as a bit mask
+        // (bit sy * scale + sx; scale <= 8). A triangle is tested against the same edge
+        // extrema as the native bins, restricted to each subtile row's quarter-scanline
+        // interval with eight pixels of slack (wider than the GPU's four-pixel coverage
+        // fallback); extremal/overflowing triangles are kept, as the shader keeps them.
+        // The extrema depend only on the row, so they are evaluated once per row
+        // (6 times at 6x, not 36).
+        private static ulong EnhancedSubtileMask(ref DPC.DrawOperation op, uint x, uint y, uint scale)
         {
-            uint px = (x * RDPSegments.TileWidth * scale + subtileX * RDPSegments.TileWidth) / scale;
-            uint py = (y * RDPSegments.TileHeight * scale + subtileY * RDPSegments.TileHeight) / scale;
-            uint lastX = (x * RDPSegments.TileWidth * scale +
-                (subtileX + 1u) * RDPSegments.TileWidth - 1u) / scale;
-            uint lastY = (y * RDPSegments.TileHeight * scale +
-                (subtileY + 1u) * RDPSegments.TileHeight - 1u) / scale;
-            if (px >= op.Width || op.Left > lastX || op.Right <= px ||
-                op.Top > lastY || op.Bottom <= py)
-                return false;
-            if (op.Kind != DPC.OperationTriangle)
-                return true;
+            uint firstX = x * RDPSegments.TileWidth;
+            uint firstY = y * RDPSegments.TileHeight;
+            // Entirely covered rectangular tiles (clears, full-screen passes).
+            if (op.Kind != DPC.OperationTriangle && op.Left <= firstX &&
+                op.Right >= firstX + RDPSegments.TileWidth &&
+                op.Top <= firstY && op.Bottom >= firstY + RDPSegments.TileHeight &&
+                op.Width >= firstX + RDPSegments.TileWidth)
+                return scale >= 8u ? ulong.MaxValue : (1ul << (int)(scale * scale)) - 1ul;
 
-            // Same edge extrema as the native triangle bins, restricted to
-            // this subtile's quarter-scanline interval. Eight-pixel slack is
-            // deliberately wider than the GPU's four-pixel coverage fallback.
-            int start = Math.Max(op.YH, (int)(py * 4u));
-            int end = Math.Min(op.YL, (int)((lastY + 1u) * 4u));
-            if (end <= start)
-                return false;
-            int baseY = op.YH & ~3;
-            long xh = op.XH, xm = op.XM, xl = op.XL;
-            long dxh = op.DxH, dxm = op.DxM, dxl = op.DxL;
-            long a = xh + (start - baseY) * dxh;
-            long b = xh + (end - baseY) * dxh;
-            long low = Math.Min(a, b), high = Math.Max(a, b);
-            if (start < op.YM)
+            // Native-space column bounds of each subtile column whose bounds test passes.
+            uint columns = 0;
+            uint* columnFirst = stackalloc uint[8];
+            uint* columnLast = stackalloc uint[8];
+            for (uint sx = 0; sx < scale; sx++)
             {
-                a = xm + (start - baseY) * dxm;
-                b = xm + (Math.Min(end, op.YM) - baseY) * dxm;
-                low = Math.Min(low, Math.Min(a, b));
-                high = Math.Max(high, Math.Max(a, b));
+                uint px = (x * RDPSegments.TileWidth * scale + sx * RDPSegments.TileWidth) / scale;
+                uint lastX = (x * RDPSegments.TileWidth * scale + (sx + 1u) * RDPSegments.TileWidth - 1u) / scale;
+                columnFirst[sx] = px;
+                columnLast[sx] = lastX;
+                if (!(px >= op.Width || op.Left > lastX || op.Right <= px))
+                    columns |= 1u << (int)sx;
             }
-            if (end > op.YM)
+            if (columns == 0)
+                return 0;
+
+            bool triangle = op.Kind == DPC.OperationTriangle;
+            ulong mask = 0;
+            for (uint sy = 0; sy < scale; sy++)
             {
-                a = xl + (Math.Max(start, op.YM) - op.YM) * dxl;
-                b = xl + (end - op.YM) * dxl;
-                low = Math.Min(low, Math.Min(a, b));
-                high = Math.Max(high, Math.Max(a, b));
+                uint py = (y * RDPSegments.TileHeight * scale + sy * RDPSegments.TileHeight) / scale;
+                uint lastY = (y * RDPSegments.TileHeight * scale + (sy + 1u) * RDPSegments.TileHeight - 1u) / scale;
+                if (op.Top > lastY || op.Bottom <= py)
+                    continue;
+                uint row = columns;
+                if (triangle)
+                {
+                    int start = Math.Max(op.YH, (int)(py * 4u));
+                    int end = Math.Min(op.YL, (int)((lastY + 1u) * 4u));
+                    if (end <= start)
+                        continue;
+                    int baseY = op.YH & ~3;
+                    long xh = op.XH, xm = op.XM, xl = op.XL;
+                    long dxh = op.DxH, dxm = op.DxM, dxl = op.DxL;
+                    long a = xh + (start - baseY) * dxh;
+                    long b = xh + (end - baseY) * dxh;
+                    long low = Math.Min(a, b), high = Math.Max(a, b);
+                    if (start < op.YM)
+                    {
+                        a = xm + (start - baseY) * dxm;
+                        b = xm + (Math.Min(end, op.YM) - baseY) * dxm;
+                        low = Math.Min(low, Math.Min(a, b));
+                        high = Math.Max(high, Math.Max(a, b));
+                    }
+                    if (end > op.YM)
+                    {
+                        a = xl + (Math.Max(start, op.YM) - op.YM) * dxl;
+                        b = xl + (end - op.YM) * dxl;
+                        low = Math.Min(low, Math.Min(a, b));
+                        high = Math.Max(high, Math.Max(a, b));
+                    }
+                    if (!(low < -2147480000L || high > 2147480000L))
+                    {
+                        long left = (low >> 16) - 8, right = (high >> 16) + 8;
+                        for (uint sx = 0; sx < scale; sx++)
+                            if (!(left <= columnLast[sx] && right >= columnFirst[sx]))
+                                row &= ~(1u << (int)sx);
+                    }
+                }
+                mask |= (ulong)row << (int)(sy * scale);
             }
-            // The shader keeps extremal/overflowing triangles. Use its
-            // deliberately conservative float guard, not Int32.Min/Max.
-            if (low < -2147480000L || high > 2147480000L)
-                return true;
-            return (low >> 16) - 8 <= lastX && (high >> 16) + 8 >= px;
+            return mask;
         }
 
         // When a native tile is already binned, retain its ordered operation
@@ -1251,21 +1285,7 @@ namespace PX86.N64Emulator.HWController
                 {
                     uint command = words[first + n];
                     ref DPC.DrawOperation op = ref dpc.Operations[(int)command];
-                    uint mask = 0;
-                    // Entirely covered rectangular tiles are common during
-                    // clears and full-screen passes. No subtile tests needed.
-                    uint firstX = tileX * RDPSegments.TileWidth;
-                    uint firstY = tileY * RDPSegments.TileHeight;
-                    if (op.Kind != DPC.OperationTriangle && op.Left <= firstX &&
-                        op.Right >= firstX + RDPSegments.TileWidth &&
-                        op.Top <= firstY && op.Bottom >= firstY + RDPSegments.TileHeight &&
-                        op.Width >= firstX + RDPSegments.TileWidth)
-                        mask = (1u << subtiles) - 1u;
-                    else
-                        for (int sy = 0; sy < scale; sy++)
-                            for (int sx = 0; sx < scale; sx++)
-                                if (EnhancedSubtileHits(ref op, tileX, tileY, (uint)sx, (uint)sy, (uint)scale))
-                                    mask |= 1u << (sy * scale + sx);
+                    uint mask = (uint)EnhancedSubtileMask(ref op, tileX, tileY, (uint)scale);
                     words[first + n] = command | (mask << 16);
                     union |= mask;
                     acceptedScans += BitOperations.PopCount(mask);
@@ -1356,9 +1376,17 @@ namespace PX86.N64Emulator.HWController
             testBudgetRemaining -= (int)testBudget;
             int countLength = active * subtiles;
             Array.Clear(enhancedBinCounts, 0, countLength);
+            // One subtile mask per (tile, operation) entry, in native-bin order, so the
+            // write pass below reuses the tests instead of evaluating them again.
+            int entries = 0;
+            for (int tile = 0; tile < active; tile++)
+                entries += (int)words[nativeBase + tile * 3 + 2];
+            if (enhancedEntryMasks.Length < entries)
+                enhancedEntryMasks = new ulong[Math.Max(entries, enhancedEntryMasks.Length * 2)];
             int compactTiles = 0;
             long compactEntries = 0;
             long replayEntries = 0;
+            int entry = 0;
             for (int tile = 0; tile < active; tile++)
             {
                 int descriptor = nativeBase + tile * 3;
@@ -1368,13 +1396,17 @@ namespace PX86.N64Emulator.HWController
                 int first = (int)words[descriptor + 1];
                 int count = (int)words[descriptor + 2];
                 replayEntries += (long)count * subtiles;
+                int countBase = tile * subtiles;
                 for (int i = 0; i < count; i++)
                 {
                     ref DPC.DrawOperation op = ref dpc.Operations[(int)words[first + i]];
-                    for (int sy = 0; sy < scale; sy++)
-                        for (int sx = 0; sx < scale; sx++)
-                            if (EnhancedSubtileHits(ref op, x, y, (uint)sx, (uint)sy, (uint)scale))
-                                enhancedBinCounts[tile * subtiles + sy * scale + sx]++;
+                    ulong mask = EnhancedSubtileMask(ref op, x, y, (uint)scale);
+                    enhancedEntryMasks[entry++] = mask;
+                    while (mask != 0)
+                    {
+                        enhancedBinCounts[countBase + BitOperations.TrailingZeroCount(mask)]++;
+                        mask &= mask - 1;
+                    }
                 }
             }
             for (int i = 0; i < countLength; i++)
@@ -1394,35 +1426,28 @@ namespace PX86.N64Emulator.HWController
             int baseWord = used;
             int cursor = used + compactTiles * 3;
             int packed = 0;
+            entry = 0;
             for (int tile = 0; tile < active; tile++)
             {
                 int descriptor = nativeBase + tile * 3;
                 uint nativeTile = words[descriptor];
-                uint x = segment.TileStartX + nativeTile % segment.BinStride;
-                uint y = segment.TileStartY + nativeTile / segment.BinStride;
                 int first = (int)words[descriptor + 1];
                 int count = (int)words[descriptor + 2];
-                for (int sy = 0; sy < scale; sy++)
+                for (int sub = 0; sub < subtiles; sub++)
                 {
-                    for (int sx = 0; sx < scale; sx++)
-                    {
-                        int sub = sy * scale + sx;
-                        int hits = enhancedBinCounts[tile * subtiles + sub];
-                        if (hits == 0)
-                            continue;
-                        int meta = baseWord + packed++ * 3;
-                        words[meta] = nativeTile * (uint)subtiles + (uint)sub;
-                        words[meta + 1] = (uint)cursor;
-                        words[meta + 2] = (uint)hits;
-                        for (int i = 0; i < count; i++)
-                        {
-                            uint index = words[first + i];
-                            ref DPC.DrawOperation op = ref dpc.Operations[(int)index];
-                            if (EnhancedSubtileHits(ref op, x, y, (uint)sx, (uint)sy, (uint)scale))
-                                words[cursor++] = index;
-                        }
-                    }
+                    int hits = enhancedBinCounts[tile * subtiles + sub];
+                    if (hits == 0)
+                        continue;
+                    int meta = baseWord + packed++ * 3;
+                    words[meta] = nativeTile * (uint)subtiles + (uint)sub;
+                    words[meta + 1] = (uint)cursor;
+                    words[meta + 2] = (uint)hits;
+                    ulong bit = 1ul << sub;
+                    for (int i = 0; i < count; i++)
+                        if ((enhancedEntryMasks[entry + i] & bit) != 0)
+                            words[cursor++] = words[first + i];
                 }
+                entry += count;
             }
             segment.EnhancedBinBase = (uint)baseWord;
             segment.EnhancedBinTiles = (uint)compactTiles;

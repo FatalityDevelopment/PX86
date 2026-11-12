@@ -517,8 +517,9 @@ namespace PX86.PS2Emulator.EE
                 x.MovdquLoad(11, X64Reg.RDX, 48);
                 x.MovdquLoad(6, X64Reg.RDX, 64);
                 x.PxorXmm(15, 15);
-                x.MovdquReg(10, 15);
-                x.Pcmpeqd(10, 10);
+                // XMM10 = XMM14 | XMM13 = 0xFF7FFFFF, the clamp's PMINUD bound (negative max).
+                x.MovdquReg(10, 14);
+                x.PorXmm(10, 13);
                 x.MovReg32Imm32(X64Reg.RAX, 0x3F800000);
                 x.MovdXmmFromReg32(9, X64Reg.RAX);
                 x.Pshufd(9, 9, 0x00);

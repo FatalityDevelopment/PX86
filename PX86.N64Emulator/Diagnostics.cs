@@ -115,7 +115,9 @@ namespace PX86.N64Emulator
         {
             cpu = vr4300;
             bus = machine;
-            if (watchdog != null)
+            // Opt-in (PX86_N64_HANGLOG=1): a passive observer that only prints where the
+            // loop is stuck; no extra thread runs during normal play.
+            if (watchdog != null || Environment.GetEnvironmentVariable("PX86_N64_HANGLOG") != "1")
                 return;
             running = true;
             watchdog = new Thread(Watch) { IsBackground = true, Name = "N64 hang locator", Priority = ThreadPriority.BelowNormal };

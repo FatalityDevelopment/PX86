@@ -22,6 +22,14 @@ namespace PX86.PS2Emulator.EE
 
             public int Count => _count;
 
+            // Drop the bytes from count on (only code nothing has referenced yet).
+            public void TruncateTo(int count)
+            {
+                if ((uint)count > (uint)_count)
+                    throw new InvalidOperationException("EE JIT truncation past the end.");
+                _count = count;
+            }
+
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public ReadOnlySpan<byte> AsSpan() => new ReadOnlySpan<byte>(_buffer, 0, _count);
 
@@ -131,9 +139,14 @@ namespace PX86.PS2Emulator.EE
         }
 
         public readonly NativeCodeBuffer Code = new NativeCodeBuffer(4 * 1024 * 1024);
+        // Where the last chain COUNT retirement (ADD R15D, imm) starts and ends, and its
+        // cycles: a delay slot emitted straight after its branch's retirement folds it in.
+        public int LastRetireStart = -1, LastRetireEnd = -1, LastRetireCycles;
         public readonly IntPatchBuffer OverflowPatches = new IntPatchBuffer(16);
         // Guest instruction index of each OverflowPatches entry, same order.
         public readonly IntPatchBuffer OverflowIndices = new IntPatchBuffer(16);
+        // COUNT cycles still pending (batched, not yet added) at each overflow site.
+        public readonly IntPatchBuffer OverflowPending = new IntPatchBuffer(16);
         public readonly IntPatchBuffer EpiloguePatches = new IntPatchBuffer(16);
         public readonly IntPatchBuffer NegativeReturnPatches = new IntPatchBuffer(8);
         public readonly IntPatchBuffer NativeInvalidationCallPatches = new IntPatchBuffer(8);
@@ -239,7 +252,10 @@ namespace PX86.PS2Emulator.EE
         public void Reset()
         {
             Code.Clear();
+            LastRetireStart = LastRetireEnd = -1;
+            LastRetireCycles = 0;
             OverflowPatches.Clear();
+            OverflowPending.Clear();
             OverflowIndices.Clear();
             EpiloguePatches.Clear();
             NegativeReturnPatches.Clear();
@@ -1129,13 +1145,14 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public int JoRel32Placeholder(int instructionIndex)
+        public int JoRel32Placeholder(int instructionIndex, int pendingCount = 0)
         {
             U8(0x0F);
             U8(0x80);
             int p = ReserveI32();
             OverflowPatches.Add(p);
             OverflowIndices.Add(instructionIndex);
+            OverflowPending.Add(pendingCount);
             return p;
         }
 
