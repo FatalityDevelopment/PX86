@@ -131,8 +131,6 @@ namespace PX86.PS2Emulator.HWController
                                         linkedVu1.runState->Count = eeCount;
                                 }
                                 finishedHere = !linkedVu1.Running;
-                                Diagnostics.VuCatchUps[queueProcessing ? 0 : 1]++; // DIAG
-                                if (finishedHere) Diagnostics.VuCatchUpsFinished[queueProcessing ? 0 : 1]++; // DIAG
                             }
                         }
                     }

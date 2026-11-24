@@ -15,7 +15,7 @@ namespace PX86.PS2Emulator.HWController
     // emitter resolves every offset from this struct, so a field moving cannot
     // silently desynchronize the native side.
     [System.Runtime.InteropServices.StructLayout(
-        System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x260)]
+        System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x280)]
     internal unsafe struct GifRuntimeState
     {
         // ---- registers ----
@@ -106,6 +106,15 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x170)] public GifPathNative Path1;
         [System.Runtime.InteropServices.FieldOffset(0x1C0)] public GifPathNative Path2;
         [System.Runtime.InteropServices.FieldOffset(0x210)] public GifPathNative Path3;
+        // Staged PATH2 (Path2Staged) and the drain tail it shares with the ring drain, here
+        // so the emitted PATH2 publish reads and writes them too.
+        [System.Runtime.InteropServices.FieldOffset(0x260)] public int Path2StagedPending;
+        [System.Runtime.InteropServices.FieldOffset(0x264)] public int Path2TransferEndPending;
+        [System.Runtime.InteropServices.FieldOffset(0x268)] public int Path3DrainWake;
+        [System.Runtime.InteropServices.FieldOffset(0x270)] public long RetiredTotal;
+        // The emitted publish's commit leaves the register window (and the Committed* copies)
+        // behind and sets this; FlushMirror brings them up to date where they are read.
+        [System.Runtime.InteropServices.FieldOffset(0x278)] public int MirrorDirty;
     }
 
     // One GIF path's tag/register-slot state. ExpectingTag and Eop of PATH3 live in
@@ -178,6 +187,32 @@ namespace PX86.PS2Emulator.HWController
         {
             return instance?.ReadRegister(offset) ?? 0u;
         }
+
+        // The register window's GIF slots, for a reader of the window itself (a quadword
+        // load, the direct-storage load forms, a savestate): the emitted publish commits
+        // STAT into the run state only. Register reads build from the run state already.
+        internal static void FlushMirror()
+        {
+            Gif g = instance;
+            if (g == null || g.runState->MirrorDirty == 0)
+                return;
+            g.runState->MirrorDirty = 0;
+            RAM.HW_REGS[STAT >> 2] = g.committedStat = g.stat;
+            RAM.HW_REGS[CTRL >> 2] = g.committedCtrl = g.ctrl;
+            RAM.HW_REGS[MODE >> 2] = g.committedMode = g.mode;
+            for (int i = 0; i < 4; i++)
+                RAM.HW_REGS[(TAG0 + ((uint)i << 4)) >> 2] = g.committedTag[i] = g.tag[i];
+            RAM.HW_REGS[CNT >> 2] = g.committedCnt = g.cnt;
+            RAM.HW_REGS[P3CNT >> 2] = g.committedP3cnt = g.p3cnt;
+            RAM.HW_REGS[P3TAG >> 2] = g.committedP3tag = g.p3tag;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static void FlushMirrorAt(uint hwOffset)
+        {
+            if ((hwOffset & 0xFFFFu) - 0x3000u < 0x100u)
+                FlushMirror();
+        }
         public static void Write8(uint offset, byte value)
         {
             instance?.WriteRegister8(offset, value);
@@ -223,6 +258,7 @@ namespace PX86.PS2Emulator.HWController
             gifEnqueueSeq = 0;
             runState->EnqueueSeq = 0;
             retiredTotal = 0;
+            path2StagedPending = 0;
             presentMark = -1;
             inlineDrainInProgress = false;
             signalSchedulerYieldPending = false;
@@ -657,6 +693,11 @@ namespace PX86.PS2Emulator.HWController
                 return qwordPairs;
             }
 
+            fixed (uint* w = &words[wordOffset])
+            {
+                if (Path2Staged((ulong*)w, qwordPairs, directHl))
+                    return qwordPairs;
+            }
             int accepted = path2Queue.EnqueueBulkFromWords(words, wordOffset, qwordPairs, ref gifEnqueueSeq, directHl ? (byte)1 : (byte)0);
             if (accepted != 0)
                 FinishPath2BulkEnqueue();

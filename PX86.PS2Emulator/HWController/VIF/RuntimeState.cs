@@ -146,6 +146,9 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x1C0)] public uint LastCommitOfst;
         [System.Runtime.InteropServices.FieldOffset(0x1C4)] public uint LastCommitTops;
         [System.Runtime.InteropServices.FieldOffset(0x1C8)] public uint LastCommitTop;
+        // Set by every commit request: STAT and the RAM.HW_REGS mirror are brought up to
+        // date only where something reads them (FlushCommit), not on every parser tick.
+        [System.Runtime.InteropServices.FieldOffset(0x1CC)] public int CommitDirty;
         [System.Runtime.InteropServices.FieldOffset(0x1D0)] public fixed uint LastCommitRow[4];
         [System.Runtime.InteropServices.FieldOffset(0x1E0)] public fixed uint LastCommitCol[4];
 
@@ -204,6 +207,10 @@ namespace PX86.PS2Emulator.HWController
         //   +16 replace ROW or COL for the lanes that take one, zero elsewhere
         //   +32 enable  lanes that are written at all; code 3 leaves VU memory alone
         [System.Runtime.InteropServices.FieldOffset(0x12000)] public fixed uint MaskBlend[4 * 12];
+        // The native parser's masked UNPACK: per mask row (cycle 0, 1, 2, 3-and-on), the
+        // lanes that keep their value, the constant lanes (ROW / COL) and the lanes written,
+        // 16 bytes each. Built per command; separate from the managed path's cached tables.
+        [System.Runtime.InteropServices.FieldOffset(0x12100)] public fixed uint NativeMaskRows[4 * 12];
 
         // One descriptor pointer per write cycle, so the kernel indexes by cycle
         // rather than recomputing min(cycle, 3) and a multiply every vector. WL can be

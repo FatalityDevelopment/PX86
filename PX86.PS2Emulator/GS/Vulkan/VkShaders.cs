@@ -106,7 +106,11 @@ uint PackGs16(uvec4 c)
 // Second blend source (dual-source blending): the destination coefficient.
 vec4 gsBlendSrc1 = vec4(0.0);
 
-vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 pix)
+// ditherPix: the image pixel (gl_FragCoord), not its GS pixel. The DIMX matrix tiles
+// the picture in its own pixels: above scale 1 a GS pixel spans one or two image pixels
+// at a fractional scale, and a matrix indexed by GS pixel became an irregular beat grid
+// over every dithered 16-bit frame (grain worse than native). At scale 1 both are equal.
+vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 ditherPix)
 {
     ivec3 rgb = ivec3(floor(c.rgb * 255.0 + vec3(0.0001)));
     int alpha = clamp(int(floor(c.a * 128.0 + 0.0001)), 0, 255);
@@ -151,7 +155,7 @@ vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 pix)
     bool frame16 = (u_blend2.w & 0xFu) == 0x02u || (u_blend2.w & 0xFu) == 0x0Au;
     if (frame16 && (u_blend2.y & 0x40u) != 0u)
     {
-        uint idx = uint(pix.y & 3) * 4u + uint(pix.x & 3);
+        uint idx = uint(ditherPix.y & 3) * 4u + uint(ditherPix.x & 3);
         uint raw = idx < 8u ? (u_dimx.x >> (idx * 4u)) : (u_dimx.y >> ((idx - 8u) * 4u));
         int dm = int(raw & 7u);
         rgb += ivec3(dm >= 4 ? dm - 8 : dm);
@@ -874,7 +878,7 @@ void main()
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
 
-    o_color = FinishGsPixel(c, vec4(0.0), GS_PIXEL_OF(gl_FragCoord.xy));
+    o_color = FinishGsPixel(c, vec4(0.0), ivec2(gl_FragCoord.xy));
 #ifdef GS_DUAL_SOURCE
     o_color1 = gsBlendSrc1;
 #endif
@@ -1561,7 +1565,7 @@ void main()
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
 
-    o_color = FinishGsPixel(c, dst, GS_PIXEL_OF(gl_FragCoord.xy));
+    o_color = FinishGsPixel(c, dst, ivec2(gl_FragCoord.xy));
 #ifdef GS_DUAL_SOURCE
     o_color1 = gsBlendSrc1;
 #endif

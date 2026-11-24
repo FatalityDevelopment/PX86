@@ -1,0 +1,270 @@
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using Assembly = PX86.Gekko;
+
+namespace PX86.GCEmulator.Gekko
+{
+    public sealed partial class X64Emitter
+    {
+        private void EmitFloatingFault(int fault, uint pc, int retiredBefore, bool program = false) =>
+            EmitFault(fault, program ? 0x00080000u : 0, pc, retiredBefore);
+
+        // Most STFS values have a normal exponent and need only the direct
+        // bit-field conversion. The emulator's less common small-exponent
+        // (subnormal / underflow / signed zero) paths are preserved verbatim
+        // in one native cold section shared by every STFS within the block.
+        // This is not a host callback and uses the same source FPR bits.
+        private readonly List<int> storeSingleColdEdges = new();
+        private void EmitStoreSingleBits(int source)
+        {
+            Bytes(0x48, 0x8b, 0x81); Dword(128 + source * 16); // mov rax,[FPR]
+            Bytes(0x4c, 0x8d, 0x0c, 0x00);              // lea r9,[rax+rax]: drop the sign
+            Bytes(0x49, 0xc1, 0xe9, 53);                // shr r9,53: exponent
+            Bytes(0x41, 0x81, 0xf9); Dword(896);       // cmp r9d,896
+            int cold = Near(0x86);                    // jbe: possible denormal/zero
+
+            // Normal exponent: sign and exponent MSB, then the next 30 bits.
+            Bytes(0x49, 0x89, 0xc2);                   // mov r10,rax
+            Bytes(0x49, 0xc1, 0xea, 29);               // shr r10,29
+            Bytes(0x41, 0x81, 0xe2); Dword(0x3fffffff); // and r10d,0x3fffffff
+            Bytes(0x48, 0xc1, 0xe8, 32);               // shr rax,32
+            Bytes(0x25); Dword(unchecked((int)0xc0000000)); // and eax,0xc0000000
+            Bytes(0x44, 0x09, 0xd0);                   // or eax,r10d
+            int done = length;
+
+            // The rare path keeps RAX (FPR word) and R9D (exponent); the
+            // shared handler returns through ColdContinuation with EAX.
+            DeferStub(cold, () =>
+            {
+                Bytes(0x4c, 0x8d, 0x15); int resume = length; Dword(0); Patch(resume, done);
+                Bytes(0x4c, 0x89, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
+                JumpToHandler(HandlerStoreSingle);
+            });
+        }
+
+        public void FinishColdStoreSingleCode() { }
+        private void EmitStoreSingleHandler()
+        {
+
+            // Original non-normal conversion. If the absolute input is zero,
+            // use the original common formula to preserve signed zero.
+            Bytes(0x49, 0x89, 0xc2);                   // mov r10,rax
+            Bytes(0x49, 0xd1, 0xe2);                   // shl r10,1
+            Bytes(0x4d, 0x85, 0xd2);                   // test r10,r10
+            int zero = Near(0x84);
+            Bytes(0x41, 0x81, 0xf9); Dword(874);
+            int tiny = Near(0x82);
+            Bytes(0x49, 0x89, 0xc2);
+            Bytes(0x49, 0xc1, 0xe2, 12);
+            Bytes(0x49, 0xc1, 0xea, 33);
+            Bytes(0x41, 0x81, 0xca); Dword(unchecked((int)0x80000000));
+            Bytes(0xb9); Dword(905);
+            Bytes(0x44, 0x29, 0xc9);
+            Bytes(0x41, 0xd3, 0xea);
+            Bytes(0x49, 0x89, 0xc3);
+            Bytes(0x49, 0xc1, 0xeb, 32);
+            Bytes(0x41, 0x81, 0xe3); Dword(unchecked((int)0x80000000));
+            Bytes(0x45, 0x09, 0xda);
+            Bytes(0x44, 0x89, 0xd0);
+            int converted = LongJump();
+            Patch(tiny, length);
+            Bytes(0x49, 0x89, 0xc2);
+            Bytes(0x49, 0xc1, 0xea, 32);
+            Bytes(0x41, 0x81, 0xe2); Dword(unchecked((int)0x80000000));
+            Bytes(0x44, 0x89, 0xd0);
+            int tinyDone = LongJump();
+            Patch(zero, length);
+            Bytes(0x49, 0x89, 0xc2);
+            Bytes(0x49, 0xc1, 0xea, 32);
+            Bytes(0x41, 0x81, 0xe2); Dword(unchecked((int)0xc0000000));
+            Bytes(0x49, 0x89, 0xc3);
+            Bytes(0x49, 0xc1, 0xeb, 29);
+            Bytes(0x41, 0x81, 0xe3); Dword(0x3fffffff);
+            Bytes(0x45, 0x09, 0xda);
+            Bytes(0x44, 0x89, 0xd0);
+            Patch(converted, length); Patch(tinyDone, length);
+            RestoreRegisterBank(); // the underflow path uses ECX as a shift count
+            Bytes(0x4c, 0x8b, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
+            Bytes(0x41, 0xff, 0xe2);                  // jmp r10: resume same STFS
+        }
+
+        // NaN/infinity payload expansion is uncommon for LFS. The normal
+        // IEEE conversion remains inline and unchanged; only this existing
+        // exceptional path is shared within a compiled block. The original
+        // EA in R8D survives for update-form loads, R9D supplies the target
+        // FPR byte offset, and R10 is the direct native continuation.
+        private readonly List<int> loadSingleColdEdges = new();
+        public void FinishColdLoadSingleCode() { }
+        // PSE: ps1 = ps0 as well (the inline HID2.PSE copy of the fast path).
+        private void EmitLoadSingleHandler(bool pse)
+        {
+            Bytes(0x41, 0x89, 0xc3);       // mov r11d,eax: original single bits
+            Bytes(0x41, 0x81, 0xe3); Dword(unchecked((int)0x80000000));
+            Bytes(0x49, 0xc1, 0xe3, 32);  // shl r11,32: sign bit
+            Bytes(0x89, 0xc2);           // mov edx,eax
+            Bytes(0x81, 0xe2); Dword(0x7fffff);
+            Bytes(0x48, 0xc1, 0xe2, 29); // shl rdx,29: mantissa
+            Bytes(0x49, 0x09, 0xd3);     // or r11,rdx
+            Bytes(0x48, 0xb8); Qword(unchecked((long)0x7ff0000000000000UL));
+            Bytes(0x49, 0x09, 0xc3);     // or r11,rax: double exponent
+            Bytes(0x4e, 0x89, 0x1c, 0x09); // mov [rcx+r9],r11
+            if (pse) { Bytes(0x4e, 0x89, 0x5c, 0x09, 0x08); } // mov [rcx+r9+8],r11
+            Bytes(0x41, 0xff, 0xe2);     // jmp r10: native LFS continuation
+        }
+
+        private bool EmitFloatingMemory(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
+        {
+            bool store, update, indexed;
+            int bits;
+            switch (op.Index)
+            {
+                case Assembly.OpIndexes.ASM_LFS: bits = 32; store = update = indexed = false; break;
+                case Assembly.OpIndexes.ASM_LFSU: bits = 32; store = false; update = true; indexed = false; break;
+                case Assembly.OpIndexes.ASM_LFSX: bits = 32; store = update = false; indexed = true; break;
+                case Assembly.OpIndexes.ASM_LFSUX: bits = 32; store = false; update = indexed = true; break;
+                case Assembly.OpIndexes.ASM_LFD: bits = 64; store = update = indexed = false; break;
+                case Assembly.OpIndexes.ASM_LFDU: bits = 64; store = false; update = true; indexed = false; break;
+                case Assembly.OpIndexes.ASM_LFDX: bits = 64; store = update = false; indexed = true; break;
+                case Assembly.OpIndexes.ASM_LFDUX: bits = 64; store = false; update = indexed = true; break;
+                case Assembly.OpIndexes.ASM_STFS: bits = 32; store = true; update = indexed = false; break;
+                case Assembly.OpIndexes.ASM_STFSU: bits = 32; store = update = true; indexed = false; break;
+                case Assembly.OpIndexes.ASM_STFSX: bits = 32; store = true; update = false; indexed = true; break;
+                case Assembly.OpIndexes.ASM_STFSUX: bits = 32; store = update = indexed = true; break;
+                case Assembly.OpIndexes.ASM_STFD: bits = 64; store = true; update = indexed = false; break;
+                case Assembly.OpIndexes.ASM_STFDU: bits = 64; store = update = true; indexed = false; break;
+                case Assembly.OpIndexes.ASM_STFDX: bits = 64; store = true; update = false; indexed = true; break;
+                case Assembly.OpIndexes.ASM_STFDUX: bits = 64; store = update = indexed = true; break;
+                case Assembly.OpIndexes.ASM_STFIWX: bits = -32; store = true; update = false; indexed = true; break;
+                default: return false;
+            }
+
+            // Preserve FPU-unavailable fault priority over invalid update forms.
+            EmitFpUnitEnabled(pc, retiredBefore);
+            if (update && op.Ra == 0)
+            {
+                EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
+                return true;
+            }
+            if (!store && bits == 32) EmitPseGuard(pc, retiredBefore);
+            // STFS: EAX = architected single conversion of FRS (no MXCSR).
+            if (store && bits == 32) EmitStoreSingleBits(op.Rd);
+            bool knownAddress = (op.Ra == 0 || (constantGprs & (1u << op.Ra)) != 0) &&
+                (!indexed || (constantGprs & (1u << op.Rb)) != 0);
+            uint address = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) +
+                (indexed ? constantValues[op.Rb] : (uint)op.Displacement));
+            EmitEffectiveAddress(op.Ra, op.Rb, op.Displacement, indexed);
+            if (update) Bytes(0x41, 0x89, 0xd0); // r8d = original EA
+            int unaligned = -1;
+            if (!knownAddress || (address & 3) != 0)
+            {
+                Bytes(0xf6, 0xc2, 3);            // test dl,3: word alignment
+                unaligned = Near(0x85);
+            }
+            int crossesPage = -1;
+            if (bits == 64 && (!knownAddress || (address & (store ? 31u : 4095u)) == (store ? 28u : 4092u)))
+            {
+                // A double crossing a page (or, for a store, a reservation
+                // line) takes the bus' second-page/line semantics.
+                Bytes(0x89, 0xd0);
+                if (store) { Bytes(0x83, 0xe0, 31); Bytes(0x83, 0xf8, 28); }
+                else { Bytes(0x25); Dword(0xfff); Bytes(0x3d); Dword(0xffc); }
+                crossesPage = Near(0x84);
+            }
+            byte mapSib = store ? (byte)0x0e : (byte)0x0d;
+            int constantMap = knownAddress ? (int)(address >> 12) * 32 : -1;
+            if (knownAddress)
+            {
+                Bytes(0x4d, 0x8b, store ? (byte)0x96 : (byte)0x95); Dword(constantMap + 12);
+                Bytes(0x45, 0x39, store ? (byte)0xbe : (byte)0xbd); Dword(constantMap + 24);
+            }
+            else
+            {
+                Bytes(0x41, 0x89, 0xd1);
+                Bytes(0x41, 0xc1, 0xe9, 12);
+                Bytes(0x49, 0xc1, 0xe1, 5);
+                Bytes(0x4f, 0x8b, 0x54, mapSib, 0x0c);
+                Bytes(0x47, 0x39, 0x7c, mapSib, 24);
+            }
+            // Exact map tag is still checked on every access, including
+            // compiled code, reservation, device and translation changes.
+            int tagMiss = Near(0x85);
+            if (knownAddress)
+            {
+                Bytes(0x41, 0x2b, store ? (byte)0x96 : (byte)0x95); Dword(constantMap);
+            }
+            else Bytes(0x43, 0x2b, 0x54, mapSib, 0x00);
+            int fpr = 128 + op.Rd * 16;
+            int done;
+            if (!store)
+            {
+                if (bits == 64)
+                {
+                    Bytes(0x49, 0x8b, 0x04, 0x12); // mov rax,[r10+rdx]
+                    Bytes(0x48, 0xc1, 0xc0, 32);   // rol rax,32 (PowerPC word order)
+                    Bytes(0x48, 0x89, 0x81); Dword(fpr);
+                }
+                else
+                {
+                    Bytes(0x41, 0x8b, 0x04, 0x12); // mov eax,[r10+rdx]
+                    Bytes(0x41, 0x89, 0xc3);       // mov r11d,eax
+                    Bytes(0x41, 0x81, 0xe3); Dword(0x7f800000);
+                    // Inside an FP run the guest MXCSR may hold DAZ: a zero
+                    // exponent leaves the inline conversion (zero converts
+                    // natively; a subnormal converts with the host MXCSR).
+                    int zeroExponent = fpRunActive ? Near(0x84) : -1;
+                    Bytes(0x41, 0x81, 0xfb); Dword(0x7f800000);
+                    int nanOrInfinity = Near(0x84);
+                    int convertAt = length;
+                    Bytes(0x66, 0x0f, 0x6e, 0xc0); // movd xmm0,eax
+                    Bytes(0xf3, 0x0f, 0x5a, 0xc0); // cvtss2sd xmm0,xmm0
+                    int storeAt = length;
+                    Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr);          // movq [ps0],xmm0
+                    bool pse = JITx86_Gekko.PseAssumed;
+                    if (pse) { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr + 8); } // ps1 = ps0 (HID2.PSE)
+                    int resumeAt = length;
+                    if (zeroExponent >= 0)
+                        DeferStub(zeroExponent, () =>
+                        {
+                            Bytes(0xa9); Dword(0x007fffff);     // test eax,mantissa
+                            int zero = Near(0x84); Patch(zero, convertAt);
+                            StmxcsrRbx(MxcsrScratchOffset);
+                            LdmxcsrRbx(HostMxcsrOffset);
+                            Bytes(0x66, 0x0f, 0x6e, 0xc0);
+                            Bytes(0xf3, 0x0f, 0x5a, 0xc0);
+                            LdmxcsrRbx(MxcsrScratchOffset);
+                            int back = LongJump(); Patch(back, storeAt);
+                        });
+                    DeferStub(nanOrInfinity, () =>
+                    {
+                        // Exact NaN/infinity expansion (shared per block).
+                        Bytes(0x41, 0xb9); Dword(fpr);   // r9d = target FPR offset
+                        Bytes(0x4c, 0x8d, 0x15); int lfsResume = length; Dword(0); Patch(lfsResume, resumeAt);
+                        JumpToHandler(pse ? HandlerLoadSinglePse : HandlerLoadSingle);
+                    });
+                }
+            }
+            else
+            {
+                if (bits == 64)
+                {
+                    Bytes(0x48, 0x8b, 0x81); Dword(fpr);
+                    Bytes(0x48, 0xc1, 0xc0, 32);
+                    Bytes(0x49, 0x89, 0x04, 0x12); // mov [r10+rdx],rax
+                }
+                else
+                {
+                    if (bits != 32) { Bytes(0x8b, 0x81); Dword(fpr); } // STFIWX: low word
+                    Bytes(0x41, 0x89, 0x04, 0x12);
+                }
+                EmitGxStamp();
+            }
+            if (update) StoreR8dAsRegister(op.Ra);
+            done = length;
+            // Bus/MMU: unaligned, unmapped, device or code page, protected
+            // (EDX = EA on every edge): the shared handler.
+            ulong metadata = SlowMetadata(pc, retiredBefore, bits, op.Rd, store, update, op.Ra);
+            deferredMemory.Add((unaligned, crossesPage, tagMiss, metadata, done, HandlerFloatingMemory));
+            return true;
+        }
+    }
+}

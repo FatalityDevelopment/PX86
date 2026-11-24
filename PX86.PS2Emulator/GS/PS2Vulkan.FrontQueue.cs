@@ -1,0 +1,306 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace PX86.PS2Emulator.GS
+{
+    // ==================================================================================
+    //  The GS front end on the GPU worker.
+    //
+    //  The GS is write-only to the EE apart from CSR / SIGLBLID (snapshots the emulation
+    //  thread owns) and local->host transfers. So the draw side of the front end -- GS
+    //  registers, PRIM, the vertex kernels, state application, batching, host->local
+    //  IMAGE -- runs behind an ordered queue on the existing Vulkan worker thread: the
+    //  emulation thread copies what it hands over into the queue and goes on.
+    //
+    //  The queue is the order. The worker runs one record, then a job, then the next
+    //  record: the jobs a record produces land behind those already queued, which is an
+    //  order the old two-thread pipeline (front end on the emulation thread, jobs on the
+    //  worker, any lag between them) could also take.
+    //
+    //  Everything the emulation thread still does to front state -- what the EE can see
+    //  (SIGNAL/FINISH/LABEL, TRXDIR and local->host transfers, privileged registers),
+    //  presentation, reset, savestates -- first drains the queue (SyncFront) and then
+    //  runs inline exactly as before, while the worker leaves the front state alone.
+    //  Queue positions are published with release/acquire: whichever thread runs the
+    //  front end next sees everything the last one did.
+    // ==================================================================================
+    internal unsafe partial class PS2Vulkan
+    {
+        internal const int FrontQueueBytes = 16 << 20;          // a power of two
+
+        // One queue for the process (the emitted GIF publish addresses it): the records, the
+        // positions ([0] tail, [8] head), and the worker's wake cells (see VkHardwareRenderer).
+        // Allocated once, with the class.
+        internal static readonly byte* FrontQueueData = (byte*)NativeMemory.AlignedAlloc(FrontQueueBytes, 64);
+        internal static readonly long* FrontQueuePositions = (long*)NativeMemory.AlignedAlloc(128, 64);
+        internal static readonly long* FrontWakeCells = (long*)NativeMemory.AlignedAlloc(64, 64);
+        // Read by the emitted publish: nonzero while the worker consumes the queue.
+        internal static readonly int* FrontQueueLive = (int*)NativeMemory.AlignedAlloc(64, 64);
+        // A GIFtag's GS side not queued yet: bit 0 BeginGifTag, bit 1 PRE PRIM, bits 8-18 the
+        // PRIM value; 0 none. The emitted publish sets it at the tag and carries it in the
+        // header of the run that follows (FrontRecordHeader.D); anything else queued first
+        // queues it as its own records before itself (FlushPendingTag).
+        internal static readonly long* FrontPendingTag = (long*)NativeMemory.AlignedAlloc(64, 64);
+
+        private enum FrontRecord : int
+        {
+            Pad = 0,
+            Packed,          // A qwords, B regCount, C startRegIndex; regs[16] then the payload
+            Ad,              // A qwords
+            Reglist,         // A pairs
+            Image,           // A qwords
+            ImageQword,      // C lo, D hi
+            BeginTag,
+            Register,        // A reg, C value
+            Register128,     // A reg, C lo, D hi
+            FlushImageRows,
+            FlushPending,
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FrontRecordHeader
+        {
+            public FrontRecord Kind;
+            public int Bytes;                // the whole record, 16-byte multiple
+            public int A, B;
+            public ulong C, D;
+        }
+
+        private byte* frontQueue;
+        // [0] tail and [1] the last head the producer read (both the emulation thread's),
+        // [8] head (the worker's), a cache line apart. The producer reads the worker's head
+        // only when the one it last read leaves no room.
+        private long* frontQueueIndex;
+        private bool frontQueueActive;
+        private long frontQueueReserveTail;
+
+        // Set on the worker while it runs a record: the renderer's "on the worker, inside a
+        // job" shortcuts do not apply to front-end work (it still enqueues behind the jobs
+        // ahead of it, and a wait for them runs them).
+        internal static bool InFrontRecord;
+
+        private void StartFrontQueue()
+        {
+            if (vkRenderer == null || frontQueueActive)
+                return;
+            frontQueue = FrontQueueData;
+            frontQueueIndex = FrontQueuePositions;
+            frontQueueIndex[0] = 0;
+            frontQueueIndex[1] = 0;
+            frontQueueIndex[8] = 0;
+            *FrontPendingTag = 0;
+            vkRenderer.FrontRunOne = FrontRunOne;
+            vkRenderer.FrontPending = FrontPending;
+            frontQueueActive = true;
+            *FrontQueueLive = 1;
+        }
+
+        // On the emulation thread with the queue up: front-end work is queued, not run.
+        private bool QueueFront
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => frontQueueActive && !vkRenderer.IsGpuWorkerThread;
+        }
+
+        private bool FrontPending() =>
+            Volatile.Read(ref frontQueueIndex[8]) != Volatile.Read(ref frontQueueIndex[0]);
+
+        // The emulation thread, before it touches front state itself: every record queued
+        // so far has run (and the worker is not inside one).
+        internal void SyncFront()
+        {
+            if (!QueueFront)
+                return;
+            if (*FrontPendingTag != 0)
+                FlushPendingTag();
+            long tail = frontQueueIndex[0];
+            if (Volatile.Read(ref frontQueueIndex[8]) == tail)
+                return;
+            vkRenderer.WakeGpuWorker();
+            int spins = 0;
+            while (Volatile.Read(ref frontQueueIndex[8]) != tail)
+            {
+                if (++spins < 64)
+                    Thread.SpinWait(20);
+                else
+                {
+                    vkRenderer.WakeGpuWorker();
+                    Thread.Yield();
+                }
+            }
+        }
+
+        // Room for a record of payloadBytes; returns its payload (after the header) and
+        // the header. Waits while the worker frees room. FrontCommit publishes it.
+        private byte* FrontReserve(FrontRecord kind, int payloadBytes, out FrontRecordHeader* header)
+        {
+            if (*FrontPendingTag != 0)
+                FlushPendingTag();
+            int bytes = (sizeof(FrontRecordHeader) + payloadBytes + 15) & ~15;
+            long tail = frontQueueIndex[0];
+            int at = (int)(tail & (FrontQueueBytes - 1));
+            int pad = at + bytes > FrontQueueBytes ? FrontQueueBytes - at : 0;
+            long end = tail + pad + bytes;
+            if (end - frontQueueIndex[1] > FrontQueueBytes)
+            {
+                int spins = 0;
+                while (end - (frontQueueIndex[1] = Volatile.Read(ref frontQueueIndex[8])) > FrontQueueBytes)
+                {
+                    vkRenderer.WakeGpuWorker();
+                    if (++spins < 64)
+                        Thread.SpinWait(20);
+                    else
+                        Thread.Yield();
+                }
+            }
+            if (pad != 0)
+            {
+                FrontRecordHeader* p = (FrontRecordHeader*)(frontQueue + at);
+                p->Kind = FrontRecord.Pad;
+                p->Bytes = pad;
+                tail += pad;
+                at = 0;
+            }
+            header = (FrontRecordHeader*)(frontQueue + at);
+            header->Kind = kind;
+            header->Bytes = bytes;
+            header->D = 0;               // a run's carried tag: none unless the producer sets one
+            frontQueueReserveTail = tail + bytes;
+            return (byte*)(header + 1);
+        }
+
+        // The pending tag's GS side as its own records (BeginGifTag, then PRE PRIM).
+        private void FlushPendingTag()
+        {
+            long t = *FrontPendingTag;
+            *FrontPendingTag = 0;
+            if ((t & 1) != 0)
+                QueueSimple(FrontRecord.BeginTag);
+            if ((t & 2) != 0)
+                QueueSimple(FrontRecord.Register, 0, (ulong)((t >> 8) & 0x7FF));
+        }
+
+        // The worker: the tag a run record carries (FrontRecordHeader.D), before the run.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ApplyCarriedTag(ulong t)
+        {
+            if ((t & 1) != 0)
+                BeginGifTag();
+            if ((t & 2) != 0)
+                WriteGifRegister(GIF_PRIM, (t >> 8) & 0x7FF);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void FrontCommit()
+        {
+            Volatile.Write(ref frontQueueIndex[0], frontQueueReserveTail);
+            vkRenderer.WakeGpuWorker();
+        }
+
+        // The worker: run the oldest record. False when none waits.
+        private bool FrontRunOne()
+        {
+            long head = frontQueueIndex[8];
+            if (head == Volatile.Read(ref frontQueueIndex[0]))
+                return false;
+            FrontRecordHeader* h = (FrontRecordHeader*)(frontQueue + (head & (FrontQueueBytes - 1)));
+            byte* p = (byte*)(h + 1);
+            InFrontRecord = true;
+            try
+            {
+                switch (h->Kind)
+                {
+                    case FrontRecord.Pad:
+                        break;
+                    case FrontRecord.Packed:
+                        if (h->D != 0)
+                            ApplyCarriedTag(h->D);
+                        WritePackedRegisterQwords((ulong*)(p + 16), 0, h->A, p, h->B, (int)h->C);
+                        break;
+                    case FrontRecord.Ad:
+                        if (h->D != 0)
+                            ApplyCarriedTag(h->D);
+                        WriteGifAdQwords((ulong*)p, 0, h->A);
+                        break;
+                    case FrontRecord.Reglist:
+                        WriteGifReglistPairs((ulong*)p, h->A);
+                        break;
+                    case FrontRecord.Image:
+                        WriteGifImageQwords((ulong*)p, 0, h->A);
+                        break;
+                    case FrontRecord.ImageQword:
+                        WriteGifImageQword(h->C, h->D);
+                        break;
+                    case FrontRecord.BeginTag:
+                        BeginGifTag();
+                        break;
+                    case FrontRecord.Register:
+                        WriteGifRegister((uint)h->A, h->C);
+                        break;
+                    case FrontRecord.Register128:
+                        WritePackedRegister128((uint)h->A, h->C, h->D);
+                        break;
+                    case FrontRecord.FlushImageRows:
+                        FlushVulkanImageTransferRowsForGifInterleave();
+                        break;
+                    case FrontRecord.FlushPending:
+                        VkFlushPendingPrims();
+                        break;
+                }
+            }
+            finally
+            {
+                InFrontRecord = false;
+            }
+            Volatile.Write(ref frontQueueIndex[8], head + h->Bytes);
+            return true;
+        }
+
+        // ---- what the EE can see, decided on the emulation thread ----
+        // SIGNAL / FINISH / LABEL raise or record CSR events and IRQs at their place in the
+        // stream; TRXDIR starts a transfer the EE may read back. A write of one of these runs
+        // inline after the queue drains.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool FrontRegisterIsGuestVisible(uint reg)
+        {
+            reg &= 0x7F;
+            return reg == 0x60 || reg == 0x61 || reg == 0x62 || reg == 0x53;
+        }
+
+        private static bool FrontAdPairsGuestVisible(ulong* words, int qwords)
+        {
+            for (int i = 0; i < qwords; i++)
+                if (FrontRegisterIsGuestVisible((uint)words[i * 2 + 1]))
+                    return true;
+            return false;
+        }
+
+        // ---- producers (the public entry points' queued forms) ----
+        private void QueuePacked(ulong* words, int qwordCount, byte* regs, int regCount, int startRegIndex)
+        {
+            byte* p = FrontReserve(FrontRecord.Packed, 16 + qwordCount * 16, out FrontRecordHeader* h);
+            h->A = qwordCount; h->B = regCount; h->C = (ulong)startRegIndex;
+            for (int i = 0; i < 16; i++)
+                p[i] = i < regCount ? regs[i] : (byte)0;
+            Buffer.MemoryCopy(words, p + 16, qwordCount * 16, qwordCount * 16);
+            FrontCommit();
+        }
+
+        private void QueueWords(FrontRecord kind, ulong* words, int qwords)
+        {
+            byte* p = FrontReserve(kind, qwords * 16, out FrontRecordHeader* h);
+            h->A = qwords;
+            Buffer.MemoryCopy(words, p, qwords * 16, qwords * 16);
+            FrontCommit();
+        }
+
+        private void QueueSimple(FrontRecord kind, int a = 0, ulong c = 0, ulong d = 0)
+        {
+            FrontReserve(kind, 0, out FrontRecordHeader* h);
+            h->A = a; h->C = c; h->D = d;
+            FrontCommit();
+        }
+    }
+}

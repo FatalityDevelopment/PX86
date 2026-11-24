@@ -70,6 +70,7 @@ namespace PX86.Menus.ConsoleSettings
         vu1_execution = Recompiler
         vu1_recompiler = smartV2
         vu1_chain_from_ee = 0
+        vu_fast_math = 0
         iop_execution = Recompiler
         spu2_execution = Native
         vif_execution = Native
@@ -213,6 +214,9 @@ namespace PX86.Menus.ConsoleSettings
             Choice("vu1_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);
             Choice("vu1_recompiler","Recompiler Mode","smartV2",["Cycle Dependant", "smartV2"],() => Is("vu1_execution","Recompiler"));
             Toggle("vu1_chain_from_ee","Chain From EE",enabled: () => !IsOn("vu1_threaded") && Is("vu1_execution","Recompiler"),hint: "Chaining disables VU metrics");
+            Toggle("vu_fast_math","Fast VU Math (inexact)",
+                enabled: () => Is("vu0_recompiler","smartV2") || Is("vu1_recompiler","smartV2"),
+                hint: "smartV2 VU0/VU1: skips the PS2 adder alignment and operand clamps. Faster; some games may misrender. Restart to apply fully");
 
             Heading("Input Output Processor (IOP)");
             Choice("iop_execution","Execution Mode","Recompiler",["Recompiler", "Interpreter"]);

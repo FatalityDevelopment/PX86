@@ -115,6 +115,22 @@ namespace PX86
             SignalHost();
         }
 
+        // A failed asynchronous save must release the pending slot, otherwise
+        // every subsequent save request is rejected without reaching the emulator.
+        public void SaveStateFailed()
+        {
+            lock (stateLock)
+            {
+                ThrowIfDisposed();
+                pendingSaveSlot = -1;
+                pendingSaveConsole = null;
+                pendingSavePath = null;
+                stateConsoleToLoad = stateConsole;
+                statePopupDirty = true;
+            }
+            SignalHost();
+        }
+
         // Called from the emulator thread only after the savestate was written successfully.
         public void SaveStateComplete()
         {

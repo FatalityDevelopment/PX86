@@ -53,7 +53,6 @@ namespace PX86.PS2Emulator.HWController.SIO2
                 RebuildDirectoryBackingMapFromVirtualFs();
                 Array.Clear(directoryDirtyPages);
                 dirty = false;
-                if (Diagnostics.MemoryCardDebugMode) Diagnostics.MemoryCardFsSnapshot(backingDirectoryPath, card, cardIndex); // DIAG
 
                 bool PlanExport(int cluster, string folder, int depth, uint? entryCount = null)
                 {

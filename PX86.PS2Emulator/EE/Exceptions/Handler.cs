@@ -10,8 +10,6 @@ namespace PX86.PS2Emulator.EE
 {
     public unsafe partial class EE
     {
-        private static int excTrapRemaining = 0; // DIAGNOSTIC: disabled
-        private static string irqTraceLast;      // DIAGNOSTIC: EE-IRQ dedupe state
         private static int irqTraceRepeats;
 
 

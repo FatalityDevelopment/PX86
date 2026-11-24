@@ -20,7 +20,6 @@ namespace PX86.PS2Emulator.VU.VU1
         // Compile-time diagnostics only. These never execute from a native VU hot path.
         // Generic program dumps contain the exact microcode words/disassembly and emitted
         // x64 image. Requested dumps contain the emitted exact-budget image plus metadata.
-        public static bool SmartProgramDumpEnabled = System.Environment.GetEnvironmentVariable("PX86_PS2_VUDUMP") == "1"; // DIAG
         // Compile-time diagnostic: record every taken branch edge in RuntimeState's
         // 64-entry ring. Off: it cost every taken branch an extra load/add/and/store pair.
         // In-image JR/JALR landing and dead MAC-flag elision, switchable so the offline
@@ -36,7 +35,6 @@ namespace PX86.PS2Emulator.VU.VU1
         public static bool SmartVectorInterlock = true;
         // smartV2: charge a straight line as one budget block (X86SmartV2Builder), or each
         // pair by itself. Off only to compare in tools.
-        public static bool SmartV2BudgetBlocks = System.Environment.GetEnvironmentVariable("PX86_PS2_VU1_BUDGETBLOCKS") == "1"; // DIAG A/B
         public static bool SmartMacElisionEnabled = true;
         // Register-direct peepholes (FTOI/SQ/VI0 integer forms); switchable for the diff tool.
         public static bool SmartPeepholeEnabled = true;
@@ -222,10 +220,6 @@ namespace PX86.PS2Emulator.VU.VU1
         // Compile-time flag reads: the latch slot the upper / lower half of the pair being
         // emitted stores its CLIP or MAC word to (-1 none), and the slot the pair's flag
         // read loads from (-1: scan the pipe at run time).
-        // smartV2 compile-time VI backup (X86SmartV2Builder): this pair only saves the old
-        // value; this branch reads the saved value (1) or the register (2) outright.
-        private static bool _smartV2BackupDirect;
-        private static int _smartV2BranchDirect;
         // smartV2: the MAC bits this pair's latch-only producer must build (0xFFFF = all).
         private static int _smartMacDemand = 0xFFFF;
         private static int _smartUpperLatch = -1;
@@ -244,6 +238,17 @@ namespace PX86.PS2Emulator.VU.VU1
         // runtime flag-ring publication completely.
         private static bool _smartStickyOnly;
         private static uint _smartClampedVf;
+        // Opt-in "Fast VU Math" (vu_fast_math): smartV2 arithmetic skips the exact FMAC adder
+        // alignment and the operand clamps. Inexact; off by default.
+        public static bool VuFastMath;
+
+        // smartV2: the same per lane, bit 4 * reg + lane (x = 0 .. w = 3).
+        private static UInt128 _smartClampedLanes;
+        // DEST bits (x = 8, y = 4, z = 2, w = 1) as lane bits (x = 1, y = 2, z = 4, w = 8).
+        internal static uint VuLaneBits(int dest) =>
+            (uint)(((dest >> 3) & 1) | (((dest >> 2) & 1) << 1) | (((dest >> 1) & 1) << 2) | ((dest & 1) << 3));
+        private static bool LanesInRange(int reg, uint lanes) =>
+            ((uint)(_smartClampedLanes >> (4 * reg)) & lanes) == lanes;
         // smartV2 only: the ACC lanes (U_DEST bit order, x = 8 ... w = 1) known at this
         // pair to hold an in-range value.
         private static int _smartAccLanes;
@@ -276,79 +281,6 @@ namespace PX86.PS2Emulator.VU.VU1
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static byte BlendMask(int mask) =>
             (byte)(((mask >> 3) & 1) | ((mask >> 1) & 2) | ((mask << 1) & 4) | ((mask << 3) & 8));
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static string SmartDumpBaseName(string type, VU1.SmartVU_CacheEntry* table, int startPair, int requested = -1)
-        {
-            int seq = System.Threading.Interlocked.Increment(ref SmartProgramDumpSequence);
-            string dir = System.IO.Path.Combine("dumps", "microVU1");
-            System.IO.Directory.CreateDirectory(dir);
-            string suffix = requested >= 0 ? $"_cy{requested}" : "";
-            return System.IO.Path.Combine(dir,
-                $"{seq:D6}_{type}_img{(ulong)table:X16}_pc{startPair * 8:X4}{suffix}");
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void DumpSmartGenericProgram(VU1.SmartVU_CacheEntry* table, int startPair,
-            VU1.VU_ICacheEntry[] decoded, bool[] inProgram, bool[] root, int[] staticTarget,
-            int[] genericEntry, ReadOnlySpan<byte> nativeCode, IntPtr nativeImage, int[] fastCode)
-        {
-            if (!SmartProgramDumpEnabled)
-                return;
-
-            string baseName = SmartDumpBaseName("program", table, startPair);
-            var sb = new System.Text.StringBuilder(32 * 1024);
-            sb.AppendLine($"smartVU1 generic program");
-            sb.AppendLine($"table=0x{(ulong)table:X16}");
-            sb.AppendLine($"nativeImage=0x{unchecked((ulong)nativeImage.ToInt64()):X16}");
-            sb.AppendLine($"startPC=0x{startPair * 8:X4}");
-            sb.AppendLine($"nativeBytes={nativeCode.Length}");
-            sb.AppendLine("R PC   UPPER.LOWER       nativeOff fastOff  flags target  UPPER | LOWER");
-
-            for (int i = 0; i < decoded.Length; i++)
-            {
-                if (!inProgram[i])
-                    continue;
-
-                ref VU1.VU_ICacheEntry d = ref decoded[i];
-                string upper = MicroUpperAsm.Disassemble(d.UpperRaw);
-                int li = MicroLowerAsm.Fetch(d.LowerRaw);
-                string lower = li >= 0 && li < L.Instr.Length ? L.Instr[li] : "?";
-                string flags = $"{(d.E_BIT ? 'E' : '-')}{(d.I_BIT ? 'I' : '-')}{(d.M_BIT ? 'M' : '-')}{(d.D_BIT ? 'D' : '-')}{(d.T_BIT ? 'T' : '-')}";
-                string target = staticTarget[i] >= 0 ? $"0x{staticTarget[i] * 8:X4}" : "----";
-                sb.Append(root[i] ? 'R' : ' ').Append(' ')
-                  .Append((i * 8).ToString("X4")).Append(' ')
-                  .Append(d.UpperRaw.ToString("X8")).Append('.').Append(d.LowerRaw.ToString("X8")).Append(' ')
-                  .Append(genericEntry[i].ToString("X8")).Append(' ')
-                  .Append(fastCode[i].ToString("X8")).Append(' ')
-                  .Append(flags).Append(' ').Append(target).Append("  ")
-                  .Append(upper).Append(" | ").Append(lower).AppendLine();
-            }
-
-            System.IO.File.WriteAllText(baseName + ".txt", sb.ToString());
-            System.IO.File.WriteAllBytes(baseName + ".x64.bin", nativeCode);
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void DumpSmartRequestedProgram(VU1.SmartVU_CacheEntry* table, int startPair,
-            int requested, int stateCount, ReadOnlySpan<byte> nativeCode, IntPtr nativeImage, IntPtr entry)
-        {
-            if (!SmartProgramDumpEnabled)
-                return;
-
-            string baseName = SmartDumpBaseName("requested", table, startPair, requested);
-            string text =
-                $"smartVU1 requested specialization\r\n" +
-                $"table=0x{(ulong)table:X16}\r\n" +
-                $"nativeImage=0x{unchecked((ulong)nativeImage.ToInt64()):X16}\r\n" +
-                $"entry=0x{unchecked((ulong)entry.ToInt64()):X16}\r\n" +
-                $"startPC=0x{startPair * 8:X4}\r\n" +
-                $"requested={requested}\r\n" +
-                $"states={stateCount}\r\n" +
-                $"nativeBytes={nativeCode.Length}\r\n";
-            System.IO.File.WriteAllText(baseName + ".txt", text);
-            System.IO.File.WriteAllBytes(baseName + ".x64.bin", nativeCode);
-        }
 
         // ====================================================================
         //  smartVU: one native image for everything reachable from a program
@@ -1646,10 +1578,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     if (!live)
                     {
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fOut2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, ((i + 1) & PairIndexMask) * 2);
                     EmitJumpToRoutine(x, SmartToDispatchSlot);
@@ -1658,10 +1587,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     // This pipe is not the one the next fast copy assumes: hand it to the
                     // run-time pipe and carry on in the next pair's live copy.
-                    x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                    x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                    x.MovReg64Imm64(RCX, fOut2[i]);
-                    x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                    EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     jumpPos.Add(x.JmpRel32Placeholder()); jumpPair.Add(2 * PairCount + i + 1); jumpKind.Add(0);
                 }
             }
@@ -1766,10 +1692,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (stallLivePatch[i] >= 0)
                     {
                         x.PatchRel32(stallLivePatch[i], x.Position);
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fIn1[i] << 32) | fIn0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fIn2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fIn0[i], fIn1[i], fIn2[i]);
                         x.PatchRel32(x.JmpRel32Placeholder(), codePos[2 * PairCount + i]);
                     }
 
@@ -1778,10 +1701,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (waitedPatch[i] >= 0)
                     {
                         x.PatchRel32(waitedPatch[i], x.Position);
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fMid1[i] << 32) | fMid0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fMid2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fMid0[i], fMid1[i], fMid2[i]);
                         EmitSmartAgeFmacByWaitInRax(x);
                         x.Sub64RegReg(R10, RAX);
                         x.PatchRel32(x.JmpRel32Placeholder(), livePostWait[i]);
@@ -1805,10 +1725,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (!live)
                     {
                         // The fast copy's static stall is already charged.
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fMid1[i] << 32) | fMid0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fMid2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fMid0[i], fMid1[i], fMid2[i]);
                     }
 
                     if (delayPair)
@@ -1895,10 +1812,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.PatchRel32(exitPatch[v], x.Position);
                 if (!live)
                 {
-                    x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                    x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                    x.MovReg64Imm64(RCX, fOut2[i]);
-                    x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                    EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                 }
                 if (saveBranch)
                 {
@@ -1945,10 +1859,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.PatchRel32(xgkickPatch[v], x.Position);
                     if (!live)
                     {
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fOut2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
@@ -1965,10 +1876,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.PatchRel32(interruptPatch[v], x.Position);
                     if (!live)
                     {
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fOut2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.State, p.T_BIT ? St.TBitPending : St.DBitPending, 1);
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
@@ -1984,10 +1892,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.PatchRel32(stopPatch[v], x.Position);
                     if (!live)
                     {
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fOut2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
@@ -2016,10 +1921,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         parkedWarnings++;
                         if (!live)
                         {
-                            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                            x.MovReg64Imm64(RCX, fOut2[i]);
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                            EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                         }
 
                         int t1 = target;
@@ -2200,10 +2102,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         int noKick = x.JzRel32Placeholder();
                         if (!live)
                         {
-                            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                            x.MovReg64Imm64(RCX, fOut2[i]);
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                            EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                         }
                         EmitLandingState();
                         x.MovReg64Imm64(RAX, 0);
@@ -2230,10 +2129,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.MovMem32Imm32(Reg.State, p.T_BIT ? St.TBitPending : St.DBitPending, 1);
                         if (!live)
                         {
-                            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                            x.MovReg64Imm64(RCX, fOut2[i]);
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                            EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                         }
                         EmitLandingState();
                         EmitSmartNow(x);
@@ -2247,10 +2143,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         int noStop = x.JzRel32Placeholder();
                         if (!live)
                         {
-                            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                            x.MovReg64Imm64(RCX, fOut2[i]);
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                            EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                         }
                         EmitLandingState();
                         EmitSmartNow(x);
@@ -2268,10 +2161,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     int hasBudget = x.JgRel32Placeholder();
                     if (!live)
                     {
-                        x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                        x.MovReg64Imm64(RCX, fOut2[i]);
-                        x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                        EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     EmitLandingState();
                     x.MovReg64Imm64(RAX, 0);
@@ -2297,10 +2187,7 @@ namespace PX86.PS2Emulator.VU.VU1
                                 tkCode = target;
                             else
                             {
-                                x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                                x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                                x.MovReg64Imm64(RCX, fOut2[i]);
-                                x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                                EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                                 tkCode = 2 * PairCount + target;
                             }
                         }
@@ -2312,10 +2199,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     {
                         if (!live)
                         {
-                            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)fOut1[i] << 32) | fOut0[i])));
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
-                            x.MovReg64Imm64(RCX, fOut2[i]);
-                            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+                            EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                         }
                         // A computed target this image publishes (a JR back to a link
                         // point, the common subroutine return): land on it directly, the
@@ -2476,7 +2360,6 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int k = 0; k < immPos.Count; k++)
                 *(long*)(image + immPos[k]) = (long)(image + immDest[k]);
 
-            DumpSmartGenericProgram(table, startPair, d, inProgram, root, staticTarget, genericEntry, x.Code.AsSpan(), image, codePos);
 
             // Publish last: the table is what the chain reads. Only the pairs this image
             // was compiled to be ENTERED at -- the roots, which assume nothing about the
@@ -3514,9 +3397,6 @@ namespace PX86.PS2Emulator.VU.VU1
             // Any diagnostic output must be written before that reuse, not after.
             int compiledNativeBytes = x.Position;
             int compiledStates = states.Count;
-            if (publish && seedRootPrefixes && SmartProgramDumpEnabled)
-                DumpSmartRequestedProgram(table, startPair, requested, compiledStates,
-                    x.Code.AsSpan(), image, entry);
 
             int rootPrefixPublished = 0;
             if (publish && seedRootPrefixes && rootPrefixSeedMax > 0)
@@ -3583,6 +3463,18 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
         }
 
+        // A compile-time pipe handed to the run-time one (stage 3 is empty). Two 8-byte
+        // stores: the fast copies' entry gates read it back as 8 + 4 bytes, each forwarded
+        // from one store, and most hand-overs are exits into such a gate.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void EmitStoreFmacPipe(X64Emitter x, uint stage0, uint stage1, uint stage2)
+        {
+            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)stage1 << 32) | stage0)));
+            x.MovMem64(Reg.Vu, Vu.FmacPipe, RCX);
+            x.MovReg64Imm64(RCX, stage2);
+            x.MovMem64(Reg.Vu, Vu.FmacPipe + 8, RCX);
+        }
+
         // SmartWaitQ/P returns the number of VU cycles it consumed in RAX.  Age the
         // FMAC pipe by the same count without destroying RAX (the caller still charges
         // that exact count to R10).  Four or more empty cycles fully drain the 4-stage pipe.
@@ -3598,15 +3490,18 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Cmp64Imm(RAX, 2);
             int two = x.JeRel32Placeholder();
 
+            // n empty cycles are one shift by 4n bytes; four or more leave the pipe empty.
+            // Each path is a single 16-byte store, which the next 16-byte load forwards from.
             // wait == 3
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
+            x.MovdquLoad(0, Reg.Vu, Vu.FmacPipe);
+            x.Pslldq(0, 12);
+            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
             int done3 = x.JmpRel32Placeholder();
 
             x.PatchRel32(two, x.Position);
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
+            x.MovdquLoad(0, Reg.Vu, Vu.FmacPipe);
+            x.Pslldq(0, 8);
+            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
             int done2 = x.JmpRel32Placeholder();
 
             x.PatchRel32(one, x.Position);
@@ -3614,10 +3509,8 @@ namespace PX86.PS2Emulator.VU.VU1
             int done1 = x.JmpRel32Placeholder();
 
             x.PatchRel32(drain, x.Position);
-            x.MovMem32Imm32(Reg.Vu, Vu.FmacPipe + 0, 0);
-            x.MovMem32Imm32(Reg.Vu, Vu.FmacPipe + 4, 0);
-            x.MovMem32Imm32(Reg.Vu, Vu.FmacPipe + 8, 0);
-            x.MovMem32Imm32(Reg.Vu, Vu.FmacPipe + 12, 0);
+            x.PxorXmm(0, 0);
+            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
 
             int done = x.Position;
             x.PatchRel32(done3, done);
@@ -3825,8 +3718,16 @@ namespace PX86.PS2Emulator.VU.VU1
                 // SmartAge only has work while a Q or P result is in flight. Every Q/P
                 // producer ages to now before arming its countdown, so skipping it while
                 // both are idle leaves nothing behind: three instructions instead of a call.
-                x.Mov32(RAX, Reg.State, St.QBusy);
-                x.Or32(RAX, Reg.State, St.PBusy);
+                // Only the pipe this pair reads: ageing is lazy and additive (the countdowns
+                // saturate at zero), so a busy pipe it does not read is aged as exactly by
+                // the next call that does.
+                if (upperReadsQ && lowerAges)
+                {
+                    x.Mov32(RAX, Reg.State, St.QBusy);
+                    x.Or32(RAX, Reg.State, St.PBusy);
+                }
+                else
+                    x.CmpMem32Imm8(Reg.State, upperReadsQ ? St.QBusy : St.PBusy, 0);
                 int pipesIdle = x.JzRel32Placeholder();
                 x.Mov64(RCX, Reg.State, St.SmartEventLimit);
                 x.Sub64RegReg(RCX, R10);
@@ -3940,8 +3841,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (zeroTest > 0)
                     {
                         bool fromFile = zeroTest != _smartViCache &&
-                            ((_smartBranchBackupReg != -2 && _smartBranchBackupReg != zeroTest) ||
-                             (_smartV2BranchDirect == 2 && _smartBranchBackupReg == zeroTest));
+                            _smartBranchBackupReg != -2 && _smartBranchBackupReg != zeroTest;
                         if (fromFile)
                             x.CmpMem16Imm8(Reg.Vu, Vu.VI + zeroTest * 2, 0);
                         else

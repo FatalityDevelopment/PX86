@@ -15,7 +15,6 @@ namespace PX86.PS2Emulator.VU.VU0
     {
         // Compile-time diagnostics only: every compiled program's pairs and native image
         // under dumps/microVU0.
-        public static bool SmartProgramDumpEnabled = System.Environment.GetEnvironmentVariable("PX86_PS2_VUDUMP") == "1"; // DIAG
         private static int SmartProgramDumpSequence;
 
         // The compilation workspace; a program's bytes are copied into the arena.
@@ -114,6 +113,15 @@ namespace PX86.PS2Emulator.VU.VU0
         // VF registers known to hold an in-range value. VU0 keeps only VF00 here: the EE
         // can write any VF between two runs.
         private static uint _smartClampedVf = 1u;
+        // Opt-in "Fast VU Math" (vu_fast_math): no exact adder alignment, no operand clamps.
+        public static bool VuFastMath;
+        // Per lane, bit 4 * reg + lane (x = 0 .. w = 3).
+        private static UInt128 _smartClampedLanes = 0xF;
+        // DEST bits (x = 8, y = 4, z = 2, w = 1) as lane bits (x = 1 .. w = 8).
+        internal static uint VuLaneBits(int dest) =>
+            (uint)(((dest >> 3) & 1) | (((dest >> 2) & 1) << 1) | (((dest >> 1) & 1) << 2) | ((dest & 1) << 3));
+        private static bool LanesInRange(int reg, uint lanes) =>
+            ((uint)(_smartClampedLanes >> (4 * reg)) & lanes) == lanes;
 
         // VF register -> the host XMM register a program keeps it in, or -1.
         internal const int SmartCacheFirstXmm = 7;
@@ -250,55 +258,6 @@ namespace PX86.PS2Emulator.VU.VU0
             x.MovdquStore(baseReg, offset, 5);
         }
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static string SmartDumpBaseName(int startPair)
-        {
-            int seq = System.Threading.Interlocked.Increment(ref SmartProgramDumpSequence);
-            string dir = System.IO.Path.Combine("dumps", "microVU0");
-            System.IO.Directory.CreateDirectory(dir);
-            return System.IO.Path.Combine(dir, $"{seq:D6}_program_pc{startPair * 8:X4}");
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void DumpSmartGenericProgram(int startPair,
-            VU0.VU_ICacheEntry[] decoded, bool[] inProgram, bool[] root, int[] staticTarget,
-            int[] genericEntry, ReadOnlySpan<byte> nativeCode, IntPtr nativeImage, int[] fastCode)
-        {
-            if (!SmartProgramDumpEnabled)
-                return;
-
-            string baseName = SmartDumpBaseName(startPair);
-            var sb = new System.Text.StringBuilder(32 * 1024);
-            sb.AppendLine("smartV2 VU0 program");
-            sb.AppendLine($"nativeImage=0x{unchecked((ulong)nativeImage.ToInt64()):X16}");
-            sb.AppendLine($"startPC=0x{startPair * 8:X4}");
-            sb.AppendLine($"nativeBytes={nativeCode.Length}");
-            sb.AppendLine("R PC   UPPER.LOWER       nativeOff fastOff  flags target  UPPER | LOWER");
-
-            for (int i = 0; i < decoded.Length; i++)
-            {
-                if (!inProgram[i])
-                    continue;
-
-                ref VU0.VU_ICacheEntry d = ref decoded[i];
-                string upper = MicroUpperAsm.Disassemble(d.UpperRaw);
-                int li = MicroLowerAsm.Fetch(d.LowerRaw);
-                string lower = li >= 0 && li < L.Instr.Length ? L.Instr[li] : "?";
-                string flags = $"{(d.E_BIT ? 'E' : '-')}{(d.I_BIT ? 'I' : '-')}{(d.M_BIT ? 'M' : '-')}{(d.D_BIT ? 'D' : '-')}{(d.T_BIT ? 'T' : '-')}";
-                string target = staticTarget[i] >= 0 ? $"0x{staticTarget[i] * 8:X4}" : "----";
-                sb.Append(root[i] ? 'R' : ' ').Append(' ')
-                  .Append((i * 8).ToString("X4")).Append(' ')
-                  .Append(d.UpperRaw.ToString("X8")).Append('.').Append(d.LowerRaw.ToString("X8")).Append(' ')
-                  .Append(genericEntry[i].ToString("X8")).Append(' ')
-                  .Append(fastCode[i].ToString("X8")).Append(' ')
-                  .Append(flags).Append(' ').Append(target).Append("  ")
-                  .Append(upper).Append(" | ").Append(lower).AppendLine();
-            }
-
-            System.IO.File.WriteAllText(baseName + ".txt", sb.ToString());
-            System.IO.File.WriteAllBytes(baseName + ".x64.bin", nativeCode);
-        }
-
         // Advance the architectural FMAC pipe by one VU cycle. One 16-byte store: the next
         // shift's 16-byte load forwards from it. A zero producer (stall/wait ageing) leaves
         // RAX alone.
@@ -313,6 +272,36 @@ namespace PX86.PS2Emulator.VU.VU0
                 x.Pinsrd(0, RAX, 0);
             }
             x.MovdquStore(Reg.State, St.FmacPipe, 0);
+        }
+
+        // A producer in this pipe stage (two halves) writes a field this pair reads.
+        private static bool StageHazard(uint word, in VU0.VU_ICacheEntry p)
+        {
+            for (int half = 0; half < 2; half++)
+            {
+                uint pd = (half == 0 ? word : word >> 16) & 0x3FFu;
+                if ((pd & 0x200u) == 0)
+                    continue;
+                for (int r = 0; r < 4; r++)
+                {
+                    uint rd = r == 0 ? p.FmacRead0 : r == 1 ? p.FmacRead1 : r == 2 ? p.FmacRead2 : p.FmacRead3;
+                    if ((rd & 0x200u) != 0 && (rd & 0x1Fu) == (pd & 0x1Fu) && (rd & pd & 0x1E0u) != 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // A compile-time pipe handed to the run-time one (stage 3 is empty). Two 8-byte
+        // stores: the fast copies' entry gates read it back as 8 + 4 bytes, each forwarded
+        // from one store, and most hand-overs are exits into such a gate.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void EmitStoreFmacPipe(X64Emitter x, uint stage0, uint stage1, uint stage2)
+        {
+            x.MovReg64Imm64(RCX, unchecked((long)(((ulong)stage1 << 32) | stage0)));
+            x.MovMem64(Reg.State, St.FmacPipe, RCX);
+            x.MovReg64Imm64(RCX, stage2);
+            x.MovMem64(Reg.State, St.FmacPipe + 8, RCX);
         }
 
         // SmartWaitQ/P returns the number of VU cycles it consumed in RAX. Age the FMAC
@@ -330,15 +319,18 @@ namespace PX86.PS2Emulator.VU.VU0
             x.Cmp64Imm(RAX, 2);
             int two = x.JeRel32Placeholder();
 
+            // n empty cycles are one shift by 4n bytes; four or more leave the pipe empty.
+            // Each path is a single 16-byte store, which the next 16-byte load forwards from.
             // wait == 3
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
+            x.MovdquLoad(0, Reg.State, St.FmacPipe);
+            x.Pslldq(0, 12);
+            x.MovdquStore(Reg.State, St.FmacPipe, 0);
             int done3 = x.JmpRel32Placeholder();
 
             x.PatchRel32(two, x.Position);
-            EmitSmartAdvanceFmacPipe(x, 0);
-            EmitSmartAdvanceFmacPipe(x, 0);
+            x.MovdquLoad(0, Reg.State, St.FmacPipe);
+            x.Pslldq(0, 8);
+            x.MovdquStore(Reg.State, St.FmacPipe, 0);
             int done2 = x.JmpRel32Placeholder();
 
             x.PatchRel32(one, x.Position);
@@ -346,10 +338,8 @@ namespace PX86.PS2Emulator.VU.VU0
             int done1 = x.JmpRel32Placeholder();
 
             x.PatchRel32(drain, x.Position);
-            x.MovMem32Imm32(Reg.State, St.FmacPipe + 0, 0);
-            x.MovMem32Imm32(Reg.State, St.FmacPipe + 4, 0);
-            x.MovMem32Imm32(Reg.State, St.FmacPipe + 8, 0);
-            x.MovMem32Imm32(Reg.State, St.FmacPipe + 12, 0);
+            x.PxorXmm(0, 0);
+            x.MovdquStore(Reg.State, St.FmacPipe, 0);
 
             int done = x.Position;
             x.PatchRel32(done3, done);
@@ -549,8 +539,16 @@ namespace PX86.PS2Emulator.VU.VU0
             else if (!(qInterlock || pInterlock) && needsAge)
             {
                 // SmartAge only has work while a Q or P result is in flight.
-                x.Mov32(RAX, Reg.State, St.QBusy);
-                x.Or32(RAX, Reg.State, St.PBusy);
+                // Only the pipe this pair reads: ageing is lazy and additive (the countdowns
+                // saturate at zero), so a busy pipe it does not read is aged as exactly by
+                // the next call that does.
+                if (upperReadsQ && lowerAges)
+                {
+                    x.Mov32(RAX, Reg.State, St.QBusy);
+                    x.Or32(RAX, Reg.State, St.PBusy);
+                }
+                else
+                    x.CmpMem32Imm8(Reg.State, upperReadsQ ? St.QBusy : St.PBusy, 0);
                 int pipesIdle = x.JzRel32Placeholder();
                 x.Mov64(RCX, Reg.State, St.SmartEventLimit);
                 x.Sub64RegReg(RCX, R10);

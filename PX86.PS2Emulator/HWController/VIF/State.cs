@@ -72,6 +72,7 @@ namespace PX86.PS2Emulator.HWController
 
         public byte[] DumpState()
         {
+            FlushMirror();
             byte[] v0 = vif0.DumpState();
             byte[] v1 = vif1.DumpState();
             byte[] cache0 = linkedVu0 == null ? Array.Empty<byte>() : (vu0Mode switch

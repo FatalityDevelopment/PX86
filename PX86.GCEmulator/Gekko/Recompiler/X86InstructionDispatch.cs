@@ -1,0 +1,404 @@
+using Assembly = PX86.Gekko;
+
+namespace PX86.GCEmulator.Gekko
+{
+    // One native instruction lowering route per decoded PowerPC opcode.
+    // This matches the EE/IOP/N64 dispatch contract: an opcode is compiled by
+    // its own emitter; it is never probed against unrelated instruction sets,
+    // silently skipped, or sent to an interpreter handler.
+    public sealed partial class X64Emitter
+    {
+        // One opcode. A declined opcode leaves no code, cold edge or FP-run
+        // state behind: the block compiler then emits a native exit at its PC.
+        public bool EmitChain(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
+        {
+            int start = length;
+            bool runActive = fpRunActive, runFprf = fpRunFprf;
+            bool fpEnabled = fpSectionEnabled, pairedEnabled = pairedSectionEnabled, pseChecked = pseSectionChecked;
+            uint psqChecked = psqProven;
+            bool feChecked = feGuarded;
+            if (fpRunActive && EndsFpRun(in op)) EndFpRun();
+            if (EmitChainOp(ref op, pc, retiredBefore))
+            {
+                int destination = -1;
+                bool known = false;
+                uint value = 0;
+                switch (op.Index)
+                {
+                    case Assembly.OpIndexes.ASM_ADDI:
+                    case Assembly.OpIndexes.ASM_ADDIS:
+                        destination = op.Rd;
+                        known = op.Ra == 0 || (constantGprs & (1u << op.Ra)) != 0;
+                        value = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) +
+                            (uint)(op.Index == Assembly.OpIndexes.ASM_ADDI ? op.Displacement : op.Displacement << 16));
+                        break;
+                    case Assembly.OpIndexes.ASM_ORI:
+                    case Assembly.OpIndexes.ASM_ORIS:
+                    case Assembly.OpIndexes.ASM_XORI:
+                    case Assembly.OpIndexes.ASM_XORIS:
+                    case Assembly.OpIndexes.ASM_ANDI_:
+                    case Assembly.OpIndexes.ASM_ANDIS_:
+                        destination = op.Ra;
+                        known = (constantGprs & (1u << op.Rd)) != 0;
+                        uint immediate = op.Index is Assembly.OpIndexes.ASM_ORIS or Assembly.OpIndexes.ASM_XORIS or
+                            Assembly.OpIndexes.ASM_ANDIS_ ? (uint)op.Immediate << 16 : op.Immediate;
+                        value = op.Index is Assembly.OpIndexes.ASM_ORI or Assembly.OpIndexes.ASM_ORIS
+                            ? constantValues[op.Rd] | immediate :
+                            op.Index is Assembly.OpIndexes.ASM_XORI or Assembly.OpIndexes.ASM_XORIS
+                            ? constantValues[op.Rd] ^ immediate : constantValues[op.Rd] & immediate;
+                        break;
+                    case Assembly.OpIndexes.ASM_RLWINM:
+                        destination = op.Ra;
+                        known = (constantGprs & (1u << op.Rd)) != 0;
+                        value = System.Numerics.BitOperations.RotateLeft(constantValues[op.Rd], op.SH) & RotateMask(op.MB, op.ME);
+                        break;
+                    default:
+                        // Ordinary D-form memory changes only its decoded
+                        // destination and, for update forms, its base register.
+                        // Other integer operations conservatively discard facts.
+                        int primary = (int)(op.Raw32 >> 26);
+                        if (primary is >= 32 and <= 45)
+                        {
+                            if (primary is 32 or 33 or 34 or 35 or 40 or 41 or 42 or 43)
+                                constantGprs &= ~(1u << op.Rd);
+                            if ((primary & 1) != 0) constantGprs &= ~(1u << op.Ra);
+                        }
+                        else if (primary is >= 48 and <= 55)
+                        {
+                            if ((primary & 1) != 0) constantGprs &= ~(1u << op.Ra);
+                        }
+                        else if (primary is not (10 or 11 or 16 or 18 or 59 or 63)) constantGprs = 0;
+                        break;
+                }
+                if (destination >= 0)
+                {
+                    constantGprs &= ~(1u << destination);
+                    if (known) { constantValues[destination] = value; constantGprs |= 1u << destination; }
+                }
+                return true;
+            }
+            length = start;
+            fpRunActive = runActive; fpRunFprf = runFprf;
+            fpSectionEnabled = fpEnabled; pairedSectionEnabled = pairedEnabled; pseSectionChecked = pseChecked;
+            psqProven = psqChecked;
+            feGuarded = feChecked;
+            PruneColdEdges(start);
+            return false;
+        }
+
+        // Operations that may execute inside an FP run (see X64Emitter.FpRun).
+        // Everything else closes the run first: branches (their successor PC
+        // lives in EAX), FPSCR readers/writers, host-rounding converters and
+        // operations whose hot path calls the hardware layer.
+        private static bool EndsFpRun(in Assembly.ICacheEntry op)
+        {
+            switch (op.Index)
+            {
+                // Compares close the run: their host-MXCSR compare would cost
+                // two MXCSR loads inside it, more than closing the run here.
+                case Assembly.OpIndexes.ASM_FCMPO:
+                case Assembly.OpIndexes.ASM_FCMPU:
+                case Assembly.OpIndexes.ASM_PS_CMPO0:
+                case Assembly.OpIndexes.ASM_PS_CMPO1:
+                case Assembly.OpIndexes.ASM_PS_CMPU0:
+                case Assembly.OpIndexes.ASM_PS_CMPU1:
+                    return true;
+                case Assembly.OpIndexes.ASM_MCRFS:
+                case Assembly.OpIndexes.ASM_MFFS:
+                case Assembly.OpIndexes.ASM_MTFSB0:
+                case Assembly.OpIndexes.ASM_MTFSB1:
+                case Assembly.OpIndexes.ASM_MTFSF:
+                case Assembly.OpIndexes.ASM_MTFSFI:
+                case Assembly.OpIndexes.ASM_FCTIW:
+                case Assembly.OpIndexes.ASM_FCTIWZ:
+                case Assembly.OpIndexes.ASM_B:
+                case Assembly.OpIndexes.ASM_BC:
+                case Assembly.OpIndexes.ASM_BCCTR:
+                case Assembly.OpIndexes.ASM_BCLR:
+                case Assembly.OpIndexes.ASM_LMW:
+                case Assembly.OpIndexes.ASM_STMW:
+                case Assembly.OpIndexes.ASM_LWARX:
+                case Assembly.OpIndexes.ASM_STWCX_:
+                case Assembly.OpIndexes.ASM_LSWI:
+                case Assembly.OpIndexes.ASM_LSWX:
+                case Assembly.OpIndexes.ASM_STSWI:
+                case Assembly.OpIndexes.ASM_STSWX:
+                case Assembly.OpIndexes.ASM_DCBI:
+                case Assembly.OpIndexes.ASM_DCBZ:
+                case Assembly.OpIndexes.ASM_DCBZ_L:
+                case Assembly.OpIndexes.ASM_ECIWX:
+                case Assembly.OpIndexes.ASM_ECOWX:
+                case Assembly.OpIndexes.ASM_ICBI:
+                case Assembly.OpIndexes.ASM_MFMSR:
+                case Assembly.OpIndexes.ASM_MFSR:
+                case Assembly.OpIndexes.ASM_MFSRIN:
+                case Assembly.OpIndexes.ASM_MTMSR:
+                case Assembly.OpIndexes.ASM_MTSR:
+                case Assembly.OpIndexes.ASM_MTSRIN:
+                case Assembly.OpIndexes.ASM_RFI:
+                case Assembly.OpIndexes.ASM_SC:
+                case Assembly.OpIndexes.ASM_TLBIE:
+                case Assembly.OpIndexes.ASM_TLBSYNC:
+                    return true;
+                case Assembly.OpIndexes.ASM_MTSPR:
+                    return !X86ControlFlowRules.IsNativeSprWrite(op.SPR);
+                default:
+                    return false;
+            }
+        }
+
+        private bool EmitChainOp(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
+        {
+            switch (op.Index)
+            {
+                case Assembly.OpIndexes.ASM_ADD:
+                case Assembly.OpIndexes.ASM_ADDC:
+                case Assembly.OpIndexes.ASM_ADDE:
+                case Assembly.OpIndexes.ASM_ADDI:
+                case Assembly.OpIndexes.ASM_ADDIC:
+                case Assembly.OpIndexes.ASM_ADDIC_:
+                case Assembly.OpIndexes.ASM_ADDIS:
+                case Assembly.OpIndexes.ASM_ADDME:
+                case Assembly.OpIndexes.ASM_ADDZE:
+                case Assembly.OpIndexes.ASM_AND:
+                case Assembly.OpIndexes.ASM_ANDC:
+                case Assembly.OpIndexes.ASM_ANDI_:
+                case Assembly.OpIndexes.ASM_ANDIS_:
+                case Assembly.OpIndexes.ASM_CNTLZW:
+                case Assembly.OpIndexes.ASM_CRAND:
+                case Assembly.OpIndexes.ASM_CRANDC:
+                case Assembly.OpIndexes.ASM_CREQV:
+                case Assembly.OpIndexes.ASM_CRNAND:
+                case Assembly.OpIndexes.ASM_CRNOR:
+                case Assembly.OpIndexes.ASM_CROR:
+                case Assembly.OpIndexes.ASM_CRORC:
+                case Assembly.OpIndexes.ASM_CRXOR:
+                case Assembly.OpIndexes.ASM_DIVW:
+                case Assembly.OpIndexes.ASM_DIVWU:
+                case Assembly.OpIndexes.ASM_EQV:
+                case Assembly.OpIndexes.ASM_EXTSB:
+                case Assembly.OpIndexes.ASM_EXTSH:
+                case Assembly.OpIndexes.ASM_MCRF:
+                case Assembly.OpIndexes.ASM_MCRXR:
+                case Assembly.OpIndexes.ASM_MTCRF:
+                case Assembly.OpIndexes.ASM_MULHW:
+                case Assembly.OpIndexes.ASM_MULHWU:
+                case Assembly.OpIndexes.ASM_MULLI:
+                case Assembly.OpIndexes.ASM_MULLW:
+                case Assembly.OpIndexes.ASM_NAND:
+                case Assembly.OpIndexes.ASM_NEG:
+                case Assembly.OpIndexes.ASM_NOR:
+                case Assembly.OpIndexes.ASM_OR:
+                case Assembly.OpIndexes.ASM_ORC:
+                case Assembly.OpIndexes.ASM_ORI:
+                case Assembly.OpIndexes.ASM_ORIS:
+                case Assembly.OpIndexes.ASM_RLWIMI:
+                case Assembly.OpIndexes.ASM_RLWINM:
+                case Assembly.OpIndexes.ASM_RLWNM:
+                case Assembly.OpIndexes.ASM_SLW:
+                case Assembly.OpIndexes.ASM_SRAW:
+                case Assembly.OpIndexes.ASM_SRAWI:
+                case Assembly.OpIndexes.ASM_SRW:
+                case Assembly.OpIndexes.ASM_SUBF:
+                case Assembly.OpIndexes.ASM_SUBFC:
+                case Assembly.OpIndexes.ASM_SUBFE:
+                case Assembly.OpIndexes.ASM_SUBFIC:
+                case Assembly.OpIndexes.ASM_SUBFME:
+                case Assembly.OpIndexes.ASM_SUBFZE:
+                case Assembly.OpIndexes.ASM_XOR:
+                case Assembly.OpIndexes.ASM_XORI:
+                case Assembly.OpIndexes.ASM_XORIS:
+                    return EmitInteger(ref op);
+                case Assembly.OpIndexes.ASM_FABS:
+                case Assembly.OpIndexes.ASM_FMR:
+                case Assembly.OpIndexes.ASM_FNABS:
+                case Assembly.OpIndexes.ASM_FNEG:
+                case Assembly.OpIndexes.ASM_PS_ABS:
+                case Assembly.OpIndexes.ASM_PS_MERGE00:
+                case Assembly.OpIndexes.ASM_PS_MERGE01:
+                case Assembly.OpIndexes.ASM_PS_MERGE10:
+                case Assembly.OpIndexes.ASM_PS_MERGE11:
+                case Assembly.OpIndexes.ASM_PS_MR:
+                case Assembly.OpIndexes.ASM_PS_NABS:
+                case Assembly.OpIndexes.ASM_PS_NEG:
+                    return EmitFloatingMove(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_MCRFS:
+                case Assembly.OpIndexes.ASM_MFFS:
+                case Assembly.OpIndexes.ASM_MTFSB0:
+                case Assembly.OpIndexes.ASM_MTFSB1:
+                case Assembly.OpIndexes.ASM_MTFSF:
+                case Assembly.OpIndexes.ASM_MTFSFI:
+                    return EmitFloatingStatus(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_FCMPO:
+                case Assembly.OpIndexes.ASM_FCMPU:
+                case Assembly.OpIndexes.ASM_PS_CMPO0:
+                case Assembly.OpIndexes.ASM_PS_CMPO1:
+                case Assembly.OpIndexes.ASM_PS_CMPU0:
+                case Assembly.OpIndexes.ASM_PS_CMPU1:
+                    return EmitFloatingCompare(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_FADD:
+                case Assembly.OpIndexes.ASM_FADDS:
+                case Assembly.OpIndexes.ASM_FDIV:
+                case Assembly.OpIndexes.ASM_FDIVS:
+                case Assembly.OpIndexes.ASM_FMADD:
+                case Assembly.OpIndexes.ASM_FMADDS:
+                case Assembly.OpIndexes.ASM_FMSUB:
+                case Assembly.OpIndexes.ASM_FMSUBS:
+                case Assembly.OpIndexes.ASM_FMUL:
+                case Assembly.OpIndexes.ASM_FMULS:
+                case Assembly.OpIndexes.ASM_FNMADD:
+                case Assembly.OpIndexes.ASM_FNMADDS:
+                case Assembly.OpIndexes.ASM_FNMSUB:
+                case Assembly.OpIndexes.ASM_FNMSUBS:
+                case Assembly.OpIndexes.ASM_FRES:
+                case Assembly.OpIndexes.ASM_FRSP:
+                case Assembly.OpIndexes.ASM_FRSQRTE:
+                case Assembly.OpIndexes.ASM_FSEL:
+                case Assembly.OpIndexes.ASM_FSQRT:
+                case Assembly.OpIndexes.ASM_FSQRTS:
+                case Assembly.OpIndexes.ASM_FSUB:
+                case Assembly.OpIndexes.ASM_FSUBS:
+                    return EmitFpArithmetic(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_FCTIW:
+                case Assembly.OpIndexes.ASM_FCTIWZ:
+                    return EmitFpuInteger(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_PS_ADD:
+                case Assembly.OpIndexes.ASM_PS_DIV:
+                case Assembly.OpIndexes.ASM_PS_MADD:
+                case Assembly.OpIndexes.ASM_PS_MADDS0:
+                case Assembly.OpIndexes.ASM_PS_MADDS1:
+                case Assembly.OpIndexes.ASM_PS_MSUB:
+                case Assembly.OpIndexes.ASM_PS_MUL:
+                case Assembly.OpIndexes.ASM_PS_MULS0:
+                case Assembly.OpIndexes.ASM_PS_MULS1:
+                case Assembly.OpIndexes.ASM_PS_NMADD:
+                case Assembly.OpIndexes.ASM_PS_NMSUB:
+                case Assembly.OpIndexes.ASM_PS_RES:
+                case Assembly.OpIndexes.ASM_PS_RSQRTE:
+                case Assembly.OpIndexes.ASM_PS_SEL:
+                case Assembly.OpIndexes.ASM_PS_SUB:
+                case Assembly.OpIndexes.ASM_PS_SUM0:
+                case Assembly.OpIndexes.ASM_PS_SUM1:
+                    return EmitPairedArithmetic(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_PSQ_L:
+                case Assembly.OpIndexes.ASM_PSQ_LU:
+                case Assembly.OpIndexes.ASM_PSQ_LUX:
+                case Assembly.OpIndexes.ASM_PSQ_LX:
+                case Assembly.OpIndexes.ASM_PSQ_ST:
+                case Assembly.OpIndexes.ASM_PSQ_STU:
+                case Assembly.OpIndexes.ASM_PSQ_STUX:
+                case Assembly.OpIndexes.ASM_PSQ_STX:
+                    return EmitQuantized(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_LFD:
+                case Assembly.OpIndexes.ASM_LFDU:
+                case Assembly.OpIndexes.ASM_LFDUX:
+                case Assembly.OpIndexes.ASM_LFDX:
+                case Assembly.OpIndexes.ASM_LFS:
+                case Assembly.OpIndexes.ASM_LFSU:
+                case Assembly.OpIndexes.ASM_LFSUX:
+                case Assembly.OpIndexes.ASM_LFSX:
+                case Assembly.OpIndexes.ASM_STFD:
+                case Assembly.OpIndexes.ASM_STFDU:
+                case Assembly.OpIndexes.ASM_STFDUX:
+                case Assembly.OpIndexes.ASM_STFDX:
+                case Assembly.OpIndexes.ASM_STFIWX:
+                case Assembly.OpIndexes.ASM_STFS:
+                case Assembly.OpIndexes.ASM_STFSU:
+                case Assembly.OpIndexes.ASM_STFSUX:
+                case Assembly.OpIndexes.ASM_STFSX:
+                    return EmitFloatingMemory(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_B:
+                case Assembly.OpIndexes.ASM_BC:
+                case Assembly.OpIndexes.ASM_BCCTR:
+                case Assembly.OpIndexes.ASM_BCLR:
+                    return EmitBranch(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_CMP:
+                case Assembly.OpIndexes.ASM_CMPI:
+                case Assembly.OpIndexes.ASM_CMPL:
+                case Assembly.OpIndexes.ASM_CMPLI:
+                    return EmitComparison(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_DCBF:
+                case Assembly.OpIndexes.ASM_DCBST:
+                case Assembly.OpIndexes.ASM_DCBT:
+                case Assembly.OpIndexes.ASM_DCBTST:
+                case Assembly.OpIndexes.ASM_EIEIO:
+                case Assembly.OpIndexes.ASM_ISYNC:
+                case Assembly.OpIndexes.ASM_MFCR:
+                case Assembly.OpIndexes.ASM_MFSPR:
+                case Assembly.OpIndexes.ASM_MFTB:
+                case Assembly.OpIndexes.ASM_MTSPR:
+                case Assembly.OpIndexes.ASM_SYNC:
+                    // SPR values with MMU, DEC, DMA or privilege side
+                    // effects cross the hardware boundary, not an interpreter.
+                    return EmitSpecial(ref op, pc, retiredBefore) || EmitHardware(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_TW:
+                case Assembly.OpIndexes.ASM_TWI:
+                    return EmitTrap(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_LMW:
+                case Assembly.OpIndexes.ASM_STMW:
+                    return EmitMultipleMemory(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_LWARX:
+                case Assembly.OpIndexes.ASM_STWCX_:
+                    return EmitAtomic(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_LSWI:
+                case Assembly.OpIndexes.ASM_LSWX:
+                case Assembly.OpIndexes.ASM_STSWI:
+                case Assembly.OpIndexes.ASM_STSWX:
+                    return EmitStringMemory(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_LBZ:
+                case Assembly.OpIndexes.ASM_LBZU:
+                case Assembly.OpIndexes.ASM_LBZUX:
+                case Assembly.OpIndexes.ASM_LBZX:
+                case Assembly.OpIndexes.ASM_LHA:
+                case Assembly.OpIndexes.ASM_LHAU:
+                case Assembly.OpIndexes.ASM_LHAUX:
+                case Assembly.OpIndexes.ASM_LHAX:
+                case Assembly.OpIndexes.ASM_LHBRX:
+                case Assembly.OpIndexes.ASM_LHZ:
+                case Assembly.OpIndexes.ASM_LHZU:
+                case Assembly.OpIndexes.ASM_LHZUX:
+                case Assembly.OpIndexes.ASM_LHZX:
+                case Assembly.OpIndexes.ASM_LWBRX:
+                case Assembly.OpIndexes.ASM_LWZ:
+                case Assembly.OpIndexes.ASM_LWZU:
+                case Assembly.OpIndexes.ASM_LWZUX:
+                case Assembly.OpIndexes.ASM_LWZX:
+                case Assembly.OpIndexes.ASM_STB:
+                case Assembly.OpIndexes.ASM_STBU:
+                case Assembly.OpIndexes.ASM_STBUX:
+                case Assembly.OpIndexes.ASM_STBX:
+                case Assembly.OpIndexes.ASM_STH:
+                case Assembly.OpIndexes.ASM_STHBRX:
+                case Assembly.OpIndexes.ASM_STHU:
+                case Assembly.OpIndexes.ASM_STHUX:
+                case Assembly.OpIndexes.ASM_STHX:
+                case Assembly.OpIndexes.ASM_STW:
+                case Assembly.OpIndexes.ASM_STWBRX:
+                case Assembly.OpIndexes.ASM_STWU:
+                case Assembly.OpIndexes.ASM_STWUX:
+                case Assembly.OpIndexes.ASM_STWX:
+                    return EmitMemory(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_MFMSR:
+                    return EmitSpecial(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_DCBI:
+                case Assembly.OpIndexes.ASM_DCBZ:
+                case Assembly.OpIndexes.ASM_DCBZ_L:
+                case Assembly.OpIndexes.ASM_ECIWX:
+                case Assembly.OpIndexes.ASM_ECOWX:
+                case Assembly.OpIndexes.ASM_ICBI:
+                case Assembly.OpIndexes.ASM_MFSR:
+                case Assembly.OpIndexes.ASM_MFSRIN:
+                case Assembly.OpIndexes.ASM_MTMSR:
+                case Assembly.OpIndexes.ASM_MTSR:
+                case Assembly.OpIndexes.ASM_MTSRIN:
+                case Assembly.OpIndexes.ASM_RFI:
+                case Assembly.OpIndexes.ASM_SC:
+                case Assembly.OpIndexes.ASM_TLBIE:
+                case Assembly.OpIndexes.ASM_TLBSYNC:
+                    return EmitHardware(ref op, pc, retiredBefore);
+                default:
+                    return false;
+            }
+        }
+    }
+}

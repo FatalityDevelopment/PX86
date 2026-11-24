@@ -34,6 +34,18 @@ namespace PX86.PS2Emulator.VU.VU1
         // A qword's credit cost is a power of two, so the interpreter's divide and
         // multiply by it are shifts here. Derived from the constant itself rather
         // than written out, so the two cannot drift apart.
+
+        // The GIF descriptors its PATH1 publish batches (GIFx86's BatchableRegMask: PRIM, RGBAQ, ST,
+        // UV, XYZF2, XYZ2, FOG, XYZF3, XYZ3, NOP), one byte each: a packet whose descriptors are
+        // all here (a single one not NOP) and PACKED is one the publish walks natively.
+        private static readonly byte* MergeBatchable = InitMergeBatchable();
+        private static byte* InitMergeBatchable()
+        {
+            byte* t = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(16);
+            for (int d = 0; d < 16; d++) t[d] = (byte)((0xB43F >> d) & 1);
+            return t;
+        }
+
         private static readonly byte CreditShift =
             (byte)System.Numerics.BitOperations.TrailingZeroCount(VU1.XgkickCyclesPerQword);
 
@@ -47,6 +59,84 @@ namespace PX86.PS2Emulator.VU.VU1
 
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
             int idle = x.JzRel32Placeholder();
+            int op = p.LowerIndex;
+            bool vectorStore = op is L.ASM_LOWER_SQ or L.ASM_LOWER_SQD or L.ASM_LOWER_SQI;
+            int addressReg = vectorStore ? p.L_IT : p.L_IS;
+            int offset = op == L.ASM_LOWER_SQD ? -1
+                : op is L.ASM_LOWER_SQ or L.ASM_LOWER_ISW ? p.L_IMM11 : 0;
+            void StoreQword(X64Reg r)
+            {
+                ReadVI(x, r, addressReg);
+                if (offset != 0) x.Add32Imm(r, offset);
+            }
+            void Now(X64Reg r)
+            {
+                x.Mov64(r, Reg.State, St.SmartEventLimit);
+                x.Sub64RegReg(r, R10);
+                if (nowOffset != 0) x.Add64Imm(r, nowOffset);
+            }
+            if (smart && _smartV2Emit && XgkickExtentEntry != 0)
+            {
+                // A store outside where the transfer can still read (the extent) changes
+                // nothing it takes: it only marks the cycle the per-store drain would have run
+                // at (XgkickMarkTime, replayed at the next event, XGKICK or exit). A store inside
+                // it -- or with the extent not walked -- takes the full test below.
+                var fast = new System.Collections.Generic.List<int>();
+                StoreQword(RCX);
+                x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
+                x.And32Imm(RCX, 0x3FF);
+                x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
+                int inside = x.JbRel32Placeholder();
+                int markFast = x.Position;
+                Now(RAX);
+                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
+                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                fast.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(inside, x.Position);
+                x.CmpMem32Imm8(Reg.State, St.XgkickExtentLen, -1);
+                int walked = x.JnzRel32Placeholder();
+                x.SubRspImm32(8);
+                x.MovReg64Imm64(RAX, XgkickExtentEntry);
+                x.CallReg(RAX);
+                x.AddRspImm32(8);
+                StoreQword(RCX);
+                x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
+                x.And32Imm(RCX, 0x3FF);
+                x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
+                x.PatchRel32(x.JaeRel32Placeholder(), markFast);
+                x.PatchRel32(walked, x.Position);
+                // Inside: this store may rewrite a tag the walk read.
+                x.MovMem32Imm32(Reg.State, St.XgkickExtentLen, -1);
+                Now(RCX);
+                x.MovReg64Reg64(RAX, RCX);
+                x.Sub64(RAX, Reg.State, St.SmartXgBase);
+                x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+                x.MovMem64(Reg.State, St.SmartXgBase, RCX);
+                x.CmpMem32Imm8(Reg.State, St.XgkickCycleCredit, VU1.XgkickCyclesPerQword);
+                int markOnly = x.JlRel32Placeholder();
+                x.CmpMem32Imm8(Reg.State, St.XgkickRequestPending, 0);
+                int armingNow = x.JnzRel32Placeholder();
+                StoreQword(RCX);
+                x.Sub32(RCX, Reg.State, St.XgkickQwordAddress);
+                x.And32Imm(RCX, 0x3FF);
+                x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
+                x.Sar32Imm(RAX, CreditShift);
+                x.Cmp32RegReg(RCX, RAX);
+                int drainNowExt = x.JbRel32Placeholder();
+                x.PatchRel32(markOnly, x.Position);
+                x.Mov64(RAX, Reg.State, St.SmartXgBase);
+                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
+                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                fast.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(drainNowExt, x.Position);
+                x.PatchRel32(armingNow, x.Position);
+                x.SubRspImm32(8);
+                EmitCallRoutine(x, Routine.XgkickDrain);
+                x.AddRspImm32(8);
+                foreach (int j in fast) x.PatchRel32(j, x.Position);
+                x.PatchRel32(idle, x.Position);
+                return;
+            }
             if (smart)
             {
                 // Include elapsed stalls, but not this store's issue cycle. Eligible
@@ -61,19 +151,142 @@ namespace PX86.PS2Emulator.VU.VU1
             }
             x.CmpMem32Imm8(Reg.State, St.XgkickCycleCredit, VU1.XgkickCyclesPerQword);
             int notDue = x.JlRel32Placeholder();
+            int skip = -1;
+            if (smart && _smartV2Emit)
+            {
+                // The drain only has to run before a store that lands in what it would copy
+                // now: the credit-paid qwords from the cursor on, one contiguous run of data
+                // memory (tags are qwords of it and cost credit like the rest). A store
+                // anywhere else leaves those bytes as they are, so the transfer is the same
+                // whenever the drain takes them -- the next store into them, the next XGKICK,
+                // or the replay of this store's drain (XgkickMarkCredit) at the next event or
+                // exit. A kick still being armed always drains.
+                x.CmpMem32Imm8(Reg.State, St.XgkickRequestPending, 0);
+                int arming = x.JnzRel32Placeholder();
+                StoreQword(RCX);
+                x.Sub32(RCX, Reg.State, St.XgkickQwordAddress);
+                x.And32Imm(RCX, 0x3FF);
+                x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
+                x.Sar32Imm(RAX, CreditShift);
+                x.Cmp32RegReg(RCX, RAX);
+                int drainNow = x.JbRel32Placeholder();
+                x.Mov64(RAX, Reg.State, St.SmartXgBase);
+                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
+                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                skip = x.JmpRel32Placeholder();
+                x.PatchRel32(drainNow, x.Position);
+                x.PatchRel32(arming, x.Position);
+            }
             x.SubRspImm32(8);
             EmitCallRoutine(x, Routine.XgkickDrain);
             x.AddRspImm32(8);
             // GIF backpressure leaves the untransferred bytes in DMEM. The store
             // still issues; this is not a second XGKICK's transfer-completion wait.
             x.PatchRel32(notDue, x.Position);
+            if (skip >= 0) x.PatchRel32(skip, x.Position);
             x.PatchRel32(idle, x.Position);
         }
 
         // Result in EAX: 1 = VU1 carries on, 0 = the GIF would not take the qword
         // and the run ends, exactly as the managed drain's return value.
+        // smartV2: the drain a store skipped (XgkickMarkCredit), run now with the credit it
+        // would have had there; the credit paid since goes back on top. A drain is chunk
+        // invariant -- one call with the sum of the credits is the calls one after another --
+        // so the transfer stands exactly where the per-store drains would have left it. The
+        // store's drain ran before any later XGKICK was recorded: a request pending since,
+        // and the drain-due flag, are held out of it and put back.
+        // The credit at the mark is the credit (as of SmartXgBase) plus the cycles from
+        // SmartXgBase to the mark, which may be either side of it.
+        private static void EmitXgkickMarkReplay(X64Emitter x)
+        {
+            x.Mov64(RAX, Reg.State, St.XgkickMarkTime);
+            x.Test64RegReg(RAX, RAX);
+            int none = x.JzRel32Placeholder();
+            x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xF0); x.Code.Add(63);   // btr rax, 63
+            x.Sub64(RAX, Reg.State, St.SmartXgBase);
+            x.MovMem32(Reg.State, St.XgkickMarkRest, RAX);
+            x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+            // Two pushes and eight more: the same 8 mod 16 the callers' own drain calls take.
+            x.Mov32(RCX, Reg.State, St.XgkickRequestPending);
+            x.Push(RCX);
+            x.Mov32(RCX, Reg.State, St.XgkickDrainDue);
+            x.Push(RCX);
+            x.SubRspImm32(8);
+            x.MovMem32Imm32(Reg.State, St.XgkickRequestPending, 0);
+            EmitCallRoutine(x, Routine.XgkickDrain);
+            x.AddRspImm32(8);
+            x.Pop(RCX);
+            x.MovMem32(Reg.State, St.XgkickDrainDue, RCX);
+            x.Pop(RCX);
+            x.MovMem32(Reg.State, St.XgkickRequestPending, RCX);
+            x.Mov32(RAX, Reg.State, St.XgkickMarkRest);
+            x.Neg32(RAX);
+            x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+            x.PatchRel32(none, x.Position);
+        }
+
+        // ---- the extent walk (smartV2), called from a store's test ----
+        // RSI the run state, R12 data memory; ExtentStart = the cursor, ExtentLen = the qwords
+        // from it to the end of the EOP packet the tags lead to (capped at all 1024). The tags
+        // are read as the drain's packet loader reads them. Touches RAX, RCX, RDX, R8, R9, R11.
+        internal static long XgkickExtentEntry;
+
+        private static void EmitXgkickExtentRoutine(X64Emitter x)
+        {
+            x.Mov32(RAX, Reg.State, St.XgkickQwordAddress);
+            x.MovMem32(Reg.State, St.XgkickExtentStart, RAX);
+            x.Mov32(RCX, Reg.State, St.XgkickQwordsRemaining);
+            x.CmpMem32Imm8(Reg.State, St.XgkickEndPacket, 0);
+            var done = new System.Collections.Generic.List<int>();
+            var full = new System.Collections.Generic.List<int>();
+            done.Add(x.JnzRel32Placeholder());                  // inside the EOP packet already
+            int walk = x.Position;
+            x.Cmp32Imm(RCX, 1024); full.Add(x.JaeRel32Placeholder());
+            x.MovReg32Reg32(RDX, RAX);
+            x.Add32RegReg(RDX, RCX);
+            x.And32Imm(RDX, 0x3FF);
+            x.Shl64Imm(RDX, 4);
+            x.Add64RegReg(RDX, Reg.Data);
+            x.Mov64(R8, RDX, 0);                                // the tag's low half
+            x.MovReg32Reg32(R9, R8);
+            x.And32Imm(R9, 0x7FFF);                             // NLOOP
+            x.MovReg64Reg64(RDX, R8);
+            x.Shr64Imm(RDX, 58);
+            x.And32Imm(RDX, 3);                                 // FLG
+            x.Cmp32Imm(RDX, 2);
+            int nloopOnly = x.JaeRel32Placeholder();
+            x.MovReg64Reg64(R11, R8);
+            x.Shr64Imm(R11, 60);                                // NREG, 0 = 16
+            int nregGiven = x.JnzRel32Placeholder();
+            x.MovReg32Imm32(R11, 16);
+            x.PatchRel32(nregGiven, x.Position);
+            x.Imul32RegReg(R9, R11);
+            x.Cmp32Imm(RDX, 1);
+            int packed = x.JnzRel32Placeholder();
+            x.Add32Imm(R9, 1);
+            x.Shr32Imm(R9, 1);
+            x.PatchRel32(packed, x.Position);
+            x.PatchRel32(nloopOnly, x.Position);
+            x.Add32Imm(R9, 1);                                  // the packet: its tag and payload
+            x.Add32RegReg(RCX, R9);
+            x.Test32Imm(R8, 0x8000); done.Add(x.JnzRel32Placeholder());   // EOP
+            x.Cmp32Imm(R9, 1024); full.Add(x.JaeRel32Placeholder());     // the transfer ends there
+            x.PatchRel32(x.JmpRel32Placeholder(), walk);
+            foreach (int j in full) x.PatchRel32(j, x.Position);
+            x.MovReg32Imm32(RCX, 1024);
+            foreach (int j in done) x.PatchRel32(j, x.Position);
+            x.Cmp32Imm(RCX, 1024);
+            int within = x.JbeRel32Placeholder();
+            x.MovReg32Imm32(RCX, 1024);
+            x.PatchRel32(within, x.Position);
+            x.MovMem32(Reg.State, St.XgkickExtentLen, RCX);
+            x.Ret();
+        }
+
         private static void EmitXgkickDrain(X64Emitter x, bool cdi = false, bool admissionCache = false)
         {
+            // Any drain takes the transfer up to now: a skipped store's mark is spent.
+            x.MovMem64Imm32(Reg.State, St.XgkickMarkTime, 0);
             // ---- mid-packet, FIFO known free ----
             // What the loop below does when nothing is being armed, the GIF's admission is
             // known open, and the credit's qwords end before the packet, the data-memory wrap
@@ -197,6 +410,16 @@ namespace PX86.PS2Emulator.VU.VU1
 
             x.MovMem32Imm32(Reg.State, St.XgkickStreamed, 0);
 
+            // Packet merging: whole non-EOP packets the GIF would take straight away are deferred
+            // (XgkickMergeQwords from XgkickMergeStart) and published together by the flush below,
+            // before anything else the loop does with the GIF and before it leaves. The publish
+            // stops at a packet boundary where a separate publication would not have gone on as
+            // this one does; the flush then rewinds the cursor to the first packet it did not
+            // take, and the loop carries on from there exactly as it would have.
+            bool merge = !cdi;
+            var eopJoined = new System.Collections.Generic.List<int>();
+            var callFlush = new System.Collections.Generic.List<int>();
+
             // ---- while (enabled && credit >= XgkickCyclesPerQword) ----
             int loopTop = x.Position;
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
@@ -207,6 +430,16 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov32(RAX, Reg.State, St.XgkickStreamed);
             x.Cmp32Imm(RAX, 0xFFFF);
             int withinBound = x.JleRel32Placeholder();
+            if (merge)
+            {
+                // The bound counts deferred packets: publish them first (a rewind lowers it).
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                int nothingDeferred = x.JzRel32Placeholder();
+                callFlush.Add(x.CallRel32Placeholder());
+                x.Test64RegReg(RAX, RAX);
+                x.PatchRel32(x.JnzRel32Placeholder(), loopTop);
+                x.PatchRel32(nothingDeferred, x.Position);
+            }
             x.MovMem32Imm32(Reg.State, St.XgkickEnabled, 0);
             x.MovMem32Imm32(Reg.State, St.XgkickQwordsRemaining, 0);
             x.MovMem32Imm32(Reg.State, St.XgkickEndPacket, 0);
@@ -217,12 +450,22 @@ namespace PX86.PS2Emulator.VU.VU1
             // ---- the packet's tag, when the previous one is spent ----
             x.CmpMem32Imm8(Reg.State, St.XgkickQwordsRemaining, 0);
             int havePacket = x.JnzRel32Placeholder();
-            int zeroSizedPacket = EmitLoadNextXgkickPacket(x);
+            int zeroSizedPacket = EmitLoadNextXgkickPacket(x, merge ? () =>
+            {
+                // An oversized tag ends the transfer: the deferred packets go first.
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                int nothingDeferred = x.JzRel32Placeholder();
+                callFlush.Add(x.CallRel32Placeholder());
+                x.Test64RegReg(RAX, RAX);
+                x.PatchRel32(x.JnzRel32Placeholder(), loopTop);
+                x.PatchRel32(nothingDeferred, x.Position);
+            } : null);
             x.CmpMem32Imm8(Reg.State, St.XgkickQwordsRemaining, 0);
             int emptyAfterLoad = x.JzRel32Placeholder();
             x.PatchRel32(havePacket, x.Position);
 
             // ---- admission ----
+            int admissionTop = x.Position;
             x.Mov64(RAX, Reg.State, St.GifCanAcceptPath1);
             x.CallReg(RAX);
             // CanAcceptPath1X86 returns available qword credit. With nothing queued at the
@@ -268,6 +511,108 @@ namespace PX86.PS2Emulator.VU.VU1
             int noWrapClamp = x.JleRel32Placeholder();
             x.MovReg32Reg32(RAX, R11);
             x.PatchRel32(noWrapClamp, x.Position);
+
+            if (merge)
+            {
+                // Deferrable: the GIF wholly open (no admission limit), nothing staged, the whole
+                // packet transferable now, before the wrap, and not the transfer's last (EOP).
+                var notDeferrable = new System.Collections.Generic.List<int>();
+                x.Cmp32Imm(R9, 0x7FFF); notDeferrable.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(Reg.State, St.XgkickStagingQwords, 0); notDeferrable.Add(x.JnzRel32Placeholder());
+                x.Cmp32RegReg(RAX, RCX); notDeferrable.Add(x.JnzRel32Placeholder());
+                x.Cmp32RegReg(RAX, R11); notDeferrable.Add(x.JgeRel32Placeholder());
+                x.Cmp32Imm(RAX, 0); notDeferrable.Add(x.JleRel32Placeholder());
+                // Its tag (at the cursor): PACKED with every descriptor batchable -- anything else
+                // the publish would give back.
+                x.Push(RAX); x.Push(RCX);
+                var tagRefused = new System.Collections.Generic.List<int>();
+                x.Mov32(RDX, Reg.State, St.XgkickQwordAddress);
+                x.Shl64Imm(RDX, 4);
+                x.Add64RegReg(RDX, Reg.Data);
+                x.Mov64(R8, RDX, 0);                                // the tag's low half
+                x.MovReg64Reg64(RCX, R8);
+                x.Shr64Imm(RCX, 58);
+                x.Test32Imm(RCX, 3); tagRefused.Add(x.JnzRel32Placeholder());
+                x.Shr64Imm(R8, 60);                                 // NREG, 0 = 16
+                x.Test64RegReg(R8, R8);
+                int nregGiven = x.JnzRel32Placeholder();
+                x.MovReg32Imm32(R8, 16);
+                x.PatchRel32(nregGiven, x.Position);
+                x.Mov64(RDX, RDX, 8);                               // the register list
+                x.Cmp32Imm(R8, 1);
+                int several = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(RCX, RDX);
+                x.And32Imm(RCX, 0xF);
+                x.Cmp32Imm(RCX, 0xF); tagRefused.Add(x.JeRel32Placeholder());
+                x.PatchRel32(several, x.Position);
+                x.MovReg64Imm64(RAX, (long)MergeBatchable);
+                int descTop = x.Position;
+                x.MovReg32Reg32(RCX, RDX);
+                x.And32Imm(RCX, 0xF);
+                x.Movzx32FromMem8BaseIndexDisp(RCX, RAX, RCX, 0);
+                x.Test32Imm(RCX, 1); tagRefused.Add(x.JzRel32Placeholder());
+                x.Shr64Imm(RDX, 4);
+                x.Sub32Imm(R8, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), descTop);
+                x.Pop(RCX); x.Pop(RAX);
+                int tagNative = x.JmpRel32Placeholder();
+                foreach (int j in tagRefused) x.PatchRel32(j, x.Position);
+                x.Pop(RCX); x.Pop(RAX);
+                notDeferrable.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(tagNative, x.Position);
+                // The packet a rewind gave back goes out on its own, once.
+                x.Mov32(RDX, Reg.State, St.XgkickQwordAddress);
+                x.Add32Imm(RDX, 1);
+                x.Cmp32(RDX, Reg.State, St.XgkickMergeSkip);
+                int notSkipped = x.JnzRel32Placeholder();
+                x.MovMem32Imm32(Reg.State, St.XgkickMergeSkip, 0);
+                notDeferrable.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(notSkipped, x.Position);
+                // The transfer's last (EOP) packet behind deferred ones joins them: one
+                // publication, told it is the last (MergeMode 2), instead of the flush and this
+                // packet's own. The publication gives it back (the rewind below) where its own
+                // would not have gone on as this one does; taken, the transfer is over exactly
+                // as after that publication. Alone it goes out as before.
+                x.CmpMem32Imm8(Reg.State, St.XgkickEndPacket, 0);
+                int notEop = x.JzRel32Placeholder();
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                notDeferrable.Add(x.JzRel32Placeholder());
+                x.Add32MemReg(Reg.State, St.XgkickMergeQwords, RAX);
+                x.MovMem32(Reg.State, St.XgkickMergeEop, RAX);
+                x.MovMem32(Reg.State, St.XgkickTransferable, RAX);
+                EmitAdvanceXgkickCursor(x);
+                x.MovMem32Imm32(Reg.State, St.XgkickMergeFinal, 1);
+                callFlush.Add(x.CallRel32Placeholder());
+                x.Test64RegReg(RAX, RAX);
+                x.PatchRel32(x.JnzRel32Placeholder(), loopTop);
+                x.MovMem32Imm32(Reg.State, St.XgkickBoundary, 1);
+                x.MovMem32Imm32(Reg.State, St.XgkickStagingQwords, 0);
+                x.MovMem32Imm32(Reg.State, St.XgkickEnabled, 0);
+                x.MovMem32Imm32(Reg.State, St.XgkickEndPacket, 0);
+                x.AndMem32Imm32(Reg.Vu, Vu.VPU_STAT, unchecked((int)~0x1000u));
+                eopJoined.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(notEop, x.Position);
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                int haveStart = x.JnzRel32Placeholder();
+                x.Mov32(RDX, Reg.State, St.XgkickQwordAddress);
+                x.MovMem32(Reg.State, St.XgkickMergeStart, RDX);
+                x.PatchRel32(haveStart, x.Position);
+                x.Add32MemReg(Reg.State, St.XgkickMergeQwords, RAX);
+                x.MovMem32(Reg.State, St.XgkickTransferable, RAX);
+                EmitAdvanceXgkickCursor(x);
+                x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
+                // Not deferrable with packets deferred: they go first, then this one is taken
+                // afresh -- its admission asked again (or, after a rewind, from the loop's top).
+                foreach (int j in notDeferrable) x.PatchRel32(j, x.Position);
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                int nothingDeferred = x.JzRel32Placeholder();
+                callFlush.Add(x.CallRel32Placeholder());
+                x.Test64RegReg(RAX, RAX);
+                x.PatchRel32(x.JnzRel32Placeholder(), loopTop);
+                x.PatchRel32(x.JmpRel32Placeholder(), admissionTop);
+                x.PatchRel32(nothingDeferred, x.Position);
+                // Restore what the test clobbered: RAX transferable (recomputed by the original path).
+            }
 
             x.Cmp32Imm(RAX, 0);
             int nothingTransferable = x.JleRel32Placeholder();
@@ -378,14 +723,30 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
 
             // ---- results ----
+            if (merge)
+            {
+                // Leaving with packets deferred: publish them; a rewind gives credit back.
+                x.PatchRel32(loopEnabledDone, x.Position);
+                x.PatchRel32(loopCreditDone, x.Position);
+                x.CmpMem32Imm8(Reg.State, St.XgkickMergeQwords, 0);
+                int nothingDeferred = x.JzRel32Placeholder();
+                callFlush.Add(x.CallRel32Placeholder());
+                x.Test64RegReg(RAX, RAX);
+                x.PatchRel32(x.JnzRel32Placeholder(), loopTop);
+                x.PatchRel32(nothingDeferred, x.Position);
+            }
             x.PatchRel32(nothingInFlight, x.Position);
-            x.PatchRel32(loopEnabledDone, x.Position);
-            x.PatchRel32(loopCreditDone, x.Position);
+            if (!merge)
+            {
+                x.PatchRel32(loopEnabledDone, x.Position);
+                x.PatchRel32(loopCreditDone, x.Position);
+            }
             x.PatchRel32(boundToDone, x.Position);
             x.PatchRel32(zeroSizedPacket, x.Position);
             x.PatchRel32(emptyAfterLoad, x.Position);
             x.PatchRel32(nothingTransferable, x.Position);
             x.PatchRel32(transferComplete, x.Position);
+            foreach (int j in eopJoined) x.PatchRel32(j, x.Position);
             x.MovReg32Imm32(RAX, 1);
             int drainDone = x.JmpRel32Placeholder();
 
@@ -404,6 +765,58 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(Reg.Pair, X64Reg.RSP, 32);
             x.AddRspImm32(48);
             x.Ret();
+
+            if (merge)
+            {
+                // ---- flush: publish the deferred packets (EAX = 1 when it rewound) ----
+                // Told it is not the transfer's last batch (XgkickTransferable -1) and to stop at
+                // a packet boundary it would not have crossed as separate publications; what it
+                // did not take is given back to the cursor, the credit and the stream count.
+                int flush = x.Position;
+                foreach (int c in callFlush) x.PatchRel32(c, flush);
+                x.SubRspImm32(40);
+                x.Mov32(RAX, Reg.State, St.XgkickTransferable);
+                x.MovMem32(X64Reg.RSP, 32, RAX);
+                x.MovMem32Imm32(Reg.State, St.XgkickTransferable, -1);
+                x.Mov32(RAX, Reg.State, St.XgkickMergeFinal);
+                x.Add32Imm(RAX, 1);
+                x.MovMem32(Reg.State, St.XgkickMergeMode, RAX);   // 1, or 2: the last is the EOP packet
+                x.MovMem32Imm32(Reg.State, St.XgkickMergeFinal, 0);
+                x.Mov32(RCX, Reg.State, St.XgkickMergeQwords);
+                x.MovMem32(Reg.State, St.XgkickPublishTaken, RCX);
+                x.Mov32(RDX, Reg.State, St.XgkickMergeStart);
+                x.Shl64Imm(RDX, 4);
+                x.Add64RegReg(RDX, Reg.Data);
+                if (admissionCache) x.MovMem32Imm32(Reg.State, St.XgkickAdmissionOpen, 0);
+                EmitCallRoutine(x, Routine.ManagedXgkickPublish);
+                x.MovMem32Imm32(Reg.State, St.XgkickMergeMode, 0);
+                x.Mov32(RAX, X64Reg.RSP, 32);
+                x.MovMem32(Reg.State, St.XgkickTransferable, RAX);
+                x.Mov32(RCX, Reg.State, St.XgkickMergeQwords);
+                x.MovMem32Imm32(Reg.State, St.XgkickMergeQwords, 0);
+                x.Sub32(RCX, Reg.State, St.XgkickPublishTaken);
+                int allTaken = x.JzRel32Placeholder();
+                x.Mov32(RAX, Reg.State, St.XgkickQwordAddress);
+                x.Sub32RegReg(RAX, RCX);
+                x.And32Imm(RAX, 0x3FF);
+                x.MovMem32(Reg.State, St.XgkickQwordAddress, RAX);
+                x.Add32Imm(RAX, 1);
+                x.MovMem32(Reg.State, St.XgkickMergeSkip, RAX);
+                x.MovMem32Imm32(Reg.State, St.XgkickQwordsRemaining, 0);
+                x.MovMem32Imm32(Reg.State, St.XgkickEndPacket, 0);
+                x.Mov32(RAX, Reg.State, St.XgkickStreamed);
+                x.Sub32RegReg(RAX, RCX);
+                x.MovMem32(Reg.State, St.XgkickStreamed, RAX);
+                x.Shl32Imm(RCX, CreditShift);
+                x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RCX);
+                x.MovReg32Imm32(RAX, 1);
+                x.AddRspImm32(40);
+                x.Ret();
+                x.PatchRel32(allTaken, x.Position);
+                x.Xor32RegReg(RAX, RAX);
+                x.AddRspImm32(40);
+                x.Ret();
+            }
         }
 
         // qwordAddress += transferable (wrapping the 1024-qword data memory),
@@ -436,7 +849,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // XgkickQwordsRemaining and its EOP into XgkickEndPacket. Returns the
         // placeholder for the one exit the hardware has -- a packet of no qwords,
         // which ends the transfer.
-        private static int EmitLoadNextXgkickPacket(X64Emitter x)
+        private static int EmitLoadNextXgkickPacket(X64Emitter x, Action beforeOversized = null)
         {
             // wordIndex = (qwordAddress << 2) & 0x0FFF, and the tag's two low words.
             x.Mov32(RAX, Reg.State, St.XgkickQwordAddress);
@@ -488,6 +901,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Add32Imm(RAX, 1);
             x.Cmp32Imm(RAX, 1024);
             int sized = x.JlRel32Placeholder();
+            beforeOversized?.Invoke();
             x.MovMem32Imm32(Reg.State, St.XgkickEnabled, 0);
             x.MovMem32Imm32(Reg.State, St.XgkickQwordsRemaining, 0);
             x.MovMem32Imm32(Reg.State, St.XgkickEndPacket, 0);

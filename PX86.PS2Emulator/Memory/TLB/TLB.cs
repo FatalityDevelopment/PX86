@@ -47,13 +47,12 @@ namespace PX86.PS2Emulator.Memory
                 table = new MapEntry[1 << 20]; //MapEntry[4096];
                 tableHandles = new MapEntry2[1 << 20];
                 Initialize_EE_Table();
-                if (Environment.GetEnvironmentVariable("PX86_PS2_NO_UNMAPPEDTYPE") != "1") // DIAG
-                    unsafe
-                    {
-                        for (int i = 0; i < table.Length; i++)
-                            if (table[i].mem32 == null)
-                                table[i].ramType = RAM_TYPE_UNMAPPED;
-                    }
+                unsafe
+                {
+                    for (int i = 0; i < table.Length; i++)
+                        if (table[i].mem32 == null)
+                            table[i].ramType = RAM_TYPE_UNMAPPED;
+                }
             }
             else if (cpu == 1) // IOP
             {

@@ -65,6 +65,10 @@ namespace PX86
 
             [FieldOffset(44)] public short MacroOffset16; // same low 16 bits as Imm and uImm
 
+            // On the first entry of each 1024-entry (4 KB) page only: set once any entry of
+            // the page has been cacheValid. Never cleared but by clearing the whole cache, so
+            // a page with it clear holds no valid entry (the EE stores' code test skips it).
+            [FieldOffset(68)] public byte pageMayHoldCode;
             [FieldOffset(69)] public byte breakPointOpType;
             [FieldOffset(70)] public byte breakPointFlags;
             [FieldOffset(71)] public byte breakPointResume;

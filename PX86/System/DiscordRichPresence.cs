@@ -26,6 +26,7 @@ namespace PX86
         private const string GBA_APP_ID = "1565951631240200232";
         private const string PS1_APP_ID = "1565951889252556860";
         private const string PS2_APP_ID = "1562246818618937465";
+        private const string GC_APP_ID = "1571275086604795964";
 
         /// <summary>
         /// Initializes immediately on construction to layout your basic main menu state.
@@ -67,6 +68,7 @@ namespace PX86
                 "GBA" => GBA_APP_ID,
                 "PS1" => PS1_APP_ID,
                 "PS2" or "Playstation 2" or "PlayStation 2" => PS2_APP_ID,
+                "GC" or "GameCube" => GC_APP_ID,
                 _ => BASE_APP_ID
             };
 

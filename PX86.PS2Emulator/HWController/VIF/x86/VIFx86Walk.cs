@@ -84,7 +84,6 @@ namespace PX86.PS2Emulator.HWController
             int sGifWait = St.GifWait;
 
             void Commit() { x.MovReg64Imm64(RAX, commit); x.CallReg(RAX); }
-            void Diag(long* counter) { x.MovReg64Imm64(R11, (long)counter); x.AddMem64Imm8(R11, 0, 1); } // DIAG
             void Managed(nint fn)
             {
                 x.MovReg64Imm64(R11, sched);
@@ -160,7 +159,6 @@ namespace PX86.PS2Emulator.HWController
             }
             void FireMfifoEmpty()
             {
-                Diag(Diagnostics.WalkNative + Diagnostics.WalkMfifoEmpty); // DIAG
                 Managed(Dmac.NativeFireMfifoEmptyEntry);
             }
             // EAX = 1 when any of the unit's stall flags is set.
@@ -554,7 +552,6 @@ namespace PX86.PS2Emulator.HWController
                 x.Mov32(RCX, RBP, W_TagAddr);
                 Align(RCX);
                 x.MovMem32(RBP, W_TagAddr, RCX);
-                Diag(Diagnostics.WalkCounters + 1); // DIAG
                 // The tag in main RAM, read straight; anything else is the managed loop's.
                 x.Test32Imm(RCX, unchecked((int)0x80000000u));
                 toHandover.Add(x.JnzRel32Placeholder());
@@ -580,6 +577,15 @@ namespace PX86.PS2Emulator.HWController
                 x.Shl32Imm(RDX, 4);
                 Increment(RCX, RDX);
                 x.MovMem32(RBP, W_NextAfter, RCX);
+                // The next tag and the start of its payload, on their way into the cache while
+                // this one is walked (the ring is read once, in order, long after it was written).
+                // A prefetch has no effect but timing: an SPR or out-of-range address is harmless.
+                for (int line = 0; line < 4; line++)
+                {
+                    x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0x18); x.Code.Add(0x8C); x.Code.Add(0x08);   // prefetcht0 [r8 + rcx + disp32]
+                    int disp = line * 64;
+                    x.Code.Add((byte)disp); x.Code.Add((byte)(disp >> 8)); x.Code.Add(0); x.Code.Add(0);
+                }
                 // Handed back untouched: REFS, a CALL with both ASRs full, a payload reaching
                 // the bus-error region.
                 x.Mov32(R9, RBP, W_Id);
@@ -771,7 +777,6 @@ namespace PX86.PS2Emulator.HWController
 
                 // ---------------- PauseVifChain (source chain) ----------------
                 foreach (int j in toPause) x.PatchRel32(j, x.Position);
-                Diag(Diagnostics.VifChainPauses + 1); // DIAG
                 x.Mov32(RAX, RBP, P_Madr);
                 Align(RAX);                                                  // storedMadr
                 x.Mov32(RCX, RBP, P_Tag);
@@ -941,8 +946,6 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.HandlerExecuting)), 1);
             x.MovReg64Imm64(R13, sched);
             x.MovMem32Imm32(R13, 20, 1);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkRan); // DIAG
-            Diag(Diagnostics.WalkCounters + 0); // DIAG
 
             if (chain)
                 EmitChainBody();
@@ -1027,7 +1030,6 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(resumeSent, x.Position);
             x.CmpMem32Imm8(RBP, W_Drained, 0);
             int resumeDrained = x.JnzRel32Placeholder();
-            Diag(Diagnostics.Vif1MfifoPauseSite + 0); // DIAG
             PauseFrom(T_Next, 0, T_Remaining, skip: 0, payloadResume: 1, plain: 0, plainSpill: W_Plain);
             x.PatchRel32(resumeDrained, x.Position);
             x.Mov32(RCX, RBP, T_Next);
@@ -1079,11 +1081,9 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RCX, RBP, W_TagAddr);
             Wrap(RCX, RDX);
             x.MovMem32(RBP, W_TagAddr, RCX);
-            Diag(Diagnostics.WalkCounters + 1); // DIAG
             QwcInMfifo();
             x.Cmp32Imm(RAX, 0);
             int tagAvailable = x.JnzRel32Placeholder();
-            Diag(Diagnostics.WalkCounters + 2); // DIAG
             FireMfifoEmpty();
             x.CmpMem32Imm8(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), 0);
             toComplete.Add(x.JnzRel32Placeholder());
@@ -1125,6 +1125,15 @@ namespace PX86.PS2Emulator.HWController
             x.Add32Imm(RDX, 16);
             Wrap(RDX, R8);
             x.MovMem32(RBP, W_NextAfter, RDX);
+            // The next tag and the start of its payload, on their way into the cache while this
+            // one is walked (the ring is read once, in order, long after it was written).
+            x.MovReg64Imm64(R8, eeRam);
+            for (int line = 0; line < 4; line++)
+            {
+                x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0x18); x.Code.Add(0x8C); x.Code.Add(0x10);   // prefetcht0 [r8 + rdx + disp32]
+                int disp = line * 64;
+                x.Code.Add((byte)disp); x.Code.Add((byte)(disp >> 8)); x.Code.Add(0); x.Code.Add(0);
+            }
             // Tags handed back untouched: a CALL with both ASRs full, and a plain-RAM payload
             // whose range reaches the bus-error region (only managed code raises that fault).
             x.Mov32(R9, RBP, W_Id);
@@ -1160,13 +1169,11 @@ namespace PX86.PS2Emulator.HWController
             EmitTagWords(x, state, parser, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, RetainedBlocked, stateBase, dmacNative, eeRam, vu1Run);
             x.CmpMem32Imm8(RBP, TW_Drained, 0);
             int tagWordsTaken = x.JnzRel32Placeholder();
-            Diag(Diagnostics.Vif1MfifoPauseSite + 1); // DIAG
             PauseFrom(-1, HwD1Madr, -1, skip: 0, payloadResume: 0, plain: 1, skipFromAccepted: 1);
             x.PatchRel32(tagWordsTaken, x.Position);
             Promote();
             x.Cmp32Imm(RAX, 0);
             int noStall = x.JzRel32Placeholder();
-            Diag(Diagnostics.Vif1MfifoPauseSite + 2); // DIAG
             PauseFrom(-1, HwD1Madr, -1, skip: 1, payloadResume: 0, plain: 1);
             x.PatchRel32(noStall, x.Position);
             x.PatchRel32(noTte, x.Position);
@@ -1301,7 +1308,6 @@ namespace PX86.PS2Emulator.HWController
             int payloadDrained = x.JnzRel32Placeholder();
             x.Mov32(RAX, RBP, W_Plain);
             x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), RAX);
-            Diag(Diagnostics.Vif1MfifoPauseSite + 3); // DIAG
             PauseFrom(W_PostMadr, 0, W_Remaining, skip: 0, payloadResume: 1, plain: 0, plainSpill: W_Plain);
             x.PatchRel32(payloadDrained, x.Position);
             x.CmpMem32Imm8(RBP, W_Done, 0);
@@ -1309,7 +1315,6 @@ namespace PX86.PS2Emulator.HWController
             Promote();
             x.Cmp32Imm(RAX, 0);
             int noPayloadStall = x.JzRel32Placeholder();
-            Diag(Diagnostics.Vif1MfifoPauseSite + 4); // DIAG
             PauseFrom(W_PostMadr, 0, -1, skip: 0, payloadResume: 0, plain: 0);
             x.PatchRel32(noPayloadStall, x.Position);
             x.PatchRel32(nextTagWalk, x.Position);
@@ -1317,7 +1322,6 @@ namespace PX86.PS2Emulator.HWController
 
             // The walk limit: pause on the next tag and let the DMAC resume it.
             x.PatchRel32(walkLimit, x.Position);
-            Diag(Diagnostics.Vif1MfifoPauseSite + 5); // DIAG
             x.Mov32(RAX, R14, HwD1Madr);
             x.MovMem32(RBP, P_Madr, RAX);
             x.Mov32(RAX, RBP, W_TagAddr);
@@ -1334,7 +1338,6 @@ namespace PX86.PS2Emulator.HWController
 
             // ---------------- PauseVifChain (MFIFO) ----------------
             foreach (int j in toPause) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.VifChainPauses + 3); // DIAG
             x.Mov32(RAX, RBP, P_Madr);
             x.CmpMem32Imm8(RBP, P_Plain, 0);
             int storedPlain = x.JnzRel32Placeholder();
@@ -1394,7 +1397,6 @@ namespace PX86.PS2Emulator.HWController
             // ---------------- exits ----------------
             int exitCommon;
             foreach (int j in toHandover) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkTagHandover); // DIAG
             x.MovReg64Imm64(R10, dmacNative);
             x.MovMem32Imm32(R10, (int)Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.WalkHandover)), chain ? 2 : 1);
             x.Mov32(RAX, RBP, W_TagAddr);
@@ -1419,7 +1421,6 @@ namespace PX86.PS2Emulator.HWController
             int epilogue = x.JmpRel32Placeholder();
 
             foreach (int j in toDecline) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkDeclined); // DIAG
             x.Xor32RegReg(RAX, RAX);
             x.PatchRel32(epilogue, x.Position);
             x.Add64Imm(X64Reg.RSP, WalkFrame);
@@ -1613,7 +1614,6 @@ namespace PX86.PS2Emulator.HWController
 
             // The rest of the transfer in managed DirectLoop (it ends DmaTransfer itself).
             foreach (int j in dlContinue) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkTransferContinued); // DIAG
             x.MovReg64Reg64(RCX, RSI);
             x.Mov32(RDX, RBP, D_Scratch);
             x.Mov32(R8, RBP, D_ByteOffset);
@@ -1625,7 +1625,6 @@ namespace PX86.PS2Emulator.HWController
 
             // RetainAfterSynchronizedCommand: the rest of the transfer into the retained input.
             foreach (int j in dlRetain) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkRetained); // DIAG
             x.Cmp32RegReg(RDI, R12);
             int nothingLeft = x.JgeRel32Placeholder();
             x.Mov32(RAX, RBX, St.DeferredInputCount);
@@ -1707,7 +1706,6 @@ namespace PX86.PS2Emulator.HWController
 
             // The whole transfer in managed DmaTransfer.
             foreach (int j in dtManaged) x.PatchRel32(j, x.Position);
-            Diag(Diagnostics.WalkNative + Diagnostics.WalkTransferManaged); // DIAG
             x.Mov32(RCX, RBP, D_Madr);
             x.Mov32(RDX, RBP, D_Qwc);
             x.Mov32(R8, RBP, W_Chcr);
@@ -1890,8 +1888,6 @@ namespace PX86.PS2Emulator.HWController
             synchronizedStop(drainedFalse);
 
             x.PatchRel32(continueManaged, x.Position);
-            x.MovReg64Imm64(R11, (long)(Diagnostics.WalkNative + Diagnostics.WalkTagWordsContinued)); // DIAG
-            x.AddMem64Imm8(R11, 0, 1); // DIAG
             x.MovReg32Imm32(RCX, 2);
             x.Sub32(RCX, RBP, TW_Processed);
             managed(Vif.NativeVif1ContinueTransferWordsEntry);
@@ -1900,8 +1896,6 @@ namespace PX86.PS2Emulator.HWController
 
             foreach (int j in wholeManagedList) x.PatchRel32(j, x.Position);
             x.PatchRel32(wholeManaged2, x.Position);
-            x.MovReg64Imm64(R11, (long)(Diagnostics.WalkNative + Diagnostics.WalkTagWordsManaged)); // DIAG
-            x.AddMem64Imm8(R11, 0, 1); // DIAG
             x.Mov32(RCX, RBP, TW_W0);
             x.Mov32(RDX, RBP, TW_W1);
             x.Mov32(R8, RBP, W_TagAddr);

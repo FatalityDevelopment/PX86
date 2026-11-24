@@ -489,7 +489,6 @@ namespace PX86.PS2Emulator.HWController
             if (request == null || request.Sequence != state >> 4 || request.CompletionScheduled)
                 return;
             atomicResumeScheduled[channel] = false;
-            Diagnostics.Vif1ResumeSource = 14; // DIAG
             ResumeChannel(channel);
         }
 
@@ -510,7 +509,6 @@ namespace PX86.PS2Emulator.HWController
 
         public void ResumeChannel(int channel)
         {
-            Diagnostics.DmaResumes[channel]++; // DIAG
             if (DmaGloballyDisabled)
                 return;
 
@@ -530,9 +528,6 @@ namespace PX86.PS2Emulator.HWController
             ulong beforeDirect = channel == 1 ? hw.vif.Vif1DirectQwordCount : 0;
             byte traceChannel = DmaTrace.CurrentChannel;
             DmaTrace.CurrentChannel = (byte)channel;
-            int resumeSource = Diagnostics.Vif1ResumeSource; // DIAG
-            Diagnostics.Vif1ResumeSource = 0; // DIAG
-            ulong movedBefore = qwordsToDeviceCount[1]; // DIAG
             try
             {
                 // VIF1 runs the emitted walk, the MFIFO drain's or the source chain's; it
@@ -554,7 +549,6 @@ namespace PX86.PS2Emulator.HWController
                 AbortBusError(channel);
             }
             DmaTrace.CurrentChannel = traceChannel;
-            if (channel == 1) Diagnostics.Vif1Resume(resumeSource, qwordsToDeviceCount[1] != movedBefore); // DIAG
             // No implicit retry here either -- see the matching note in StartRequest.
         }
 

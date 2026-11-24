@@ -217,6 +217,12 @@ namespace PX86.PS2Emulator.VU.VU0
             runState->CyclesRan = 0;
             runState->CycleLimit = 0;
             runState->ExitReason = 0;
+            // Nothing is known about the loaded registers: every fast entry verifies first.
+            runState->SmartVfMaybeRaw = 0xFFFFFFFEu;
+            runState->ParkRow = 0;
+            runState->PendingWrites = 0;
+            runState->PendingNext = 0;
+            runState->PendingRelative = 0;
 
             // Restore interpreter cache contents with valid, current function
             // pointers. Older state files have no bitmap and decode on demand.

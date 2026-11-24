@@ -68,6 +68,8 @@ namespace PX86.PS2Emulator.SaveStates
 
                 // Capture the complete machine snapshot first. Do not interleave module
                 // DumpState() calls with ZIP compression/file I/O.
+                HWController.Vif.FlushMirror();
+                HWController.Gif.FlushMirror();
                 eeData = ee.DumpState();
                 iopData = iop.DumpState();
 

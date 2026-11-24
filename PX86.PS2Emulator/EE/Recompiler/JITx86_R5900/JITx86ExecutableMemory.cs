@@ -628,7 +628,51 @@ namespace PX86.PS2Emulator.EE
                         return $"{where} +0x{offset:X}";
                     }
                 }
-                return InArena(address) ? "JIT arena, unrecorded block" : PX86.PS2Emulator.HWController.X86.NativeBuilder.DescribeInstalled(address); // DIAG
+                return InArena(address) ? "JIT arena, unrecorded block" : PX86.PS2Emulator.HWController.X86.NativeBuilder.DescribeInstalled(address);
+            }
+
+            /// <summary>
+            /// Profile-time only: the whole emitted region holding <paramref name="address"/> --
+            /// its name, each pair's or label's offset, and its code bytes -- so a hot VU
+            /// program can be disassembled pair by pair offline.
+            /// </summary>
+            public static void AppendRegionCode(System.Text.StringBuilder sb, long address)
+            {
+                lock (AllocationLock)
+                {
+                    for (int i = regionCount - 1; i >= 0; i--)
+                    {
+                        if (address < regionStart[i] || address >= regionEnd[i])
+                            continue;
+                        string where = regionName[i] ??
+                            (System.IO.Path.GetFileName(regionFile[i] ?? "?") + ":" + regionLine[i]);
+                        long length = regionEnd[i] - regionStart[i];
+                        sb.AppendLine($"--- region {where} @0x{regionStart[i]:X}: {length} bytes");
+                        int[] pairs = regionPairOffsets[i];
+                        if (pairs != null)
+                        {
+                            var line = new System.Text.StringBuilder();
+                            for (int p = 0; p < pairs.Length; p++)
+                            {
+                                if (pairs[p] < 0)
+                                    continue;
+                                string label = regionLabelNames[i] != null ? regionLabelNames[i][p] : $"0x{p * 8:X4}";
+                                line.Append($" [{label}]=0x{pairs[p]:X}");
+                                if (line.Length > 200) { sb.AppendLine("  labels" + line); line.Clear(); }
+                            }
+                            if (line.Length != 0) sb.AppendLine("  labels" + line);
+                        }
+                        unsafe
+                        {
+                            byte* code = (byte*)regionStart[i];
+                            var hex = new System.Text.StringBuilder((int)length * 2);
+                            for (long b = 0; b < length; b++)
+                                hex.Append(code[b].ToString("X2"));
+                            sb.AppendLine($"  code {hex}");
+                        }
+                        return;
+                    }
+                }
             }
 
             /// <summary>
@@ -659,7 +703,6 @@ namespace PX86.PS2Emulator.EE
                             int at = eeAttributionOffsets[atStart + k];
                             sb.AppendLine($"  {((uint)index << 2) | eeBase:X8}  {word}  x64 +0x{at:X}");
                         }
-                        // DIAG: the block's x64 bytes, for offline disassembly.
                         unsafe
                         {
                             long codeLength = regionEnd[i] - regionStart[i];

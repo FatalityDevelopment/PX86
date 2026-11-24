@@ -4,7 +4,7 @@ namespace PX86
 {
     public static unsafe partial class DSP16
     {
-        [StructLayout(LayoutKind.Explicit, Size = 36)]
+        [StructLayout(LayoutKind.Explicit, Size = 88)]
         public struct ICacheEntry
         {
             [FieldOffset(0)] public byte Index;
@@ -22,17 +22,32 @@ namespace PX86
             [FieldOffset(24)] public uint Reg2;
             [FieldOffset(28)] public uint Flags;
             [FieldOffset(32)] public uint Reserved;
+            [FieldOffset(36)] public uint ExtReg0;
+            [FieldOffset(40)] public uint ExtReg1;
+            [FieldOffset(44)] public uint ExtReg2;
+            [FieldOffset(48)] public uint PrimaryWriteMask;
+            // Native DSP cache-head fields. Reverse owners are on the physical
+            // instruction entry, never as a list on the compiled block.
+            [FieldOffset(56)] public nint nativeEntry;
+            [FieldOffset(64)] public byte cacheValid;
+            [FieldOffset(65)] public byte isBlockHead;
+            [FieldOffset(66)] public byte pageMayHoldCode;
+            [FieldOffset(68)] public int ownerCount;
+            [FieldOffset(72)] public int* blockOwners;
+            [FieldOffset(80)] public int nativeCount;
+            [FieldOffset(84)] public int nativeSlowOffset;
         }
         public struct AssemblyStruct { public string Instruction; public string Name; public string Processor; }
         public struct AssemblyForm { public byte Index; public ushort Value; public ushort Mask; public byte Width; }
         public const int INVALID = -1;
-        public const int InstructionCount = 122;
+        public const int InstructionCount = 125;
         private static readonly byte[] OpcodeTable;
-        private static readonly byte[] WidthTable;
+        public static readonly byte[] WidthTable;
         private static readonly GCHandle OpcodeTablePin;
         private static readonly GCHandle WidthPin;
         private static readonly byte* OpcodeTablePtr;
         private static readonly byte* WidthPtr;
+        public static byte* NativeWidthTable => WidthPtr;
         static DSP16()
         {
             OpcodeTable = CreateOpcodeTable();

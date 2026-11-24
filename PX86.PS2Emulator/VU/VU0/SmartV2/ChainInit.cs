@@ -40,8 +40,11 @@ namespace PX86.PS2Emulator.VU.VU0
         // (0), whether it ends in an event, and where it can go next (-1 none, -2 unknown).
         private static byte* _touchKeep;
         private static readonly bool[] _touchEvent = new bool[PairIndexMask + 1];
+        // The delay pair of an E-bit pair with no event of its own: VU0 stops after it.
+        private static readonly bool[] _touchEnd = new bool[PairIndexMask + 1];
         private static readonly int[] _touchNext = new int[PairIndexMask + 1];
         private static readonly int[] _touchTarget = new int[PairIndexMask + 1];
+        private static readonly int[] _touchStamp = new int[PairIndexMask + 1];
         // False until the first relaxation (the all-zero table is "always sync").
         private static bool _touchValid;
 
@@ -74,18 +77,96 @@ namespace PX86.PS2Emulator.VU.VU0
         // to the next event alone.
         private static ulong TouchedRegisters(in VU0.VU_ICacheEntry d)
         {
-            ulong touched = 0;
-            if (d.UpperIndex != global::PX86.MicroUpperAsm.OpIndexes.ASM_UPPER_NOP)
-                touched |= (1UL << d.U_FS) | (1UL << d.U_FT) | (1UL << d.U_FD);
+            // VF: the FMAC read/write descriptors (exact per op -- an ACC or I/Q form's spare
+            // register fields are opcode bits, not registers). An op the emitters do not
+            // support may touch anything.
+            ulong touched = FmacVf(d.FmacRead0) | FmacVf(d.FmacRead1) | FmacVf(d.FmacRead2) |
+                            FmacVf(d.FmacRead3) | FmacVf(d.FmacUpperWrite) | FmacVf(d.FmacLowerWrite);
+            if (d.UpperIndex != global::PX86.MicroUpperAsm.OpIndexes.ASM_UPPER_NOP && !SupportsUpper(d.UpperIndex))
+                touched = ~0UL;
             if (!d.I_BIT && d.LowerIndex >= 0)
             {
                 if (!SupportsLower(d.LowerIndex))
                     touched = ~0UL;
-                touched |= (1UL << d.L_FS) | (1UL << d.L_FT);
+                touched |= LowerVfTouched(in d);
                 touched |= (1UL << (32 + d.L_IS)) | (1UL << (32 + d.L_IT)) | (1UL << (32 + d.L_ID)) | (1UL << 33);
             }
             touched |= 1UL << 32;                  // VI00 is never deferred
             return touched & ~1UL;
+        }
+
+        private static ulong FmacVf(uint desc) => (desc & 0x200u) != 0 ? 1UL << (int)(desc & 0x1Fu) : 0;
+
+        // The VF registers a lower op reads or writes. Its FS/FT fields are VI numbers or
+        // immediate bits for the integer, branch, flag and memory-of-VI ops: counting them as
+        // VF made e.g. IBEQ vi1 "touch" VF01. Any op not listed keeps both fields.
+        private static ulong LowerVfTouched(in VU0.VU_ICacheEntry d)
+        {
+            ulong fs = 1UL << d.L_FS, ft = 1UL << d.L_FT;
+            switch (d.LowerIndex)
+            {
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQD:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MFIR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MFP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RGET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RNEXT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQRT:
+                    return ft;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQD:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MTIR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RINIT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RXOR:
+                    return fs;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_B:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_BAL:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JALR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBNE:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGEZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGTZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLEZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLTZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADD:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADDI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADDIU:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISUB:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISUBIU:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILW:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILWR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISW:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISWR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCGET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCSET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSSET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_WAITP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_WAITQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XGKICK:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XTOP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XITOP:
+                    return 0;
+                default:
+                    // MOVE, MR32, DIV, RSQRT, the EFU ops and anything unknown: both.
+                    if (d.LowerIndex >= global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_EATAN &&
+                        d.LowerIndex <= global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ESUM)
+                        return fs;
+                    return fs | ft;
+            }
         }
 
         // A VU0 parked in a spin loop (Builder.SpinIterationCost) repeats the same iteration
@@ -117,19 +198,23 @@ namespace PX86.PS2Emulator.VU.VU0
         // Refresh after the words of [firstPair, endPair) changed: their own facts (and the
         // pair after, whose successors depend on whether this one branches), then the
         // whole table, since a branch carries a change anywhere.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         internal static void RefreshTouchDistance(int firstPair, int endPair)
         {
             if (TouchDistance == null || _vu == null)
                 return;
             // The words a parked spin was proven from may be the ones that changed.
             _vu.runState->SmartGateRow = 0;
+            _vu.runState->ParkRow = 0;
             int hi = Math.Min(PairIndexMask, endPair);
             int lo = Math.Max(0, firstPair);
             bool factsChanged = !_touchValid;
             uint[] code = _vu.CodeMem;
-            // The pair before lo is read for its E bit and branch only.
-            bool prevE = false, prevBranch = false;
-            for (int p = lo > 0 ? lo - 1 : lo; p <= hi; p++)
+            // The two pairs before lo are read for their E bit and branch only.
+            bool prevE = false, prevBranch = false, prevPrevBranch = false;
+            byte prevFlags = 0;
+            uint prevLower = 0;
+            for (int p = lo > 1 ? lo - 2 : 0; p <= hi; p++)
             {
                 // A pair's facts are a function of its two words. Code that swaps VU0 programs
                 // in and out of the same micro memory constantly: two remembered word
@@ -171,8 +256,15 @@ namespace PX86.PS2Emulator.VU.VU0
                         global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGTZ or
                         global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLEZ or
                         global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLTZ;
+                    // 8: an unconditional branch (B, BAL); 16: a register jump (JR, JALR).
+                    bool always = !d.I_BIT && d.LowerIndex is
+                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_B or
+                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_BAL;
+                    bool register = !d.I_BIT && d.LowerIndex is
+                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JR or
+                        global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JALR;
                     flags = (byte)((d.M_BIT || d.T_BIT || d.D_BIT || memoryPair ? 1 : 0) |
-                        (d.E_BIT ? 2 : 0) | (branch ? 4 : 0));
+                        (d.E_BIT ? 2 : 0) | (branch ? 4 : 0) | (always ? 8 : 0) | (register ? 16 : 0));
 
                     // The newer word pair takes slot 0; the one it displaces, slot 1.
                     _memoWords1[p] = _memoWords0[p];
@@ -199,67 +291,400 @@ namespace PX86.PS2Emulator.VU.VU0
                     keep[7] = 0;
 
                     bool evt = (flags & 1) != 0 || (p > 0 && prevE);
-                    factsChanged |= _touchEvent[p] != evt;
+                    bool end = (flags & 1) == 0 && p > 0 && prevE;
+                    factsChanged |= _touchEvent[p] != evt || _touchEnd[p] != end;
                     _touchEvent[p] = evt;
+                    _touchEnd[p] = end;
 
+                    // A delay pair goes where its branch sends it: the target (an unconditional
+                    // one), the fall-through or the target (a conditional one -- the shorter
+                    // way decides), or unknown (a register jump, or a branch in a delay pair).
                     int next = p < PairIndexMask ? p + 1 : -2;
                     int target = -1;
                     if (p > 0 && prevBranch)
-                        next = -2;
+                    {
+                        int imm = (int)(prevLower & 0x7FFu);
+                        if ((imm & 0x400) != 0) imm -= 0x800;
+                        int branchTarget = (p + imm) & PairIndexMask;   // (p - 1) + 1 + imm
+                        if (prevPrevBranch || (prevFlags & 16) != 0)
+                            next = -2;
+                        else if ((prevFlags & 8) != 0)
+                            next = branchTarget;
+                        else if (next >= 0)
+                            target = branchTarget;
+                        else
+                            next = -2;
+                    }
                     factsChanged |= _touchNext[p] != next || _touchTarget[p] != target;
                     _touchNext[p] = next;
                     _touchTarget[p] = target;
                 }
                 prevE = (flags & 2) != 0;
+                prevPrevBranch = prevBranch;
                 prevBranch = (flags & 4) != 0;
+                prevFlags = flags;
+                prevLower = code[p * 2];
             }
+            // Park prediction reads branch kinds and targets too, which the facts above do
+            // not cover: every rewritten pair's lines are redone.
+            RefreshParkInfo(lo - 70, hi + 2);   // a spin pair reads the two before it
             // Words rewritten with the same registers, events and paths: the table stands.
             if (!factsChanged)
                 return;
             bool wasValid = _touchValid;
             _touchValid = true;
 
-            // A row depends only on the row after it (no branch is followed: next is p + 1
-            // or unknown), so one pass from the highest changed pair down is the fixed point.
-            // Rows above hi kept their facts and successors. Below lo, the first row that
-            // comes out unchanged ends it: every row under it depends on nothing else that
-            // moved. (This ran a full reset and two whole-table sweeps on every VU0 code
-            // upload -- 4% of the emulation thread when VU0 code is swapped constantly.)
+            // A row is the shortest way, in pairs, to a pair touching each register (or to
+            // an event): one more than the nearer of its successors, 0 where it touches.
+            // Branches are followed, so a loop makes rows depend on rows below them: start
+            // every row at "never" (255) and relax until nothing moves -- the shortest-path
+            // fixed point, reached in a few passes (one per backward edge a shortest way
+            // takes). A loop that never touches a register stays at 255 for it: VU0 never
+            // reaches that register from there.
             System.Runtime.Intrinsics.Vector128<byte> one = System.Runtime.Intrinsics.Vector128.Create((byte)1);
-            for (int p = wasValid ? hi : PairIndexMask; p >= 0; p--)
-            {
-                byte* row = TouchDistance + p * TouchDistanceStride;
-                byte* keep = _touchKeep + p * TouchDistanceStride;
-                int next = _touchNext[p];
-                int target = _touchTarget[p];
-                bool evt = _touchEvent[p];
-                bool rowChanged = false;
+            System.Runtime.Intrinsics.Vector128<byte> never = System.Runtime.Intrinsics.Vector128.Create((byte)255);
+            for (int p = 0; p <= PairIndexMask; p++)
                 for (int lane = 0; lane < TouchDistanceStride; lane += 16)
+                    System.Runtime.Intrinsics.Vector128.Store(never, TouchDistance + p * TouchDistanceStride + lane);
+            // After the first pass a row is redone only when a successor moved since it was
+            // last computed (its stamp is this pass or the one before), so the later passes
+            // touch the few rows a loop's back edge feeds.
+            int[] stamp = _touchStamp;
+            for (int p = 0; p <= PairIndexMask; p++)
+                stamp[p] = -2;
+            bool moved = true;
+            for (int pass = 0; moved && pass < 300; pass++)
+            {
+                moved = false;
+                for (int p = PairIndexMask; p >= 0; p--)
                 {
-                    System.Runtime.Intrinsics.Vector128<byte> value;
-                    if (evt)
+                    if (pass > 0)
                     {
-                        value = System.Runtime.Intrinsics.Vector128<byte>.Zero;
+                        int n = _touchNext[p], t = _touchTarget[p];
+                        if (_touchEvent[p] || n < 0 ||
+                            (stamp[n] < pass - 1 && (t < 0 || stamp[t] < pass - 1)))
+                            continue;
                     }
-                    else
+                    bool rowMoved = false;
+                    byte* row = TouchDistance + p * TouchDistanceStride;
+                    byte* keep = _touchKeep + p * TouchDistanceStride;
+                    int next = _touchNext[p];
+                    int target = _touchTarget[p];
+                    bool evt = _touchEvent[p];
+                    bool end = _touchEnd[p];
+                    for (int lane = 0; lane < TouchDistanceStride; lane += 16)
                     {
-                        System.Runtime.Intrinsics.Vector128<byte> after = next >= 0
-                            ? System.Runtime.Intrinsics.Vector128.Load(TouchDistance + next * TouchDistanceStride + lane)
-                            : System.Runtime.Intrinsics.Vector128<byte>.Zero;
-                        if (next >= 0 && target >= 0)
-                            after = System.Runtime.Intrinsics.X86.Sse2.Min(after,
-                                System.Runtime.Intrinsics.Vector128.Load(TouchDistance + target * TouchDistanceStride + lane));
-                        value = System.Runtime.Intrinsics.X86.Sse2.AddSaturate(after, one)
-                              & System.Runtime.Intrinsics.Vector128.Load(keep + lane);
+                        System.Runtime.Intrinsics.Vector128<byte> value;
+                        if (end)
+                        {
+                            // The program's last pair: what it touches, and nothing after it.
+                            // VU0 is stopped from there until a VCALLMS, whose gate finishes it
+                            // first; nothing between two syncs sees the moment it stopped (VU0
+                            // data, VIF0 and the control registers all level it first).
+                            value = System.Runtime.Intrinsics.Vector128.Load(keep + lane);
+                        }
+                        else if (evt)
+                        {
+                            value = System.Runtime.Intrinsics.Vector128<byte>.Zero;
+                        }
+                        else if (next < 0)
+                        {
+                            // Unknown successor: this pair alone, where it touches nothing.
+                            value = one & System.Runtime.Intrinsics.Vector128.Load(keep + lane);
+                        }
+                        else
+                        {
+                            System.Runtime.Intrinsics.Vector128<byte> after =
+                                System.Runtime.Intrinsics.Vector128.Load(TouchDistance + next * TouchDistanceStride + lane);
+                            if (target >= 0)
+                                after = System.Runtime.Intrinsics.X86.Sse2.Min(after,
+                                    System.Runtime.Intrinsics.Vector128.Load(TouchDistance + target * TouchDistanceStride + lane));
+                            value = System.Runtime.Intrinsics.X86.Sse2.AddSaturate(after, one)
+                                  & System.Runtime.Intrinsics.Vector128.Load(keep + lane);
+                        }
+                        if (!System.Runtime.Intrinsics.Vector128.EqualsAll(value, System.Runtime.Intrinsics.Vector128.Load(row + lane)))
+                        {
+                            System.Runtime.Intrinsics.Vector128.Store(value, row + lane);
+                            rowMoved = true;
+                        }
                     }
-                    if (!System.Runtime.Intrinsics.Vector128.EqualsAll(value, System.Runtime.Intrinsics.Vector128.Load(row + lane)))
+                    if (rowMoved)
                     {
-                        System.Runtime.Intrinsics.Vector128.Store(value, row + lane);
-                        rowChanged = true;
+                        stamp[p] = pass;
+                        moved = true;
                     }
                 }
-                if (wasValid && !rowChanged && p < lo)
-                    break;
+            }
+            if (moved) // (cannot happen: 255 passes bound any shortest way) -- never trust it then
+                for (int p = 0; p <= PairIndexMask; p++)
+                    for (int lane = 0; lane < TouchDistanceStride; lane += 16)
+                        System.Runtime.Intrinsics.Vector128.Store(System.Runtime.Intrinsics.Vector128<byte>.Zero, TouchDistance + p * TouchDistanceStride + lane);
+            _ = wasValid;
+        }
+
+        // ---- park prediction ---------------------------------------------------------
+        // TouchDistance stops at every branch: past it VU0 "may touch anything". A VU0
+        // finishing a job right before the spin it waits in for the EE's next go therefore
+        // forced a sync on every transfer of the next job's inputs (Ratchet: ~4M/s). Per pair,
+        // when the straight line from it reaches a conditional VI branch whose fall-through
+        // is a spin testing the same VIs (and nothing on the way writes those VIs), the
+        // branch and the spin decide on the VI values VU0 holds now. ParkCond is that
+        // branch (kind 1 IBEQ / 2 IBNE, is << 8, it << 16), 0 for none; ParkRows the row
+        // the EE gate may use when the values say "stay": 0 for every register the line,
+        // the branch, its delay pair or the spin touches, 255 for the rest -- VU0 parks
+        // before it could touch those, and only an EE write of the VIs (which those rows
+        // keep at 0, so it syncs) lets it out. A run's exit evaluates it for the pair it
+        // stopped before (RuntimeState.ParkRow / ParkPos); the gate reads that.
+        internal static uint* ParkCond;
+        internal static byte* ParkRows;
+        private static readonly ulong[] _parkWords = new ulong[PairIndexMask + 1];
+        private static readonly ulong[] _parkTouched = new ulong[PairIndexMask + 1];
+        private static readonly ushort[] _parkViWrite = new ushort[PairIndexMask + 1];
+        // Lower op index (-1 with the I bit), its IS/IT and its branch target pair.
+        private static readonly int[] _parkOp = new int[PairIndexMask + 1];
+        private static readonly int[] _parkIs = new int[PairIndexMask + 1];
+        private static readonly int[] _parkIt = new int[PairIndexMask + 1];
+        private static readonly int[] _parkTarget = new int[PairIndexMask + 1];
+        private static readonly bool[] _parkKnown = new bool[PairIndexMask + 1];
+        // The previous word pair's facts at each index: code swapped in and out of the same
+        // micro memory alternates between two (the TouchDistance memo does the same).
+        private struct ParkFactSet { public ulong Words, Touched; public ushort ViWrite; public int Op, Is, It, Target; public bool Known; }
+        private static readonly ParkFactSet[] _parkPrev = new ParkFactSet[PairIndexMask + 1];
+
+        // The VI registers a pair's lower op may write (bit per VI, VI00 never). Unknown
+        // ops: all of them.
+        private static ushort ViWriteMask(in VU0.VU_ICacheEntry d)
+        {
+            if (d.I_BIT || d.LowerIndex < 0)
+                return 0;
+            int bits;
+            switch (d.LowerIndex)
+            {
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADD:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISUB:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IOR:
+                    bits = 1 << (d.L_ID & 15); break;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADDI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IADDIU:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISUBIU:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MTIR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILW:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ILWR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XTOP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XITOP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_BAL:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JALR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQD:
+                    bits = 1 << (d.L_IT & 15); break;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQI:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQD:
+                    bits = 1 << (d.L_IS & 15); break;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCGET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FMOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSAND:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSOR:
+                    bits = (1 << (d.L_IT & 15)) | 2; break;
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_B:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBEQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBNE:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGEZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGTZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLEZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLTZ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_DIV:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQRT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RSQRT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_WAITQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_WAITP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_LQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_SQ:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISW:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ISWR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MOVE:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MR32:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MFIR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_MFP:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FCSET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_FSSET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RINIT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RGET:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RNEXT:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_RXOR:
+                case global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_XGKICK:
+                    bits = 0; break;
+                default:
+                    if (d.LowerIndex >= global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_EATAN &&
+                        d.LowerIndex <= global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_ESUM)
+                    {
+                        bits = 0; break;
+                    }
+                    bits = 0xFFFF; break;
+            }
+            return (ushort)(bits & 0xFFFE);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void ParkFacts(int q)
+        {
+            uint[] code = _vu.CodeMem;
+            ulong words = code[q * 2] | ((ulong)code[q * 2 + 1] << 32);
+            if (_parkKnown[q] && _parkWords[q] == words)
+                return;
+            ref ParkFactSet prev = ref _parkPrev[q];
+            ParkFactSet cur = new ParkFactSet
+            {
+                Words = _parkWords[q], Touched = _parkTouched[q], ViWrite = _parkViWrite[q], Op = _parkOp[q],
+                Is = _parkIs[q], It = _parkIt[q], Target = _parkTarget[q], Known = _parkKnown[q]
+            };
+            if (prev.Known && prev.Words == words)
+            {
+                _parkWords[q] = prev.Words; _parkTouched[q] = prev.Touched; _parkViWrite[q] = prev.ViWrite;
+                _parkOp[q] = prev.Op; _parkIs[q] = prev.Is; _parkIt[q] = prev.It; _parkTarget[q] = prev.Target;
+                _parkKnown[q] = true;
+                prev = cur;
+                return;
+            }
+            prev = cur;
+            VU0.VU_ICacheEntry d = _vu.DecodeCyclePair(q);
+            _parkWords[q] = words;
+            _parkTouched[q] = TouchedRegisters(d);
+            _parkViWrite[q] = ViWriteMask(d);
+            _parkOp[q] = d.I_BIT ? -1 : d.LowerIndex;
+            _parkIs[q] = d.L_IS & 15;
+            _parkIt[q] = d.L_IT & 15;
+            int imm = (int)(code[q * 2] & 0x7FFu);
+            if ((imm & 0x400) != 0) imm -= 0x800;
+            _parkTarget[q] = (q + 1 + imm) & PairIndexMask;
+            _parkKnown[q] = true;
+        }
+
+        private static bool ParkIsBranch(int q) => _parkOp[q] is
+            global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_B or global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_BAL or
+            global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JR or global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_JALR or
+            global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBEQ or global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBNE or
+            global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGEZ or global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBGTZ or
+            global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLEZ or global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBLTZ;
+
+        // Recomputes ParkCond/ParkRows for pairs [from, to] (their lines read up to 70 pairs on).
+        // One backward pass: a pair's line ends at the first event or branch at or after it
+        // (q), and what [p, q) touches and which VIs it writes accumulate as p walks down.
+        // (Per pair it rescanned its whole line, every fact re-checked against its words:
+        // ~25k ParkFacts per full upload, 1.4% of the emulation thread in Ratchet.)
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void RefreshParkInfo(int from, int to)
+        {
+            if (ParkCond == null)
+                return;
+            const int IBEQ = global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBEQ;
+            const int IBNE = global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_IBNE;
+            const int B = global::PX86.MicroLowerAsm.OpIndexes.ASM_LOWER_B;
+            int lo = Math.Max(0, from), hi = Math.Min(PairIndexMask, to);
+            if (lo > hi)
+                return;
+            // Every pair a line from [lo, hi] can read: 64 on and its spin's 5 more; the two
+            // before lo for the spin and delay tests.
+            int factsHi = Math.Min(PairIndexMask, hi + 70);
+            for (int k = Math.Max(0, lo - 2); k <= factsHi; k++)
+                ParkFacts(k);
+            int q = -1;
+            ulong accTouched = 0;
+            int accVi = 0;
+            for (int p = factsHi; p >= lo; p--)
+            {
+                bool isEvent = _touchEvent[p];
+                bool isBranch = ParkIsBranch(p);
+                if (isEvent || isBranch)
+                {
+                    q = p;
+                    accTouched = 0;
+                    accVi = 0;
+                }
+                else
+                {
+                    accTouched |= _parkTouched[p];
+                    accVi |= _parkViWrite[p];
+                }
+                if (p > hi)
+                    continue;
+
+                uint cond = 0;
+                ulong all = 0;
+                bool delayPair = p > 0 && ParkIsBranch(p - 1);
+                // Stopped inside the spin itself, before its test (s) or before its back
+                // branch (s + 2): the next test reads the VI values VU0 holds now (nothing in
+                // the spin writes them). Not in a delay pair: its branch already decided.
+                int spin = -1;
+                if (!delayPair && p <= PairIndexMask - 3)
+                {
+                    if (_parkOp[p] is IBEQ or IBNE)
+                        spin = p;
+                    else if (_parkOp[p] == B && p >= 2 && _parkTarget[p] == p - 2 && _parkOp[p - 2] is IBEQ or IBNE)
+                        spin = p - 2;
+                }
+                if (spin >= 0)
+                {
+                    int s = spin;
+                    int op = _parkOp[s];
+                    int vis = _parkIs[s], vit = _parkIt[s];
+                    int viBits = ((1 << vis) | (1 << vit)) & 0xFFFE;
+                    bool shape =
+                        !_touchEvent[s] && _parkTarget[s] != s &&
+                        !ParkIsBranch(s + 1) && !_touchEvent[s + 1] && (_parkViWrite[s + 1] & viBits) == 0 &&
+                        _parkOp[s + 2] == B && _parkTarget[s + 2] == s && !_touchEvent[s + 2] &&
+                        !ParkIsBranch(s + 3) && !_touchEvent[s + 3] && (_parkViWrite[s + 3] & viBits) == 0;
+                    if (shape)
+                    {
+                        all = _parkTouched[s] | _parkTouched[s + 1] | _parkTouched[s + 2] | _parkTouched[s + 3] |
+                              ((ulong)(uint)((1 << vis) | (1 << vit)) << 32);
+                        cond = (uint)(op == IBEQ ? 1 : 2) | (uint)(vis << 8) | (uint)(vit << 16);
+                    }
+                }
+                else if (!delayPair && !isEvent && !isBranch && q >= 0 && q - p < 64 && q <= PairIndexMask - 5 &&
+                         !_touchEvent[q] && _parkOp[q] is IBEQ or IBNE)
+                {
+                    // The line from p reaches the conditional VI branch q, with nothing on the
+                    // way writing what it tests, and q's fall-through is a spin on the same test.
+                    int op = _parkOp[q];
+                    int vis = _parkIs[q], vit = _parkIt[q];
+                    int viBits = ((1 << vis) | (1 << vit)) & 0xFFFE;
+                    int dl = q + 1, s = q + 2;
+                    bool shape = (accVi & viBits) == 0 &&
+                        !ParkIsBranch(dl) && !_touchEvent[dl] && (_parkViWrite[dl] & viBits) == 0 &&
+                        _parkOp[s] == op && _parkIs[s] == vis && _parkIt[s] == vit &&
+                        _parkTarget[s] == _parkTarget[q] && !_touchEvent[s] &&
+                        !ParkIsBranch(s + 1) && !_touchEvent[s + 1] && (_parkViWrite[s + 1] & viBits) == 0 &&
+                        _parkOp[s + 2] == B && _parkTarget[s + 2] == s && !_touchEvent[s + 2] &&
+                        !ParkIsBranch(s + 3) && !_touchEvent[s + 3] && (_parkViWrite[s + 3] & viBits) == 0;
+                    if (shape)
+                    {
+                        all = accTouched | _parkTouched[q] | _parkTouched[dl] | _parkTouched[s] |
+                              _parkTouched[s + 1] | _parkTouched[s + 2] | _parkTouched[s + 3] |
+                              ((ulong)(uint)((1 << vis) | (1 << vit)) << 32);
+                        cond = (uint)(op == IBEQ ? 1 : 2) | (uint)(vis << 8) | (uint)(vit << 16);
+                    }
+                }
+                byte* row = ParkRows + p * TouchDistanceStride;
+                ulong* row64 = (ulong*)row;
+                if (cond == 0)
+                {
+                    for (int k = 0; k < TouchDistanceStride / 8; k++)
+                        row64[k] = 0;
+                }
+                else
+                {
+                    for (int r = 0; r < TouchDistanceStride; r++)
+                        row[r] = r < 48 && ((all >> r) & 1) == 0 ? (byte)255 : (byte)0;
+                }
+                ParkCond[p] = cond;
             }
         }
 
@@ -286,9 +711,12 @@ namespace PX86.PS2Emulator.VU.VU0
             for (int i = 0; i <= PairIndexMask; i++)
                 _smartV2Rows[i].Owner = -1;
             vu.SmartV2_Table = _smartV2Rows;
-            TouchDistance = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 2) * TouchDistanceStride));
+            // Near VU0's registers: the EE's macro gate reads a row off that one base register.
+            TouchDistance = (byte*)VU0.AllocNear(vu.v0registers, (nuint)((PairIndexMask + 2) * TouchDistanceStride));
             _touchKeep = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * TouchDistanceStride));
             _spinRows = (byte*)NativeMemory.AllocZeroed((nuint)(SpinRowCapacity * TouchDistanceStride));
+            ParkCond = (uint*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * 4));
+            ParkRows = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * TouchDistanceStride));
             for (int p = 0; p <= PairIndexMask; p++)
             {
                 _touchNext[p] = -2;
@@ -325,24 +753,146 @@ namespace PX86.PS2Emulator.VU.VU0
             return (long)(ee.CPr + 9);
         }
 
-        // DIAG: one emitted increment of a Diagnostics.Headless native counter (R11 scratch).
-        private static void EmitDiagCount(X64Emitter x, int index)
+        // What VIF hands VU0's emitted stop (VIFx86Builder fills it): [0] VIF0's register
+        // commit, [1] its VuExecuting, [2] its DeferredWaitForVu, [3] the EE's COUNT, [4] 1 once
+        // filled, [5] VU0's VPU_STAT.
+        internal static readonly long* StopContext = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(8, 8);
+
+        // A program's E-bit stop -- VU0.FinishNativeProgram and Vif.NotifyVuMicroStopped(0) --
+        // as emitted code, field for field. Managed only until VIF has filled StopContext.
+        private static void EmitVu0Stop(X64Emitter x)
         {
-            if (PX86.PS2Emulator.Diagnostics.Headless.NativeCounters == null)
-                return;
-            x.MovReg64Imm64(R11, (long)(PX86.PS2Emulator.Diagnostics.Headless.NativeCounters + index));
-            x.AddMem64Imm8(R11, 0, 1);
+            var managed = new List<int>(2);
+            x.MovReg64Imm64(R11, (long)StopContext);
+            x.CmpMem64Imm8(R11, 4 * 8, 0);
+            managed.Add(x.JzRel32Placeholder());
+
+            // FlushMicroPipelines: FlushQPipe, P, the waits, the VI backup, the FMAC pipe.
+            x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+            int noQ = x.JzRel32Placeholder();
+            x.SubRspImm32(8);
+            EmitCallRoutine(x, Routine.CommitQ);
+            x.AddRspImm32(8);
+            x.PatchRel32(noQ, x.Position);
+            x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+            x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.P);
+            x.MovMem32(Reg.State, St.PreviousP, RAX);
+            x.MovMem32Imm32(Reg.State, St.WaitForQ, 0);
+            x.MovMem32Imm32(Reg.State, St.WaitForP, 0);
+            x.MovMem32Imm32(Reg.State, St.VIBackupCycles, 0);
+            x.MovMem32Imm32(Reg.State, St.VIRegNumber, 0);
+            x.MovMem32Imm32(Reg.State, St.VIOldValue, 0);
+            x.PxorXmm(0, 0);
+            x.MovdquStore(Reg.State, St.FmacPipe, 0);
+            // FillFlagPipe(MAC, STATUS).
+            x.Mov32(RAX, Reg.Vu, Vu.MAC);
+            x.MovMem32(Reg.Vu, Vu.CommittedMac, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.MacPipe, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.STATUS);
+            x.MovMem32(Reg.Vu, Vu.CommittedStatus, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.StatusPipe, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.CLIP);
+            x.MovMem32(Reg.Vu, Vu.CommittedClip, RAX);
+            x.MovdXmmFromReg32(0, RAX);
+            x.Pshufd(0, 0, 0x00);
+            x.MovdquStore(Reg.Vu, Vu.ClipPipe, 0);
+            x.Mov64(RAX, Reg.Vu, Vu.FlagCycle);
+            x.MovMem64(Reg.Vu, Vu.CommittedFlagReady, RAX);
+            x.MovMem64(Reg.Vu, Vu.CommittedClipReady, RAX);
+            x.MovqXmmFromReg64(0, RAX);
+            x.Punpcklqdq(0, 0);
+            x.MovdquStore(Reg.Vu, Vu.FlagReady, 0);
+            x.MovdquStore(Reg.Vu, Vu.FlagReady + 16, 0);
+            x.MovdquStore(Reg.Vu, Vu.ClipReady, 0);
+            x.MovdquStore(Reg.Vu, Vu.ClipReady + 16, 0);
+            x.MovMem32Imm32(Reg.Vu, Vu.NextFlagWrite, 0);
+            x.MovMem32Imm32(Reg.Vu, Vu.NextClipWrite, 0);
+
+            // Running is already clear; VPU_STAT's VBS0 drops (interlocked, as managed).
+            x.MovReg64Imm64(R11, (long)StopContext);
+            x.Mov64(RAX, R11, 5 * 8);
+            x.LockAndMem32Imm32(RAX, 0, unchecked((int)~0x1u));
+            // NotifyVuMicroStopped(0): VIF0's gate opens, its registers commit, Count levels.
+            x.Mov64(RAX, R11, 1 * 8);
+            x.MovMem32Imm32(RAX, 0, 0);
+            x.Mov64(RAX, R11, 2 * 8);
+            x.MovMem32Imm32(RAX, 0, 0);
+            x.Mov64(RAX, R11, 0);
+            x.SubRspImm32(8);
+            x.CallReg(RAX);
+            x.AddRspImm32(8);
+            x.MovReg64Imm64(R11, (long)StopContext);
+            x.Mov64(RAX, R11, 3 * 8);
+            x.Mov32(RAX, RAX, 0);
+            x.MovMem32(Reg.State, St.Count, RAX);
+
+            x.MovMem32Imm32(Reg.State, St.EndsAfterPair, 0);
+            x.MovMem32Imm32(Reg.State, St.TBitPending, 0);
+            x.MovMem32Imm32(Reg.State, St.DBitPending, 0);
+            // A branch in flight at the stop lands: Position = BranchTarget.
+            x.CmpMem32Imm8(Reg.State, St.BranchPending, 0);
+            int noBranch = x.JzRel32Placeholder();
+            x.Mov32(RAX, Reg.State, St.BranchTarget);
+            x.Shr32Imm(RAX, 2);
+            x.MovMem32(Reg.Vu, Vu.Position, RAX);
+            x.PatchRel32(noBranch, x.Position);
+            x.MovMem32Imm32(Reg.State, St.BranchPending, 0);
+            x.MovMem32Imm32(Reg.State, St.BranchTarget, 0);
+            x.MovMem32Imm32(Reg.State, St.DelayBranchPending, 0);
+            x.MovMem32Imm32(Reg.State, St.DelayBranchTarget, 0);
+            x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
+            x.MovMem32Imm32(Reg.State, St.BranchDelaySlotTarget, 0);
+            int done = x.JmpRel32Placeholder();
+
+            foreach (int j in managed) x.PatchRel32(j, x.Position);
+            EmitCallRoutine(x, Routine.ManagedFinish);
+            x.PatchRel32(done, x.Position);
         }
 
         private static void BuildSmartV2ChainImage()
         {
             X64Emitter x = AcquireCompileEmitter();
 
+            // Re-applies queued EE write RCX (its index): the value back into its VF or VI,
+            // PendingNext past it. Clobbers RAX, RCX, RDX, R8, XMM0.
+            void EmitApplyPendingWrite(X64Emitter e)
+            {
+                e.MovReg32Reg32(R8, RCX);
+                e.Shl32Imm(R8, 5);
+                e.Add64RegReg(R8, Reg.State);
+                e.Add32Imm(RCX, 1);
+                e.MovMem32(Reg.State, St.PendingNext, RCX);
+                e.Mov32(RAX, R8, St.PendingEntries + 4);
+                e.Cmp32Imm(RAX, 32);
+                int applyVi = e.JaeRel32Placeholder();
+                // A VF the EE wrote may be out of range: fast copies verify it first.
+                e.MovReg32Reg32(RCX, RAX);
+                e.MovReg32Imm32(RDX, 1);
+                e.Shl32Cl(RDX);
+                e.Or32MemReg(Reg.State, St.SmartVfMaybeRaw, RDX);
+                e.Shl32Imm(RAX, 4);
+                e.Add64RegReg(RAX, Reg.Vu);
+                e.MovdquLoad(0, R8, St.PendingEntries + 16);
+                e.MovdquStore(RAX, Vu.VF, 0);
+                int applied = e.JmpRel32Placeholder();
+                e.PatchRel32(applyVi, e.Position);
+                e.Sub32Imm(RAX, 32);
+                e.Add32RegReg(RAX, RAX);
+                e.Add64RegReg(RAX, Reg.Vu);
+                e.Movzx32FromMem16(RDX, R8, St.PendingEntries + 16);
+                e.MovMem16FromReg16(RAX, Vu.VI, RDX);
+                e.PatchRel32(applied, e.Position);
+            }
+
             // ===================== entrances =====================
             // SyncX86 owns its running/re-entrancy gate and derives the EE->VU debt, then
             // joins the shared prologue.
             int syncEntry = x.Position;
-            EmitDiagCount(x, 0);
             x.MovReg64Imm64(R11, (long)_vu.runState);
             x.CmpMem32Imm8(R11, St.Running, 0);
             int syncIdle = x.JzRel32Placeholder();
@@ -362,6 +912,9 @@ namespace PX86.PS2Emulator.VU.VU0
             // (Everything else it writes is the run's own clock, rebuilt on every entry.)
             x.Cmp32Imm(RCX, 0);
             int syncOwes = x.JnzRel32Placeholder();
+            // Queued EE writes are still to be put in place by a run.
+            x.CmpMem32Imm8(R11, St.PendingWrites, 0);
+            int syncQueued = x.JnzRel32Placeholder();
             x.MovMem32Imm32(R11, St.ExitReason, (int)ExitReason.BudgetExpired);
             x.MovMem32Imm32(R11, St.CyclesRan, 0);
             x.MovMem32Imm32(R11, St.CycleLimit, 0);
@@ -373,11 +926,10 @@ namespace PX86.PS2Emulator.VU.VU0
             x.Xor32RegReg(RAX, RAX);
             x.Ret();
             x.PatchRel32(syncOwes, x.Position);
-            EmitDiagCount(x, 1);
+            x.PatchRel32(syncQueued, x.Position);
             int syncBudgetReady = x.JmpRel32Placeholder();
 
             int runEntry = x.Position;
-            EmitDiagCount(x, 2);
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
             x.MovReg64Imm64(R11, (long)_vu.runState);
@@ -392,7 +944,6 @@ namespace PX86.PS2Emulator.VU.VU0
             // macro that called them, enter here directly.
             int budgetEntry = x.Position;
             x.PatchRel32(syncBudgetReady, budgetEntry);
-            EmitDiagCount(x, 3);
 
             EmitPrologue(x);
 
@@ -443,6 +994,67 @@ namespace PX86.PS2Emulator.VU.VU0
             int reentered = x.JnzRel32Placeholder();
             x.MovMem32Imm32(Reg.State, St.InRun, 1);
 
+            // ---- EE writes queued since the last run (RuntimeState.PendingWrites) ----
+            // The registers go back to what VU0 held before them, newest first (a register
+            // written twice ends at its oldest value); each entry keeps the value the EE put
+            // there. The invocation's own target is kept, and this run becomes the first
+            // segment: up to the first write's time. The exit re-applies each write at the
+            // end of its segment and re-enters for the next.
+            int noPending;
+            int segmentSetup;
+            {
+                x.CmpMem32Imm8(Reg.State, St.PendingWrites, 0);
+                noPending = x.JzRel32Placeholder();
+                x.CmpMem32Imm8(Reg.State, St.PendingRelative, 0);
+                int absolute = x.JzRel32Placeholder();
+                x.MovMem32(Reg.State, St.PendingTarget, RCX);        // a budget from the last segment
+                int targetKept = x.JmpRel32Placeholder();
+                x.PatchRel32(absolute, x.Position);
+                x.MovReg32Reg32(RAX, RCX);
+                x.Add32RegReg(RAX, Reg.Cycles);
+                x.MovMem32(Reg.State, St.PendingTarget, RAX);        // a COUNT to reach
+                x.PatchRel32(targetKept, x.Position);
+                x.MovMem32Imm32(Reg.State, St.PendingNext, 0);
+                x.MovMem32Imm32(Reg.State, St.PendingRan, 0);
+                x.Mov32(R9, Reg.State, St.PendingWrites);
+                int rewind = x.Position;
+                x.Sub32Imm(R9, 1);
+                x.MovReg32Reg32(R8, R9);
+                x.Shl32Imm(R8, 5);
+                x.Add64RegReg(R8, Reg.State);
+                x.Mov32(RAX, R8, St.PendingEntries + 4);
+                x.Cmp32Imm(RAX, 32);
+                int rewindVi = x.JaeRel32Placeholder();
+                x.Shl32Imm(RAX, 4);
+                x.Add64RegReg(RAX, Reg.Vu);
+                x.MovdquLoad(0, RAX, Vu.VF);
+                x.MovdquLoad(1, R8, St.PendingEntries + 16);
+                x.MovdquStore(RAX, Vu.VF, 1);
+                x.MovdquStore(R8, St.PendingEntries + 16, 0);
+                int rewound = x.JmpRel32Placeholder();
+                x.PatchRel32(rewindVi, x.Position);
+                x.Sub32Imm(RAX, 32);
+                x.Add32RegReg(RAX, RAX);
+                x.Add64RegReg(RAX, Reg.Vu);
+                x.Movzx32FromMem16(RDX, RAX, Vu.VI);
+                x.Movzx32FromMem16(R11, R8, St.PendingEntries + 16);
+                x.MovMem16FromReg16(RAX, Vu.VI, R11);
+                x.MovMem32(R8, St.PendingEntries + 16, RDX);
+                x.PatchRel32(rewound, x.Position);
+                x.Cmp32Imm(R9, 0);
+                x.PatchRel32(x.JnzRel32Placeholder(), rewind);
+                x.Mov32(RCX, Reg.State, St.PendingEntries);
+                x.Sub32RegReg(RCX, Reg.Cycles);
+                x.MovReg32Imm32(RDX, 0);
+                x.Cmp32Imm(RCX, 0);
+                x.Cmovl32RegReg(RCX, RDX);
+                // A segment's budget (RCX): what the entry set from the invocation's.
+                segmentSetup = x.Position;
+                x.MovMem32(Reg.State, St.CycleLimit, RCX);
+                x.MovReg32Reg32(Reg.Limit, RCX);
+                x.Add32RegReg(Reg.Limit, Reg.Cycles);
+            }
+            x.PatchRel32(noPending, x.Position);
 
             // ---- the run's clock ----
             // CycleLimit is the unsigned invocation budget. SmartLimit is the run's 64-bit
@@ -516,13 +1128,13 @@ namespace PX86.PS2Emulator.VU.VU0
             x.PatchRel32(x.JnzRel32Placeholder(), dispatch);
 
             // ===================== terminal blocks =====================
-            // E bit retired: the program is over. Running is cleared before the managed
-            // stop, which flushes the pipes, notifies VIF and levels Count with the EE.
+            // E bit retired: the program is over. Running is cleared before the stop, which
+            // flushes the pipes, notifies VIF and levels Count with the EE (EmitVu0Stop).
             int stopBlock = x.Position;
             x.MovMem32Imm32(Reg.State, St.Running, 0);
             x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.Stopped);
             x.MovMem64Imm32(Reg.State, St.SmartResume, 0);
-            EmitCallRoutine(x, Routine.ManagedFinish);
+            EmitVu0Stop(x);
             int stopToExit = x.JmpRel32Placeholder();
 
             // T or D bit armed by FBRST: the pair has executed and the program stops.
@@ -540,6 +1152,58 @@ namespace PX86.PS2Emulator.VU.VU0
             x.PatchRel32(stopToExit, exitBlock);
             x.PatchRel32(interruptToExit, exitBlock);
             x.PatchRel32(notRunning, exitBlock);
+            // Park prediction for the pair the run stopped before: the spin it reaches
+            // parks it on the VI values it holds now (ParkCond) -> publish that pair's row.
+            {
+                x.MovMem64Imm32(Reg.State, St.ParkRow, 0);
+                x.CmpMem32Imm8(Reg.State, St.Running, 0);
+                List<int> noPark = new List<int>(4);
+                noPark.Add(x.JzRel32Placeholder());
+                // A segment with queued writes still to re-apply: nothing reads a prediction
+                // before the invocation's last segment makes its own.
+                x.Mov32(RAX, Reg.State, St.PendingNext);
+                x.Cmp32(RAX, Reg.State, St.PendingWrites);
+                noPark.Add(x.JlRel32Placeholder());
+                // A branch inside the VI backup window may read an old value, not the VI.
+                x.CmpMem32Imm8(Reg.State, St.VIBackupCycles, 0);
+                noPark.Add(x.JnzRel32Placeholder());
+                x.Mov32(RDX, Reg.Vu, Vu.Position);
+                x.MovReg32Reg32(R11, RDX);
+                x.Shr32Imm(RDX, 1);
+                x.And32Imm(RDX, PairIndexMask);
+                x.MovReg64Imm64(R8, (long)ParkCond);
+                x.Mov32BaseIndexScale4(R8, R8, RDX);
+                x.Test64RegReg(R8, R8);
+                noPark.Add(x.JzRel32Placeholder());
+                x.MovReg64Reg64(R9, Reg.Vu);
+                x.Add64Imm(R9, Vu.VI);
+                x.MovReg32Reg32(RAX, R8);
+                x.Shr32Imm(RAX, 8);
+                x.And32Imm(RAX, 15);
+                x.Add32RegReg(RAX, RAX);
+                x.Movzx32FromMem16BaseIndex(RAX, R9, RAX);
+                x.MovReg32Reg32(RCX, R8);
+                x.Shr32Imm(RCX, 16);
+                x.And32Imm(RCX, 15);
+                x.Add32RegReg(RCX, RCX);
+                x.Movzx32FromMem16BaseIndex(RCX, R9, RCX);
+                x.Cmp32RegReg(RAX, RCX);
+                int equal = x.JzRel32Placeholder();
+                x.Test32Imm(R8, 1);                       // IBEQ: unequal values stay
+                noPark.Add(x.JzRel32Placeholder());
+                int stays = x.JmpRel32Placeholder();
+                x.PatchRel32(equal, x.Position);
+                x.Test32Imm(R8, 2);                       // IBNE: equal values stay
+                noPark.Add(x.JzRel32Placeholder());
+                x.PatchRel32(stays, x.Position);
+                x.MovReg64Imm64(R8, (long)ParkRows);
+                x.Shl32Imm(RDX, 6);
+                x.Add64RegReg(R8, RDX);
+                x.MovMem64(Reg.State, St.ParkRow, R8);
+                x.MovMem32(Reg.State, St.ParkPos, R11);
+                foreach (int n in noPark)
+                    x.PatchRel32(n, x.Position);
+            }
             x.Mov32(RAX, Reg.Vu, Vu.Position);
             x.Shr32Imm(RAX, 1);
             x.And32Imm(RAX, PairIndexMask);
@@ -559,6 +1223,55 @@ namespace PX86.PS2Emulator.VU.VU0
             x.Sub32RegReg(RAX, Reg.Limit);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
+
+            // Queued EE writes: the one whose time this segment ran to goes back in, and the
+            // run goes on to the next one's time (the invocation's own target after the last).
+            // A program that stopped takes the rest as an idle VU0 takes writes.
+            {
+                x.CmpMem32Imm8(Reg.State, St.PendingWrites, 0);
+                int noQueue = x.JzRel32Placeholder();
+                x.Add32MemReg(Reg.State, St.PendingRan, RAX);
+                int applyNext = x.Position;
+                x.Mov32(RCX, Reg.State, St.PendingNext);
+                x.Cmp32(RCX, Reg.State, St.PendingWrites);
+                int allApplied = x.JgeRel32Placeholder();
+                EmitApplyPendingWrite(x);
+                // The next segment's budget.
+                x.Mov32(RCX, Reg.State, St.PendingNext);
+                x.Cmp32(RCX, Reg.State, St.PendingWrites);
+                int toFinal = x.JgeRel32Placeholder();
+                x.MovReg32Reg32(R8, RCX);
+                x.Shl32Imm(R8, 5);
+                x.Add64RegReg(R8, Reg.State);
+                x.Mov32(RCX, R8, St.PendingEntries);
+                x.Sub32(RCX, Reg.State, St.Count);
+                int haveBudget = x.JmpRel32Placeholder();
+                x.PatchRel32(toFinal, x.Position);
+                x.Mov32(RCX, Reg.State, St.PendingTarget);
+                x.CmpMem32Imm8(Reg.State, St.PendingRelative, 0);
+                int relative = x.JnzRel32Placeholder();
+                x.Sub32(RCX, Reg.State, St.Count);
+                x.PatchRel32(haveBudget, x.Position);
+                x.MovReg32Imm32(RDX, 0);
+                x.Cmp32Imm(RCX, 0);
+                x.Cmovl32RegReg(RCX, RDX);
+                x.PatchRel32(relative, x.Position);
+                x.CmpMem32Imm8(Reg.State, St.Running, 0);
+                x.PatchRel32(x.JzRel32Placeholder(), applyNext);
+                // Into the next segment, as a fresh invocation enters (ACC is still XMM6).
+                x.MovMem64Imm32(Reg.State, St.SmartGateRow, 0);
+                x.Mov32(Reg.Cycles, Reg.State, St.Count);
+                x.MovMem32Imm32(Reg.State, St.CyclesRan, 0);
+                x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.BudgetExpired);
+                x.MovMem32Imm32(Reg.State, St.InRun, 1);
+                x.PatchRel32(x.JmpRel32Placeholder(), segmentSetup);
+                x.PatchRel32(allApplied, x.Position);
+                x.Mov32(RAX, Reg.State, St.PendingRan);
+                x.MovMem32(Reg.State, St.CyclesRan, RAX);
+                x.MovMem32Imm32(Reg.State, St.PendingWrites, 0);
+                x.MovMem32Imm32(Reg.State, St.PendingNext, 0);
+                x.PatchRel32(noQueue, x.Position);
+            }
 
             // Shared teardown. The re-entry path joins here with EAX already zero.
             int teardown = x.Position;
@@ -620,9 +1333,63 @@ namespace PX86.PS2Emulator.VU.VU0
 
             // Shared leave: the resume pointer stays for the next run.
             int leave = x.Position;
-            x.PatchRel32(eventBudgetSpent, leave);
             EmitCallRoutine(x, SmartMaterializeSlot);
             x.JmpReg(Reg.Exit);
+
+            // The budget is spent at a queued EE write's time (RuntimeState.PendingWrites):
+            // brought up to now as a leaving run is, the write goes back in and the run goes
+            // on through dispatch -- what a fresh invocation would do from here, without the
+            // way out and back in. Its run clocks (age, VI window, flag delta) are the ones
+            // materialize just published, so nothing needs rebuilding.
+            x.PatchRel32(eventBudgetSpent, x.Position);
+            x.Mov32(RCX, Reg.State, St.PendingNext);
+            x.Cmp32(RCX, Reg.State, St.PendingWrites);
+            x.PatchRel32(x.JgeRel32Placeholder(), leave);
+            EmitCallRoutine(x, SmartMaterializeSlot);
+            x.Mov32(RCX, Reg.State, St.PendingNext);
+            EmitApplyPendingWrite(x);
+            // What the way out and back in leaves: the exit's TPC, clock and cleared
+            // predictions, the entry's unpark and rebased run clocks.
+            x.MovMem64Imm32(Reg.State, St.ParkRow, 0);
+            x.Mov32(RAX, Reg.Vu, Vu.Position);
+            x.Shr32Imm(RAX, 1);
+            x.And32Imm(RAX, PairIndexMask);
+            x.MovMem32(Reg.Vu, Vu.TPC, RAX);
+            x.MovMem32(Reg.State, St.Count, Reg.Cycles);
+            x.MovMem64Imm32(Reg.State, St.SmartGateRow, 0);
+            x.Mov64(RAX, Reg.Vu, Vu.FlagCycle);
+            x.Sub64RegReg(RAX, Reg.Cycles);
+            x.MovMem64(Reg.State, St.SmartFlagDelta, RAX);
+            x.MovMem64(Reg.State, St.SmartAgeCycle, Reg.Cycles);
+            x.Mov32(RAX, Reg.State, St.VIBackupCycles);
+            x.Add64RegReg(RAX, Reg.Cycles);
+            x.MovMem64(Reg.State, St.SmartViExpire, RAX);
+            // The next limit: the next write's time, else the invocation's own target.
+            x.Mov32(RCX, Reg.State, St.PendingNext);
+            x.Cmp32(RCX, Reg.State, St.PendingWrites);
+            int inRunFinal = x.JgeRel32Placeholder();
+            x.MovReg32Reg32(R8, RCX);
+            x.Shl32Imm(R8, 5);
+            x.Add64RegReg(R8, Reg.State);
+            x.Mov32(RAX, R8, St.PendingEntries);
+            int inRunAbsolute = x.JmpRel32Placeholder();
+            x.PatchRel32(inRunFinal, x.Position);
+            x.Mov32(RAX, Reg.State, St.PendingTarget);
+            x.CmpMem32Imm8(Reg.State, St.PendingRelative, 0);
+            int inRunRelative = x.JnzRel32Placeholder();
+            x.PatchRel32(inRunAbsolute, x.Position);
+            // A COUNT: its distance from now (the run's clock is COUNT, unwrapped from the
+            // 32-bit start), none when already reached.
+            x.MovReg32Reg32(RCX, Reg.Cycles);
+            x.Sub32RegReg(RAX, RCX);
+            x.MovReg32Imm32(RDX, 0);
+            x.Cmp32Imm(RAX, 0);
+            x.Cmovl32RegReg(RAX, RDX);
+            x.PatchRel32(inRunRelative, x.Position);
+            x.MovReg32Reg32(RAX, RAX);                    // zero-extend the distance
+            x.Add64RegReg(RAX, Reg.Cycles);
+            x.MovMem64(Reg.State, St.SmartLimit, RAX);
+            x.PatchRel32(x.JmpRel32Placeholder(), dispatch);
 
             // SmartToDispatch -- a jump whose destination only dispatch can resolve (a
             // computed target, or a pair outside this image). Position is set. Dispatch
@@ -775,15 +1542,16 @@ namespace PX86.PS2Emulator.VU.VU0
             x.And32Imm(RAX, 0xFCF);
             x.Or32RegReg(RAX, RCX);
             x.MovMem32(Reg.Vu, Vu.STATUS, RAX);
-            x.MovdquLoad(0, Reg.Vu, Vu.StatusPipe);
-            x.MovReg32Imm32(RDX, 0xFCF);
-            x.MovdXmmFromReg32(1, RDX);
-            x.Pshufd(1, 1, 0x00);
-            x.PandXmm(0, 1);
-            x.MovdXmmFromReg32(1, RCX);
-            x.Pshufd(1, 1, 0x00);
-            x.PorXmm(0, 1);
-            x.MovdquStore(Reg.Vu, Vu.StatusPipe, 0);
+            // Each STATUS instance on its own: the pairs write them as single dwords, which a
+            // 16-byte load across them would wait on instead of forwarding from. One load and
+            // one store each (two read-modify-writes of a dword chain through forwarding).
+            for (int k = 0; k < 4; k++)
+            {
+                x.Mov32(RAX, Reg.Vu, Vu.StatusPipe + 4 * k);
+                x.And32Imm(RAX, 0xFCF);
+                x.Or32RegReg(RAX, RCX);
+                x.MovMem32(Reg.Vu, Vu.StatusPipe + 4 * k, RAX);
+            }
             x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
             x.Ret();
 
@@ -817,8 +1585,12 @@ namespace PX86.PS2Emulator.VU.VU0
                 }
 
                 x.MovReg32Imm32(RCX, 2048);
+                x.MovReg64Imm64(RAX, (long)_vu.runState);
+                x.MovMem32Imm32(RAX, St.PendingRelative, 1);
                 x.MovReg64Imm64(R11, 0); finishTargetImm[variant] = x.Position - 8;
                 x.CallReg(R11);
+                x.MovReg64Imm64(R11, (long)_vu.runState);
+                x.MovMem32Imm32(R11, St.PendingRelative, 0);
 
                 if (alreadyParked >= 0)
                     x.PatchRel32(alreadyParked, x.Position);
@@ -862,6 +1634,45 @@ namespace PX86.PS2Emulator.VU.VU0
 
                 x.PatchRel32(returnResult, x.Position);
                 x.AddRspImm32(40);
+                x.Ret();
+            }
+
+            // SmartVerifyRaw -- ECX = the VF registers the fast copy about to be entered
+            // assumes in range. Of those SmartVfMaybeRaw holds, every one that is in range
+            // after all (no lane with exponent 255) loses its bit; EAX = the ones left, 0
+            // when the fast copy may be entered. Cold: only an outside write it overlaps.
+            int verifyRaw = x.Position;
+            {
+                x.Mov32(R11, Reg.State, St.SmartVfMaybeRaw);
+                x.MovReg32Reg32(RAX, R11);
+                x.And32RegReg(RAX, RCX);
+                int none = x.JzRel32Placeholder();
+                x.MovReg32Reg32(RDX, RAX);
+                x.Shr32Imm(RDX, 1);                       // VF00 is never in the mask
+                x.MovReg32Imm32(R8, 16);
+                x.MovReg32Imm32(R9, 2);
+                x.MovdquLoad(1, Reg.Routines, SmartV2ConstAlign);   // 0x7F800000 per lane
+                int top = x.Position;
+                x.Test32Imm(RDX, 1);
+                int notThis = x.JzRel32Placeholder();
+                x.MovdquLoadBaseIndexDisp(0, Reg.Vu, R8, Vu.VF);
+                x.PandXmm(0, 1);
+                x.Pcmpeqd(0, 1);
+                x.Movmskps(RCX, 0);
+                x.Test64RegReg(RCX, RCX);
+                int outOfRange = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(RCX, R9);
+                x.Not32(RCX);
+                x.And32RegReg(R11, RCX);
+                x.And32RegReg(RAX, RCX);
+                x.PatchRel32(outOfRange, x.Position);
+                x.PatchRel32(notThis, x.Position);
+                x.Add32Imm(R8, 16);
+                x.Add32RegReg(R9, R9);
+                x.Shr32Imm(RDX, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), top);
+                x.MovMem32(Reg.State, St.SmartVfMaybeRaw, R11);
+                x.PatchRel32(none, x.Position);
                 x.Ret();
             }
 
@@ -914,6 +1725,7 @@ namespace PX86.PS2Emulator.VU.VU0
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0C000000);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
 
             IntPtr baseAddress = JITx86ExecutableMemory.Allocate(x, x.Position);
             JITx86ExecutableMemory.NameRegionLabels(baseAddress, "smartV2 VU0 chain",
@@ -943,6 +1755,7 @@ namespace PX86.PS2Emulator.VU.VU0
             *(long*)(baseAddress + table + SmartWaitPSlot) = baseAddress + smartWaitP;
             *(long*)(baseAddress + table + SmartMaterializeSlot) = baseAddress + smartMaterialize;
             *(long*)(baseAddress + table + SmartToDispatchSlot) = baseAddress + smartToDispatch;
+            *(long*)(baseAddress + table + SmartVerifyRawSlot) = baseAddress + verifyRaw;
 
             *(long*)(baseAddress + syncEeCountImm) = EeSyncCounterAddress();
             *(long*)(baseAddress + eeCountImm) = EeSyncCounterAddress();

@@ -1,0 +1,667 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using PX86.GCEmulator.Memory;
+using Assembly = PX86.Gekko;
+
+namespace PX86.GCEmulator.Gekko
+{
+    // The Gekko CPU directly owns and calls the native x86-64 chain entry.
+    // Compiler/memory callbacks never execute guest instructions.
+    public static unsafe partial class JITx86_Gekko
+    {
+        // Offsets are calculated from the actual unmanaged CPU RuntimeState layout.
+        // Marshal.OffsetOf is not used here: Win32 marshaling expands C# bools.
+        private static (int PC, int Error, int SliceStart, int SliceEnd,
+            int ReadMap, int WriteMap, int MapTag, int MapAccessTag, int WriteEpoch, int PageStamps,
+            int BlockInstructions, int MultipleAddress, int TemporaryValue,
+            int StringIndex, int StringCount, int StringValue, int QuantScale,
+            int QuantType, int QuantWidth, int QuantWord, int BaseAddress,
+            int GlobalIndex, int MappingValid, int JitInstructionCache,
+            int JitInstructionWords, int JitVirtualBase, int JitInstructionCount, int CodePage,
+            int CodePhysicalPage, int CodeBackingIndex, int CodeValid,
+            int ActiveCodeHead, int ActiveCodeEntry, int ActiveCodeInvalidated, int InvalidateSavedMap,
+            int InvalidateSavedOffset, int InvalidateSavedR8,
+            int InterruptPending, int DecrementerPending, int Cycles,
+            int TimeBase, int TimeBasePhase, int PollingMode, int WasPolling,
+            int LastPollPC, int LastPollValue, int LastPollValid, int ColdPC, int ColdRetired, int ColdContinuation) GetOffsets()
+        {
+            Gekko.RuntimeState state = default;
+            Gekko.RuntimeState* p = &state;
+            byte* root = (byte*)p;
+            return (
+                (int)((byte*)&p->PC - root), (int)((byte*)&p->Error - root),
+                (int)((byte*)&p->SliceStart - root), (int)((byte*)&p->SliceEnd - root),
+                (int)((byte*)&p->ReadMap - root), (int)((byte*)&p->WriteMap - root),
+                (int)((byte*)&p->MapTag - root), (int)((byte*)&p->MapAccessTag - root),
+                (int)((byte*)&p->WriteEpoch - root),
+                (int)((byte*)&p->PageStamps - root), (int)((byte*)&p->BlockInstructions - root),
+                (int)((byte*)&p->MultipleAddress - root), (int)((byte*)&p->TemporaryValue - root),
+                (int)((byte*)&p->StringIndex - root), (int)((byte*)&p->StringCount - root),
+                (int)((byte*)&p->StringValue - root), (int)((byte*)&p->QuantScale - root),
+                (int)((byte*)&p->QuantType - root), (int)((byte*)&p->QuantWidth - root),
+                (int)((byte*)&p->QuantWord - root), (int)((byte*)&p->BaseAddress - root),
+                (int)((byte*)&p->GlobalIndex - root), (int)((byte*)&p->MappingValid - root),
+                (int)((byte*)&p->JitInstructionCache - root),
+                (int)((byte*)&p->JitInstructionWords - root),
+                (int)((byte*)&p->JitVirtualBase - root),
+                (int)((byte*)&p->JitInstructionCount - root),
+                (int)((byte*)&p->CodePage - root),
+                (int)((byte*)&p->CodePhysicalPage - root), (int)((byte*)&p->CodeBackingIndex - root),
+                (int)((byte*)&p->CodeValid - root),
+                (int)((byte*)&p->ActiveCodeHead - root), (int)((byte*)&p->ActiveCodeEntry - root),
+                (int)((byte*)&p->ActiveCodeInvalidated - root),
+                (int)((byte*)&p->InvalidateSavedMap - root), (int)((byte*)&p->InvalidateSavedOffset - root),
+                (int)((byte*)&p->InvalidateSavedR8 - root),
+                (int)((byte*)&p->JitInterruptPending - root),
+                (int)((byte*)&p->DecrementerPending - root), (int)((byte*)&p->Cycles - root),
+                (int)((byte*)&p->TimeBase - root), (int)((byte*)&p->TimeBasePhase - root),
+                (int)((byte*)&p->PollingMode - root), (int)((byte*)&p->WasPolling - root),
+                (int)((byte*)&p->LastPollPC - root), (int)((byte*)&p->LastPollValue - root),
+                (int)((byte*)&p->LastPollValid - root), (int)((byte*)&p->ColdPC - root), (int)((byte*)&p->ColdRetired - root),
+                (int)((byte*)&p->ColdContinuation - root));
+        }
+
+        internal static readonly (int PC, int Error, int SliceStart, int SliceEnd,
+            int ReadMap, int WriteMap, int MapTag, int MapAccessTag, int WriteEpoch, int PageStamps,
+            int BlockInstructions, int MultipleAddress, int TemporaryValue,
+            int StringIndex, int StringCount, int StringValue, int QuantScale,
+            int QuantType, int QuantWidth, int QuantWord, int BaseAddress,
+            int GlobalIndex, int MappingValid, int JitInstructionCache,
+            int JitInstructionWords, int JitVirtualBase, int JitInstructionCount, int CodePage,
+            int CodePhysicalPage, int CodeBackingIndex, int CodeValid,
+            int ActiveCodeHead, int ActiveCodeEntry, int ActiveCodeInvalidated, int InvalidateSavedMap,
+            int InvalidateSavedOffset, int InvalidateSavedR8,
+            int InterruptPending, int DecrementerPending, int Cycles,
+            int TimeBase, int TimeBasePhase, int PollingMode, int WasPolling,
+            int LastPollPC, int LastPollValue, int LastPollValid, int ColdPC, int ColdRetired, int ColdContinuation) Layout = GetOffsets();
+
+        internal static readonly int PCOffset = Layout.PC, ErrorOffset = Layout.Error,
+            SliceStartOffset = Layout.SliceStart, SliceEndOffset = Layout.SliceEnd,
+            ReadMapOffset = Layout.ReadMap, WriteMapOffset = Layout.WriteMap,
+            MapTagOffset = Layout.MapTag, MapAccessTagOffset = Layout.MapAccessTag,
+            WriteEpochOffset = Layout.WriteEpoch,
+            PageStampsOffset = Layout.PageStamps, BlockInstructionsOffset = Layout.BlockInstructions,
+            MultipleAddressOffset = Layout.MultipleAddress, TemporaryValueOffset = Layout.TemporaryValue,
+            StringIndexOffset = Layout.StringIndex, StringCountOffset = Layout.StringCount,
+            StringValueOffset = Layout.StringValue, QuantScaleOffset = Layout.QuantScale,
+            QuantTypeOffset = Layout.QuantType, QuantWidthOffset = Layout.QuantWidth,
+            QuantWordOffset = Layout.QuantWord;
+        internal static readonly int CodeValidOffset = Layout.CodeValid,
+            CodePhysicalPageOffset = Layout.CodePhysicalPage,
+            CodeBackingIndexOffset = Layout.CodeBackingIndex;
+        internal static readonly int CodePageOffset = Layout.CodePage;
+        internal static readonly int JitInstructionCacheOffset = Layout.JitInstructionCache;
+        internal static readonly int JitInstructionWordsOffset = Layout.JitInstructionWords;
+        internal static readonly int JitVirtualBaseOffset = Layout.JitVirtualBase;
+        internal static readonly int JitInstructionCountOffset = Layout.JitInstructionCount;
+
+
+        // The native entry is owned by Gekko.RunX86Chain. Compiled heads are
+        // the CPU's physically indexed, pinned ICache slots. No host hash table,
+        // managed block dispatch, or per-op interpreter execution exists.
+        private static Gekko? owner;
+        private static nint chainEntry;
+        internal static nint ChainLinkPtr;
+        internal static GCHandle stampPin;
+        private static GCHandle fifoGatherPin, fifoCountPin, fifoMetricsPin;
+        internal static nint FifoGatherPointer, FifoCountPointer, FifoMetricsPointer;
+        // Just like the EE/IOP code pool, retired native code is kept alive
+        // until CPU reset/stop. Overwriting a head never frees an executable
+        // pointer which the native chain could still be executing.
+        private static readonly List<NativeBlock> codePool = new();
+        // Compiled assumptions guarded once per section (see EmitCompileModeGuard).
+        internal const int ModeFpTraps = 1, ModePse = 2, ModeSo = 3;
+        // XER.SO is assumed clear by blocks without an XER write: their compares
+        // and record forms omit it, guarded once at the block head. A set SO
+        // switches to the dynamic form for good (flush + recompile).
+        internal static bool SoAssumedClear = true;
+        internal static bool FpTrapChecks;
+        internal static bool PseAssumed = true;
+
+        // Called from a compiled guard: the assumption failed. Recompile all
+        // code under the new assumption; the guard then exits to the link
+        // without touching the (now unpublished) block again.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static void SwitchCompileMode(int mode)
+        {
+            if (mode == ModeFpTraps) FpTrapChecks = true;
+            else if (mode == ModePse) PseAssumed = !PseAssumed;
+            else if (mode == ModeSo) SoAssumedClear = false;
+            FlushCodeCache(owner!);
+            owner!.runState->CodeValid = false;
+        }
+
+        private static nint reservedStoreMap;
+        // Direct-link exit cells: the top of the code arena, data only (never
+        // executed, so filling one never writes a page holding code). One per
+        // direct exit site (linked entry, PC), recycled with the arena.
+        private const int LinkCellCount = 1 << 20, LinkCellBytes = 16;
+        // Then one valid byte per compiled block: set when it is published at
+        // its head, cleared whenever the head stops holding it.
+        private const int LinkValidCount = 1 << 20;
+        private const int CodeArenaSize = ExecutableArenaSize - LinkCellCount * LinkCellBytes - LinkValidCount;
+        private static nint linkCells, linkValid;
+        private static int linkCellsUsed, linkValidUsed;
+        // The head ChainRecompile compiles and its instruction page's select.
+        private static X64Emitter.LinkInfo compileLink;
+        private static byte* LinkedValid(nint entry)
+        {
+            byte* check = (byte*)entry - X64Emitter.LinkedEntryBytes + X64Emitter.LinkedValidOffset;
+            return check + 7 + *(int*)(check + 2);
+        }
+        // Every place a head's native entry is cleared or replaced.
+        internal static void UnlinkEntry(nint entry)
+        {
+            if (entry != 0) *LinkedValid(entry) = 0;
+        }
+        internal static readonly nint[] SlowHandlers = new nint[2 * X64Emitter.HandlerCount];
+        private static int executableArenaBase;
+        internal static readonly nint[] BackingWords = GC.AllocateArray<nint>(5, pinned: true);
+        internal static readonly uint[] BackingCounts = GC.AllocateArray<uint>(5, pinned: true);
+        internal static nint PhysicalMapPointer, InstructionMapPointer;
+        internal static nint BackingWordsPointer { get { fixed (nint* p = BackingWords) return (nint)p; } }
+        internal static nint BackingCountsPointer { get { fixed (uint* p = BackingCounts) return (nint)p; } }
+
+        private static void ClearNativeEntries(Gekko cpu)
+        {
+            Array.Clear(cpu.GEKKO_RAM_Cache);
+            Array.Clear(cpu.GEKKO_ROM_Cache);
+            Array.Clear(cpu.GEKKO_LOCKED_Cache);
+            cpu.runState->CodeValid = false;
+            cpu.runState->ActiveCodeHead = 0;
+            cpu.runState->ActiveCodeEntry = 0;
+            cpu.runState->ActiveCodeInvalidated = false;
+            ClearCodeOwners();
+            cpu.runState->PollingMode = false;
+            cpu.runState->WasPolling = false;
+            cpu.runState->LastPollValid = false;
+        }
+
+        // Host-only RuntimeState fields the compiled code depends on. Reset and
+        // save-state loads rebuild RuntimeState from zero/architectural state,
+        // so they are re-established there as well as at chain creation.
+        internal static void PrepareRuntimeState(Gekko cpu)
+        {
+            cpu.runState->ReservedStoreMap = reservedStoreMap;
+            for (int field = 0; field < 8; field++)
+            {
+                int shift = 28 - field * 4;
+                cpu.runState->CrFieldBits[field] = 8u << shift;
+                cpu.runState->CrFieldBits[8 + field] = 4u << shift;
+                cpu.runState->CrFieldBits[16 + field] = 2u << shift;
+            }
+            cpu.runState->PublishStoreMap();
+        }
+
+        public static int InitializeX86Chain(Gekko cpu)
+        {
+            if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            {
+                cpu.LastError = "Gekko native chain requires Windows x86-64.";
+                return Gekko.HardwareUnavailable;
+            }
+            if (owner == cpu && chainEntry != 0)
+            {
+                cpu.RunX86Chain = (delegate* unmanaged<long, long>)chainEntry;
+                return 0;
+            }
+            DisposeChain();
+            owner = cpu;
+            // One page-indexed map of invalid entries (demand-zero pages).
+            if (reservedStoreMap == 0)
+                reservedStoreMap = (nint)NativeMemory.AllocZeroed((nuint)(1 << 20) * (nuint)sizeof(TLB.MapEntry));
+            PrepareRuntimeState(cpu);
+            ResetTraceStats();
+            stampPin = GCHandle.Alloc(RAM.GX_RAM_PAGE_STAMP, GCHandleType.Pinned);
+            fifoGatherPin = GCHandle.Alloc(RAM.GX_WRITE_GATHER, GCHandleType.Pinned);
+            fifoCountPin = GCHandle.Alloc(RAM.GX_FIFO_GATHER_COUNT, GCHandleType.Pinned);
+            fifoMetricsPin = GCHandle.Alloc(RAM.GX_FIFO_NATIVE_COUNTS, GCHandleType.Pinned);
+            FifoGatherPointer = fifoGatherPin.AddrOfPinnedObject();
+            FifoCountPointer = fifoCountPin.AddrOfPinnedObject();
+            FifoMetricsPointer = fifoMetricsPin.AddrOfPinnedObject();
+            InitializeCodeOwners(cpu);
+            executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, CommitReserve, PageExecuteReadWrite);
+            executableArenaBase = 0;
+            executableArenaUsed = 0;
+            executableArenaFull = false;
+            if (executableArena == 0)
+            {
+                cpu.LastError = "Gekko native code arena allocation failed.";
+                DisposeChain();
+                return Gekko.HardwareUnavailable;
+            }
+            // Per-backing instruction-word pointers and lengths for the native
+            // page select (the same values ChainSelect derives per call).
+            for (int backing = 0; backing < BackingWords.Length; backing++)
+            {
+                var handle = cpu.tlb.tableHandles[backing];
+                BackingWords[backing] = handle.handle.IsAllocated ? handle.handle.AddrOfPinnedObject() : 0;
+                BackingCounts[backing] = handle.backing32 == null ? 0 : (uint)handle.backing32.Length;
+            }
+            PhysicalMapPointer = (nint)cpu.tlb.JitPhysicalMap;
+            InstructionMapPointer = (nint)cpu.tlb.JitInstructionMap;
+            // The chain (with its unwind registration) and the shared handlers
+            // occupy the start of the code arena, so every block reaches the
+            // link and the handlers with rel32 jumps; they survive flushes.
+            byte[] chainCode = new X64Emitter().EmitRunX86Chain(cpu, out int linkOffset, out int resolveOffset);
+            int chainBytes = PlaceChainInArena(chainCode);
+            if (chainBytes == 0)
+            {
+                cpu.LastError = "Gekko native chain allocation failed.";
+                DisposeChain();
+                return Gekko.HardwareUnavailable;
+            }
+            chainEntry = executableArena;
+            ChainLinkPtr = chainEntry + linkOffset;
+            nint handlerBase = executableArena + ((chainBytes + 63) & ~63);
+            X64Emitter handlers = new();
+            int[] handlerOffsets = handlers.EmitSlowHandlers();
+            byte[] handlerCode = handlers.Code.ToArray();
+            Marshal.Copy(handlerCode, 0, handlerBase, handlerCode.Length);
+            for (int i = 0; i < handlerOffsets.Length; i++) SlowHandlers[i] = handlerBase + handlerOffsets[i];
+            SlowHandlers[X64Emitter.HandlerChainLink] = SlowHandlers[X64Emitter.HandlerChainLink + X64Emitter.HandlerCount] = ChainLinkPtr;
+            SlowHandlers[X64Emitter.HandlerChainResolve] = SlowHandlers[X64Emitter.HandlerChainResolve + X64Emitter.HandlerCount] =
+                chainEntry + resolveOffset;
+            linkCells = executableArena + CodeArenaSize;
+            linkValid = linkCells + LinkCellCount * LinkCellBytes;
+            linkCellsUsed = linkValidUsed = 0;
+            foreach (var jump in handlers.HandlerJumps)
+                *(int*)(handlerBase + jump.At) = checked((int)(ChainLinkPtr - (handlerBase + jump.At + 4)));
+            executableArenaBase = (int)(handlerBase - executableArena) + ((handlerCode.Length + 63) & ~63);
+            executableArenaUsed = executableArenaBase;
+            cpu.RunX86Chain = (delegate* unmanaged<long, long>)chainEntry;
+            return 0;
+        }
+
+        // The chain at the arena start: code, its unwind info and RUNTIME_FUNCTION.
+        private static nint arenaFunctionTable;
+        private static int PlaceChainInArena(byte[] bytes)
+        {
+            byte[] unwind = { 1, 16, 9, 0, 16, 0x42, 12, 0x70, 11, 0x60,
+                              10, 0x50, 9, 0xF0, 7, 0xE0, 5, 0xD0, 3, 0xC0,
+                              1, 0x30, 0, 0 };
+            int unwindOffset = (bytes.Length + 3) & ~3;
+            int functionOffset = unwindOffset + unwind.Length;
+            Marshal.Copy(bytes, 0, executableArena, bytes.Length);
+            Marshal.Copy(unwind, 0, executableArena + unwindOffset, unwind.Length);
+            uint* function = (uint*)(executableArena + functionOffset);
+            function[0] = 0;
+            function[1] = (uint)bytes.Length;
+            function[2] = (uint)unwindOffset;
+            if (RtlAddFunctionTable(executableArena + functionOffset, 1, (ulong)(nuint)executableArena) == 0) return 0;
+            arenaFunctionTable = executableArena + functionOffset;
+            return functionOffset + 12;
+        }
+
+        private static nint AllocateCode(byte[] bytes, bool nativeChain = false)
+        {
+            // Blocks are JMP targets inside the single native chain frame.
+            // Standalone register tests retain the original RBX/R12 frame;
+            // the production chain additionally saves R13/R14/R15/RBP/RSI,
+            // which hold map pointers/tag and RAM page-stamp pointer/epoch.
+            // RtlAddFunctionTable must describe the EXACT prologue actually
+            // emitted; otherwise unwinding through a native MMU callback fails.
+            // RDI retains the physical instruction-cache bank array across the
+            // chain, alongside the other native cached pointers.
+            const int runtimeFunctionSize = 12;
+            byte[] unwind = nativeChain
+                ? new byte[] { 1, 16, 9, 0, 16, 0x42, 12, 0x70, 11, 0x60,
+                               10, 0x50, 9, 0xF0, 7, 0xE0, 5, 0xD0, 3, 0xC0,
+                               1, 0x30, 0, 0 }
+                : new byte[] { 1, 7, 3, 0, 7, 0x42, 3, 0xC0, 1, 0x30, 0, 0 };
+            int unwindOffset = (bytes.Length + 3) & ~3;
+            int functionOffset = unwindOffset + unwind.Length;
+            int allocationSize = checked(functionOffset + runtimeFunctionSize);
+            nint mem = VirtualAlloc(0, (nuint)allocationSize, CommitReserve, PageReadWrite);
+            if (mem == 0) return 0;
+            Marshal.Copy(bytes, 0, mem, bytes.Length);
+            Marshal.Copy(unwind, 0, mem + unwindOffset, unwind.Length);
+            uint* function = (uint*)(mem + functionOffset);
+            function[0] = 0;
+            function[1] = (uint)bytes.Length;
+            function[2] = (uint)unwindOffset;
+            if (!VirtualProtect(mem, (nuint)allocationSize, PageExecuteRead, out _) ||
+                RtlAddFunctionTable(mem + functionOffset, 1, (ulong)(nuint)mem) == 0)
+            {
+                VirtualFree(mem, 0, Release);
+                return 0;
+            }
+            unwindTables.Add(mem, mem + functionOffset);
+            return mem;
+        }
+
+        // EE-style append-only executable slabs. Gekko publishes native code
+        // into its CPU-owned physical cache heads; the code is immutable until
+        // the CPU is stopped/reset. The slab is executable for its lifetime,
+        // just as the EE JIT executable arena is, avoiding thousands of per-block
+        // VirtualAlloc/VirtualProtect calls and 64 KiB reservation granularity.
+        // Blocks are JMP targets inside RunX86Chain's frame, not separate unwind
+        // frames: only that chain owns registered Windows unwind information.
+        private static nint AllocateBlockCode(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length == 0 || executableArena == 0) return 0;
+            int aligned = (bytes.Length + ExecutableAlignment - 1) & ~(ExecutableAlignment - 1);
+            if (aligned > CodeArenaSize - executableArenaUsed)
+            {
+                executableArenaFull = true;
+                return 0;
+            }
+            nint entry = executableArena + executableArenaUsed;
+            fixed (byte* source = bytes)
+                Buffer.MemoryCopy(source, (void*)entry, bytes.Length, bytes.Length);
+            executableArenaUsed += aligned;
+            return entry;
+        }
+
+        // Reset/stop and full-arena flush: every head was already cleared.
+        private static void ReleaseExecutableSlabs()
+        {
+            linkCellsUsed = linkValidUsed = 0;
+            executableArenaUsed = executableArenaBase;
+            executableArenaFull = false;
+        }
+
+        // Called only from ChainRecompile (dispatcher context). Clears every
+        // published head and recycles the arena. Guest-visible state, including
+        // the polling observation, is untouched: the code cache is host state.
+        private static void FlushCodeCache(Gekko cpu)
+        {
+            Array.Clear(cpu.GEKKO_RAM_Cache);
+            Array.Clear(cpu.GEKKO_ROM_Cache);
+            Array.Clear(cpu.GEKKO_LOCKED_Cache);
+            cpu.runState->ActiveCodeHead = 0;
+            cpu.runState->ActiveCodeEntry = 0;
+            cpu.runState->ActiveCodeInvalidated = false;
+            ClearCodeOwners();
+            for (int i = 0; i < codePool.Count; i++) codePool[i].Dispose();
+            codePool.Clear();
+            ReleaseExecutableSlabs();
+        }
+
+        private static void FreeExecutable(nint address)
+        {
+            if (address == 0) return;
+            if (unwindTables.Remove(address, out nint functionTable))
+                RtlDeleteFunctionTable(functionTable);
+            VirtualFree(address, 0, Release);
+        }
+
+        // Brings TB/DEC up to the committed Cycles (see RuntimeState.TbSyncCycles).
+        // Same arithmetic as advancing them at every link: the 12-cycle carry
+        // composes, and DEC wraps once across the aggregate.
+        private static void SyncTimeBase(Gekko cpu, Gekko.RuntimeState* state)
+        {
+            ulong elapsed = state->Cycles - state->TbSyncCycles;
+            state->TbSyncCycles = state->Cycles;
+            ulong total = state->TimeBasePhase + elapsed;
+            ulong ticks = total / 12;
+            state->TimeBasePhase = (byte)(total % 12);
+            if (ticks == 0) return;
+            state->TimeBase += ticks;
+            uint dec = cpu.SPr[Gekko.DEC];
+            if (dec < ticks) state->DecrementerPending = true;
+            cpu.SPr[Gekko.DEC] = unchecked(dec - (uint)ticks);
+        }
+        // After managed code: TB/DEC are current at Cycles; the deadline is the
+        // slice end or the DEC wrap, whichever is first.
+        private static void PublishTimeDeadline(Gekko cpu, Gekko.RuntimeState* state)
+        {
+            state->TbSyncCycles = state->Cycles;
+            ulong wrap = state->Cycles + 12 * ((ulong)cpu.SPr[Gekko.DEC] + 1) - state->TimeBasePhase;
+            state->SliceEnd = Math.Min(state->RealSliceEnd, wrap);
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static void ChainFinish(nint statePointer)
+        {
+            Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
+            SyncTimeBase(owner!, state);
+            state->BlockInstructions = 0;
+            // Native chain parking is visible across the synchronous CPU
+            // handoff, not lost when the next invocation clears PollingMode.
+            state->WasPolling = state->PollingMode;
+            state->PollingMode = false;
+            if (state->Error > 0) state->LastPollValid = false;
+            if (state->Error <= 0) return;
+            Gekko cpu = owner!;
+            int exception = state->Error;
+            state->Error = 0;
+            state->BaseAddress = state->PC;
+            state->GlobalIndex = 0;
+            cpu.ProcessException(exception, state->PC);
+            state->PC = unchecked(state->BaseAddress + (state->GlobalIndex << 2));
+        }
+
+        // Executed only when native dispatch enters a different/unselected
+        // instruction page or when a guest interrupt is pending. Like the
+        // VR4300 ChainSelect, this is translation/exception work, not execution
+        // of an interpreter opcode and not a managed block runner.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static int ChainSelect(nint statePointer)
+        {
+            Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
+            SyncTimeBase(owner!, state);
+            int result = ChainSelectCore(statePointer);
+            PublishTimeDeadline(owner!, state);
+            return result;
+        }
+        private static int ChainSelectCore(nint statePointer)
+        {
+            Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
+            Gekko cpu = owner!;
+            if (state->Error < 0) return state->Error;
+            if (state->Error > 0)
+            {
+                int exception = state->Error;
+                state->Error = 0;
+                state->BaseAddress = state->PC;
+                state->GlobalIndex = 0;
+                state->WasPolling = state->PollingMode;
+                state->PollingMode = false;
+                state->LastPollValid = false;
+                cpu.ProcessException(exception, state->PC);
+                state->PC = unchecked(state->BaseAddress + (state->GlobalIndex << 2));
+                state->CodeValid = false;
+                return 1;
+            }
+            if ((*cpu.MSR & 0x8000) != 0 &&
+                (cpu.InterruptPending || state->DecrementerPending))
+            {
+                int exception = cpu.InterruptPending ? Gekko.EXC_External : Gekko.EXC_Decrementer;
+                if (!cpu.InterruptPending) state->DecrementerPending = false;
+                state->BaseAddress = state->PC;
+                state->GlobalIndex = 0;
+                state->WasPolling = state->PollingMode;
+                state->PollingMode = false;
+                state->LastPollValid = false;
+                cpu.ProcessException(exception, state->PC);
+                state->PC = unchecked(state->BaseAddress + (state->GlobalIndex << 2));
+                state->CodeValid = false;
+                return 1;
+            }
+            int translated = cpu.tlb.Translate(state->PC, false, true,
+                out TLB.MapEntry mapping, out uint offset);
+            if (translated != 0)
+            {
+                state->BaseAddress = state->PC;
+                state->GlobalIndex = 0;
+                state->WasPolling = state->PollingMode;
+                state->PollingMode = false;
+                state->LastPollValid = false;
+                cpu.ProcessException(translated, state->PC);
+                state->PC = unchecked(state->BaseAddress + (state->GlobalIndex << 2));
+                state->CodeValid = false;
+                return 1;
+            }
+            if (mapping.ramType > TLB.RAM_TYPE_CACHED || mapping.mem32 == null ||
+                (uint)mapping.backingIndex >= (uint)cpu.tlb.tableHandles.Length)
+            {
+                cpu.LastError = $"Gekko JIT instruction backing unavailable (-2) at 0x{state->PC:X8}.";
+                state->Error = Gekko.HardwareUnavailable;
+                return state->Error;
+            }
+            if ((*cpu.MSR & 0x600) != 0)
+            {
+                cpu.LastError = $"Gekko JIT trace execution unavailable (-2) at 0x{state->PC:X8}.";
+                state->Error = Gekko.HardwareUnavailable;
+                return state->Error;
+            }
+            uint[] backing = cpu.tlb.tableHandles[mapping.backingIndex].backing32;
+            nint cache = cpu.NativeICachePointer(mapping.backingIndex);
+            uint index = offset >> 2;
+            if (backing == null || index >= (uint)backing.Length || cache == 0)
+            {
+                cpu.LastError = $"Gekko JIT fetch outside instruction cache (-2) at 0x{state->PC:X8}.";
+                state->Error = Gekko.HardwareUnavailable;
+                return state->Error;
+            }
+            state->ReadMap = (nint)cpu.tlb.JitReadMap;
+            state->WriteMap = (nint)cpu.tlb.JitWriteMap;
+            state->PublishStoreMap();
+            state->MapTag = cpu.tlb.JitMapTag;
+            state->MapAccessTag = state->MapTag | 1u;
+            state->WriteEpoch = RAM.GX_RAM_WRITE_EPOCH;
+            state->InstructionVersion = cpu.tlb.InstructionVersion;
+            state->JitInstructionCache = cache;
+            state->JitInstructionWords = cpu.tlb.tableHandles[mapping.backingIndex].handle.AddrOfPinnedObject();
+            state->JitVirtualBase = mapping.vBase;
+            state->JitInstructionCount = (uint)backing.Length;
+            state->CodePage = state->PC >> 12;
+            state->CodePhysicalPage = (mapping.pBase + offset) >> 12;
+            state->CodeBackingIndex = mapping.backingIndex;
+            state->CodeValid = true;
+            return 0;
+        }
+
+        // Called by the native chain only for a missing/stale CPU ICache head.
+        // Builds a complete native block and publishes its entry in that head.
+        // There is no secondary managed cache, no source-owner hash, and nothing
+        // is reclaimed or re-pointed during executing code.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static nint ChainRecompile(nint statePointer)
+        {
+            Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
+            Gekko cpu = owner!;
+            if (state->Error != 0) return 0;
+            if (!state->CodeValid)
+            {
+                cpu.LastError = $"Gekko native compilation entered without a selected instruction page (-2) at 0x{state->PC:X8}.";
+                state->Error = Gekko.HardwareUnavailable;
+                return 0;
+            }
+            // Compile a stable physical cache head. Slice size and time-base
+            // phase never form part of a compiled block's identity.
+            // The scan window is taken from the EE recompiler configuration.
+            // It is independent of the runtime time-base/slice allowance.
+            int scanned = X86BlockScanner.Scan(cpu, state->PC, DefaultLinearScanLimit,
+                out X86BlockScanner.Block? scan, reuse: true);
+            if (scanned != 0 || scan == null)
+            {
+                state->Error = scanned == 0 ? Gekko.HardwareUnavailable : scanned;
+                return 0;
+            }
+            if (scan.BackingIndex != state->CodeBackingIndex ||
+                scan.PhysicalPage != state->CodePhysicalPage)
+            {
+                cpu.LastError = $"Gekko JIT instruction mapping changed during compilation (-2) at 0x{state->PC:X8}: " +
+                    $"selected backing={state->CodeBackingIndex}, page=0x{state->CodePhysicalPage:X}, " +
+                    $"scanned backing={scan.BackingIndex}, page=0x{scan.PhysicalPage:X}.";
+                state->CodeValid = false;
+                state->Error = Gekko.HardwareUnavailable;
+                return 0;
+            }
+            uint headIndex = (state->PC - state->JitVirtualBase) >> 2;
+            {
+                uint page = state->PC >> 12;
+                bool translated = (*cpu.MSR & 0x20) != 0;
+                TLB.MapEntry* map = (translated ? cpu.tlb.JitInstructionMap : cpu.tlb.JitPhysicalMap) + page;
+                int backingIndex = map->backingIndex;
+                bool known = (uint)backingIndex < (uint)BackingWords.Length;
+                compileLink = new X64Emitter.LinkInfo(
+                    headIndex < state->JitInstructionCount ? (nint)((Assembly.ICacheEntry*)state->JitInstructionCache + headIndex) : 0,
+                    page, translated, (nint)map, map->vBase, map->pBase, backingIndex,
+                    known ? ((nint*)InstructionBanksPointer)[backingIndex] : 0,
+                    known ? BackingWords[backingIndex] : 0, known ? BackingCounts[backingIndex] : 0,
+                    unchecked(state->PC - map->vBase + map->pBase) >> 12);
+            }
+            int result = CompileChainBlock(cpu, scan, out NativeBlock? block);
+            if (result != 0 && executableArenaFull)
+            {
+                // The arena is full: drop every compiled block and compile
+                // this head again into the recycled arena.
+                FlushCodeCache(cpu);
+                cpu.LastError = string.Empty;
+                result = CompileChainBlock(cpu, scan, out block);
+            }
+            if (result != 0 || block == null)
+            {
+                state->Error = result == 0 ? Gekko.HardwareUnavailable : result;
+                return 0;
+            }
+            uint index = (state->PC - state->JitVirtualBase) >> 2;
+            if (index >= state->JitInstructionCount)
+            {
+                block.Dispose();
+                cpu.LastError = $"Gekko native ICache head outside selected instruction backing (-2) at 0x{state->PC:X8}: " +
+                    $"index={index}, count={state->JitInstructionCount}.";
+                state->Error = Gekko.HardwareUnavailable;
+                return 0;
+            }
+            codePool.Add(block);
+            // A compiled block is published only at its real entry PC.  The
+            // instructions it contains may also be owned by other compiled
+            // blocks, including existing valid heads.  Never rewrite their
+            // native entry pointers simply because this block overlaps them.
+            Assembly.ICacheEntry* head = (Assembly.ICacheEntry*)state->JitInstructionCache + index;
+            // Publish only the native head. Instructions refer *back* to it
+            // through their own ICacheEntry.blockOwners; the head has no list
+            // of its children and does not walk their source range at dispatch.
+            head->cacheValid = 0;
+            head->isBlockHead = 0;
+            head->x86PC = state->PC;
+            head->x86Count = block.Count;
+            UnlinkEntry(head->x86DelegatePtr);
+            head->x86DelegatePtr = block.Entry;
+            *LinkedValid(block.Entry) = 1;
+            RegisterBlockOwners(cpu, scan, (nint)head, block.Entry);
+            head->isBlockJit = 1;
+            head->isBlockHead = 1;
+            head->cacheValid = 1;
+            // The native head is authoritative. The dispatch/link CFG records
+            // retirement for the executed path, not a 12-cycle allowance.
+            return block.Entry;
+        }
+
+        public static void Invalidate(Gekko cpu)
+        {
+            if (owner != cpu) return;
+            ClearNativeEntries(cpu);
+            // Reset/stop only, after leaving native execution. The CPU owns all
+            // compiled code until this boundary; cache-head replacement never
+            // unmaps memory while native code could still use it.
+            for (int i = 0; i < codePool.Count; i++) codePool[i].Dispose();
+            codePool.Clear();
+            ReleaseExecutableSlabs();
+        }
+
+        public static void DisposeChain()
+        {
+            lock (traceWriteLock) CloseTraceWriter();
+            if (owner != null) Invalidate(owner);
+            chainEntry = 0; // inside the arena
+            if (arenaFunctionTable != 0) { RtlDeleteFunctionTable(arenaFunctionTable); arenaFunctionTable = 0; }
+            if (executableArena != 0) { VirtualFree(executableArena, 0, Release); executableArena = 0; }
+            ChainLinkPtr = 0;
+            if (stampPin.IsAllocated) stampPin.Free();
+            if (fifoGatherPin.IsAllocated) fifoGatherPin.Free();
+            if (fifoCountPin.IsAllocated) fifoCountPin.Free();
+            if (fifoMetricsPin.IsAllocated) fifoMetricsPin.Free();
+            FifoGatherPointer = FifoCountPointer = FifoMetricsPointer = 0;
+            DisposeCodeOwners();
+            if (owner != null) owner.RunX86Chain = null;
+            owner = null;
+        }
+    }
+}

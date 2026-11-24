@@ -69,7 +69,6 @@ namespace PX86.PS2Emulator.HWController
             bool payloadResume = false,
             bool plainPayload = false)
         {
-            Diagnostics.VifChainPauses[(channel & 1) | (mfifo ? 2 : 0)]++; // DIAG
             uint storedMadr = mfifo && !plainPayload ? WrapMfifoAddress(postMadr) : AlignDmaAddress(postMadr);
             uint storedTadr = mfifo ? WrapMfifoAddress(nextTag) : AlignDmaAddress(nextTag);
             uint storedChcr = RAM.HW_REGS[(baseOffset + CHCR) >> 2];
@@ -459,7 +458,6 @@ namespace PX86.PS2Emulator.HWController
 
         private bool RunVif1MfifoDma(uint madr, uint qwc, uint chcr, uint tadr)
         {
-            Diagnostics.Vif1MfifoCalls++; // DIAG
             uint baseOffset = DMA1_BASE;
             DmaRequest request = activeRequests[1];
             bool resumingChain = request != null && request.VifChainResume && request.VifChainMfifoResume;
@@ -505,7 +503,6 @@ namespace PX86.PS2Emulator.HWController
 
                     if (!resumeDrained)
                     {
-                        Diagnostics.Vif1MfifoPauseSite[0]++; // DIAG
                         return PauseVifChain(1, baseOffset, chcr, resumeNext, tagAddr, resumeRemaining, resumeChain: true, mfifo: true, skipTte: false, payloadResume: true, plainPayload: plainResume);
                     }
 
@@ -544,12 +541,10 @@ namespace PX86.PS2Emulator.HWController
             while (!done && safety++ < 4096)
             {
                 tagAddr = WrapMfifoAddress(tagAddr);
-                Diagnostics.Vif1MfifoTagVisits++; // DIAG
 
                 uint availQwc = QwcInMfifo(tagAddr);
                 if (availQwc == 0)
                 {
-                    Diagnostics.Vif1MfifoEmpty++; // DIAG
                     FireMfifoEmpty();
                     if (request != null && request.VifChainDone)
                         return true;
@@ -593,13 +588,11 @@ namespace PX86.PS2Emulator.HWController
                     bool tagWordsDrained = TransferVifTagWords(1, tagAddr);
                     if (!tagWordsDrained)
                     {
-                        Diagnostics.Vif1MfifoPauseSite[1]++; // DIAG
                         return PauseVifChain(1, baseOffset, chcr, RAM.HW_REGS[(baseOffset + MADR) >> 2], tagAddr, 0, resumeChain: true, mfifo: true, skipTte: hw.vif.LastDmaTagWordsAccepted(1), plainPayload: true);
                     }
 
                     if (tagWordsDrained && !done && hw.vif.PromotePendingInterruptStallForSourceChain(1))
                     {
-                        Diagnostics.Vif1MfifoPauseSite[2]++; // DIAG
                         return PauseVifChain(1, baseOffset, chcr, RAM.HW_REGS[(baseOffset + MADR) >> 2], tagAddr, 0, resumeChain: true, mfifo: true, skipTte: true, plainPayload: true);
                     }
                 }
@@ -727,13 +720,11 @@ namespace PX86.PS2Emulator.HWController
                     // undelivered remainder was dropped with no resume scheduled
                     // at all). `done` itself is already stored via VifChainDone
                     // above and correctly re-read once the resume completes.
-                    Diagnostics.Vif1MfifoPauseSite[3]++; // DIAG
                     return PauseVifChain(1, baseOffset, chcr, postMadr, tagAddr, mfifoRemainingQwc, resumeChain: true, mfifo: true, skipTte: false, payloadResume: true, plainPayload: id is 0 or 3 or 4);
                 }
 
                 if (payloadDrained && !done && hw.vif.PromotePendingInterruptStallForSourceChain(1))
                 {
-                    Diagnostics.Vif1MfifoPauseSite[4]++; // DIAG
                     return PauseVifChain(1, baseOffset, chcr, postMadr, tagAddr, 0, resumeChain: true, mfifo: true, skipTte: false);
                 }
 
@@ -745,7 +736,6 @@ namespace PX86.PS2Emulator.HWController
 
             if (!done)
             {
-                Diagnostics.Vif1MfifoPauseSite[5]++; // DIAG
                 PauseVifChain(1, baseOffset, chcr, RAM.HW_REGS[(baseOffset + MADR) >> 2], tagAddr, 0,
                     resumeChain: true, mfifo: true, skipTte: false);
                 ScheduleAtomicResume(1);

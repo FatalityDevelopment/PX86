@@ -32,6 +32,14 @@ namespace PX86.PS2Emulator.GS
         internal static bool PackedKernelEnabled = true;
         // The steady-state strip iteration in the PACKED kernel. Off only for tools.
         internal static bool SteadyStripEnabled = true;
+        private static readonly int FrontBatchRent = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchRent));
+        private static readonly int FrontBatchReturn = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchReturn));
+        private static readonly int FrontBatchIndex = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchIndex));
+        private static readonly int FrontBatchFreeTop = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchFreeTop));
+        private static readonly int FrontBatchFreeRing = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchFreeRing));
+        private static readonly int FrontBatchItems = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.BatchItems));
+        private static readonly int FrontPendItems = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.PendItems));
+        private static readonly int FrontPendCount = (int)Marshal.OffsetOf<GsFrontState>(nameof(GsFrontState.PendCount));
         // PSHUFB mask gathering PACKED RGBAQ's four low bytes (R G B A) into one dword.
         private static readonly byte* RgbaqGather = MakeRgbaqGather();
         private static byte* MakeRgbaqGather()
@@ -53,8 +61,17 @@ namespace PX86.PS2Emulator.GS
             m[0] = 0xFFFF; m[1] = 0xFFFF; m[2] = 0; m[3] = 0;
             return m;
         }
+        // The lean strip loop per register list (same index as the bodies).
+        private static readonly long* LeanStripTable =
+            (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(SteadyBodyCount * 8));
         private static readonly long* SteadyBodyTable =
             (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)(SteadyBodyCount * 8));
+        // The register dispatch tables (PACKED, A+D): each register's handler address.
+        private static readonly long*[] DispatchTables =
+        {
+            (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 8),
+            (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 8),
+        };
         // The A+D kernel (PackedKernel is the PACKED one).
         internal static delegate* unmanaged[SuppressGCTransition]<GsPackedRun*, int> AdKernel;
 
@@ -218,6 +235,7 @@ namespace PX86.PS2Emulator.GS
         private static delegate* unmanaged[SuppressGCTransition]<GsPackedRun*, int> BuildFrontKernel(int mode)
         {
             var steadyBodies = new int[SteadyBodyCount];
+            var leanBodies = new int[SteadyBodyCount];
             bool ad = mode == 1;
             X64Emitter x = new X64Emitter();
             var toAdvance = new List<int>();
@@ -332,41 +350,57 @@ namespace PX86.PS2Emulator.GS
             {
                 x.Movzx32FromMem8BaseIndex(RAX, R12, R13);
             }
+            // ---- dispatch: one table jump on the register (DispatchTable[mode]) ----
+            // The register's handler straight from a 128-entry table, filled once the kernel
+            // is placed. The compare chain below is never run: it stays only as the record of
+            // which handler each register goes to (its placeholders are patched as before),
+            // and its fall-through is the table's default.
+            x.MovReg64Imm64(RCX, (long)DispatchTables[mode]);
+            x.Mov64BaseIndexScale8(RCX, RCX, RAX);
+            x.JmpReg(RCX);
+            var dispatchCases = new List<(int Reg, int Patch)>();
+            int Case(int reg)
+            {
+                x.Cmp32Imm(RAX, reg);
+                int patch = x.JeRel32Placeholder();
+                dispatchCases.Add((reg, patch));
+                return patch;
+            }
             var toVertex = new int[4];
-            x.Cmp32Imm(RAX, (int)GIF_XYZ2); toVertex[0] = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_XYZF2); toVertex[1] = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_RGBAQ); int toRgbaq = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_ST); int toSt = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_UV); int toUv = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_XYZ3); toVertex[2] = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_XYZF3); toVertex[3] = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_FOG); int toFog = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_PRIM); int toPrim = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_PACKED_NOP); toAdvance.Add(x.JeRel32Placeholder());
+            toVertex[0] = Case((int)GIF_XYZ2);
+            toVertex[1] = Case((int)GIF_XYZF2);
+            int toRgbaq = Case((int)GIF_RGBAQ);
+            int toSt = Case((int)GIF_ST);
+            int toUv = Case((int)GIF_UV);
+            toVertex[2] = Case((int)GIF_XYZ3);
+            toVertex[3] = Case((int)GIF_XYZF3);
+            int toFog = Case((int)GIF_FOG);
+            int toPrim = Case((int)GIF_PRIM);
+            toAdvance.Add(Case((int)GIF_PACKED_NOP));
             if (ad)
             {
-                x.Cmp32Imm(RAX, (int)GIF_AD_NOP); toAdvance.Add(x.JeRel32Placeholder());
+                toAdvance.Add(Case((int)GIF_AD_NOP));
             }
             var heldEntries = new int[HeldRegisters.Length];
             for (int i = 0; i < HeldRegisters.Length; i++)
             {
-                x.Cmp32Imm(RAX, (int)HeldRegisters[i].Reg);
-                heldEntries[i] = x.JeRel32Placeholder();
+                heldEntries[i] = Case((int)HeldRegisters[i].Reg);
             }
-            x.Cmp32Imm(RAX, (int)GIF_TEX0_1); int toTex01 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_TEX0_2); int toTex02 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_XYOFFSET_1); int toXyoffset1 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, (int)GIF_XYOFFSET_2); int toXyoffset2 = x.JeRel32Placeholder();
+            int toTex01 = Case((int)GIF_TEX0_1);
+            int toTex02 = Case((int)GIF_TEX0_2);
+            int toXyoffset1 = Case((int)GIF_XYOFFSET_1);
+            int toXyoffset2 = Case((int)GIF_XYOFFSET_2);
             int toPrmodecont = -1, toPrmode = -1;
             var toTransfer = new (int Jump, int Offset)[3];
             if (ad)
             {
-                x.Cmp32Imm(RAX, (int)GIF_PRMODECONT); toPrmodecont = x.JeRel32Placeholder();
-                x.Cmp32Imm(RAX, (int)GIF_PRMODE); toPrmode = x.JeRel32Placeholder();
-                x.Cmp32Imm(RAX, (int)GIF_BITBLTBUF); toTransfer[0] = (x.JeRel32Placeholder(), Pk.BITBLTBUF);
-                x.Cmp32Imm(RAX, (int)GIF_TRXPOS); toTransfer[1] = (x.JeRel32Placeholder(), Pk.TRXPOS);
-                x.Cmp32Imm(RAX, (int)GIF_TRXREG); toTransfer[2] = (x.JeRel32Placeholder(), Pk.TRXREG);
+                toPrmodecont = Case((int)GIF_PRMODECONT);
+                toPrmode = Case((int)GIF_PRMODE);
+                toTransfer[0] = (Case((int)GIF_BITBLTBUF), Pk.BITBLTBUF);
+                toTransfer[1] = (Case((int)GIF_TRXPOS), Pk.TRXPOS);
+                toTransfer[2] = (Case((int)GIF_TRXREG), Pk.TRXREG);
             }
+            int dispatchDefault = x.Position;
             exitRegister.Add(x.JmpRel32Placeholder());
 
             // ---- advance to the next qword ----
@@ -668,13 +702,9 @@ namespace PX86.PS2Emulator.GS
             foreach ((int texEntry, int ctx) in new[] { (toTex01, 0), (toTex02, 1) })
             {
                 x.PatchRel32(texEntry, x.Position);
-                // TEX1.MTBA: SetTex0 derives MIPTBP1 -- managed.
                 x.Mov64(RCX, RBX, Pk.Ctx);
                 if (ctx == 1)
                     x.Add64Imm(RCX, Pk.CtxSize);
-                x.Mov64(RAX, RCX, Pk.CtxField["TEX1"]);
-                x.Test32Imm(RAX, 1 << 9);
-                exitRegister.Add(x.JnzRel32Placeholder());
                 // A CLUT load request (indexed PSM, CLD not 0/6/7) stays managed unless it
                 // repeats the one the worker last received ([ClutElide]) with no IMAGE rows
                 // in flight.
@@ -699,7 +729,10 @@ namespace PX86.PS2Emulator.GS
                 x.MovReg64Imm64(RDX, unchecked((long)ClutRequestMask));
                 x.And64RegReg(RDX, R8);
                 x.Cmp64(RDX, RAX, 0);
-                exitRegister.Add(x.JnzRel32Placeholder());
+                int sameRequest = x.JeRel32Placeholder();
+                EmitNativeClutRequest(exitRegister);
+                notIndexed.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(sameRequest, x.Position);
                 foreach (int j in notIndexed) x.PatchRel32(j, x.Position);
                 // The decode is a function of TEX0 alone: redone when the value changes
                 // (or the texture still looks default). A rewrite of the value held, decoded,
@@ -724,6 +757,81 @@ namespace PX86.PS2Emulator.GS
                 x.Mov64(RDX, RBX, Pk.Flags);
                 x.MovMem8Imm8(RDX, Pk.FlagTextured, 1);
                 foreach (int j in held) x.PatchRel32(j, x.Position);
+                // TEX1.MTBA: SetTex0's MIPTBP1, from the texture as now decoded (held or new).
+                {
+                    var noMtba = new List<int>();
+                    x.Mov64(RAX, RCX, Pk.CtxField["TEX1"]);
+                    x.Test32Imm(RAX, 1 << 9); noMtba.Add(x.JzRel32Placeholder());
+                    x.MovReg64Reg64(R10, RCX);                        // the context
+                    x.Mov32(R9, R10, Pk.CtxField["TW"]);
+                    x.Mov32(RDX, R10, Pk.CtxField["TPSM"]);
+                    x.MovReg32Reg32(RAX, RDX);
+                    x.And32Imm(RAX, 0x30);
+                    x.Cmp32Imm(RAX, 0x30); noMtba.Add(x.JeRel32Placeholder());   // a depth format
+                    x.Cmp32Imm(R9, 5); noMtba.Add(x.JbRel32Placeholder());
+                    // R11D = GetMtbaBitsPerPixel(psm).
+                    var bppDone = new List<int>();
+                    x.MovReg32Imm32(R11, 32);
+                    foreach ((uint psm, int bits) in new[] { (GSPsm.PSMCT16, 16), (GSPsm.PSMCT16S, 16), (GSPsm.PSMT8, 8), (GSPsm.PSMT4, 4) })
+                    {
+                        x.Cmp32Imm(RDX, (int)psm);
+                        int other = x.JnzRel32Placeholder();
+                        x.MovReg32Imm32(R11, bits);
+                        bppDone.Add(x.JmpRel32Placeholder());
+                        x.PatchRel32(other, x.Position);
+                    }
+                    foreach (int j in bppDone) x.PatchRel32(j, x.Position);
+                    x.MovReg32Imm32(RAX, 9);
+                    x.Cmp32Imm(R11, 32);
+                    int wide = x.JaeRel32Placeholder();
+                    x.MovReg32Imm32(RAX, 10);
+                    x.PatchRel32(wide, x.Position);
+                    x.Cmp32RegReg(R9, RAX); noMtba.Add(x.JaRel32Placeholder());   // TW > maxTex
+                    // width = 1 << TW; BW = max(1, width >> 6); texSize = width * width * (bpp >> 2) >> 9.
+                    x.MovReg32Reg32(RCX, R9);
+                    x.MovReg32Imm32(RAX, 1);
+                    x.Shl32Cl(RAX);
+                    x.MovReg32Reg32(RDX, RAX);
+                    x.Shr32Imm(RDX, 6);
+                    x.Cmp32Imm(RDX, 1);
+                    int bwOk = x.JaeRel32Placeholder();
+                    x.MovReg32Imm32(RDX, 1);
+                    x.PatchRel32(bwOk, x.Position);
+                    x.MovReg32Reg32(R9, RAX);
+                    x.Imul32RegReg(R9, RAX);
+                    x.Shr32Imm(R11, 2);
+                    x.Imul32RegReg(R9, R11);
+                    x.Shr32Imm(R9, 9);
+                    x.Mov32(R11, R10, Pk.CtxField["TBP0"]);           // bp
+                    x.Xor32RegReg(R8, R8);                            // MIPTBP1
+                    for (int level = 0; level < 3; level++)
+                    {
+                        // bp = (bp + texSize) & 0x3FFF; bw = max(bw >> 1, 1); texSize = max(texSize >> 2, 1).
+                        x.Add32RegReg(R11, R9);
+                        x.And32Imm(R11, 0x3FFF);
+                        x.Shr32Imm(RDX, 1);
+                        int bwKeep = x.JnzRel32Placeholder();
+                        x.MovReg32Imm32(RDX, 1);
+                        x.PatchRel32(bwKeep, x.Position);
+                        if (level < 2)
+                        {
+                            x.Shr32Imm(R9, 2);
+                            int sizeKeep = x.JnzRel32Placeholder();
+                            x.MovReg32Imm32(R9, 1);
+                            x.PatchRel32(sizeKeep, x.Position);
+                        }
+                        int bpShift = level == 0 ? 0 : level == 1 ? 20 : 40;
+                        int bwShift = level == 0 ? 14 : level == 1 ? 34 : 54;
+                        x.MovReg32Reg32(RAX, R11);
+                        if (bpShift != 0) x.Shl64Imm(RAX, (byte)bpShift);
+                        x.Or64RegReg(R8, RAX);
+                        x.MovReg32Reg32(RAX, RDX);
+                        x.Shl64Imm(RAX, (byte)bwShift);
+                        x.Or64RegReg(R8, RAX);
+                    }
+                    x.MovMem64(R10, Pk.CtxField["MIPTBP1"], R8);
+                    foreach (int j in noMtba) x.PatchRel32(j, x.Position);
+                }
                 if (!ad)
                     x.MovMem32Imm32(RBX, Pk.Prepared, 0);
                 toAdvance.Add(x.JmpRel32Placeholder());
@@ -843,7 +951,7 @@ namespace PX86.PS2Emulator.GS
                 return failedHere;
             }
             // XMM4 (Z Color Fog S) from XMM4.lane0 = Z, XMM5 (T Q U V), then run->V.
-            void EmitVertexAttributes()
+            void EmitVertexAttributes(bool storeV = true)
             {
                 // Scalar on purpose: the register bodies have just stored these fields 4 and 8
                 // bytes at a time, and a 16-byte load across them misses store forwarding
@@ -865,7 +973,10 @@ namespace PX86.PS2Emulator.GS
                 x.Mov64(RAX, R15, Pk.UV);
                 x.MovReg32Reg32(RCX, RAX); x.And32Imm(RCX, 0x3FFF); x.Pinsrd(5, RCX, 2);
                 x.Shr32Imm(RAX, 16); x.And32Imm(RAX, 0x3FFF); x.Pinsrd(5, RAX, 3);
-                x.MovdquStore(RBX, V, 3); x.MovdquStore(RBX, V + 16, 4); x.MovdquStore(RBX, V + 32, 5);
+                if (storeV)
+                {
+                    x.MovdquStore(RBX, V, 3); x.MovdquStore(RBX, V + 16, 4); x.MovdquStore(RBX, V + 32, 5);
+                }
             }
 
             // ---- the four vertex registers (PACKED) ----
@@ -1337,8 +1448,29 @@ namespace PX86.PS2Emulator.GS
                 x.Cmp32(RAX, RBX, Pk.PendCapacity); Decline(14, x.JaeRel32Placeholder());
                 x.PatchRel32(holds, x.Position);
                 x.PatchRel32(adcHolds, x.Position);
+                int checksDone = x.Position;
+                // An iteration that drew (strip or fan) leaves its successor with the same list,
+                // pattern (R10D), type and FIFO type, the FIFO at two vertices and the batch
+                // prepared: that one re-tests only the run's room, its ADC and the batch room.
+                var toNext = new List<int>();
 
-                // The registers before the vertex, in list order.
+                // A triangle strip with its FIFO full and its batch prepared runs on in the lean
+                // loop for this list (EmitLeanStrip) until the run, the batch or the strip ends.
+                x.CmpMem32Imm8(RBX, Pk.PrimType, 4);
+                int notLean = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(RBP, Pk.PsCount, 2);
+                int notLean2 = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(RBX, Pk.Prepared, 0);
+                int notLean3 = x.JeRel32Placeholder();
+                x.MovReg32Reg32(RAX, R10);
+                x.Shr32Imm(RAX, 16);
+                x.Shl32Imm(RAX, 3);
+                x.MovReg64Imm64(RCX, (long)LeanStripTable);
+                x.Add64RegReg(RCX, RAX);
+                x.JmpMem(RCX, 0);
+                x.PatchRel32(notLean, x.Position);
+                x.PatchRel32(notLean2, x.Position);
+                x.PatchRel32(notLean3, x.Position);
                 // The registers before the vertex, in list order: the body for this list.
                 x.MovReg32Reg32(RAX, R10);
                 x.Shr32Imm(RAX, 16);
@@ -1354,39 +1486,7 @@ namespace PX86.PS2Emulator.GS
                     for (int combo = 0; combo < combos; combo++)
                     {
                         steadyBodies[bodyBase + combo] = x.Position;
-                        int rest = combo;
-                        for (int k = 0; k < count; k++)
-                        {
-                            int code = rest % 5; rest /= 5;
-                            if (code == 1)
-                            {
-                                // RGBAQ: the four low bytes gathered, Q from the last ST.
-                                x.MovdquLoad(0, RSI, 16 * k);
-                                x.MovReg64Imm64(RCX, (long)RgbaqGather);
-                                x.PshufbMem(0, RCX, 0);
-                                x.MovdReg32FromXmm(RAX, 0);
-                                x.Mov32(RCX, R15, Pk.PackedQBits);
-                                x.Shl64Imm(RCX, 32);
-                                x.Or64RegReg(RAX, RCX);
-                                x.MovMem64(R15, Pk.RGBAQ, RAX);
-                            }
-                            else if (code == 2)
-                            {
-                                x.Mov64(R8, RSI, 16 * k); x.Mov64(R9, RSI, 16 * k + 8);
-                                EmitPackedSt();
-                            }
-                            else if (code == 3)
-                            {
-                                x.Mov64(R8, RSI, 16 * k);
-                                EmitPackedUv();
-                            }
-                            else if (code == 4)
-                            {
-                                x.Mov64(RAX, RSI, 16 * k + 8);
-                                x.Shr64Imm(RAX, 36); x.And32Imm(RAX, 0xFF);
-                                x.MovMem64(R15, Pk.FOG, RAX);
-                            }
-                        }
+                        EmitSteadyBody(count, combo);
                         bodiesDone.Add(x.JmpRel32Placeholder());
                     }
                 }
@@ -1467,7 +1567,7 @@ namespace PX86.PS2Emulator.GS
                 StoreV(RBP, Pk.PsTail);
                 x.MovMem32Imm32(RBP, Pk.PsCount, 2);
                 x.MovMem8Imm8(RBP, Pk.PsRestart, 0);
-                x.PatchRel32(x.JmpRel32Placeholder(), top);
+                toNext.Add(x.JmpRel32Placeholder());
                 // ADC: a list's FIFO empties, the triangle counted as drawn (as the generic
                 // list path); a fan counts on, takes the vertex as tail, restarts.
                 x.PatchRel32(adcNoDraw, x.Position);
@@ -1519,7 +1619,7 @@ namespace PX86.PS2Emulator.GS
                 Copy(RBP, Pk.PsHead, RBP, Pk.PsTail); StoreV(RBP, Pk.PsTail);
                 x.MovMem32Imm32(RBP, Pk.PsCount, 2);
                 x.MovMem8Imm8(RBP, Pk.PsRestart, 0);
-                x.PatchRel32(x.JmpRel32Placeholder(), top);
+                toNext.Add(x.JmpRel32Placeholder());
                 x.PatchRel32(hold0, x.Position);
                 StoreV(RBP, Pk.PsHead);
                 x.MovMem32Imm32(RBP, Pk.PsCount, 1);
@@ -1528,9 +1628,749 @@ namespace PX86.PS2Emulator.GS
                 StoreV(RBP, Pk.PsTail);
                 x.MovMem32Imm32(RBP, Pk.PsCount, 2);
                 x.PatchRel32(x.JmpRel32Placeholder(), top);
+
+                // The next iteration after a drawn one (the tests above, less those it settled).
+                foreach (int j in toNext) x.PatchRel32(j, x.Position);
+                x.MovReg64Reg64(RCX, RDI);
+                x.Sub64RegReg(RCX, RSI);
+                x.Shr64Imm(RCX, 4);
+                x.Cmp32RegReg(RCX, R14); Decline(4, x.JbRel32Placeholder());
+                x.MovReg32Reg32(RCX, R14);
+                x.Shl32Imm(RCX, 4);
+                x.Add64RegReg(RCX, RSI);
+                x.Mov64(RDX, RCX, -8);
+                x.Shr64Imm(RDX, 47);
+                x.Test32Imm(RDX, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), checksDone);
+                x.Mov32(RAX, RBX, Pk.PendCount);
+                x.Cmp32(RAX, RBX, Pk.PendCapacity); Decline(14, x.JaeRel32Placeholder());
+                x.PatchRel32(x.JmpRel32Placeholder(), checksDone);
+
+                for (int count = 1; count <= 3; count++)
+                {
+                    int combos = count == 1 ? 5 : count == 2 ? 25 : 125;
+                    int bodyBase = count == 1 ? 0 : count == 2 ? 5 : 30;
+                    for (int combo = 0; combo < combos; combo++)
+                    {
+                        leanBodies[bodyBase + combo] = x.Position;
+                        EmitLeanStrip(count, combo, top);
+                    }
+                }
                 foreach (var d in declines) x.PatchRel32(d.Jump, x.Position);
                 foreach (int k in generic) x.PatchRel32(k, x.Position);
             }
+            // The registers before the vertex for a steady list (count of them, combo = their
+            // codes in base 5: 0 NOP, 1 RGBAQ, 2 ST, 3 UV, 4 FOG), RSI the iteration's first qword.
+            void EmitSteadyBody(int count, int combo)
+            {
+                int rest = combo;
+                for (int k = 0; k < count; k++)
+                {
+                    int code = rest % 5; rest /= 5;
+                    if (code == 1)
+                    {
+                        // RGBAQ: the four low bytes gathered, Q from the last ST.
+                        x.MovdquLoad(0, RSI, 16 * k);
+                        x.MovReg64Imm64(RCX, (long)RgbaqGather);
+                        x.PshufbMem(0, RCX, 0);
+                        x.MovdReg32FromXmm(RAX, 0);
+                        x.Mov32(RCX, R15, Pk.PackedQBits);
+                        x.Shl64Imm(RCX, 32);
+                        x.Or64RegReg(RAX, RCX);
+                        x.MovMem64(R15, Pk.RGBAQ, RAX);
+                    }
+                    else if (code == 2)
+                    {
+                        x.Mov64(R8, RSI, 16 * k); x.Mov64(R9, RSI, 16 * k + 8);
+                        EmitPackedSt();
+                    }
+                    else if (code == 3)
+                    {
+                        x.Mov64(R8, RSI, 16 * k);
+                        EmitPackedUv();
+                    }
+                    else if (code == 4)
+                    {
+                        x.Mov64(RAX, RSI, 16 * k + 8);
+                        x.Shr64Imm(RAX, 36); x.And32Imm(RAX, 0xFF);
+                        x.MovMem64(R15, Pk.FOG, RAX);
+                    }
+                }
+            }
+
+            // ---- the lean strip loop for ST + RGBAQ (either order) + the vertex, unrolled ----
+            // EmitLeanStrip's loop for the common list, field for field, with the strip FIFO's
+            // head, tail and the vertex being built in three XMM triples whose roles rotate: three
+            // copies of the body, each with its own assignment (head, tail, new) = (S[c],
+            // S[c+1], S[c+2]); a vertex that moves the strip on (drawn or ADC) continues in the
+            // next copy instead of moving six registers. Each copy has two loop heads: N (the
+            // last vertex is still the "new" triple: on entry, after a held one) and R (after a
+            // rotation: the last vertex is the tail), so every exit writes V from where it is.
+            // Also per vertex: one load of the vertex qword serves both ADC tests (BT), the run's
+            // end is one compare (RDI is kept one iteration short of it), and the batch slot is
+            // a running pointer (R12).
+            void EmitLeanStripRot(int count, int combo, int top)
+            {
+                int code0 = combo % 5;
+                int kSt = code0 == 2 ? 0 : 1, kRgbaq = 1 - kSt;
+                int stride = count + 1;
+                int iter = stride * 16;
+                if (Pk.PrimOdd != Pk.PrimKind + 1 || Pk.PrimFirst != Pk.PrimKind + 2 ||
+                    (Pk.PrimC < Pk.PrimKind + 4 && Pk.PrimC + 48 > Pk.PrimKind) ||
+                    (Pk.PrimA < Pk.PrimKind + 4 && Pk.PrimA + 48 > Pk.PrimKind) ||
+                    (Pk.PrimB < Pk.PrimKind + 4 && Pk.PrimB + 48 > Pk.PrimKind))
+                    throw new System.InvalidOperationException("VkPendingPrim: Kind/Odd/First are not one free dword");
+                void BtR9(int bit)                                       // bt r9, imm8
+                {
+                    x.Code.Add(0x49); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE1); x.Code.Add((byte)bit);
+                }
+                x.SubRspImm32(176);
+                x.MovMem64(X64Reg.RSP, 160, R14);
+                for (int k = 0; k < 6; k++) x.MovdquStore(X64Reg.RSP, 16 * k, (byte)(6 + k));
+                x.MovMem64(X64Reg.RSP, 96, R12);
+                x.MovMem64(X64Reg.RSP, 104, R13);
+                x.MovdquStore(X64Reg.RSP, 112, 12);
+                x.MovdquStore(X64Reg.RSP, 128, 13);
+                x.MovdquStore(X64Reg.RSP, 144, 14);
+                x.MovReg64Imm64(RCX, (long)XyMask);
+                x.MovdquLoad(13, RCX, 0);
+                x.MovReg64Imm64(RCX, (long)RgbaqGather);
+                x.MovdquLoad(14, RCX, 0);
+                // XMM12 = (0, 0, U, V): UV is no register of the list, so it holds for the run.
+                x.PxorXmm(12, 12);
+                x.Mov32(RAX, R15, Pk.UV);
+                x.MovReg32Reg32(RCX, RAX); x.And32Imm(RCX, 0x3FFF); x.Pinsrd(12, RCX, 2);
+                x.Shr32Imm(RAX, 16); x.And32Imm(RAX, 0x3FFF); x.Pinsrd(12, RAX, 3);
+                for (int k = 0; k < 3; k++) x.MovdquLoad((byte)(6 + k), RBP, Pk.PsHead + 16 * k);
+                for (int k = 0; k < 3; k++) x.MovdquLoad((byte)(9 + k), RBP, Pk.PsTail + 16 * k);
+                x.Mov32(R13, RBX, Pk.PendCount);
+                x.MovReg32Reg32(RAX, R13);
+                x.Imul32RegRegImm32(RAX, RAX, Pk.PrimSize);
+                x.Mov64(R12, RBX, Pk.Items);
+                x.Add64RegReg(R12, RAX);                                  // the next batch slot
+                x.Mov32(R14, RBP, Pk.PsStripParity);
+                x.Add64Imm(RDI, -iter);                                   // one iteration short of the end
+                int enter = x.JmpRel32Placeholder();
+
+                byte[][] S = { new byte[] { 6, 7, 8 }, new byte[] { 9, 10, 11 }, new byte[] { 3, 4, 5 } };
+                var topAt = new int[2, 3];                                // [variant N=0 / R=1, copy]
+                var toTop = new List<(int Jump, int Variant, int Copy)>();
+                var commonExit = new List<int>();
+                void ToTop(int jump, int v, int c) => toTop.Add((jump, v, c));
+
+                for (int c = 0; c < 3; c++)
+                {
+                    byte[] H = S[c], T = S[(c + 1) % 3], N = S[(c + 2) % 3];
+                    int next = (c + 1) % 3;
+                    var toBody = new List<int>();
+                    var exitAt = new List<int>[2] { new List<int>(), new List<int>() };
+                    for (int v = 0; v < 2; v++)
+                    {
+                        topAt[v, c] = x.Position;
+                        // Room for a whole iteration in the run.
+                        x.Cmp64RegReg(RSI, RDI);
+                        exitAt[v].Add(x.JaRel32Placeholder());
+                        // A vertex that draws needs a batch slot (ADC set draws nothing).
+                        x.Mov64(R9, RSI, iter - 8);
+                        BtR9(47);
+                        toBody.Add(x.JbRel32Placeholder());
+                        x.Cmp32(R13, RBX, Pk.PendCapacity);
+                        exitAt[v].Add(x.JaeRel32Placeholder());
+                        toBody.Add(x.JmpRel32Placeholder());
+                    }
+                    foreach (int j in toBody) x.PatchRel32(j, x.Position);
+
+                    // ST and RGBAQ, as EmitLeanStrip (EDX = the Q RGBAQ takes, R11D its colour,
+                    // XMM2 = (S, T)).
+                    if (kRgbaq == 0)
+                        x.Mov32(RDX, R15, Pk.PackedQBits);
+                    x.Mov64(R8, RSI, 16 * kSt);
+                    x.MovMem64(R15, Pk.ST, R8);
+                    x.MovqLoad(2, RSI, 16 * kSt);
+                    x.Mov32(RAX, RSI, 16 * kSt + 8);
+                    x.MovReg32Reg32(RCX, RAX);
+                    x.And32Imm(RCX, 0x7FFFFFFF);
+                    x.MovReg32Imm32(R9, 0x7F7FFFFF);
+                    x.Cmp32Imm(RCX, 0x7F800000);
+                    x.Cmova32RegReg(RAX, R9);
+                    x.MovReg32Imm32(R9, 0x00800000);
+                    x.Test64RegReg(RAX, RAX);
+                    x.Cmove32RegReg(RAX, R9);
+                    x.MovMem32(R15, Pk.PackedQBits, RAX);
+                    if (kRgbaq == 1)
+                        x.MovReg32Reg32(RDX, RAX);
+                    x.MovdquLoad(0, RSI, 16 * kRgbaq);
+                    x.Pshufb(0, 14);
+                    x.MovdReg32FromXmm(R11, 0);
+                    x.MovReg32Reg32(RAX, R11);
+                    x.MovReg32Reg32(RCX, RDX);
+                    x.Shl64Imm(RCX, 32);
+                    x.Or64RegReg(RAX, RCX);
+                    x.MovMem64(R15, Pk.RGBAQ, RAX);
+
+                    // The vertex, into the new triple.
+                    x.Add64Imm(RSI, iter);
+                    x.Mov64(R9, RSI, -8);
+                    x.MovqLoad(0, RSI, -16);
+                    x.PandXmm(0, 13);
+                    x.MovqLoad(1, RBX, Pk.Ofx);
+                    x.Psubd(0, 1);
+                    x.MovdquReg(N[0], 0);
+                    x.PsradImm(N[0], 4);
+                    x.Punpcklqdq(N[0], 0);
+                    x.Test32Imm(R10, 2);
+                    int plainZ = x.JzRel32Placeholder();
+                    x.MovReg64Reg64(RAX, R9); x.Shr64Imm(RAX, 4); x.And32Imm(RAX, 0xFFFFFF);
+                    x.MovdXmmFromReg32(N[1], RAX);
+                    x.MovReg64Reg64(RAX, R9); x.Shr64Imm(RAX, 36); x.And32Imm(RAX, 0xFF);
+                    x.MovMem64(R15, Pk.FOG, RAX);
+                    int zDone = x.JmpRel32Placeholder();
+                    x.PatchRel32(plainZ, x.Position);
+                    x.MovdXmmFromReg32(N[1], R9);
+                    x.PatchRel32(zDone, x.Position);
+                    x.Pinsrd(N[1], R11, 1);
+                    x.Mov32(RCX, R15, Pk.FOG); x.And32Imm(RCX, 0xFF);
+                    x.Pinsrd(N[1], RCX, 2);
+                    x.Insertps(N[1], 2, 0x30);                // lane 3 <- S
+                    x.MovReg32Imm32(RAX, 0x3F800000);
+                    x.Test64RegReg(RDX, RDX);
+                    x.Cmove32RegReg(RDX, RAX);
+                    x.Pshufd(N[2], 2, 0x01);                  // lane 0 <- T
+                    x.Pinsrd(N[2], RDX, 1);
+                    x.Blendps(N[2], 12, 0x0C);                // lanes 2, 3 <- U, V
+
+                    // ADC: the strip moves on without a triangle; the next drawn one restarts.
+                    BtR9(47);
+                    int draws = x.JaeRel32Placeholder();
+                    x.Add32Imm(R14, 1);
+                    x.MovMem8Imm8(RBP, Pk.PsRestart, 1);
+                    ToTop(x.JmpRel32Placeholder(), 1, next);
+
+                    // The triangle: First (A, B from the FIFO) at parity 0 or after a restart.
+                    x.PatchRel32(draws, x.Position);
+                    x.MovReg32Reg32(RCX, R14);
+                    x.MovReg32Reg32(R11, RCX);
+                    x.And32Imm(RCX, 1);
+                    x.Cmp32Imm(R11, 0);
+                    x.SetccReg8(0x94, R11);                   // sete: parity == 0
+                    x.Movzx32FromMem8(RAX, RBP, Pk.PsRestart);
+                    x.Or32RegReg(R11, RAX);
+                    x.Cmp32Imm(RAX, 0);
+                    int noRestart = x.JzRel32Placeholder();
+                    x.MovMem8Imm8(RBP, Pk.PsRestart, 0);
+                    x.PatchRel32(noRestart, x.Position);
+                    x.Movzx32FromReg8(R11, R11);
+                    x.Add32Imm(R14, 1);
+                    x.MovReg64Reg64(RAX, R12);
+                    x.Add64Imm(R12, Pk.PrimSize);
+                    x.Add32Imm(R13, 1);
+                    x.PrefetchW(RAX, 8 * Pk.PrimSize);
+                    x.PrefetchW(RAX, 8 * Pk.PrimSize + 64);
+                    x.PrefetchW(RAX, 8 * Pk.PrimSize + 128);
+                    for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimC + 16 * k, N[k]);
+                    x.Shl32Imm(RCX, 8);
+                    x.Or32Imm(RCX, 4);
+                    x.MovMem32(RAX, Pk.PrimKind, RCX);        // Kind 4, Odd, First 0
+                    x.Cmp32Imm(R11, 0);
+                    int carried = x.JeRel32Placeholder();
+                    for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimA + 16 * k, H[k]);
+                    for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimB + 16 * k, T[k]);
+                    x.MovMem8Imm8(RAX, Pk.PrimFirst, 1);
+                    x.PatchRel32(carried, x.Position);
+                    ToTop(x.JmpRel32Placeholder(), 1, next);
+
+                    for (int v = 0; v < 2; v++)
+                    {
+                        // ---- this copy's exit: the FIFO and V from where they are ----
+                        foreach (int j in exitAt[v]) x.PatchRel32(j, x.Position);
+                        for (int k = 0; k < 3; k++) x.MovdquStore(RBP, Pk.PsHead + 16 * k, H[k]);
+                        for (int k = 0; k < 3; k++) x.MovdquStore(RBP, Pk.PsTail + 16 * k, T[k]);
+                        byte[] last = v == 0 ? N : T;
+                        for (int k = 0; k < 3; k++) x.MovdquStore(RBX, V + 16 * k, last[k]);
+                        commonExit.Add(x.JmpRel32Placeholder());
+                    }
+                }
+                x.PatchRel32(enter, topAt[0, 0]);
+                foreach (var (jump, v, c) in toTop) x.PatchRel32(jump, topAt[v, c]);
+
+                // Write back: the run's end, Drew, the batch count, the strip parity; then the
+                // saved registers.
+                foreach (int e in commonExit) x.PatchRel32(e, x.Position);
+                x.Add64Imm(RDI, iter);
+                x.Cmp32(R13, RBX, Pk.PendCount);
+                int noneDrawn = x.JeRel32Placeholder();
+                SetDrew();
+                x.PatchRel32(noneDrawn, x.Position);
+                x.MovMem32(RBX, Pk.PendCount, R13);
+                x.MovMem32(RBP, Pk.PsStripParity, R14);
+                x.Mov64(R14, X64Reg.RSP, 160);
+                for (int k = 0; k < 6; k++) x.MovdquLoad((byte)(6 + k), X64Reg.RSP, 16 * k);
+                x.MovdquLoad(12, X64Reg.RSP, 112);
+                x.MovdquLoad(13, X64Reg.RSP, 128);
+                x.MovdquLoad(14, X64Reg.RSP, 144);
+                x.Mov64(R12, X64Reg.RSP, 96);
+                x.Mov64(R13, X64Reg.RSP, 104);
+                x.AddRspImm32(176);
+                x.PatchRel32(x.JmpRel32Placeholder(), top);
+            }
+
+            // ---- the lean strip loop for one register list ----
+            // Entered from the steady iteration's tests with a triangle strip, its FIFO at two
+            // vertices and the batch prepared -- what every following iteration of the run keeps
+            // (same list, type and FIFO type; nothing here prepares or changes context). Each
+            // iteration does what the steady iteration does for a strip, field for field, with the
+            // FIFO's head and tail in XMM6-8 / XMM9-11, the batch slot count in R13D and the batch
+            // in R12, written back (with run->V) when the run's room, the batch or the strip ends;
+            // the steady tests then take over at `top`. XMM6-11 and R12-R13 are the caller's.
+            void EmitLeanStrip(int count, int combo, int top)
+            {
+                // The common list ST, RGBAQ (either order) + the vertex: kept in registers from
+                // the qwords to the vertex vectors, no reload of the GS registers just stored.
+                int code0 = combo % 5, code1 = (combo / 5) % 5;
+                bool stRgbaq = count == 2 && ((code0 == 1 && code1 == 2) || (code0 == 2 && code1 == 1));
+                int kSt = code0 == 2 ? 0 : 1, kRgbaq = 1 - kSt;
+                if (stRgbaq)
+                {
+                    EmitLeanStripRot(count, combo, top);
+                    return;
+                }
+                // The iteration's qwords: the list is these registers and the vertex (RegCount,
+                // R14D, is count + 1 for every list with a lean body). R14 holds the strip parity
+                // through the loop instead, PsStripParity again on the way out.
+                int stride = count + 1;
+                // Kind, Odd, First and the pad after them: one dword store.
+                if (Pk.PrimOdd != Pk.PrimKind + 1 || Pk.PrimFirst != Pk.PrimKind + 2 ||
+                    (Pk.PrimC < Pk.PrimKind + 4 && Pk.PrimC + 48 > Pk.PrimKind) ||
+                    (Pk.PrimA < Pk.PrimKind + 4 && Pk.PrimA + 48 > Pk.PrimKind) ||
+                    (Pk.PrimB < Pk.PrimKind + 4 && Pk.PrimB + 48 > Pk.PrimKind))
+                    throw new System.InvalidOperationException("VkPendingPrim: Kind/Odd/First are not one free dword");
+                x.SubRspImm32(176);
+                x.MovMem64(X64Reg.RSP, 160, R14);
+                for (int k = 0; k < 6; k++) x.MovdquStore(X64Reg.RSP, 16 * k, (byte)(6 + k));
+                x.MovMem64(X64Reg.RSP, 96, R12);
+                x.MovMem64(X64Reg.RSP, 104, R13);
+                // XMM13 = the XY mask, XMM14 = the RGBAQ gather: loaded once for the run instead
+                // of an address and a memory operand per vertex.
+                x.MovdquStore(X64Reg.RSP, 128, 13);
+                x.MovdquStore(X64Reg.RSP, 144, 14);
+                x.MovReg64Imm64(RCX, (long)XyMask);
+                x.MovdquLoad(13, RCX, 0);
+                x.MovReg64Imm64(RCX, (long)RgbaqGather);
+                x.MovdquLoad(14, RCX, 0);
+                if (stRgbaq)
+                {
+                    // XMM12 = (0, 0, U, V): UV is no register of the list, so it holds for the run.
+                    x.MovdquStore(X64Reg.RSP, 112, 12);
+                    x.PxorXmm(12, 12);
+                    x.Mov32(RAX, R15, Pk.UV);
+                    x.MovReg32Reg32(RCX, RAX); x.And32Imm(RCX, 0x3FFF); x.Pinsrd(12, RCX, 2);
+                    x.Shr32Imm(RAX, 16); x.And32Imm(RAX, 0x3FFF); x.Pinsrd(12, RAX, 3);
+                }
+                for (int k = 0; k < 3; k++) x.MovdquLoad((byte)(6 + k), RBP, Pk.PsHead + 16 * k);
+                for (int k = 0; k < 3; k++) x.MovdquLoad((byte)(9 + k), RBP, Pk.PsTail + 16 * k);
+                x.Mov64(R12, RBX, Pk.Items);
+                x.Mov32(R13, RBX, Pk.PendCount);
+                x.Mov32(R14, RBP, Pk.PsStripParity);
+
+                var exits = new List<int>();
+                int loopTop = x.Position;
+                // Room for a whole iteration in the run.
+                x.MovReg64Reg64(RCX, RDI);
+                x.Sub64RegReg(RCX, RSI);
+                x.Shr64Imm(RCX, 4);
+                x.Cmp32Imm(RCX, stride); exits.Add(x.JbRel32Placeholder());
+                // A vertex that draws needs a batch slot (ADC set draws nothing).
+                x.Lea64(RCX, RSI, stride * 16);
+                x.Mov64(RDX, RCX, -8);
+                x.Shr64Imm(RDX, 47);
+                x.Test32Imm(RDX, 1);
+                int adcRoom = x.JnzRel32Placeholder();
+                x.Cmp32(R13, RBX, Pk.PendCapacity); exits.Add(x.JaeRel32Placeholder());
+                x.PatchRel32(adcRoom, x.Position);
+
+                if (stRgbaq)
+                {
+                    // ST: S T to the register, Q clamped (0 -> FLT_MIN, |NaN| -> FLT_MAX) the
+                    // same as EmitPackedSt, without branches. RGBAQ: the gathered colour with
+                    // the Q it takes -- the old one when it comes first. EDX = that Q, R11D the
+                    // colour, XMM2 = (S, T) for the vertex.
+                    if (kRgbaq == 0)
+                        x.Mov32(RDX, R15, Pk.PackedQBits);
+                    x.Mov64(R8, RSI, 16 * kSt);
+                    x.MovMem64(R15, Pk.ST, R8);
+                    x.MovqLoad(2, RSI, 16 * kSt);
+                    x.Mov32(RAX, RSI, 16 * kSt + 8);
+                    x.MovReg32Reg32(RCX, RAX);
+                    x.And32Imm(RCX, 0x7FFFFFFF);
+                    x.MovReg32Imm32(R9, 0x7F7FFFFF);
+                    x.Cmp32Imm(RCX, 0x7F800000);
+                    x.Cmova32RegReg(RAX, R9);
+                    x.MovReg32Imm32(R9, 0x00800000);
+                    x.Test64RegReg(RAX, RAX);
+                    x.Cmove32RegReg(RAX, R9);
+                    x.MovMem32(R15, Pk.PackedQBits, RAX);
+                    if (kRgbaq == 1)
+                        x.MovReg32Reg32(RDX, RAX);
+                    x.MovdquLoad(0, RSI, 16 * kRgbaq);
+                    x.Pshufb(0, 14);
+                    x.MovdReg32FromXmm(R11, 0);
+                    x.MovReg32Reg32(RAX, R11);
+                    x.MovReg32Reg32(RCX, RDX);
+                    x.Shl64Imm(RCX, 32);
+                    x.Or64RegReg(RAX, RCX);
+                    x.MovMem64(R15, Pk.RGBAQ, RAX);
+                }
+                else
+                    EmitSteadyBody(count, combo);
+
+                // The vertex qword: past it, RSI is the next iteration.
+                x.Add64Imm(RSI, stride * 16);
+                x.Mov64(R8, RSI, -16); x.Mov64(R9, RSI, -8);
+                x.MovqLoad(0, RSI, -16);
+                x.PandXmm(0, 13);
+                x.MovqLoad(1, RBX, Pk.Ofx);
+                x.Psubd(0, 1);
+                x.MovdquReg(3, 0);
+                x.PsradImm(3, 4);
+                x.Punpcklqdq(3, 0);
+                x.Test32Imm(R10, 2);
+                int plainZ = x.JzRel32Placeholder();
+                x.MovReg64Reg64(RAX, R9); x.Shr64Imm(RAX, 4); x.And32Imm(RAX, 0xFFFFFF);
+                x.MovdXmmFromReg32(4, RAX);
+                x.MovReg64Reg64(RAX, R9); x.Shr64Imm(RAX, 36); x.And32Imm(RAX, 0xFF);
+                x.MovMem64(R15, Pk.FOG, RAX);
+                int zDone = x.JmpRel32Placeholder();
+                x.PatchRel32(plainZ, x.Position);
+                x.MovdXmmFromReg32(4, R9);
+                x.PatchRel32(zDone, x.Position);
+                if (stRgbaq)
+                {
+                    // XMM4 (Z Color Fog S), XMM5 (T Q U V) -- EmitVertexAttributes' lanes.
+                    x.Pinsrd(4, R11, 1);
+                    x.Mov32(RCX, R15, Pk.FOG); x.And32Imm(RCX, 0xFF);
+                    x.Pinsrd(4, RCX, 2);
+                    x.Insertps(4, 2, 0x30);                 // lane 3 <- S
+                    x.MovReg32Imm32(RAX, 0x3F800000);
+                    x.Test64RegReg(RDX, RDX);
+                    x.Cmove32RegReg(RDX, RAX);
+                    x.Pshufd(5, 2, 0x01);                   // lane 0 <- T
+                    x.Pinsrd(5, RDX, 1);
+                    x.Blendps(5, 12, 0x0C);                 // lanes 2, 3 <- U, V
+                }
+                else
+                    EmitVertexAttributes(storeV: false);
+
+                // ADC: the strip moves on without a triangle; the next drawn one restarts.
+                x.MovReg64Reg64(RDX, R9);
+                x.Shr64Imm(RDX, 47);
+                x.Test32Imm(RDX, 1);
+                int draws = x.JzRel32Placeholder();
+                x.Add32Imm(R14, 1);
+                for (int k = 0; k < 3; k++) x.MovdquReg((byte)(6 + k), (byte)(9 + k));
+                for (int k = 0; k < 3; k++) x.MovdquReg((byte)(9 + k), (byte)(3 + k));
+                x.MovMem8Imm8(RBP, Pk.PsRestart, 1);
+                x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
+
+                // The triangle: First (A, B from the FIFO) at parity 0 or after a restart.
+                x.PatchRel32(draws, x.Position);
+                x.MovReg32Reg32(RCX, R14);
+                x.MovReg32Reg32(R11, RCX);
+                x.And32Imm(RCX, 1);
+                x.Cmp32Imm(R11, 0);
+                x.SetccReg8(0x94, R11);                     // sete: parity == 0
+                x.Movzx32FromMem8(RAX, RBP, Pk.PsRestart);
+                x.Or32RegReg(R11, RAX);
+                // A restart is spent by the first triangle after it (cleared only then).
+                x.Cmp32Imm(RAX, 0);
+                int noRestart = x.JzRel32Placeholder();
+                x.MovMem8Imm8(RBP, Pk.PsRestart, 0);
+                x.PatchRel32(noRestart, x.Position);
+                x.Movzx32FromReg8(R11, R11);
+                x.Add32Imm(R14, 1);
+                x.MovReg32Reg32(RAX, R13);
+                x.Imul32RegRegImm32(RAX, RAX, Pk.PrimSize);
+                x.Add64RegReg(RAX, R12);
+                x.Add32Imm(R13, 1);
+                x.PrefetchW(RAX, 8 * Pk.PrimSize);
+                x.PrefetchW(RAX, 8 * Pk.PrimSize + 64);
+                x.PrefetchW(RAX, 8 * Pk.PrimSize + 128);
+                for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimC + 16 * k, (byte)(3 + k));
+                x.Shl32Imm(RCX, 8);
+                x.Or32Imm(RCX, 4);
+                x.MovMem32(RAX, Pk.PrimKind, RCX);          // Kind 4, Odd, First 0
+                x.Cmp32Imm(R11, 0);
+                int carried = x.JeRel32Placeholder();
+                for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimA + 16 * k, (byte)(6 + k));
+                for (int k = 0; k < 3; k++) x.MovdquStore(RAX, Pk.PrimB + 16 * k, (byte)(9 + k));
+                x.MovMem8Imm8(RAX, Pk.PrimFirst, 1);
+                x.PatchRel32(carried, x.Position);
+                for (int k = 0; k < 3; k++) x.MovdquReg((byte)(6 + k), (byte)(9 + k));
+                for (int k = 0; k < 3; k++) x.MovdquReg((byte)(9 + k), (byte)(3 + k));
+                x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
+
+                // Write back: the FIFO (count stays two), the batch count, the last vertex, the
+                // strip parity; Drew when a triangle went into the batch.
+                foreach (int e in exits) x.PatchRel32(e, x.Position);
+                for (int k = 0; k < 3; k++) x.MovdquStore(RBP, Pk.PsHead + 16 * k, (byte)(6 + k));
+                for (int k = 0; k < 3; k++) x.MovdquStore(RBP, Pk.PsTail + 16 * k, (byte)(9 + k));
+                x.Cmp32(R13, RBX, Pk.PendCount);
+                int noneDrawn = x.JeRel32Placeholder();
+                SetDrew();
+                x.PatchRel32(noneDrawn, x.Position);
+                x.MovMem32(RBX, Pk.PendCount, R13);
+                x.MovMem32(RBP, Pk.PsStripParity, R14);
+                x.Mov64(R14, X64Reg.RSP, 160);
+                for (int k = 0; k < 3; k++) x.MovdquStore(RBX, V + 16 * k, (byte)(3 + k));
+                for (int k = 0; k < 6; k++) x.MovdquLoad((byte)(6 + k), X64Reg.RSP, 16 * k);
+                if (stRgbaq)
+                    x.MovdquLoad(12, X64Reg.RSP, 112);
+                x.MovdquLoad(13, X64Reg.RSP, 128);
+                x.MovdquLoad(14, X64Reg.RSP, 144);
+                x.Mov64(R12, X64Reg.RSP, 96);
+                x.Mov64(R13, X64Reg.RSP, 104);
+                x.AddRspImm32(176);
+                x.PatchRel32(x.JmpRel32Placeholder(), top);
+            }
+
+            // ---- a CLUT load request the worker has not had (VkQueueClutLoadIfNeeded) ----
+            // R8 TEX0, RCX the context (both kept). The pending primitives go first as their batch,
+            // then the request; the elide key follows the request as EnqueueQueueClutLoad leaves it.
+            // Anything this does not cover goes to `managed` before a write: deferred uploads, a
+            // downloaded image to keep current, a host->local transfer still arriving, a parked
+            // worker this would have to wake, an empty batch pool, a ring without room.
+            void EmitNativeClutRequest(List<int> managed)
+            {
+                var toManaged = new List<int>();
+                x.Push(RCX); x.Push(R8); x.Push(R12); x.Push(R13); x.Push(R14);
+                // [RSP+24] TEX0.
+                x.MovReg64Imm64(R11, (long)GsHandoff);
+                x.Mov64(R10, R11, 0);                                  // RendererShared
+                x.Test64RegReg(R10, R10); toManaged.Add(x.JzRel32Placeholder());
+                x.Mov64(R14, R11, 3 * 8);                              // the front state
+                x.Mov64(R12, R11, 1 * 8);                              // the ring words
+                x.Mov64(R13, R11, 2 * 8);                              // the ring's slots
+                x.CmpMem8Imm8(R10, Vulkan.VkHardwareRenderer.SharedDeferredOff, 0); toManaged.Add(x.JnzRel32Placeholder());
+                x.CmpMem8Imm8(R10, Vulkan.VkHardwareRenderer.SharedDownloadOff, 0); toManaged.Add(x.JnzRel32Placeholder());
+                x.Mov64(R9, R15, Off<GSState.VertexRegisters>(nameof(GSState.VertexRegisters.TRXDIR)));
+                x.Test32Imm(R9, 3);
+                int notHostToLocal = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(R15, Off<GSState.VertexRegisters>(nameof(GSState.VertexRegisters.TRXREMAINING)), 0);
+                toManaged.Add(x.JnzRel32Placeholder());
+                x.PatchRel32(notHostToLocal, x.Position);
+                // R9D = the jobs: the batch (pending primitives, a free batch to follow it) and the request.
+                x.MovReg32Imm32(R9, 1);
+                x.CmpMem32Imm8(RBX, Pk.PendCount, 0);
+                int noBatch = x.JeRel32Placeholder();
+                x.MovReg32Imm32(R9, 2);
+                x.Mov32(RAX, R14, FrontBatchRent);
+                x.Cmp32(RAX, R14, FrontBatchReturn); toManaged.Add(x.JeRel32Placeholder());
+                x.PatchRel32(noBatch, x.Position);
+                // A parked worker is not woken here: only while the jobs stay under its wake batch.
+                x.CmpMem8Imm8(R10, Vulkan.VkHardwareRenderer.SharedParkedOff, 0);
+                int awake = x.JeRel32Placeholder();
+                x.Mov32(RAX, R10, Vulkan.VkHardwareRenderer.SharedSinceWakeOff);
+                x.Add32RegReg(RAX, R9);
+                x.Cmp32Imm(RAX, Vulkan.VkHardwareRenderer.GpuWakeBatchValue); toManaged.Add(x.JgeRel32Placeholder());
+                x.PatchRel32(awake, x.Position);
+                // The producer lock (GpuRing + 128).
+                int lockTry = x.Position;
+                x.Xor32RegReg(RAX, RAX);
+                x.MovReg32Imm32(RDX, 1);
+                x.Code.Add(0xF0); x.Code.Add(0x49); x.Code.Add(0x0F); x.Code.Add(0xB1); x.Code.Add(0x94); x.Code.Add(0x24); x.Code.AddI32(128); // lock cmpxchg [r12+128], rdx
+                int locked = x.JeRel32Placeholder();
+                x.Code.Add(0xF3); x.Code.Add(0x90);                                        // pause
+                x.PatchRel32(x.JmpRel32Placeholder(), lockTry);
+                x.PatchRel32(locked, x.Position);
+                // Room for the jobs: tail - head + jobs <= slots.
+                x.Mov64(RCX, R12, 0);                                  // tail
+                x.MovReg64Reg64(RAX, RCX);
+                x.Sub64(RAX, R12, 64);
+                x.Add64RegReg(RAX, R9);
+                x.Cmp64Imm(RAX, Vulkan.VkHardwareRenderer.GpuRingSlotCount);
+                int room = x.JbeRel32Placeholder();
+                x.MovMem64Imm32(R12, 128, 0);
+                toManaged.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(room, x.Position);
+
+                // RDX = the slot at tail RCX.
+                void Slot()
+                {
+                    x.MovReg32Reg32(RDX, RCX);
+                    x.And32Imm(RDX, Vulkan.VkHardwareRenderer.GpuRingSlotCount - 1);
+                    x.Imul32RegRegImm32(RDX, RDX, Vulkan.VkHardwareRenderer.JobSize);
+                    x.Add64RegReg(RDX, R13);
+                }
+                // VkFlushPendingPrims: the batch (index, count) and the next one off the free stack.
+                x.CmpMem32Imm8(RBX, Pk.PendCount, 0);
+                int noFlush = x.JeRel32Placeholder();
+                Slot();
+                x.MovMem8Imm8(RDX, Vulkan.VkHardwareRenderer.JobKindOff, (byte)Vulkan.VkHardwareRenderer.JobKindPrimitiveBatchValue);
+                x.Mov32(RAX, R14, FrontBatchIndex);
+                x.MovMem32(RDX, Vulkan.VkHardwareRenderer.JobU32AOff, RAX);
+                x.Mov32(RAX, RBX, Pk.PendCount);
+                x.MovMem32(RDX, Vulkan.VkHardwareRenderer.JobU32BOff, RAX);
+                x.Add64Imm(RCX, 1);
+                int pop = x.Position;
+                x.Mov32(RAX, R14, FrontBatchFreeTop);
+                x.Mov64(R11, R14, FrontBatchFreeRing);
+                x.Mov32BaseIndexScale4Disp32(R11, R11, RAX, 0);         // next
+                x.Code.Add(0xF0); x.Code.Add(0x45); x.Code.Add(0x0F); x.Code.Add(0xB1); x.Code.Add(0x9E); x.Code.AddI32(FrontBatchFreeTop); // lock cmpxchg [r14+top], r11d
+                x.PatchRel32(x.JnzRel32Placeholder(), pop);
+                x.AddMem32Imm32(R14, FrontBatchRent, 1);
+                x.MovMem32(R14, FrontBatchIndex, RAX);
+                x.Mov64(R11, R14, FrontBatchItems);
+                x.Mov64BaseIndexScale8Disp32(R11, R11, RAX, 0);
+                x.MovMem64(R14, FrontPendItems, R11);
+                x.MovMem64(RBX, Pk.Items, R11);
+                x.MovMem32Imm32(R14, FrontPendCount, 0);
+                x.MovMem32Imm32(RBX, Pk.PendCount, 0);
+                x.PatchRel32(noFlush, x.Position);
+                // EnqueueQueueClutLoad(TEX0, TEXCLUT).
+                Slot();
+                x.MovMem8Imm8(RDX, Vulkan.VkHardwareRenderer.JobKindOff, (byte)Vulkan.VkHardwareRenderer.JobKindQueueClutLoadValue);
+                x.Mov64(RAX, X64Reg.RSP, 24);
+                x.MovMem64(RDX, Vulkan.VkHardwareRenderer.JobU64AOff, RAX);
+                x.Mov64(RAX, R15, Off<GSState.VertexRegisters>(nameof(GSState.VertexRegisters.TEXCLUT)));
+                x.MovMem64(RDX, Vulkan.VkHardwareRenderer.JobU64BOff, RAX);
+                x.Add64Imm(RCX, 1);
+                x.MovMem64(R12, 0, RCX);                               // publish the tail
+                x.MovMem64Imm32(R12, 128, 0);                          // unlock
+                x.CmpMem8Imm8(R10, Vulkan.VkHardwareRenderer.SharedParkedOff, 0);
+                int notParked = x.JeRel32Placeholder();
+                x.Add32MemReg(R10, Vulkan.VkHardwareRenderer.SharedSinceWakeOff, R9);
+                x.PatchRel32(notParked, x.Position);
+
+                // The elide key: none unless CSM1 with the draw spans known and none reaching the palette.
+                x.Mov64(R11, RBX, Pk.ClutElide);
+                x.MovMem64Imm32(R11, 0, 0);
+                x.Mov64(R8, X64Reg.RSP, 24);
+                var noKey = new List<int>();
+                x.MovReg64Reg64(RAX, R8); x.Shr64Imm(RAX, 55);
+                x.Test32Imm(RAX, 1); noKey.Add(x.JnzRel32Placeholder());
+                x.CmpMem8Imm8(R10, Vulkan.VkHardwareRenderer.SharedSpansKnownOff, 0); noKey.Add(x.JeRel32Placeholder());
+                // first = CBP >> 5, pages = ((CBP + 3) >> 5) - (CBP >> 5) + 1.
+                x.MovReg64Reg64(RAX, R8); x.Shr64Imm(RAX, 37); x.And32Imm(RAX, 0x3FFF);
+                x.MovReg32Reg32(R12, RAX); x.Shr32Imm(R12, 5);             // first
+                x.MovReg32Reg32(R13, RAX); x.Add32Imm(R13, 3); x.Shr32Imm(R13, 5);
+                x.Sub32RegReg(R13, R12); x.Add32Imm(R13, 1);               // pages
+                x.MovMem32(R10, Vulkan.VkHardwareRenderer.SharedClutFirstOff, R12);
+                x.MovMem32(R10, Vulkan.VkHardwareRenderer.SharedClutPagesOff, R13);
+                EmitPageSpansIntersect(Vulkan.VkHardwareRenderer.SharedFrameFirstOff, Vulkan.VkHardwareRenderer.SharedFramePagesOff, noKey);
+                EmitPageSpansIntersect(Vulkan.VkHardwareRenderer.SharedZFirstOff, Vulkan.VkHardwareRenderer.SharedZPagesOff, noKey);
+                x.Mov64(R8, X64Reg.RSP, 24);                           // TEX0 (the span test used R8)
+                x.MovReg64Imm64(RAX, unchecked((long)ClutRequestMask));
+                x.And64RegReg(RAX, R8);
+                x.MovMem64(R11, 0, RAX);
+                foreach (int j in noKey) x.PatchRel32(j, x.Position);
+                x.Pop(R14); x.Pop(R13); x.Pop(R12); x.Pop(R8); x.Pop(RCX);
+                int done = x.JmpRel32Placeholder();
+                foreach (int j in toManaged) x.PatchRel32(j, x.Position);
+                x.Pop(R14); x.Pop(R13); x.Pop(R12); x.Pop(R8); x.Pop(RCX);
+                managed.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(done, x.Position);
+            }
+            // VkHardwareRenderer.PageSpansIntersect(a = [R10+first], [R10+count], b = R12D, R13D):
+            // jumps to `hit` when the spans share a page (of 512, wrapping). RAX RCX RDX clobbered.
+            void EmitPageSpansIntersect(int aFirstOff, int aCountOff, List<int> hit)
+            {
+                var no = new List<int>();
+                x.Mov32(RCX, R10, aFirstOff);
+                x.Mov32(RDX, R10, aCountOff);
+                x.Test32Imm(RDX, -1); no.Add(x.JzRel32Placeholder());
+                x.Test32Imm(R13, -1); no.Add(x.JzRel32Placeholder());
+                x.Cmp32Imm(RDX, 512); hit.Add(x.JaeRel32Placeholder());
+                x.Cmp32Imm(R13, 512); hit.Add(x.JaeRel32Placeholder());
+                x.And32Imm(RCX, 511);                                   // aFirst
+                x.Push(R12);
+                x.And32Imm(R12, 511);                                   // bFirst
+                // Unwrapped both: aFirst < bEnd && bFirst < aEnd.
+                x.MovReg32Reg32(RAX, RCX); x.Add32RegReg(RAX, RDX);     // aEnd
+                x.Push(RAX);
+                x.MovReg32Reg32(RAX, R12); x.Add32RegReg(RAX, R13);     // bEnd
+                x.Cmp32Imm(RAX, 512);
+                int wrapped = x.JaRel32Placeholder();
+                x.Mov32(R8, X64Reg.RSP, 0);
+                x.Cmp32Imm(R8, 512);
+                int wrapped2 = x.JaRel32Placeholder();
+                x.Cmp32RegReg(RCX, RAX);                                // aFirst < bEnd
+                int notA = x.JaeRel32Placeholder();
+                x.Cmp32RegReg(R12, R8);                                 // bFirst < aEnd
+                int notB = x.JaeRel32Placeholder();
+                x.AddRspImm32(8); x.Pop(R12);
+                hit.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(notA, x.Position);
+                x.PatchRel32(notB, x.Position);
+                x.AddRspImm32(8); x.Pop(R12);
+                no.Add(x.JmpRel32Placeholder());
+                // Wrapped: the split pieces. a0 = min(aCount, 512 - aFirst), a1 = aCount - a0; b likewise.
+                x.PatchRel32(wrapped, x.Position);
+                x.PatchRel32(wrapped2, x.Position);
+                x.AddRspImm32(8);
+                // R8D a0, RDX a1, RAX b0, R13 kept: b1 into [stack].
+                x.MovReg32Imm32(R8, 512); x.Sub32RegReg(R8, RCX);
+                x.Cmp32RegReg(R8, RDX);
+                int a0Ok = x.JbeRel32Placeholder();
+                x.MovReg32Reg32(R8, RDX);
+                x.PatchRel32(a0Ok, x.Position);
+                x.Sub32RegReg(RDX, R8);                                 // a1
+                x.MovReg32Imm32(RAX, 512); x.Sub32RegReg(RAX, R12);
+                x.Cmp32RegReg(RAX, R13);
+                int b0Ok = x.JbeRel32Placeholder();
+                x.MovReg32Reg32(RAX, R13);
+                x.PatchRel32(b0Ok, x.Position);
+                x.Push(R13);
+                x.Sub32RegReg(R13, RAX);                                // b1
+                var yes = new List<int>();
+                var no2 = new List<int>();
+                // aFirst < bFirst + b0 && bFirst < aFirst + a0.
+                x.Push(RAX);
+                x.Add32RegReg(RAX, R12);
+                x.Cmp32RegReg(RCX, RAX);
+                x.Pop(RAX);
+                int t1 = x.JaeRel32Placeholder();
+                x.Push(R8);
+                x.Add32RegReg(R8, RCX);
+                x.Cmp32RegReg(R12, R8);
+                x.Pop(R8);
+                yes.Add(x.JbRel32Placeholder());
+                x.PatchRel32(t1, x.Position);
+                // a1 != 0 && 0 < bFirst + b0 && bFirst < a1.
+                x.Test32Imm(RDX, -1);
+                int t2 = x.JzRel32Placeholder();
+                x.Push(RAX);
+                x.Add32RegReg(RAX, R12);
+                x.Test32Imm(RAX, -1);
+                x.Pop(RAX);
+                int t2b = x.JzRel32Placeholder();
+                x.Cmp32RegReg(R12, RDX);
+                yes.Add(x.JbRel32Placeholder());
+                x.PatchRel32(t2, x.Position);
+                x.PatchRel32(t2b, x.Position);
+                // b1 != 0 && aFirst < b1 && 0 < aFirst + a0.
+                x.Test32Imm(R13, -1);
+                int t3 = x.JzRel32Placeholder();
+                x.Cmp32RegReg(RCX, R13);
+                int t3b = x.JaeRel32Placeholder();
+                x.Push(R8);
+                x.Add32RegReg(R8, RCX);
+                x.Test32Imm(R8, -1);
+                x.Pop(R8);
+                yes.Add(x.JnzRel32Placeholder());
+                x.PatchRel32(t3, x.Position);
+                x.PatchRel32(t3b, x.Position);
+                // a1 != 0 && b1 != 0.
+                x.Test32Imm(RDX, -1);
+                no2.Add(x.JzRel32Placeholder());
+                x.Test32Imm(R13, -1);
+                no2.Add(x.JzRel32Placeholder());
+                foreach (int j in yes) x.PatchRel32(j, x.Position);
+                x.Pop(R13); x.Pop(R12);
+                hit.Add(x.JmpRel32Placeholder());
+                foreach (int j in no2) x.PatchRel32(j, x.Position);
+                x.Pop(R13); x.Pop(R12);
+                foreach (int j in no) x.PatchRel32(j, x.Position);
+            }
+
             // PACKED RGBAQ, R8/R9 the qword: R, G, B, A are the low bytes of the four fields;
             // Q from the last ST.
             void EmitPackedRgbaq()
@@ -1604,9 +2444,36 @@ namespace PX86.PS2Emulator.GS
 
             byte[] code = x.Code.ToArray();
             IntPtr entry = JITx86ExecutableMemory.AllocateRaw(code);
+            {
+                // Each register's handler: where its compare's jump was patched to (the first
+                // compare of a register wins, as in the chain), the chain's fall-through otherwise.
+                long* table = DispatchTables[mode];
+                for (int r = 0; r < 128; r++)
+                    table[r] = (long)entry + dispatchDefault;
+                var seen = new bool[128];
+                foreach (var (reg, patch) in dispatchCases)
+                {
+                    if ((uint)reg >= 128 || seen[reg]) continue;
+                    seen[reg] = true;
+                    int rel = BitConverter.ToInt32(code, patch);
+                    table[reg] = (long)entry + patch + 4 + rel;
+                }
+            }
+            // Section names for the sampling profiler.
+            var labelNames = new System.Collections.Generic.List<string> { "entry", "loop", "advance" };
+            var labelOffsets = new System.Collections.Generic.List<int> { 0, loop, advance };
+            for (int b = 0; b < SteadyBodyCount; b++)
+            {
+                if (steadyBodies[b] != 0) { labelNames.Add($"steady {b}"); labelOffsets.Add(steadyBodies[b]); }
+                if (leanBodies[b] != 0) { labelNames.Add($"lean {b}"); labelOffsets.Add(leanBodies[b]); }
+            }
+            JITx86ExecutableMemory.NameRegionLabels(entry, "GS front kernel " + mode, labelNames.ToArray(), labelOffsets.ToArray());
             if (steadyBodies[SteadyBodyCount - 1] != 0)
                 for (int b = 0; b < SteadyBodyCount; b++)
                     SteadyBodyTable[b] = (long)entry + steadyBodies[b];
+            if (leanBodies[SteadyBodyCount - 1] != 0)
+                for (int b = 0; b < SteadyBodyCount; b++)
+                    LeanStripTable[b] = (long)entry + leanBodies[b];
             return (delegate* unmanaged[SuppressGCTransition]<GsPackedRun*, int>)entry;
         }
 

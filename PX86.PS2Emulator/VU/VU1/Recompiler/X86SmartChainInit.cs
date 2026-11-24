@@ -755,6 +755,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0C000000);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
 
             IntPtr baseAddress = JITx86ExecutableMemory.Allocate(x, x.Position);
             JITx86ExecutableMemory.NameRegionLabels(baseAddress, "smartVU1 chain",

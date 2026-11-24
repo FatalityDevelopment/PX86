@@ -53,8 +53,6 @@ namespace PX86.PS2Emulator.HWController
 
         private void DecodeGifTag(GifPathState ps, uint w0, uint w1, int path)
         {
-            if (Diagnostics.GifTrace.On) // DIAG
-                Diagnostics.GifTrace.Add($"TAG p{path} fmt{(w1 >> 26) & 3} nloop {w0 & 0x7FFF} eop {(w0 >> 15) & 1} prim {((w1 >> 14) & 1) != 0} mode {mode:X}");
             ps.Nloop = w0 & 0x7FFFu;
             ps.Eop = (w0 & 0x00008000u) != 0;
             ps.Format = (w1 >> 26) & 0x3u;

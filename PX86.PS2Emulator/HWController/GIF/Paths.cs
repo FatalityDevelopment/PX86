@@ -51,7 +51,6 @@ namespace PX86.PS2Emulator.HWController
                 vif1ResumePending = false;
                 if (Vif.Vif1WaitsOnGif)
                 {
-                    Diagnostics.Vif1ResumeSource = 1; // DIAG
                     Dmac.ResumeVif1();
                 }
             }
@@ -63,8 +62,8 @@ namespace PX86.PS2Emulator.HWController
         }
 
         // D2 is holding its completion until PATH3 has taken everything it queued.
-        private bool path3DrainWake;
-        private bool path2TransferEndPending;
+        private bool path3DrainWake { get => runState->Path3DrainWake != 0; set => runState->Path3DrainWake = value ? 1 : 0; }
+        private bool path2TransferEndPending { get => runState->Path2TransferEndPending != 0; set => runState->Path2TransferEndPending = value ? 1 : 0; }
         internal bool Path3Queued => path3Queue.Count != 0;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -73,6 +72,8 @@ namespace PX86.PS2Emulator.HWController
             GifPathState ps = paths[path];
 
             if (path == 1 && path1StagedPending != 0)
+                return true;
+            if (path == 2 && path2StagedPending != 0)
                 return true;
 
             QwordRing q = path == 1 ? path1Queue : path == 2 ? path2Queue : path3Queue;
@@ -232,7 +233,7 @@ namespace PX86.PS2Emulator.HWController
             return path switch
             {
                 1 => path1Queue.Count != 0 || path1StagedPending != 0,
-                2 => path2Queue.Count != 0,
+                2 => path2Queue.Count != 0 || path2StagedPending != 0,
                 3 => path3Queue.Count != 0,
                 _ => false,
             };
@@ -329,7 +330,7 @@ namespace PX86.PS2Emulator.HWController
             return consumed;
         }
 
-        private long retiredTotal;
+        private ref long retiredTotal => ref runState->RetiredTotal;
         private ref long presentMark => ref runState->PresentMark;
 
         // Always set, even with nothing queued: the point is then already reached, and
@@ -1228,7 +1229,6 @@ namespace PX86.PS2Emulator.HWController
             if (onVuThread || inlineDrainInProgress || stopped || signalSchedulerYieldPending || presentMark >= 0 ||
                 path1Queue.Count != 0 || (activePath != 0 && activePath != 1))
             {
-                Diagnostics.Emu.XgkickStagedQueued++; // DIAG
                 ulong enqueueSeq = ReserveEnqueueSequence(qwordCount);
                 path1Queue.EnqueueBulkFromPointer((uint*)staged, qwordCount, ref enqueueSeq);
                 path1Queued = true;
@@ -1304,6 +1304,136 @@ namespace PX86.PS2Emulator.HWController
             FinishStagedPath1(processed);
         }
 
+        // Qwords of a PATH2 (DIRECT/DIRECTHL) burst the GIF is consuming in place
+        // (Path2Staged): they count as queued PATH2 input while they are consumed, as they
+        // would sitting in path2Queue.
+        private ref int path2StagedPending => ref runState->Path2StagedPending;
+
+        /// <summary>
+        /// A VIF1 DIRECT/DIRECTHL burst, consumed straight out of EE memory when the ring
+        /// drain would take it the moment it was queued and nothing else could interleave:
+        /// no path queued, the GIF idle or PATH2's, not stopped, no SIGNAL yield, no present
+        /// point waiting, this the draining thread. The same steps as that drain -- the idle
+        /// tag step, PATH2's runs through DrainOneRun, a tag step at each packet boundary --
+        /// and the same tail, without the copy into path2Queue, its sequence fill and the
+        /// arbitration around it. Returns false (nothing done) for anything else: the caller
+        /// queues the burst as before.
+        /// </summary>
+        internal bool Path2Staged(ulong* words, int qwordCount, bool directHl)
+        {
+            if (qwordCount <= 0 || UseWorker || inlineDrainInProgress || stopped || signalSchedulerYieldPending ||
+                presentMark >= 0 || path1Queue.Count != 0 || path2Queue.Count != 0 || path3Queue.Count != 0 ||
+                (activePath != 0 && activePath != 2) || PX86.PS2Emulator.VU.VU1.VU1.OnVuWorkerThread)
+                return false;
+
+            if (PublishPath2X86 != null && OperatingSystem.IsWindows())
+                return PublishPath2X86(qwordCount, words, directHl ? 1 : 0) != 0 || Path2StagedEntered(words, qwordCount, directHl);
+            return Path2StagedEntered(words, qwordCount, directHl);
+        }
+
+        // The emitted PATH2 publish (GIFx86Path1, path 2) when built: it takes what it owns and
+        // returns 1, or 0 having touched nothing.
+        internal delegate* unmanaged[Cdecl]<int, ulong*, int, int> PublishPath2X86;
+
+        private bool Path2StagedEntered(ulong* words, int qwordCount, bool directHl)
+        {
+            inlineDrainInProgress = true;
+            path2Queued = true;
+            BeginStatCommitBatch();
+            Path2StagedFrom(words, qwordCount, directHl, 0, false);
+            return true;
+        }
+
+        /// <summary>
+        /// Path2Staged from <paramref name="consumed"/> on, inside its stat batch: the walk and
+        /// the drain tail. The emitted PATH2 publish hands over here at a run boundary with the
+        /// state exactly as this method would have left it there.
+        /// </summary>
+        internal void Path2StagedFrom(ulong* words, int qwordCount, bool directHl, int consumed, bool processed)
+        {
+            while (consumed < qwordCount && !stopped && !signalSchedulerYieldPending)
+            {
+                if (activePath == 0)
+                {
+                    // The arbitration step: PATH2 is the only runnable path, its head the tag.
+                    path2StagedPending = qwordCount - consumed - 1;
+                    WriteFifo128ForPath(words[consumed << 1], words[(consumed << 1) + 1], 2);
+                    consumed++;
+                    processed = true;
+                    continue;
+                }
+                if (activePath != 2)
+                    break;
+                path2StagedPending = qwordCount - consumed;
+                int run = DrainOneRun(words, consumed << 1, qwordCount - consumed, 2, 0UL, ref processed);
+                consumed += run;
+                if (run == 0)
+                    break;
+            }
+            path2StagedPending = 0;
+
+            // What the GIF stopped short of (SIGNAL, a stop) waits in the ring, in order.
+            if (consumed < qwordCount)
+            {
+                ulong leftoverSeq = ReserveEnqueueSequence(qwordCount - consumed);
+                path2Queue.EnqueueBulkFromPointer((uint*)(words + (consumed << 1)), qwordCount - consumed,
+                    ref leftoverSeq, directHl ? (byte)1 : (byte)0);
+            }
+
+            // AdvanceQueuedPathsCore's tail.
+            UpdateQueuedFlagsAndFifo();
+            SettleEndedPath2Transfer();
+            if (activePath >= 1 && activePath <= 3 && paths[activePath].Nloop == 0 && paths[activePath].Eop)
+                activePath = 0;
+            CommitStat();
+            EndStatCommitBatch();
+            if (path3FinishAfterDrain && path3Queue.Count == 0)
+            {
+                path3FinishAfterDrain = false;
+                PX86.PS2Emulator.GS.PS2Vulkan.instance?.FinishIrq();
+            }
+            else if (processed && (PX86.PS2Emulator.GS.PS2Vulkan.instance?.HasPendingGsFinish ?? false))
+            {
+                PX86.PS2Emulator.GS.PS2Vulkan.instance?.FinishIrq();
+            }
+            if (consumed != 0 && path1Queue.Count + path2Queue.Count < FIFO_QWC_CAPACITY)
+                vif1ResumePending = true;
+            retiredTotal += consumed;
+            inlineDrainInProgress = false;
+            ResumeDrainedDma();
+        }
+
+        // The emitted PATH2 publish's managed side: the rest of the walk from a run boundary,
+        // and the tail's wake-ups when one has something to do.
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+        internal static void NativePath2Resume(ulong* words, int qwordCount, int consumed, int flags) =>
+            instance.Path2StagedFrom(words, qwordCount, (flags & 2) != 0, consumed, (flags & 1) != 0);
+
+        // mode 0: Path2StagedFrom's tail from FinishIrq on (the stat batch already closed);
+        // mode 1: ResumeDrainedDma alone (the emitted tail did the rest).
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+        internal static void NativePath2Finish(int mode, int processed, int consumed)
+        {
+            Gif g = instance;
+            if (mode == 0)
+            {
+                if (g.path3FinishAfterDrain && g.path3Queue.Count == 0)
+                {
+                    g.path3FinishAfterDrain = false;
+                    PX86.PS2Emulator.GS.PS2Vulkan.instance?.FinishIrq();
+                }
+                else if (processed != 0 && (PX86.PS2Emulator.GS.PS2Vulkan.instance?.HasPendingGsFinish ?? false))
+                {
+                    PX86.PS2Emulator.GS.PS2Vulkan.instance?.FinishIrq();
+                }
+                if (consumed != 0 && g.path1Queue.Count + g.path2Queue.Count < FIFO_QWC_CAPACITY)
+                    g.vif1ResumePending = true;
+                g.retiredTotal += consumed;
+                g.inlineDrainInProgress = false;
+            }
+            g.ResumeDrainedDma();
+        }
+
         // A staged publish's wake-ups once its batch is through and nothing else is queued.
         // The emitted publish calls this only when one of them has something to do.
         internal void FinishStagedPath1(bool processed)
@@ -1323,7 +1453,6 @@ namespace PX86.PS2Emulator.HWController
                 vif1ResumePending = false;
                 if (Vif.Vif1WaitsOnGif)
                 {
-                    Diagnostics.Vif1ResumeSource = 2; // DIAG
                     Dmac.ResumeVif1();
                 }
             }
@@ -1534,8 +1663,6 @@ namespace PX86.PS2Emulator.HWController
 
         private void WriteMode(uint value)
         {
-            if (Diagnostics.GifTrace.On) // DIAG
-                Diagnostics.GifTrace.Add($"GIF_MODE {value:X}");
             uint oldMode = mode;
             mode = value & 0x00000005u;
             CommitStat();
@@ -1567,7 +1694,6 @@ namespace PX86.PS2Emulator.HWController
             // the queued paths immediately and wake DMA producers which may have
             // been parked behind the SIGNAL barrier.
             DrainInline();
-            Diagnostics.Vif1ResumeSource = 3; // DIAG
             Dmac.ResumeVif1();
             Dmac.ResumeGifPath3();
         }
@@ -1602,7 +1728,6 @@ namespace PX86.PS2Emulator.HWController
                 inlineDrainInProgress = wasDraining;
                 if (!wasDraining && activePath == 0)
                     DrainInline(1);
-                Diagnostics.Vif1ResumeSource = 4; // DIAG
                 Dmac.ResumeVif1();
             }
         }
@@ -1670,7 +1795,6 @@ namespace PX86.PS2Emulator.HWController
                 return;
             if (TryFinishEndedPath1Xgkick() && Vif.Vif1WaitsOnGif)
             {
-                Diagnostics.Vif1ResumeSource = 5; // DIAG
                 Dmac.ResumeVif1();
             }
         }
@@ -1746,8 +1870,6 @@ namespace PX86.PS2Emulator.HWController
 
         private void CompletePathPayload(int path)
         {
-            if (Diagnostics.GifTrace.On && path != 2) // DIAG
-                Diagnostics.GifTrace.Add($"END p{path}");
             GifPathState ps = paths[path];
             if (ps.Nloop != 0)
                 return;

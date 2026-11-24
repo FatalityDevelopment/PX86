@@ -245,6 +245,10 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int CommittedFlagReady = Off(nameof(VU1.RuntimeState.CommittedFlagReady));
             internal static readonly int CommittedClipReady = Off(nameof(VU1.RuntimeState.CommittedClipReady));
             internal static readonly int XgkickEnabled = Off(nameof(VU1.RuntimeState.XgkickEnabled));
+            internal static readonly int XgkickMarkTime = Off(nameof(VU1.RuntimeState.XgkickMarkTime));
+            internal static readonly int XgkickExtentStart = Off(nameof(VU1.RuntimeState.XgkickExtentStart));
+            internal static readonly int XgkickExtentLen = Off(nameof(VU1.RuntimeState.XgkickExtentLen));
+            internal static readonly int XgkickMarkRest = Off(nameof(VU1.RuntimeState.XgkickMarkRest));
             internal static readonly int XgkickRequestAddress = Off(nameof(VU1.RuntimeState.XgkickRequestAddress));
             internal static readonly int XgkickRequestPending = Off(nameof(VU1.RuntimeState.XgkickRequestPending));
             internal static readonly int XgkickCycleCredit = Off(nameof(VU1.RuntimeState.XgkickCycleCredit));
@@ -275,6 +279,13 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int SmartCacheMap = Off(nameof(VU1.RuntimeState.SmartCacheMap));
             internal static readonly int SmartCarryOn = Off(nameof(VU1.RuntimeState.SmartCarryOn));
             internal static readonly int SmartRequestedStallLeft = Off(nameof(VU1.RuntimeState.SmartRequestedStallLeft));
+            internal static readonly int XgkickMergeQwords = Off(nameof(VU1.RuntimeState.XgkickMergeQwords));
+            internal static readonly int XgkickMergeEop = Off(nameof(VU1.RuntimeState.XgkickMergeEop));
+            internal static readonly int XgkickMergeFinal = Off(nameof(VU1.RuntimeState.XgkickMergeFinal));
+            internal static readonly int XgkickMergeStart = Off(nameof(VU1.RuntimeState.XgkickMergeStart));
+            internal static readonly int XgkickMergeMode = Off(nameof(VU1.RuntimeState.XgkickMergeMode));
+            internal static readonly int XgkickPublishTaken = Off(nameof(VU1.RuntimeState.XgkickPublishTaken));
+            internal static readonly int XgkickMergeSkip = Off(nameof(VU1.RuntimeState.XgkickMergeSkip));
             private static int Off(string field) => (int)Marshal.OffsetOf<VU1.RuntimeState>(field);
         }
 

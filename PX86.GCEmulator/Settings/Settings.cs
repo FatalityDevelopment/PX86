@@ -1,0 +1,142 @@
+namespace PX86.Menus.ConsoleSettings
+{
+    // The shared PX86 settings page owns layout, keyboard capture, scrolling and persistence.
+    public sealed class GameCube : ConsoleSettingsPage
+    {
+        public const string Console = "GameCube";
+        public const string DefaultSettings = """
+        ipl_file =
+        dsp_rom_file =
+        dsp_coef_file =
+        fps_limiter_enabled = 1
+        gekko_execution = Recompiler
+        dsp_execution = Interpreter
+        mc0_mode = Folder Mode
+        mc0_path = Devices/Consoles/GameCube/MemoryCards/mc0
+        mc1_mode = Folder Mode
+        mc1_path = Devices/Consoles/GameCube/MemoryCards/mc1
+        volume = 100
+        key_a = L
+        key_b = K
+        key_x = I
+        key_y = J
+        key_start = Enter
+        key_z = Space
+        key_l = E
+        key_r = U
+        key_dpad_up = Up
+        key_dpad_down = Down
+        key_dpad_left = Left
+        key_dpad_right = Right
+        key_left_stick_up = W
+        key_left_stick_down = S
+        key_left_stick_left = A
+        key_left_stick_right = D
+        key_right_stick_up = Num5
+        key_right_stick_down = Num2
+        key_right_stick_left = Num1
+        key_right_stick_right = Num3
+        left_stick_input_level = 100
+        right_stick_input_level = 100
+        key_left_stick_partial = Shift
+        left_stick_partial_level = 50
+        key_right_stick_partial = Shift
+        right_stick_partial_level = 50
+        key_l_partial = Shift
+        l_partial_level = 50
+        key_r_partial = Shift
+        r_partial_level = 50
+        """;
+
+        private bool customizeKeys;
+
+        // Existing GameCube profiles used these names before the PX86 stick layout.
+        private static readonly (string Current, string Previous)[] LegacyBindings =
+        [
+            ("key_left_stick_up", "key_analog_up"),
+            ("key_left_stick_down", "key_analog_down"),
+            ("key_left_stick_left", "key_analog_left"),
+            ("key_left_stick_right", "key_analog_right"),
+            ("key_right_stick_up", "key_c_up"),
+            ("key_right_stick_down", "key_c_down"),
+            ("key_right_stick_left", "key_c_left"),
+            ("key_right_stick_right", "key_c_right"),
+            ("key_left_stick_partial", "key_partial"),
+            ("key_right_stick_partial", "key_partial"),
+            ("key_l_partial", "key_partial"),
+            ("key_r_partial", "key_partial")
+        ];
+
+        public GameCube() : base(Console, "GameCube Settings")
+        {
+            Section("System");
+            PathChoice("ipl_file", "IPL ROM", defaultFolder: "BIOS");
+            PathChoice("dsp_rom_file", "DSP Instruction ROM", defaultFolder: "BIOS");
+            PathChoice("dsp_coef_file", "DSP Coefficient ROM", defaultFolder: "BIOS");
+
+            Section("Memory Cards");
+            Choice("mc0_mode", "Slot 1 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
+            PathChoice("mc0_path", "Slot 1", "mc0_mode", defaultFolder: "MemoryCards");
+            Choice("mc1_mode", "Slot 2 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
+            PathChoice("mc1_path", "Slot 2", "mc1_mode", defaultFolder: "MemoryCards");
+
+            Section("Controller");
+            Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
+                captionWhen: () => customizeKeys ? "Close" : "Customize");
+            Heading("Controller Layout", ShowKeys);
+            PositionedBindings(ShowKeys, 215,
+                ("L", "key_l", 55, 5), ("R", "key_r", 333, 5),
+                ("Z", "key_z", 379, 44), ("Start", "key_start", 196, 44),
+                ("Up", "key_dpad_up", 81, 86),
+                ("Left", "key_dpad_left", 42, 125), ("Right", "key_dpad_right", 120, 125),
+                ("Down", "key_dpad_down", 81, 164),
+                ("Y", "key_y", 290, 86), ("X", "key_x", 369, 86),
+                ("B", "key_b", 290, 164), ("A", "key_a", 369, 164));
+
+            Heading("Main Stick / C-Stick", ShowKeys);
+            DualStickLevels("left_stick_input_level", "right_stick_input_level", ShowKeys);
+            PositionedBindings(ShowKeys, 128,
+                ("Up", "key_left_stick_up", 92, 2), ("Up", "key_right_stick_up", 306, 2),
+                ("Left", "key_left_stick_left", 54, 41), ("Right", "key_left_stick_right", 130, 41),
+                ("Left", "key_right_stick_left", 268, 41), ("Right", "key_right_stick_right", 344, 41),
+                ("Down", "key_left_stick_down", 92, 80), ("Down", "key_right_stick_down", 306, 80));
+            DualStickPartials("key_left_stick_partial", "left_stick_partial_level",
+                "key_right_stick_partial", "right_stick_partial_level", ShowKeys);
+
+            Heading("Analog Triggers", ShowKeys);
+            Key("key_l_partial", "L Partial (hold)", "Shift", visible: ShowKeys);
+            Slider("l_partial_level", "L Partial Input", 50, visible: ShowKeys);
+            Key("key_r_partial", "R Partial (hold)", "Shift", visible: ShowKeys);
+            Slider("r_partial_level", "R Partial Input", 50, visible: ShowKeys);
+
+            Section("Graphics");
+            Toggle("fps_limiter_enabled", "FPS Limiter", true);
+
+            Section("Audio");
+            Slider("volume", "Volume", 100);
+
+            Section("Advanced Settings");
+            Subsection("Processors");
+            Heading("Gekko (CPU)");
+            Choice("gekko_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
+            Heading("DSP (Processor)");
+            Choice("dsp_execution", "Execution Mode", "Interpreter", ["Recompiler", "Interpreter"]);
+            Note("Execution-mode changes apply on the next game start.");
+        }
+
+        private bool ShowKeys() => customizeKeys;
+
+        public override void OnSelected()
+        {
+            customizeKeys = false;
+            LoadSettings(DefaultSettings);
+
+            // Reuse saved keys from the earlier UI. Normal OnDeselected persists the
+            // migrated settings through the shared settings system; no extra file API.
+            var stored = PX86.Settings.GetAllValues(Console);
+            foreach ((string current, string previous) in LegacyBindings)
+                if (!stored.ContainsKey(current) && stored.TryGetValue(previous, out string? value))
+                    Set(current, value);
+        }
+    }
+}

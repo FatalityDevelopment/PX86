@@ -114,6 +114,9 @@ namespace PX86.PS2Emulator.VU.VU0
         internal const int SmartWaitPSlot = Routine.ConstBlock + 88;
         internal const int SmartMaterializeSlot = Routine.ConstBlock + 96;
         internal const int SmartToDispatchSlot = Routine.ConstBlock + 104;
+        // In the routine slots (0..Routine.Slots): ECX = the VF registers a fast copy
+        // assumes in range; EAX = those of them still possibly out of range (0: enter).
+        internal const int SmartVerifyRawSlot = 120;
         private const int SmartTableQwords = 8;
         // The CLIP interleave table: index = over | under << 3.
         internal const int SmartClipTable = Routine.ConstBlock + 112;
@@ -191,6 +194,9 @@ namespace PX86.PS2Emulator.VU.VU0
             internal static readonly int BranchPending = Off(nameof(VU0.RuntimeState.BranchPending));
             internal static readonly int BranchTarget = Off(nameof(VU0.RuntimeState.BranchTarget));
             internal static readonly int BranchDelaySlotActive = Off(nameof(VU0.RuntimeState.BranchDelaySlotActive));
+            internal static readonly int BranchDelaySlotTarget = Off(nameof(VU0.RuntimeState.BranchDelaySlotTarget));
+            internal static readonly int DelayBranchPending = Off(nameof(VU0.RuntimeState.DelayBranchPending));
+            internal static readonly int DelayBranchTarget = Off(nameof(VU0.RuntimeState.DelayBranchTarget));
             internal static readonly int EndsAfterPair = Off(nameof(VU0.RuntimeState.EndsAfterPair));
             internal static readonly int TBitPending = Off(nameof(VU0.RuntimeState.TBitPending));
             internal static readonly int DBitPending = Off(nameof(VU0.RuntimeState.DBitPending));
@@ -217,6 +223,15 @@ namespace PX86.PS2Emulator.VU.VU0
             internal static readonly int SmartCacheMap = Off(nameof(VU0.RuntimeState.SmartCacheMap));
             internal static readonly int SmartCarryOn = Off(nameof(VU0.RuntimeState.SmartCarryOn));
             internal static readonly int SmartGateRow = Off(nameof(VU0.RuntimeState.SmartGateRow));
+            internal static readonly int SmartVfMaybeRaw = Off(nameof(VU0.RuntimeState.SmartVfMaybeRaw));
+            internal static readonly int ParkRow = Off(nameof(VU0.RuntimeState.ParkRow));
+            internal static readonly int ParkPos = Off(nameof(VU0.RuntimeState.ParkPos));
+            internal static readonly int PendingWrites = Off(nameof(VU0.RuntimeState.PendingWrites));
+            internal static readonly int PendingNext = Off(nameof(VU0.RuntimeState.PendingNext));
+            internal static readonly int PendingTarget = Off(nameof(VU0.RuntimeState.PendingTarget));
+            internal static readonly int PendingRan = Off(nameof(VU0.RuntimeState.PendingRan));
+            internal static readonly int PendingRelative = Off(nameof(VU0.RuntimeState.PendingRelative));
+            internal static readonly int PendingEntries = Off(nameof(VU0.RuntimeState.PendingEntries));
             private static int Off(string field) => (int)Marshal.OffsetOf<VU0.RuntimeState>(field);
         }
     }

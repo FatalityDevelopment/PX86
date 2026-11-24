@@ -43,10 +43,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
 
             var region = new ResolveRegion { X0 = x0, Y0 = y0, X1 = x1, Y1 = y1, Channels = channels };
-            Diagnostics.RegionAdds++; // DIAG
             for (int i = 0; i < regions.Count; i++)
             {
-                Diagnostics.RegionScans++; // DIAG
                 ResolveRegion old = regions[i];
                 // Same pixels: both byte masks can be materialized together.
                 if (old.X0 == region.X0 && old.Y0 == region.Y0 &&
@@ -410,8 +408,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public readonly List<DirtyRect> Dirty = new(128);
 
-        private static readonly bool NoDirtyTailContain = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRTYTAIL") == "1"; // DIAG
-        private static readonly bool NoDirtySupersede = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRTYSUPERSEDE") == "1"; // DIAG
 
         public void AddDirtyRect(DirtyRect rect)
         {
@@ -441,7 +437,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // take that rectangle out and put the same one back (nothing follows it to
             // conflict with, and whatever could join it already did when it was added).
             // Every draw over a depth buffer's color views re-marks the same pages.
-            if (Dirty.Count != 0 && !NoDirtyTailContain)
+            if (Dirty.Count != 0)
             {
                 DirtyRect last = Dirty[Dirty.Count - 1];
                 if (last.X0 <= rect.X0 && last.Y0 <= rect.Y0 && last.X1 >= rect.X1 && last.Y1 >= rect.Y1 &&
@@ -496,7 +492,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // and d is dead. (Area 51: every draw at the top of one display buffer marks
                 // the 513th row of the other; RGB, alpha and full marks of that same row piled
                 // up to ~1000 entries, each add scanning them all.)
-                if (contains && sureChannels != 0 && !NoDirtySupersede &&
+                if (contains && sureChannels != 0 &&
                     d.SrcBaseBytes == rect.SrcBaseBytes && d.SrcWidthPixels == rect.SrcWidthPixels &&
                     d.SrcPsm == rect.SrcPsm && d.SrcX0 - d.X0 == rectSourceDx && d.SrcY0 - d.Y0 == rectSourceDy)
                 {
@@ -1140,12 +1136,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Removes a target immediately (no deferred lifetime tracking beyond the
         // usual DeferDestroyImage — a delete here means "this key's content changed
         // identity," not "the GPU is done reading the old image").
-        public void RemoveColor(uint key, [CallerLineNumber] int line = 0)
+        public void RemoveColor(uint key)
         {
             bool changed = false;
             if (colorTargets.TryGetValue(key, out VkColorTarget active))
             {
-                DestroyColor(active, line);
+                DestroyColor(active);
                 colorTargets.Remove(key);
                 changed = true;
             }
@@ -1154,7 +1150,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 if (alternateColorTargets[i].BaseBytes == key)
                 {
-                    DestroyColor(alternateColorTargets[i], line);
+                    DestroyColor(alternateColorTargets[i]);
                     alternateColorTargets.RemoveAt(i);
                     changed = true;
                 }
@@ -1166,12 +1162,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Remove exactly this view. Views of other pitches/formats at the same base (the
         // displayed frame buffer, say) stay.
-        public void RemoveColorTarget(VkColorTarget target, [CallerLineNumber] int line = 0)
+        public void RemoveColorTarget(VkColorTarget target)
         {
             bool changed = false;
             if (colorTargets.TryGetValue(target.BaseBytes, out VkColorTarget active) && ReferenceEquals(active, target))
             {
-                DestroyColor(active, line);
+                DestroyColor(active);
                 colorTargets.Remove(target.BaseBytes);
                 changed = true;
                 // Another view of the same base becomes the active one.
@@ -1191,7 +1187,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     if (ReferenceEquals(alternateColorTargets[i], target))
                     {
-                        DestroyColor(target, line);
+                        DestroyColor(target);
                         alternateColorTargets.RemoveAt(i);
                         changed = true;
                         break;
@@ -1202,12 +1198,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 Generation++;
         }
 
-        public void RemoveDepth(uint key, [CallerLineNumber] int line = 0)
+        public void RemoveDepth(uint key)
         {
             bool changed = false;
             if (depthTargets.TryGetValue(key, out VkDepthTarget active))
             {
-                DestroyDepth(active, line);
+                DestroyDepth(active);
                 depthTargets.Remove(key);
                 changed = true;
             }
@@ -1216,7 +1212,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 if (alternateDepthTargets[i].BaseBytes == key)
                 {
-                    DestroyDepth(alternateDepthTargets[i], line);
+                    DestroyDepth(alternateDepthTargets[i]);
                     alternateDepthTargets.RemoveAt(i);
                     changed = true;
                 }
@@ -1246,7 +1242,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         if (colorPool[i].PooledAt < colorPool[oldest].PooledAt)
                             oldest = i;
                     VkColorTarget evicted = colorPool[oldest];
-                    Diagnostics.SurfaceEvent(7, evicted.BaseBytes, evicted.Width, evicted.Height, evicted.Fbw, evicted.Psm, 0); // DIAG
                     DestroyColorImmediate(evicted);
                     colorPool[oldest] = target;
                     continue;
@@ -1267,7 +1262,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         if (depthPool[i].PooledAt < depthPool[oldest].PooledAt)
                             oldest = i;
                     VkDepthTarget evicted = depthPool[oldest];
-                    Diagnostics.SurfaceEvent(8, evicted.BaseBytes, evicted.Width, evicted.Height, evicted.Fbw, evicted.Psm, 0); // DIAG
                     DestroyDepthImmediate(evicted);
                     depthPool[oldest] = target;
                     continue;
@@ -1672,16 +1666,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // What the settings ask for: a fixed scale, or (RequestedRenderLines != 0) the video
         // height the shown picture is rendered at, the scale following its content lines.
-        internal static float RequestedRenderScale = 1f;
-        internal static int RequestedRenderLines;
+        // In native memory (the emitted draw-state apply compares them): [0] the scale, [4] the lines.
+        internal static readonly unsafe void* RequestedNative = AllocRequested();
+        private static unsafe void* AllocRequested()
+        {
+            byte* p = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(16);
+            *(float*)p = 1f;
+            return p;
+        }
+        internal static unsafe ref float RequestedRenderScale => ref *(float*)RequestedNative;
+        internal static unsafe ref int RequestedRenderLines => ref *(int*)((byte*)RequestedNative + 4);
 
         // A GS size -> the image's size, rounded up so the image holds every scaled GS pixel.
         internal static int Phys(int gs) => RenderScale == 1f ? gs : (int)Math.Ceiling(gs * (double)RenderScale);
 
-        private VkColorTarget CreateColor(int w, int h, uint fbw, uint psm, VkCommandBuffer cmd, [CallerLineNumber] int line = 0)
+        private VkColorTarget CreateColor(int w, int h, uint fbw, uint psm, VkCommandBuffer cmd)
         {
             VkColorTarget t = RentColorTarget(w, h);
-            Diagnostics.SurfaceEvent(t != null ? 2 : 1, 0, w, h, fbw, psm, line); // DIAG
             if (t != null)
             {
                 t.Fbw = fbw;
@@ -1703,10 +1704,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return t;
         }
 
-        private VkDepthTarget CreateDepth(uint key, int w, int h, uint fbw, uint zpsm, VkCommandBuffer cmd, [CallerLineNumber] int line = 0)
+        private VkDepthTarget CreateDepth(uint key, int w, int h, uint fbw, uint zpsm, VkCommandBuffer cmd)
         {
             VkDepthTarget t = RentDepthTarget(w, h);
-            Diagnostics.SurfaceEvent(t != null ? 4 : 3, key, w, h, fbw, zpsm, line); // DIAG
             if (t != null)
             {
                 t.BaseBytes = key;
@@ -1749,19 +1749,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 Math.Min(src.PhysWidth, dst.PhysWidth), Math.Min(src.PhysHeight, dst.PhysHeight));
         }
 
-        private void DestroyColor(VkColorTarget t, [CallerLineNumber] int line = 0)
+        private void DestroyColor(VkColorTarget t)
         {
-            if (t != null) // DIAG
-                Diagnostics.SurfaceEvent(5, t.BaseBytes, t.Width, t.Height, t.Fbw, t.Psm, line); // DIAG
-            if (t != null) // DIAG
-                Diagnostics.TargetEvent(4, t.BaseBytes, 0, 0, t.Width, t.Height, 0, 0, line); // DIAG
             RetireColor(t);
         }
 
-        private void DestroyDepth(VkDepthTarget t, [CallerLineNumber] int line = 0)
+        private void DestroyDepth(VkDepthTarget t)
         {
-            if (t != null) // DIAG
-                Diagnostics.SurfaceEvent(6, t.BaseBytes, t.Width, t.Height, t.Fbw, t.Psm, line); // DIAG
             RetireDepth(t);
         }
 

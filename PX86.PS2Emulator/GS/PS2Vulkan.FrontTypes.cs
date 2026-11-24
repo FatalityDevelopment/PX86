@@ -211,11 +211,15 @@ namespace PX86.PS2Emulator.GS
         }
 
         // One queued primitive of a VkPrimitiveBatch (see PS2Vulkan.cs).
+        // A strip or fan continuation writes only C, Kind, Odd and First: they lead, one
+        // contiguous 52 bytes, the three flags (and the pad after them) a single dword the
+        // lean strip loop stores at once. A/B (a first triangle, the other kinds) follow.
         internal struct VkPendingPrim
         {
+            public GSVertex C;
             public byte Kind; // 0=point,1=line,2=triangle,3=sprite,4=indexedStrip,5=indexedFan
-            public GSVertex A, B, C;
             public bool Odd, First;
+            public GSVertex A, B;
         }
 
         // The TEX0 fields a CLUT load request is decided on (PSM, CBP, CPSM, CSM, CSA, CLD):

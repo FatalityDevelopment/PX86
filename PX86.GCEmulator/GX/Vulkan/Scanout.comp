@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer XFB { uint words[]; } xfb;
+layout(rgba8, binding = 1) uniform writeonly image2D outputImage;
+layout(push_constant) uniform Field { int width; int height; } field;
+
+void main()
+{
+    ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+    if (position.x >= 720 || position.y >= 576) return;
+    vec3 rgb = vec3(0.0);
+    if (position.x < field.width && position.y < field.height)
+    {
+        uint pair = xfb.words[position.y * 360 + position.x / 2];
+        float y = float((pair >> ((position.x & 1) == 0 ? 24 : 8)) & 255u) - 16.0;
+        float u = float((pair >> 16) & 255u) - 128.0;
+        float v = float(pair & 255u) - 128.0;
+        rgb = vec3(1.16438356 * y + 1.59602678 * v,
+                   1.16438356 * y - 0.39176229 * u - 0.81296764 * v,
+                   1.16438356 * y + 2.01723214 * u) / 255.0;
+    }
+    imageStore(outputImage, position, vec4(clamp(rgb, 0.0, 1.0), 1.0));
+}

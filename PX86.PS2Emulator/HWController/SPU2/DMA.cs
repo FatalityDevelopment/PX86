@@ -393,7 +393,6 @@ namespace PX86.PS2Emulator.HWController
 
             REGS16[statOff >> 1] = stat;
 
-            if (Diagnostics.SpuDebug) Diagnostics.Spu2StatAttr(coreId, oldAttr, newAttr, oldDmaMode, newDmaMode, stat); // DIAG
         }
 
         private void BeginSpuDma(SPU2Core core)
@@ -407,7 +406,6 @@ namespace PX86.PS2Emulator.HWController
 
             REGS16[statOff >> 1] = stat;
 
-            if (Diagnostics.SpuDebug) Diagnostics.Spu2StatDma(core.CoreId, "BeginSpuDma", REGS16[(core.CoreId == 0 ? CORE0_ATTR : CORE1_ATTR) >> 1], stat); // DIAG
         }
 
         private void EndSpuDma(SPU2Core core)
@@ -423,7 +421,6 @@ namespace PX86.PS2Emulator.HWController
 
             REGS16[statOff >> 1] = stat;
 
-            if (Diagnostics.SpuDebug) Diagnostics.Spu2StatDma(core.CoreId, "EndSpuDma", REGS16[attrOff >> 1], stat); // DIAG
         }
         private bool IsAdmaEnabled(int coreId)
         {

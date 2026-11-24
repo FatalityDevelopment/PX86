@@ -374,6 +374,53 @@ namespace PX86.PS2Emulator.HWController
                 }
             }
 
+            // An open MPG's payload up to, not including, its last word: the code words
+            // written in order through the same per-word writer, and the VIF's own
+            // bookkeeping (index, counts, NUM) advanced once for the run instead of once per
+            // word. Nothing between two payload words of a run does anything else -- the
+            // stall, interrupt and DIRECT guards all hold still inside one. The last word
+            // stays with ProcessWord, which runs the upload's completion.
+            private int DrainMpgPayload(uint* words, int available)
+            {
+                if (!pendingMpg || pendingDirect || waitingExecCommandValid || pendingCommandCode != 0x4Au ||
+                    mpgWordsRemaining <= 1u || pendingCommandWords != (int)mpgWordsRemaining)
+                    return 0;
+                int take = (int)mpgWordsRemaining - 1;
+                if (take > available)
+                    take = available;
+                if (take <= 0)
+                    return 0;
+                uint index = mpgWordIndex;
+                uint wrap = codeWordMask;
+                for (int i = 0; i < take; i++)
+                {
+                    parent.WriteVuCodeWord(id, index, words[i]);
+                    index = (index + 1u) & wrap;
+                }
+                mpgWordIndex = index;
+                mpgWordsRemaining -= (uint)take;
+                pendingCommandWords -= take;
+                payloadIndex += take;
+                UpdatePayloadNum();
+                return take;
+            }
+
+            // DrainMpgPayload over the retained FIFO words.
+            private int DrainRetainedMpgPayload(int maxWords)
+            {
+                int available = deferredInputCount - deferredInputRead;
+                if (available > maxWords)
+                    available = maxWords;
+                int took = DrainMpgPayload(deferredInputWords + deferredInputRead, available);
+                if (took == 0)
+                    return 0;
+                deferredInputRead += took;
+                int slot = deferredInputSlots[deferredInputRead - 1] & 3;
+                activeWordInQword = slot;
+                streamWordOffset = (slot + 1) & 3;
+                return took;
+            }
+
             private void ProcessPayloadWord(uint word)
             {
                 switch (pendingCommandCode)

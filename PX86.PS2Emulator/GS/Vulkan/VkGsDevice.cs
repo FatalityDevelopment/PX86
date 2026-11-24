@@ -548,7 +548,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             var semInfo = new VkSemaphoreCreateInfo { pNext = &timelineType };
             CheckResult(Api.vkCreateSemaphore(in semInfo, out frameTimeline), "vkCreateSemaphore(timeline)");
-            Diagnostics.GpuTimestampsCreate(this); // DIAG
         }
 
         public void NoteSurfaceResized() => swapchainDirty = true;
@@ -579,10 +578,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         internal static long ClutLoadCount, ClutSnapshotCount, DecodeCount, UploadCount;
         // GS local->host readbacks (title bar RB/s) and the EE time blocked in them (RBW ms/s).
         internal static long ReadbackCount, ReadbackWaitTicks;
-        internal static void CountBarrier(int line) // DIAG line: Ctrl+F10 barrier census
+        internal static void CountBarrier()
         {
             CmdBarrierCount++;
-            Diagnostics.BarrierByLine[line & 32767]++; // DIAG
         }
 
         public bool BeginRecording()
@@ -604,19 +602,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 };
                 long fenceStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(frame timeline)");
-                FenceWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - fenceStart;
+                long waited = System.Diagnostics.Stopwatch.GetTimestamp() - fenceStart;
+                FenceWaitTicks += waited;
             }
 
             DrainDeferredDestroys();
             // The wait above retired this slot's previous frame (a first use has no pairs).
-            Diagnostics.GpuTimestampsHarvest(this, frameSlot, readback: false); // DIAG
 
             Api.vkResetCommandPool(commandPools[frameSlot], VkCommandPoolResetFlags.None);
             slotSubmitIndex = 0;
             commandBuffers[frameSlot] = slotCommandBuffers[frameSlot, 0];
             recordingSerial++;
             CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer");
-            Diagnostics.GpuTimestampOpen(this, commandBuffers[frameSlot], frameSlot, 0); // DIAG
             
             frameOpen = true;
             imageAcquired = false;
@@ -692,8 +689,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public void ImageBarrier(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
             VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
             VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
-            VkImageAspectFlags aspect = VkImageAspectFlags.Color, [CallerLineNumber] int callerLine = 0)
-        {
+            VkImageAspectFlags aspect = VkImageAspectFlags.Color){
             // vkCmdPipelineBarrier2 returns void -- there is no VkResult to catch if this
             // records into a command buffer that isn't actually open (e.g. target-creation
             // code in VkSurfaceCache.cs calling this directly on a freshly-created image with
@@ -721,7 +717,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 imageMemoryBarrierCount = 1,
                 pImageMemoryBarriers = &barrier,
             };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(commandBuffers[frameSlot], &dep);
         }
 
@@ -737,7 +733,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             frameOpen = false;
             VkCommandBuffer cmd = commandBuffers[frameSlot];
-            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(mid-frame)");
 
             submittedFrameCount++;
@@ -764,6 +759,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Ends the command buffer and submits it, signaling the frame timeline. When a
         // swapchain image was acquired this frame, the submit waits on the acquire
         // semaphore, signals the per-image release semaphore, and presents.
+
         public void EndFrameAndPresent()
         {
             if (!frameOpen)
@@ -771,7 +767,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             frameOpen = false;
 
             VkCommandBuffer cmd = commandBuffers[frameSlot];
-            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
             submittedFrameCount++;
@@ -895,7 +890,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(Api.vkCreateImage(in imageInfo, out VkImage image), "vkCreateImage");
             Api.vkGetImageMemoryRequirements(image, out VkMemoryRequirements req);
             uint memoryType = FindMemoryType(req.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
-            if (!NoImageSuballocation && req.size <= ImageSubAllocMaxBytes &&
+            if (req.size <= ImageSubAllocMaxBytes &&
                 TrySubAllocate(memoryType, req.size, req.alignment, out VkDeviceMemory block, out ulong offset, out int blockIndex))
             {
                 CheckResult(Api.vkBindImageMemory(image, block, offset), "vkBindImageMemory(sub)");
@@ -922,7 +917,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // targets continuously, and those calls took ~64% of the GS worker (20 VBS).
         // Small images go into 64 MiB device-local blocks instead; big ones (full
         // internal-resolution targets) keep their own allocation.
-        private static readonly bool NoImageSuballocation = Environment.GetEnvironmentVariable("PX86_PS2_NO_SUBALLOC") == "1"; // DIAG
         private const ulong ImageSubAllocBlockBytes = 64ul << 20;
         private const ulong ImageSubAllocMaxBytes = 16ul << 20;
 
@@ -1053,8 +1047,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // command buffers on the same queue overlap unless explicitly ordered, so the
         // previous frame's attachment/compute writes must be made visible once per
         // submission before this one touches the same targets/VRAM.
-        public void GlobalMemoryBarrier([CallerLineNumber] int callerLine = 0)
-        {
+        public void GlobalMemoryBarrier(){
             var barrier = new VkMemoryBarrier2
             {
                 srcStageMask = VkPipelineStageFlags2.AllCommands,
@@ -1063,7 +1056,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 dstAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
             };
             var dep = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(commandBuffers[frameSlot], &dep);
         }
 
@@ -1087,8 +1080,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Copies the overlapping region between two GENERAL-layout color images,
         // with the barriers the copy itself needs (used when a target grows).
-        public void ImageCopy(VkImage src, VkImage dst, int width, int height, [CallerLineNumber] int callerLine = 0)
-        {
+        public void ImageCopy(VkImage src, VkImage dst, int width, int height){
             VkCommandBuffer cmd = commandBuffers[frameSlot];
             var barriers = stackalloc VkImageMemoryBarrier2[2];
             barriers[0] = MakeImageBarrier(src, VkImageLayout.General, VkImageLayout.General,
@@ -1098,7 +1090,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkPipelineStageFlags2.None, VkAccessFlags2.None,
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite, VkImageAspectFlags.Color);
             var dep = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(cmd, &dep);
 
             var region = new VkImageCopy
@@ -1113,14 +1105,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite, VkImageAspectFlags.Color);
             dep = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = barriers };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(cmd, &dep);
         }
 
         // Preserves the overlapping portion of a depth/stencil target when its host
         // backing grows. Both images remain in GENERAL for the renderer lifetime.
-        public void ImageCopyDepthStencil(VkImage src, VkImage dst, int width, int height, [CallerLineNumber] int callerLine = 0)
-        {
+        public void ImageCopyDepthStencil(VkImage src, VkImage dst, int width, int height){
             VkCommandBuffer cmd = commandBuffers[frameSlot];
             const VkImageAspectFlags aspects = VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil;
 
@@ -1132,7 +1123,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkPipelineStageFlags2.None, VkAccessFlags2.None,
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite, aspects);
             var dep = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(cmd, &dep);
 
             var region = new VkImageCopy
@@ -1147,7 +1138,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite, aspects);
             dep = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = barriers };
-            CountBarrier(callerLine);
+            CountBarrier();
             Api.vkCmdPipelineBarrier2(cmd, &dep);
         }
 
@@ -1249,7 +1240,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     "SubmitRecordedWorkAndWaitInPlace cannot consume an acquired swapchain image.");
 
             VkCommandBuffer cmd = commandBuffers[frameSlot];
-            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(readback)");
             submittedFrameCount += FramesInFlight;
             SubmitCount++;
@@ -1271,16 +1261,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(readback)");
             WaitForSubmittedWork();
             // Everything has retired: the other slots hold the older work.
-            for (int s = 1; s < FramesInFlight; s++) // DIAG
-                Diagnostics.GpuTimestampsHarvest(this, (frameSlot + s) % FramesInFlight, readback: false); // DIAG
-            Diagnostics.GpuTimestampsHarvest(this, frameSlot, readback: true); // DIAG
 
             Api.vkResetCommandPool(commandPools[frameSlot], VkCommandPoolResetFlags.None);
             slotSubmitIndex = 0;
             commandBuffers[frameSlot] = slotCommandBuffers[frameSlot, 0];
             recordingSerial++;
             CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(readback)");
-            Diagnostics.GpuTimestampOpen(this, commandBuffers[frameSlot], frameSlot, 0); // DIAG
         }
 
         // Hands the work recorded so far to the GPU and keeps recording in the SAME frame
@@ -1295,7 +1281,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return false;
 
             VkCommandBuffer cmd = commandBuffers[frameSlot];
-            Diagnostics.GpuTimestampClose(this, cmd, frameSlot, slotSubmitIndex); // DIAG
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(in-slot)");
             SubmitCount++;
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
@@ -1316,7 +1301,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             commandBuffers[frameSlot] = next;
             recordingSerial++;
             CheckResult(Api.vkBeginCommandBuffer(next, VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(in-slot)");
-            Diagnostics.GpuTimestampOpen(this, next, frameSlot, slotSubmitIndex); // DIAG
             return true;
         }
 
@@ -1358,7 +1342,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     acquireSemaphores[i] = VkSemaphore.Null;
                 }
                 if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
-                Diagnostics.GpuTimestampsDestroy(this); // DIAG
                 DestroySwapchainViews();
                 if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
                 FreeSubAllocBlocks();

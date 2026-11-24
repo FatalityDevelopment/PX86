@@ -123,7 +123,6 @@ namespace PX86.PS2Emulator.HWController
                     instance.TryStartNextRequest(channel);
                 else if (!request.CompletionScheduled && instance.channelMode[channel] == ChannelMode.Atomic)
                 {
-                    Diagnostics.Vif1ResumeSource = 12; // DIAG
                     instance.ResumeChannel(channel);
                 }
             }
@@ -229,7 +228,6 @@ namespace PX86.PS2Emulator.HWController
             if ((chcr & CHCR_START) == 0)
                 return;
 
-            Diagnostics.Vif1ResumeSource = 13; // DIAG
             d.ResumeChannel(channel);
         }
 

@@ -38,8 +38,8 @@ namespace PX86.PS2Emulator.VU.VU0
         // the XGKICK block: VU0 has no PATH1, so its XGKICK is a no-op and there is
         // no GIF hand-off to model. VU0's M bit stays in v0registers.mBitBreak,
         // where the EE JIT's macro gate already reads it.
-        [StructLayout(LayoutKind.Explicit, Size = 0x110)]
-        public struct RuntimeState
+        [StructLayout(LayoutKind.Explicit, Size = 0x340)]
+        public unsafe struct RuntimeState
         {
             // ---- execution ----
             [FieldOffset(0x00)] public int Running;
@@ -132,7 +132,36 @@ namespace PX86.PS2Emulator.VU.VU0
             // Where unused cached-XMM slots flush to (VU0 caches none; the builder's map
             // stays for its shape).
             [FieldOffset(0x100)] public ulong SmartCacheDummy;
+            // VF registers (bit per register) something outside a run may have left out of
+            // range: the EE's macro transfers and ops OR in what they may write. A run that
+            // re-enters fast code assuming a register in range checks this first, and its
+            // cold verify clears the bits of registers that are in range after all.
+            [FieldOffset(0x108)] public uint SmartVfMaybeRaw;
+            // Set by a run's exit when, from the pair it stopped before (ParkPos, the
+            // Position), VU0 parks in a spin on the VI values it holds: that pair's
+            // VU0_V2.ParkRows row, which the EE's macro gate may read like a parked row while
+            // Position is still ParkPos. 0 = none. Anything else that can write a VU0 VI
+            // between runs (every macro op but the four transfers and BC2) clears it.
+            [FieldOffset(0x110)] public ulong ParkRow;
+            [FieldOffset(0x118)] public uint ParkPos;
+
+            // ---- EE writes awaiting VU0's time ----
+            // A QMTC2 / LQC2 / CTC2-to-VI whose register VU0 may still reach before the EE's
+            // time no longer levels VU0 on the spot: the EE's macro gate records the time and
+            // the register's old value here and the write lands at once. The next run puts
+            // the old values back, runs to each recorded time in turn, re-applies what the EE
+            // wrote there, and carries on: what that many separate syncs did, in one
+            // invocation. Host bookkeeping, emptied by every run; never architectural.
+            [FieldOffset(0x120)] public int PendingWrites;     // entries recorded
+            [FieldOffset(0x124)] public int PendingNext;       // next entry to re-apply in a run
+            [FieldOffset(0x128)] public uint PendingTarget;    // where the invocation itself runs to
+            [FieldOffset(0x12C)] public uint PendingRan;       // cycles run by the earlier segments
+            [FieldOffset(0x130)] public int PendingRelative;   // 1: the invocation's budget counts from its last segment (Finish/Wait)
+            // 16 entries of 32 bytes: +0 EE time, +4 register (0-31 VF, 32 + n VI n), +16 value.
+            [FieldOffset(0x140)] public fixed byte PendingEntries[PendingCapacity * PendingEntrySize];
         }
+        internal const int PendingCapacity = 16;
+        internal const int PendingEntrySize = 32;
 
         [StructLayout(LayoutKind.Sequential, Size = 16)]
         public struct FmacPipe

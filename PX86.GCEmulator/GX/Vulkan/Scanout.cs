@@ -1,0 +1,350 @@
+using System;
+using System.Runtime.InteropServices;
+using PX86.GCEmulator.Memory;
+using Vortice.Vulkan;
+using static Vortice.Vulkan.Vulkan;
+
+namespace PX86.GCEmulator.GX
+{
+    // VI YUYV conversion runs in Vulkan compute on the renderer thread.
+    public sealed unsafe partial class GCVulkan
+    {
+        private const int GPUInputBytes = NativeWidth * NativeHeight * 2;
+        private const int OutputHeight = NativeHeight;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BlitRegion
+        {
+            public VkImageSubresourceLayers Source;
+            public VkOffset3D SourceStart;
+            public VkOffset3D SourceEnd;
+            public VkImageSubresourceLayers Destination;
+            public VkOffset3D DestinationStart;
+            public VkOffset3D DestinationEnd;
+        }
+
+        // Host field snapshot, not guest RAM: numeric Y0/U/Y1/V words copied
+        // from the selected XFB. VI timing remains on the emulation thread.
+        private readonly uint[] pendingWords = new uint[NativeWidth * NativeHeight / 2];
+        private int pendingWidth, pendingHeight;
+        private readonly VkBuffer[] gpuStateBuffers = new VkBuffer[FrameCount];
+        private readonly VkDeviceMemory[] gpuStateMemory = new VkDeviceMemory[FrameCount];
+        
+        private readonly VkDescriptorSet[] gpuSets = new VkDescriptorSet[FrameCount];
+        private VkDescriptorSetLayout gpuSetLayout;
+        private VkDescriptorPool gpuPool;
+        private VkPipelineLayout gpuPipelineLayout;
+        private VkPipeline gpuPipeline;
+        private VkImage gpuOutput;
+        private VkImageView gpuOutputView;
+        private VkDeviceMemory gpuOutputMemory;
+        private VkImageLayout gpuOutputLayout = VkImageLayout.Undefined;
+
+        // Vulkan memory type selection follows the PS2 VkGsDevice allocation model.
+        // This is used when allocating GPU resources, never during frame rendering.
+        private int FindMemoryType(uint typeBits, VkMemoryPropertyFlags required)
+        {
+            instanceApi.vkGetPhysicalDeviceMemoryProperties(physicalDevice, out VkPhysicalDeviceMemoryProperties memory);
+
+            for (int i = 0; i < memory.memoryTypeCount; i++)
+            {
+                if ((typeBits & (1u << i)) == 0)
+                    continue;
+
+                if ((memory.memoryTypes[i].propertyFlags & required) != required)
+                    continue;
+
+                return i;
+            }
+
+            ErrorContext = $"No compatible Vulkan memory type: supported=0x{typeBits:X8}, required={required}.";
+            return -2;
+        }
+
+        private int CreateGPUBuffer(int slot)
+        {
+            var info = new VkBufferCreateInfo
+            {
+                size = GPUInputBytes,
+                usage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst,
+                sharingMode = VkSharingMode.Exclusive
+            };
+            VkResult createBuffer = api.vkCreateBuffer(in info, out gpuStateBuffers[slot]);
+            if (createBuffer != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateBuffer for GameCube frame {slot} failed: {createBuffer}.";
+                return -2;
+            }
+
+            api.vkGetBufferMemoryRequirements(gpuStateBuffers[slot], out VkMemoryRequirements requirements);
+            int memoryType = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
+            if (memoryType < 0)
+                return memoryType;
+
+            var allocate = new VkMemoryAllocateInfo
+            {
+                allocationSize = requirements.size,
+                memoryTypeIndex = (uint)memoryType
+            };
+            VkResult allocateBufferMemory = api.vkAllocateMemory(&allocate, out gpuStateMemory[slot]);
+            if (allocateBufferMemory != VkResult.Success)
+            {
+                ErrorContext = $"vkAllocateMemory for GameCube state buffer {slot} failed: {allocateBufferMemory}.";
+                return -2;
+            }
+            VkResult bindBufferMemory = api.vkBindBufferMemory(gpuStateBuffers[slot], gpuStateMemory[slot], 0);
+            if (bindBufferMemory != VkResult.Success)
+            {
+                ErrorContext = $"vkBindBufferMemory for GameCube state buffer {slot} failed: {bindBufferMemory}.";
+                return -2;
+            }
+            return 0;
+        }
+
+        private int CreateGPUImage()
+        {
+            if (gpuOutput != VkImage.Null)
+            {
+                api.vkDestroyImageView(gpuOutputView);
+                api.vkDestroyImage(gpuOutput);
+                api.vkFreeMemory(gpuOutputMemory);
+                gpuOutputView = VkImageView.Null;
+                gpuOutput = VkImage.Null;
+                gpuOutputMemory = VkDeviceMemory.Null;
+            }
+
+            var info = new VkImageCreateInfo
+            {
+                imageType = VkImageType.Image2D,
+                format = VkFormat.R8G8B8A8Unorm,
+                extent = new VkExtent3D(NativeWidth, OutputHeight, 1),
+                mipLevels = 1,
+                arrayLayers = 1,
+                samples = VkSampleCountFlags.Count1,
+                tiling = VkImageTiling.Optimal,
+                usage = VkImageUsageFlags.Storage | VkImageUsageFlags.TransferSrc,
+                sharingMode = VkSharingMode.Exclusive,
+                initialLayout = VkImageLayout.Undefined
+            };
+            VkResult createOutputImage = api.vkCreateImage(in info, out gpuOutput);
+            if (createOutputImage != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateImage for GameCube framebuffer failed: {createOutputImage}.";
+                return -2;
+            }
+
+            api.vkGetImageMemoryRequirements(gpuOutput, out VkMemoryRequirements requirements);
+            int memoryType = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
+            if (memoryType < 0)
+                return memoryType;
+
+            var allocation = new VkMemoryAllocateInfo
+            {
+                allocationSize = requirements.size,
+                memoryTypeIndex = (uint)memoryType
+            };
+            VkResult allocateOutputMemory = api.vkAllocateMemory(&allocation, out gpuOutputMemory);
+            if (allocateOutputMemory != VkResult.Success)
+            {
+                ErrorContext = $"vkAllocateMemory for GameCube framebuffer failed: {allocateOutputMemory}.";
+                return -2;
+            }
+            VkResult bindOutputMemory = api.vkBindImageMemory(gpuOutput, gpuOutputMemory, 0);
+            if (bindOutputMemory != VkResult.Success)
+            {
+                ErrorContext = $"vkBindImageMemory for GameCube framebuffer failed: {bindOutputMemory}.";
+                return -2;
+            }
+
+            var view = new VkImageViewCreateInfo
+            {
+                image = gpuOutput,
+                viewType = VkImageViewType.Image2D,
+                format = VkFormat.R8G8B8A8Unorm,
+                subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1)
+            };
+            VkResult createOutputView = api.vkCreateImageView(in view, out gpuOutputView);
+            if (createOutputView != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateImageView for GameCube framebuffer failed: {createOutputView}.";
+                return -2;
+            }
+
+            gpuOutputLayout = VkImageLayout.Undefined;
+            return UpdateGPUDescriptors();
+        }
+
+        private int UpdateGPUDescriptors()
+        {
+            var writes = stackalloc VkWriteDescriptorSet[2];
+            for (int i = 0; i < FrameCount; i++)
+            {
+                var buffer = new VkDescriptorBufferInfo
+                {
+                    buffer = gpuStateBuffers[i],
+                    offset = 0,
+                    range = GPUInputBytes
+                };
+                var image = new VkDescriptorImageInfo
+                {
+                    imageView = gpuOutputView,
+                    imageLayout = VkImageLayout.General
+                };
+                writes[0] = new VkWriteDescriptorSet
+                {
+                    dstSet = gpuSets[i], dstBinding = 0,
+                    descriptorCount = 1, descriptorType = VkDescriptorType.StorageBuffer,
+                    pBufferInfo = &buffer
+                };
+                writes[1] = new VkWriteDescriptorSet
+                {
+                    dstSet = gpuSets[i], dstBinding = 1,
+                    descriptorCount = 1, descriptorType = VkDescriptorType.StorageImage,
+                    pImageInfo = &image
+                };
+                api.vkUpdateDescriptorSets(2, writes, 0, null);
+            }
+
+            return 0;
+        }
+
+        private int InitializeGPU()
+        {
+            for (int i = 0; i < FrameCount; i++) if (CreateGPUBuffer(i) < 0) return -2;
+
+            var bindings = stackalloc VkDescriptorSetLayoutBinding[2];
+            bindings[0] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 0, descriptorType = VkDescriptorType.StorageBuffer,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            bindings[1] = new VkDescriptorSetLayoutBinding
+            {
+                binding = 1, descriptorType = VkDescriptorType.StorageImage,
+                descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
+            };
+            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 2, pBindings = bindings };
+            VkResult createSetLayout = api.vkCreateDescriptorSetLayout(in layout, out gpuSetLayout);
+            if (createSetLayout != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateDescriptorSetLayout for GameCube scanout failed: {createSetLayout}.";
+                return -2;
+            }
+
+            var push = new VkPushConstantRange { offset = 0, size = 8, stageFlags = VkShaderStageFlags.Compute };
+            VkDescriptorSetLayout setLayout = gpuSetLayout;
+            var pipelineLayout = new VkPipelineLayoutCreateInfo
+            {
+                setLayoutCount = 1, pSetLayouts = &setLayout,
+                pushConstantRangeCount = 1, pPushConstantRanges = &push
+            };
+            VkResult createPipelineLayout = api.vkCreatePipelineLayout(in pipelineLayout, out gpuPipelineLayout);
+            if (createPipelineLayout != VkResult.Success)
+            {
+                ErrorContext = $"vkCreatePipelineLayout for GameCube scanout failed: {createPipelineLayout}.";
+                return -2;
+            }
+
+            var poolSizes = stackalloc VkDescriptorPoolSize[2];
+            poolSizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = FrameCount };
+            poolSizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = FrameCount };
+            var poolInfo = new VkDescriptorPoolCreateInfo
+            {
+                maxSets = FrameCount,
+                poolSizeCount = 2,
+                pPoolSizes = poolSizes
+            };
+            VkResult createDescriptorPool = api.vkCreateDescriptorPool(in poolInfo, out gpuPool);
+            if (createDescriptorPool != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateDescriptorPool for GameCube scanout failed: {createDescriptorPool}.";
+                return -2;
+            }
+
+            for (int i = 0; i < FrameCount; i++)
+            {
+                var allocation = new VkDescriptorSetAllocateInfo
+                {
+                    descriptorPool = gpuPool, descriptorSetCount = 1, pSetLayouts = &setLayout
+                };
+                VkResult allocateDescriptorSet = api.vkAllocateDescriptorSets(in allocation, out gpuSets[i]);
+                if (allocateDescriptorSet != VkResult.Success)
+                {
+                    ErrorContext = $"vkAllocateDescriptorSets for GameCube frame {i} failed: {allocateDescriptorSet}.";
+                    return -2;
+                }
+            }
+
+            using Stream shaderStream = typeof(GCVulkan).Assembly.GetManifestResourceStream("PX86.GCEmulator.GX.Vulkan.Scanout.spv")
+                ?? throw new InvalidDataException("Embedded GameCube scanout shader is missing.");
+            byte[] bytecode = new byte[shaderStream.Length];
+            shaderStream.ReadExactly(bytecode);
+            fixed (byte* code = bytecode)
+            fixed (byte* entry = "main\0"u8)
+            {
+                var moduleInfo = new VkShaderModuleCreateInfo
+                {
+                    codeSize = (nuint)bytecode.Length,
+                    pCode = (uint*)code
+                };
+                VkResult createShader = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule shader);
+                if (createShader != VkResult.Success)
+                {
+                    ErrorContext = $"vkCreateShaderModule for GameCube scanout failed: {createShader}.";
+                    return -2;
+                }
+
+                var stage = new VkPipelineShaderStageCreateInfo
+                {
+                    stage = VkShaderStageFlags.Compute,
+                    module = shader,
+                    pName = entry
+                };
+                var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = gpuPipelineLayout };
+                VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out gpuPipeline);
+                api.vkDestroyShaderModule(shader);
+                if (build != VkResult.Success)
+                {
+                    ErrorContext = $"vkCreateComputePipeline for GameCube scanout failed: {build}.";
+                    return -2;
+                }
+            }
+
+            int created = CreateGPUImage();
+            if (created < 0) return created;
+            return 0;
+        }
+
+        private void ReleaseGPU()
+        {
+
+            if (device == VkDevice.Null)
+                return;
+
+            if (gpuPipeline != VkPipeline.Null)
+                api.vkDestroyPipeline(gpuPipeline);
+            if (gpuPool != VkDescriptorPool.Null)
+                api.vkDestroyDescriptorPool(gpuPool);
+            if (gpuPipelineLayout != VkPipelineLayout.Null)
+                api.vkDestroyPipelineLayout(gpuPipelineLayout);
+            if (gpuSetLayout != VkDescriptorSetLayout.Null)
+                api.vkDestroyDescriptorSetLayout(gpuSetLayout);
+
+            if (gpuOutputView != VkImageView.Null)
+                api.vkDestroyImageView(gpuOutputView);
+            if (gpuOutput != VkImage.Null)
+                api.vkDestroyImage(gpuOutput);
+            if (gpuOutputMemory != VkDeviceMemory.Null)
+                api.vkFreeMemory(gpuOutputMemory);
+
+            for (int i = 0; i < FrameCount; i++)
+            {
+                if (gpuStateBuffers[i] != VkBuffer.Null)
+                    api.vkDestroyBuffer(gpuStateBuffers[i]);
+                if (gpuStateMemory[i] != VkDeviceMemory.Null)
+                    api.vkFreeMemory(gpuStateMemory[i]);
+            }
+        }
+    }
+}
+

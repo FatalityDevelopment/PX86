@@ -101,6 +101,14 @@ namespace PX86.PS2Emulator.VU.VU1
         // LSB (d >= 24) becomes zero. Both addends must be clamped (no exponent 255).
         private static void AlignAddends(X64Emitter x, byte a, byte b, byte t1, byte t2, byte t3)
         {
+            if (VuFastMath && _smartV2Emit)
+                return;
+            if (X64Emitter.UseAvx)
+            {
+                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, Routine.ConstAlign, Routine.ConstAlign + 32,
+                    Routine.ConstAlign + 48, Routine.ConstAlign + 64);
+                return;
+            }
             x.MovdquReg(t1, a);
             x.PandMem(t1, Reg.Routines, Routine.ConstAlign);
             x.MovdquReg(t2, b);
@@ -167,7 +175,10 @@ namespace PX86.PS2Emulator.VU.VU1
             // The outer product never touches W, so its MAC bits stay clear there.
             int mask = cross ? 14 : p.U_DEST;
             int rhsKind = cross ? 0 : (variant >= 8 ? variant - 6 : variant);
-            bool reuseFs = !_smartEmit && !cross && rhsKind != 2 && rhsKind != 3 && p.U_FS == p.U_FT;
+            // A same-VF RHS (MUL vf1, vf1, vf1x) is the FS bits again: taken from the FS
+            // register instead of a second load (VF00's broadcast stays a constant).
+            bool reuseFs = !cross && rhsKind != 2 && rhsKind != 3 && p.U_FS == p.U_FT &&
+                !(_smartV2Emit && rhsKind >= 4 && p.U_FT == 0);
             if (mask != 0)
             {
                 if (cross)
@@ -196,15 +207,36 @@ namespace PX86.PS2Emulator.VU.VU1
                 bool fsInRange = _smartEmit && ((_smartClampedVf >> p.U_FS) & 1) != 0;
                 bool rhsInRange = _smartEmit &&
                     (rhsKind == 3 || (rhsKind != 2 && ((_smartClampedVf >> p.U_FT) & 1) != 0));
-                if (!fsInRange) ClampVector(x, 0);
+                // Fast VU math (opt-in, inexact): no operand clamps at all.
+                if (VuFastMath && _smartV2Emit)
+                    fsInRange = rhsInRange = true;
+                // smartV2: only the lanes this op reads into a kept result -- its DEST lanes
+                // (x, y, z for the cross forms), or the one broadcast lane -- need be in range;
+                // whatever the others hold is blended away and flags only cover DEST.
+                if (_smartV2Emit)
+                {
+                    uint used = VuLaneBits(mask);
+                    if (!fsInRange)
+                        fsInRange = LanesInRange(p.U_FS, used);
+                    if (!rhsInRange && rhsKind != 2)
+                        rhsInRange = LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5));
+                }
                 if (reuseFs)
                 {
-                    // Fs is clamped already. A same-VF RHS can reuse those bits, including a
-                    // broadcast, without another load or clamp pair.
-                    if (rhsKind >= 4) x.Pshufd(1, 0, (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55));
+                    // Copied before FS's lane-limited range proof is relied on: a clamped FS
+                    // is clamped in every lane (and the clamp is lane-wise), so the copy needs
+                    // none; an unclamped one is the raw bits a load would give.
+                    byte lane = (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55);
+                    if (!fsInRange) ClampVector(x, 0);
+                    if (rhsKind >= 4) x.Pshufd(1, 0, lane);
                     else x.MovdquReg(1, 0);
+                    if (fsInRange && !rhsInRange) ClampVector(x, 1);
                 }
-                else if (!rhsInRange) ClampVector(x, 1);
+                else
+                {
+                    if (!fsInRange) ClampVector(x, 0);
+                    if (!rhsInRange) ClampVector(x, 1);
+                }
                 // smartV2: an addend that is +0 in every lane written leaves the other one
                 // whole under alignment and is itself +0 after it, so the aligned sum is the
                 // plain one (VF00's x/y/z: the ADDx/SUBx "move" idioms, ADDq vf, vf0, q).
@@ -213,9 +245,10 @@ namespace PX86.PS2Emulator.VU.VU1
                 bool zeroAddend = _smartV2Emit && !cross && (operation == 0 || operation == 1) &&
                     ((p.U_FT == 0 && (rhsKind is >= 5 and <= 7 || (rhsKind <= 1 && wNotWritten))) ||
                      (p.U_FS == 0 && wNotWritten));
-                // Only the lanes this op writes reach a result, a flag or ACC; the others
-                // are discarded, so ACC needs no clamp when those lanes are known in range.
-                bool accInRange = _smartV2Emit && (_smartAccLanes & mask) == mask;
+                // ACC is never out of range: every writer of it (the recompilers, the
+                // interpreters, the EE's macro forms) stores a clamped result and nothing moves
+                // raw bits into it -- so smartV2 skips its clamp outright.
+                bool accInRange = _smartV2Emit;
                 switch (operation)
                 {
                     case 0: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Addps(0, 1); break;

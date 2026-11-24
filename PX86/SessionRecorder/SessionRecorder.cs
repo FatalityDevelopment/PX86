@@ -22,7 +22,8 @@ namespace PX86
             NES = 10,
             GB = 11,
             GBC = 12,
-            GBA = 13
+            GBA = 13,
+            Gekko = 14
         }
 
         public const int SAVEMODE_FULL_FRAME = 0;

@@ -193,8 +193,6 @@ namespace PX86.PS2Emulator.HWController
                             fixed (uint* memoryBase = memory)
                                 moved = X86DmaFrom(state, (byte*)memoryBase + offset, chunk, x86StepRemaining);
 
-                            if (Diagnostics.IpuTraceDmaWrites && moved != 0) // DIAG
-                                Diagnostics.IpuDmaWrite(memory, offset, moved, x86Addr, x86Remaining, chcr, state->PendingCommand, RunX86Mode); // DIAG
 
                             if (moved != 0 && ReferenceEquals(memory, RAM.EE))
                             {
@@ -272,7 +270,6 @@ namespace PX86.PS2Emulator.HWController
 
                 if (memory != null)
                 {
-                    if (Diagnostics.IpuTraceDmaWrites) Diagnostics.IpuDmaQword(memory, offset, addr, remaining, chcr, state->PendingCommand, RunX86Mode); // DIAG
                     memory[offset >> 2] = (uint)lo;
                     memory[(offset + 4u) >> 2] = (uint)(lo >> 32);
                     memory[(offset + 8u) >> 2] = (uint)hi;
@@ -288,7 +285,6 @@ namespace PX86.PS2Emulator.HWController
                 readsize--;
             }
 
-            if (Diagnostics.IpuTraceDmaWrites) Diagnostics.IpuDmaFlush(chcr, state->PendingCommand, RunX86Mode); // DIAG
 
             if (ramStart < ramEnd)
                 PX86.PS2Emulator.HWController.X86.NativeHelpers.InvalidateEeRam(ramStart >> 2, (ramEnd - ramStart + 3u) >> 2);

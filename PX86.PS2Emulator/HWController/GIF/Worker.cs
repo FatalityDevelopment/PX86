@@ -169,6 +169,8 @@ namespace PX86.PS2Emulator.HWController
             // currently sitting at a tag boundary.
             if (path == 1 && path1StagedPending != 0)
                 return true;
+            if (path == 2 && path2StagedPending != 0)
+                return true;
 
             QwordRing q = path == 1 ? path1Queue : path == 2 ? path2Queue : path3Queue;
             if (q.Count != 0)

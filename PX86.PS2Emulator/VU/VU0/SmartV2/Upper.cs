@@ -102,6 +102,14 @@ namespace PX86.PS2Emulator.VU.VU0
         // becomes zero. Both addends must be clamped (no exponent 255).
         private static void AlignAddends(X64Emitter x, byte a, byte b, byte t1, byte t2, byte t3)
         {
+            if (VuFastMath)
+                return;
+            if (X64Emitter.UseAvx)
+            {
+                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + 32,
+                    SmartV2ConstAlign + 48, SmartV2ConstAlign + 64);
+                return;
+            }
             x.MovdquReg(t1, a);
             x.PandMem(t1, Reg.Routines, SmartV2ConstAlign);
             x.MovdquReg(t2, b);
@@ -160,6 +168,10 @@ namespace PX86.PS2Emulator.VU.VU0
             // The outer product never touches W, so its MAC bits stay clear there.
             int mask = cross ? 14 : p.U_DEST;
             int rhsKind = cross ? 0 : (variant >= 8 ? variant - 6 : variant);
+            // A same-VF RHS (MUL vf1, vf1, vf1x) is the FS bits again: taken from the FS
+            // register instead of a second load (VF00's broadcast stays a constant).
+            bool reuseFs = !cross && rhsKind != 2 && rhsKind != 3 && p.U_FS == p.U_FT &&
+                !(rhsKind >= 4 && p.U_FT == 0);
             if (mask != 0)
             {
                 if (cross)
@@ -176,7 +188,7 @@ namespace PX86.PS2Emulator.VU.VU0
                 else
                 {
                     LoadVf(x, 0, p.U_FS);
-                    LoadArithmeticRhs(x, in p, variant, 1);
+                    if (!reuseFs) LoadArithmeticRhs(x, in p, variant, 1);
                 }
 
                 // Clamping is the CD recompiler's and the interpreter's: every operand, ACC
@@ -187,24 +199,55 @@ namespace PX86.PS2Emulator.VU.VU0
                 // have left in range need no second clamp; Q is clamped where it is produced.
                 bool fsInRange = ((_smartClampedVf >> p.U_FS) & 1) != 0;
                 bool rhsInRange = rhsKind == 3 || (rhsKind != 2 && ((_smartClampedVf >> p.U_FT) & 1) != 0);
-                if (!fsInRange) ClampVector(x, 0);
-                if (!rhsInRange) ClampVector(x, 1);
+                // Fast VU math (opt-in, inexact): no operand clamps at all.
+                if (VuFastMath)
+                    fsInRange = rhsInRange = true;
+                // Only the lanes read into a kept result -- DEST (x, y, z for the cross forms)
+                // or the one broadcast lane -- need be in range.
+                uint used = VuLaneBits(mask);
+                if (!fsInRange)
+                    fsInRange = LanesInRange(p.U_FS, used);
+                if (!rhsInRange && rhsKind != 2)
+                    rhsInRange = LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5));
+                if (reuseFs)
+                {
+                    // Copied around FS's clamp: a clamped FS is clamped in every lane (and the
+                    // clamp is lane-wise), so the copy needs none; an unclamped one is the raw
+                    // bits a load would give.
+                    if (!fsInRange) ClampVector(x, 0);
+                    if (rhsKind >= 4) x.Pshufd(1, 0, (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55));
+                    else x.MovdquReg(1, 0);
+                    if (fsInRange && !rhsInRange) ClampVector(x, 1);
+                }
+                else
+                {
+                    if (!fsInRange) ClampVector(x, 0);
+                    if (!rhsInRange) ClampVector(x, 1);
+                }
+                // An addend that is +0 in every lane written leaves the other one whole under
+                // alignment and is itself +0 after it, so the aligned sum is the plain one
+                // (VF00's x/y/z: the ADDx/SUBx "move" idioms) -- as VU1's EmitArithmetic.
+                bool wNotWritten = (mask & 1) == 0;
+                bool zeroAddend = !cross && (operation == 0 || operation == 1) &&
+                    ((p.U_FT == 0 && (rhsKind is >= 5 and <= 7 || (rhsKind <= 1 && wNotWritten))) ||
+                     (p.U_FS == 0 && wNotWritten));
+                // ACC needs no clamp: every writer of it -- these recompilers, the CD
+                // recompiler, the interpreters and the EE's macro forms -- stores a clamped
+                // result, and nothing moves raw bits into it, so it never holds exponent 255.
                 switch (operation)
                 {
-                    case 0: AlignAddends(x, 0, 1, 2, 3, 4); x.Addps(0, 1); break;
-                    case 1: AlignAddends(x, 0, 1, 2, 3, 4); x.Subps(0, 1); break;
+                    case 0: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Addps(0, 1); break;
+                    case 1: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Subps(0, 1); break;
                     case 2: x.Mulps(0, 1); break;
                     case 3:
                         // MADD: product + ACC (addition commutes bit-exactly).
                         x.Mulps(0, 1);
                         x.MovdquReg(2, Reg.AccXmm);
-                        ClampVector(x, 2);
                         AlignAddends(x, 0, 2, 1, 3, 4);
                         x.Addps(0, 2);
                         break;
                     default:
                         x.MovdquReg(2, Reg.AccXmm);
-                        ClampVector(x, 2);
                         x.Mulps(0, 1);
                         AlignAddends(x, 2, 0, 1, 3, 4);
                         x.Subps(2, 0);

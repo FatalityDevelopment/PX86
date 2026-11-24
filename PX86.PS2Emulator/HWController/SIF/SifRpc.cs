@@ -9,14 +9,13 @@ namespace PX86.PS2Emulator.HWController
 {
     internal sealed class SifRpc
     {
-        public static bool EnableSifRpcLogger = false; // DIAG: enable RPC packet decode to identify the FMV-livelock RPC
+        public static bool EnableSifRpcLogger = false;
 
         public static bool ShowRpcConsoleOutput = false;
         public static bool ShowCdvdRpcConsoleOutput = false;
         public static bool ShowRpcTraceOutput = false;
         public static bool ShowMcservConsoleOutput = false;
 
-        // DIAG: spin loops (the FMV wedge re-issues the same RPC forever) flood the bounded
         // trace window. Log the first 32 occurrences per key in full, then 1-in-64; the count
         // resets after a 2s quiet gap so a NEW storm is always captured from its start.
         private sealed class TraceSampler { public long LastMs; public int Count; }
@@ -392,7 +391,6 @@ namespace PX86.PS2Emulator.HWController
                                 ? (server == 0 ? " NOT_REGISTERED" : " OK")
                                 : "";
 
-                        // DIAG (FMV wedge): pair responses with >>RPC_CALL lines in the IPU
                         // trace stream and retire the outstanding-call watchdog entry.
                         if (cid == SIF_CMD_RPC_CALL)
                         {
@@ -436,7 +434,6 @@ namespace PX86.PS2Emulator.HWController
                             }
                             else if (svcName == "CDVD N commands / CDVDFSV" && lastRpc == 0x09)
                             {
-                                // DIAG (FMV stream-starve): sceCdStRead result = sectors actually
                                 // handed to the EE. 0 forever = the cdvdman stream ring is starved.
                                 string recvBytes = clientLastCall.TryGetValue(clientKey, out RpcCallInfo stCall)
                                     ? DumpBytes(stCall.RecvAddr, Math.Min(stCall.RecvSize, 16), true)
@@ -523,7 +520,6 @@ namespace PX86.PS2Emulator.HWController
                             ? extraDest & 0x001FFFFFu
                             : lastEeToIopDataAddr & 0x001FFFFFu;
 
-                        // DIAG: identify the RPC being (re)called during the FMV SIF livelock.
                         if (EnableSifRpcLogger)
                             TraceSampled($"call:{sid:X8}:{rpcNumber:X}",
                                 $">>RPC_CALL sid=0x{sid:X8} svc={(rpcName.Length == 0 ? "?" : rpcName)} rpc=0x{rpcNumber:X8} send=0x{sendAddr:X8}/0x{sendSize:X} recv=0x{receive & 0x01FFFFFFu:X8}/0x{recvSize:X}");
@@ -633,7 +629,6 @@ namespace PX86.PS2Emulator.HWController
                                         PrintCdvdRpc(ConsoleColor.DarkCyan,
                                             $"[RPC: CDVD N] {CdvdfsvNFuncName(rpcNumber)} (fn=0x{rpcNumber:X2} size={sendSize}){fileInfo}");
 
-                                        // DIAG (FMV stream-starve): fn0x09 = sceCdStRead is the call the
                                         // EE spins on when the FMV wedges — log its full argument struct
                                         // (sectors, buf, mode) into the IPU trace so request vs delivery
                                         // is visible inline with the CDVD read lines.

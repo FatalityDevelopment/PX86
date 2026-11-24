@@ -9,6 +9,25 @@ namespace PX86.PS2Emulator.HWController
 {
     internal sealed partial class Vif
     {
+        // STAT and the RAM.HW_REGS mirror of both units, brought up to date for a reader
+        // of the mirror itself (a quadword load, the direct-storage load forms, a savestate).
+        internal static void FlushMirror()
+        {
+            Vif v = instance;
+            if (v == null)
+                return;
+            v.vif0.FlushCommit();
+            v.vif1.FlushCommit();
+        }
+
+        // The same for an EE hardware-window offset, when it falls in VIF0/VIF1's registers.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void FlushMirrorAt(uint hwOffset)
+        {
+            if ((hwOffset & 0xFFFFu) - 0x3800u < 0x600u)
+                FlushMirror();
+        }
+
         public static uint Read32(uint offset)
         {
             return instance?.ReadRegister(offset) ?? 0u;

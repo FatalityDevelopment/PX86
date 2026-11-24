@@ -194,6 +194,73 @@ namespace PX86.PS2Emulator.EE
         // Generated code then uses raw offsets only; there is no runtime helper call in the native path.
         internal static readonly int ICacheEntrySize = sizeof(R5900.ICacheEntry);
         internal static readonly int ICacheCacheValidOffset = OffsetOfCacheValid();
+        internal static readonly int ICachePageMayHoldCodeOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<R5900.ICacheEntry>(nameof(R5900.ICacheEntry.pageMayHoldCode));
+
+        // The same per-page "a valid code entry has been here" mark, dense: one byte per
+        // 4 KB guest page (word index >> 10; main and expansion RAM share it, which only
+        // ever sends a store to the exact per-word test). The chain stores' code test reads
+        // it RBP-relative -- 8 KB that stay cached -- instead of each page's first 80-byte
+        // ICache entry, a cache line and a host TLB page of its own per page stored to.
+        internal const int CodePageCount = 8192;
+        internal static byte* CodePageTable;
+
+        // Every table emitted code has been given (a later VU0 register file out of reach of
+        // the current one gets a new table): each mark goes to all of them.
+        private static readonly IntPtr[] CodePageTables = new IntPtr[8];
+        private static int CodePageTableCount;
+
+        // VU0's code-page area (allocated once with its RuntimeState, beside its register
+        // file), taken up on first need -- the register file is bound after the code-cached
+        // RAMs -- and seeded from the marks the pages already carry. Nothing is allocated
+        // here. Out of reach of the register base, the stores keep their per-page test.
+        private static void EnsureCodePageTable()
+        {
+            if (NativeVu0Registers == 0)
+                return;
+            byte* t = PX86.PS2Emulator.VU.VU0.VU0.instance != null ? PX86.PS2Emulator.VU.VU0.VU0.instance.CodePageArea : null;
+            if (t == null || t == CodePageTable || CodePageTableCount == CodePageTables.Length)
+                return;
+            long nd = (long)t - (long)NativeVu0Registers;
+            if (nd <= int.MinValue / 2 || nd >= int.MaxValue / 2)
+                return;
+            if (CodePageTable != null)
+                for (int i = 0; i < CodePageCount; i++)
+                    t[i] |= CodePageTable[i];
+            if (_ee != null)
+            {
+                if (_ee.ICacheRAMPtr != null)
+                    for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE / 4); w += 1024)
+                        if (_ee.ICacheRAMPtr[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
+                if (_ee.ICacheExpansionPtr != null)
+                    for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE_EXPANSION_RAM / 4); w += 1024)
+                        if (_ee.ICacheExpansionPtr[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
+            }
+            CodePageTables[CodePageTableCount++] = (IntPtr)t;
+            CodePageTable = t;
+        }
+
+        // The table's displacement from VU0's register file, when it is within reach of one.
+        internal static bool CodePageTableNear(out int disp)
+        {
+            EnsureCodePageTable();
+            long d = (long)CodePageTable - (long)NativeVu0Registers;
+            if (CodePageTable != null && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+            {
+                disp = (int)d;
+                return true;
+            }
+            disp = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void MarkCodePage(ref R5900.ICacheEntry pageFirst, int index)
+        {
+            pageFirst.pageMayHoldCode = 1;
+            uint page = ((uint)index >> 10) & (CodePageCount - 1);
+            for (int i = 0; i < CodePageTableCount; i++)
+                ((byte*)CodePageTables[i])[page] = 1;
+        }
         internal static readonly int ICacheIsBlockHeadOffset = OffsetOfIsBlockHead();
         internal static readonly int ICacheBlockOwnersOffset = OffsetOfBlockOwners();
         internal static readonly int ICacheOwnerCountOffset = OffsetOfOwnerCount();
@@ -418,7 +485,10 @@ namespace PX86.PS2Emulator.EE
             0x00800000, 0x00800000, 0x00800000, 0x00800000,
             // FMAC adder alignment (EmitVu0AlignAddends): 24 << 23 at +80, -1.0f at +96.
             0x0C000000, 0x0C000000, 0x0C000000, 0x0C000000,
-            unchecked((int)0xBF800000u), unchecked((int)0xBF800000u), unchecked((int)0xBF800000u), unchecked((int)0xBF800000u)
+            unchecked((int)0xBF800000u), unchecked((int)0xBF800000u), unchecked((int)0xBF800000u), unchecked((int)0xBF800000u),
+            // AlignAddendsAvx: 23 << 23 at +112, zero at +128.
+            0x0B800000, 0x0B800000, 0x0B800000, 0x0B800000,
+            0, 0, 0, 0
         };
 
         private static readonly int[] Vu0DestMaskLookup = BuildVu0DestMaskLookup();
@@ -1153,7 +1223,7 @@ namespace PX86.PS2Emulator.EE
         internal static readonly IntPtr NativeGsStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore32;
         internal static readonly IntPtr NativeGsStore64Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore64;
         internal static readonly IntPtr NativeGsStore128Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore128;
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = PX86.PS2Emulator.Memory.RAM.HW_REGS[a >> 2]; return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwLoad32(RegisterFloat* f, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); f[r].u32 = PX86.PS2Emulator.Memory.RAM.HW_REGS[a >> 2]; return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwStore32(RegisterFloat* f, uint a, int r) { return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = PX86.PS2Emulator.Memory.RAM.GS_REGS[a >> 2]; return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsStore32(RegisterFloat* f, uint a, int r) { return 0; }
@@ -1168,11 +1238,11 @@ namespace PX86.PS2Emulator.EE
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoad16U(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Read_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 16, false); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoad32S(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Read_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 32, true); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoad32U(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Read_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 32, false); return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLwl(Register128* g, uint a, int r) { uint w=PX86.PS2Emulator.Memory.RAM.HW_REGS[a>>2]; int s=(int)((a&3)^3)*8; uint m=0xffffffffu<<s; g[r].u32_1=(g[r].u32_1&~m)|(w<<s); return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLwr(Register128* g, uint a, int r) { uint w=PX86.PS2Emulator.Memory.RAM.HW_REGS[a>>2]; int s=(int)(a&3)*8; uint m=0xffffffffu>>s; g[r].u32_1=(g[r].u32_1&~m)|(w>>s); return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLwl(Register128* g, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); uint w=PX86.PS2Emulator.Memory.RAM.HW_REGS[a>>2]; int s=(int)((a&3)^3)*8; uint m=0xffffffffu<<s; g[r].u32_1=(g[r].u32_1&~m)|(w<<s); return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLwr(Register128* g, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); uint w=PX86.PS2Emulator.Memory.RAM.HW_REGS[a>>2]; int s=(int)(a&3)*8; uint m=0xffffffffu>>s; g[r].u32_1=(g[r].u32_1&~m)|(w>>s); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoad64(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Read_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 64, false); return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLdl(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS){ulong w=((ulong*)h)[a>>3];int s=(int)((a&7)^7)*8;ulong m=ulong.MaxValue<<s;g[r].u64_1=(g[r].u64_1&~m)|(w<<s);} return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLdr(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS){ulong w=((ulong*)h)[a>>3];int s=(int)(a&7)*8;ulong m=ulong.MaxValue>>s;g[r].u64_1=(g[r].u64_1&~m)|(w>>s);} return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLdl(Register128* g, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS){ulong w=((ulong*)h)[a>>3];int s=(int)((a&7)^7)*8;ulong m=ulong.MaxValue<<s;g[r].u64_1=(g[r].u64_1&~m)|(w<<s);} return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoadLdr(Register128* g, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS){ulong w=((ulong*)h)[a>>3];int s=(int)(a&7)*8;ulong m=ulong.MaxValue>>s;g[r].u64_1=(g[r].u64_1&~m)|(w>>s);} return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwLoad128(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Read_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 128, false); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwStore8(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Write_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 8); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeEeHwStore16(Register128* g, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Write_EE(_ee, a, (byte*)h, (ushort*)h, h, (ulong*)h, r, 16); return 0; }
@@ -1505,8 +1575,9 @@ namespace PX86.PS2Emulator.EE
             {
                 mem = JITx86ExecutableMemory.Allocate(build.Emitter, build.CodeLength, out allocatedBytes);
             }
-            if (build.InstructionIndices != null && region >= 0) // DIAG
-                JITx86ExecutableMemory.NameEeBlock(region, ee.runState->BaseAddress, index, build.InstructionIndices.AsSpan(), build.InstructionOffsets.AsSpan()); // DIAG
+            // Guest PC per emitted offset, for the sampling profiler (compile time only).
+            if (build.InstructionIndices != null && region >= 0)
+                JITx86ExecutableMemory.NameEeBlock(region, ee.runState->BaseAddress, index, build.InstructionIndices.AsSpan(), build.InstructionOffsets.AsSpan());
             if (createManagedDelegate)
                 managedEntry = Marshal.GetDelegateForFunctionPointer<BlockDelegateX86>(mem);
 
@@ -1594,6 +1665,7 @@ namespace PX86.PS2Emulator.EE
 
                     icache.canJIT = icache.breakPointOpType == 0;
                     icache.cacheValid = true;
+                    MarkCodePage(ref cache[index & ~1023], index);
                     return true;
                 }
                 else
@@ -1604,6 +1676,7 @@ namespace PX86.PS2Emulator.EE
 
             icache.canJIT = CanJit(icache.Index) && icache.breakPointOpType == 0;
             icache.cacheValid = true;
+            MarkCodePage(ref cache[index & ~1023], index);
             return true;
         }
 
@@ -1824,12 +1897,14 @@ namespace PX86.PS2Emulator.EE
                 {
                     cache[i].canJIT = cache[i].breakPointOpType == 0;
                     cache[i].cacheValid = true;
+                    MarkCodePage(ref cache[i & ~1023], i);
                     AddOwner(cache, xcache, i, start);
                     continue;
                 }
 
                 cache[i].canJIT = cache[i].breakPointOpType == 0;
                 cache[i].cacheValid = true;
+                MarkCodePage(ref cache[i & ~1023], i);
                 cache[i].isBlockJit = true;
 
                 if (i == start)
@@ -1851,6 +1926,7 @@ namespace PX86.PS2Emulator.EE
             cache[start].isBlockJit = false;
             cache[start].canJIT = cache[start].breakPointOpType == 0;
             cache[start].cacheValid = true;
+            MarkCodePage(ref cache[start & ~1023], start);
             AddOwner(cache, xcache, start, start);
 
             // Managed callers may request a compatibility delegate; the native chain does not allocate one.

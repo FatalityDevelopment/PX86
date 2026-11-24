@@ -298,6 +298,8 @@ namespace PX86.PS2Emulator.VU.VU1
             x.CmpMem32Imm8(Reg.State, St.InRun, 0);
             int reentered = x.JnzRel32Placeholder();
             x.MovMem32Imm32(Reg.State, St.InRun, 1);
+            // Data memory may have changed since the last run (VIF): the transfer's extent is walked afresh.
+            x.MovMem32Imm32(Reg.State, St.XgkickExtentLen, -1);
 
             // SmartVU1 uses XMM7-XMM15 for hot VF residency. XMM7/XMM8 are already
             // saved in the chain frame (the old Q/I mirror slots), while XMM9-XMM15 use
@@ -472,6 +474,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(notRunning, exitBlock);
             x.PatchRel32(xgkickToDispatch, dispatch);
 
+            EmitXgkickMarkReplay(x);
             x.CmpMem32Imm8(Reg.State, St.XgkickDrainDue, 0);
             x.PatchRel32(x.JnzRel32Placeholder(), xgkickBlock);
 
@@ -608,6 +611,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(eventDirect, x.Position);
             EmitSmartNow(x);
             EmitSmartCreditSync(x);
+            EmitXgkickMarkReplay(x);
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
             int eventNoTransfer = x.JzRel32Placeholder();
             x.CmpMem32Imm8(Reg.State, St.XgkickCycleCredit, VU1.XgkickDrainCreditThreshold);
@@ -642,6 +646,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(kickDirect, x.Position);
             EmitSmartNow(x);
             EmitSmartCreditSync(x);
+            EmitXgkickMarkReplay(x);
             x.SubRspImm32(8);
             EmitCallRoutine(x, Routine.XgkickDrain);
             x.AddRspImm32(8);
@@ -874,6 +879,9 @@ namespace PX86.PS2Emulator.VU.VU1
             int xgkickDrain = x.Position;
             EmitXgkickDrain(x, admissionCache: XgkickAdmissionCache);
 
+            int xgkickExtent = x.Position;
+            EmitXgkickExtentRoutine(x);
+
             int finishEntry = x.Position;
             EmitFinishRoutine(x, out int finishTargetImm);
 
@@ -927,6 +935,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0C000000);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
 
             IntPtr baseAddress = JITx86ExecutableMemory.Allocate(x, x.Position);
             JITx86ExecutableMemory.NameRegionLabels(baseAddress, "smartV2 chain",
@@ -940,6 +949,7 @@ namespace PX86.PS2Emulator.VU.VU1
                  xgkickDrain, finishEntry, table]);
 
             SmartV2ChainEntry = baseAddress + runEntry;
+            XgkickExtentEntry = baseAddress + xgkickExtent;
             SmartV2RoutineTable = baseAddress + table;
 
             *(long*)(baseAddress + routineTableImm) = baseAddress + table;

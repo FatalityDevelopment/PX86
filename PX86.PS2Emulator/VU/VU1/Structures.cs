@@ -57,7 +57,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // addresses all of it through one base register and nothing is copied in or out
         // around a native invocation -- the interpreter and the chain share this memory.
         // Booleans are int-sized: native code tests and sets them with plain 32-bit moves.
-        [StructLayout(LayoutKind.Explicit, Size = 0x210)]
+        [StructLayout(LayoutKind.Explicit, Size = 0x240)]
         public unsafe struct RuntimeState
         {
             // ---- execution ----
@@ -106,6 +106,9 @@ namespace PX86.PS2Emulator.VU.VU1
             [FieldOffset(0x78)] public long CommittedFlagReady;
             [FieldOffset(0x80)] public long CommittedClipReady;
             [FieldOffset(0x88)] public int SuppressLowerVectorWrite;
+            // A merged batch whose last packet is the transfer's EOP packet: its qwords
+            // (MergeFinal set for the flush, which then publishes with MergeMode 2).
+            [FieldOffset(0x8C)] public int XgkickMergeEop;
 
             // ---- XGKICK ----
             // The chain runs only while no transfer is in flight; an XGKICK pair records
@@ -126,6 +129,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // written by the emitted transfer loop, so both live here rather than as
             // managed fields; it is never reallocated, so the pin is permanent.
             [FieldOffset(0xB0)] public int XgkickStagingQwords;
+            [FieldOffset(0xB4)] public int XgkickMergeFinal;
             [FieldOffset(0xB8)] public ulong XgkickStagingBase;
 
             // The GIF's own emitted PATH1 admission entry, published by the GIF when
@@ -145,6 +149,11 @@ namespace PX86.PS2Emulator.VU.VU1
             // it. Allowed is 0 where the GIF runs beside VU1 (thread mode): never kept.
             [FieldOffset(0xD4)] public int XgkickAdmissionOpen;
             [FieldOffset(0xD8)] public int XgkickAdmissionAllowed;
+            // smartV2: where the transfer can still read data memory -- from ExtentStart, the
+            // cursor when it was walked, to the end of the EOP packet the tags lead to, in
+            // qwords (ExtentLen; -1 = not walked). A store outside it changes nothing the
+            // transfer takes. Walked again after any store inside it (that store may be a tag).
+            [FieldOffset(0xDC)] public int XgkickExtentStart;
 
             // ---- per-cycle gate block ----
             // These are read by the chain as THREE 8-byte loads OR'd together, so
@@ -170,6 +179,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // two are equalised at launch -- the subtraction in that order is the true
             // forward distance for any gap under 2^31, and a sync is nowhere near that.
             [FieldOffset(0xF8)] public uint Count;
+            [FieldOffset(0xFC)] public int XgkickMarkRest;
 
             // ---- smartVU clock ----
             // Only the smart chain touches these. Inside a run it keeps no per-cycle
@@ -223,6 +233,25 @@ namespace PX86.PS2Emulator.VU.VU1
             // at Position, including its eventual issue cycle. Zero is the overwhelmingly
             // common case and takes no hot-path work inside specialized graphs.
             [FieldOffset(0x208)] public int SmartRequestedStallLeft;
+
+            // XGKICK packet merging (the drain): whole packets deferred into one publication,
+            // their first qword address and count; MergeMode tells the GIF publish to stop at
+            // a packet boundary a separate publication would have met differently, and how many
+            // qwords it took (PublishTaken).
+            [FieldOffset(0x20C)] public int XgkickMergeQwords;
+            [FieldOffset(0x210)] public int XgkickMergeStart;
+            [FieldOffset(0x214)] public int XgkickMergeMode;
+            [FieldOffset(0x218)] public int XgkickPublishTaken;
+            // After a rewind: the qword address + 1 of the packet the publish gave back first,
+            // which goes out on its own (0 = none) -- else it would be deferred again, forever.
+            [FieldOffset(0x21C)] public int XgkickMergeSkip;
+            // smartV2: the cycle of the last store the drain did not have to run before, with
+            // bit 63 set (0 = none). The per-store drains would have run there: the next event,
+            // XGKICK or exit replays that drain first, with the credit of that cycle, so every
+            // point outside the run sees the transfer exactly where they would have left it.
+            // MarkRest holds the credit paid after the mark across the replay.
+            [FieldOffset(0x220)] public ulong XgkickMarkTime;
+            [FieldOffset(0x228)] public int XgkickExtentLen;
 
         }
     }

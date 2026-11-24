@@ -41,8 +41,20 @@ namespace PX86.PS2Emulator.GS
                 front->HasRenderer = value != null ? 1 : 0;
                 front->Epoch = value != null ? value.RenderTargetEpochPtr : null;
                 front->ClutElide = value != null ? value.ClutElideKeyPtr : null;
+                if (value != null)
+                    value.PrimitiveBatchPool = vkPrimBatchPool;
+                GsHandoff[0] = value != null ? (long)value.Shared : 0;
+                GsHandoff[1] = value != null ? (long)value.GpuRing : 0;
+                GsHandoff[2] = value != null ? (long)value.GpuRingDataBase : 0;
+                GsHandoff[3] = (long)front;
+                GsHandoff[4] = (long)frontExtra;
+                GsHandoff[5] = (long)Vulkan.VkSurfaceCache.RequestedNative;
             }
         }
+        // What the emitted GS front end reaches the GS worker through (process lifetime):
+        // [0] the renderer's RendererShared, [1] its job ring words, [2] the ring's slots,
+        // [3] this front state. [0] is 0 while there is no renderer.
+        internal static readonly long* GsHandoff = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(8, 8);
         private GsRenderMode renderModeValue;
         internal GsRenderMode renderMode
         {
@@ -90,8 +102,8 @@ namespace PX86.PS2Emulator.GS
         // VkDrawConfig.SameAs() (the same hardware-accurate "did anything a draw would
         // observe actually change" comparison the GPU-thread renderer already runs
         // internally) BEFORE flushing/enqueueing, not after paying for it.
-        private Vulkan.VkDrawConfig vkLastTexturedCfg;
-        private bool vkHasLastTexturedCfg;
+        private ref Vulkan.VkDrawConfig vkLastTexturedCfg => ref frontExtra->LastTexturedCfg;
+        private ref bool vkHasLastTexturedCfg => ref frontExtra->HasLastTexturedCfg;
         private Vulkan.VkDrawConfig vkLastUntexturedCfg;
         private bool vkHasLastUntexturedCfg;
 
@@ -145,10 +157,11 @@ namespace PX86.PS2Emulator.GS
         // A return pushes first, then counts, so a renter that sees return != rent always
         // finds a node. When there is no worker thread at all, Execute (and so the
         // return) runs inline on the renting thread, equally safe.
-        private VkPrimitiveBatch[] vkPrimBatchPool;   // every batch, in creation order
-        private VkPrimitiveBatch vkPrimBatchFree;     // top of the free stack
-        private int vkPrimBatchRent;      // batches taken off the stack: the renting thread only
-        private int vkPrimBatchReturn;    // batches pushed on the stack
+        private VkPrimitiveBatch[] vkPrimBatchPool;   // every batch, in creation order (by Index)
+        // The free batches by index, in native memory (front->BatchFreeRing) so emitted code
+        // can rent and the worker can return: one renter, one returner, free-running counters.
+        private ref int vkPrimBatchRent => ref front->BatchRent;
+        private ref int vkPrimBatchReturn => ref front->BatchReturn;
         // Set by the renter only while it is blocked on an empty pool, with the return count
         // it waits for; the returner that reaches it signals the event, so an ordinary
         // hand-off pays nothing for it.
@@ -160,10 +173,12 @@ namespace PX86.PS2Emulator.GS
         private VkPrimitiveBatch vkPendBatchRef;
         private VkPrimitiveBatch vkPendBatch
         {
-            get => vkPendBatchRef;
+            // The pending batch is front->BatchIndex: emitted code may swap it (a native flush).
+            get => front->BatchIndex >= 0 && vkPrimBatchPool != null ? vkPrimBatchPool[front->BatchIndex] : vkPendBatchRef;
             set
             {
                 vkPendBatchRef = value;
+                front->BatchIndex = value != null ? value.Index : -1;
                 front->PendItems = value != null ? (VkPendingPrim*)System.Runtime.CompilerServices.Unsafe.AsPointer(
                     ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(value.Items)) : null;
                 front->PendCapacity = value != null ? value.Items.Length : 0;
@@ -176,11 +191,12 @@ namespace PX86.PS2Emulator.GS
             private readonly PS2Vulkan owner;
             internal readonly VkPendingPrim[] Items;
             internal int Count;
-            internal VkPrimitiveBatch NextFree;   // free-stack link
+            internal readonly int Index;          // in vkPrimBatchPool and front->BatchItems
 
-            public VkPrimitiveBatch(PS2Vulkan owner, int capacity)
+            public VkPrimitiveBatch(PS2Vulkan owner, int capacity, int index)
             {
                 this.owner = owner;
+                Index = index;
                 // Pinned: the native GS front end writes primitives straight into it.
                 Items = GC.AllocateArray<VkPendingPrim>(capacity, pinned: true);
             }
@@ -226,16 +242,26 @@ namespace PX86.PS2Emulator.GS
         private void InitializeVkPrimitiveBatchPool()
         {
             vkPrimBatchPool = new VkPrimitiveBatch[VkPrimBatchPoolSize];
-            vkPrimBatchFree = null;
+            if (front->BatchFreeRing == null)
+            {
+                front->BatchFreeRing = (int*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)VkPrimBatchPoolSize, sizeof(int));
+                front->BatchItems = (VkPendingPrim**)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)VkPrimBatchPoolSize, (nuint)sizeof(VkPendingPrim*));
+            }
             for (int i = 0; i < VkPrimBatchPoolSize; i++)
             {
-                VkPrimitiveBatch batch = new VkPrimitiveBatch(this, VkPendInitialCapacity);
+                VkPrimitiveBatch batch = new VkPrimitiveBatch(this, VkPendInitialCapacity, i);
                 vkPrimBatchPool[i] = batch;
-                batch.NextFree = vkPrimBatchFree;
-                vkPrimBatchFree = batch;
+                front->BatchItems[i] = (VkPendingPrim*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(batch.Items));
+                // A stack, as before: the last created on top, and a returned batch is the next
+                // one rented (its lines are the warmest).
+                front->BatchFreeRing[i] = i - 1;
             }
+            front->BatchFreeTop = VkPrimBatchPoolSize - 1;
             vkPrimBatchRent = 0;
             vkPrimBatchReturn = VkPrimBatchPoolSize;
+            if (vkRenderer != null)
+                vkRenderer.PrimitiveBatchPool = vkPrimBatchPool;
             vkPendBatch = RentVkPrimitiveBatch();
         }
 
@@ -263,6 +289,13 @@ namespace PX86.PS2Emulator.GS
                 // the worker it waits on needed it, and the worker paid an event Set per
                 // batch. (Never SpinWait's Sleep(1) escalation either: a ~15.6 ms tick.)
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (vkRenderer != null && vkRenderer.IsGpuWorkerThread)
+                {
+                    // The front end on the worker: the batches come back from jobs it runs.
+                    while (rent == Volatile.Read(ref vkPrimBatchReturn) && vkRenderer.RunOneGpuJobInline()) { }
+                    PrimBatchWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;
+                    goto rentReady;
+                }
                 // The worker returns batches; it may be parked below its wake batch.
                 vkRenderer?.WakeGpuWorker();
                 int target = rent + VkPrimBatchRefill;
@@ -277,13 +310,17 @@ namespace PX86.PS2Emulator.GS
                 Volatile.Write(ref vkPrimBatchRenterWaiting, 0);
                 PrimBatchWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;
             }
+        rentReady:
 
-            // Pop. The CAS only retries when a return pushed in between.
-            VkPrimitiveBatch batch;
+            // Pop. One popper, so no ABA; the CAS only retries when a return pushed in between.
+            int top, next;
             do
-                batch = Volatile.Read(ref vkPrimBatchFree);
-            while (Interlocked.CompareExchange(ref vkPrimBatchFree, batch.NextFree, batch) != batch);
-            batch.NextFree = null;
+            {
+                top = Volatile.Read(ref front->BatchFreeTop);
+                next = front->BatchFreeRing[top];
+            }
+            while (Interlocked.CompareExchange(ref front->BatchFreeTop, next, top) != top);
+            VkPrimitiveBatch batch = vkPrimBatchPool[top];
             Volatile.Write(ref vkPrimBatchRent, rent + 1);
             batch.Count = 0;
             return batch;
@@ -293,13 +330,13 @@ namespace PX86.PS2Emulator.GS
         {
             batch.Count = 0;
             // Push, then count (see the pool comment).
-            VkPrimitiveBatch top;
+            int top;
             do
             {
-                top = Volatile.Read(ref vkPrimBatchFree);
-                batch.NextFree = top;
+                top = Volatile.Read(ref front->BatchFreeTop);
+                front->BatchFreeRing[batch.Index] = top;
             }
-            while (Interlocked.CompareExchange(ref vkPrimBatchFree, batch, top) != top);
+            while (Interlocked.CompareExchange(ref front->BatchFreeTop, batch.Index, top) != top);
             // Full fence: the count is visible before the waiter flag is read (see
             // RentVkPrimitiveBatch).
             int returned = Interlocked.Increment(ref vkPrimBatchReturn);
@@ -342,8 +379,6 @@ namespace PX86.PS2Emulator.GS
 
             VkPrimitiveBatch batch = vkPendBatch;
             batch.Count = vkPendCount;
-            Diagnostics.Emu.FrontPrimsQueued += vkPendCount; // DIAG
-            Diagnostics.Emu.FrontBatchesFlushed++; // DIAG
             vkPendBatch = RentVkPrimitiveBatch();
             vkPendCount = 0;
             vkRenderer.EnqueuePrimitiveBatch(batch);
@@ -359,7 +394,6 @@ namespace PX86.PS2Emulator.GS
             if (!vkImageTransferQueue.HasUnpublishedData &&
                 *vkRenderer.ClutElideKeyPtr == (tex0 & ClutRequestMask))
             {
-                Diagnostics.Emu.ClutRequestsElided++; // DIAG
                 return;
             }
 
@@ -421,11 +455,11 @@ namespace PX86.PS2Emulator.GS
         private volatile bool gsFinishFired;
         private readonly object finishStateLock = new();
 
-        private ulong trxdir;
+        private unsafe ref ulong trxdir => ref state.VertexRegs->TRXDIR;
         private unsafe ref ulong bitbltbuf => ref state.VertexRegs->BITBLTBUF;
         private unsafe ref ulong trxpos => ref state.VertexRegs->TRXPOS;
         private unsafe ref ulong trxreg => ref state.VertexRegs->TRXREG;
-        private uint trxRemainingPixels;
+        private unsafe ref uint trxRemainingPixels => ref state.VertexRegs->TRXREMAINING;
         private uint trxSrcBaseBytes, trxSrcWidthPixels, trxSrcX, trxSrcY, trxSrcPsm;
 
         // TRXDIR=1 (local->host) download cursor. The EE drains this rectangle
@@ -508,8 +542,8 @@ namespace PX86.PS2Emulator.GS
         private bool displaySelectionDirty;
         private bool pendingVulkanVblankPresent;
         private VulkanDisplaySnapshot pendingVulkanDisplay;
-        private bool vkScaleModeDirty = true;
-        private int vkSameScaleRebuildRequested;
+        private ref bool vkScaleModeDirty => ref frontExtra->ScaleModeDirty;
+        private ref int vkSameScaleRebuildRequested => ref frontExtra->SameScaleRebuildRequested;
 
         // Ctrl+F9 explicitly rebuilds the framebuffer cache at the current
         // resolution. Bit 1 is independent of ordinary GS/GIF revalidation.
@@ -518,16 +552,17 @@ namespace PX86.PS2Emulator.GS
         // GIF CTRL.RST invalidates bindings but does not discard enhanced pixels.
         public void NotifyGifReset()
         {
+            SyncFront();
             if (vkEnabled && vkRenderer != null)
                 Interlocked.Or(ref vkSameScaleRebuildRequested, 1);
         }
 
-        private int vkQueuedRenderLines = -1;
-        private float vkQueuedRenderScale = -1f;
+        private ref int vkQueuedRenderLines => ref frontExtra->QueuedRenderLines;
+        private ref float vkQueuedRenderScale => ref frontExtra->QueuedRenderScale;
         // For fixed-height output, the physical scale depends on DISPLAY's
         // programmed picture height as well as the requested setting.
         private int vkQueuedPictureLines = -1;
-        private bool vkPictureGeometryDirty = true;
+        private ref bool vkPictureGeometryDirty => ref frontExtra->PictureGeometryDirty;
 
         private bool VulkanPictureScaleChanged(int pictureLines, int requestedLines)
         {
@@ -1056,6 +1091,11 @@ namespace PX86.PS2Emulator.GS
         // copies that temporary value into the GS vertex register.
         public void BeginGifTag()
         {
+            if (QueueFront)
+            {
+                QueueSimple(FrontRecord.BeginTag);
+                return;
+            }
             state.PackedQBits = 0x3F800000u;
         }
         public void Present()
@@ -1075,6 +1115,7 @@ namespace PX86.PS2Emulator.GS
 
         internal void PresentFromGifWorker()
         {
+            SyncFront();
             if (noRender || Headless)
                 return;
 
@@ -1190,10 +1231,15 @@ namespace PX86.PS2Emulator.GS
                 // The shown raster: at most 2560 VCK across and 224 (NTSC) / 256 (PAL) lines
                 // per field, both fields when interlaced. Display area past it is overscan a
                 // set never shows (a 512-line display over a 448-line frame). The picture
-                // takes the shape of the output it shows, in framebuffer pixels: the VCK width
-                // over the horizontal magnification (2560 / MAGH 5 = 512 pixels) by the shown
-                // lines, a progressive field's lines doubled; a progressive display taller
-                // than both fields (a high-line mode) is shown whole, its lines as they are.
+                // takes the shape of the output it shows: its VCK width by the shown lines,
+                // a progressive field's lines doubled; a progressive display taller than
+                // both fields (a high-line mode) is shown whole, its lines as they are.
+                // An NTSC/PAL set (SMODE1.CMOD 2/3) scans 2560 VCK across the screen at any
+                // magnification: MAGH only says how many framebuffer pixels fill that width.
+                // The picture is measured in 640-pixel units (4 VCK each), so a 256- or
+                // 512-pixel mode (MAGH 9 / 4) fills the same screen a 640-pixel one does;
+                // dividing by the game's own MAGH squeezed a 256-wide mode to 256:448.
+                // Other video modes keep their magnification as the pixel unit.
                 int fieldLines = video.IsPalMode ? 256 : 224;
                 int lineScale = 1;
                 if ((display.Smode2 & 1UL) != 0)
@@ -1207,7 +1253,8 @@ namespace PX86.PS2Emulator.GS
                 ulong shownDisplay = vkEn1 ? vd1.DISPLAY : vd2.DISPLAY;
                 int magh = (int)((shownDisplay >> 23) & 0xFUL) + 1;
                 int magv = (int)((shownDisplay >> 27) & 0x3UL) + 1;
-                int pictureAspectW = Math.Max(1, (endX - originX) / magh);
+                bool sdtv = ((state.SMODE1 >> 13) & 3UL) >= 2UL;
+                int pictureAspectW = Math.Max(1, (endX - originX) / (sdtv ? 4 : magh));
                 int pictureAspectH = Math.Max(1, (endY - originY) * lineScale);
                 // Standard internal resolutions scale the actual framebuffer rows,
                 // not the CRT's full vertical span. In the field-sampled path above
@@ -1509,6 +1556,9 @@ namespace PX86.PS2Emulator.GS
 
         internal void Write64FromGifWorker(uint addr, ulong value)
         {
+            // Privileged registers: the emulation thread reads them (vblank, video timing)
+            // and the front end reads some (SMODE2): written here, in stream order.
+            SyncFront();
             uint off = GsRegAlignedOffset(addr);
             switch (off)
             {
@@ -1748,6 +1798,11 @@ namespace PX86.PS2Emulator.GS
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         public void WriteGifImageQword(ulong lo, ulong hi)
         {
+            if (QueueFront)
+            {
+                QueueSimple(FrontRecord.ImageQword, 0, lo, hi);
+                return;
+            }
             // Preserve full register-level diagnostics when tracing is enabled. Normal
             // execution bypasses two generic WriteGifRegister() switches per IMAGE qword.
 
@@ -1762,6 +1817,11 @@ namespace PX86.PS2Emulator.GS
         {
             if (noRender || words == null || qwordCount <= 0)
                 return;
+            if (QueueFront)
+            {
+                QueueWords(FrontRecord.Image, words + payloadIndex, qwordCount);
+                return;
+            }
 
             int end = payloadIndex + (qwordCount << 1);
 
@@ -1794,6 +1854,15 @@ namespace PX86.PS2Emulator.GS
         {
             if (noRender || words == null || qwordCount <= 0)
                 return;
+            if (QueueFront)
+            {
+                if (!FrontAdPairsGuestVisible(words + payloadIndex, qwordCount))
+                {
+                    QueueWords(FrontRecord.Ad, words + payloadIndex, qwordCount);
+                    return;
+                }
+                SyncFront();
+            }
 
             int end = payloadIndex + (qwordCount << 1);
 
@@ -2067,10 +2136,18 @@ namespace PX86.PS2Emulator.GS
 
         public void WriteGifRegister(uint reg, ulong value)
         {
+            if (QueueFront)
+            {
+                if (!FrontRegisterIsGuestVisible(reg))
+                {
+                    QueueSimple(FrontRecord.Register, (int)reg, value);
+                    return;
+                }
+                SyncFront();
+            }
             if (noRender)
                 return;
 
-            Diagnostics.Emu.FrontRegisterWrites++; // DIAG
             uint r = reg & 0x7F;
             // Games re-send their state registers in every packet. A rewrite of the value
             // already held changes nothing a draw can observe, so it does not invalidate
@@ -2271,6 +2348,7 @@ namespace PX86.PS2Emulator.GS
             renderer.PublishDeferredUploads = PublishDeferredImageUploads;
             renderer.StartGpuWorker();
             vkRenderer = renderer;
+            StartFrontQueue();
             PX86.ConsoleOutput.PrintLine(ConsoleColor.Green, "[VULKAN] hardware renderer active.");
             return 0;
         }
@@ -2497,7 +2575,6 @@ namespace PX86.PS2Emulator.GS
             }
 
             VkFlushPendingPrims();
-            Diagnostics.Emu.FrontSetTargets++; // DIAG
             vkRenderer.EnqueueSetRenderTarget(key, w, h, zKey, c.FBW, c.PSM, c.ZPSM, drawW, drawH, depthFree);
             vkDrawTargetDirty = false;
             vkSeenRenderTargetEpoch = vkRenderer.RenderTargetEpoch;
@@ -2603,7 +2680,6 @@ namespace PX86.PS2Emulator.GS
             }
 
             VkFlushPendingPrims();
-            Diagnostics.Emu.FrontSetStates++; // DIAG
             vkRenderer.EnqueueSetState(in cfg);
             if (forceUntextured)
             {
@@ -2963,8 +3039,6 @@ namespace PX86.PS2Emulator.GS
 
         private unsafe void SetTrxdir(ulong value)
         {
-            if (Diagnostics.GifTrace.On) // DIAG
-                Diagnostics.GifTrace.Add($"TRXDIR {value} dbp 0x{((bitbltbuf >> 32) & 0x3FFF) << 8:X6} dbw {(bitbltbuf >> 48) & 0x3F} trxreg {trxreg & 0xFFF}x{(trxreg >> 32) & 0xFFF}");
             if (noRender)
             {
                 trxdir = value;
@@ -3066,6 +3140,7 @@ namespace PX86.PS2Emulator.GS
         // first so queued register/IMAGE traffic lands before we sample VRAM.
         public unsafe void ReadImageDownloadQwords(uint* dest, int destWordIndex, int qwords)
         {
+            SyncFront();
             int wordsWanted = qwords << 2;
             if (trxDownloadStream != null)
             {
@@ -3147,6 +3222,7 @@ namespace PX86.PS2Emulator.GS
 
         public unsafe uint PendingImageDownloadQwords()
         {
+            SyncFront();
             if (trxDownloadStream != null)
                 return (trxDownloadWords - trxDownloadPos + 3u) >> 2;
             if (!trxReadActive && trxReadBitCount == 0)
@@ -3589,6 +3665,11 @@ namespace PX86.PS2Emulator.GS
         // VRAM. Split retains any incomplete pixel without allocating a new buffer.
         public void FlushVulkanImageTransferRowsForGifInterleave()
         {
+            if (QueueFront)
+            {
+                QueueSimple(FrontRecord.FlushImageRows);
+                return;
+            }
             if (!vkEnabled)
                 return;
             if (vkRenderer != null && vkRenderer.DeferredUploadsPending)
@@ -3682,6 +3763,24 @@ namespace PX86.PS2Emulator.GS
         {
             if (noRender || words == null || regs == null || qwordCount <= 0 || regCount <= 0)
                 return;
+            if (QueueFront && (uint)regCount <= 16u && (uint)startRegIndex < (uint)regCount)
+            {
+                // An A+D lane writing SIGNAL/FINISH/LABEL/TRXDIR keeps the run inline.
+                bool visible = false;
+                for (int i = 0, lane = startRegIndex; i < qwordCount && !visible; i++)
+                {
+                    if ((regs[lane] & 0x0F) == 0x0E &&
+                        FrontRegisterIsGuestVisible((uint)words[payloadIndex + i * 2 + 1]))
+                        visible = true;
+                    lane = lane + 1 == regCount ? 0 : lane + 1;
+                }
+                if (!visible)
+                {
+                    QueuePacked(words + payloadIndex, qwordCount, regs, regCount, startRegIndex);
+                    return;
+                }
+                SyncFront();
+            }
 
             int end = payloadIndex + (qwordCount << 1);
             if ((uint)regCount > 16u || (uint)startRegIndex >= (uint)regCount)
@@ -3718,7 +3817,6 @@ namespace PX86.PS2Emulator.GS
                 }
             }
 
-            Diagnostics.Emu.FrontPackedFallbackCalls++; // DIAG
             // Trace mode intentionally preserves the old per-register path so diagnostic
             // output remains byte-for-byte comparable with non-batched execution.
             if (startRegIndex == 0)
@@ -4454,6 +4552,16 @@ namespace PX86.PS2Emulator.GS
 
         public void WritePackedRegister128(uint reg, ulong lo, ulong hi)
         {
+            if (QueueFront)
+            {
+                uint target = (reg & 0x7F) == 0x0E ? (uint)hi : reg;
+                if (!FrontRegisterIsGuestVisible(target))
+                {
+                    QueueSimple(FrontRecord.Register128, (int)reg, lo, hi);
+                    return;
+                }
+                SyncFront();
+            }
             if (noRender)
                 return;
 
@@ -4802,7 +4910,12 @@ namespace PX86.PS2Emulator.GS
         public void FinishIrq()
         {
             if (gsFinishPending && vkEnabled && vkRenderer != null)
-                VkFlushPendingPrims();
+            {
+                if (QueueFront)
+                    QueueSimple(FrontRecord.FlushPending);
+                else
+                    VkFlushPendingPrims();
+            }
             bool shouldFire;
             lock (finishStateLock)
             {
@@ -4946,7 +5059,7 @@ namespace PX86.PS2Emulator.GS
 
                 if (SystemMetrics.Enabled)
                     systemMetricsText = SystemMetrics.Build(seconds, currentVblankRate, currentGeneratedFps, FrameCounter);
-                Diagnostics.Headless.LogSecond(currentVblankRate, currentGeneratedFps, systemMetricsText, gpuDebugText); // DIAG
+                Diagnostics.Headless.LogSecond(currentVblankRate, currentGeneratedFps, systemMetricsText, gpuDebugText);
                 resetLatency = true;
             }
 
@@ -4963,7 +5076,7 @@ namespace PX86.PS2Emulator.GS
         // so the GL window shows identical EE/VU/IOP/Recomp/Frame/Macros info.
         private unsafe void OnVBlankStart()
         {
-            Diagnostics.Headless.OnVBlank(); // DIAG
+            Diagnostics.Headless.OnVBlank();
             if (displayRegistersWritten)
             {
                 displayRegistersWritten = false;

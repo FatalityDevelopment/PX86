@@ -478,6 +478,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0C000000);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
 
             IntPtr baseAddress = JITx86ExecutableMemory.Allocate(x, x.Position);
 
@@ -1051,15 +1052,16 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Or32RegReg(RAX, RCX);
             x.MovMem32(Reg.Vu, Vu.STATUS, RAX);
 
-            x.MovdquLoad(0, Reg.Vu, Vu.StatusPipe);
-            x.MovReg32Imm32(RDX, 0xFCF);
-            x.MovdXmmFromReg32(1, RDX);
-            x.Pshufd(1, 1, 0x00);
-            x.PandXmm(0, 1);
-            x.MovdXmmFromReg32(1, RCX);
-            x.Pshufd(1, 1, 0x00);
-            x.PorXmm(0, 1);
-            x.MovdquStore(Reg.Vu, Vu.StatusPipe, 0);
+            // Each STATUS instance on its own: the pairs write them as single dwords, which a
+            // 16-byte load across them would wait on instead of forwarding from. One load and
+            // one store each (two read-modify-writes of a dword chain through forwarding).
+            for (int k = 0; k < 4; k++)
+            {
+                x.Mov32(RAX, Reg.Vu, Vu.StatusPipe + 4 * k);
+                x.And32Imm(RAX, 0xFCF);
+                x.Or32RegReg(RAX, RCX);
+                x.MovMem32(Reg.Vu, Vu.StatusPipe + 4 * k, RAX);
+            }
 
             x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
             x.Ret();

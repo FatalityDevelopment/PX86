@@ -10,6 +10,7 @@ namespace PX86
         private static readonly object FileLock = new();
         internal static event Action? SidePanelSettingsUpdated;
         internal static event Action? MetricsSettingsUpdated;
+        public static event Action<string>? ConsoleSettingsUpdated;
 
         private static string ResolvePath(string? console)
         {
@@ -254,6 +255,8 @@ namespace PX86
             if (console == null && (settings.ContainsKey("debug_metrics_enabled") ||
                 settings.ContainsKey("debug_metrics_position")))
                 MetricsSettingsUpdated?.Invoke();
+            if (console != null)
+                ConsoleSettingsUpdated?.Invoke(console);
             return true;
         }
 

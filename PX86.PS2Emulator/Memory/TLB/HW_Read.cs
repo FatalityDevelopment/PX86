@@ -58,6 +58,8 @@ namespace PX86.PS2Emulator.Memory
                         return;
 
                     default:
+                        Vif.FlushMirrorAt(loAddr);
+                        Gif.FlushMirrorAt(loAddr);
                         cpu.GPr[regIndex].u64_1 = mem64[loAddr >> 3];
                         cpu.GPr[regIndex].u64_3 = mem64[(loAddr >> 3) + 1];
                         return;

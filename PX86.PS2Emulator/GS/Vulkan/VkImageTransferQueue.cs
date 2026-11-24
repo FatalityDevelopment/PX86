@@ -107,9 +107,19 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             if (!available.Wait(0))
             {
-                Consumer?.WakeGpuWorker();
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                available.Wait();
+                if (Consumer != null && Consumer.IsGpuWorkerThread)
+                {
+                    // The front end on the worker: queues come back from jobs it runs.
+                    while (!available.Wait(0))
+                        if (!Consumer.RunOneGpuJobInline())
+                            System.Threading.Thread.Yield();
+                }
+                else
+                {
+                    Consumer?.WakeGpuWorker();
+                    available.Wait();
+                }
                 RentWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;
             }
             while (true)

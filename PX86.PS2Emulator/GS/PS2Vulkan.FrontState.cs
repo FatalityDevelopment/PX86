@@ -38,15 +38,61 @@ namespace PX86.PS2Emulator.GS
             public PrimitiveStream* Ps;            // primitiveStreamPtr
             public void* PackedKernel;             // PackedKernel (emitted)
             public void* AdKernel;                 // AdKernel (emitted)
+            // The primitive batch pool by index (InitializeVkPrimitiveBatchPool): free-running
+            // rent/return counters, the free stack (top index, -1 empty, and each free batch's
+            // next in BatchFreeRing), every batch's items, and the pending batch's index.
+            public int BatchRent;                  // the renting (GS front) thread only
+            public int BatchReturn;                // the returning (GS worker) thread only
+            public int BatchIndex;                 // vkPendBatch.Index
+            public int BatchFreeTop;
+            public int* BatchFreeRing;
+            public VkPendingPrim** BatchItems;
         }
 
         // Process-lifetime: the GIF's emitted publish may hold it, so it is never freed.
         internal readonly GsFrontState* front = (GsFrontState*)NativeMemory.AllocZeroed((nuint)sizeof(GsFrontState));
 
+        // The rest of what the emitted draw-state apply reads and writes (offsets by pointer
+        // arithmetic: it holds bools). Every field is the one copy behind the PS2Vulkan field
+        // of the old name.
+        internal struct FrontExtraState
+        {
+            public bool ScaleModeDirty;            // vkScaleModeDirty
+            public bool PictureGeometryDirty;      // vkPictureGeometryDirty
+            public bool HasLastTexturedCfg;        // vkHasLastTexturedCfg
+            public bool Reserved;
+            public int SameScaleRebuildRequested;  // vkSameScaleRebuildRequested
+            public int QueuedRenderLines;          // vkQueuedRenderLines
+            public float QueuedRenderScale;        // vkQueuedRenderScale
+            public Vulkan.VkDrawConfig LastTexturedCfg;  // vkLastTexturedCfg
+            public Vulkan.VkDrawConfig Scratch;          // the config the emitted apply builds
+        }
+        internal readonly FrontExtraState* frontExtra = (FrontExtraState*)NativeMemory.AllocZeroed((nuint)sizeof(FrontExtraState));
+        internal static readonly int ExtraScaleDirtyOff, ExtraPictureDirtyOff, ExtraHasLastOff, ExtraSameScaleOff,
+            ExtraQueuedLinesOff, ExtraQueuedScaleOff, ExtraLastCfgOff, ExtraScratchOff;
+        static PS2Vulkan()
+        {
+            FrontExtraState e = default;
+            byte* b = (byte*)&e;
+            ExtraScaleDirtyOff = (int)((byte*)&e.ScaleModeDirty - b);
+            ExtraPictureDirtyOff = (int)((byte*)&e.PictureGeometryDirty - b);
+            ExtraHasLastOff = (int)((byte*)&e.HasLastTexturedCfg - b);
+            ExtraSameScaleOff = (int)((byte*)&e.SameScaleRebuildRequested - b);
+            ExtraQueuedLinesOff = (int)((byte*)&e.QueuedRenderLines - b);
+            ExtraQueuedScaleOff = (int)((byte*)&e.QueuedRenderScale - b);
+            ExtraLastCfgOff = (int)((byte*)&e.LastTexturedCfg - b);
+            ExtraScratchOff = (int)((byte*)&e.Scratch - b);
+        }
+
         // First thing the constructor does: the slots behind fields that had initializers,
         // the fixed addresses the run setup copies, the run block and the kernels.
         private void InitializeFrontState()
         {
+            // The initial values of the fields frontExtra holds.
+            frontExtra->ScaleModeDirty = true;
+            frontExtra->PictureGeometryDirty = true;
+            frontExtra->QueuedRenderLines = -1;
+            frontExtra->QueuedRenderScale = -1f;
             front->RasterizeCurrentFrame = 1;
             front->DebugRenderCurrentFrame = 1;
             front->LastPopulatedFrameBase = uint.MaxValue;

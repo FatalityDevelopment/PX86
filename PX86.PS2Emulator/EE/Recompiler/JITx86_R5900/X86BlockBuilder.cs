@@ -707,7 +707,6 @@ namespace PX86.PS2Emulator.EE
         // which never observes COUNT, and the TLB memory ops, whose only COUNT observers
         // (hardware handlers, faults, invalidation) sit on rare paths that add the exact
         // pending count themselves (Instructions.EE.EmitDeferredMemoryPaths).
-        private static readonly bool NoDelayRetireMerge = Environment.GetEnvironmentVariable("PX86_PS2_NO_DELAYMERGE") == "1"; // DIAG
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static bool IsCountDeferrable(int opIndex) =>
@@ -720,10 +719,9 @@ namespace PX86.PS2Emulator.EE
         // GprCache like the ALU set.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsTrappingAdd(int opIndex) =>
-            !NoTrapBatch && (opIndex == R5900.OpIndexes.ASM_ADD || opIndex == R5900.OpIndexes.ASM_ADDI ||
+            (opIndex == R5900.OpIndexes.ASM_ADD || opIndex == R5900.OpIndexes.ASM_ADDI ||
             opIndex == R5900.OpIndexes.ASM_DADD || opIndex == R5900.OpIndexes.ASM_DADDI ||
             opIndex == R5900.OpIndexes.ASM_SUB || opIndex == R5900.OpIndexes.ASM_DSUB);
-        private static readonly bool NoTrapBatch = Environment.GetEnvironmentVariable("PX86_PS2_NO_TRAPBATCH") == "1"; // DIAG
 
         // Register-only instructions that neither observe COUNT nor fault nor leave the
         // block: the packed MMI set and the COP1 register ops (not the BC1 branches; R5900
@@ -753,8 +751,6 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < cop1.Length; i++)
                 if ((uint)cop1[i] < (uint)table.Length)
                     table[cop1[i]] = true;
-            if (Environment.GetEnvironmentVariable("PX86_PS2_NO_COUNTBATCH") == "1") // DIAG
-                Array.Clear(table);
             return table;
         }
 
@@ -1085,6 +1081,7 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
+            x.EmitColdPaths();
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
             X86BlockEmitter.EmitNativeInvalidationFooter(x, start);
             Instructions.EE.EmitSharedMemoryFooters(x, p);
@@ -1651,7 +1648,6 @@ namespace PX86.PS2Emulator.EE
             _ => false
         };
 
-        internal static readonly bool NoFlagLiveness = Environment.GetEnvironmentVariable("PX86_PS2_NO_FLAGLIVE") == "1"; // DIAG
 
         // Is the flag-writing macro at indices[pos] dead? Four more flag writers follow in
         // emission order, each contiguous with the one before, with nothing in between that
@@ -1663,8 +1659,6 @@ namespace PX86.PS2Emulator.EE
         private static bool Vu0FlagsDeadAhead(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, int pos,
             ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
         {
-            if (NoFlagLiveness)
-                return false;
             int writers = 0;
             for (int j = pos + 1; j < indices.Length; j++)
             {
@@ -2603,6 +2597,7 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
+            x.EmitColdPaths();
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
             X86BlockEmitter.EmitNativeInvalidationFooter(x, indices[0]);
             Instructions.EE.EmitSharedMemoryFooters(x, p);
@@ -3168,7 +3163,7 @@ namespace PX86.PS2Emulator.EE
             // themselves) takes the branch's retirement, emitted just before, into its own:
             // one ADD for the pair.
             int carried = 0;
-            if (p.CompileMode == X86CompileMode.Chain && !NoDelayRetireMerge &&
+            if (p.CompileMode == X86CompileMode.Chain &&
                 x.LastRetireEnd == x.Position && x.LastRetireStart >= 0 && x.LastRetireCycles > 0 &&
                 IsCountDeferrable(delay.Index))
             {

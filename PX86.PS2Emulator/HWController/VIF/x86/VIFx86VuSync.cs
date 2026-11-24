@@ -311,23 +311,9 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(RAX, (long)Vu1.SmartV2RunChainSlot);
             x.Mov64(RAX, RAX, 0);
             x.CallReg(RAX);
-            x.MovReg64Imm64(RAX, (long)(Diagnostics.VuCatchUps + 1)); // DIAG
-            x.MovReg64Imm64(RDX, (long)(Diagnostics.VuCatchUps + 0)); // DIAG
-            x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueueProcessing)), 0); // DIAG
-            x.Cmovne64RegReg(RAX, RDX); // DIAG
-            x.AddMem64Imm8(RAX, 0, 1); // DIAG
-            x.MovReg64Imm64(RAX, (long)(Diagnostics.WalkNative + Diagnostics.WalkCatchUpNative)); // DIAG
-            x.AddMem64Imm8(RAX, 0, 1); // DIAG
             x.MovReg64Imm64(R9, (long)VuSyncContext.Vu1Run);
             x.CmpMem32Imm8(R9, Vr(nameof(Vu1.RuntimeState.Running)), 0);
             int stillRunning = x.JnzRel32Placeholder();
-            x.MovReg64Imm64(RAX, (long)(Diagnostics.VuCatchUpsFinished + 1)); // DIAG
-            x.MovReg64Imm64(RDX, (long)(Diagnostics.VuCatchUpsFinished + 0)); // DIAG
-            x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueueProcessing)), 0); // DIAG
-            x.Cmovne64RegReg(RAX, RDX); // DIAG
-            x.AddMem64Imm8(RAX, 0, 1); // DIAG
-            x.MovReg64Imm64(RAX, (long)(Diagnostics.WalkNative + Diagnostics.WalkCatchUpNativeFinished)); // DIAG
-            x.AddMem64Imm8(RAX, 0, 1); // DIAG
             int finishedHere = x.JmpRel32Placeholder();
             x.PatchRel32(stillRunning, x.Position);
             x.PatchRel32(nothingOwed, x.Position);

@@ -20,43 +20,35 @@ namespace PX86.PS2Emulator.HWController
             {
                 case NCOMMAND:
                     value = CDVD_REGS8[NCOMMAND];
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case SCOMMAND:
                     value = CDVD_REGS8[SCOMMAND];
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case READY:
                     value = ApplyReadyDeviceBits(CDVD_REGS8[READY]);
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case ERROR:
                     value = CDVD_REGS8[ERROR];
                     CDVD_REGS8[ERROR] = 0x00;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case NDATAOUT:
                     value = ToBcd((int)((readActive ? readLsn : pendingLsn) / (60u * 75u)));
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x0D:
                     value = ToBcd((int)((((readActive ? readLsn : pendingLsn) / 75u) % 60u) + 2u));
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x0E:
                     value = ToBcd((int)((readActive ? readLsn : pendingLsn) % 75u));
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case DISC_TYPE:
                     value = ReadDiscTypeRegister();
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x13: // SPEED
@@ -64,43 +56,36 @@ namespace PX86.PS2Emulator.HWController
                         value = 0x00;
                     else
                         value = discType == CDVD_DISC_PS2_DVD ? (byte)0x12 : (byte)0x04;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x15: 
                     value = 0x00;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case SDATAOUT:
                     value = sResult.Count != 0 ? sResult.Dequeue() : CDVD_REGS8[SDATAOUT];
                     CDVD_REGS8[SDATAOUT] = sResult.Count != 0 ? sResult.Peek() : (byte)0x00;
                     CDVD_REGS8[SREADY] = sResult.Count == 0 ? SREADY_READY : SREADY_BUSY;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x39:
                     value = keyXor;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 case 0x3A:
                     value = decSet;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
 
                 default:
                     if (IsKeyRegister(offset, out int keyIndex))
                     {
                         value = key[keyIndex];
-                        if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                         return value;
                     }
 
                     value = CDVD_REGS8[offset];
                     if (value == 0x00 && !IsKnownReadableRegister(offset))
                         value = 0xFF;
-                    if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 0, value); // DIAG
                     return value;
             }
         }
@@ -138,7 +123,6 @@ namespace PX86.PS2Emulator.HWController
             byte lo = Read8(offset);
             byte hi = Read8(offset + 1);
             ushort value = (ushort)(lo | (hi << 8));
-            if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 1, value); // DIAG
             return value;
         }
 
@@ -149,14 +133,12 @@ namespace PX86.PS2Emulator.HWController
             byte b2 = Read8(offset + 2);
             byte b3 = Read8(offset + 3);
             uint value = (uint)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-            if (Diagnostics.DumpCdvdReads) Diagnostics.CdvdRead(this, offset, 2, value); // DIAG
             return value;
         }
 
         public void Write8(uint offset, byte value)
         {
             offset &= 0xFF;
-            if (Diagnostics.DumpCdvdWrites) Diagnostics.CdvdWrite(this, offset, 0, value); // DIAG
             switch (offset)
             {
                 case NDATAIN:
@@ -243,14 +225,12 @@ namespace PX86.PS2Emulator.HWController
 
         public void Write16(uint offset, ushort value)
         {
-            if (Diagnostics.DumpCdvdWrites) Diagnostics.CdvdWrite(this, offset, 1, value); // DIAG
             Write8(offset, (byte)(value & 0xFF));
             Write8(offset + 1, (byte)(value >> 8));
         }
 
         public void Write32(uint offset, uint value)
         {
-            if (Diagnostics.DumpCdvdWrites) Diagnostics.CdvdWrite(this, offset, 2, value); // DIAG
             Write8(offset, (byte)(value & 0xFF));
             Write8(offset + 1, (byte)((value >> 8) & 0xFF));
             Write8(offset + 2, (byte)((value >> 16) & 0xFF));

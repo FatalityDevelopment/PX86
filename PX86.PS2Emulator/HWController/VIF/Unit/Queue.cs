@@ -52,7 +52,6 @@ namespace PX86.PS2Emulator.HWController
                 if (!outerProcessing && dmaRefusedDuringQueue)
                 {
                     dmaRefusedDuringQueue = false;
-                    Diagnostics.Vif1ResumeSource = 6; // DIAG
                     Dmac.ResumeVif(id);
                 }
             }
@@ -175,6 +174,8 @@ namespace PX86.PS2Emulator.HWController
                     }
                     if (bulkWords == 0)
                         bulkWords = DrainDirectWordsNative(maxWords - processedWords);
+                    if (bulkWords == 0 && pendingMpg)
+                        bulkWords = DrainRetainedMpgPayload(maxWords - processedWords);
                     if (bulkWords != 0)
                     {
                         processedWords += bulkWords;
@@ -274,7 +275,6 @@ namespace PX86.PS2Emulator.HWController
                             dmaRefusedDuringQueue = true;
                         else
                         {
-                            Diagnostics.Vif1ResumeSource = 7; // DIAG
                             Dmac.ResumeVif(id);
                         }
                     }
@@ -484,6 +484,8 @@ namespace PX86.PS2Emulator.HWController
                         bulkWords = DrainUnpackPayloadNative(int.MaxValue);
                     if (bulkWords == 0)
                         bulkWords = DrainDirectWordsNative(int.MaxValue);
+                    if (bulkWords == 0 && pendingMpg)
+                        bulkWords = DrainRetainedMpgPayload(int.MaxValue);
                     if (bulkWords != 0)
                     {
                         processedWords += bulkWords;
@@ -566,7 +568,6 @@ namespace PX86.PS2Emulator.HWController
                     if (dmaSourceChainPause)
                     {
                         dmaSourceChainPause = false;
-                        Diagnostics.Vif1ResumeSource = 8; // DIAG
                         Dmac.ResumeVif(id);
                     }
                     else
@@ -583,7 +584,6 @@ namespace PX86.PS2Emulator.HWController
                 if (!outerProcessing && dmaRefusedDuringQueue)
                 {
                     dmaRefusedDuringQueue = false;
-                    Diagnostics.Vif1ResumeSource = 9; // DIAG
                     Dmac.ResumeVif(id);
                 }
             }

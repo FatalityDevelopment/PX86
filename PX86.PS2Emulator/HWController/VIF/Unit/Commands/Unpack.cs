@@ -52,7 +52,6 @@ namespace PX86.PS2Emulator.HWController
                 // matrix is consulted only when UNPACK CMD bit 4 is set; fill mode
                 // changes source advancement but does not implicitly enable masking.
                 bool applyMask = useMask;
-                Diagnostics.VifManagedUnpack[(id << 9) | (int)((cmd & 0x1Fu) << 4) | (int)((mode & 3u) << 2) | (cl == wl ? 0 : isFill ? 1 : 2)]++; // DIAG
 
                 // The overwhelmingly common V4-32 / no-mask / mode-0 / 1:1 cycle case
                 // is already laid out exactly as VU data memory expects it.  Do not

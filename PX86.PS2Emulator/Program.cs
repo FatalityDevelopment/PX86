@@ -65,12 +65,26 @@ namespace PX86.PS2Emulator
         {
             instance = this;
             this.graphics = graphics;
+            Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
+        }
+
+        private void OnConsoleSettingsUpdated(string console)
+        {
+            if (string.Equals(console, ConsoleName, StringComparison.OrdinalIgnoreCase))
+                settingsPending = true;
         }
 
         public string ReadError() => error;
 
         public void Init()
         {
+            // Before anything compiles a VU program (Init builds and caches some): the
+            // emitters read it at compile time, and cached programs are reused.
+            {
+                bool vuFastMath = Enabled(ReadConsoleSettings(), "vu_fast_math");
+                PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
+                PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
+            }
             if (initialized)
                 return;
 
@@ -353,6 +367,10 @@ namespace PX86.PS2Emulator
                 }
             }
             eeRecompiler = Setting(values, "ee_execution", "Recompiler") == "Recompiler";
+            // Opt-in, inexact: read by the smartV2 VU emitters when a program compiles.
+            bool vuFastMath = Enabled(values, "vu_fast_math");
+            PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
+            PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
             iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler";
 
             if (Changed(values, "vu0_execution", "vu0_recompiler", "vu1_execution", "vu1_recompiler",
@@ -603,6 +621,9 @@ namespace PX86.PS2Emulator
                     error = "PS2 hardware or Vulkan renderer was not initialized by Init().";
                 return -2;
             }
+            // Settings may have been saved from the main menu while this backend was
+            // initialized but stopped. Apply them before the next launch/reset.
+            LoadSettings();
             if (!expansionKernelValid)
             {
                 if (error.Length == 0)
@@ -623,7 +644,7 @@ namespace PX86.PS2Emulator
                 CycleClock.Reset();
             }
 
-            // Settings and BIOS resources were loaded by Init() or ApplyLiveSettings().
+            // Settings are refreshed at each launch; BIOS loading remains a cold-path operation.
             if (biosPath.Length == 0)
             {
                 if (error.Length == 0)
@@ -660,8 +681,6 @@ namespace PX86.PS2Emulator
                         renderer.RequestSameScaleRebuild();
                     return;
                 }
-                if (Diagnostics.HandleKey(key, control)) // DIAG
-                    return; // DIAG
                 RouteKey(key, lParam, true);
             },
                 (key, lParam) => RouteKey(key, lParam, false), KeyboardPad.ClearPressed, null);
@@ -882,8 +901,8 @@ namespace PX86.PS2Emulator
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
             ulong throttleRate = 0;
-            Diagnostics.RegisterEmulationThread(ee, iop, vu0, vu1); // DIAG
 
+            Diagnostics.RegisterEmulationThread();
             ee.Setx86Limit(EECycleLimit / 8);
             iop.Setx86Limit(IOPCycleLimit / 8);
             CycleClock.Start();
@@ -1106,7 +1125,7 @@ namespace PX86.PS2Emulator
                     ee.Position = expansionInitialized ? 0x05400008 : 0x05400000;
                     do
                     {
-                        result = ee.RunX86Chain(EECycleLimit);
+                        result = eeRecompiler ? ee.RunX86Chain(EECycleLimit) : ee.RunX(EECycleLimit);
                         if (result < 0)
                         {
                             error = ee.GetExceptionDetails((int)result);
@@ -1119,11 +1138,7 @@ namespace PX86.PS2Emulator
                     ee.GPr[29].s64_1 = returnSp;
                 }
 
-                // Sample the host timestamp once for the cycle-clock domains.
-                // The EE return value is unused: its execution limit is always fixed.
-                CycleClock.ElapsedCycles(CycleProcessor.EE);
-                iopBudget = CycleClock.ElapsedCycles(CycleProcessor.IOP);
-                spu2Cycles = CycleClock.ElapsedCycles(CycleProcessor.SPU2);
+                // The CDVD real-time clock is the one host-time domain the slice advances.
                 cdvdRtcCycles = CycleClock.ElapsedCycles(CycleProcessor.CDVD);
 
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter

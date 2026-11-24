@@ -9,7 +9,11 @@ namespace PX86.PS2Emulator.GS
         // Load-owned backing for an in-flight GPU download; no host pointer is serialized.
         private byte[] savedDownloadBacking;
 
-        internal void WaitForStateBoundary() => vkRenderer?.WaitForGpuJobsIdle();
+        internal void WaitForStateBoundary()
+        {
+            SyncFront();
+            vkRenderer?.WaitForGpuJobsIdle();
+        }
 
         private unsafe byte[] DumpRuntimeState()
         {

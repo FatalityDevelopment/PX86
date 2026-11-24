@@ -35,7 +35,6 @@ namespace PX86.PS2Emulator.HWController
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void NativeVif1ProcessWord(uint word, int slot, int wordsAfter)
         {
-            if (wordsAfter >= 0) Diagnostics.VifParserStop(word, wordsAfter); // DIAG
             instance.vif1.ProcessWord(word, slot);
         }
 
@@ -61,7 +60,6 @@ namespace PX86.PS2Emulator.HWController
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void NativeVif1QueueResume(int source)
         {
-            Diagnostics.Vif1ResumeSource = source; // DIAG
             Dmac.ResumeVif(1);
         }
 

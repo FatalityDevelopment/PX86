@@ -842,15 +842,15 @@ namespace PX86.PS2Emulator.HWController.X86
             fixed (byte* source = code)
                 Buffer.MemoryCopy(source, (void*)memory, code.Length, code.Length);
 
-            lock (installedNames) { installedStarts.Add(memory); installedSizes.Add(code.Length); installedNames.Add(description); } // DIAG
+            lock (installedNames) { installedStarts.Add(memory); installedSizes.Add(code.Length); installedNames.Add(description); }
             return memory;
         }
 
-        // The profiler names a sample inside an installed routine by its description.
-        private static readonly System.Collections.Generic.List<long> installedStarts = new(); // DIAG
-        private static readonly System.Collections.Generic.List<int> installedSizes = new(); // DIAG
-        private static readonly System.Collections.Generic.List<string> installedNames = new(); // DIAG
-        internal static string DescribeInstalled(long address) // DIAG
+        // The sampling profiler names a sample inside an installed routine by its description.
+        private static readonly System.Collections.Generic.List<long> installedStarts = new();
+        private static readonly System.Collections.Generic.List<int> installedSizes = new();
+        private static readonly System.Collections.Generic.List<string> installedNames = new();
+        internal static string? DescribeInstalled(long address)
         {
             lock (installedNames)
                 for (int i = 0; i < installedStarts.Count; i++)

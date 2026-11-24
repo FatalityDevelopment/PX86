@@ -135,6 +135,12 @@ namespace PX86.PS2Emulator.GS
             public ulong BITBLTBUF;
             public ulong TRXPOS;
             public ulong TRXREG;
+            // Held here for the emitted CLUT request (PS2Vulkan's palette register and the
+            // host->local transfer still arriving).
+            public ulong TEXCLUT;
+            public ulong TRXDIR;
+            public uint TRXREMAINING;
+            public uint Reserved2;
         }
 
         internal readonly VertexRegisters* VertexRegs = (VertexRegisters*)NativeMemory.AllocZeroed((nuint)sizeof(VertexRegisters));
@@ -148,7 +154,7 @@ namespace PX86.PS2Emulator.GS
         public ref ulong PRMODE => ref VertexRegs->PRMODE;
         public ref ulong FOGCOL => ref VertexRegs->FOGCOL;
         public ref ulong TEXA => ref VertexRegs->TEXA;
-        public ulong TEXCLUT;
+        public ref ulong TEXCLUT => ref VertexRegs->TEXCLUT;
         public ref ulong DIMX => ref VertexRegs->DIMX;
         public ref ulong DTHE => ref VertexRegs->DTHE;
         public ref ulong COLCLAMP => ref VertexRegs->COLCLAMP;

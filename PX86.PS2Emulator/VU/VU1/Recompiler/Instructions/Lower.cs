@@ -180,6 +180,8 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.And32Imm(RAX, 0x3FF);
                     x.MovMem32(Reg.State, St.XgkickRequestAddress, RAX);
                     x.MovMem32Imm32(Reg.State, St.XgkickRequestPending, 1);
+                    // A new transfer: its extent is walked afresh.
+                    x.MovMem32Imm32(Reg.State, St.XgkickExtentLen, -1);
                     return true;
 
                 case L.ASM_LOWER_XTOP: case L.ASM_LOWER_XITOP:
@@ -924,14 +926,6 @@ namespace PX86.PS2Emulator.VU.VU1
             {
                 if (_smartSkipViBackup)
                     return;
-                if (_smartV2BackupDirect)
-                {
-                    // smartV2: only the branch right after reads it, and its window is
-                    // known when compiling -- save the old value, nothing else.
-                    ReadVI(x, RAX, reg);
-                    x.MovMem32(Reg.State, St.VIOldValue, RAX);
-                    return;
-                }
                 // RCX = now. Still live (now < expire) for this same register: keep the
                 // value it already holds. Otherwise back up the current value. Either way
                 // the window restarts: expire = now + 2.
@@ -1069,14 +1063,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 // up: nothing can be in the backup for it.
                 if (_smartBranchBackupReg != -2 && _smartBranchBackupReg != reg)
                     return;
-                // smartV2: the window is known when compiling (see EmitBackupVI): the
-                // saved old value, or the register itself, outright.
-                if (_smartV2BranchDirect != 0 && _smartBranchBackupReg == reg)
-                {
-                    if (_smartV2BranchDirect == 1)
-                        x.Mov32(dst, Reg.State, St.VIOldValue);
-                    return;
-                }
                 // Live while now < SmartViExpire. R11/RDX only: the first operand of a
                 // two-register branch is already sitting in RAX.
                 x.Mov64(R11, Reg.State, St.SmartEventLimit);

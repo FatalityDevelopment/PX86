@@ -288,6 +288,7 @@ namespace PX86.PS2Emulator.HWController
         //
         //  Leaves 0 in EAX, so a write routine can fall straight into it and return.
         // ==================================================================================
+
         private static void EmitCommit(X64Emitter x, VifRuntimeState* state, int id, int maxFqc,
             uint hwRegsUnitBase, bool entryLoadsState)
         {
@@ -302,30 +303,52 @@ namespace PX86.PS2Emulator.HWController
             x.CmpMem32Imm8(R11, St.LastCommitValid, 0);
             toRewrite.Add(x.JeRel32Placeholder());
 
+            // The cache holds what RAM.HW_REGS holds: each register that moved is mirrored
+            // and cached on its own; the others are left as they are.
+            x.MovReg64Imm64(R10, (long)(NativeHwRegsBase + hwRegsUnitBase));
             x.Cmp32(RAX, R11, St.LastCommitStat);
-            toRewrite.Add(x.JnzRel32Placeholder());
-
-            EmitCompare(x, toRewrite, St.Err, St.LastCommitErr);
-            EmitCompare(x, toRewrite, St.Mark, St.LastCommitMark);
-            EmitCompare(x, toRewrite, St.Cycle, St.LastCommitCycle);
-            EmitCompare(x, toRewrite, St.Mode, St.LastCommitMode);
-            EmitCompare(x, toRewrite, St.Num, St.LastCommitNum);
-            EmitCompare(x, toRewrite, St.Mask, St.LastCommitMask);
-            EmitCompare(x, toRewrite, St.Code, St.LastCommitCode);
-            EmitCompare(x, toRewrite, St.Itops, St.LastCommitItops);
-            EmitCompare(x, toRewrite, St.Itop, St.LastCommitItop);
+            int statSame = x.JeRel32Placeholder();
+            x.MovMem32(R10, REG_STAT, RAX);
+            x.MovMem32(R11, St.LastCommitStat, RAX);
+            x.PatchRel32(statSame, x.Position);
+            void Field(int live, int cache, int reg)
+            {
+                x.Mov32(R8, R11, live);
+                x.Cmp32(R8, R11, cache);
+                int same = x.JeRel32Placeholder();
+                x.MovMem32(R10, reg, R8);
+                x.MovMem32(R11, cache, R8);
+                x.PatchRel32(same, x.Position);
+            }
+            Field(St.Err, St.LastCommitErr, REG_ERR);
+            Field(St.Mark, St.LastCommitMark, REG_MARK);
+            Field(St.Cycle, St.LastCommitCycle, REG_CYCLE);
+            Field(St.Mode, St.LastCommitMode, REG_MODE);
+            Field(St.Num, St.LastCommitNum, REG_NUM);
+            Field(St.Mask, St.LastCommitMask, REG_MASK);
+            Field(St.Code, St.LastCommitCode, REG_CODE);
+            Field(St.Itops, St.LastCommitItops, REG_ITOPS);
+            Field(St.Itop, St.LastCommitItop, REG_ITOP);
             if (id == 1)
             {
-                EmitCompare(x, toRewrite, St.BaseReg, St.LastCommitBaseReg);
-                EmitCompare(x, toRewrite, St.Ofst, St.LastCommitOfst);
-                EmitCompare(x, toRewrite, St.Tops, St.LastCommitTops);
-                EmitCompare(x, toRewrite, St.Top, St.LastCommitTop);
+                Field(St.BaseReg, St.LastCommitBaseReg, REG_BASE);
+                Field(St.Ofst, St.LastCommitOfst, REG_OFST);
+                Field(St.Tops, St.LastCommitTops, REG_TOPS);
+                Field(St.Top, St.LastCommitTop, REG_TOP);
             }
-
-            EmitCompareVector(x, toRewrite, St.Row, St.LastCommitRow);
-            EmitCompareVector(x, toRewrite, St.Col, St.LastCommitCol);
-
-            // Nothing moved: RAM.HW_REGS already holds these exact values.
+            foreach ((int live, int cache, int reg) in new[] { (St.Row, St.LastCommitRow, REG_R0), (St.Col, St.LastCommitCol, REG_C0) })
+            {
+                x.MovdquLoad(0, R11, live);
+                x.MovdquLoad(1, R11, cache);
+                x.Pcmpeqd(1, 0);
+                x.Movmskps(R8, 1);
+                x.Cmp32Imm(R8, 0xF);
+                int same = x.JeRel32Placeholder();
+                for (int i = 0; i < 4; i++)
+                    EmitMirror(x, live + (i << 2), reg + (i << 4));
+                x.MovdquStore(R11, cache, 0);
+                x.PatchRel32(same, x.Position);
+            }
             x.Xor32RegReg(RAX, RAX);
             x.Ret();
 

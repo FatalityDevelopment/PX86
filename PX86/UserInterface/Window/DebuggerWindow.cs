@@ -169,6 +169,20 @@ namespace PX86
         private int AlignedStep => viewMode switch { 2 => 2, 3 => 4, 4 => 8, _ => 1 };
         private bool AlignedBigEndian => GameConsole.ActiveType == Consoles.N64 && memoryRegion < 3;
 
+        // The PS2 and GBA adapters supply the instruction's bytes in increasing address order.
+        // Assembly displays the decoded instruction value, not the raw byte sequence.
+        private static bool AssemblyNumericValue(int count) =>
+            (GameConsole.ActiveType == Consoles.PS2 && count == 4) ||
+            (GameConsole.ActiveType == Consoles.GBA && (count == 2 || count == 4));
+
+        private static string FormatAssemblyValue(byte[] bytes, int offset, int count)
+        {
+            if (!AssemblyNumericValue(count)) return Convert.ToHexString(bytes, offset, count);
+            uint value = bytes[offset] | (uint)bytes[offset + 1] << 8;
+            if (count == 4) value |= (uint)bytes[offset + 2] << 16 | (uint)bytes[offset + 3] << 24;
+            return value.ToString(count == 4 ? "X8" : "X4");
+        }
+
         private string FormatAlignedValue(byte[] bytes, int offset, int count)
         {
             if (AlignedBigEndian || count == 1) return Convert.ToHexString(bytes, offset, count);
@@ -273,7 +287,7 @@ namespace PX86
                         {
                             string decoded = debugger.Disassemble(region.Processor, data, position, out int width);
                             n = Math.Clamp(width, 1, Math.Min(8, data.Length - position));
-                            string raw = Convert.ToHexString(data, position, n);
+                            string raw = FormatAssemblyValue(data, position, n);
                             value = address.ToString("X8") + "  " + raw.PadRight(18) + " " + decoded;
                             uint next = memoryOffset + (uint)(position - prefix + n);
                             if (next > instructionOffsets[^1]) instructionOffsets.Add(next);
@@ -813,7 +827,7 @@ namespace PX86
                     address = (processorAssemblyAddress & ~0xFFFFUL) | (address & 0xFFFFUL);
                 string decoded = debugger.Disassemble(processor, data, pos, out int width);
                 int step = Math.Clamp(width, 1, Math.Min(8, data.Length - pos));
-                string raw = Convert.ToHexString(data, pos, step);
+                string raw = FormatAssemblyValue(data, pos, step);
                 nextAddresses.Add(address);
                 nextLines.Add(((uint)address).ToString("X8") + "  " + raw.PadRight(8) + " " + decoded);
                 pos += step;
@@ -1532,8 +1546,9 @@ namespace PX86
                 byte[] bytes = new byte[editLength];
                 if (Convert.FromHexString(hex.AsSpan(), bytes, out int charsConsumed, out int written) != OperationStatus.Done || charsConsumed != hex.Length || written != bytes.Length)
                 { status = "Invalid hexadecimal value."; InvalidateRect(hwnd, IntPtr.Zero, false); return; }
-                // The aligned editor displays numeric values, not the backing byte sequence.
-                if (viewMode >= 2 && !AlignedBigEndian) Array.Reverse(bytes);
+                // Reconstruct the backing byte sequence from the numeric value shown in the editor.
+                if ((viewMode == 0 && AssemblyNumericValue(editLength)) ||
+                    (viewMode >= 2 && !AlignedBigEndian)) Array.Reverse(bytes);
                 if (debugger == null || !debugger.WriteMemory(memoryRegion, editOffset, bytes))
                 { status = "Memory write failed at " + editOffset.ToString("X8") + " in " + regions[memoryRegion].Name + "."; InvalidateRect(hwnd, IntPtr.Zero, false); return; }
             }
@@ -1590,7 +1605,7 @@ namespace PX86
                 byte[] value = debugger.ReadMemory(memoryRegion, offset, len);
                 if (value.Length != len) return;
                 editKind = 2; editOffset = offset; editLength = len; editLine = row;
-                editText = viewMode >= 2 ? FormatAlignedValue(value, 0, len) : Convert.ToHexString(value);
+                editText = viewMode >= 2 ? FormatAlignedValue(value, 0, len) : viewMode == 0 ? FormatAssemblyValue(value, 0, len) : Convert.ToHexString(value);
                 editX = MemoryTextX + start * monoWidth; editY = RowTop(row);
                 editWidth = Math.Max(78, (len * 2 + 2) * monoWidth);
                 editHitLeft = viewMode == 1 ? editX - 2 : MemoryTextX + 10 * monoWidth;

@@ -200,6 +200,24 @@ namespace PX86.PS2Emulator.EE
         public readonly DeferredMemoryPath[] DeferredMemoryPaths = new DeferredMemoryPath[8192];
         public int DeferredMemoryPathCount;
 
+        // Rarely-taken code moved out of the block's straight line: each is entered through
+        // the rel32 jump at Jump and emitted after the block body by EmitColdPaths, so the
+        // instructions that do run sit densely in the instruction cache. The body jumps back
+        // on its own (it knows its resume points by then).
+        private readonly System.Collections.Generic.List<(int Jump, Action<X64Emitter> Body)> _coldPaths = new System.Collections.Generic.List<(int, Action<X64Emitter>)>();
+
+        public void AddColdPath(int jump, Action<X64Emitter> body) => _coldPaths.Add((jump, body));
+
+        public void EmitColdPaths()
+        {
+            for (int i = 0; i < _coldPaths.Count; i++)
+            {
+                PatchRel32(_coldPaths[i].Jump, Position);
+                _coldPaths[i].Body(this);
+            }
+            _coldPaths.Clear();
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void AddDeferredMemoryPath(in DeferredMemoryPath path)
         {
@@ -272,6 +290,7 @@ namespace PX86.PS2Emulator.EE
             SlowCop1LoadCallPatches.Clear();
             SlowCop1StoreCallPatches.Clear();
             DeferredMemoryPathCount = 0;
+            _coldPaths.Clear();
             MemoryExceptionJumpPatches.Clear();
             ReturnEpilogueJumpPatches.Clear();
             ChainLink1ReturnPatches.Clear();
@@ -1498,6 +1517,7 @@ namespace PX86.PS2Emulator.EE
         public void Cmovl32RegReg(X64Reg dst, X64Reg src) => Cmovcc32RegReg(0x4C, dst, src);
         public void Cmovb32RegReg(X64Reg dst, X64Reg src) => Cmovcc32RegReg(0x42, dst, src);
         public void Cmovae32RegReg(X64Reg dst, X64Reg src) => Cmovcc32RegReg(0x43, dst, src);
+        public void Cmova32RegReg(X64Reg dst, X64Reg src) => Cmovcc32RegReg(0x47, dst, src);
         public void Cmovg64RegReg(X64Reg dst, X64Reg src) => Cmovcc64RegReg(0x4F, dst, src);
         public void Cmovl64RegReg(X64Reg dst, X64Reg src) => Cmovcc64RegReg(0x4C, dst, src);
         public void Cmove64RegReg(X64Reg dst, X64Reg src) => Cmovcc64RegReg(0x44, dst, src);
@@ -2097,6 +2117,79 @@ namespace PX86.PS2Emulator.EE
             ModRmDisp32((byte)(xmm & 7), baseReg, disp);
         }
 
+        // ---- VEX (AVX) 128-bit three-operand forms: dst = src1 OP src2 ----
+        // map 1 = 0F, 2 = 0F38, 3 = 0F3A; pp 0 = none, 1 = 66, 2 = F3, 3 = F2. A VEX.128 op
+        // zeroes the upper YMM half, so it mixes with legacy SSE at no transition cost.
+        // Used only when the CPU and OS support AVX (UseAvx); the SSE forms stay the fallback.
+        internal static readonly bool UseAvx = System.Runtime.Intrinsics.X86.Avx.IsSupported;
+
+        private void VexPrefix(int map, int pp, byte reg, byte vvvv, bool rmHigh)
+        {
+            bool r = (reg & 8) != 0;
+            if (map == 1 && !rmHigh)
+            {
+                U8(0xC5);
+                U8((byte)((r ? 0 : 0x80) | ((~vvvv & 15) << 3) | pp));
+            }
+            else
+            {
+                U8(0xC4);
+                U8((byte)((r ? 0 : 0x80) | 0x40 | (rmHigh ? 0 : 0x20) | map));
+                U8((byte)(((~vvvv & 15) << 3) | pp));
+            }
+        }
+
+        private void VexRRR(int map, int pp, byte op, byte dst, byte src1, byte src2)
+        {
+            VexPrefix(map, pp, dst, src1, (src2 & 8) != 0);
+            U8(op);
+            U8((byte)(0xC0 | ((dst & 7) << 3) | (src2 & 7)));
+        }
+
+        private void VexRRM(int map, int pp, byte op, byte dst, byte src1, X64Reg baseReg, int disp)
+        {
+            VexPrefix(map, pp, dst, src1, High(baseReg));
+            U8(op);
+            ModRmDisp32((byte)(dst & 7), baseReg, disp);
+        }
+
+        public void Vpand(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xDB, dst, src1, src2);
+        public void VpandMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0xDB, dst, src1, b, disp);
+        public void Vpandn(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xDF, dst, src1, src2);
+        public void Vpsubd(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xFA, dst, src1, src2);
+        public void VpadddMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0xFE, dst, src1, b, disp);
+        public void Vpmaxsd(byte dst, byte src1, byte src2) => VexRRR(2, 1, 0x3D, dst, src1, src2);
+        public void VpmaxsdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(2, 1, 0x3D, dst, src1, b, disp);
+        public void VpcmpgtdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0x66, dst, src1, b, disp);
+        public void Vcvttps2dq(byte dst, byte src) => VexRRR(1, 2, 0x5B, dst, 0, src);
+
+        // The FMAC adder alignment (see VU1_JITx86.AlignAddends) in VEX forms: no register
+        // copies, one compare per addend instead of a constant load and a compare. Per
+        // lane d = max(e_other - e_self, 0); the addend keeps ~(d > 23 << 23) & cvttps2dq(-2^d)
+        // -- bit for bit the SSE sequence's (d >= 24 << 23) zeroing and keep mask, as d is
+        // a multiple of 1 << 23. Constants at constBase: +eOff 0x7F800000, +negOff -1.0f,
+        // +zeroOff 0, +c23Off 23 << 23 (each four lanes).
+        public void AlignAddendsAvx(byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
+            int eOff, int negOff, int zeroOff, int c23Off)
+        {
+            VpandMem(t1, a, constBase, eOff);
+            VpandMem(t2, b, constBase, eOff);
+            Vpsubd(t3, t1, t2);                       // b's shift: e_a - e_b
+            Vpsubd(t2, t2, t1);                       // a's shift: e_b - e_a
+            VpmaxsdMem(t2, t2, constBase, zeroOff);
+            VpmaxsdMem(t3, t3, constBase, zeroOff);
+            VpcmpgtdMem(t1, t2, constBase, c23Off);
+            VpadddMem(t2, t2, constBase, negOff);
+            Vcvttps2dq(t2, t2);
+            Vpandn(t2, t1, t2);
+            Vpand(a, a, t2);
+            VpcmpgtdMem(t1, t3, constBase, c23Off);
+            VpadddMem(t3, t3, constBase, negOff);
+            Vcvttps2dq(t3, t3);
+            Vpandn(t3, t1, t3);
+            Vpand(b, b, t3);
+        }
+
         // PREFETCHW [base + disp]: the line into this core's cache for writing. A hint: no
         // architectural effect and no fault. Windows 10/11 x64 requires it of the CPU.
         public void PrefetchW(X64Reg baseReg, int disp)
@@ -2108,6 +2201,7 @@ namespace PX86.PS2Emulator.EE
 
         // PSHUFB xmm, [base + disp] (SSSE3).
         public void PshufbMem(byte xmm, X64Reg baseReg, int disp) => XmmMem38Op(0x00, xmm, baseReg, disp);
+        public void Pshufb(byte dstXmm, byte srcXmm) => XmmReg38Op(0x00, dstXmm, srcXmm);
 
         // 66 [REX] 0F 38 op /r with a memory operand (SSE4.1 integer forms).
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2147,6 +2241,10 @@ namespace PX86.PS2Emulator.EE
         public void PtestMem(byte xmm, X64Reg baseReg, int disp) => XmmMem38Op(0x17, xmm, baseReg, disp);
         public void Pminud(byte dstXmm, byte srcXmm) => XmmReg38Op(0x3B, dstXmm, srcXmm);
         public void Pabsd(byte dstXmm, byte srcXmm) => XmmReg38Op(0x1E, dstXmm, srcXmm);
+        public void Pmovzxbd(byte dstXmm, byte srcXmm) => XmmReg38Op(0x31, dstXmm, srcXmm);
+        public void Pmovsxbd(byte dstXmm, byte srcXmm) => XmmReg38Op(0x21, dstXmm, srcXmm);
+        public void Pmovsxwd(byte dstXmm, byte srcXmm) => XmmReg38Op(0x23, dstXmm, srcXmm);
+        public void Pmovzxwd(byte dstXmm, byte srcXmm) => XmmReg38Op(0x33, dstXmm, srcXmm);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private void XmmRegOp(byte prefix, byte opcode, byte dstXmm, byte srcXmm)
@@ -2223,6 +2321,22 @@ namespace PX86.PS2Emulator.EE
             if ((dstXmm & 8) != 0) rex |= 0x04;
             if (High(src)) rex |= 0x01;
             if (rex != 0x40) U8(rex);
+            U8(0x0F);
+            U8(0x3A);
+            U8(0x22);
+            U8((byte)(0xC0 | ((dstXmm & 7) << 3) | Low3(src)));
+            U8(lane);
+        }
+
+        // pinsrq xmm, r64, lane (SSE4.1).
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Pinsrq(byte dstXmm, X64Reg src, byte lane)
+        {
+            U8(0x66);
+            byte rex = 0x48;
+            if ((dstXmm & 8) != 0) rex |= 0x04;
+            if (High(src)) rex |= 0x01;
+            U8(rex);
             U8(0x0F);
             U8(0x3A);
             U8(0x22);
@@ -2653,6 +2767,13 @@ namespace PX86.PS2Emulator.EE
 
         // [base + index + disp] forms: the address add folded into the access.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Mov64BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            RexBaseIndex(true, dst, index, baseReg, false);
+            U8(0x8B);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp);
+        }
+
         public void Mov32BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
         {
             RexBaseIndex(false, dst, index, baseReg, false);

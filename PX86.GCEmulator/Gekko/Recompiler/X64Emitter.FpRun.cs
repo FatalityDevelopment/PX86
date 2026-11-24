@@ -1,0 +1,419 @@
+using System;
+using System.Collections.Generic;
+
+namespace PX86.GCEmulator.Gekko
+{
+    // FP runs. Guest FP arithmetic needs the FPSCR rounding mode (RN, NI) in
+    // MXCSR and the MXCSR exception flags it raises. FPSCR's exception bits are
+    // sticky and FX records any 0->1 transition of them, so OR-ing the flags of
+    // N operations and merging once gives exactly the FPSCR that merging after
+    // each operation gives. FPRF is a function of the last FPRF-setting result
+    // only. A run therefore loads the guest MXCSR once, executes its operations
+    // with no MXCSR access, and at its end merges the accumulated flags and
+    // classifies the last result.
+    //
+    // Run invariants:
+    //  * A run lives inside one straight-line CFG section. Every section end
+    //    closes it explicitly (EndFpRun). Any other exit to the chain link
+    //    (faults, code-write exits, hardware boundaries) is closed by the link,
+    //    which tests RuntimeState.FpRun.
+    //  * Every call from emitted code into managed code goes through CallHost,
+    //    which runs the callee with the host MXCSR and restores the run's MXCSR
+    //    (mode and accumulated flags) afterwards.
+    //  * Code inside a run never raises MXCSR flags that the per-op design did
+    //    not merge: converting loads divert NaN/infinity/zero-exponent values to
+    //    a host-mode conversion, and the operations that read or write FPSCR, or
+    //    convert with host rounding (FCMP, FCTIW, PSQ_ST, MFFS/MTFS*), end the run
+    //    first.
+    public sealed unsafe partial class X64Emitter
+    {
+        private static int StateOffset(Func<nint, nint> field)
+        {
+            Gekko.RuntimeState s = default;
+            nint root = (nint)(&s);
+            return (int)(field(root) - root);
+        }
+        internal static readonly int HostMxcsrOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->HostMxcsr));
+        internal static readonly int GuestMxcsrOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->GuestMxcsr));
+        internal static readonly int MxcsrScratchOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->MxcsrScratch));
+        internal static readonly int MxcsrSavedOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->MxcsrSaved));
+        internal static readonly int FpRunOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FpRun));
+        internal static readonly int FprfPendingOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FprfPending));
+        internal static readonly int InstructionVersionOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->InstructionVersion));
+        internal static readonly int FprfValueOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FprfValue));
+
+        // MXCSR flags (IE=1, DE=2, ZE=4, OE=8, UE=16, PE=32) -> FPSCR bits, the
+        // same mapping as the per-operation merge always used. Pinned for the
+        // process lifetime; built once.
+        private static readonly uint[] mxcsrFlagMap = BuildFlagMap();
+        private static uint[] BuildFlagMap()
+        {
+            uint[] map = GC.AllocateArray<uint>(64, pinned: true);
+            int[] bits = { 1, 4, 8, 16, 32 };
+            uint[] masks = { 0x00800000u, 0x04000000u, 0x10000000u, 0x08000000u, 0x02000000u };
+            for (int f = 0; f < 64; f++)
+                for (int i = 0; i < bits.Length; i++)
+                    if ((f & bits[i]) != 0) map[f] |= masks[i];
+            return map;
+        }
+        private static nint FlagMapPointer
+        {
+            get { fixed (uint* p = mxcsrFlagMap) return (nint)p; }
+        }
+
+        // Out-of-line code emitted after every CFG section (cold path bodies
+        // that belong to one instruction). Edge = rel32 patched to the body.
+        private readonly List<(int[] Edges, Action Body)> deferredStubs = new();
+        // Fixed metadata for ordinary memory exits. Emission needs no closure,
+        // delegate, edge array or per-access collection for these common sites.
+        private readonly List<(int First, int Second, int Third, ulong Meta, int Resume, int Handler)> deferredMemory = new();
+        private void DeferStub(int edge, Action body) => deferredStubs.Add((new[] { edge }, body));
+        private void DeferStub(List<int> edges, Action body) => deferredStubs.Add((edges.ToArray(), body));
+        public void FinishDeferredStubs()
+        {
+            // A body may defer further stubs; process until none remain.
+            for (int i = 0; i < deferredStubs.Count; i++)
+            {
+                foreach (int edge in deferredStubs[i].Edges) Patch(edge, length);
+                deferredStubs[i].Body();
+            }
+            deferredStubs.Clear();
+            foreach (var stub in deferredMemory)
+            {
+                if (stub.First >= 0) Patch(stub.First, length);
+                if (stub.Second >= 0) Patch(stub.Second, length);
+                if (stub.Third >= 0) Patch(stub.Third, length);
+                EmitSlowStub(stub.Meta, stub.Resume, stub.Handler);
+            }
+            deferredMemory.Clear();
+        }
+
+        private void PruneColdEdges(int start)
+        {
+            foreach (List<int> list in new[] { readColdEdges, writeColdEdges, codeInvalidateEdges,
+                reservationColdEdges, reservationIndexedReadEdges, reservationIndexedWriteEdges, fpStatusColdEdges, fpClassColdEdges, storeSingleColdEdges,
+                loadSingleColdEdges, fpMergeColdEdges })
+                list.RemoveAll(edge => edge >= start);
+            fpTrapStubs.RemoveAll(stub => stub.Edge >= start);
+            deferredStubs.RemoveAll(stub => stub.Edges[0] >= start);
+            deferredMemory.RemoveAll(stub => stub.First >= start || stub.Second >= start || stub.Third >= start);
+            handlerJumps.RemoveAll(jump => jump.At >= start);
+            slowRecords.RemoveAll(record => record.DispAt >= start);
+            linkSites.RemoveAll(at => at >= start);
+        }
+
+        // Runtime close of the current run for an out-of-line path that must
+        // execute with host MXCSR semantics, and its reopening afterwards. The
+        // compile-time run state is unchanged across the pair.
+        private void EmitRunSuspend()
+        {
+            if (!fpRunActive) return;
+            StmxcsrRbx(MxcsrScratchOffset);
+            LdmxcsrRbx(HostMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(0);
+            Bytes(0xf6, 0x83); Dword(MxcsrScratchOffset); Byte(0x3f);
+            int noFlags = Near(0x84);
+            EmitMergeScratchFlags();
+            Patch(noFlags, length);
+            if (fpRunFprf)
+            {
+                Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
+                Bytes(0x4c, 0x8b, 0x93); Dword(FprfValueOffset);
+                EmitFpClassifyBitsFull();
+            }
+        }
+        private void EmitRunResume()
+        {
+            if (!fpRunActive) return;
+            LdmxcsrRbx(GuestMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(1);
+            // Re-classifying an already merged FPRF value is idempotent, so a
+            // later exit may classify the same stash again.
+            if (fpRunFprf) { Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(1); }
+        }
+
+        // test dword [rcx+offset],mask; j<cc> -> out-of-line switch of the
+        // compiled assumption (flush + recompile), resuming at this op.
+        private void EmitCompileModeGuard(byte modrm, int offset, int mask, byte cc, int mode, uint pc, int retiredBefore)
+        {
+            Bytes(0xf7, modrm); Dword(offset); Dword(mask);
+            int edge = Near(cc);
+            ulong meta = ((ulong)pc << 32) | ((ulong)(uint)retiredBefore << 23) | (byte)mode;
+            DeferStub(edge, () =>
+            {
+                Bytes(0x49, 0xbb); Qword(unchecked((long)meta));
+                JumpToHandler(HandlerModeSwitch);
+            });
+        }
+
+        // HID2.PSE for scalar single results: one guard per section against
+        // the compiled assumption, then an unconditional (or no) ps1 store.
+        private bool pseSectionChecked;
+        private void EmitPseGuard(uint pc, int retiredBefore)
+        {
+            if (pseSectionChecked) return;
+            pseSectionChecked = true;
+            if (JITx86_Gekko.PseAssumed && pairedSectionEnabled) return;
+            EmitCompileModeGuard(0x81, (160 + 920) * 4, 0x20000000,
+                JITx86_Gekko.PseAssumed ? (byte)0x84 : (byte)0x85, JITx86_Gekko.ModePse, pc, retiredBefore);
+        }
+
+        // MSR.FE0/FE1 guarded clear in this CFG section (MSR is constant in it).
+        private bool feGuarded;
+        private void EmitFeGuard(uint pc, int retiredBefore)
+        {
+            if (feGuarded) return;
+            feGuarded = true;
+            EmitCompileModeGuard(0x81, 1201 * 4, 0x900, 0x85, JITx86_Gekko.ModeFpTraps, pc, retiredBefore);
+        }
+        private bool fpRunActive;
+        private bool fpRunFprf;
+
+        private void StmxcsrRbx(int offset) { Bytes(0x0f, 0xae, 0x9b); Dword(offset); }
+        private void LdmxcsrRbx(int offset) { Bytes(0x0f, 0xae, 0x93); Dword(offset); }
+
+        // Calls a managed/native helper with the host MXCSR and restores the
+        // caller's MXCSR (guest mode plus the run's accumulated flags) after.
+        // Valid inside and outside runs. EAX (the result) is preserved.
+        private void CallHost(long function)
+        {
+            StmxcsrRbx(MxcsrSavedOffset);
+            LdmxcsrRbx(HostMxcsrOffset);
+            Bytes(0x48, 0xb8); Qword(function);
+            Bytes(0xff, 0xd0);
+            LdmxcsrRbx(MxcsrSavedOffset);
+        }
+
+        private void BeginFpRun(uint pc, int retiredBefore)
+        {
+            if (fpRunActive) return;
+            // MSR cannot change inside a CFG section. Without FP exception
+            // enables no per-operation trap check is compiled; an enabled MSR
+            // switches the compiler to per-operation checks (code cache flush)
+            // and re-executes this operation.
+            if (!JITx86_Gekko.FpTrapChecks) EmitFeGuard(pc, retiredBefore);
+            LdmxcsrRbx(GuestMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(1);
+            fpRunActive = true;
+            fpRunFprf = false;
+        }
+
+        // Records an FPRF-setting result held in XMM(xmm).
+        private void StashFprf(int xmm)
+        {
+            if (!fpRunFprf)
+            {
+                Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(1);
+                fpRunFprf = true;
+            }
+            Bytes(0x66, 0x0f, 0xd6, (byte)(0x83 | (xmm << 3))); Dword(FprfValueOffset); // movq [rbx+FprfValue],xmm
+        }
+
+        // Closes the run: host MXCSR, flags merged into FPSCR, FPRF classified.
+        public void EndFpRun()
+        {
+            if (!fpRunActive) return;
+            StmxcsrRbx(MxcsrScratchOffset);
+            LdmxcsrRbx(HostMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(0);
+            Bytes(0xf6, 0x83); Dword(MxcsrScratchOffset); Byte(0x3f); // test byte [scratch],0x3f
+            int noFlags = Near(0x84);
+            Bytes(0x4c, 0x8d, 0x15); int resume = length; Dword(0); // lea r10,[rip+resume]
+            JumpToHandler(HandlerFpMerge);
+            Patch(resume, length);
+            Patch(noFlags, length);
+            if (fpRunFprf)
+            {
+                Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
+                Bytes(0x4c, 0x8b, 0x93); Dword(FprfValueOffset); // mov r10,[rbx+FprfValue]
+                EmitFpClassifyBits();
+            }
+            fpRunActive = false;
+            fpRunFprf = false;
+        }
+
+        // Shared per block: merge [rbx+MxcsrScratch] flags into FPSCR, return
+        // through R10. RCX is the register bank.
+        private readonly List<int> fpMergeColdEdges = new();
+        public void FinishColdFpMergeCode() { }
+        private void EmitFpMergeHandler()
+        {
+            Bytes(0x4c, 0x89, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
+            EmitMergeScratchFlags();
+            Bytes(0x4c, 0x8b, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
+            Bytes(0x41, 0xff, 0xe2); // jmp r10
+        }
+
+        // EDX/R9/R10/R11/EAX clobbered. Flags come from [rbx+MxcsrScratch].
+        private void EmitMergeScratchFlags()
+        {
+            Bytes(0x8b, 0x93); Dword(MxcsrScratchOffset);  // mov edx,[scratch]
+            Bytes(0x83, 0xe2, 0x3f);                       // and edx,0x3f
+            Bytes(0x49, 0xbb); Qword((long)FlagMapPointer); // mov r11,flagMap
+            Bytes(0x45, 0x8b, 0x0c, 0x93);                 // mov r9d,[r11+rdx*4]
+            LoadEax(1202);
+            Bytes(0x41, 0x89, 0xc2);                       // mov r10d,eax
+            Bytes(0x41, 0xf7, 0xd2);                       // not r10d
+            Bytes(0x45, 0x21, 0xca);                       // and r10d,r9d
+            Bytes(0x45, 0x85, 0xd2);
+            int noNew = Near(0x84);
+            Imm(0x0d, unchecked((int)0x80000000));         // FX
+            Patch(noNew, length);
+            Bytes(0x44, 0x09, 0xc8);                       // or eax,r9d
+            EmitUpdateFpscrSummary();
+            StoreEax(1202);
+        }
+
+        // FPRF of the double in R10; same classes as the per-op classifier.
+        // Normal values inline, exceptional classes in the shared cold section.
+        // FPRF of the double in R10 merged into FPSCR. Normal values (biased
+        // exponent 1..0x7fe) inline: class 4/8 by sign. Zero, subnormal,
+        // infinity and NaN take the block's shared classifier out of line.
+        private void EmitFpClassifyBits()
+        {
+            Bytes(0x4d, 0x89, 0xd0);                       // mov r8,r10
+            Bytes(0x49, 0xc1, 0xe8, 52);                   // shr r8,52
+            Bytes(0x41, 0x81, 0xe0); Dword(0x7ff);         // and r8d,0x7ff: exponent
+            Bytes(0x41, 0xff, 0xc8);                       // dec r8d
+            Bytes(0x41, 0x81, 0xf8); Dword(0x7fd);         // cmp r8d,0x7fd
+            int exceptional = Near(0x87);                  // ja: 0 or 0x7ff
+            Bytes(0x49, 0xc1, 0xea, 63);                   // shr r10,63: sign
+            Bytes(0x42, 0x8d, 0x14, 0x95); Dword(4);       // lea edx,[r10*4+4]
+            int merge = length;
+            Bytes(0xc1, 0xe2, 12);                         // FPRF field offset
+            Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(unchecked((int)~0x0001F000u));
+            Bytes(0x09, 0x91); Dword(1202 * 4);            // or [FPSCR],edx
+            DeferStub(exceptional, () =>
+            {
+                Bytes(0x4c, 0x8d, 0x0d); int resume = length; Dword(0); Patch(resume, merge); // r9 = merge
+                JumpToHandler(HandlerFpClass);
+            });
+        }
+
+        // Branch-free full classifier for the chain link (no block cold list).
+        // R10 = double bits; result merged into FPSCR at [r12].
+        internal void EmitFpClassifyBitsFull()
+        {
+            Bytes(0x4d, 0x89, 0xd3);              // mov r11,r10
+            Bytes(0x49, 0x0f, 0xba, 0xf3, 63);   // btr r11,63
+            Bytes(0xba); Dword(4);
+            Bytes(0x41, 0xb8); Dword(4);
+            Bytes(0x48, 0xb8); Qword(unchecked((long)0x0010000000000000UL));
+            Bytes(0x49, 0x39, 0xc3);
+            Bytes(0xb8); Dword(20);
+            Bytes(0x0f, 0x42, 0xd0);
+            Bytes(0x4d, 0x85, 0xdb);
+            Bytes(0xb8); Dword(2);
+            Bytes(0x0f, 0x44, 0xd0);
+            Bytes(0xb8); Dword(16);
+            Bytes(0x44, 0x0f, 0x44, 0xc0);
+            Bytes(0x48, 0xb8); Qword(unchecked((long)0x7ff0000000000000UL));
+            Bytes(0x49, 0x39, 0xc3);
+            Bytes(0xb8); Dword(5);
+            Bytes(0x0f, 0x44, 0xd0);
+            Bytes(0xb8); Dword(17);
+            Bytes(0x0f, 0x47, 0xd0);
+            Bytes(0xb8); Dword(0);
+            Bytes(0x44, 0x0f, 0x47, 0xc0);
+            Bytes(0x49, 0x0f, 0xba, 0xe2, 63);
+            Bytes(0x19, 0xc0);
+            Bytes(0x44, 0x21, 0xc0);
+            Bytes(0x01, 0xc2);
+            Bytes(0xc1, 0xe2, 12);
+            LoadEax(1202);
+            Imm(0x25, unchecked((int)~0x0001F000u));
+            Bytes(0x09, 0xd0);
+            StoreEax(1202);
+        }
+
+        // Chain-link closing of a run left open by a mid-section exit. EAX is
+        // the successor PC and is preserved through [rbx+PC]. RCX is set to the
+        // register bank. Emitted once in the chain code.
+        internal void EmitChainFpFlush()
+        {
+            Bytes(0x89, 0x83); Dword(JITx86_Gekko.PCOffset);   // mov [rbx+PC],eax
+            Bytes(0x4c, 0x89, 0xe1);                           // mov rcx,r12
+            StmxcsrRbx(MxcsrScratchOffset);
+            LdmxcsrRbx(HostMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(0);
+            Bytes(0xf6, 0x83); Dword(MxcsrScratchOffset); Byte(0x3f);
+            int noFlags = Near(0x84);
+            EmitMergeScratchFlags();
+            Patch(noFlags, length);
+            Bytes(0x80, 0xbb); Dword(FprfPendingOffset); Byte(0);
+            int noFprf = Near(0x84);
+            Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
+            Bytes(0x4c, 0x8b, 0x93); Dword(FprfValueOffset);
+            EmitFpClassifyBitsFull();
+            Patch(noFprf, length);
+            Bytes(0x8b, 0x83); Dword(JITx86_Gekko.PCOffset);   // mov eax,[rbx+PC]
+        }
+
+        // Chain entry: host MXCSR and the guest MXCSR for FPSCR.RN/NI, exactly
+        // as the per-operation code derived it. R12 = register bank.
+        internal void EmitChainFpEntry()
+        {
+            StmxcsrRbx(HostMxcsrOffset);
+            Bytes(0x8b, 0x83); Dword(HostMxcsrOffset);
+            Bytes(0x25); Dword(unchecked((int)~0xE07Fu));
+            Bytes(0x41, 0x8b, 0x94, 0x24); Dword(1202 * 4); // mov edx,[r12+FPSCR]
+            Bytes(0xf7, 0xda);
+            Bytes(0x83, 0xe2, 3);
+            Bytes(0xc1, 0xe2, 13);
+            Bytes(0x09, 0xd0);
+            Bytes(0x41, 0xf7, 0x84, 0x24); Dword(1202 * 4); Dword(4);
+            int ieee = Near(0x84);
+            Bytes(0x0d); Dword(0x8040);
+            Patch(ieee, length);
+            Bytes(0x89, 0x83); Dword(GuestMxcsrOffset);
+            Bytes(0xc6, 0x83); Dword(FpRunOffset); Byte(0);
+            Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
+        }
+
+        // After an FPSCR write that can change RN/NI (run already closed).
+        private void EmitRefreshGuestMxcsr()
+        {
+            Bytes(0x8b, 0x83); Dword(HostMxcsrOffset);
+            Bytes(0x25); Dword(unchecked((int)~0xE07Fu));
+            Bytes(0x8b, 0x91); Dword(1202 * 4);
+            Bytes(0xf7, 0xda);
+            Bytes(0x83, 0xe2, 3);
+            Bytes(0xc1, 0xe2, 13);
+            Bytes(0x09, 0xd0);
+            Bytes(0xf7, 0x81); Dword(1202 * 4); Dword(4);
+            int ieee = Near(0x84);
+            Bytes(0x0d); Dword(0x8040);
+            Patch(ieee, length);
+            Bytes(0x89, 0x83); Dword(GuestMxcsrOffset);
+        }
+
+        // Per-op enabled-exception check. Only MSR.FE0/FE1 make FEX observable
+        // between operations; then the run's flags are merged now (exactly as
+        // the per-op merge did) and FEX decides the trap.
+        private readonly List<(int Edge, int Resume, uint PC, int Retired)> fpTrapStubs = new();
+        private void EmitFpEnabledExceptionInRun(uint pc, int retiredBefore)
+        {
+            if (!JITx86_Gekko.FpTrapChecks) return;
+            Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x900);
+            int edge = Near(0x85);
+            fpTrapStubs.Add((edge, length, pc, retiredBefore));
+        }
+
+        public void FinishColdFpTrapCode()
+        {
+            foreach (var stub in fpTrapStubs)
+            {
+                Patch(stub.Edge, length);
+                StmxcsrRbx(MxcsrScratchOffset);
+                LdmxcsrRbx(GuestMxcsrOffset); // flags merged below; run continues clean
+                EmitMergeScratchFlags();
+                Bytes(0xf7, 0x81); Dword(1202 * 4); Dword(0x40000000);
+                int noTrap = Near(0x84);
+                EmitFault(Gekko.EXC_Program, 0x00100000u, stub.PC, stub.Retired);
+                Patch(noTrap, length);
+                int back = LongJump(); Patch(back, stub.Resume);
+            }
+            fpTrapStubs.Clear();
+        }
+    }
+}

@@ -80,6 +80,18 @@ namespace PX86.PS2Emulator.HWController
         public const ulong IOP_CYCLES_PER_EE_CYCLE_NUMERATOR = 1ul;
         public const ulong IOP_CYCLES_PER_EE_CYCLE_DENOMINATOR = 8ul;
 
+        // Host time in HOST_CLOCK (100 ns) ticks from the performance counter, which the
+        // system time read goes through anyway before converting it.
+        private static readonly double HostTickScale = (double)HOST_CLOCK / System.Diagnostics.Stopwatch.Frequency;
+        private static readonly bool HostTicksNative = (ulong)System.Diagnostics.Stopwatch.Frequency == HOST_CLOCK;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long HostNow()
+        {
+            long t = System.Diagnostics.Stopwatch.GetTimestamp();
+            return HostTicksNative ? t : (long)(t * HostTickScale);
+        }
+
         private static readonly long[] lastHostTicks = new long[(int)CycleProcessor.Count];
         private static long tickHostTicks;
         private static readonly ulong[] remainders = new ulong[(int)CycleProcessor.Count];
@@ -105,13 +117,13 @@ namespace PX86.PS2Emulator.HWController
 
         internal static void RebaseHostTime()
         {
-            tickHostTicks = DateTime.UtcNow.Ticks;
+            tickHostTicks = HostNow();
             Array.Fill(lastHostTicks, tickHostTicks);
         }
 
         public static void Reset()
         {
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = HostNow();
             tickHostTicks = nowTicks;
 
             for (int i = 0; i < (int)CycleProcessor.Count; i++)
@@ -140,7 +152,7 @@ namespace PX86.PS2Emulator.HWController
             if ((uint)index >= (uint)CycleProcessor.Count)
                 return;
 
-            lastHostTicks[index] = DateTime.UtcNow.Ticks;
+            lastHostTicks[index] = HostNow();
             remainders[index] = 0;
 
             int count = (int)CycleProcessor.Count;
@@ -298,12 +310,9 @@ namespace PX86.PS2Emulator.HWController
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static ulong ElapsedHostTicks(int index)
         {
-            // One host clock read per scheduler tick: the EE is read first and the
-            // other processors of the same tick reuse its sample (the clock read is the
-            // expensive part, and five of them per tick measured 2% of the thread).
-            long nowTicks = index == (int)CycleProcessor.EE
-                ? (tickHostTicks = DateTime.UtcNow.Ticks)
-                : tickHostTicks;
+            // One host clock read per scheduler tick: the slice samples one domain (the
+            // CDVD real-time clock).
+            long nowTicks = tickHostTicks = HostNow();
             long elapsedTicks = nowTicks - lastHostTicks[index];
 
             if (elapsedTicks <= 0)
@@ -318,7 +327,7 @@ namespace PX86.PS2Emulator.HWController
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static ulong PeekHostTicks(int index)
         {
-            long elapsedTicks = DateTime.UtcNow.Ticks - lastHostTicks[index];
+            long elapsedTicks = HostNow() - lastHostTicks[index];
             if (elapsedTicks <= 0)
                 return 0ul;
             return elapsedTicks > MaxElapsedHostTicksPerCall ? (ulong)MaxElapsedHostTicksPerCall : (ulong)elapsedTicks;

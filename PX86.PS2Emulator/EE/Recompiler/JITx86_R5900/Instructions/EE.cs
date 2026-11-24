@@ -259,6 +259,39 @@ namespace PX86.PS2Emulator.EE
                 EmitSeedResolvedMemoryBase(x, op.Rs, X64Reg.R8, true);
                 p.DirectMemorySeedMask |= directBit;
             }
+            else if (!store && FastLoadTable != null &&
+                     (op.Rs == 0 || (p.MemoryResolveCacheMask & directBit) == 0))
+            {
+                // A single-use load: one table read gives the host address. A page with no
+                // entry (hardware, unmapped) takes the MapEntry walk at the end of the block,
+                // which comes back to the same direct load or goes on to the special load.
+                x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
+                x.Shr32Imm(X64Reg.R10, 12);
+                x.MovReg64Imm64(X64Reg.R11, (long)FastLoadTable);
+                x.Mov64BaseIndexScale8(X64Reg.R11, X64Reg.R11, X64Reg.R10);
+                x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+                int walk = x.JzRel32Placeholder();
+                x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);          // R11 + RCX = the host address
+                int directLoadAt = x.Position;
+                EmitAddFastMemoryAddress(x, bits);
+                EmitFastLoad(x, p, op.Rt, bits);
+                int kind2Index = x.DeferredMemoryPathCount;
+                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+                {
+                    PendingCount = p.PendingCountCycles,
+                    Kind = 9, Entry = walk, Resume = directLoadAt, Reg = kind2Index + 1,
+                    Store = false, OpIndex = op.iIndex
+                });
+                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+                {
+                    PendingCount = p.PendingCountCycles,
+                    Kind = 2, Entry = 0, Resume = x.Position,
+                    Reg = op.Rt, Bits = bits, Store = false, OpIndex = op.iIndex,
+                    CacheHostPlusOne = GprCache.HostIndexOf(p, op.Rt) + 1,
+                    FastAt = InlineEeHwStorage(bits, store: false) ? directLoadAt : 0
+                });
+                return;
+            }
             else
             {
                 EmitResolveMapEntryAddressCached(x, p, op.Rs, store, op.iIndex, X64Reg.R8);
@@ -501,6 +534,7 @@ namespace PX86.PS2Emulator.EE
             CodeCachedRamBacking[CodeCachedRamCount] = (long)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM, 0);
             CodeCachedRamICache[CodeCachedRamCount++] = (long)ee.ICacheExpansionPtr;
 
+
             // Each page's code cache into its MapEntry, chosen exactly as the store's own
             // backing comparison chose it: the first code-cached RAM by default, a further
             // one when it is that page's backing.
@@ -515,8 +549,19 @@ namespace PX86.PS2Emulator.EE
                             icache = CodeCachedRamICache[i];
                     table[page].icache = (byte*)icache;
                 }
+                // The loads' one-lookup table: per 4 KB page, the backing's host address
+                // minus the page's region base -- host = entry + vAddr -- for a page the plain
+                // load path takes (mapped, ramType <= 0: cached or uncached RAM); 0 for any
+                // other, which goes the whole MapEntry way.
+                if (FastLoadTable == null)
+                    FastLoadTable = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)table.Length, 8);
+                for (int page = 0; page < table.Length; page++)
+                    FastLoadTable[page] = table[page].mem32 != null && table[page].ramType <= 0
+                        ? (long)table[page].mem32 - table[page].vBase : 0;
             }
         }
+        // Process lifetime; the EE MapEntry table is only ever built at start-up.
+        internal static long* FastLoadTable;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitResolveMapEntryAddressCached(X64Emitter x, X64RegPlan p, int baseReg, bool store, int opIndex, X64Reg ramTypeReg)
@@ -530,7 +575,7 @@ namespace PX86.PS2Emulator.EE
                 // store's shifts take R10). Merge stores seed the slot as before.
                 if (store && baseReg != 0)
                 {
-                    if (p.PendingMergeStore || NoDirectICache)
+                    if (p.PendingMergeStore)
                         EmitSeedResolvedICacheBase(x, baseReg);
                     else
                         p.StoreMapEntryInR10 = true;
@@ -641,6 +686,22 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < x.DeferredMemoryPathCount; i++)
             {
                 X64Emitter.DeferredMemoryPath d = x.DeferredMemoryPaths[i];
+                if (d.Kind == 9)
+                {
+                    // A fast load's page had no table entry: the MapEntry walk, then the direct
+                    // load (cached / uncached RAM) or the special load that follows this path.
+                    x.PatchRel32(d.Entry, x.Position);
+                    p.PendingCountCycles = d.PendingCount;
+                    EmitResolveMapEntryAddressShared(x, p, false, d.OpIndex, X64Reg.R8);
+                    x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+                    int special = x.JgRel32Placeholder();
+                    x.PatchRel32(x.JmpRel32Placeholder(), d.Resume);
+                    // The paired special load (index d.Reg) is emitted right after this one.
+                    X64Emitter.DeferredMemoryPath k2 = x.DeferredMemoryPaths[d.Reg];
+                    k2.Entry = special;
+                    x.DeferredMemoryPaths[d.Reg] = k2;
+                    continue;
+                }
                 x.PatchRel32(d.Entry, x.Position);
                 if (d.Kind == 1 && d.Entry1 != 0)
                     x.PatchRel32(d.Entry1, x.Position);
@@ -649,6 +710,14 @@ namespace PX86.PS2Emulator.EE
                 {
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
                     x.MovEaxImm32(d.Store ? EXC_AddressError_Store : EXC_AddressError_LoadFetch);
+                    EmitMemoryExceptionExitShared(x, d.OpIndex);
+                    continue;
+                }
+                if (d.Kind == 10)
+                {
+                    // An LQC2/SQC2 address outside every COP2 region (EmitCop2Address): the bus
+                    // error its inline stub raised -- GlobalIndex the op, EAX the code, no BadVAddr.
+                    x.MovEaxImm32(EXC_BusError_Data);
                     EmitMemoryExceptionExitShared(x, d.OpIndex);
                     continue;
                 }
@@ -740,11 +809,8 @@ namespace PX86.PS2Emulator.EE
             p.PendingCountCycles = savedPendingCount;
         }
 
-        // The EE table types unmapped pages (TLB.RAM_TYPE_UNMAPPED) unless the DIAG switch
-        // turned it off; read once from the bound EE's table.
-        private static readonly bool NoDirectICache = Environment.GetEnvironmentVariable("PX86_PS2_NO_DIRECTICACHE") == "1"; // DIAG
-        private static readonly bool NoUnmappedType = Environment.GetEnvironmentVariable("PX86_PS2_NO_UNMAPPEDTYPE") == "1"; // DIAG
-        private static bool UnmappedTyped => !NoUnmappedType && _ee != null && _ee.tlb != null;
+        // The EE table types unmapped pages (TLB.RAM_TYPE_UNMAPPED); read from the bound EE's table.
+        private static bool UnmappedTyped => _ee != null && _ee.tlb != null;
 
         // In a rare path entered on ramType > CACHED: an unmapped page raises exactly what the
         // resolver's own null test raised (Kind 6). RDX is still the virtual address.
@@ -1863,10 +1929,28 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             // Any valid word jumps to the invalidation calls at the end of the block,
             // which come back here; a store over no code falls straight through.
             // R11 = word offset in bytes of ICache; the test addresses [R10+R11] directly.
+            // A page no valid entry has ever been in (its first entry's pageMayHoldCode
+            // clear) skips the per-word test: a store to data never reads the code cache's
+            // 80-byte entries (one cache line per stored word) at all.
+            if (p.CompileMode == X86CompileMode.Chain && CodePageTableNear(out int codePageDisp))
+            {
+                // The dense page marks, off the chain's RBP (VU0's register file).
+                x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
+                x.Shr32Imm(X64Reg.R11, 10);
+                x.TestMem8Imm8BaseIndex(X64Reg.RBP, X64Reg.R11, codePageDisp, 1);
+            }
+            else
+            {
+                x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
+                x.And32Imm(X64Reg.R11, ~1023);
+                x.Lea64BaseIndexScale4(X64Reg.R11, X64Reg.R11, X64Reg.R11);
+                x.Shl64Imm(X64Reg.R11, 4);
+                x.TestMem8Imm8BaseIndex(X64Reg.R10, X64Reg.R11, ICachePageMayHoldCodeOffset, 1);
+            }
+            int noCodeInPage = x.JzRel32Placeholder();
             if (ICacheEntrySize == 80)
             {
-                // 80 * wordIndex = (wordIndex + 4 * wordIndex) << 4.
-                // Avoid a multiply in every cached store's validity test.
+                // 80 * wordIndex = (wordIndex + 4 * wordIndex) << 4: no multiply.
                 x.Lea64BaseIndexScale4(X64Reg.R11, X64Reg.RCX, X64Reg.RCX);
                 x.Shl64Imm(X64Reg.R11, 4);
             }
@@ -1883,6 +1967,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 else calls.Entry3 = entry;
             }
             calls.Resume = x.Position;
+            x.PatchRel32(noCodeInPage, x.Position);
             x.AddDeferredMemoryPath(calls);
         }
 

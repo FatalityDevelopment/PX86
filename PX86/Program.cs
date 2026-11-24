@@ -91,6 +91,7 @@ internal static class Program
                     "snes" or "supernintendo" => Consoles.SNES,
                     "ps2" or "playstation2" => Consoles.PS2,
                     "n64" or "nintendo64" => Consoles.N64,
+                    "gc" or "gamecube" => Consoles.GameCube,
                     _ => throw new ArgumentException("Unsupported console: " + consoleName)
                 };
             }
@@ -566,6 +567,8 @@ internal static class Program
             RegisterConsoleProject("PX86.SNESEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.N64)
             RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.GameCube)
+            RegisterConsoleProject("PX86.GCEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.PS2)
             RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
     }

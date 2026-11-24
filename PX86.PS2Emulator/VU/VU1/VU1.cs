@@ -197,8 +197,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     int transferable = runState->XgkickTransferable;
                     runState->XgkickTransferable = -1;
-                    Diagnostics.Emu.XgkickForcedPublishes++; // DIAG
-                    Diagnostics.Emu.XgkickForcedQwords += xgkickStagingQwords; // DIAG
                     ((delegate* unmanaged[Cdecl]<int, ulong*, void>)gif.PublishPath1X86)(xgkickStagingQwords, (ulong*)runState->XgkickStagingBase);
                     runState->XgkickTransferable = transferable;
                 }
@@ -276,8 +274,6 @@ namespace PX86.PS2Emulator.VU.VU1
                             // Through the emitted publish, as the staged flush above.
                             int chunk = runState->XgkickTransferable;
                             runState->XgkickTransferable = -1;
-                            Diagnostics.Emu.XgkickForcedPublishes++; // DIAG
-                            Diagnostics.Emu.XgkickForcedQwords += transferable; // DIAG
                             ((delegate* unmanaged[Cdecl]<int, ulong*, void>)gif.PublishPath1X86)(transferable, (ulong*)(dataBase + ((nint)xgkickQwordAddress << 4)));
                             runState->XgkickTransferable = chunk;
                         }

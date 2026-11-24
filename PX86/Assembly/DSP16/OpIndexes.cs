@@ -2,6 +2,36 @@ namespace PX86
 {
     public static unsafe partial class DSP16
     {
+        public const int ExtensionCount = 25;
+        public static class ExtensionOpIndexes
+        {
+            public const int ASM_NOP = 0;
+            public const int ASM_DR = 1;
+            public const int ASM_IR = 2;
+            public const int ASM_NR = 3;
+            public const int ASM_MV = 4;
+            public const int ASM_S = 5;
+            public const int ASM_SN = 6;
+            public const int ASM_L = 7;
+            public const int ASM_LN = 8;
+            public const int ASM_LS = 9;
+            public const int ASM_SL = 10;
+            public const int ASM_LSN = 11;
+            public const int ASM_SLN = 12;
+            public const int ASM_LSM = 13;
+            public const int ASM_SLM = 14;
+            public const int ASM_LSNM = 15;
+            public const int ASM_SLNM = 16;
+            public const int ASM_LDAX = 17;
+            public const int ASM_LDAXN = 18;
+            public const int ASM_LDAXM = 19;
+            public const int ASM_LDAXNM = 20;
+            public const int ASM_LD = 21;
+            public const int ASM_LDN = 22;
+            public const int ASM_LDM = 23;
+            public const int ASM_LDNM = 24;
+        }
+
         public static class OpIndexes
         {
             public const int ASM_ABS = 0; public const int ASM_ADD = 1; public const int ASM_ADDARN = 2;
@@ -31,20 +61,21 @@ namespace PX86
             public const int ASM_MOVP = 72; public const int ASM_MOVPZ = 73; public const int ASM_MOVR = 74;
             public const int ASM_MRR = 75; public const int ASM_MSUB = 76; public const int ASM_MSUBC = 77;
             public const int ASM_MSUBX = 78; public const int ASM_MUL = 79; public const int ASM_MULAC = 80;
-            public const int ASM_MULAXH = 81; public const int ASM_MULC = 82; public const int ASM_MULMV = 83;
-            public const int ASM_MULMVZ = 84; public const int ASM_MULX = 85; public const int ASM_MULXAC = 86;
-            public const int ASM_MULXMV = 87; public const int ASM_MULXMVZ = 88; public const int ASM_NEG = 89;
-            public const int ASM_NOP = 90; public const int ASM_NOT = 91; public const int ASM_NX = 92;
-            public const int ASM_ORC = 93; public const int ASM_ORI = 94; public const int ASM_ORR = 95;
-            public const int ASM_RET = 96; public const int ASM_RTI = 97; public const int ASM_SBCLR = 98;
-            public const int ASM_SBSET = 99; public const int ASM_SET15 = 100; public const int ASM_SET16 = 101;
-            public const int ASM_SET40 = 102; public const int ASM_SI = 103; public const int ASM_SR = 104;
-            public const int ASM_SRR = 105; public const int ASM_SRRD = 106; public const int ASM_SRRI = 107;
-            public const int ASM_SRRN = 108; public const int ASM_SRS = 109; public const int ASM_SRSH = 110;
-            public const int ASM_SUB = 111; public const int ASM_SUBARN = 112; public const int ASM_SUBAX = 113;
-            public const int ASM_SUBP = 114; public const int ASM_SUBR = 115; public const int ASM_TST = 116;
-            public const int ASM_TSTAXH = 117; public const int ASM_TSTPROD = 118; public const int ASM_XORC = 119;
-            public const int ASM_XORI = 120; public const int ASM_XORR = 121;
+            public const int ASM_MULAXH = 81; public const int ASM_MULC = 82; public const int ASM_MULCAC = 83;
+            public const int ASM_MULCMV = 84; public const int ASM_MULCMVZ = 85; public const int ASM_MULMV = 86;
+            public const int ASM_MULMVZ = 87; public const int ASM_MULX = 88; public const int ASM_MULXAC = 89;
+            public const int ASM_MULXMV = 90; public const int ASM_MULXMVZ = 91; public const int ASM_NEG = 92;
+            public const int ASM_NOP = 93; public const int ASM_NOT = 94; public const int ASM_NX = 95;
+            public const int ASM_ORC = 96; public const int ASM_ORI = 97; public const int ASM_ORR = 98;
+            public const int ASM_RET = 99; public const int ASM_RTI = 100; public const int ASM_SBCLR = 101;
+            public const int ASM_SBSET = 102; public const int ASM_SET15 = 103; public const int ASM_SET16 = 104;
+            public const int ASM_SET40 = 105; public const int ASM_SI = 106; public const int ASM_SR = 107;
+            public const int ASM_SRR = 108; public const int ASM_SRRD = 109; public const int ASM_SRRI = 110;
+            public const int ASM_SRRN = 111; public const int ASM_SRS = 112; public const int ASM_SRSH = 113;
+            public const int ASM_SUB = 114; public const int ASM_SUBARN = 115; public const int ASM_SUBAX = 116;
+            public const int ASM_SUBP = 117; public const int ASM_SUBR = 118; public const int ASM_TST = 119;
+            public const int ASM_TSTAXH = 120; public const int ASM_TSTPROD = 121; public const int ASM_XORC = 122;
+            public const int ASM_XORI = 123; public const int ASM_XORR = 124;
         }
     }
 }

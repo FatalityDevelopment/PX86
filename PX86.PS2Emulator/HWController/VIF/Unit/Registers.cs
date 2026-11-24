@@ -150,7 +150,6 @@ namespace PX86.PS2Emulator.HWController
                 // A direction change can unblock an already-started DMA1. Let DMAC
                 // re-evaluate it immediately; ResumeVif1 is a no-op when channel 1
                 // is not parked.
-                Diagnostics.Vif1ResumeSource = 10; // DIAG
                 Dmac.ResumeVif1();
             }
 
@@ -236,7 +235,6 @@ namespace PX86.PS2Emulator.HWController
                     // the retained words — and the DMA completion they gate —
                     // wait forever.
                     ScheduleDeferredResume();
-                    Diagnostics.Vif1ResumeSource = 11; // DIAG
                     Dmac.ResumeVif(id);
                     Dmac.ResumeMfifoDrain();
                 }
@@ -280,11 +278,32 @@ namespace PX86.PS2Emulator.HWController
                 return s;
             }
 
+            // Runs on every parser tick: with the emitted routines it only marks STAT and
+            // the RAM.HW_REGS mirror stale; FlushCommit brings them up to date where they
+            // are read.
             private void Commit()
             {
-                // Runs on every parser tick. The emitted version rebuilds STAT, answers the
-                // "nothing changed" case without touching RAM.HW_REGS, and compares and
-                // copies ROW and COL sixteen bytes at a time.
+                if (commitX86 != null)
+                {
+                    runState->CommitDirty = 1;
+                    return;
+                }
+                CommitNow();
+            }
+
+            internal void FlushCommit()
+            {
+                if (runState->CommitDirty == 0)
+                    return;
+                runState->CommitDirty = 0;
+                CommitNow();
+            }
+
+            private void CommitNow()
+            {
+                // The emitted version rebuilds STAT, answers the "nothing changed" case
+                // without touching RAM.HW_REGS, and compares and copies ROW and COL sixteen
+                // bytes at a time.
                 if (commitX86 != null && !(id == 1 && fifoDirectionRead))
                 {
                     commitX86();

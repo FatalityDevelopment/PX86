@@ -595,9 +595,7 @@ namespace PX86.PS2Emulator.EE
             x.And32Imm(X64Reg.RAX, 3);
             x.MovMem32(X64Reg.RBP, Vu0RegistersNextFlagWriteOffset, X64Reg.RAX);
             p.Vu0PendingFlagAdvance = 0;
-            System.Threading.Interlocked.Increment(ref FlagAdvanceFlushes); // DIAG
         }
-        internal static long FlagAdvanceFlushes; // DIAG: should stay 0
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void EmitFlushVu0FlagStateCacheRun(X64Emitter x, X64RegPlan p)
@@ -1039,6 +1037,58 @@ namespace PX86.PS2Emulator.EE
             // blockEnd. GlobalNewIndex remains the authoritative runtime target and
             // the branch state machine commits it after return.
             EmitRuntimeCycleCommit(x, p, 5);
+            if (p.CompileMode == X86CompileMode.Chain && p.ChainLink3Ptr != 0 &&
+                PX86.PS2Emulator.HWController.Vif.instance?.vu1ThreadMode != true)
+            {
+                // ChainLink3's normal path, done here: commit the target, then the same
+                // interrupt, budget, polling and target gates, and this exit's OWN indirect
+                // jump. The link's one shared jmp served every JR/JALR of the EE and
+                // mispredicted; a given return site goes to few places. A region change,
+                // a mature IRQ, the budget or a target to recompile or interpret goes to
+                // the link, which commits again (the same values) and handles it.
+                int toLink = x.Position;
+                var toLinks = new System.Collections.Generic.List<int>(5);
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RSI, RunStateOldRamOffset);
+                x.Movzx32FromMem8(X64Reg.R10, X64Reg.RSI, RunStateNewRamOffset);
+                x.Cmp32RegReg(X64Reg.RDX, X64Reg.R10);
+                toLinks.Add(x.JnzRel32Placeholder());
+                x.Mov32(X64Reg.RDX, X64Reg.RSI, RunStateNewBaseAddressOffset);
+                x.MovMem32(X64Reg.RSI, RunStateBaseAddressOffset, X64Reg.RDX);
+                x.Mov32(X64Reg.R9, X64Reg.RSI, RunStateGlobalNewIndexOffset);
+                x.MovMem32(X64Reg.RSI, RunStateGlobalIndexOffset, X64Reg.R9);
+                toLinks.Add(EmitMatureInterruptTest(x));
+                x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
+                toLinks.Add(x.JnsRel32Placeholder());
+                x.Mov64(X64Reg.R10, X64Reg.RSI, RunStateICachePtrOffset);
+                x.Imul64RegRegImm32(X64Reg.RDX, X64Reg.R9, ICacheEntrySize);
+                x.Add64RegReg(X64Reg.R10, X64Reg.RDX);
+                x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
+                int skipPolling = x.JnzRel32Placeholder();
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R10, ChainIsPollingOffset);
+                x.MovMem8FromReg8(X64Reg.RSI, RunStatePollingModeOffset, X64Reg.RDX);
+                x.PatchRel32(skipPolling, x.Position);
+                if (DispatchGatesPacked)
+                {
+                    x.CmpMem32Imm32(X64Reg.R10, DispatchGatesOffset, 0x01010101);
+                    toLinks.Add(x.JnzRel32Placeholder());
+                }
+                else
+                {
+                    x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
+                    toLinks.Add(x.JzRel32Placeholder());
+                    x.TestMem8Imm8(X64Reg.R10, ChainCanJitOffset, 1);
+                    toLinks.Add(x.JzRel32Placeholder());
+                    x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
+                    toLinks.Add(x.JzRel32Placeholder());
+                    x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
+                    toLinks.Add(x.JzRel32Placeholder());
+                }
+                x.Mov64(X64Reg.RAX, X64Reg.R10, ChainDelegatePtrOffset);
+                x.JmpReg(X64Reg.RAX);
+                toLink = x.Position;
+                foreach (int j in toLinks)
+                    x.PatchRel32(j, toLink);
+            }
             x.MovEaxImm32(0);
             EmitReturnEaxBlock(x, p, 3);
         }

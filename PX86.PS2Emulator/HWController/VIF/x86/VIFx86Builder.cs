@@ -70,6 +70,7 @@ namespace PX86.PS2Emulator.HWController
             internal static readonly int GifWait = Off(nameof(VifRuntimeState.GifWait));
 
             internal static readonly int LastCommitValid = Off(nameof(VifRuntimeState.LastCommitValid));
+            internal static readonly int CommitDirty = Off(nameof(VifRuntimeState.CommitDirty));
             internal static readonly int LastCommitStat = Off(nameof(VifRuntimeState.LastCommitStat));
             internal static readonly int LastCommitErr = Off(nameof(VifRuntimeState.LastCommitErr));
             internal static readonly int LastCommitMark = Off(nameof(VifRuntimeState.LastCommitMark));
@@ -136,6 +137,13 @@ namespace PX86.PS2Emulator.HWController
                 stop[6] = (long)&unit1->VuExecuting;
                 stop[7] = (long)&unit1->DeferredWaitForVu;
                 stop[4] = 1;
+                long* stop0 = PX86.PS2Emulator.VU.VU0.VU0_V2.StopContext;
+                stop0[0] = unitCommit[0];
+                stop0[1] = (long)&unit0->VuExecuting;
+                stop0[2] = (long)&unit0->DeferredWaitForVu;
+                stop0[3] = (long)VuSyncContext.EeCount;
+                stop0[5] = (long)VuSyncContext.Vu0VpuStat;
+                stop0[4] = 1;
             }
             nint parser0 = BuildParser(unit0, 0, out nint open0, out _);
             nint parser1 = BuildParser(unit1, 1, out nint open1, out nint retry1);
@@ -166,7 +174,18 @@ namespace PX86.PS2Emulator.HWController
 
             int writeEntry = x.Position;
             EmitWriteRegister(x, state, id, maxFqc, hwRegsUnitBase, out int commitEntry);
-            EmitCommit(x, state, id, maxFqc, hwRegsUnitBase, entryLoadsState: true);
+            // A commit only marks the mirror stale: nothing reads STAT or RAM.HW_REGS's VIF
+            // slots (register reads build from live state) except a quadword load, the
+            // direct-storage load forms and a savestate, which flush first.
+            x.MovReg64Imm64(R11, (long)state);
+            x.MovMem32Imm32(R11, St.CommitDirty, 1);
+            x.Xor32RegReg(RAX, RAX);
+            x.Ret();
+
+            int flushEntry = x.Position;
+            x.MovReg64Imm64(R11, (long)state);
+            x.MovMem32Imm32(R11, St.CommitDirty, 0);
+            EmitCommit(x, state, id, maxFqc, hwRegsUnitBase, entryLoadsState: false);
 
             int drainEntry = x.Position;
             EmitDrainUnpackPayload(x, state);
@@ -175,12 +194,15 @@ namespace PX86.PS2Emulator.HWController
             EmitDrainDirectWords(x, state);
 
             System.IntPtr code = JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
+            JITx86ExecutableMemory.NameRegionLabels(code, $"VIF{id} unit",
+                new[] { "read", "write", "commit", "flush", "drain unpack", "drain direct" },
+                new[] { readEntry, writeEntry, commitEntry, flushEntry, drainEntry, directEntry });
             unitCommit[id] = code + commitEntry;
             vif.PublishNativeRegisterRoutines(
                 id,
                 (delegate* unmanaged[SuppressGCTransition]<uint, uint*, int>)(code + readEntry),
                 (delegate* unmanaged[SuppressGCTransition]<uint, uint, int>)(code + writeEntry),
-                (delegate* unmanaged[SuppressGCTransition]<int>)(code + commitEntry),
+                (delegate* unmanaged[SuppressGCTransition]<int>)(code + flushEntry),
                 (delegate* unmanaged[SuppressGCTransition]<int, int>)(code + drainEntry),
                 (delegate* unmanaged[SuppressGCTransition]<int, int>)(code + directEntry));
         }

@@ -289,9 +289,20 @@ namespace PX86.PS2Emulator.HWController
                         }
                     }
 
-                    // MPG intentionally stays on the original per-word path below.
-                    // Its withdraw/publish/relink ordering is part of the live native
-                    // microprogram mosaic and cannot be collapsed into a bulk write.
+                    // An MPG payload run: its code words go through the per-word writer in
+                    // order (the withdraw/publish ordering is the writer's), the VIF's own
+                    // per-word bookkeeping once; the last word still completes the upload.
+                    if (pendingMpg)
+                    {
+                        int took = DrainMpgPayload(source + wordIndex, totalWords - wordIndex);
+                        if (took != 0)
+                        {
+                            wordIndex += took;
+                            activeWordInQword = (startSlot + wordIndex - 1) & 3;
+                            streamWordOffset = (activeWordInQword + 1) & 3;
+                            continue;
+                        }
+                    }
 
                     // Whole UNPACK payload already lives contiguously in EE RAM.
                     // Decode it in place exactly like DrainUnpackPayloadNative does
@@ -384,7 +395,6 @@ namespace PX86.PS2Emulator.HWController
                         }
                     }
 
-                    if (pendingCommandWords == 0 && !pendingDirect) Diagnostics.VifParserStop(source[wordIndex], totalWords - wordIndex - 1); // DIAG
                     ProcessWord(source[wordIndex], (startSlot + wordIndex) & 3);
                     wordIndex++;
 

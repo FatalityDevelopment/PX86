@@ -807,8 +807,6 @@ namespace PX86.PS2Emulator.HWController
 
         private void SetPath3Masked(bool masked)
         {
-            if (Diagnostics.GifTrace.On) // DIAG
-                Diagnostics.GifTrace.Add($"MSKPATH3 {masked}");
             hw.gif.SetVifPath3Masked(masked);
         }
 

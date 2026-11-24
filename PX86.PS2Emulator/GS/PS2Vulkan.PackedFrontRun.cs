@@ -14,8 +14,6 @@ namespace PX86.PS2Emulator.GS
         // Vulkan path (no trace, rasterizing, Vulkan up).
         private void WritePackedFront(ulong* words, int payloadIndex, int qwordCount, byte* regs, int regCount, int startRegIndex)
         {
-            Diagnostics.Emu.FrontPackedCalls++; // DIAG
-            Diagnostics.Emu.FrontPackedQwords += qwordCount; // DIAG
             RunFront(0, words + payloadIndex, qwordCount, regs, regCount, startRegIndex);
         }
 
@@ -33,13 +31,18 @@ namespace PX86.PS2Emulator.GS
         {
             if (noRender || count <= 0)
                 return;
+            if (QueueFront)
+            {
+                // REGLIST carries descriptors 0x0-0xD only: nothing the EE can see.
+                QueueWords(FrontRecord.Reglist, pairs, count);
+                return;
+            }
             if (!vkEnabled || vkRenderer == null || SkipPrimitiveRasterization)
             {
                 for (int i = 0; i < count; i++)
                     WriteGifRegister((uint)pairs[i * 2 + 1], pairs[i * 2]);
                 return;
             }
-            Diagnostics.Emu.FrontRegisterWrites += count; // DIAG
             RunFront(1, pairs, count, null, 0, 0);
         }
 
@@ -93,13 +96,11 @@ namespace PX86.PS2Emulator.GS
         }
 
         // What a kernel exit asks for, then the context and batch reloaded for the
-        // re-entry at the same qword. The emitted GIF PATH1 publish (GIFx86Path1) runs the
-        // kernels itself and calls this through NativeFrontExit.
+        // re-entry at the same qword.
         private void ServiceFrontExit(GsPackedRun* run, int mode, int exit)
         {
             if (exit == PackedExitPrepare)
             {
-                Diagnostics.Emu.FrontExitPrepare++; // DIAG
                 bool prepared = false;
                 if (PreparePackedVulkanBatch(ref prepared, false))
                     run->Prepared = 1;
@@ -108,23 +109,19 @@ namespace PX86.PS2Emulator.GS
             }
             else if (exit == PackedExitBatchFull)
             {
-                Diagnostics.Emu.FrontExitFull++; // DIAG
                 VkFlushPendingPrims();
             }
             else if (exit == PackedExitMark)
             {
                 // An A+D primitive marks its frame when it is drawn, as AcceptVertex
                 // does: the context or FRAME may change before the run ends.
-                Diagnostics.Emu.FrontExitMark++; // DIAG
                 MarkFrameDirty();
             }
             else if (mode == 1)
             {
                 // An A+D register that changes something, or an A+D vertex.
-                Diagnostics.Emu.FrontExitRegister++; // DIAG
                 ulong value = run->Words[run->Q * 2];
                 uint adReg = (uint)(run->Words[run->Q * 2 + 1] & 0x7FUL);
-                Diagnostics.FrontExitByRegister[adReg]++; // DIAG
                 WriteGifAdRegisterNoTrace(adReg, value);
                 run->Q++;
             }
@@ -133,9 +130,7 @@ namespace PX86.PS2Emulator.GS
                 // The register the kernel does not own, as the per-register loop
                 // writes it: PRIM and the draw-environment registers end the
                 // prepared run.
-                Diagnostics.Emu.FrontExitRegister++; // DIAG
                 uint r = run->Regs[run->RegIndex];
-                Diagnostics.FrontExitByRegister[0x80 | (r & 0x7Fu)]++; // DIAG
                 ulong lo = run->Words[run->Q * 2];
                 bool prepared = run->Prepared != 0;
                 if (prepared && PackedRegisterChangesDrawEnvironment(r))
@@ -160,18 +155,6 @@ namespace PX86.PS2Emulator.GS
             LoadPackedRunContext(run);
             LoadPackedRunBatch(run);
         }
-
-        // The emitted GIF PATH1 publish's way back in: a kernel exit it does not service
-        // itself, and a PACKED run's frame marking when the frame base moved.
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static void NativeFrontExit(int mode, int exit)
-        {
-            PS2Vulkan gs = instance;
-            gs.ServiceFrontExit(gs.packedRun, mode, exit);
-        }
-
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static void NativeMarkFrameDirty() => instance.MarkFrameDirty();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void LoadPackedRunContext(GsPackedRun* run)
