@@ -498,6 +498,23 @@ namespace PX86.PS2Emulator.EE
             /// Names a chain image's entry points for the profile: a sample inside the block
             /// is reported as the nearest label at or below it. Written once per chain build.
             /// </summary>
+            /// <summary>
+            /// Names code another allocator placed (the IOP chain) for the profile, as
+            /// NameRegionLabels names this one's.
+            /// </summary>
+            public static void NameExternalRegion(IntPtr entry, int length, string name, string[] labels, int[] offsets,
+                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
+                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            {
+                lock (AllocationLock)
+                {
+                    int region = RecordRegion(entry, length, file, line);
+                    regionName[region] = name;
+                    regionPairOffsets[region] = offsets;
+                    regionLabelNames[region] = labels;
+                }
+            }
+
             public static void NameRegionLabels(IntPtr entry, string name, string[] labels, int[] offsets)
             {
                 lock (AllocationLock)

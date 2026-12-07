@@ -57,13 +57,18 @@ namespace PX86.PS2Emulator.IOP
 
             byte* state = (byte*)runState;
 
+            // The statistics (cacheCounter, recacheCounter) are not machine state: zeros here,
+            // and a load leaves the live counters as they are.
             for (int i = 0; i < sizeof(RuntimeState); i++)
-                data[offset++] = state[i];
+                data[offset++] = i >= StatsOffset && i < StatsEnd ? (byte)0 : state[i];
 
             hostFiles.AsSpan().CopyTo(data.AsSpan(offset));
 
             return data;
         }
+
+        private static readonly int StatsOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<RuntimeState>(nameof(RuntimeState.cacheCounter));
+        private static readonly int StatsEnd = (int)System.Runtime.InteropServices.Marshal.OffsetOf<RuntimeState>(nameof(RuntimeState.recacheCounter)) + sizeof(int);
 
         public void LoadState(byte[] stateData)
         {
@@ -88,8 +93,9 @@ namespace PX86.PS2Emulator.IOP
 
             byte* state = (byte*)runState;
 
-            for (int i = 0; i < sizeof(RuntimeState); i++)
-                state[i] = stateData[offset++];
+            for (int i = 0; i < sizeof(RuntimeState); i++, offset++)
+                if (i < StatsOffset || i >= StatsEnd)
+                    state[i] = stateData[offset];
 
             LoadIomanFiles(stateData, offset);
 

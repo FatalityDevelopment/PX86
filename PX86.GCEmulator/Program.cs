@@ -335,6 +335,18 @@ namespace PX86.GCEmulator
                     Array.Clear(RAM.DSP_DROM);
                     for (int i = 0; i < ipl.Length / 4; i++)
                         RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
+                    // Save states identify the IPL by its dump as loaded.
+                    RAM.IPLStateHash = System.Security.Cryptography.SHA256.HashData(
+                        System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.IPL.AsSpan()));
+                    if (ipl.Length != 0)
+                    {
+                        // IPL dumps are stored scrambled from 0x100; the console
+                        // reads the ROM through its descrambler (BS1 executes it,
+                        // EXI copies BS2 and the fonts' region from it).
+                        DescrambleIPL(ipl.AsSpan(0x100, 0x1AFF00));
+                        for (int i = 0x100 / 4; i < 0x1B0000 / 4; i++)
+                            RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
+                    }
                     for (int i = 0; i < irom.Length / 2; i++)
                         RAM.DSP_IROM[i] = BinaryPrimitives.ReadUInt16BigEndian(irom.AsSpan(i * 2));
                     for (int i = 0; i < drom.Length / 2; i++)
@@ -347,6 +359,7 @@ namespace PX86.GCEmulator
                     {
                         // Full Boot and Boot BIOS both start at the Gekko reset
                         // vector. The guest IPL decides whether to boot the disc.
+                        RAM.ResolveAllGpuWrites();
                         gekko.Reset();
                         HWController.HWController.Reset();
                         Array.Clear(RAM.MAIN_RAM);
@@ -422,6 +435,42 @@ namespace PX86.GCEmulator
             {
                 running = false;
                 if (!paused) Stop();
+            }
+        }
+
+        // The GameCube IPL ROM descrambler: an XOR keystream from three LFSRs.
+        private static void DescrambleIPL(Span<byte> data)
+        {
+            byte accumulator = 0;
+            int bits = 0;
+            ushort t = 0x2953, u = 0xD9C2, v = 0x3FF1;
+            int x = 1;
+            for (int index = 0; index < data.Length;)
+            {
+                int t0 = t & 1, t1 = (t >> 1) & 1;
+                int u0 = u & 1, u1 = (u >> 1) & 1;
+                int v0 = v & 1;
+                x ^= t1 ^ v0;
+                x ^= u0 | u1;
+                x ^= (t0 ^ u1 ^ v0) & (t0 ^ u0);
+                if (t0 == u0)
+                {
+                    v >>= 1;
+                    if (v0 != 0) v ^= 0xB3D0;
+                }
+                if (t0 == 0)
+                {
+                    u >>= 1;
+                    if (u0 != 0) u ^= 0xFB10;
+                }
+                t >>= 1;
+                if (t0 != 0) t ^= 0xA740;
+                accumulator = (byte)(accumulator * 2 + x);
+                if (++bits == 8)
+                {
+                    data[index++] ^= accumulator;
+                    bits = 0;
+                }
             }
         }
 

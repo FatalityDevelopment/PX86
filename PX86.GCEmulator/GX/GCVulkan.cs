@@ -59,7 +59,8 @@ namespace PX86.GCEmulator.GX
                 }
                 // A new game/loaded state owns a different RAM snapshot.
                 Array.Clear(vertexPageValid);
-                Array.Clear(vertexStagingUsed);
+                Array.Clear(vertexArrayUsed);
+                Array.Clear(vertexMapUsed);
                 Array.Clear(vertexRangeChecked);
                 Array.Clear(vertexLayoutRangeValid);
                 drawGraphicsStateValid = drawIndexBufferBound = drawStateValid = false;
@@ -193,9 +194,20 @@ namespace PX86.GCEmulator.GX
 
             if (result == 0) result = InitializeDraw();
             if (result == 0) result = InitializeCopies();
+            if (result == 0)
+            {
+                Memory.RAM.GpuCopyResolver = ResolvePendingCopy;
+                Memory.RAM.GpuRangeResolver = ResolvePendingRange;
+            }
 
             return result;
         }
+
+        // XFB rows Present copies from a pending copy's slot (copyOutput offset,
+        // scanout input offset), valid while that copy has not resolved.
+        private ulong xfbSlotSequence;
+        private int xfbSlotRowBytes;
+        private readonly System.Collections.Generic.List<(ulong Source, ulong Target)> xfbSlotRegions = new();
 
         private void QueueFrame()
         {
@@ -205,14 +217,15 @@ namespace PX86.GCEmulator.GX
                 uint vertical = RAM.HW_REGS[HWController.VI.VERTICAL];
                 bool interlaced = (vertical & 4) == 0;
                 uint top = RAM.HW_REGS[HWController.VI.XFB_TOP];
-                // XFB base of one field. POFF belongs to the top XFB register
-                // and controls both bases.
+                // XFB base of one field. POFF and XOF (the horizontal pixel
+                // offset, bits 24-27) belong to the top XFB register and apply
+                // to both fields; the bottom register holds only its base.
                 uint FieldAddress(bool topField)
                 {
                     uint selected = topField ? top : RAM.HW_REGS[HWController.VI.XFB_BOTTOM];
                     uint address = selected & 0x00FFFFFF;
                     if ((top & 0x10000000) != 0) address <<= 5;
-                    return address + ((selected >> 24) & 15) * 2;
+                    return address + ((top >> 24) & 15) * 2;
                 }
                 int stride = (int)((RAM.HW_REGS[HWController.VI.PICTURE] >> 16) & 255) * 32;
                 int scanWidth = (int)((RAM.HW_REGS[HWController.VI.WIDTH] >> 16) & 1023);
@@ -245,6 +258,43 @@ namespace PX86.GCEmulator.GX
                 }
                 pendingWidth = imageWidth;
                 pendingHeight = imageHeight;
+                // Rows a pending EFB copy will write (the usual case: the copy
+                // just made) are filled from its readback slot when it resolves,
+                // and Present uploads them from that slot on the GPU meanwhile.
+                CancelPendingFills(pendingWords);
+                xfbSlotSequence = 0;
+                xfbSlotRegions.Clear();
+                int fieldCount = interlaced ? 2 : 1;
+                int rowWords = imageWidth / 2;
+                uint fieldBytes = (uint)((fieldHeight - 1) * stride + imageWidth * 2 + 4);
+                if (RAM.GpuPendingCopies != 0)
+                {
+                    Span<int> spans = stackalloc int[2] { (int)topAddress, (int)bottomAddress };
+                    Span<int> spanBytes = stackalloc int[2] { (fieldHeight - 1) * stride + rowWords * 4, (fieldHeight - 1) * stride + rowWords * 4 };
+                    int slotCopy = ((topAddress | bottomAddress | (uint)stride) & 3) == 0
+                        ? CoveringPendingCopy(spans[..fieldCount], spanBytes[..fieldCount]) : -2;
+                    if (slotCopy >= 0)
+                    {
+                        xfbSlotSequence = pendingCopies[slotCopy].Sequence;
+                        xfbSlotRowBytes = rowWords * 4;
+                        for (int field = 0; field < fieldCount; field++)
+                        {
+                            uint address = field == 0 ? topAddress : bottomAddress;
+                            for (int row = 0; row < fieldHeight; row++)
+                            {
+                                uint source = address + (uint)(row * stride);
+                                int outputRow = interlaced ? row * 2 + field : row;
+                                int target = outputRow * NativeWidth / 2 * 4;
+                                AddPendingFill(slotCopy, pendingWords, target, source, rowWords * 4);
+                                xfbSlotRegions.Add((PendingCopySlotOffset(slotCopy, source), (ulong)target));
+                            }
+                        }
+                        frameQueued = true;
+                        return;
+                    }
+                    RAM.ResolveGpuWrites(topAddress, fieldBytes);
+                    if (interlaced) RAM.ResolveGpuWrites(bottomAddress, fieldBytes);
+                }
                 fixed (uint* ram = RAM.MAIN_RAM)
                 fixed (uint* output = pendingWords)
                 {

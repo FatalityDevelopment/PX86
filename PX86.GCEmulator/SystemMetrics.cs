@@ -201,7 +201,7 @@ namespace PX86.GCEmulator
                 Row("cp", in Cp, false),
                 // CP's total is inclusive of all BP-initiated XFB copies and
                 // other Vulkan work. Do not label that time as FIFO decoding.
-                $"CP drawings {cpDrawCalls,9:N0} / {cpDrawTicks * MsPerTick,6:0.0} ms " +
+                $"CP draw calls {cpDrawCalls,9:N0} / {cpDrawTicks * MsPerTick,6:0.0} ms " +
                     $"(other CP incl XFB: {Math.Max(0, Cp.LastTotalLatency - cpDrawTicks * MsPerTick),6:0.0} ms)",
                 $"CP residual after draw + XFB (includes other BP work): " +
                     $"{Math.Max(0, Cp.LastTotalLatency - cpDrawTicks * MsPerTick - XfbCopy.LastTotalLatency),6:0.0} ms; " +

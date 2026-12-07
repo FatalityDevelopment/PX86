@@ -25,8 +25,9 @@ namespace PX86.GCEmulator.Gekko
         // HID2 bits (PSE/LSQE) already tested set in this CFG section by a PSQ op.
         private uint psqProven;
 
-        // MSR.FP cannot change inside one straight-line CFG section: MTMSR
-        // and RFI transfer control through the hardware boundary. The FIRST
+        // MSR.FP cannot change inside one straight-line CFG section: RFI and
+        // any MTMSR other than an EE-only write transfer control through the
+        // hardware boundary. The FIRST
         // FP instruction keeps the exact fault PC and retired prefix; later
         // FP instructions in the same section reuse the established guard.
         private bool fpSectionEnabled;
@@ -49,14 +50,15 @@ namespace PX86.GCEmulator.Gekko
             pseSectionChecked = false;
             psqProven = 0;
             feGuarded = false;
+            fprfPendingKnown = false;
+            ForgetFpRun();
         }
         private void EmitFpUnitEnabled(uint pc, int retiredBefore)
         {
             if (fpSectionEnabled) return;
             Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x2000);
-            int enabled = Near(0x85);
-            EmitFloatingFault(Gekko.EXC_FPUUnavailable, pc, retiredBefore);
-            Patch(enabled, length);
+            int disabled = Near(0x84);                     // the fault is out of line
+            DeferStub(disabled, () => EmitExceptionEntry(Gekko.EXC_FPUUnavailable, pc, pc, retiredBefore));
             fpSectionEnabled = true;
         }
 
@@ -68,9 +70,8 @@ namespace PX86.GCEmulator.Gekko
             EmitFpUnitEnabled(pc, retiredBefore);
             if (!paired || pairedSectionEnabled) return;
             Bytes(0xf7, 0x81); Dword((160 + 920) * 4); Dword(0x20000000);
-            int ps = Near(0x85);
-            EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
-            Patch(ps, length);
+            int noPs = Near(0x84);                         // the fault is out of line
+            DeferStub(noPs, () => EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true));
             pairedSectionEnabled = true;
         }
 

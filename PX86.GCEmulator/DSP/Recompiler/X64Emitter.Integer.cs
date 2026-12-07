@@ -54,10 +54,12 @@ namespace PX86.GCEmulator.DSP
                     GuestWriteImmediate(30 + d, 0);
                     GuestWriteImmediate(28 + d, 0);
                     if (flagsDead) return true;
+                    BeginStatusWrite();
                     GuestRead(0, DSP.SR);
                     AndImm(0, ~0x3F);
                     OrImm(0, 0x24);
                     GuestWrite(DSP.SR, 0);
+                    EndStatusWrite();
                     return true;
                 case O.ASM_ANDF:
                 case O.ASM_ANDCF:
@@ -202,7 +204,7 @@ namespace PX86.GCEmulator.DSP
                 if (KnownMode(0x4000, out bool sxm)) { if (sxm) EmitSaturatedACMiddle(number); }
                 else
                 {
-                    GuestRead(1, DSP.SR); TestImm(1, 0x4000);
+                    ReadSRMode(1); TestImm(1, 0x4000);
                     int noSat = Jcc(4);
                     EmitSaturatedACMiddle(number);
                     Patch(noSat, Length);
@@ -243,7 +245,7 @@ namespace PX86.GCEmulator.DSP
                 }
                 else
                 {
-                    GuestRead(1, DSP.SR); TestImm(1, 0x4000);
+                    ReadSRMode(1); TestImm(1, 0x4000);
                     int noExtend = Jcc(4);
                     GuestWriteImmediate(number - 2, 0);
                     Mov32(2, 0); ShlImm(2, 16); SarImm(2, 31);
@@ -330,8 +332,10 @@ namespace PX86.GCEmulator.DSP
             int fitsMiddle = Jcc(4); // JE
             OrImm(1, 0x10);
             Patch(fitsMiddle, Length);
+            BeginStatusWrite();
             GuestRead(0, DSP.SR); AndImm(0, ~0x3F); Or32(0, 1);
             GuestWrite(DSP.SR, 0);
+            EndStatusWrite();
         }
     }
 }

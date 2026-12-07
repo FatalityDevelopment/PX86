@@ -29,7 +29,7 @@ namespace PX86.GCEmulator.HWController
                             LastError = PE.LastError;
                             return result;
                         }
-                        if (displayList && value >> 24 == 0x52) return 0;
+                        if (value >> 24 == 0x52) return 0;
                     }
                     while (length - consumed >= 5 && data[consumed] == 0x61);
                     continue;
@@ -135,14 +135,61 @@ namespace PX86.GCEmulator.HWController
                         LastError = "GX primitive requires the Vulkan renderer.";
                         return Gekko.Gekko.HardwareUnavailable;
                     }
+                    // A run of complete list primitives has one unchanged CP/XF/BP
+                    // state and one RAM view. Append adjacent records before draw
+                    // preparation; never cross a command, partial packet or burst.
+                    int drawEnd = consumed;
+                    uint firstDrawVertices = VertexCount;
+                    uint drawPrimitive = Packet.Address;
+                    uint primitiveSize = (Packet.Address & 0xF8) switch
+                    {
+                        0x80 or 0x88 => 4,
+                        0x90 => 3,
+                        0xA8 => 2,
+                        0xB8 => 1,
+                        0x98 or 0xA0 when VertexCount == 3 => 3,
+                        _ => 0
+                    };
+                    bool singleTriangle = (Packet.Address & 0xF8) is 0x98 or 0xA0;
+                    int mergedDraws = 0, mergedCalls = 0;
+                    if (primitiveSize != 0 && VertexCount != 0)
+                    {
+                        while (VertexCount % primitiveSize == 0 && length - consumed >= 3 &&
+                            data[consumed] == Packet.Address)
+                        {
+                            int records = (data[consumed + 1] << 8) | data[consumed + 2];
+                            if (records == 0 || (singleTriangle && records != 3) ||
+                                records > RAM.GX_MAX_VERTICES - VertexCount ||
+                                records > (length - consumed - 3) / stride) break;
+                            uint firstVertex = VertexCount;
+                            result = LoadVertices(slot, data + consumed + 3, records);
+                            if (result < 0) return result;
+                            consumed += 3 + records * stride;
+                            mergedCalls++;
+                            if (VertexCount - firstVertex >= primitiveSize) mergedDraws++;
+                        }
+                        // Separate three-vertex strips/fans are independent triangles.
+                        if (mergedCalls != 0 && singleTriangle) drawPrimitive = 0x90u | (Packet.Address & 7);
+                    }
                     long drawStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    result = HWController.gx.Draw(Packet.Address, VertexCount);
+                    result = HWController.gx.Draw(drawPrimitive, VertexCount);
+                    if (result >= 0 && mergedDraws != 0)
+                    {
+                        HWController.gx.DrawCount += (ulong)mergedDraws;
+                        if (SystemMetrics.Enabled) SystemMetrics.GxMergedNativeDraws += (ulong)mergedDraws;
+                    }
                     if (drawStart != 0)
                     {
                         SystemMetrics.CpDrawTicks += System.Diagnostics.Stopwatch.GetTimestamp() - drawStart;
                         SystemMetrics.CpDrawCalls++;
                     }
-                    if (result < 0) { LastError = HWController.gx.ErrorContext; return result; }
+                    if (result < 0)
+                    {
+                        consumed = drawEnd;
+                        VertexCount = firstDrawVertices;
+                        LastError = HWController.gx.ErrorContext;
+                        return result;
+                    }
                     VertexCount = 0;
                     Packet = default;
                     continue;
@@ -291,6 +338,7 @@ namespace PX86.GCEmulator.HWController
                             LastError = "GX indexed XF load exceeds its source or destination backing.";
                             return Gekko.Gekko.HardwareUnavailable;
                         }
+                        RAM.ResolveGpuWrites((uint)address, count * 4);
                         if ((address & 3) == 0)
                         {
                             // XF indexed arrays already contain numeric guest
@@ -321,7 +369,7 @@ namespace PX86.GCEmulator.HWController
                     }
                     case Command.BPValue:
                     {
-                        bool refreshList = displayList && Packet.Value >> 24 == 0x52;
+                        bool refreshSource = Packet.Value >> 24 == 0x52;
                         int result = PE.WriteBP(Packet.Value);
                         if (result < 0)
                         {
@@ -329,7 +377,7 @@ namespace PX86.GCEmulator.HWController
                             return result;
                         }
                         Packet = default;
-                        if (refreshList) return 0;
+                        if (refreshSource) return 0;
                         continue;
                     }
                 }

@@ -116,6 +116,8 @@ namespace PX86.GCEmulator.Gekko
             // All three instruction-cache arrays have already been cleared.
             // Their owner pointers are now unreachable; reuse the native slabs.
             gekkoOwners.ReleaseAll();
+            blockLabels.Clear();
+            promotedStubs.Clear();
             Array.Clear(instructionBankArea, CodePageMapOffset, 1 << 20);
             owner?.tlb.ClearCodePages();
         }
@@ -125,6 +127,7 @@ namespace PX86.GCEmulator.Gekko
             Array.Clear(instructionBankArea);
             Array.Clear(instructionBanks);
             gekkoOwners.ReleaseAll();
+            blockLabels.Clear();
         }
 
         private static bool LiveOwner(CodeOwner item)
@@ -248,9 +251,8 @@ namespace PX86.GCEmulator.Gekko
                 child->cacheValid = 0;
                 if (child->isBlockHead != 0 && child->x86DelegatePtr != 0)
                 {
-                    if (cpu.runState->ActiveCodeHead == (nint)child &&
-                        cpu.runState->ActiveCodeEntry == child->x86DelegatePtr)
-                        cpu.runState->ActiveCodeInvalidated = true;
+                    if (cpu.runState->ActiveCodeEntry == child->x86DelegatePtr)
+                        cpu.runState->ActiveCodeEntry = 0;   // the executing block
                     child->x86Count = 0;
                     UnlinkEntry(child->x86DelegatePtr);
                     child->x86DelegatePtr = 0;
@@ -268,9 +270,8 @@ namespace PX86.GCEmulator.Gekko
                     head->x86Count = 0;
                     UnlinkEntry(head->x86DelegatePtr);
                     head->x86DelegatePtr = 0;
-                    if (cpu.runState->ActiveCodeHead == item.Head &&
-                        cpu.runState->ActiveCodeEntry == item.Entry)
-                        cpu.runState->ActiveCodeInvalidated = true;
+                    if (cpu.runState->ActiveCodeEntry == item.Entry)
+                        cpu.runState->ActiveCodeEntry = 0;
                 }
                 child->ownerCount = 0;
                 word++;

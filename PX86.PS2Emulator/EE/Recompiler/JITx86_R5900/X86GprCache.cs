@@ -101,6 +101,37 @@ namespace PX86.PS2Emulator.EE
                 return slot;
             }
 
+            // The slot Allocate(p, guest) would give an uncached guest right now, without
+            // assigning it (the same choice, made from the same state).
+            internal static int PeekAllocate(X64RegPlan p, int guest)
+            {
+                int[] g = p.GprCacheGuest;
+                for (int i = 0; i < g.Length; i++)
+                    if (g[i] < 0)
+                        return i;
+                int slot = p.GprCacheVictim;
+                for (int i = 0; i < g.Length; i++)
+                {
+                    if ((p.GprCacheWantMask & (1u << g[i])) == 0)
+                    {
+                        slot = i;
+                        break;
+                    }
+                }
+                if ((p.GprCacheWantMask & (1u << g[slot])) != 0)
+                {
+                    for (int i = 0; i < g.Length; i++)
+                    {
+                        if ((p.GprCacheNearMask & (1u << g[i])) == 0)
+                        {
+                            slot = i;
+                            break;
+                        }
+                    }
+                }
+                return slot;
+            }
+
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             internal static void Read64(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
             {
@@ -116,8 +147,43 @@ namespace PX86.PS2Emulator.EE
             internal static void Read32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest)
             {
                 int s = Find(p, guest);
-                if (s >= 0) x.MovReg32Reg32(dst, Hosts[s]);
+                if (s >= 0)
+                {
+                    // dst is the guest's own host register only for an in-place ALU
+                    // operation, whose next step is a 32-bit operation or a sign extension
+                    // of the low half: neither reads the upper half the copy would clear.
+                    if (dst != Hosts[s]) x.MovReg32Reg32(dst, Hosts[s]);
+                }
                 else x.Mov32(dst, p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            // dst = low 32 bits of guest + imm (an effective address): one LEA from the host
+            // register when the guest is cached, else the bank load and an ADD.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void ReadAddress32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest, int imm)
+            {
+                int s = Find(p, guest);
+                if (s >= 0 && imm != 0)
+                {
+                    x.Lea32(dst, Hosts[s], imm);
+                    return;
+                }
+                Read32(x, p, dst, guest);
+                if (imm != 0)
+                    x.Add32Imm(dst, imm);
+            }
+
+            // The host register holding the guest, or RAX after loading it from the bank
+            // (a store's source needs no copy when it is cached).
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static X64Reg Source64(X64Emitter x, X64RegPlan p, int guest, bool wide)
+            {
+                int s = Find(p, guest);
+                if (s >= 0)
+                    return Hosts[s];
+                if (wide) x.Mov64(X64Reg.RAX, p.GPrBase, X64RegPlan.GprOffset(guest));
+                else x.Mov32(X64Reg.RAX, p.GPrBase, X64RegPlan.GprOffset(guest));
+                return X64Reg.RAX;
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

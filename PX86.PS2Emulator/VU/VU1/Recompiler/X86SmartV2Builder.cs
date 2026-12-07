@@ -98,10 +98,202 @@ namespace PX86.PS2Emulator.VU.VU1
             internal int[] EntryOffset;
             internal int PairCount;
             internal int RootCount;
+            // Each pair's code offset (-1 outside the image), for the profiler's names.
+            internal int[] PairOffsets = System.Array.Empty<int>();
+            // The image names VU1 code addresses only through these imm32s (an address times
+            // RelocScale: 1 a pair, 2 a Position, 8 a byte address) and the flag latch disp32s
+            // (scale 0: the latch is the producer's pair & 7), and points into itself only
+            // through these imm64s / table slots. A copy at another base adds the pair delta
+            // times the scale to every imm32, moves every latch by the delta, and adds the
+            // copy's displacement to every pointer (RelocateSmartV2Program); the code itself
+            // is the same.
+            internal int[] RelocOffsets = System.Array.Empty<int>();
+            internal byte[] RelocScale = System.Array.Empty<byte>();
+            internal int[] PointerOffsets = System.Array.Empty<int>();
+        }
+
+        // A discovered program: what CompileSmartV2Program would compile, before any code is
+        // emitted. Its key (SmartV2PlanKey) says when a program already compiled at another
+        // base is the same program. The arrays come from the compile scratch: a plan is
+        // emitted (or dropped) before the next one is discovered.
+        internal sealed class SmartV2Plan
+        {
+            internal long CompileStarted;
+            internal VU1.VU_ICacheEntry[] D = null!;
+            internal bool[] IsBranch = null!, IsLinkBranch = null!, IsUnconditional = null!;
+            internal int[] StaticTarget = null!;
+            internal bool[] FlagReader = null!, FlagProducer = null!;
+            internal bool StickyReader;
+            internal int RootPair, Region, PairTotal;
+            internal bool Full;
+            internal bool[] InProgram = null!, Root = null!, WorstRoot = null!;
+        }
+
+        // The relocations of the smartV2 program being emitted (RecordV2Reloc).
+        private static readonly List<int> _v2RelocOffsets = new List<int>(1024);
+        private static readonly List<byte> _v2RelocScale = new List<byte>(1024);
+
+        // The imm32 just emitted (the instruction's last four bytes) is a VU1 code address:
+        // a pair index (scale 1), a Position (2) or a byte address (8); or (scale 0) the
+        // disp32 just emitted is a flag latch. Only smartV2 records.
+        private static void RecordV2Reloc(X64Emitter x, int scale)
+        {
+            if (!_smartV2Emit)
+                return;
+            _v2RelocOffsets.Add(x.Position - 4);
+            _v2RelocScale.Add((byte)scale);
+        }
+
+        internal static SmartV2Compiled CompileSmartV2Program(int rootPair, int[] regionOf, bool[]? stopAt)
+        {
+            SmartV2Plan? plan = DiscoverSmartV2Program(rootPair, regionOf, stopAt);
+            return plan == null ? null! : EmitSmartV2Program(plan);
+        }
+
+        // The program's identity apart from where it sits: its pairs relative to the lowest
+        // one (base), their words, its roots in discovery order, the worst-case roots, the
+        // words at every static branch target, and the one whole-image input (a sticky STATUS
+        // reader anywhere). Two plans with equal keys compile to the same code but for the
+        // relocations. plain: nothing in it depends on where it sits -- no pair 0, nothing
+        // within two pairs of the end of micro memory, every static target inside it without
+        // wrapping -- so it can be copied to, or from, any other plain base.
+        internal static int[] SmartV2PlanKey(SmartV2Plan plan, out int basePair, out bool plain)
+        {
+            const int PairCount = PairIndexMask + 1;
+            bool[] inProgram = plan.InProgram;
+            VU1.VU_ICacheEntry[] d = plan.D;
+            uint[] code = _vu.CodeMem;
+            basePair = -1;
+            int last = -1;
+            for (int i = 0; i < PairCount; i++)
+            {
+                if (!inProgram[i])
+                    continue;
+                if (basePair < 0)
+                    basePair = i;
+                last = i;
+            }
+            plain = basePair > 0 && last + 2 < PairCount;
+            var key = new List<int>(8 + plan.PairTotal * 4);
+            key.Add(plan.Full ? 1 : 0);
+            key.Add(plan.StickyReader ? 1 : 0);
+            key.Add(plan.PairTotal);
+            for (int i = basePair; i >= 0 && i <= last; i++)
+            {
+                if (!inProgram[i])
+                    continue;
+                key.Add(i - basePair);
+                key.Add((int)code[i * 2]);
+                key.Add((int)code[i * 2 + 1]);
+                key.Add((plan.Root[i] ? 1 : 0) | (plan.WorstRoot[i] ? 2 : 0));
+                if (plan.IsBranch[i] && !d[i].I_BIT && d[i].LowerIndex is not (L.ASM_LOWER_JR or L.ASM_LOWER_JALR))
+                {
+                    int target = i + 1 + d[i].L_IMM11;
+                    if (target < 0 || target >= PairCount)
+                        plain = false;
+                    int t = target & PairIndexMask;
+                    key.Add(target - basePair);
+                    key.Add((int)code[t * 2]);
+                    key.Add((int)code[t * 2 + 1]);
+                }
+            }
+            // What emission reads just outside the program: the pair before each run (a
+            // branch whose delay pair the run starts with -- its kind, target, and whether the
+            // pairs it hands to read a VI) and whether the pair after each run reads a VI.
+            for (int i = basePair; i >= 0 && i <= last; i++)
+            {
+                if (!inProgram[i])
+                    continue;
+                if (i == 0 || !inProgram[i - 1])
+                {
+                    int b = (i - 1) & PairIndexMask;
+                    key.Add(-2);
+                    key.Add(i - basePair);
+                    if (i > 0 && plan.IsBranch[b])
+                    {
+                        int t = plan.StaticTarget[b];
+                        key.Add(t < 0 ? int.MinValue : t - basePair);
+                        key.Add((plan.IsUnconditional[b] ? 1 : 0) |
+                            (t >= 0 && BranchReadsVi(d[t]) ? 2 : 0) |
+                            (BranchReadsVi(d[(b + 2) & PairIndexMask]) ? 4 : 0));
+                    }
+                    else
+                        key.Add(int.MaxValue);
+                }
+                if (!inProgram[(i + 1) & PairIndexMask])
+                {
+                    key.Add(-3);
+                    key.Add(i - basePair);
+                    key.Add(BranchReadsVi(d[(i + 1) & PairIndexMask]) ? 1 : 0);
+                }
+            }
+            List<int> roots = _smartGenericCollections.Roots;
+            key.Add(-1);
+            for (int r = 0; r < roots.Count; r++)
+                key.Add(roots[r] - basePair);
+            return key.ToArray();
+        }
+
+        private static bool BranchReadsVi(in VU1.VU_ICacheEntry p) =>
+            !p.I_BIT && p.LowerIndex is L.ASM_LOWER_IBEQ or L.ASM_LOWER_IBNE or L.ASM_LOWER_IBGEZ or
+                L.ASM_LOWER_IBGTZ or L.ASM_LOWER_IBLEZ or L.ASM_LOWER_IBLTZ;
+
+        // A copy of a compiled program delta pairs away, into dest (ImageBytes long, in the
+        // smartV2 range). Only plain programs are copied, to plain bases.
+        internal static SmartV2Compiled RelocateSmartV2Program(SmartV2Compiled master, int delta, IntPtr dest)
+        {
+            const int PairCount = PairIndexMask + 1;
+            int bytes = master.ImageBytes;
+            Buffer.MemoryCopy((void*)master.Image, (void*)dest, bytes, bytes);
+            byte* image = (byte*)dest;
+            int[] offsets = master.RelocOffsets;
+            byte[] scale = master.RelocScale;
+            for (int k = 0; k < offsets.Length; k++)
+            {
+                int* site = (int*)(image + offsets[k]);
+                if (scale[k] != 0)
+                    *site += delta * scale[k];
+                else
+                    *site = St.FlagLatch + ((((*site - St.FlagLatch) >> 2) + delta) & 7) * 4;
+            }
+            long moved = (long)dest - (long)master.Image;
+            int[] pointers = master.PointerOffsets;
+            for (int k = 0; k < pointers.Length; k++)
+                *(long*)(image + pointers[k]) += moved;
+
+            var copy = new SmartV2Compiled
+            {
+                Image = dest,
+                ImageBytes = bytes,
+                InProgram = new bool[PairCount],
+                EntryOffset = new int[PairCount],
+                PairCount = master.PairCount,
+                RootCount = master.RootCount,
+                PairOffsets = new int[PairCount],
+                RelocOffsets = master.RelocOffsets,
+                RelocScale = master.RelocScale,
+                PointerOffsets = master.PointerOffsets,
+            };
+            for (int i = 0; i < PairCount; i++)
+            {
+                copy.EntryOffset[i] = -1;
+                copy.PairOffsets[i] = -1;
+            }
+            for (int i = 0; i < PairCount; i++)
+            {
+                int to = i + delta;
+                if (!master.InProgram[i] || (uint)to >= PairCount)
+                    continue;
+                copy.InProgram[to] = true;
+                copy.EntryOffset[to] = master.EntryOffset[i];
+                copy.PairOffsets[to] = master.PairOffsets.Length == PairCount ? master.PairOffsets[i] : -1;
+            }
+            JITx86ExecutableMemory.NameArenaRegion(dest, bytes, "smartV2 program (copy)", copy.PairOffsets);
+            return copy;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        internal static SmartV2Compiled CompileSmartV2Program(int rootPair, int[] regionOf, bool[]? stopAt)
+        internal static SmartV2Plan? DiscoverSmartV2Program(int rootPair, int[] regionOf, bool[]? stopAt)
         {
             SmartArrayScratch arrayScratch = _smartGenericArrays;
             if (arrayScratch == null)
@@ -271,6 +463,52 @@ namespace PX86.PS2Emulator.VU.VU1
                     p++;
                 }
             }
+
+            return new SmartV2Plan
+            {
+                CompileStarted = compileStarted,
+                D = d,
+                IsBranch = isBranch,
+                IsLinkBranch = isLinkBranch,
+                IsUnconditional = isUnconditional,
+                StaticTarget = staticTarget,
+                FlagReader = flagReader,
+                FlagProducer = flagProducer,
+                StickyReader = stickyReader,
+                RootPair = rootPair,
+                Region = region,
+                PairTotal = pairTotal,
+                Full = stopAt == null,
+                InProgram = inProgram,
+                Root = root,
+                WorstRoot = worstRoot,
+            };
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        internal static SmartV2Compiled EmitSmartV2Program(SmartV2Plan plan)
+        {
+            const int PairCount = PairIndexMask + 1;
+            // The scratch the plan was discovered in (a plan is emitted before the next one
+            // is discovered).
+            SmartArrayScratch arrayScratch = _smartGenericArrays;
+            SmartGenericCollections collections = _smartGenericCollections;
+            long compileStarted = plan.CompileStarted;
+            VU1.VU_ICacheEntry[] d = plan.D;
+            bool[] isBranch = plan.IsBranch;
+            bool[] isLinkBranch = plan.IsLinkBranch;
+            bool[] isUnconditional = plan.IsUnconditional;
+            int[] staticTarget = plan.StaticTarget;
+            bool[] flagReader = plan.FlagReader;
+            bool[] flagProducer = plan.FlagProducer;
+            bool stickyReader = plan.StickyReader;
+            int region = plan.Region;
+            bool full = plan.Full;
+            bool[] inProgram = plan.InProgram;
+            bool[] root = plan.Root;
+            bool[] worstRoot = plan.WorstRoot;
+            List<int> roots = collections.Roots;
+            int pairTotal = plan.PairTotal;
 
             // ---- MAC/STATUS liveness ----------------------------------------------
             // A producer's flags are observable until a later producer that DOES publish is
@@ -1520,6 +1758,8 @@ namespace PX86.PS2Emulator.VU.VU1
 
             _smartEmit = true;
             _smartV2Emit = true;
+            _v2RelocOffsets.Clear();
+            _v2RelocScale.Clear();
             X64Emitter x = AcquireCompileEmitter();
             // Code positions: codePos[pair] is the fast copy, codePos[PairCount + pair] the
             // live copy through its gate, codePos[2 * PairCount + pair] the live copy past
@@ -1591,6 +1831,114 @@ namespace PX86.PS2Emulator.VU.VU1
                 jrHi = i;
             }
 
+            // ---- the relevant-pipe gate -------------------------------------------
+            // A producer in stage k can stall only the pairs issued while it is still in the
+            // pipe: pair i and, along every way on, at most 2 - k more. One that none of those
+            // reads (register and a lane) changes no stall and no cycle count, and since a
+            // pair that leaves the image (exit, event, budget) resumes on the same way on, its
+            // absence from the fast copy's out-pipe is never seen either. So when the exact
+            // gate misses, the fast copy is still exact if every producer that matters agrees:
+            // a compiled one any of those pairs reads is in the run-time pipe at its place,
+            // and no run-time producer in a place where the compiled pipe holds nothing that
+            // matters is read by them. Ways on not known here (a computed jump, a pair outside
+            // the image) keep the live copy.
+            var gateReads = new List<uint>[3] { new List<uint>(16), new List<uint>(16), new List<uint>(16) };
+            var gateFrontier = new List<int>(8);
+            var gateNext = new List<int>(8);
+            var relevantMiss = new List<int>(16);
+            bool ReadsWithin(int start, int depth, List<uint> reads)
+            {
+                reads.Clear();
+                gateFrontier.Clear();
+                gateFrontier.Add(start);
+                for (int step = 0; step < depth; step++)
+                {
+                    gateNext.Clear();
+                    foreach (int j in gateFrontier)
+                    {
+                        if (!inProgram[j])
+                            return false;
+                        ref VU1.VU_ICacheEntry pj = ref d[j];
+                        if ((pj.FmacRead0 & 0x200u) != 0) reads.Add(pj.FmacRead0);
+                        if ((pj.FmacRead1 & 0x200u) != 0) reads.Add(pj.FmacRead1);
+                        if ((pj.FmacRead2 & 0x200u) != 0) reads.Add(pj.FmacRead2);
+                        if ((pj.FmacRead3 & 0x200u) != 0) reads.Add(pj.FmacRead3);
+                        if (step == depth - 1)
+                            continue;
+                        // The next pair always (a delay pair can be entered without its branch
+                        // having run), and the branch target when this is a delay pair.
+                        gateNext.Add((j + 1) & PairIndexMask);
+                        if (j > 0 && isBranch[j - 1])
+                        {
+                            int t = staticTarget[j - 1];
+                            if (t < 0)
+                                return false;
+                            gateNext.Add(t);
+                        }
+                    }
+                    gateFrontier.Clear();
+                    gateFrontier.AddRange(gateNext);
+                }
+                return true;
+            }
+            static bool ReadHazard(uint pd, List<uint> reads)
+            {
+                foreach (uint rd in reads)
+                    if ((rd & 0x1Fu) == (pd & 0x1Fu) && (rd & pd & 0x1E0u) != 0)
+                        return true;
+                return false;
+            }
+            void EmitRelevantPipeGate(X64Emitter x, int i)
+            {
+                // gateReads[k]: the reads of the pairs a stage-k producer can still stall.
+                if (!ReadsWithin(i, 3, gateReads[0]) || !ReadsWithin(i, 2, gateReads[1]) || !ReadsWithin(i, 1, gateReads[2]))
+                    return;
+                relevantMiss.Clear();
+                for (int k = 0; k < 3; k++)
+                {
+                    uint compiledStage = k == 0 ? fIn0[i] : k == 1 ? fIn1[i] : fIn2[i];
+                    List<uint> reads = gateReads[k];
+                    for (int h = 0; h < 2; h++)
+                    {
+                        uint c = (compiledStage >> (16 * h)) & 0xFFFFu;
+                        bool matters = (c & 0x200u) != 0 && ReadHazard(c, reads);
+                        if (!matters && reads.Count == 0)
+                            continue;
+                        x.Movzx32FromMem16(RAX, Reg.Vu, Vu.FmacPipe + k * 4 + h * 2);
+                        if (matters)
+                        {
+                            x.Cmp32Imm(RAX, (int)c);
+                            relevantMiss.Add(x.JnzRel32Placeholder());
+                            continue;
+                        }
+                        x.Test32Imm(RAX, 0x200);
+                        int noProducer = x.JzRel32Placeholder();
+                        x.MovReg32Reg32(R8, RAX);
+                        x.And32Imm(R8, 0x1F);
+                        for (int a = 0; a < reads.Count; a++)
+                        {
+                            uint reg = reads[a] & 0x1Fu;
+                            bool seen = false;
+                            for (int b = 0; b < a && !seen; b++)
+                                seen = (reads[b] & 0x1Fu) == reg;
+                            if (seen)
+                                continue;
+                            uint lanes = 0;
+                            for (int b = a; b < reads.Count; b++)
+                                if ((reads[b] & 0x1Fu) == reg)
+                                    lanes |= reads[b] & 0x1E0u;
+                            x.Cmp32Imm(R8, (int)reg);
+                            int other = x.JnzRel32Placeholder();
+                            x.Test32Imm(RAX, (int)lanes);
+                            relevantMiss.Add(x.JnzRel32Placeholder());
+                            x.PatchRel32(other, x.Position);
+                        }
+                        x.PatchRel32(noProducer, x.Position);
+                    }
+                }
+                jumpPos.Add(x.JmpRel32Placeholder()); jumpPair.Add(i); jumpKind.Add(0);
+                foreach (int m in relevantMiss) x.PatchRel32(m, x.Position);
+            }
 
             for (int mode = 0; mode < 2; mode++)
             for (int i = 0; i < PairCount; i++)
@@ -1654,6 +2002,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     foreach (int h in gateHits) x.PatchRel32(h, x.Position);
                     jumpPos.Add(x.JmpRel32Placeholder()); jumpPair.Add(i); jumpKind.Add(0);
                     foreach (int m in gateMisses) x.PatchRel32(m, x.Position);
+                    EmitRelevantPipeGate(x, i);
                 }
                 codePos[(live ? 2 * PairCount : 0) + i] = x.Position;
                 _smartPipeLive = live;
@@ -1798,6 +2147,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     ConsoleOutput.PrintLine(ConsoleColor.Red,
                         $"[smartVU1] pair 0x{i * 8:X4} emitter refused: upper={p.UpperIndex} lower={p.LowerIndex}");
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, i * 2);
+                    RecordV2Reloc(x, 2);
                     EmitSmartNow(x);
                     EmitCallRoutine(x, SmartMaterializeSlot);
                     EmitJumpToRoutine(x, Routine.FinishProgram);
@@ -1877,6 +2227,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, ((i + 1) & PairIndexMask) * 2);
+                    RecordV2Reloc(x, 2);
                     EmitJumpToRoutine(x, SmartToDispatchSlot);
                 }
                 else if (!live && !Fits(i, i + 1))
@@ -2042,7 +2393,10 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.Movzx32FromMem8(RAX, X64Reg.RSP, Reg.ScratchBranch);
                         x.MovMem32(Reg.State, St.BranchPending, RAX);
                         if (staticTarget[i - 1] >= 0)
+                        {
                             x.MovMem32Imm32(Reg.State, St.BranchTarget, (staticTarget[i - 1] << 3) & 0x3FFF);
+                            RecordV2Reloc(x, 8);
+                        }
                         else
                         {
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);
@@ -2051,7 +2405,9 @@ namespace PX86.PS2Emulator.VU.VU1
                     }
 
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, i * 2);
+                    RecordV2Reloc(x, 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                    RecordV2Reloc(x, 1);
                     x.MovReg64Imm64(RAX, 0);
                     immPos.Add(x.Position - 8); immPair.Add(i); immKind.Add(2);
                     x.MovMem64(Reg.State, St.SmartResume, RAX);
@@ -2074,7 +2430,10 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.Movzx32FromMem8(RAX, X64Reg.RSP, Reg.ScratchBranch);
                         x.MovMem32(Reg.State, St.BranchPending, RAX);
                         if (staticTarget[i - 1] >= 0)
+                        {
                             x.MovMem32Imm32(Reg.State, St.BranchTarget, (staticTarget[i - 1] << 3) & 0x3FFF);
+                            RecordV2Reloc(x, 8);
+                        }
                         else
                         {
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);
@@ -2083,7 +2442,9 @@ namespace PX86.PS2Emulator.VU.VU1
                     }
 
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, i * 2);
+                    RecordV2Reloc(x, 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                    RecordV2Reloc(x, 1);
                     x.MovReg64Imm64(RAX, 0);
                     immPos.Add(x.Position - 8); immPair.Add(i); immKind.Add(2);
                     x.Xor32RegReg(RDX, RDX);
@@ -2132,7 +2493,10 @@ namespace PX86.PS2Emulator.VU.VU1
 
                     int savedTarget = staticTarget[i];
                     if (savedTarget >= 0)
+                    {
                         x.MovMem32Imm32(Reg.State, St.BranchTarget, (savedTarget << 3) & 0x3FFF);
+                        RecordV2Reloc(x, 8);
+                    }
                     else
                     {
                         x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);
@@ -2140,7 +2504,9 @@ namespace PX86.PS2Emulator.VU.VU1
                     }
                 }
                 x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
+                RecordV2Reloc(x, 2);
                 x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                RecordV2Reloc(x, 1);
                 x.MovReg64Imm64(RAX, 0);
                 immPos.Add(x.Position - 8); immPair.Add(ftKind == 0 ? ftCode : ftPair); immKind.Add(ftKind);
                 // Carrying on inside the run: straight to the code, cached registers intact.
@@ -2169,7 +2535,9 @@ namespace PX86.PS2Emulator.VU.VU1
                         EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
+                    RecordV2Reloc(x, 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                    RecordV2Reloc(x, 1);
                     x.MovReg64Imm64(RAX, 0);
                     immPos.Add(x.Position - 8); immPair.Add(postKick[v]); immKind.Add(4);
                     x.MovReg64Imm64(RDX, 0);
@@ -2187,7 +2555,9 @@ namespace PX86.PS2Emulator.VU.VU1
                     }
                     x.MovMem32Imm32(Reg.State, p.T_BIT ? St.TBitPending : St.DBitPending, 1);
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
+                    RecordV2Reloc(x, 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                    RecordV2Reloc(x, 1);
                     EmitSmartNow(x);
                     EmitCallRoutine(x, SmartMaterializeSlot);
                     EmitJumpToRoutine(x, Routine.Interrupt);
@@ -2202,7 +2572,9 @@ namespace PX86.PS2Emulator.VU.VU1
                         EmitStoreFmacPipe(x, fOut0[i], fOut1[i], fOut2[i]);
                     }
                     x.MovMem32Imm32(Reg.Vu, Vu.Position, next * 2);
+                    RecordV2Reloc(x, 2);
                     x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                    RecordV2Reloc(x, 1);
                     EmitSmartNow(x);
                     EmitCallRoutine(x, SmartMaterializeSlot);
                     EmitJumpToRoutine(x, Routine.FinishProgram);
@@ -2238,7 +2610,9 @@ namespace PX86.PS2Emulator.VU.VU1
                         if (variantOk)
                         {
                             x.MovMem32Imm32(Reg.Vu, Vu.Position, t1 * 2);
+                            RecordV2Reloc(x, 2);
                             x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                            RecordV2Reloc(x, 1);
                             _smartClampedVf = 1u;
                             _smartClampedLanes = 0xF;
                             _smartAccLanes = 0;
@@ -2260,7 +2634,9 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchParkedTarget);
                             x.MovMem32(Reg.State, St.BranchTarget, RAX);
                             x.MovMem32Imm32(Reg.Vu, Vu.Position, t1 * 2);
+                            RecordV2Reloc(x, 2);
                             x.MovMem32Imm32(Reg.Vu, Vu.TPC, t1);
+                            RecordV2Reloc(x, 1);
                             x.MovReg64Imm64(RAX, 0);
                             immPos.Add(x.Position - 8); immPair.Add(t1); immKind.Add(2);
                             x.Xor32RegReg(RDX, RDX);
@@ -2292,6 +2668,7 @@ namespace PX86.PS2Emulator.VU.VU1
                                 x.Mov32(RAX, X64Reg.RSP, Reg.ScratchParkedTarget);
                                 x.MovMem32(Reg.State, St.BranchTarget, RAX);
                                 x.MovMem32Imm32(Reg.Vu, Vu.Position, after * 2);
+                                RecordV2Reloc(x, 2);
                                 x.MovReg64Imm64(RAX, 0);
                                 int kickImm = x.Position - 8;
                                 x.Xor32RegReg(RDX, RDX);
@@ -2306,6 +2683,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchParkedTarget);
                             x.MovMem32(Reg.State, St.BranchTarget, RAX);
                             x.MovMem32Imm32(Reg.Vu, Vu.Position, after * 2);
+                            RecordV2Reloc(x, 2);
                             x.MovReg64Imm64(RAX, 0);
                             int eventImm = x.Position - 8;
                             x.Xor32RegReg(RDX, RDX);
@@ -2331,6 +2709,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             if (t2 >= 0)
                             {
                                 x.MovMem32Imm32(Reg.Vu, Vu.Position, t2 * 2);
+                                RecordV2Reloc(x, 2);
                                 if (inProgram[t2])
                                 {
                                     bool t2Delay = t2 > 0 && inProgram[t2 - 1] && isBranch[t2 - 1];
@@ -2348,6 +2727,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             }
                             x.PatchRel32(parkedNotTaken, x.Position);
                             x.MovMem32Imm32(Reg.Vu, Vu.Position, after * 2);
+                            RecordV2Reloc(x, 2);
                             if (inProgram[after] && after != 0)
                             {
                                 bool afterDelay = inProgram[after - 1] && isBranch[after - 1];
@@ -2367,6 +2747,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.Shr32Imm(RAX, 2);
                             x.MovMem32(Reg.Vu, Vu.Position, RAX);
                             x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                            RecordV2Reloc(x, 1);
                             EmitJumpToRoutine(x, SmartToDispatchSlot);
                         }
                         x.PatchRel32(notParked, x.Position);
@@ -2380,7 +2761,10 @@ namespace PX86.PS2Emulator.VU.VU1
                     void EmitLandingState()
                     {
                         if (target >= 0)
+                        {
                             x.MovMem32Imm32(Reg.Vu, Vu.Position, target * 2);
+                            RecordV2Reloc(x, 2);
+                        }
                         else
                         {
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);     // byte address
@@ -2388,6 +2772,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.MovMem32(Reg.Vu, Vu.Position, RAX);
                         }
                         x.MovMem32Imm32(Reg.Vu, Vu.TPC, i);
+                        RecordV2Reloc(x, 1);
                     }
 
                     // Where the program continues at the target, entered with no branch
@@ -2525,8 +2910,11 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);   // byte address
                             x.Shr32Imm(RAX, 3);
                             x.And32Imm(RAX, PairIndexMask);
-                            if (jrLo != 0)
-                                x.Sub32Imm(RAX, jrLo);
+                            // sub eax, imm32 -- always the imm32 form (even for 0): a copy at
+                            // another base carries its own jrLo.
+                            x.Code.Add(0x2D);
+                            x.Code.AddI32(jrLo);
+                            RecordV2Reloc(x, 1);
                             x.Cmp32Imm(RAX, jrHi - jrLo + 1);
                             int jrOutside = x.JaeRel32Placeholder();
                             x.MovReg64Imm64(RCX, 0);
@@ -2632,8 +3020,9 @@ namespace PX86.PS2Emulator.VU.VU1
                         *(long*)(jrTable + (long)(i - jrLo) * 8) = (long)(image + jrLanding[i]);
             }
             int firstRoot = roots.Count != 0 ? roots[0] : 0;
+            int[] pairOffsets = codePos.AsSpan(0, PairCount).ToArray();
             JITx86ExecutableMemory.NameArenaRegion(image, x.Position,
-                $"smartV2 {(stopAt == null ? "program" : "entry")} @0x{firstRoot * 8:X4}", codePos.AsSpan(0, PairCount).ToArray());
+                $"smartV2 {(full ? "program" : "entry")} @0x{firstRoot * 8:X4}", pairOffsets);
             // The profiler names a sample by the nearest label at or before it: every pair's
             // fast copy, live gate, live copy and both copies' cold code, then the shared
             // entry/credit/reload stubs. Diagnostic only; nothing here is emitted code.
@@ -2656,7 +3045,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 }
                 labelNames.Add("entry/reload stubs");
                 labelOffsets.Add(stubsPos);
-                JITx86ExecutableMemory.NameRegionLabels(image, $"smartV2 {(stopAt == null ? "program" : "entry")} @0x{firstRoot * 8:X4}",
+                JITx86ExecutableMemory.NameRegionLabels(image, $"smartV2 {(full ? "program" : "entry")} @0x{firstRoot * 8:X4}",
                     labelNames.ToArray(), labelOffsets.ToArray());
             }
             for (int k = 0; k < immPos.Count; k++)
@@ -2675,7 +3064,19 @@ namespace PX86.PS2Emulator.VU.VU1
                 EntryOffset = new int[PairCount],
                 PairCount = pairTotal,
                 RootCount = roots.Count,
+                PairOffsets = pairOffsets,
+                RelocOffsets = _v2RelocOffsets.ToArray(),
+                RelocScale = _v2RelocScale.ToArray(),
             };
+            {
+                var pointers = new List<int>(immPos.Count + jrTableImm.Count + 16);
+                pointers.AddRange(immPos);
+                pointers.AddRange(jrTableImm);
+                for (int i = jrLo; i <= jrHi; i++)
+                    if (jrLanding[i] >= 0)
+                        pointers.Add(jrTableOffset + (i - jrLo) * 8);
+                compiled.PointerOffsets = pointers.ToArray();
+            }
             for (int i = 0; i < PairCount; i++)
                 compiled.EntryOffset[i] = inProgram[i] && (root[i] || i == 0 || !inProgram[i - 1]) ? genericEntry[i] : -1;
 
@@ -2709,7 +3110,7 @@ namespace PX86.PS2Emulator.VU.VU1
             SmartV2CompiledPrograms++;
             SmartV2CompiledPairs += pairTotal;
             string compileLine =
-                $"[smartV2] compiled {(stopAt == null ? "program" : "entry stub")} @0x{firstRoot * 8:X4} (region {region}, {SmartV2CompileReason}): {pairTotal} pairs, {roots.Count} entries, " +
+                $"[smartV2] compiled {(full ? "program" : "entry stub")} @0x{firstRoot * 8:X4} (region {region}, {SmartV2CompileReason}): {pairTotal} pairs, {roots.Count} entries, " +
                 $"flags {publishing}/{producers}{(stickyReader ? " (sticky reader)" : "")} ring {ringPublishing}, sticky-only {stickyOnlyPublishing}, clip ring {clipRingPublishing}/{clipProducers}, {staticReads} static flag reads, " +
                 $"{stalledPairs} static stalls, {cachedVf.Count} VF in XMM ({string.Join(",", cachedVf)}), {x.Position} bytes ({(pairTotal != 0 ? x.Position / pairTotal : 0)}/pair)" +
                 $"{(unsupported != 0 ? $", {unsupported} UNSUPPORTED" : "")}" +

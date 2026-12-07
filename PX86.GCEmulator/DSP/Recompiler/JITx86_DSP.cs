@@ -15,6 +15,43 @@ namespace PX86.GCEmulator.DSP
         [StructLayout(LayoutKind.Sequential)]
         internal struct ChainState
         {
+            // Fields read or written by compiled heads come first: their
+            // [rbx+disp8] forms are three bytes shorter than disp32.
+            public long SliceEnd;
+            public long SliceStart;
+            // Lazy SR status (bits 0..5): the operands and result of the last
+            // accumulator status instruction whose status was not computed.
+            // LazyMode = carry mode + 1 (0: SR holds the current status).
+            // Never pending outside the native chain: the chain computes it
+            // before an interrupt service and before returning.
+            public long LazyA;
+            public long LazyB;
+            public long LazyResult;
+            public int Error;
+            public int ActiveBacking;
+            public int ActiveHead;
+            public byte ActiveCodeInvalidated;
+            // Set only by memory-mapped DSP bus accesses. Ordinary data RAM
+            // accesses cannot change DSP control, IRQ, or code ownership.
+            public byte MemoryHardwareEvent;
+            public byte LazyMode;
+            public byte Reserved0;
+            public int ColdAddress;
+            public int ColdValue;
+            public nint ColdContinuation;
+            public int ExtCount;
+            public fixed uint ExtWrites[4];
+            public ulong GuardedEntryCount;
+            // Pinned head descriptor for a repeat-head native link. Cache
+            // invalidation sets ActiveCodeInvalidated before this can be used.
+            public nint ActiveCacheEntry;
+            public ulong NativeSameHeadLinks;
+            // The exit cell of the block whose link missed (set by the link
+            // entry that carries one); the dispatcher fills it on success.
+            public nint PendingLinkCell;
+            // Backing << 16 | index where the last slice stopped: the next
+            // slice may resume there, inside an already compiled head.
+            public int ResumeKey;
             public nint Registers;
             public nint Runtime;
             public nint DataMap;
@@ -25,27 +62,6 @@ namespace PX86.GCEmulator.DSP
             public nint RomCache;
             public nint Stacks;
             public nint StackDepth;
-            public long SliceStart;
-            public long SliceEnd;
-            public int Error;
-            public int ActiveBacking;
-            public int ActiveHead;
-            public byte ActiveCodeInvalidated;
-            public byte Reserved0, Reserved1, Reserved2;
-            public int ColdAddress;
-            public int ColdValue;
-            public nint ColdContinuation;
-            public int ExtCount;
-            public fixed uint ExtWrites[4];
-            public long ProductResult;
-            public ulong GuardedEntryCount;
-            // Pinned head descriptor for a repeat-head native link. Cache
-            // invalidation sets ActiveCodeInvalidated before this can be used.
-            public nint ActiveCacheEntry;
-            public ulong NativeSameHeadLinks;
-            // Set only by memory-mapped DSP bus accesses. Ordinary data RAM
-            // accesses cannot change DSP control, IRQ, or code ownership.
-            public byte MemoryHardwareEvent;
             // Dynamic branch targets: per 4K-word region of the 16-bit PC,
             // (backing index, base address); IRAM at 0, IROM at 0x8000,
             // every other region -1 (no instruction memory).
@@ -73,12 +89,47 @@ namespace PX86.GCEmulator.DSP
         internal static int OffsetColdContinuation = OffsetOf(16);
         internal static int OffsetExtCount = OffsetOf(17);
         internal static int OffsetExtWrites = OffsetOf(18);
-        internal static int OffsetProductResult = OffsetOf(21);
         internal static int OffsetGuardedEntryCount = OffsetOf(22);
         internal static int OffsetActiveCacheEntry = OffsetOf(23);
         internal static int OffsetNativeSameHeadLinks = OffsetOf(24);
         internal static int OffsetMemoryHardwareEvent = OffsetOf(25);
+        internal static int OffsetLazyA = OffsetOf(26);
+        internal static int OffsetLazyB = OffsetOf(27);
+        internal static int OffsetLazyResult = OffsetOf(28);
+        internal static int OffsetLazyMode = OffsetOf(29);
         internal static readonly int OffsetTargetMap = TargetMapOffset();
+        internal static readonly int OffsetPendingLinkCell = PendingLinkCellOffset();
+        internal static readonly int OffsetResumeKey = ResumeKeyOffset();
+        private static int ResumeKeyOffset()
+        {
+            ChainState state = default;
+            return (int)((byte*)&state.ResumeKey - (byte*)&state);
+        }
+        private static int PendingLinkCellOffset()
+        {
+            ChainState state = default;
+            return (int)((byte*)&state.PendingLinkCell - (byte*)&state);
+        }
+
+        // Per-block exit cells: {ICacheEntry* of the last linked head, its
+        // key (backing << 16 | index)}. A cell is only a prediction: its use
+        // re-reads that entry's validity and native entry, so cells are never
+        // cleared, may be shared after wrap-around, and survive recycling.
+        private const int LinkCellCount = 1 << 14;
+        private static readonly long[] linkCells = InitializeLinkCells();
+        private static int nextLinkCell;
+        private static long[] InitializeLinkCells()
+        {
+            long[] cells = GC.AllocateArray<long>(LinkCellCount * 2, pinned: true);
+            for (int i = 0; i < LinkCellCount; i++) cells[i * 2 + 1] = 0x7FFFFFFF; // no key
+            return cells;
+        }
+        internal static nint AllocateLinkCell()
+        {
+            int index = nextLinkCell;
+            nextLinkCell = (index + 1) & (LinkCellCount - 1);
+            fixed (long* cells = linkCells) return (nint)(cells + index * 2);
+        }
         private static int TargetMapOffset()
         {
             ChainState state = default;
@@ -124,11 +175,14 @@ namespace PX86.GCEmulator.DSP
                 17 => (int)((byte*)&state.ExtCount - basePtr),
                 19 => (int)((byte*)&state.InstructionMap - basePtr),
                 20 => (int)((byte*)&state.WidthTable - basePtr),
-                21 => (int)((byte*)&state.ProductResult - basePtr),
                 22 => (int)((byte*)&state.GuardedEntryCount - basePtr),
                 23 => (int)((byte*)&state.ActiveCacheEntry - basePtr),
                 24 => (int)((byte*)&state.NativeSameHeadLinks - basePtr),
                 25 => (int)((byte*)&state.MemoryHardwareEvent - basePtr),
+                26 => (int)((byte*)&state.LazyA - basePtr),
+                27 => (int)((byte*)&state.LazyB - basePtr),
+                28 => (int)((byte*)&state.LazyResult - basePtr),
+                29 => (int)((byte*)&state.LazyMode - basePtr),
                 _ => (int)((byte*)&state.ExtCount - basePtr) + sizeof(int)
             };
         }
@@ -167,8 +221,9 @@ namespace PX86.GCEmulator.DSP
         private static DSP? owner;
         private static nint chainEntry;
         internal static nint ChainLink;
+        // The chain link entered with R11 = the missing block's exit cell.
+        internal static nint ChainLinkCell;
         internal static nint LoopUnwind;
-        internal static nint BoundaryCheck;
         private static nint functionTable;
         // One executable arena committed with the chain. Compilation never
         // allocates executable memory; a full arena flushes the DSP code cache
@@ -245,9 +300,8 @@ namespace PX86.GCEmulator.DSP
             if (!ReferenceEquals(owner, cpu)) return;
             DisposeCode();
             owner = null;
-            ChainLink = 0;
+            ChainLink = ChainLinkCell = 0;
             LoopUnwind = 0;
-            BoundaryCheck = 0;
         }
 
         internal static bool InitializeChain(DSP cpu)
@@ -264,7 +318,7 @@ namespace PX86.GCEmulator.DSP
             }
             if (owner != null) DisposeChain(owner);
             owner = cpu;
-            byte[] code = new X64DspEmitter().EmitChain(out int linkOffset, out int loopOffset, out int boundaryOffset);
+            byte[] code = new X64DspEmitter().EmitChain(out int linkOffset, out int linkCellOffset, out int loopOffset);
             chainEntry = AllocateChain(code);
             if (chainEntry == 0)
             {
@@ -283,8 +337,8 @@ namespace PX86.GCEmulator.DSP
                 return false;
             }
             ChainLink = chainEntry + linkOffset;
+            ChainLinkCell = chainEntry + linkCellOffset;
             LoopUnwind = chainEntry + loopOffset;
-            BoundaryCheck = chainEntry + boundaryOffset;
             byte[] shared = new X64DspEmitter().EmitSharedColdHandlers(out int readOffset, out int writeOffset);
             Marshal.Copy(shared, 0, arena, shared.Length);
             ColdReadHandler = arena + readOffset;
@@ -349,6 +403,11 @@ namespace PX86.GCEmulator.DSP
         {
             DSP cpu = owner!;
             int result = cpu.tlb.TLB_Read_DSP(address, false, out ushort value);
+            // Hardware reads can raise accelerator exceptions, but cannot
+            // change DSP control or instruction memory. Keep ordinary sample
+            // transfers in the native head until an exception needs observing.
+            if (cpu.runState->PendingExceptions != 0)
+                cpu.nativeState->MemoryHardwareEvent = 1;
             return ((long)result << 32) | value;
         }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

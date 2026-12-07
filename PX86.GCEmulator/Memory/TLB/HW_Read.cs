@@ -137,7 +137,7 @@ namespace PX86.GCEmulator.Memory
                 case 0x1028: case 0x102C:
                 case >= 0x2000 and <= 0x2074:
                 case 0x3000: case 0x3004: case 0x300C: case 0x3010:
-                case 0x3014: case 0x3024: case 0x302C:
+                case 0x3014: case 0x3024: case 0x302C: case 0x3030:
                 case 0x4000: case 0x4004: case 0x4008: case 0x400C:
                 case 0x4010: case 0x401C: case 0x4020: case 0x4024:
                 case >= 0x4030 and <= 0x4058:

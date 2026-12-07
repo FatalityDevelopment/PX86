@@ -23,9 +23,9 @@ namespace PX86.PS2Emulator.EE
         private const byte LocalXmm13Rsp = 176;
         private const byte LocalXmm14Rsp = 192;
         private const byte LocalXmm15Rsp = 208;
-        // One resolved mem32 backing slot per selected GPR, SP included. A zero slot
-        // means this runtime CFG path has not resolved the base yet. Every valid MapEntry
-        // already guarantees mem32 != null, so the backing itself is the seed sentinel.
+        // One resolved mem32 backing slot per selected GPR, SP included. Whether this
+        // runtime CFG path has resolved the base yet is the extent slot below: zero
+        // until seeded, so the reuse path's one range check covers it.
         private const int LocalResolvedMem32BaseRsp = 240;
         private const int LocalResolvedMem32Stride = 8;
         // vBase and ramType are cached beside the backing so hot reuse performs no
@@ -357,6 +357,9 @@ namespace PX86.PS2Emulator.EE
             x.MovMem32(FrameBase, LocalResolvedVBaseBaseRsp + ((gpr & 31) * LocalResolvedVBaseStride), src);
         }
 
+        internal static int ResolvedRamTypeSlot(int gpr) =>
+            LocalResolvedRamTypeBaseRsp + ((gpr & 31) * LocalResolvedRamTypeStride);
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void LoadResolvedRamType(X64Emitter x, int gpr, X64Reg dst)
         {
@@ -372,7 +375,8 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void ClearResolvedMemoryBase(X64Emitter x, int gpr)
         {
-            x.MovMem64Imm32(FrameBase, LocalResolvedMem32BaseRsp + ((gpr & 31) * LocalResolvedMem32Stride), 0);
+            // A zero extent is the unseeded sentinel (no offset is below it).
+            x.MovMem32Imm32(FrameBase, LocalResolvedSizeBaseRsp + ((gpr & 31) * LocalResolvedSizeStride), 0);
         }
 
         // Every architectural bank lives in one pinned allocation, so a single base
@@ -494,11 +498,11 @@ namespace PX86.PS2Emulator.EE
             while (memoryResolveMask != 0)
             {
                 int reg = System.Numerics.BitOperations.TrailingZeroCount(memoryResolveMask);
-                int slot = LocalResolvedMem32BaseRsp + (reg * LocalResolvedMem32Stride);
+                int slot = LocalResolvedSizeBaseRsp + (reg * LocalResolvedSizeStride);
                 if (memoryResolveCount >= 2)
-                    x.MovMem64(FrameBase, slot, X64Reg.RAX);
+                    x.MovMem32(FrameBase, slot, X64Reg.RAX);
                 else
-                    x.MovMem64Imm32(FrameBase, slot, 0);
+                    x.MovMem32Imm32(FrameBase, slot, 0);
                 memoryResolveMask &= memoryResolveMask - 1;
             }
 
@@ -588,6 +592,12 @@ namespace PX86.PS2Emulator.EE
         // so this normally emits nothing.
         internal static void EmitFlushVu0PendingFlagAdvance(X64Emitter x, X64RegPlan p)
         {
+            // Safety net: flag-cycle advances a macro carried to the next one.
+            if (p.Vu0PendingFlagCycle != 0)
+            {
+                x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
+                p.Vu0PendingFlagCycle = 0;
+            }
             if (p.Vu0PendingFlagAdvance == 0)
                 return;
             x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersNextFlagWriteOffset);
@@ -988,6 +998,90 @@ namespace PX86.PS2Emulator.EE
             return toLabel;
         }
 
+        // The taken back edge of a countdown delay loop: the body is ADDIU rs, rs, -1 and
+        // NOPs, the branch BNE rs, $zero back to the body's first instruction, its delay
+        // slot a NOP -- every pass costs exactly cyclesPerPass and changes nothing but rs
+        // and COUNT. The back edge's tests run as EmitUpBranchInBlock runs them; when they
+        // pass, the passes the loop would still make are worked out at once instead of
+        // run: it leaves after pass j at the first j where rs reaches zero (through the
+        // branch's not-taken path, at notTakenTail) or where a back-edge test fails (the
+        // budget, or a pending interrupt maturing -- the same terminal exit). Nothing the
+        // tests read can change inside such a loop (no store, no COP0, no exception), so
+        // the pass they first fail at is ceil(distance / cyclesPerPass). The polling-mode
+        // update every passing back edge repeats is made once.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public static void EmitCountdownLoopBackEdge(X64Emitter x, X64RegPlan p, int targetIndex, int rs, int cyclesPerPass, int notTakenTail)
+        {
+            int interruptMature = EmitMatureInterruptTest(x);
+            x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
+            int overBudget = x.JnsRel32Placeholder();
+            x.MovReg64Imm64(X64Reg.R10, p.CurrentCacheBasePtr + ((long)targetIndex * ICacheEntrySize));
+            x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
+            int invalidated = x.JzRel32Placeholder();
+            x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
+            int skipPolling = x.JnzRel32Placeholder();
+            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R10, ChainIsPollingOffset);
+            x.MovMem8FromReg8(X64Reg.RSI, RunStatePollingModeOffset, X64Reg.RDX);
+            x.PatchRel32(skipPolling, x.Position);
+
+            // R9D = rs (non-zero here). ECX = cycles to the nearest back-edge test that fails:
+            // the budget, or a pending interrupt (outside a handler) maturing -- both > 0, the
+            // tests having just passed.
+            int gpr = X64RegPlan.GprOffset(rs);
+            x.Mov32(X64Reg.R9, p.GPrBase, gpr);
+            x.Mov32(X64Reg.RCX, FrameBase, ChainCycleLimitRsp);
+            x.Sub32RegReg(X64Reg.RCX, ChainCountReg);
+            int noIrqA, noIrqB = -1;
+            if (InterruptFlagsPacked)
+            {
+                x.CmpMem16Imm8(X64Reg.RSI, RunStatePendingInterruptOffset, 1);
+                noIrqA = x.JnzRel32Placeholder();
+            }
+            else
+            {
+                x.TestMem8Imm8(X64Reg.RSI, RunStatePendingInterruptOffset, 1);
+                noIrqA = x.JzRel32Placeholder();
+                x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
+                noIrqB = x.JnzRel32Placeholder();
+            }
+            x.Mov32(X64Reg.RDX, X64Reg.RSI, RunStateInterruptExecCountOffset);
+            x.Sub32RegReg(X64Reg.RDX, ChainCountReg);
+            x.Cmp32RegReg(X64Reg.RDX, X64Reg.RCX);
+            x.Cmovl32RegReg(X64Reg.RCX, X64Reg.RDX);
+            x.PatchRel32(noIrqA, x.Position);
+            if (noIrqB >= 0) x.PatchRel32(noIrqB, x.Position);
+
+            // RAX = the pass whose back edge would fail: ceil(ECX / cyclesPerPass).
+            x.MovReg32Reg32(X64Reg.RAX, X64Reg.RCX);                    // zero-extends
+            x.Add64Imm(X64Reg.RAX, cyclesPerPass - 1);
+            x.Xor32RegReg(X64Reg.RDX, X64Reg.RDX);
+            x.MovReg32Imm32(X64Reg.R8, cyclesPerPass);
+            x.Code.Add(0x49); x.Code.Add(0xF7); x.Code.Add(0xF0);       // div r8
+            x.MovReg32Reg32(X64Reg.R8, X64Reg.R9);                      // rs as unsigned, zero-extended
+            x.Cmp64RegReg(X64Reg.RAX, X64Reg.R8);
+            int failsFirst = x.JbRel32Placeholder();
+
+            // rs reaches zero first, on pass rs: rs = 0, then the not-taken path's tail.
+            x.Imul32RegRegImm32(X64Reg.RAX, X64Reg.R9, cyclesPerPass);
+            x.Add32RegReg(ChainCountReg, X64Reg.RAX);
+            x.MovMem64Imm32(p.GPrBase, gpr, 0);
+            x.PatchRel32(x.JmpRel32Placeholder(), notTakenTail);
+
+            // A back-edge test fails after pass RAX: rs -= RAX, then the terminal exit.
+            x.PatchRel32(failsFirst, x.Position);
+            x.Imul32RegRegImm32(X64Reg.RDX, X64Reg.RAX, cyclesPerPass);
+            x.Add32RegReg(ChainCountReg, X64Reg.RDX);
+            x.Sub32RegReg(X64Reg.R9, X64Reg.RAX);
+            x.Movsxd32To64(X64Reg.R9, X64Reg.R9);
+            x.MovMem64(p.GPrBase, gpr, X64Reg.R9);
+            EmitTerminalBranchExitBlock(x, p, targetIndex);
+
+            x.PatchRel32(overBudget, x.Position);
+            x.PatchRel32(invalidated, x.Position);
+            x.PatchRel32(interruptMature, x.Position);
+            EmitTerminalBranchExitBlock(x, p, targetIndex);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void EmitTerminalBranchExitBlock(X64Emitter x, X64RegPlan p, int targetIndex)
         {
@@ -1049,8 +1143,7 @@ namespace PX86.PS2Emulator.EE
                 int toLink = x.Position;
                 var toLinks = new System.Collections.Generic.List<int>(5);
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RSI, RunStateOldRamOffset);
-                x.Movzx32FromMem8(X64Reg.R10, X64Reg.RSI, RunStateNewRamOffset);
-                x.Cmp32RegReg(X64Reg.RDX, X64Reg.R10);
+                x.Cmp8RegMem(X64Reg.RDX, X64Reg.RSI, RunStateNewRamOffset);
                 toLinks.Add(x.JnzRel32Placeholder());
                 x.Mov32(X64Reg.RDX, X64Reg.RSI, RunStateNewBaseAddressOffset);
                 x.MovMem32(X64Reg.RSI, RunStateBaseAddressOffset, X64Reg.RDX);
@@ -1059,9 +1152,8 @@ namespace PX86.PS2Emulator.EE
                 toLinks.Add(EmitMatureInterruptTest(x));
                 x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
                 toLinks.Add(x.JnsRel32Placeholder());
-                x.Mov64(X64Reg.R10, X64Reg.RSI, RunStateICachePtrOffset);
-                x.Imul64RegRegImm32(X64Reg.RDX, X64Reg.R9, ICacheEntrySize);
-                x.Add64RegReg(X64Reg.R10, X64Reg.RDX);
+                x.Imul64RegRegImm32(X64Reg.R10, X64Reg.R9, ICacheEntrySize);
+                x.Add64(X64Reg.R10, X64Reg.RSI, RunStateICachePtrOffset);
                 x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
                 int skipPolling = x.JnzRel32Placeholder();
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R10, ChainIsPollingOffset);

@@ -8,6 +8,13 @@ namespace PX86.GCEmulator.GX
         {
             bool metrics = SystemMetrics.Enabled;
             int result;
+            // A deferred EFB copy resolved outside the renderer failed there.
+            if (Memory.RAM.GpuResolveError < 0)
+            {
+                result = Memory.RAM.GpuResolveError;
+                Memory.RAM.GpuResolveError = 0;
+                return result;
+            }
 
             // Preserve FIFO ordering: pending CPU EFB writes retire before
             // the normal CP FIFO drain. No work or stopwatch on empty epochs.

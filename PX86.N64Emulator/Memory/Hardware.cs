@@ -31,6 +31,12 @@ namespace PX86.N64Emulator.Memory
                 value = address == 0x05000508 ? 0xffffffff : (address & 0xffff) * 0x10001;
                 return 0;
             }
+            // Cartridge domain 1, address 2 beyond the largest mapped ROM: open bus.
+            if (address >= 0x14000000 && address < 0x1FC00000)
+            {
+                value = (address & 0xffff) * 0x10001;
+                return 0;
+            }
             Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)
             {
@@ -86,6 +92,9 @@ namespace PX86.N64Emulator.Memory
             }
             // No 64DD attached: its registers take no writes.
             if (address >= 0x05000000 && address < 0x08000000)
+                return 0;
+            // Cartridge ROM space beyond the largest mapped ROM: read-only.
+            if (address >= 0x14000000 && address < 0x1FC00000)
                 return 0;
             Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)

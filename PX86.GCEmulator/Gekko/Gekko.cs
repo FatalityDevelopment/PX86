@@ -12,7 +12,16 @@ namespace PX86.GCEmulator.Gekko
         public bool InterruptPending
         {
             get => runState != null && runState->JitInterruptPending;
-            set { if (runState != null) runState->JitInterruptPending = value; }
+            set
+            {
+                if (runState == null) return;
+                runState->JitInterruptPending = value;
+                // Raised while compiled code runs (an MMIO callback): the next
+                // deadline compare leaves the path for the dispatcher (see
+                // JITx86_Gekko.PublishTimeDeadline). Between slices the chain
+                // entry computes the deadline afresh.
+                if (value && (*MSR & 0x8000) != 0) runState->SliceEnd = 0;
+            }
         }
         public string LastError = string.Empty;
 

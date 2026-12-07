@@ -390,14 +390,7 @@ namespace PX86.PS2Emulator.HWController
                     take = available;
                 if (take <= 0)
                     return 0;
-                uint index = mpgWordIndex;
-                uint wrap = codeWordMask;
-                for (int i = 0; i < take; i++)
-                {
-                    parent.WriteVuCodeWord(id, index, words[i]);
-                    index = (index + 1u) & wrap;
-                }
-                mpgWordIndex = index;
+                mpgWordIndex = parent.WriteVuCodeWords(id, mpgWordIndex, words, take, codeWordMask);
                 mpgWordsRemaining -= (uint)take;
                 pendingCommandWords -= take;
                 payloadIndex += take;

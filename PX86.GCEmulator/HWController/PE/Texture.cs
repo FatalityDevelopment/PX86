@@ -22,6 +22,7 @@ namespace PX86.GCEmulator.HWController
                 LastError = "GX texture transfer exceeds its main-memory or TMEM backing.";
                 return Gekko.Gekko.HardwareUnavailable;
             }
+            RAM.ResolveGpuWrites(source, split ? bytes * 2u : bytes);
 
             if (!split)
             {

@@ -72,6 +72,7 @@ namespace PX86.PS2Emulator.HWController
             gif.PublishPath1X86 = _publish;
             if (_publish2 == null && OperatingSystem.IsWindows())
                 _publish2 = BuildPathPublish(2);
+            *Path2PublishCell = (ulong)_publish2;
             gif.PublishPath2X86 = (delegate* unmanaged[Cdecl]<int, ulong*, int, int>)_publish2;
             if (_built)
                 return;

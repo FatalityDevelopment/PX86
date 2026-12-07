@@ -19,6 +19,24 @@ namespace PX86.GCEmulator.GX
                         api.vkCmdUpdateBuffer(command, gpuStateBuffers[slot], (ulong)offset, bytes, (byte*)source + offset);
                     }
                 }
+                // Rows of a still-pending EFB copy: from its slot, on the GPU.
+                if (xfbSlotSequence != 0 && PendingCopyAlive(xfbSlotSequence, out _) && xfbSlotRegions.Count != 0)
+                {
+                    var order = new VkMemoryBarrier2
+                    {
+                        srcStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.AllTransfer,
+                        srcAccessMask = VkAccessFlags2.ShaderStorageWrite | VkAccessFlags2.TransferWrite,
+                        dstStageMask = VkPipelineStageFlags2.AllTransfer,
+                        dstAccessMask = VkAccessFlags2.TransferRead | VkAccessFlags2.TransferWrite
+                    };
+                    var orderDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &order };
+                    api.vkCmdPipelineBarrier2(command, &orderDependency);
+                    int count = xfbSlotRegions.Count;
+                    VkBufferCopy* regions = stackalloc VkBufferCopy[count];
+                    for (int i = 0; i < count; i++)
+                        regions[i] = new VkBufferCopy { srcOffset = xfbSlotRegions[i].Source, dstOffset = xfbSlotRegions[i].Target, size = (ulong)xfbSlotRowBytes };
+                    api.vkCmdCopyBuffer(command, copyOutput, gpuStateBuffers[slot], (uint)count, regions);
+                }
                 var inputBarrier = new VkBufferMemoryBarrier2
                 {
                     srcStageMask = VkPipelineStageFlags2.AllTransfer,
@@ -49,8 +67,10 @@ namespace PX86.GCEmulator.GX
                     VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead);
                 gpuOutputLayout = VkImageLayout.TransferSrcOptimal;
             }
+            // Present waits for acquisition at AllTransfer. Include that stage
+            // in the transition's source scope before discarding the old image.
             Transition(command, images[imageIndex], VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.None,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
             var black = new VkClearColorValue();
             var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);

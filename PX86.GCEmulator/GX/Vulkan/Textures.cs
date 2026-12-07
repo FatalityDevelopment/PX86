@@ -10,12 +10,12 @@ namespace PX86.GCEmulator.GX
         {
             public VkImage Image;
             public VkImageView View;
-            public VkDeviceMemory Memory;
+            public HeapSlot Memory;
             public VkSampler Sampler;
             public VkBuffer Upload;
-            public VkDeviceMemory UploadMemory;
+            public HeapSlot UploadMemory;
             public VkBuffer Decoded;
-            public VkDeviceMemory DecodedMemory;
+            public HeapSlot DecodedMemory;
             public VkDescriptorSet DecodeSet;
             public ulong MainRamStamp, TmemRevision;
             public long Bytes;
@@ -27,6 +27,10 @@ namespace PX86.GCEmulator.GX
             // all mip levels in upload order. No guest mapping or decoded pixels.
             // Only dirty page intersections are compared against this snapshot.
             public uint[] Source = [];
+            // TMEM palette (TLUT) bytes the image was decoded with. Any TMEM
+            // load advances TextureSourceRevision; a paletted main-RAM texture
+            // whose own palette bytes are unchanged keeps its image.
+            public uint[] PaletteSource = [];
         }
 
         // Temporary decode storage is released by the completion fence, not by
@@ -35,7 +39,7 @@ namespace PX86.GCEmulator.GX
         private sealed class TextureScratch
         {
             public VkBuffer Upload, Decoded;
-            public VkDeviceMemory UploadMemory, DecodedMemory;
+            public HeapSlot UploadMemory, DecodedMemory;
             public VkDescriptorSet DecodeSet;
             public ulong UploadCapacity, DecodedCapacity;
             public long Bytes => (long)(UploadCapacity + DecodedCapacity);
@@ -65,6 +69,25 @@ namespace PX86.GCEmulator.GX
         private ulong textureUsageSerial;
         private ulong boundAdvance = ulong.MaxValue, boundStateRevision, boundSourceRevision, boundRamEpoch;
         private readonly VkDescriptorImageInfo[] boundTextureImages = new VkDescriptorImageInfo[8];
+        // Texture descriptor sets written in the current batch, by content.
+        private const int TextureSetCacheEntries = 16;
+        private readonly VkDescriptorSet[] textureSetCache = new VkDescriptorSet[TextureSetCacheEntries];
+        private readonly VkDescriptorImageInfo[] textureSetCacheImages = new VkDescriptorImageInfo[TextureSetCacheEntries * 8];
+        private int textureSetCacheCount, textureSetCacheNext;
+        private int FindTextureSet(VkDescriptorImageInfo* images)
+        {
+            for (int entry = 0; entry < textureSetCacheCount; entry++)
+            {
+                int i = 0;
+                for (; i < 8; i++)
+                {
+                    ref VkDescriptorImageInfo cached = ref textureSetCacheImages[entry * 8 + i];
+                    if (cached.imageView != images[i].imageView || cached.sampler != images[i].sampler) break;
+                }
+                if (i == 8) return entry;
+            }
+            return -1;
+        }
         // Only RAM pages used by the currently bound textures can invalidate
         // their immutable Vulkan images. FIFO writes to unrelated pages must
         // not force a texture rebinding and a new GPU register snapshot.
@@ -138,9 +161,9 @@ namespace PX86.GCEmulator.GX
                 textureDescriptorCount--;
             }
             if (scratch.Upload != VkBuffer.Null) api.vkDestroyBuffer(scratch.Upload);
-            if (scratch.UploadMemory != VkDeviceMemory.Null) api.vkFreeMemory(scratch.UploadMemory);
+            HeapFree(ref scratch.UploadMemory);
             if (scratch.Decoded != VkBuffer.Null) api.vkDestroyBuffer(scratch.Decoded);
-            if (scratch.DecodedMemory != VkDeviceMemory.Null) api.vkFreeMemory(scratch.DecodedMemory);
+            HeapFree(ref scratch.DecodedMemory);
             return 0;
         }
 
@@ -201,16 +224,8 @@ namespace PX86.GCEmulator.GX
             {
                 // (The RAM write epoch also advances for FIFO bursts; the bound
                 // textures' own source pages are what must be unchanged.)
-                // Each in-flight draw has its own immutable descriptor set.
-                fixed (VkDescriptorImageInfo* images = boundTextureImages)
-                {
-                    var cached = new VkWriteDescriptorSet
-                    {
-                        dstSet = drawSets[drawBatch * DrawSlots + drawSlot], dstBinding = 1, descriptorCount = 8,
-                        descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = images
-                    };
-                    api.vkUpdateDescriptorSets(1, &cached, 0, null);
-                }
+                // The set written for these textures earlier in this batch
+                // still holds them (drawTextureSet); state slots are dynamic.
                 return 0;
             }
             uint used = 0;
@@ -330,6 +345,19 @@ namespace PX86.GCEmulator.GX
                 // Unchanged page versions need no source comparison. A dirty
                 // page may contain writes outside the texture's actual range.
                 ulong sourceStamp = 0;
+                // Source bytes a pending EFB copy will write come from its
+                // readback slot on the GPU, without waiting for that copy.
+                int slotCopy = -1;
+                if (!manual && unit >= 0 && RAM.GpuPendingCopies != 0)
+                {
+                    slotCopy = CoveringPendingCopy(sources[..levels], sizes[..levels]);
+                    if (slotCopy == -2)
+                    {
+                        int resolved = ResolvePendingCopy();
+                        if (resolved < 0) return resolved;
+                        slotCopy = -1;
+                    }
+                }
                 if (!manual && unit >= 0)
                 {
                     for (int level = 0; level < levels; level++)
@@ -347,10 +375,13 @@ namespace PX86.GCEmulator.GX
                 bool needsTmem = manual || paletteBytes != 0;
                 ulong tmemRevision = needsTmem ? HWController.PE.TextureSourceRevision : 0;
                 textures.TryGetValue(key, out TextureImage? texture);
-                bool matches = texture != null && texture.MainRamStamp == sourceStamp &&
-                    texture.TmemRevision == tmemRevision;
-                if (!matches && texture != null && !manual && unit >= 0 &&
-                    texture.TmemRevision == tmemRevision && texture.Source.Length == rawBytes / 4)
+                bool tmemMatches = texture != null && (texture.TmemRevision == tmemRevision ||
+                    (!manual && unit >= 0 && paletteBytes != 0 && texture.PaletteSource.Length == paletteBytes / 4 &&
+                     RAM.GX_TMEM.AsSpan(paletteAddress / 4, paletteBytes / 4).SequenceEqual(texture.PaletteSource)));
+                if (tmemMatches) texture!.TmemRevision = tmemRevision;
+                bool matches = tmemMatches && texture!.MainRamStamp == sourceStamp;
+                if (!matches && texture != null && !manual && unit >= 0 && slotCopy < 0 &&
+                    tmemMatches && texture.Source.Length == rawBytes / 4)
                 {
                     matches = true;
                     for (int level = 0; level < levels && matches; level++)
@@ -394,8 +425,20 @@ namespace PX86.GCEmulator.GX
                     texture.Bytes = decodedBytes + sourceBytes;
                     if (sourceBytes != 0)
                         for (int level = 0; level < levels; level++)
-                            RAM.MAIN_RAM.AsSpan(sources[level] / 4, sizes[level] / 4).CopyTo(
-                                texture.Source.AsSpan(starts[level] / 4));
+                        {
+                            if (slotCopy >= 0)
+                                AddPendingFill(slotCopy, texture.Source, starts[level], (uint)sources[level], sizes[level]);
+                            else
+                                RAM.MAIN_RAM.AsSpan(sources[level] / 4, sizes[level] / 4).CopyTo(
+                                    texture.Source.AsSpan(starts[level] / 4));
+                        }
+                    int paletteSnapshot = !manual && unit >= 0 ? paletteBytes : 0;
+                    textureBytes += paletteSnapshot - texture.PaletteSource.Length * 4L;
+                    if (texture.PaletteSource.Length != paletteSnapshot / 4)
+                        texture.PaletteSource = paletteSnapshot == 0 ? [] : new uint[paletteSnapshot / 4];
+                    if (paletteSnapshot != 0)
+                        RAM.GX_TMEM.AsSpan(paletteAddress / 4, paletteSnapshot / 4).CopyTo(texture.PaletteSource);
+                    texture.Bytes += paletteSnapshot;
                     textures[key] = texture;
                     VkResult result;
                     var view = new VkImageViewCreateInfo
@@ -404,8 +447,7 @@ namespace PX86.GCEmulator.GX
                         subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, (uint)levels, 0, 1)
                     };
                     VkMemoryRequirements requirements;
-                    int type;
-                    VkMemoryAllocateInfo allocation;
+                    int allocated;
                     if (recycled == null)
                     {
                         var image = new VkImageCreateInfo
@@ -418,12 +460,9 @@ namespace PX86.GCEmulator.GX
                         result = api.vkCreateImage(in image, out texture.Image);
                         if (result != VkResult.Success) { ErrorContext = $"GX texture image: {result}."; return -2; }
                         api.vkGetImageMemoryRequirements(texture.Image, out requirements);
-                        type = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
-                        if (type < 0) return type;
-                        allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = (uint)type };
-                        result = api.vkAllocateMemory(&allocation, out texture.Memory);
-                        if (result != VkResult.Success) { ErrorContext = $"GX texture memory: {result}."; return -2; }
-                        result = api.vkBindImageMemory(texture.Image, texture.Memory, 0);
+                        allocated = HeapAllocate(requirements, VkMemoryPropertyFlags.DeviceLocal, true, out texture.Memory);
+                        if (allocated < 0) return allocated;
+                        result = api.vkBindImageMemory(texture.Image, texture.Memory.Memory, texture.Memory.Offset);
                         if (result != VkResult.Success) { ErrorContext = $"GX texture binding: {result}."; return -2; }
                         view.image = texture.Image;
                         result = api.vkCreateImageView(in view, out texture.View);
@@ -466,18 +505,15 @@ namespace PX86.GCEmulator.GX
                         if (SystemMetrics.Enabled) SystemMetrics.GxScratchCreated++;
                         var buffer = new VkBufferCreateInfo
                         {
-                            size = (ulong)(rawBytes + paletteBytes), usage = VkBufferUsageFlags.StorageBuffer,
+                            size = (ulong)(rawBytes + paletteBytes), usage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst,
                             sharingMode = VkSharingMode.Exclusive
                         };
                         result = api.vkCreateBuffer(in buffer, out texture.Upload);
                         if (result != VkResult.Success) { ErrorContext = $"GX texture upload: {result}."; return -2; }
                         api.vkGetBufferMemoryRequirements(texture.Upload, out requirements);
-                        type = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
-                        if (type < 0) return type;
-                        allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = (uint)type };
-                        result = api.vkAllocateMemory(&allocation, out texture.UploadMemory);
-                        if (result != VkResult.Success) { ErrorContext = $"GX texture upload memory: {result}."; return -2; }
-                        result = api.vkBindBufferMemory(texture.Upload, texture.UploadMemory, 0);
+                        allocated = HeapAllocate(requirements, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, false, out texture.UploadMemory);
+                        if (allocated < 0) return allocated;
+                        result = api.vkBindBufferMemory(texture.Upload, texture.UploadMemory.Memory, texture.UploadMemory.Offset);
                         if (result != VkResult.Success) { ErrorContext = $"GX texture upload binding: {result}."; return -2; }
                         texture.UploadCapacity = (ulong)(rawBytes + paletteBytes);
                         texture.DecodedCapacity = (ulong)decodedBytes;
@@ -485,10 +521,8 @@ namespace PX86.GCEmulator.GX
                     texture.TemporaryBytes = (long)(texture.UploadCapacity + texture.DecodedCapacity);
                     texture.Bytes += texture.TemporaryBytes;
                     textureBytes += texture.TemporaryBytes;
-                    void* mapped;
-                    result = api.vkMapMemory(texture.UploadMemory, 0, texture.UploadCapacity, 0, &mapped);
-                    if (result != VkResult.Success) { ErrorContext = $"GX texture upload mapping: {result}."; return -2; }
-                    uint* upload = (uint*)mapped;
+                    // Upload memory is persistently mapped (host-coherent).
+                    uint* upload = (uint*)texture.UploadMemory.Mapped;
                     if (unit < 0)
                     {
                         for (int word = 0; word < (rawBytes + paletteBytes) / 4; word++)
@@ -499,7 +533,7 @@ namespace PX86.GCEmulator.GX
                         fixed (uint* raw = backing)
                         fixed (uint* tmem = RAM.GX_TMEM)
                         {
-                            for (int level = 0; level < levels; level++)
+                            for (int level = 0; level < levels && slotCopy < 0; level++)
                             {
                                 int words = sizes[level] / 4;
                                 if (split) words /= 2;
@@ -515,7 +549,6 @@ namespace PX86.GCEmulator.GX
                                     paletteBytes, paletteBytes);
                         }
                     }
-                    api.vkUnmapMemory(texture.UploadMemory);
 
                     if (scratch == null)
                     {
@@ -528,40 +561,29 @@ namespace PX86.GCEmulator.GX
                         result = api.vkCreateBuffer(in buffer, out texture.Decoded);
                         if (result != VkResult.Success) { ErrorContext = $"GX decoded texture buffer: {result}."; return -2; }
                         api.vkGetBufferMemoryRequirements(texture.Decoded, out requirements);
-                        type = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
-                        if (type < 0) return type;
-                        allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = (uint)type };
-                        result = api.vkAllocateMemory(&allocation, out texture.DecodedMemory);
-                        if (result != VkResult.Success) { ErrorContext = $"GX decoded texture memory: {result}."; return -2; }
-                        result = api.vkBindBufferMemory(texture.Decoded, texture.DecodedMemory, 0);
+                        allocated = HeapAllocate(requirements, VkMemoryPropertyFlags.DeviceLocal, false, out texture.DecodedMemory);
+                        if (allocated < 0) return allocated;
+                        result = api.vkBindBufferMemory(texture.Decoded, texture.DecodedMemory.Memory, texture.DecodedMemory.Offset);
                         if (result != VkResult.Success) { ErrorContext = $"GX decoded texture binding: {result}."; return -2; }
                     }
 
-                    EndDrawRendering();
-                    if (!drawCommandsOpen)
+                    // Recorded into this part's decode command buffer, which runs
+                    // ahead of its draws (see BeginTextureDecodes).
+                    int begun = BeginTextureDecodes();
+                    if (begun < 0) return begun;
+                    if (slotCopy >= 0)
                     {
-                        result = api.vkBeginCommandBuffer(drawCommand, VkCommandBufferUsageFlags.OneTimeSubmit);
-                        if (result != VkResult.Success) { ErrorContext = $"GX texture command begin: {result}."; return -2; }
-                        drawCommandsOpen = true;
+                        RecordPendingCopyBarrier(decodeCommand);
+                        for (int level = 0; level < levels; level++)
+                            RecordPendingCopyRead(decodeCommand, slotCopy, (uint)sources[level], sizes[level],
+                                texture.Upload, (ulong)starts[level]);
+                        RecordDecodeSourceBarrier();
                     }
-                    int decoded = DecodeTexture(drawCommand, texture, rawBytes, paletteBytes, format,
+                    int decoded = DecodeTexture(decodeCommand, texture, rawBytes, paletteBytes, format,
                         paletteFormat, width, height, levels, split, starts[..levels], sizes[..levels], copies);
                     if (decoded < 0) return decoded;
-                    var barrier = new VkImageMemoryBarrier2
-                    {
-                        dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferWrite,
-                        oldLayout = VkImageLayout.Undefined, newLayout = VkImageLayout.TransferDstOptimal,
-                        srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                        image = texture.Image, subresourceRange = view.subresourceRange
-                    };
-                    var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                    api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-                    api.vkCmdCopyBufferToImage(drawCommand, texture.Decoded, texture.Image,
-                        VkImageLayout.TransferDstOptimal, (uint)levels, copies);
-                    barrier.srcStageMask = VkPipelineStageFlags2.AllTransfer; barrier.srcAccessMask = VkAccessFlags2.TransferWrite;
-                    barrier.dstStageMask = VkPipelineStageFlags2.FragmentShader; barrier.dstAccessMask = VkAccessFlags2.ShaderSampledRead;
-                    barrier.oldLayout = VkImageLayout.TransferDstOptimal; barrier.newLayout = VkImageLayout.ShaderReadOnlyOptimal;
-                    api.vkCmdPipelineBarrier2(drawCommand, &dependency);
+                    decodeJobs.Add((texture.Image, texture.Decoded, levels, decodeRegions.Count));
+                    for (int level = 0; level < levels; level++) decodeRegions.Add(copies[level]);
                     // The decode descriptors and intermediate buffers live until
                     // the fence for this batch, not for the lifetime of the image.
                     decodingTextures[drawBatch].Add(texture);
@@ -574,12 +596,26 @@ namespace PX86.GCEmulator.GX
                     imageView = texture!.View, sampler = texture.Sampler, imageLayout = VkImageLayout.ShaderReadOnlyOptimal
                 };
             }
-            var write = new VkWriteDescriptorSet
+            // A set this batch already wrote with the same eight image/sampler
+            // pairs is reused (sets are never rewritten while their batch is
+            // live); otherwise this slot's own set, which no draw uses yet.
+            int cached = FindTextureSet(imageInfos);
+            if (cached >= 0) drawTextureSet = textureSetCache[cached];
+            else
             {
-                dstSet = drawSets[drawBatch * DrawSlots + drawSlot], dstBinding = 1, descriptorCount = 8,
-                descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = imageInfos
-            };
-            api.vkUpdateDescriptorSets(1, &write, 0, null);
+                drawTextureSet = drawSets[drawBatch * DrawSlots + drawSlot];
+                var write = new VkWriteDescriptorSet
+                {
+                    dstSet = drawTextureSet, dstBinding = 1, descriptorCount = 8,
+                    descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = imageInfos
+                };
+                api.vkUpdateDescriptorSets(1, &write, 0, null);
+                int entry = textureSetCacheNext;
+                textureSetCacheNext = (entry + 1) % TextureSetCacheEntries;
+                textureSetCacheCount = Math.Min(textureSetCacheCount + 1, TextureSetCacheEntries);
+                textureSetCache[entry] = drawTextureSet;
+                for (int i = 0; i < 8; i++) textureSetCacheImages[entry * 8 + i] = imageInfos[i];
+            }
             for (int i = 0; i < 8; i++) boundTextureImages[i] = imageInfos[i];
             boundAdvance = textureUsageSerial;
             boundStateRevision = HWController.PE.TextureStateRevision;
@@ -615,7 +651,7 @@ namespace PX86.GCEmulator.GX
                     if (freed < 0) return freed;
                 }
                 texture.Upload = texture.Decoded = VkBuffer.Null;
-                texture.UploadMemory = texture.DecodedMemory = VkDeviceMemory.Null;
+                texture.UploadMemory = texture.DecodedMemory = default;
                 texture.DecodeSet = VkDescriptorSet.Null;
                 texture.UploadCapacity = texture.DecodedCapacity = 0;
                 texture.Bytes -= texture.TemporaryBytes;
@@ -713,11 +749,11 @@ namespace PX86.GCEmulator.GX
             }
             if (texture.View != VkImageView.Null) api.vkDestroyImageView(texture.View);
             if (texture.Image != VkImage.Null) api.vkDestroyImage(texture.Image);
-            if (texture.Memory != VkDeviceMemory.Null) api.vkFreeMemory(texture.Memory);
+            HeapFree(ref texture.Memory);
             if (texture.Upload != VkBuffer.Null) api.vkDestroyBuffer(texture.Upload);
-            if (texture.UploadMemory != VkDeviceMemory.Null) api.vkFreeMemory(texture.UploadMemory);
+            HeapFree(ref texture.UploadMemory);
             if (texture.Decoded != VkBuffer.Null) api.vkDestroyBuffer(texture.Decoded);
-            if (texture.DecodedMemory != VkDeviceMemory.Null) api.vkFreeMemory(texture.DecodedMemory);
+            HeapFree(ref texture.DecodedMemory);
             textureBytes -= texture.Bytes;
             return 0;
         }
@@ -725,6 +761,7 @@ namespace PX86.GCEmulator.GX
         private void ReleaseTextures()
         {
             boundAdvance = ulong.MaxValue;
+            textureSetCacheCount = textureSetCacheNext = 0;    // images may be gone
             foreach (TextureImage texture in textures.Values) DestroyTexture(texture, false);
             foreach (TextureImage texture in retiredTextures) DestroyTexture(texture, false);
             foreach (TextureScratch scratch in completedTextureScratch) FreeTextureScratch(scratch);
@@ -740,6 +777,10 @@ namespace PX86.GCEmulator.GX
             textures.Clear();
             retiredTextures.Clear();
             textureBytes = 0;
+            decodeJobs.Clear();
+            decodeRegions.Clear();
+            decodeOpen = false;
+            HeapReset();
             if (textureDecodePool != VkDescriptorPool.Null)
                 api.vkResetDescriptorPool(textureDecodePool, VkDescriptorPoolResetFlags.None);
             textureDescriptorCount = 0;

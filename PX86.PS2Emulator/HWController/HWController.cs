@@ -146,8 +146,7 @@ namespace PX86.PS2Emulator.HWController
             // Native VU sync diagnostics are recorded entirely by emitted code. Drain them
             // only after control has returned to the managed scheduler; the VU hot path
             // never calls a print/helper.
-            if (PX86.PS2Emulator.VU.VU1.VU1.NativeSyncTraceEnabled)
-                PX86.PS2Emulator.VU.VU1.VU1.instance?.DrainNativeSyncTrace();
+            PX86.PS2Emulator.VU.VU1.VU1.instance?.DrainNativeSyncTrace();
 
             // Retire the previous event epoch before devices can schedule work in this one.
             AdvanceEvents();
@@ -160,9 +159,9 @@ namespace PX86.PS2Emulator.HWController
 
             // Ungated: the timers take the current COUNT even when none is counting, so a
             // timer a write starts later in the slice counts only from that write.
-            eeTimers.Advance();
+            eeTimers.AdvanceSlice();
 
-            iopTimers.Advance();
+            iopTimers.AdvanceSlice();
 
             if (dmac.HasPumpWork)
                 dmac.Advance();
@@ -179,12 +178,9 @@ namespace PX86.PS2Emulator.HWController
             // a later VIF MSCAL waiting for the previous VU/GIF transaction to retire.
             gif.AdvanceQueuedPaths(eeCycles);
 
-            
-            uint totalIopCycles = iopCycles + iopRemainderCycles;
-            uint cdvdTicks = totalIopCycles / 1125;
-            iopRemainderCycles = totalIopCycles % 1125;
-            
-            cdvd.AdvanceRtcCrystalTicks(cdvdRtcCycles); //cdvdTicks);
+            // The RTC counts the host-time crystal ticks the loop measures (cdvdRtcCycles).
+            // iopRemainderCycles stays in the save-state layout; nothing reads it.
+            cdvd.AdvanceRtcCrystalTicks(cdvdRtcCycles);
 
             Vif.InScheduler = outerScheduler;
         }

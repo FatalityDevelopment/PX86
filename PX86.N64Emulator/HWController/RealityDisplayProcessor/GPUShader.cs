@@ -2679,6 +2679,7 @@ uint sourceNibble(uint address, uint texel) {
     return (texel & 1u) == 0u ? value >> 4u : value & 15u;
 }
 uint loadItems();
+bool loadWordAt(uint rel, uint w, uint count, uint cols, uint rows, bool rgba32, inout uint value);
 // The TMEM words item n of the current load writes: word indexes w0/w1 (NO_WRITE
 // when none) and their values, exactly as the item loop wrote them. For LoadTile,
 // row and col are item n's row and word within the row (n = row * row words +
@@ -2727,7 +2728,9 @@ void itemWrites(uint n, uint itemRow, uint itemCol, out uint w0, out uint v0, ou
         uint dxt = (d.flags >> 16u) & 4095u;
         uint line = d.opcode == 0x34u ? row : (group * dxt) >> 11u;
         if ((line & 1u) != 0u) dst ^= 4u;
-        if (dst + 4u > 2048u) return;
+        // The RG address wraps within its 2 KiB plane, so a tile based in
+        // upper TMEM (TMEM >= 256) loads at the same plane offset.
+        dst &= 2047u;
         uint first = sourceWord(src);
         uint second = sourceWord(src + 4u);
         w0 = dst >> 2u; v0 = (first & 0xffff0000u) | (second >> 16u);
@@ -2820,22 +2823,35 @@ void loadWord(uint w, inout uint value) {
     uint cols = d.opcode == 0x33u ? d.right - d.left + 1u : ((d.right - d.left) >> 2u) + 1u;
     uint rows = d.opcode == 0x34u ? ((d.bottom - d.top) >> 2u) + 1u : 1u;
     bool rgba32 = d.texSize == 3u && d.tileSize == 3u;
-    // Bytes from the tile's TMEM start within one plane (RGBA32's BA plane mirrors RG).
-    uint planeAt = rgba32 && at >= 2048u ? at - 2048u : at;
-    if (planeAt < tmemBase) return;
-    uint rel = planeAt - tmemBase;
+    if (rgba32) {
+        // RGBA32 addresses wrap within the 2 KiB plane (the BA plane mirrors RG),
+        // so a byte is reached at every 2 KiB of the load's span. The highest
+        // offset that the load writes belongs to its last writer.
+        uint planeAt = at & 2047u;
+        uint rel = (planeAt - (tmemBase & 2047u)) & 2047u;
+        uint span = d.opcode == 0x33u ? count * 4u :
+            (rows - 1u) * d.tileLine * 8u + ((cols + 1u) >> 1u) * 4u + 4u;
+        for (uint k = (span + 2047u) >> 11u; k-- > 0u;)
+            if (loadWordAt(rel + (k << 11u), w, count, cols, rows, true, value)) return;
+        return;
+    }
+    if (at < tmemBase) return;
+    loadWordAt(at - tmemBase, w, count, cols, rows, false, value);
+}
+// The load's last write to TMEM word w at byte offset rel from the tile's TMEM
+// start (within one plane for RGBA32); false when no item writes it there.
+bool loadWordAt(uint rel, uint w, uint count, uint cols, uint rows, bool rgba32, inout uint value) {
     if (d.opcode == 0x33u) {
         // One row: item n at byte 4n, swapped within its 8-byte pair.
         uint n = rel >> 2u;
-        if ((n | 1u) < count && itemWritesWord(n | 1u, 0u, n | 1u, w, value)) return;
-        if ((n & ~1u) < count) itemWritesWord(n & ~1u, 0u, n & ~1u, w, value);
-        return;
+        if ((n | 1u) < count && itemWritesWord(n | 1u, 0u, n | 1u, w, value)) return true;
+        return (n & ~1u) < count && itemWritesWord(n & ~1u, 0u, n & ~1u, w, value);
     }
     // LoadTile: row r covers bytes [r * line8, + rowWords * 4), its 4-byte
     // halves swapped on odd rows. Rows may overlap when the line is short;
     // the highest row that covers the byte wins.
     uint rowWords = rgba32 ? (cols + 1u) >> 1u : (((cols * (4u << d.texSize) + 7u) / 8u) + 3u) >> 2u;
-    if (rowWords == 0u || rows == 0u) return;
+    if (rowWords == 0u || rows == 0u) return false;
     uint line8 = d.tileLine * 8u;
     uint rowBytes = rowWords * 4u;
     uint top = line8 == 0u ? rows - 1u : min(rows - 1u, rel / line8);
@@ -2847,8 +2863,9 @@ void loadWord(uint w, inout uint value) {
         if (line8 != 0u && start + rowBytes + 8u <= rel) break;
         uint off = (rel - start) ^ ((r & 1u) != 0u ? 4u : 0u);
         if (rel < start || off >= rowBytes) continue;
-        if (itemWritesWord(r * rowWords + (off >> 2u), r, off >> 2u, w, value)) return;
+        if (itemWritesWord(r * rowWords + (off >> 2u), r, off >> 2u, w, value)) return true;
     }
+    return false;
 }
 uint loadItems() {
     if (d.opcode != 0x30u && d.opcode != 0x33u && d.opcode != 0x34u) return 0u;

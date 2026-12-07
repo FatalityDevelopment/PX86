@@ -144,6 +144,8 @@ namespace PX86.PS2Emulator.HWController
             iopTimerCycleRemainder = 0;
             iopCycleClock = 0;
             *LastIOPCount = hw.iop.CPr[9];
+            deferredCycles = 0;
+            deferLimit = 0;
             RefreshCycleActiveMask();
 
             if (DEBUG_TIMERS)
@@ -188,6 +190,41 @@ namespace PX86.PS2Emulator.HWController
             int timer = GetTimerIndex(offset, out int reg);
             if (timer < 0)
                 return ReadRaw((int)(offset & ~3u));
+
+            // COUNT or TARGET while the time owed still holds no event (AdvanceSlice's
+            // limit): nothing an advance would do now can be seen but this COUNT, so it is
+            // read as the advance would leave it and the time stays owed.
+            if (reg != 1)
+            {
+                uint now = hw.iop.CPr[9];
+                uint cycles = now - *LastIOPCount;
+                uint total = deferredCycles + cycles;
+                if (total < deferLimit)
+                {
+                    *LastIOPCount = now;
+                    iopCycleClock += cycles;
+                    deferredCycles = total;
+                    ref TimerState d = ref timers[timer];
+                    uint max = MaskFor(d);
+                    uint value;
+                    if (reg == 2)
+                        value = ReadRaw(d.TargetOff) & max;
+                    else if (reg == 0)
+                    {
+                        value = ReadRaw(d.CountOff) & max;
+                        if ((cycleActiveMask & (1u << timer)) != 0)
+                        {
+                            uint div = DecodeClockDiv(timer, ReadRaw(d.ModeOff));
+                            if (div == 0)
+                                div = 1;
+                            value = (value + (uint)(((ulong)d.DividerCounter + total) / div)) & max;
+                        }
+                    }
+                    else
+                        value = 0;
+                    return ExtractBySize(value, offset, size);
+                }
+            }
 
             // The IOP published COUNT before this access: count the time since the last
             // advance first, so COUNT and the target/overflow bits read as of now.
@@ -299,10 +336,91 @@ namespace PX86.PS2Emulator.HWController
             uint cycles = now - *LastIOPCount;
             *LastIOPCount = now;
             iopCycleClock += cycles;
+            uint total = deferredCycles + cycles;
+            deferredCycles = 0;
+            deferLimit = 0;
+            uint mask = cycleActiveMask;
+            if (total == 0 || mask == 0)
+                return;
+            TickActive(mask, total);
+        }
+
+        // The emulation loop's once-a-slice advance. A slice whose cycles, added to those
+        // held back, still reach no counting timer's target or overflow is held back
+        // (deferredCycles) instead of ticked: counting N slices at once is the same as one
+        // at a time when none of them holds an event -- the prescaler carries its remainder
+        // and the counters only add. Held only while every counting timer is ungated (no
+        // blanking edge changes whether it counts), and applied before anything else looks
+        // at or changes timer state: register access (Advance), blanking edges and a save
+        // (Settle). The limit is worked out after every tick and dropped by any other change.
+        public void AdvanceSlice()
+        {
+            uint now = hw.iop.CPr[9];
+            uint cycles = now - *LastIOPCount;
+            *LastIOPCount = now;
+            iopCycleClock += cycles;
             uint mask = cycleActiveMask;
             if (cycles == 0 || mask == 0)
                 return;
+            uint total = deferredCycles + cycles;
+            if (total < deferLimit)
+            {
+                deferredCycles = total;
+                return;
+            }
+            deferredCycles = 0;
+            TickActive(mask, total);
+            deferLimit = DeferLimit(cycleActiveMask);
+        }
 
+        // The cycles held back, applied: what the slices that held them would have ticked.
+        internal void Settle()
+        {
+            uint total = deferredCycles;
+            deferredCycles = 0;
+            deferLimit = 0;
+            uint mask = cycleActiveMask;
+            if (total == 0 || mask == 0)
+                return;
+            TickActive(mask, total);
+        }
+
+        private uint deferredCycles;
+        private uint deferLimit;
+
+        // IOP cycles the counting timers can take without one reaching its target or
+        // overflowing (AdvanceCounter's tests), 0 when any of them is gated.
+        private uint DeferLimit(uint mask)
+        {
+            ulong limit = uint.MaxValue;
+            for (int i = 0; i < timers.Length; i++)
+            {
+                if ((mask & (1u << i)) == 0)
+                    continue;
+                ref TimerState t = ref timers[i];
+                uint mode = ReadRaw(t.ModeOff) & ModeReadMaskFor(t);
+                if ((mode & MODE_ENABLE_GATE) != 0 || t.Stopped)
+                    return 0;
+                uint div = DecodeClockDiv(i, mode);
+                if (div == 0)
+                    div = 1;
+                uint max = MaskFor(t);
+                ulong period = (ulong)max + 1UL;
+                uint count = ReadRaw(t.CountOff) & max;
+                uint target = ReadRaw(t.TargetOff) & max;
+                ulong ticks = period - count;                         // to the overflow
+                ulong toTarget = count < target ? target - count : period - count + target;
+                if (toTarget < ticks)
+                    ticks = toTarget;
+                ulong cycles = ticks * div - t.DividerCounter;
+                if (cycles < limit)
+                    limit = cycles;
+            }
+            return (uint)limit;
+        }
+
+        private void TickActive(uint mask, uint cycles)
+        {
             if ((mask & 0x01u) != 0) TickTimer(0, cycles);
             if ((mask & 0x02u) != 0) TickTimer(1, cycles);
             if ((mask & 0x04u) != 0) TickTimer(2, cycles);
@@ -370,8 +488,18 @@ namespace PX86.PS2Emulator.HWController
 
             ulong inputCycles = ScaleIopTimerCycles(cycles);
             ulong scaled = (ulong)t.DividerCounter + inputCycles;
-            ulong ticks = scaled / div;
-            t.DividerCounter = (uint)(scaled % div);
+            ulong ticks;
+            // Every prescaler but the pixel clock's is a power of two: shift and mask.
+            if ((div & (div - 1)) == 0)
+            {
+                ticks = scaled >> System.Numerics.BitOperations.TrailingZeroCount(div);
+                t.DividerCounter = (uint)(scaled & (div - 1));
+            }
+            else
+            {
+                ticks = scaled / div;
+                t.DividerCounter = (uint)(scaled % div);
+            }
 
             if (ticks == 0)
                 return;
@@ -497,6 +625,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void HBlankStart()
         {
+            Settle();
             StepHBlankCounter(1);
             StepHBlankCounter(3);
             CheckStartGate(0);
@@ -506,6 +635,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void HBlankEnd()
         {
+            Settle();
             CheckEndGate(0);
             hBlanking = false;
             RefreshCycleActiveBit(0);
@@ -513,6 +643,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void VBlankStart()
         {
+            Settle();
             CheckStartGate(1);
             CheckStartGate(3);
             vBlanking = true;
@@ -522,6 +653,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void VBlankEnd()
         {
+            Settle();
             CheckEndGate(1);
             CheckEndGate(3);
             vBlanking = false;

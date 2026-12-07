@@ -468,12 +468,14 @@ namespace PX86.PS2Emulator.VU.VU1
             if (_smartV2Emit)
             {
                 // smartV2: the nibble is already in RDX; nibble * 0x41 is the nibble and
-                // its sticky copy in one instruction (the two never overlap). STATUS is
-                // updated in place and read back for the pipe slot.
-                x.AndMem32Imm32(Reg.Vu, Vu.STATUS, 0xFF0);
+                // its sticky copy in one instruction (the two never overlap). The new STATUS
+                // is built in RDX -- the pipe slot's value -- and stored once (two in-place
+                // read-modify-writes and a reload were a store-forwarding chain per producer).
                 x.Imul32RegRegImm32(RAX, RDX, 0x41);
-                x.Or32MemReg(Reg.Vu, Vu.STATUS, RAX);
                 x.Mov32(RDX, Reg.Vu, Vu.STATUS);
+                x.And32Imm(RDX, 0xFF0);
+                x.Or32RegReg(RDX, RAX);
+                x.MovMem32(Reg.Vu, Vu.STATUS, RDX);
                 // Every writer of NextFlagWrite stores it masked. R11 keeps FlagCycle for
                 // the evict test and the new slot's ready cycle.
                 x.Mov32(R9, Reg.Vu, Vu.NextFlagWrite);

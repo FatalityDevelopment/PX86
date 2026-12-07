@@ -106,12 +106,84 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
+            if (PollingLoopCarriesGprState(ICache, targetIndex, branchIndex, delayIndex))
+                return;
+
             for (int i = targetIndex; i <= delayIndex; i++)
             {
                 ICache[i].isPolling = true;
                 ICache[i].pollStart = targetIndex;
                 ICache[i].pollEnd = delayIndex;
             }
+        }
+
+        // A load-only loop can still do real work: GTA's list searches repeatedly
+        // execute lw a1, 16(a1). Parking that loop advances a whole scheduler slice
+        // per node instead of its instruction cycles. Only park when every GPR read
+        // either stays invariant or has been replaced earlier in this iteration.
+        internal static bool PollingLoopCarriesGprState(R5900.ICacheEntry[] cache,
+            int start, int branch, int end)
+        {
+            uint defined = 1; // zero never carries state
+            uint readBeforeDefined = 0;
+            uint written = 0;
+            for (int i = start; i <= end; i++)
+            {
+                uint word = cache[i].u32;
+                uint rs = 1u << (int)((word >> 21) & 31);
+                uint rt = 1u << (int)((word >> 16) & 31);
+                uint rd = 1u << (int)((word >> 11) & 31);
+                uint reads = 0, writes = 0;
+                switch (word >> 26)
+                {
+                    case 0:
+                        if (word == 0 || (word & 63) == 0x0F) break; // NOP/SYNC
+                        switch (word & 63)
+                        {
+                            case 0x24: case 0x25: case 0x26: case 0x27: // AND/OR/XOR/NOR
+                            case 0x2A: case 0x2B: // SLT/SLTU
+                                reads = rs | rt; writes = rd; break;
+                            default: return true;
+                        }
+                        break;
+                    case 0x0F: // LUI
+                        writes = rt; break;
+                    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E:
+                        reads = rs; writes = rt; break; // immediate compare/logic
+                    case 0x1E: // LQ
+                    case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x37:
+                        reads = rs; writes = rt; break; // full integer loads
+                    case 0x1A: case 0x1B: case 0x22: case 0x26: // LDL/LDR/LWL/LWR merge old Rt
+                        reads = rs | rt; writes = rt; break;
+                    case 0x04: case 0x05: case 0x14: case 0x15:
+                        reads = rs | rt; break; // BEQ/BNE and likely forms
+                    case 0x01:
+                        if ((word & 0x00100000) != 0) return true; // link writes RA
+                        reads = rs; break;
+                    case 0x06: case 0x07: case 0x16: case 0x17:
+                        reads = rs; break; // sign branches
+                    case 0x10: case 0x11: case 0x12:
+                        if (((word >> 21) & 31) != 8) return true; // coprocessor condition branch
+                        break;
+                    case 0x2F: case 0x33: // CACHE/PREF
+                        reads = rs; break;
+                    default: return true;
+                }
+
+                readBeforeDefined |= reads & ~defined;
+                written |= writes & ~1u;
+                // A likely exit branch annuls its delay slot on the continuing path.
+                // Such a slot cannot initialize a register used later in the loop.
+                uint previous = i > start ? cache[i - 1].u32 : 0;
+                uint op = previous >> 26;
+                bool annulled = i - 1 != branch &&
+                    ((op >= 0x14 && op <= 0x17) ||
+                     (op == 1 && ((previous >> 16) & 2) != 0) ||
+                     (op >= 0x10 && op <= 0x12 && ((previous >> 16) & 2) != 0));
+                if (!annulled)
+                    defined |= writes;
+            }
+            return (readBeforeDefined & written) != 0;
         }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ClearPollingRange(int index)

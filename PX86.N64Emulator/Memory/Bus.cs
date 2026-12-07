@@ -286,8 +286,12 @@ namespace PX86.N64Emulator.Memory
                         JITx86_VR4300.InvalidatePhysicalWrite(physical, (uint)(bits >> 3));
                     break;
                 }
+                // Cartridge ROM is read-only: the PI forwards the store to the
+                // cartridge, which ignores it. Some games write here to probe an
+                // IS-Viewer at 0x13FF0000; without one, its magic reads back as
+                // ROM or open bus and the game skips its debug output.
                 case TLB.BackingROM:
-                    return CPU.HardwareUnavailable;
+                    break;
                 default:
                 {
                     if (bits != 32)

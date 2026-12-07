@@ -70,6 +70,9 @@ namespace PX86.PS2Emulator.SaveStates
                 // DumpState() calls with ZIP compression/file I/O.
                 HWController.Vif.FlushMirror();
                 HWController.Gif.FlushMirror();
+                // Cycles the timers hold back belong in the counters saved below.
+                HWController.EETimers.instance?.Settle();
+                HWController.IOPTimers.instance?.Settle();
                 eeData = ee.DumpState();
                 iopData = iop.DumpState();
 

@@ -32,10 +32,20 @@ namespace PX86.GCEmulator.DSP
         // contribution to the sticky overflow bit 7 is kept.
         internal bool NextOverwritesFlags;
         private bool flagsDead;
+        // The only observer before that overwrite is the conditional hardware
+        // event exit at the next boundary. Status is then left in R8/R9/R10
+        // (operands/result, see SetDSPAccumulatorFlags) and that rare exit
+        // computes it; lazyFlagsCarry is the pending carry mode, -1 none.
+        internal bool FlagsEventLazy;
+        private bool flagsLazy;
+        private int lazyFlagsCarry = -1;
         // EE-style write-through reuse. XMM6/7 hold the most recently stored
         // AC0/1 values; every architectural word is still committed first.
         // These Win64 nonvolatile registers survive the existing bus callbacks.
         internal uint cachedAccumulators;
+        // A third cached fact in the same mask (labels and back-edges check
+        // it the same way): PRODM2 = 0 from this block's own product store.
+        internal const uint ProductNormalized = 4;
         internal static bool WritesAllAccumulatorFlags(ref ICacheEntry op) => op.Index is
             O.ASM_ADD or O.ASM_ADDAX or O.ASM_ADDAXL or O.ASM_ADDI or O.ASM_ADDIS or O.ASM_ADDR or
             O.ASM_SUB or O.ASM_SUBAX or O.ASM_SUBR or O.ASM_INC or O.ASM_INCM or O.ASM_DEC or
@@ -159,6 +169,21 @@ namespace PX86.GCEmulator.DSP
             EmitNativeLink();
         }
 
+        // Fast and guarded variants: before every checkpoint instruction the
+        // next `cycles` instructions must fit the slice; otherwise this head
+        // continues in its precise variant at the same instruction (the
+        // compiler patches the returned JA), which stops exactly at the slice
+        // end. Pending retirement and lazy status are committed first.
+        internal int EmitBudgetCheckpoint(int cycles)
+        {
+            MaterializeLazyFlags();
+            FlushRetirement();
+            Load64(0, 13, JITx86_DSP.OffsetCycles);
+            AddImm(0, cycles, true);
+            Cmp64Memory(0, 3, JITx86_DSP.OffsetSliceEnd);
+            return Jcc(7);                                      // JA: precise variant
+        }
+
         // A guarded prefix can join the already-emitted checked body at its
         // first non-eligible instruction. Commit all fused cycles and the
         // linear guest PC before transferring to that existing suffix. The
@@ -166,6 +191,7 @@ namespace PX86.GCEmulator.DSP
         // encoded native segments (no second instruction body or CALL).
         internal int EmitGuardedPrefixExit()
         {
+            MaterializeLazyFlags();
             FlushRetirement();
             return Jmp();
         }
@@ -261,7 +287,15 @@ namespace PX86.GCEmulator.DSP
             bool defer = AggregateRetirement && !loopCheck &&
                 CanDeferRetirement(ref op, inlineStaticTarget);
             // NEG and ADDPAXZ add further SR bits after the common status.
-            flagsDead = NextOverwritesFlags && !loopCheck && op.Index is not (O.ASM_NEG or O.ASM_ADDPAXZ);
+            bool overwritten = NextOverwritesFlags && !loopCheck && op.Index is not (O.ASM_NEG or O.ASM_ADDPAXZ);
+            // L/LN to AC.m in an unknown mode commits through R8/R9.
+            bool commitClobbers = (op.ExtIndex is E.ASM_L or E.ASM_LN) && (op.ExtReg0 & 31) >= 30 &&
+                !KnownMode(0x4000, out _);
+            flagsDead = overwritten && !FlagsEventLazy;
+            flagsLazy = overwritten && FlagsEventLazy && !commitClobbers;
+            // NEG and ADDPAXZ read the status they just computed.
+            lazyStatus = LazyStatusOk && LazyStatusHooks && op.Index is not (O.ASM_NEG or O.ASM_ADDPAXZ);
+            statusCurrent = false;
             if (!defer) FlushRetirement();
             // A second instruction begins at the current guest PC only when
             // budget, DSP halt, interrupts and any code writes all permit it.
@@ -270,7 +304,7 @@ namespace PX86.GCEmulator.DSP
             if (!emitted || !EmitPrimary(ref op, pc, out terminal)) return false;
             if (op.ExtIndex != 0) EmitParallelCommit(ref op);
             TrackMode(ref op);
-            flagsDead = false;
+            flagsDead = flagsLazy = lazyStatus = false;
             // Same-bank unconditional JMP/CALL target was selected by the
             // compiler; the emitted branch already set the true guest PC.
             // It falls into the next compiled opcode instead of a chain exit.
@@ -315,6 +349,8 @@ namespace PX86.GCEmulator.DSP
             // The selector has already checked the first instruction against
             // the precise slice deadline. In a short block, subsequent guest
             // instructions still check that deadline individually.
+            if (lazyFlagsCarry >= 0 && (!wholeBlockFits || !observePreviousInstruction || !conditionalMemoryBoundary))
+                MaterializeLazyFlags();
             if (!wholeBlockFits && !firstInstruction)
             {
                 Load64(0, 13, JITx86_DSP.OffsetCycles);
@@ -343,25 +379,39 @@ namespace PX86.GCEmulator.DSP
                 Cmp8ZeroMemory(3, JITx86_DSP.OffsetMemoryHardwareEvent);
                 int hardwareEvent = Jcc(5);
                 int pending = deferredRetirement, successor = deferredSuccessor;
-                eventExits.Add((hardwareEvent, pending, successor));
+                eventExits.Add((hardwareEvent, pending, successor, lazyFlagsCarry));
+                lazyFlagsCarry = -1;
                 return;
             }
-            // The shared observer may link without retiring: nothing pending.
+            // The observer may link without retiring: nothing pending.
             FlushRetirement();
+            EmitBoundaryCheck();
+        }
 
-            // The checks below are identical for every decoded instruction.
-            // Keep one native copy in the existing chain, rather than 20+
-            // repeated instructions after every DSP memory or SR operation.
-            // This is a native jump within the same x64 frame. The return is
-            // the exact following guest instruction, not managed dispatch.
-            Bytes(0x48, 0x8D, 0x05); // LEA RAX, [RIP+continuation]
-            int continuation = Length;
-            Dword(0);
-            Store64(3, JITx86_DSP.OffsetColdContinuation, 0);
-            Mov64Imm(0, (long)JITx86_DSP.BoundaryCheck);
-            JmpReg(0);
-            int resume = Length;
-            Patch(continuation, resume);
+        // Instruction-boundary observation, inline: HALT, an enabled external
+        // IRQ, an enabled pending exception or invalidated code of this head
+        // take this head's link (the chain then services them); otherwise
+        // execution continues. Inline, not a shared routine: its return
+        // through one indirect jump for every caller was mispredicted.
+        // Clobbers EAX.
+        private void EmitBoundaryCheck()
+        {
+            MaterializeLazyFlags();
+            Load32(0, 15, HWController.DSPInterface.CONTROL * 4);
+            TestImm(0, 4);
+            nativeLinkFixups.Add(Jcc(5));                       // HALT
+            TestImm(0, 2);
+            int noExternal = Jcc(4);
+            Test16ImmMemory(12, DSP.SR * 2, 0x800);
+            nativeLinkFixups.Add(Jcc(5));                       // external IRQ enabled
+            Patch(noExternal, Length);
+            Cmp32ZeroMemory(13, JITx86_DSP.OffsetPendingExceptions);
+            int noPending = Jcc(4);
+            Test16ImmMemory(12, DSP.SR * 2, 0x200);
+            nativeLinkFixups.Add(Jcc(5));                       // exception enabled
+            Patch(noPending, Length);
+            Cmp8ZeroMemory(3, JITx86_DSP.OffsetActiveCodeInvalidated);
+            nativeLinkFixups.Add(Jcc(5));                       // code invalidated
         }
 
         // Hardware-loop endpoints are uncommon relative to ordinary DSP
@@ -372,16 +422,18 @@ namespace PX86.GCEmulator.DSP
         // No managed call, interpreter, cycle scaling, or second chain frame.
         private readonly List<int> coldLoopCalls = new();
         private readonly List<int> nativeLinkFixups = new();
-        private readonly List<(int Jump, int Pending, int Successor)> eventExits = new();
+        private readonly List<(int Jump, int Pending, int Successor, int LazyCarry)> eventExits = new();
         // Per-site stubs and the shared hardware-event exit of this head.
         private void FinalizeEventExits()
         {
             if (eventExits.Count == 0) return;
             List<int> retire = new(), plain = new();
-            foreach (var (jump, pending, successor) in eventExits)
+            foreach (var (jump, pending, successor, lazyCarry) in eventExits)
             {
-                if (pending == 0) { plain.Add(jump); continue; }
+                if (pending == 0 && lazyCarry < 0) { plain.Add(jump); continue; }
                 Patch(jump, Length);
+                if (lazyCarry >= 0) EmitAccumulatorStatus(lazyCarry);
+                if (pending == 0) { plain.Add(Jmp()); continue; }
                 Mov32Imm(0, (successor << 16) | pending);
                 retire.Add(Jmp());
             }
@@ -401,10 +453,27 @@ namespace PX86.GCEmulator.DSP
 
         internal void EmitNativeLink()
         {
+            MaterializeLazyFlags();
             FlushRetirement();
             nativeLinkFixups.Add(Jmp());
         }
-        private void EmitNativeLinkIf(int condition) => nativeLinkFixups.Add(Jcc(condition));
+        private void EmitNativeLinkIf(int condition)
+        {
+            MaterializeLazyFlags();
+            nativeLinkFixups.Add(Jcc(condition));
+        }
+        // Any path other than the next boundary's event exit: status now.
+        private void MaterializeLazyFlags()
+        {
+            if (lazyFlagsCarry < 0) return;
+            int carry = lazyFlagsCarry;
+            lazyFlagsCarry = -1;
+            // Some callers emit this on one path only (a link exit): it adds
+            // no compile-time knowledge of SR for the code that follows.
+            bool current = statusCurrent;
+            EmitAccumulatorStatus(carry);
+            statusCurrent = current;
+        }
 
         // A taken conditional DSP branch retires exactly one guest clock.
         // Its loop-end processing follows the same cold path as other opcodes.
@@ -450,11 +519,7 @@ namespace PX86.GCEmulator.DSP
             Cmp64Memory(0, 3, JITx86_DSP.OffsetSliceEnd);
             int exhausted = Jcc(7);                             // JA: slice cannot hold the body
             // Interrupts, HALT and code invalidation, exactly as the chain checks.
-            Bytes(0x48, 0x8D, 0x05); int continuation = Length; Dword(0);
-            Store64(3, JITx86_DSP.OffsetColdContinuation, 0);
-            Mov64Imm(0, (long)JITx86_DSP.BoundaryCheck);
-            JmpReg(0);
-            Patch(continuation, Length);
+            EmitBoundaryCheck();
             int back = Jmp(); Patch(back, bodyStart);
             Patch(exhausted, Length);
             EmitNativeLink();                                   // PC = loop start (set above)
@@ -494,30 +559,34 @@ namespace PX86.GCEmulator.DSP
         {
             if (OmitHardwareLoopChecks || !LoopEndPossible(lastFetchedWord)) return;
             Cmp16ImmMemory(12, 14 * 2, lastFetchedWord);
-            Bytes(0x75, 0x05); // JNE +5: skip the cold CALL on every non-endpoint.
-            Byte(0xE8);
+            Bytes(0x75, 12); // JNE +12: skip the cold jump on every non-endpoint.
+            // RAX = the native continuation; a JMP, not a CALL: an unmatched
+            // CALL would leave the return-address predictor out of step.
+            Bytes(0x48, 0x8D, 0x05); int continuation = Length; Dword(0); // lea rax,[rip+continuation]
+            Byte(0xE9);
             coldLoopCalls.Add(Length);
-            Dword(0); // CALL rel32, patched to this head's single cold stub.
+            Dword(0); // JMP rel32, patched to this head's single cold stub.
+            Patch(continuation, Length);
         }
 
         internal void FinalizeNativeLinks()
         {
             // The final guest instruction terminates through this one native
             // chain link; ordinary flow must never fall through into cold code.
+            statusCurrent = false;
             FinalizeEventExits();
+            statusCurrent = false;
             int linkEntry = Length;
             foreach (int fixup in nativeLinkFixups) Patch(fixup, linkEntry);
             nativeLinkFixups.Clear();
-            Mov64Imm(0, (long)JITx86_DSP.ChainLink);
-            JmpReg(0);
+            EmitCachedLink();
 
             if (coldLoopCalls.Count != 0)
             {
                 int cold = Length;
                 foreach (int call in coldLoopCalls) Patch(call, cold);
                 coldLoopCalls.Clear();
-                // The cold loop CALL identifies its native continuation.
-                PopNative(0);
+                // The cold loop jump carries its native continuation in RAX.
                 Store64(3, JITx86_DSP.OffsetColdContinuation, 0);
                 Load16(0, 12, 14 * 2);
                 Store32(3, JITx86_DSP.OffsetColdValue, 0);
@@ -530,6 +599,62 @@ namespace PX86.GCEmulator.DSP
             EmitSharedStackFault();
             foreach (int fixup in nativeLinkFixups) Patch(fixup, linkEntry);
             nativeLinkFixups.Clear();
+            FinalizeLazyStatus();
+        }
+
+        // This block's link: its exit cell names the head it last linked to.
+        // When the successor is that head and the chain link's checks pass
+        // (no error, HALT, external IRQ or pending exception, cycles left;
+        // the head still compiled), enter it exactly as the dispatcher does,
+        // through this block's own jump. Anything else takes the chain link
+        // with R11 = the cell, and the dispatcher records its head there.
+        private void EmitCachedLink()
+        {
+            nint cell = JITx86_DSP.AllocateLinkCell();
+            List<int> miss = new();
+            Load16(0, 13, JITx86_DSP.OffsetGlobalIndex);
+            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
+            ShlImm(1, 16);
+            Or32(0, 1);                                         // key
+            Mov64Imm(11, cell);
+            RegMemory(0x3B, 0, 11, 8);                          // cmp eax,[cell.key]
+            miss.Add(Jcc(5));
+            Cmp32ZeroMemory(3, JITx86_DSP.OffsetError);
+            miss.Add(Jcc(5));
+            Load32(1, 15, HWController.DSPInterface.CONTROL * 4);
+            TestImm(1, 6);                                      // HALT or external IRQ
+            miss.Add(Jcc(5));
+            Cmp32ZeroMemory(13, JITx86_DSP.OffsetPendingExceptions);
+            miss.Add(Jcc(5));
+            Load64(10, 11, 0);                                  // ICacheEntry*
+            Cmp8ZeroMemory(10, 64);                             // compiled
+            miss.Add(Jcc(4));
+            Cmp8ZeroMemory(10, 65);                             // head
+            miss.Add(Jcc(4));
+            Load64(0, 10, 56);                                  // native entry
+            Test64(0);
+            miss.Add(Jcc(4));
+            Load64(8, 3, JITx86_DSP.OffsetSliceEnd);
+            Load64(9, 13, JITx86_DSP.OffsetCycles);
+            Cmp64(9, 8);
+            miss.Add(Jcc(3));                                   // JAE: slice done
+            Sub64(8, 9);
+            Load32(2, 10, 80);                                  // nativeCount
+            Cmp64(8, 2);
+            int enoughCycles = Jcc(3);
+            Load32(2, 10, 84);                                  // precise variant
+            Add64(0, 2);
+            Patch(enoughCycles, Length);
+            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
+            Store32(3, JITx86_DSP.OffsetActiveBacking, 1);
+            Load16(1, 13, JITx86_DSP.OffsetGlobalIndex);
+            Store32(3, JITx86_DSP.OffsetActiveHead, 1);
+            Store8Imm(3, JITx86_DSP.OffsetActiveCodeInvalidated, 0);
+            Store64(3, JITx86_DSP.OffsetActiveCacheEntry, 10);
+            JmpReg(0);
+            foreach (int edge in miss) Patch(edge, Length);
+            Mov64Imm(0, (long)JITx86_DSP.ChainLinkCell);
+            JmpReg(0);
         }
 
         // Shared cold branch inside the chain's existing x64 frame, never a
@@ -610,10 +735,10 @@ namespace PX86.GCEmulator.DSP
         // is left marked backing=-1; the next selector returns explicit -2.
         // PC (16-bit, in targetReg) -> backing, base and word index through the
         // per-region target map. Clobbers ECX, EDX, R8.
-        private void EmitDynamicTarget(int targetReg)
+        private void EmitDynamicTarget(int targetReg, bool word16 = false)
         {
-            Mov32(2, targetReg);
-            AndImm(2, 0xFFFF);
+            if (targetReg != 2) Mov32(2, targetReg);
+            if (!word16) AndImm(2, 0xFFFF);
             Mov32(1, 2);
             ShrImm(1, 12);
             Bytes(0x44, 0x8b, 0x84, 0xcb); Dword(JITx86_DSP.OffsetTargetMap);      // r8d = backing

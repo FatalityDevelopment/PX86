@@ -1651,6 +1651,81 @@ void main()
     StoreGsPixel(p_dstBaseBytes, p_dstWidthPixels, p_dstPsm, p_dstX + px, p_dstY + py, pixel);
 }";
 
+        // Several IMAGE transfers in one dispatch: the commands of an upload run that write
+        // disjoint GS blocks (no barrier owed between them), each a table entry in the
+        // storage ring -- the 12 TransferPush words, then the entry's first workgroup.
+        // Every workgroup belongs to one command (each starts on a workgroup), finds it,
+        // and runs ImageTransferComp's body unchanged with that command's values.
+        public const string ImageTransferMultiComp = @"#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer VramBuffer { uint g_vram[]; };
+layout(std430, set = 0, binding = 1) readonly buffer DataBuffer { uint g_data[]; };
+layout(push_constant) uniform TransferMultiPush {
+    uint p_tableBase;   // index into g_data in uints
+    uint p_count;
+};
+uint p_dstBaseBytes;
+uint p_dstWidthPixels;
+uint p_dstPsm;
+uint p_dstX;
+uint p_dstY;
+uint p_width;
+uint p_height;
+uint p_qwordBase;
+uint p_pixelCount;
+uint p_pixelOffset;
+uint p_sourceBitOffset;
+uint p_bitsPerPixel;
+" + VramGlsl + VramWriteGlsl + @"
+
+uint QwordLo(uint q) { return g_data[(p_qwordBase + q) * 2u]; }
+uint QwordHi(uint q) { return g_data[(p_qwordBase + q) * 2u + 1u]; }
+
+uint LoadQwordBits(uint q, uint bitShift)
+{
+    uint lo = QwordLo(q);
+    uint hi = QwordHi(q);
+    if (bitShift == 0u) return lo;
+    if (bitShift < 32u) return (lo >> bitShift) | (hi << (32u - bitShift));
+    if (bitShift == 32u) return hi;
+    return hi >> (bitShift - 32u);
+}
+
+void main()
+{
+    uint group = gl_WorkGroupID.x;
+    uint k = 0u;
+    while (k + 1u < p_count && g_data[p_tableBase + (k + 1u) * 13u + 12u] <= group)
+        k++;
+    uint e = p_tableBase + k * 13u;
+    p_dstBaseBytes = g_data[e];
+    p_dstWidthPixels = g_data[e + 1u];
+    p_dstPsm = g_data[e + 2u];
+    p_dstX = g_data[e + 3u];
+    p_dstY = g_data[e + 4u];
+    p_width = g_data[e + 5u];
+    p_height = g_data[e + 6u];
+    p_qwordBase = g_data[e + 7u];
+    p_pixelCount = g_data[e + 8u];
+    p_pixelOffset = g_data[e + 9u];
+    p_sourceBitOffset = g_data[e + 10u];
+    p_bitsPerPixel = g_data[e + 11u];
+    uint i = (group - g_data[e + 12u]) * 64u + gl_LocalInvocationID.x;
+    if (i >= p_pixelCount)
+        return;
+    uint px = (p_pixelOffset + i) % p_width;
+    uint py = (p_pixelOffset + i) / p_width;
+    uint sourceBit = p_sourceBitOffset + i * p_bitsPerPixel;
+    uint q = sourceBit >> 6;
+    uint bit = sourceBit & 63u;
+    uint pixel = LoadQwordBits(q, bit);
+    if (bit + p_bitsPerPixel > 64u)
+        pixel |= QwordLo(q + 1u) << (64u - bit);
+    if (p_bitsPerPixel < 32u)
+        pixel &= (1u << p_bitsPerPixel) - 1u;
+    StoreGsPixel(p_dstBaseBytes, p_dstWidthPixels, p_dstPsm, p_dstX + px, p_dstY + py, pixel);
+}";
+
         // GS local->host (TRXDIR=1): the GS serializes the source rectangle into the FIFO as a
         // packed stream -- native PSM bit width, LSB-first within each 32-bit word, row-major
         // from (SSAX,SSAY) -- the exact mirror of the host->local IMAGE stream above. One

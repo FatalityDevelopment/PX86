@@ -12,6 +12,18 @@ namespace PX86.N64Emulator.HWController
         public readonly byte[] Save = new byte[128 * 1024];
         public int ROMSize;
         public SaveKind SaveType;
+        // The EEPROM size an unconfigured cartridge reports. Dumps do not record
+        // the save chip, and games halt when the probe reports the wrong size.
+        public SaveKind EepromKind = SaveKind.EEPROM4K;
+
+        // Header game IDs (0x3B-0x3D) of cartridges built with a 16-Kbit EEPROM;
+        // every other EEPROM cartridge carries the 4-Kbit part.
+        private static readonly HashSet<string> Eeprom16KGames =
+        [
+            "N3D", "NB7", "NCW", "NCZ", "ND2", "ND6", "NDO", "NEP", "NEV", "NFU",
+            "NGC", "NGT", "NIM", "NM8", "NMV", "NMX", "NNB", "NPD", "NPP", "NR7",
+            "NRZ", "NUB", "NYS"
+        ];
         public string Title = string.Empty;
         public string Error = string.Empty;
         public string SavePath = string.Empty;
@@ -60,6 +72,10 @@ namespace PX86.N64Emulator.HWController
                 if (Title.Length == 0)
                     Title = Path.GetFileNameWithoutExtension(path);
                 Region = ROM[0x3e];
+                string gameId = Encoding.ASCII.GetString(ROM, 0x3b, 3);
+                EepromKind = Eeprom16KGames.Contains(gameId) ||
+                    (Region == (byte)'J' && gameId is "ND3" or "ND4")
+                    ? SaveKind.EEPROM16K : SaveKind.EEPROM4K;
                 SaveType = saveType;
                 FlashMode = 0;
                 FlashStatusValue = 0;
@@ -69,7 +85,7 @@ namespace PX86.N64Emulator.HWController
                 SavePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles",
                     "Nintendo 64", "RomData", identity + ".bin");
                 // Existing save data identifies the installed cartridge memory by size.
-                // Without a saved file, an EEPROM probe defaults to 16 Kbit; PI
+                // Without a saved file, an EEPROM probe reports EepromKind; PI
                 // SRAM and FlashRAM commands still select their own devices.
                 if (File.Exists(SavePath))
                 {

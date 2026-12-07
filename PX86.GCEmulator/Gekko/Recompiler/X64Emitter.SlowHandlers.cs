@@ -23,7 +23,7 @@ namespace PX86.GCEmulator.Gekko
             // ColdContinuation carry the return as before.
             HandlerCodeInvalidate = 6, HandlerColdMmuRead = 7, HandlerColdMmuWrite = 8, HandlerFpMerge = 9,
             HandlerFpClass = 10, HandlerFpStatus = 11, HandlerStoreSingle = 12, HandlerLoadSingle = 13,
-            HandlerLoadSinglePse = 14, HandlerDynamicBackedge = 15,
+            HandlerLoadSinglePse = 14, HandlerFpCompareNaN = 15,
             HandlerChainLink = 16,      // not a handler: the chain link (absolute)
             HandlerChainResolve = 17,   // not a handler: the chain's resolve link
             HandlerCount = 18;
@@ -68,6 +68,7 @@ namespace PX86.GCEmulator.Gekko
             if (spr == 269) Bytes(0x48, 0xc1, 0xe8, 32);
         }
         internal static readonly int CrFieldBitsOffset = StateOffset(p => (nint)(((Gekko.RuntimeState*)p)->CrFieldBits));
+        internal static readonly int CrField0BitsOffset = StateOffset(p => (nint)(((Gekko.RuntimeState*)p)->CrField0Bits));
         // Set by the block compiler: this block compiles compares/record forms
         // without XER.SO (head guard emitted by EmitSoGuard).
         internal bool SoAssumed;
@@ -80,7 +81,16 @@ namespace PX86.GCEmulator.Gekko
         // cmov<cc> edx,[rbx+CrFieldBits[index]]
         private void CmovCrBits(byte cc, int index)
         {
-            Bytes(0x0f, cc, 0x93); Dword(CrFieldBitsOffset + index * 4);
+            Bytes(0x0f, cc);
+            RbxOperand(2, (index & 7) == 0 ? CrField0BitsOffset + (index >> 3) * 4 : CrFieldBitsOffset + index * 4);
+        }
+        // ModRM (+disp) of [rbx+offset] with the given reg field: disp8 when it fits.
+        // JITx86_Gekko.PlainMmioReadsPointer kinds; the HW_REGS backing index.
+        internal const byte PlainMmioHalf = 1, PlainMmioWord = 2, PlainMmioSwapped = 4, PlainMmioBacking = 2;
+        private void RbxOperand(int reg, int offset)
+        {
+            if (offset is >= -128 and <= 127) { Byte((byte)(0x43 | (reg & 7) << 3)); Byte((byte)offset); }
+            else { Byte((byte)(0x83 | (reg & 7) << 3)); Dword(offset); }
         }
         private readonly List<int> handlerFaultEdges = new(), handlerCodeExitEdges = new();
 
@@ -174,8 +184,10 @@ namespace PX86.GCEmulator.Gekko
             Shared(HandlerStoreSingle, EmitStoreSingleHandler);
             Shared(HandlerLoadSingle, () => EmitLoadSingleHandler(false));
             Shared(HandlerLoadSinglePse, () => EmitLoadSingleHandler(true));
-            Shared(HandlerDynamicBackedge, EmitDynamicBackedgeHandler);
+            EmitHandlerEntries(entry, HandlerFpCompareNaN);
+            EmitFpCompareNaNHandler();
             FinishDeferredStubs();
+            EmitQuantConstantTable();
             // Handler code reaching another handler (faults) links internally.
             // Jumps to the chain link stay in HandlerJumps for absolute patching.
             foreach (var (at, handler) in handlerJumps)
@@ -209,7 +221,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x4c, 0x89, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x89, 0x93); Dword(HandlerEAOffset);
             Bytes(0x41, 0x0f, 0xba, 0xe3, 16);                       // bt r11d,16: store?
-            bus.Add(Near(0x83));                                     // loads: bus
+            int loads = Near(0x83);                                  // loads: plain registers or bus
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 8);           // eax = access code
             Bytes(0x3c, 8); int aligned = Near(0x84);                // byte: always aligned
             Bytes(0x3c, 32); int word1 = Near(0x84);
@@ -219,15 +231,13 @@ namespace PX86.GCEmulator.Gekko
             Patch(word1, length); Patch(word2, length);
             Bytes(0xf6, 0xc2, 3); bus.Add(Near(0x85));
             Patch(aligned, length); Patch(halfOk, length);
-            Bytes(0x41, 0x89, 0xd1);                                 // mov r9d,edx
-            Bytes(0x41, 0xc1, 0xe9, 12);
-            Bytes(0x49, 0xc1, 0xe1, 5);
+            PageIndexR9();
             Bytes(0x4d, 0x01, 0xf1);                                 // r9 = write-map entry
             Bytes(0x41, 0x8b, 0x41, 24);                             // flags without FLAG_SLOW
             Imm(0x25, unchecked((int)~TLB.FLAG_SLOW));
             Bytes(0x44, 0x39, 0xf8);
             bus.Add(Near(0x85));                                     // stale/protected: MMU
-            Bytes(0x41, 0x83, 0x79, 0x08, 0x01);
+            Bytes(0x66, 0x41, 0x83, 0x79, 28, 1);
             int device = Near(0x84);
 
             // RAM page holding compiled code: the store, then owner invalidation.
@@ -263,11 +273,11 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x44, 0x89, 0xc2);                                 // edx = backing offset
             MarkExecutableWrite(4, HandlerWidthOffset);
             Bytes(0x89, 0xd0); Bytes(0xc1, 0xe8, 0x0c);
-            Bytes(0x48, 0x89, 0x74, 0xc5, 0x00);                     // GX page stamp
+            Bytes(0x49, 0x89, 0x34, 0xc4);                     // GX page stamp
             RestoreRegisterBank();
             EmitHandlerUpdate();
-            Bytes(0x80, 0xbb); Dword(JITx86_Gekko.Layout.ActiveCodeInvalidated); Byte(0);
-            int codeExit1 = Near(0x85);
+            CmpActiveEntryZero();
+            int codeExit1 = Near(0x84);
             EmitHandlerReturn();
 
             // Device page: an 8/16/32-bit store may enter the GX gather latch.
@@ -279,6 +289,68 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x8b, 0x14, 0x81);                                 // edx = value
             EmitGatherAppend(bus);
             EmitHandlerUpdate();
+            EmitHandlerReturn();
+
+            // Loads of plain hardware register storage (the managed read
+            // returns RAM.HW_REGS unchanged, no side effects): a halfword or
+            // word from the selected read map's HW_REGS page, as the device
+            // read path forms it. Polled FIFO pointers and mailbox status
+            // otherwise cost a host callback per guest load.
+            Patch(loads, length);
+            Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 8);           // eax = access code
+            Bytes(0x3c, 32); int wordLoad = Near(0x84);
+            Bytes(0x3c, 17); int halfLoad = Near(0x84);
+            Bytes(0x3c, 16); bus.Add(Near(0x85));
+            Patch(halfLoad, length);
+            Bytes(0xf6, 0xc2, 1); bus.Add(Near(0x85));
+            int aligned2 = LongJump();
+            Patch(wordLoad, length);
+            Bytes(0xf6, 0xc2, 3); bus.Add(Near(0x85));
+            Patch(aligned2, length);
+            PageIndexR9();
+            Bytes(0x4d, 0x01, 0xe9);                                 // r9 = read-map entry
+            Bytes(0x45, 0x8b, 0x51, 24);                             // r10d = flags
+            Bytes(0x41, 0x83, 0xe2, unchecked((byte)~TLB.FLAG_SLOW)); // without FLAG_SLOW
+            Bytes(0x45, 0x39, 0xfa);                                 // cmp r10d,r15d
+            bus.Add(Near(0x85));
+            Bytes(0x66, 0x41, 0x83, 0x79, 30, PlainMmioBacking);           // HW_REGS backing?
+            bus.Add(Near(0x85));
+            Bytes(0x41, 0x89, 0xd0);                                 // r8d = EA
+            Bytes(0x45, 0x2b, 0x01);                                 // r8d -= vBase: register offset
+            Bytes(0x4d, 0x8b, 0x51, 0x0c);                           // r10 = HW_REGS
+            Bytes(0x45, 0x89, 0xc1); Bytes(0x41, 0xd1, 0xe9);        // r9d = offset >> 1
+            Bytes(0x49, 0xbb); Qword((long)JITx86_Gekko.PlainMmioReadsPointer);
+            Bytes(0x47, 0x0f, 0xb6, 0x0c, 0x0b);                     // r9d = kind
+            Bytes(0x45, 0x89, 0xc3);                                 // r11d = offset
+            Bytes(0x41, 0x83, 0xe0, 0xfc);                           // r8d = word offset
+            Bytes(0x43, 0x8b, 0x14, 0x02);                           // edx = register word
+            Bytes(0x3c, 32); int halfRead = Near(0x85);
+            Bytes(0x41, 0xf6, 0xc1, PlainMmioWord); bus.Add(Near(0x84));
+            Bytes(0x41, 0xf6, 0xc1, PlainMmioSwapped);
+            int wordReady = Near(0x84);
+            Bytes(0xc1, 0xc2, 16);                                   // rol edx,16: CP halves
+            int wordDone = LongJump();
+            Patch(halfRead, length);
+            Bytes(0x41, 0xf6, 0xc1, PlainMmioHalf); bus.Add(Near(0x84));
+            Bytes(0x41, 0x83, 0xe3, 2);                              // r11d = offset & 2
+            Bytes(0x41, 0xf6, 0xc1, PlainMmioSwapped);
+            int normalHalves = Near(0x84);
+            Bytes(0x41, 0x83, 0xf3, 2);                              // CP: the halves are swapped
+            Patch(normalHalves, length);
+            Bytes(0x45, 0x85, 0xdb);                                 // 0: the high half
+            int lowHalf = Near(0x85);
+            Bytes(0xc1, 0xea, 16);
+            Patch(lowHalf, length);
+            Bytes(0x0f, 0xb7, 0xd2);                                 // movzx edx,dx (LHZ)
+            Bytes(0x3c, 16); int unsignedHalf = Near(0x85);
+            Bytes(0x0f, 0xbf, 0xd2);                                 // movsx edx,dx (LHA)
+            Patch(unsignedHalf, length);
+            Patch(wordReady, length); Patch(wordDone, length);
+            Bytes(0x0f, 0xb6, 0x83); Dword(HandlerMetaOffset);       // eax = GPR
+            Bytes(0x89, 0x14, 0x81);                                 // mov [rcx+rax*4],edx
+            EmitHandlerUpdate();
+            Bytes(0x0f, 0xb6, 0x83); Dword(HandlerMetaOffset);
+            Bytes(0x8b, 0x04, 0x81);                                 // eax = loaded GPR
             EmitHandlerReturn();
 
             // Bus/MMU: the existing device and translation callbacks.
@@ -300,9 +372,14 @@ namespace PX86.GCEmulator.Gekko
             EmitHandlerUpdate();
             Bytes(0x0f, 0xba, 0xa3); Dword(HandlerMetaOffset); Byte(16);
             int load = Near(0x83);
-            Bytes(0x80, 0xbb); Dword(JITx86_Gekko.Layout.ActiveCodeInvalidated); Byte(0);
-            int codeExit2 = Near(0x85);
+            CmpActiveEntryZero();
+            int codeExit2 = Near(0x84);
             Patch(load, length);
+            // Match the RAM load's EAX result at the shared continuation.
+            // The next cache-aware instruction may consume it directly;
+            // callbacks and update-form bookkeeping have clobbered EAX.
+            Bytes(0x0f, 0xb6, 0x83); Dword(HandlerMetaOffset);
+            Bytes(0x8b, 0x04, 0x81); // mov eax,[rcx+GPR*4]
             EmitHandlerReturn();
 
             handlerFaultEdges.Add(fault);
@@ -320,14 +397,14 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x01, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset);
+            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);         // retire the prefix
             Bytes(0x8b, 0x83); Dword(HandlerPCOffset);                             // eax = PC
             ExitChain();
             foreach (int edge in handlerCodeExitEdges) Patch(edge, length);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
             Bytes(0xff, 0xc0);
-            Bytes(0x01, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset);
+            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
             Bytes(0x8b, 0x83); Dword(HandlerPCOffset);
             Bytes(0x83, 0xc0, 4);
             ExitChain();
@@ -354,7 +431,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x89, 0x83); Dword(ExceptionCauseOffset());
             Patch(noCause, length);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x01, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset);
+            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
             Bytes(0x4c, 0x89, 0xd8); Bytes(0x48, 0xc1, 0xe8, 32);                 // eax = PC
             ExitChain();
         }
@@ -369,7 +446,7 @@ namespace PX86.GCEmulator.Gekko
             CallHost((long)(delegate* unmanaged[Cdecl]<int, void>)&JITx86_Gekko.SwitchCompileMode);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x01, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset);
+            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
             Bytes(0x4c, 0x89, 0xd8); Bytes(0x48, 0xc1, 0xe8, 32);
             ExitChain();
         }
@@ -402,7 +479,8 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x49, 0xba); Qword((long)JITx86_Gekko.FifoCountPointer);
             Bytes(0x45, 0x8b, 0x1a);                                 // r11d = count
             Bytes(0x43, 0x8d, 0x04, 0x03);                           // eax = count + size
-            Bytes(0x83, 0xf8, 31); other.Add(Near(0x87));            // would complete: bus
+            Bytes(0x83, 0xf8, 32);
+            int complete = Near(0x83);                               // completes a burst: commit
             Bytes(0x48, 0xb8); Qword((long)JITx86_Gekko.FifoGatherPointer);
             Bytes(0x4c, 0x01, 0xd8);                                 // rax = gather + count
             Bytes(0x41, 0x83, 0xf8, 4); int s4 = Near(0x84);
@@ -420,6 +498,78 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x48, 0xb8); Qword((long)JITx86_Gekko.FifoMetricsPointer);
             Bytes(0x48, 0xff, 0x00);
             Bytes(0x4c, 0x01, 0x40, 0x08);
+            int done = LongJump();
+
+            // The store completes a burst (or crosses into the next one).
+            // While CP.FastBursts allows it (the linked CP FIFO, no wrap,
+            // watermark, page or interrupt change) the commit is the copy, the
+            // page stamp, and the write pointers and distance, and bytes past
+            // the burst start the next one; otherwise the bus path stores,
+            // commits and recounts.
+            Patch(complete, length);
+            Bytes(0x49, 0xb9); Qword((long)HWController.CP.NativeFifoPointer); // r9 = CP native slots
+            Bytes(0x49, 0x83, 0x39, 0x00);                           // cmp qword [r9],0: FastBursts
+            other.Add(Near(0x84));
+            Bytes(0x49, 0xff, 0x09);                                 // dec qword [r9]
+            Bytes(0x48, 0xb8); Qword((long)JITx86_Gekko.FifoGatherPointer);
+            Bytes(0x4c, 0x01, 0xd8);                                 // rax = gather + count
+            EmitGatherStore();                                       // may run up to 7 bytes past 32
+            Bytes(0x45, 0x01, 0xd8);                                 // r8d = count + size
+            Bytes(0x41, 0x83, 0xe8, 32);                             // - 32: bytes past the burst
+            Bytes(0x45, 0x89, 0x02);                                 // count = those bytes
+            Bytes(0x49, 0xff, 0x41, 0x08);                           // issued bursts++
+            Bytes(0x48, 0xba); Qword((long)JITx86_Gekko.HwRegsPointer); // rdx = HW_REGS
+            Bytes(0x8b, 0x42, HWController.CP.FIFO_WRITE * 4);       // eax = write pointer
+            Bytes(0x49, 0xbb); Qword((long)JITx86_Gekko.MainRamPointer);
+            Bytes(0x49, 0x01, 0xc3);                                 // r11 = RAM + write
+            Bytes(0x41, 0x89, 0xc2); Bytes(0x41, 0xc1, 0xea, 12);    // r10d = page
+            Bytes(0x4b, 0x89, 0x34, 0xd4);                           // mov [r12+r10*8],rsi: GX stamp
+            Bytes(0x83, 0xc0, 32);                                   // the next burst's address
+            Bytes(0x89, 0x42, HWController.CP.FIFO_WRITE * 4);       // CP write pointer
+            Bytes(0x89, 0x82); Dword(HWController.PI.FIFO_WRITE * 4); // PI write pointer
+            Bytes(0x83, 0x42, HWController.CP.FIFO_DISTANCE * 4, 32); // distance += 32
+            Bytes(0x48, 0xba); Qword((long)JITx86_Gekko.FifoGatherPointer); // rdx = gather
+            if (System.Runtime.Intrinsics.X86.Ssse3.IsSupported)
+            {
+                Bytes(0xf3, 0x41, 0x0f, 0x6f, 0x49, 16);             // movdqu xmm1,[r9+16]: word-swap mask
+                for (int half = 0; half < 32; half += 16)
+                {
+                    Bytes(0xf3, 0x0f, 0x6f, 0x42, (byte)half);       // movdqu xmm0,[rdx+half]
+                    Bytes(0x66, 0x0f, 0x38, 0x00, 0xc1);             // pshufb xmm0,xmm1
+                    Bytes(0xf3, 0x41, 0x0f, 0x7f, 0x43, (byte)half); // movdqu [r11+half],xmm0
+                }
+            }
+            else
+            {
+                for (int word = 0; word < 32; word += 8)
+                {
+                    Bytes(0x48, 0x8b, 0x42, (byte)word);             // mov rax,[rdx+word]
+                    Bytes(0x48, 0x0f, 0xc8);                         // bswap rax
+                    Bytes(0x48, 0xc1, 0xc0, 32);                     // rol rax,32: words in order
+                    Bytes(0x49, 0x89, 0x43, (byte)word);             // mov [r11+word],rax
+                }
+            }
+            Bytes(0x45, 0x85, 0xc0);                                 // bytes past the burst?
+            int aligned = ShortJump(0x74);
+            Bytes(0x48, 0x8b, 0x42, 32); Bytes(0x48, 0x89, 0x02);    // carry them to the start
+            PatchShort(aligned, length);
+            Patch(done, length);
+        }
+
+        // The completing store into the gather buffer at RAX (size R8D, value EDX/RDX).
+        private void EmitGatherStore()
+        {
+            Bytes(0x41, 0x83, 0xf8, 4); int s4 = Near(0x84);
+            Bytes(0x41, 0x83, 0xf8, 2); int s2 = Near(0x84);
+            Bytes(0x41, 0x83, 0xf8, 8); int s8 = Near(0x84);
+            Bytes(0x88, 0x10);                                       // mov [rax],dl
+            int d1 = LongJump();
+            Patch(s2, length); Bytes(0x66, 0xc1, 0xc2, 0x08); Bytes(0x66, 0x89, 0x10);
+            int d2 = LongJump();
+            Patch(s4, length); Bytes(0x0f, 0xca); Bytes(0x89, 0x10);
+            int d4 = LongJump();
+            Patch(s8, length); Bytes(0x48, 0x0f, 0xca); Bytes(0x48, 0x89, 0x10);
+            Patch(d1, length); Patch(d2, length); Patch(d4, length);
         }
 
         // Program exception from a handler (cause in RuntimeState), at the op.
@@ -444,12 +594,11 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x41, 0x0f, 0xba, 0xe3, 16);                   // bt r11d,16: store?
                 other.Add(Near(0x83));
                 Bytes(0x41, 0x89, 0xc0);                             // r8d = EAX (STFS value)
-                Bytes(0x41, 0x89, 0xd1); Bytes(0x41, 0xc1, 0xe9, 12);
-                Bytes(0x49, 0xc1, 0xe1, 5); Bytes(0x4d, 0x01, 0xf1); // r9 = store-map entry
+                PageIndexR9(); Bytes(0x4d, 0x01, 0xf1); // r9 = store-map entry
                 Bytes(0x41, 0x8b, 0x41, 24);                         // eax = flags
                 Imm(0x25, unchecked((int)~TLB.FLAG_SLOW));
                 Bytes(0x44, 0x39, 0xf8); other.Add(Near(0x85));
-                Bytes(0x41, 0x83, 0x79, 0x08, 0x01); other.Add(Near(0x85)); // device page
+                Bytes(0x66, 0x41, 0x83, 0x79, 28, 1); other.Add(Near(0x85)); // device page
                 Bytes(0x89, 0xd0);                                   // eax = EA
                 EmitFifoPhysicalCheck(other);
                 Bytes(0x0f, 0xbe, 0x83); Dword(HandlerMetaOffset + 1); // eax = bits (signed)
@@ -493,8 +642,8 @@ namespace PX86.GCEmulator.Gekko
             EmitHandlerUpdate();
             Bytes(0x0f, 0xba, 0xa3); Dword(HandlerMetaOffset); Byte(16);
             int load = Near(0x83);
-            Bytes(0x80, 0xbb); Dword(JITx86_Gekko.Layout.ActiveCodeInvalidated); Byte(0);
-            handlerCodeExitEdges.Add(Near(0x85));
+            CmpActiveEntryZero();
+            handlerCodeExitEdges.Add(Near(0x84));
             Patch(load, length);
             EmitHandlerReturn();
         }
@@ -605,8 +754,8 @@ namespace PX86.GCEmulator.Gekko
             EmitHandlerUpdate();
             if (store)
             {
-                Bytes(0x80, 0xbb); Dword(JITx86_Gekko.Layout.ActiveCodeInvalidated); Byte(0);
-                handlerCodeExitEdges.Add(Near(0x85));
+                CmpActiveEntryZero();
+                handlerCodeExitEdges.Add(Near(0x84));
             }
             EmitHandlerRunResume();
             EmitHandlerReturn();

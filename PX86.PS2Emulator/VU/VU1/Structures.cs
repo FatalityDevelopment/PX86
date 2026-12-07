@@ -207,10 +207,6 @@ namespace PX86.PS2Emulator.VU.VU1
             // was resolved to at compile time also stores it here, and that reader loads it
             // instead of scanning the four-deep flag pipe.
             [FieldOffset(0x1C0)] public uint FlagLatch;
-            // When the last program stopped, on VU1's own clock, and whether that is still
-            // the start a waiting VIF launch takes (VU1.StopCount/StopCountValid).
-            [FieldOffset(0x1D0)] public uint StopCount;
-            [FieldOffset(0x1D4)] public int StopCountValid;
 
             // A smart run keeps its program's hottest VF registers only in XMM9-XMM15: no
             // store per write. SmartCacheMap points at the running program's seven target
@@ -252,6 +248,16 @@ namespace PX86.PS2Emulator.VU.VU1
             // MarkRest holds the credit paid after the mark across the replay.
             [FieldOffset(0x220)] public ulong XgkickMarkTime;
             [FieldOffset(0x228)] public int XgkickExtentLen;
+            // The merged batch's last deferred packet that is not the EOP packet: its qword
+            // offset from XgkickMergeStart. The GIF publish hands the packets before it to the
+            // GS worker as one record and walks only this one (and the EOP packet) itself.
+            [FieldOffset(0x22C)] public int XgkickMergeLast;
+
+            // When the last program stopped, on VU1's own clock, and whether that is still
+            // the start a waiting VIF launch takes (VU1.StopCount/StopCountValid). Clear of
+            // the flag latches: latches 4-5 (0x1D0-0x1D7) once shared these two fields.
+            [FieldOffset(0x230)] public uint StopCount;
+            [FieldOffset(0x234)] public int StopCountValid;
 
         }
     }

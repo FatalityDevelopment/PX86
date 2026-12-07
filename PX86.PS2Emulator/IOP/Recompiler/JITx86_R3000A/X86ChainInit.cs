@@ -50,6 +50,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static IntPtr _iopChainLinkPtr;
         private static IntPtr _iopNormalChainLinkPtr;
         private static IntPtr _iopStaticBranchChainLinkPtr;
+        // Inside the chain: the generic loop's top (GlobalIndex published), the interrupt
+        // footer (ChainInterruptModeRsp set) and the finish (RDX = the elapsed COUNT). A
+        // block exit that links in place jumps to them where the shared links would.
+        private static int _iopLoopOffset, _iopFooterOffset, _iopFinishOffset;
+        internal static IntPtr _iopChainLoopPtr, _iopChainFooterPtr, _iopChainFinishPtr;
         private static readonly List<IntPtr> _retiredIopChainCode = new();
         private static readonly List<IntPtr> _retiredIopChainContexts = new();
         [ThreadStatic] private static X64Emitter _chainEmitter;
@@ -206,9 +211,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             byte[] unwind = chainCode.GetWindowsUnwindBuffer(out int unwindLength);
             _iopChainCode = JITx86ExecutableMemory.Allocate(chainCode.Code.Buffer, chainCode.Code.Count,
                 unwind, unwindLength, out _);
+            // Named for the profile (the EE allocator's region list; the IOP chain is placed here).
+            PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.NameExternalRegion(_iopChainCode, chainCode.Code.Count, "IOP chain",
+                new[] { "entry/dispatch", "ChainLink", "NormalChainLink", "StaticBranchLink" },
+                new[] { 0, chainLinkOffset, normalChainLinkOffset, staticBranchChainLinkOffset });
             _iopChainLinkPtr = _iopChainCode + chainLinkOffset;
             _iopNormalChainLinkPtr = _iopChainCode + normalChainLinkOffset;
             _iopStaticBranchChainLinkPtr = _iopChainCode + staticBranchChainLinkOffset;
+            _iopChainLoopPtr = _iopChainCode + _iopLoopOffset;
+            _iopChainFooterPtr = _iopChainCode + _iopFooterOffset;
+            _iopChainFinishPtr = _iopChainCode + _iopFinishOffset;
             _iopChainCodeSize = chainCode.Code.Count;
             _iopChainEntry = (delegate* unmanaged<long, int>)_iopChainCode;
             cpu.RunX86Chain = _iopChainEntry;
@@ -304,6 +316,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.PatchRel32(notPolling, x.Position);
 
             int loop = x.Position;
+            _iopLoopOffset = loop;
             x.MovReg32Reg32(X64Reg.RDX, X64Reg.R15);
             // SUB32 wraps modulo 2^32 and zero-extends the elapsed cycle count.
             x.Sub32(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
@@ -554,6 +567,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             int regularToFooter = x.JmpRel32Placeholder();
 
             int interrupt = x.Position;
+            _iopFooterOffset = interrupt;
             x.PatchRel32(regularToFooter, interrupt);
             x.PatchRel32(staticBranchToFooter, interrupt);
             foreach (int p in parkedInterruptJumps) x.PatchRel32(p, interrupt);
@@ -620,6 +634,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             foreach (int p in loopJumps) x.PatchRel32(p, loop);
             int finishLabel = x.Position;
+            _iopFinishOffset = finishLabel;
             x.PatchRel32(finished, finishLabel);
             foreach (int p in knownFinishedJumps) x.PatchRel32(p, finishLabel);
             x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);

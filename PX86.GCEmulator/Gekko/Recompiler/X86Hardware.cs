@@ -79,6 +79,14 @@ namespace PX86.GCEmulator.Gekko
                         case 285:
                             cpu.runState->TimeBase = (cpu.runState->TimeBase & 0xFFFFFFFFUL) | ((ulong)value << 32);
                             break;
+                        case 921:
+                            // WPAR: writing the write-gather pipe address resets the
+                            // pipe; a partial burst is discarded (GXResetWriteGatherPipe
+                            // around display lists). The pipe holds no completed burst
+                            // afterwards, so the buffer-not-empty bit reads clear.
+                            cpu.SPr[921] = value & ~1u;
+                            HWController.CP.GatherCount = 0;
+                            break;
                         case 923:
                             cpu.SPr[923] = value;
                             return cpu.ExecuteLockedCacheDMA();
@@ -148,7 +156,7 @@ namespace PX86.GCEmulator.Gekko
                     if (privileged) return SupervisorViolation(cpu);
                     uint page = cpu.GPr[operand].u32 >> 12;
                     cpu.tlb.InvalidateTranslationPage(page);
-                    if ((ctx->PC >> 12) == page)
+                    if (((ctx->PC >> 12) & (Memory.TLB.TlbSets - 1)) == (page & (Memory.TLB.TlbSets - 1)))
                     {
                         cpu.runState->MappingValid = false;
                         ctx->CodeValid = false;

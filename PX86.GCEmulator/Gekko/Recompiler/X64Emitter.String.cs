@@ -57,7 +57,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x4d, 0x01, load ? (byte)0xe9 : (byte)0xf1); // add r9,r13/r14
             Bytes(0x4d, 0x8b, 0x41, 12);        // valid map flags imply pinned backing
             List<int> slow = new();
-            Bytes(0x41, 0x83, 0x79, 8, 1);     // cmp [r9+ramType],RAM_TYPE_HW
+            Bytes(0x66, 0x41, 0x83, 0x79, 28, 1);     // cmp [r9+ramType],RAM_TYPE_HW
             slow.Add(Near(0x84)); // JE hardware: normal RAM uses native byte access
             EmitRamMapValidation(store, slow);
             Bytes(0x45, 0x89, 0xd3); // mov r11d,r10d
@@ -76,11 +76,11 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x41, 0x83, 0xf3, 3);  // restore byte offset
                 Bytes(0x44, 0x89, 0xda);      // edx = backing offset from r11d
                 MarkExecutableWrite(1);
-                Bytes(0x41, 0x83, 0x79, 28, 0); // main RAM?
+                Bytes(0x66, 0x41, 0x83, 0x79, 30, 0); // main RAM?
                 int nonMain = Near(0x85);
                 Bytes(0x89, 0xd0); // mov eax,edx (restored physical backing offset)
                 Bytes(0xc1, 0xe8, 12);
-                Bytes(0x48, 0x89, 0x74, 0xc5, 0x00); // mov [rbp+rax*8],rsi (pinned stamps/epoch)
+                Bytes(0x49, 0x89, 0x34, 0xc4); // mov [r12+rax*8],rsi (pinned stamps/epoch)
                 Patch(nonMain, length);
             }
             int mapSuccess = LongJump();
@@ -94,7 +94,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x85, 0xc0);
             int slowSuccess = Near(0x84);
             Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
-            Bytes(0x81, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset); Dword(retiredBefore);
+            EmitCfgRetire(retiredBefore);
             ImmEax(unchecked((int)pc));
             ExitChain();
             Patch(slowSuccess, length);

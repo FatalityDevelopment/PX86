@@ -13,13 +13,48 @@ namespace PX86.GCEmulator.Gekko
         public bool EmitChain(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
             int start = length;
-            bool runActive = fpRunActive, runFprf = fpRunFprf;
+            bool runActive = fpRunActive, runUnknown = fpRunUnknown, runFprf = fpRunFprf, fprfKnown = fprfPendingKnown;
             bool fpEnabled = fpSectionEnabled, pairedEnabled = pairedSectionEnabled, pseChecked = pseSectionChecked;
             uint psqChecked = psqProven;
             bool feChecked = feGuarded;
-            if (fpRunActive && EndsFpRun(in op)) EndFpRun();
+            bool comparisonCr = comparisonCrInEdx;
+            int previousEax = eaxResult;
+            bool previousCr0 = cr0ResultInEax;
+            recordCr0Emitted = false;
+            CachedGprSynced = false;
+            bool closesFpRun = fpRunActive && EndsFpRun(in op);
+            if (retiredBefore == 0) comparisonCrInEdx = false;
+            if (closesFpRun)
+            {
+                EndFpRun();
+                comparisonCrInEdx = false;
+            }
+            int primaryOpcode = (int)(op.Raw32 >> 26);
+            bool forwardsEax = primaryOpcode is 10 or 11 or 12 or 13 or 14 or 15 or 20 or 21 or
+                24 or 25 or 26 or 27 or 28 or 29 or >= 32 and <= 45 || op.Index is
+                Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_SUBF or
+                Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_ANDC or
+                Assembly.OpIndexes.ASM_OR or Assembly.OpIndexes.ASM_ORC or
+                Assembly.OpIndexes.ASM_XOR or Assembly.OpIndexes.ASM_EQV or
+                Assembly.OpIndexes.ASM_NAND or Assembly.OpIndexes.ASM_NOR or
+                Assembly.OpIndexes.ASM_EXTSB or Assembly.OpIndexes.ASM_EXTSH or
+                Assembly.OpIndexes.ASM_MULLW or Assembly.OpIndexes.ASM_NEG or
+                Assembly.OpIndexes.ASM_CNTLZW or Assembly.OpIndexes.ASM_RLWNM or
+                Assembly.OpIndexes.ASM_SRAW or Assembly.OpIndexes.ASM_SRAWI or
+                Assembly.OpIndexes.ASM_SLW or Assembly.OpIndexes.ASM_SRW;
+            eaxSource = forwardsEax && retiredBefore != 0 && !closesFpRun ? previousEax : -1;
+            eaxResult = -1;
+            if (retiredBefore == 0 || closesFpRun) cr0ResultInEax = false;
             if (EmitChainOp(ref op, pc, retiredBefore))
             {
+                eaxSource = -1;
+                if (!forwardsEax) eaxResult = -1;
+                cr0ResultInEax = recordCr0Emitted;
+                // Only the adjacent branch in this section may reuse EDX.
+                // Any other instruction, label or FP-run closure discards it.
+                comparisonCrInEdx = (op.Rd & 1) == 0 && op.Index is
+                    Assembly.OpIndexes.ASM_CMP or Assembly.OpIndexes.ASM_CMPI or
+                    Assembly.OpIndexes.ASM_CMPL or Assembly.OpIndexes.ASM_CMPLI;
                 int destination = -1;
                 bool known = false;
                 uint value = 0;
@@ -56,18 +91,17 @@ namespace PX86.GCEmulator.Gekko
                         // Ordinary D-form memory changes only its decoded
                         // destination and, for update forms, its base register.
                         // Other integer operations conservatively discard facts.
-                        int primary = (int)(op.Raw32 >> 26);
-                        if (primary is >= 32 and <= 45)
+                        if (primaryOpcode is >= 32 and <= 45)
                         {
-                            if (primary is 32 or 33 or 34 or 35 or 40 or 41 or 42 or 43)
+                            if (primaryOpcode is 32 or 33 or 34 or 35 or 40 or 41 or 42 or 43)
                                 constantGprs &= ~(1u << op.Rd);
-                            if ((primary & 1) != 0) constantGprs &= ~(1u << op.Ra);
+                            if ((primaryOpcode & 1) != 0) constantGprs &= ~(1u << op.Ra);
                         }
-                        else if (primary is >= 48 and <= 55)
+                        else if (primaryOpcode is >= 48 and <= 55)
                         {
-                            if ((primary & 1) != 0) constantGprs &= ~(1u << op.Ra);
+                            if ((primaryOpcode & 1) != 0) constantGprs &= ~(1u << op.Ra);
                         }
-                        else if (primary is not (10 or 11 or 16 or 18 or 59 or 63)) constantGprs = 0;
+                        else if (primaryOpcode is not (10 or 11 or 16 or 18 or 59 or 63)) constantGprs = 0;
                         break;
                 }
                 if (destination >= 0)
@@ -78,10 +112,14 @@ namespace PX86.GCEmulator.Gekko
                 return true;
             }
             length = start;
-            fpRunActive = runActive; fpRunFprf = runFprf;
+            fpRunActive = runActive; fpRunUnknown = runUnknown; fpRunFprf = runFprf; fprfPendingKnown = fprfKnown;
             fpSectionEnabled = fpEnabled; pairedSectionEnabled = pairedEnabled; pseSectionChecked = pseChecked;
             psqProven = psqChecked;
             feGuarded = feChecked;
+            comparisonCrInEdx = comparisonCr;
+            eaxSource = -1;
+            eaxResult = previousEax;
+            cr0ResultInEax = previousCr0;
             PruneColdEdges(start);
             return false;
         }
@@ -111,10 +149,6 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_MTFSFI:
                 case Assembly.OpIndexes.ASM_FCTIW:
                 case Assembly.OpIndexes.ASM_FCTIWZ:
-                case Assembly.OpIndexes.ASM_B:
-                case Assembly.OpIndexes.ASM_BC:
-                case Assembly.OpIndexes.ASM_BCCTR:
-                case Assembly.OpIndexes.ASM_BCLR:
                 case Assembly.OpIndexes.ASM_LMW:
                 case Assembly.OpIndexes.ASM_STMW:
                 case Assembly.OpIndexes.ASM_LWARX:
@@ -379,23 +413,26 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_STWX:
                     return EmitMemory(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_MFMSR:
-                    return EmitSpecial(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_DCBI:
+                case Assembly.OpIndexes.ASM_TLBSYNC:
+                    return EmitSpecial(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_DCBZ:
+                case Assembly.OpIndexes.ASM_ICBI:
+                    return EmitCacheBlock(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_DCBZ_L:
                 case Assembly.OpIndexes.ASM_ECIWX:
                 case Assembly.OpIndexes.ASM_ECOWX:
-                case Assembly.OpIndexes.ASM_ICBI:
                 case Assembly.OpIndexes.ASM_MFSR:
                 case Assembly.OpIndexes.ASM_MFSRIN:
-                case Assembly.OpIndexes.ASM_MTMSR:
                 case Assembly.OpIndexes.ASM_MTSR:
                 case Assembly.OpIndexes.ASM_MTSRIN:
-                case Assembly.OpIndexes.ASM_RFI:
                 case Assembly.OpIndexes.ASM_SC:
                 case Assembly.OpIndexes.ASM_TLBIE:
-                case Assembly.OpIndexes.ASM_TLBSYNC:
                     return EmitHardware(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_MTMSR:
+                    return EmitMoveToMsr(ref op, pc, retiredBefore);
+                case Assembly.OpIndexes.ASM_RFI:
+                    return EmitReturnFromInterrupt(ref op, pc, retiredBefore);
                 default:
                     return false;
             }

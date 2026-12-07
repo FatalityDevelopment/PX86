@@ -23,14 +23,13 @@ namespace PX86.GCEmulator.Memory
                 {
                     vBase = mapping.Start,
                     pBase = mapping.Start,
-                    size = (uint)backing.Length,
-                    ramType = mapping.Type,
+                    ramType = (short)mapping.Type,
                     mem16 = (ushort*)dspHandles[region].AddrOfPinnedObject(),
                     flags = mapping.Flags,
-                    backingIndex = region
+                    backingIndex = (short)region
                 };
                 MapEntry[] pages = mapping.Instruction ? dspInstructionTable : dspDataTable;
-                for (uint address = mapping.Start; address < mapping.Start + entry.size; address += 256)
+                for (uint address = mapping.Start; address < mapping.Start + (uint)backing.Length; address += 256)
                     pages[address >> 8] = entry;
             }
         }
@@ -58,12 +57,12 @@ namespace PX86.GCEmulator.Memory
                 MapEntry entry = new MapEntry
                 {
                     vBase = mapping.Start - mapping.BusOffset,
+                    hostBias = (long)handle.AddrOfPinnedObject() - (mapping.Start - mapping.BusOffset),
                     pBase = mapping.Start - mapping.BusOffset,
-                    size = mapping.Size,
-                    ramType = mapping.Type,
+                    ramType = (short)mapping.Type,
                     mem32 = (uint*)handle.AddrOfPinnedObject(),
                     flags = mapping.Backing == RAM.IPL ? 5u : 1u,
-                    backingIndex = region
+                    backingIndex = (short)region
                 };
 
                 ulong end = (ulong)mapping.Start + mapping.Size;

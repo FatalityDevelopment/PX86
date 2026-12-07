@@ -184,16 +184,18 @@ namespace PX86.N64Emulator.HWController
                      cartridge.SaveType == Cartridge.SaveKind.EEPROM16K ||
                      cartridge.SaveType == Cartridge.SaveKind.None))
                 {
-                    // An unconfigured EEPROM responds as a 16-Kbit device. Keep the
-                    // cartridge type undecided until an EEPROM data command so a
-                    // cartridge using PI SRAM/FlashRAM can still select its hardware.
+                    // An unconfigured EEPROM responds as the cartridge's EEPROM size.
+                    // Keep the cartridge type undecided until an EEPROM data command so
+                    // a cartridge using PI SRAM/FlashRAM can still select its hardware.
                     if ((command == 0x04 || command == 0x05) && sendLength >= 2)
-                        cartridge.DetectSave(Cartridge.SaveKind.EEPROM16K);
+                        cartridge.DetectSave(cartridge.EepromKind);
                     if ((command == 0x00 || command == 0xff) && replyLength >= 3)
                     {
+                        Cartridge.SaveKind eeprom = cartridge.SaveType == Cartridge.SaveKind.None
+                            ? cartridge.EepromKind : cartridge.SaveType;
                         data[ROMSize + (replyPosition ^ 3)] = 0;
                         data[ROMSize + ((replyPosition + 1) ^ 3)] =
-                            cartridge.SaveType == Cartridge.SaveKind.EEPROM4K ? (byte)0x80 : (byte)0xc0;
+                            eeprom == Cartridge.SaveKind.EEPROM4K ? (byte)0x80 : (byte)0xc0;
                         data[ROMSize + ((replyPosition + 2) ^ 3)] = 0;
                         answered = true;
                     }

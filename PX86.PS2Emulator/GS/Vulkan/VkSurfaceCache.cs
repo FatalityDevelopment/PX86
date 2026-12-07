@@ -90,7 +90,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public bool Covers(int version, ulong key, object source, int x0, int y0, int x1, int y1)
         {
-            if (version != Version || key != Key || !ReferenceEquals(source, Source))
+            if (version != Version || !ReferenceEquals(source, Source) || (key != Key && !KeyCoveredBy(key, Key)))
                 return false;
             for (int i = 0; i < Count; i++)
             {
@@ -99,6 +99,26 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     return true;
             }
             return false;
+        }
+
+        // The same writer (base, pitch, PSM, kind, import channels) recorded with every
+        // channel the new write would bring, and more: the recorded rectangles import those
+        // channels from the same source at the same reconcile, so the narrower write adds
+        // nothing (Area 51 alternates RGBA and RGB-only passes over its views). Key layout:
+        // AliasSkipKey.
+        private static bool KeyCoveredBy(ulong key, ulong recorded)
+        {
+            const ulong writer = (1UL << 45) - 1UL;
+            if ((key & writer) != (recorded & writer) || (key >> 55) != (recorded >> 55))
+                return false;
+            uint rgbAlpha = (uint)(key >> 45) & 3u, recordedRgbAlpha = (uint)(recorded >> 45) & 3u;
+            if ((rgbAlpha & ~recordedRgbAlpha) != 0u)
+                return false;
+            uint gc = (uint)(key >> 47) & 0xFFu, recordedGc = (uint)(recorded >> 47) & 0xFFu;
+            uint channels = gc != 0u ? gc : ((rgbAlpha & 1u) != 0u ? 7u : 0u) | ((rgbAlpha & 2u) != 0u ? 8u : 0u);
+            uint recordedChannels = recordedGc != 0u ? recordedGc :
+                ((recordedRgbAlpha & 1u) != 0u ? 7u : 0u) | ((recordedRgbAlpha & 2u) != 0u ? 8u : 0u);
+            return gc != 0u && recordedGc != 0u && (channels & ~recordedChannels) == 0u;
         }
 
         public void Record(int versionBefore, int versionAfter, ulong key, object source, int x0, int y0, int x1, int y1)
@@ -193,6 +213,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private ulong[] validPixelChannels;
         private byte[] validTileFull;
         private readonly int[] incompleteTiles = new int[4];
+        // The masks that hold any pixel, per channel: in each tile row (rowNonzeroMasks[ty * 4 + c])
+        // and in the whole image. Invalidation skips the rows -- and images -- with none in the
+        // channels it clears (most of its tiles: a draw's rect re-marked in the other views of
+        // the same pages, which hold nothing valid there).
+        private int[] rowNonzeroMasks;
+        private readonly int[] nonzeroMasks = new int[4];
+        // Per channel, one bit per tile, set at least wherever that channel's mask of the tile
+        // holds a pixel (plane c at c * tilePlaneWords, tileWordsX words per tile row):
+        // invalidation visits only the tiles holding a channel it clears -- not those with
+        // only other channels valid (42% of the tiles a single "any channel" map led to).
+        private ulong[] tileChannelBits;
+        private int tileWordsX, tilePlaneWords;
         private int validTilesX, validTilesY;
         private const int ValidTileSize = 8;
 
@@ -207,9 +239,44 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 validTileFull = new byte[tilesX * tilesY];
                 for (int c = 0; c < 4; c++)
                     incompleteTiles[c] = tilesX * tilesY;
+                validTilesX = tilesX;
+                validTilesY = tilesY;
+                CountNonzeroMasks();
+                return;
             }
+            bool relaid = tilesX != validTilesX || tilesY != validTilesY;
             validTilesX = tilesX;
             validTilesY = tilesY;
+            // The same masks read in another tile layout: their rows are counted again.
+            if (relaid || rowNonzeroMasks == null)
+                CountNonzeroMasks();
+        }
+
+        private void CountNonzeroMasks()
+        {
+            if (rowNonzeroMasks == null || rowNonzeroMasks.Length != validTilesY * 4)
+                rowNonzeroMasks = new int[validTilesY * 4];
+            else
+                Array.Clear(rowNonzeroMasks);
+            Array.Clear(nonzeroMasks);
+            tileWordsX = (validTilesX + 63) >> 6;
+            tilePlaneWords = tileWordsX * validTilesY;
+            if (tileChannelBits == null || tileChannelBits.Length != tilePlaneWords * 4)
+                tileChannelBits = new ulong[tilePlaneWords * 4];
+            else
+                Array.Clear(tileChannelBits);
+            for (int ty = 0; ty < validTilesY; ty++)
+                for (int tx = 0; tx < validTilesX; tx++)
+                {
+                    int index = (ty * validTilesX + tx) * 4;
+                    for (int c = 0; c < 4; c++)
+                        if (validPixelChannels[index + c] != 0)
+                        {
+                            rowNonzeroMasks[ty * 4 + c]++;
+                            nonzeroMasks[c]++;
+                            tileChannelBits[c * tilePlaneWords + ty * tileWordsX + (tx >> 6)] |= 1UL << (tx & 63);
+                        }
+                }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -234,6 +301,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private void UpdateTileSummary(int tile)
         {
             int ty = tile / validTilesX, tx = tile - ty * validTilesX;
+            UpdateTileSummary(tile, tx, ty);
+        }
+
+        // The same, for a caller that has the tile's column and row.
+        private void UpdateTileSummary(int tile, int tx, int ty)
+        {
             ulong need = ValidBits(0, 0, Width, Height, tx, ty); // its in-image pixels
             int index = tile * 4;
             byte full = 0;
@@ -258,6 +331,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             Array.Clear(validTileFull, 0, validTileFull.Length);
             for (int t = 0; t < tiles; t++)
                 UpdateTileSummary(t);
+            CountNonzeroMasks();
         }
 
         public void MarkValidRect(int x0, int y0, int x1, int y1, byte channels)
@@ -269,6 +343,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (x0 == x1 || y0 == y1)
                 return;
             EnsureValidPixels();
+            // Every requested channel already full in every tile: nothing to add anywhere.
+            bool anyIncomplete = false;
+            for (int c = 0; c < 4; c++)
+                if ((channels & (1 << c)) != 0 && incompleteTiles[c] != 0)
+                    anyIncomplete = true;
+            if (!anyIncomplete)
+                return;
             for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
                 for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
                 {
@@ -281,11 +362,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     int index = tile * 4;
                     for (int channel = 0; channel < 4; channel++)
                         if ((add & (1 << channel)) != 0)
-                            validPixelChannels[index + channel] |= bits;
-                    UpdateTileSummary(tile);
+                        {
+                            ulong old = validPixelChannels[index + channel];
+                            if (old == 0 && bits != 0)
+                            {
+                                rowNonzeroMasks[ty * 4 + channel]++;
+                                nonzeroMasks[channel]++;
+                            }
+                            validPixelChannels[index + channel] = old | bits;
+                            tileChannelBits[channel * tilePlaneWords + ty * tileWordsX + (tx >> 6)] |= 1UL << (tx & 63);
+                        }
+                    UpdateTileSummary(tile, tx, ty);
                 }
         }
 
+        // Out of line: inlined into AddDirtyRect (its only hot caller, a very large method)
+        // the tile walk ran with its state spilled to the stack.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void InvalidateValidRect(int x0, int y0, int x1, int y1, byte channels)
         {
             if (channels == 0 || validPixelChannels == null)
@@ -294,8 +387,57 @@ namespace PX86.PS2Emulator.GS.Vulkan
             y0 = Math.Clamp(y0, 0, Height); y1 = Math.Clamp(y1, y0, Height);
             if (x0 == x1 || y0 == y1)
                 return;
+            // No mask of these channels holds a pixel anywhere: nothing to clear.
+            bool anyHeld = false;
+            for (int c = 0; c < 4; c++)
+                if ((channels & (1 << c)) != 0 && nonzeroMasks[c] != 0)
+                    anyHeld = true;
+            if (!anyHeld)
+                return;
             for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
-                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
+            {
+                if (ty < validTilesY)
+                {
+                    int rowAt = ty * 4;
+                    bool rowHeld = false;
+                    for (int c = 0; c < 4; c++)
+                        if ((channels & (1 << c)) != 0 && rowNonzeroMasks[rowAt + c] != 0)
+                            rowHeld = true;
+                    if (!rowHeld)
+                        continue;
+                }
+                int txFirst = x0 / ValidTileSize, txLast = (x1 - 1) / ValidTileSize;
+                if (ty < validTilesY && txLast < validTilesX)
+                {
+                    // Only the tiles holding a channel this clears: the others have nothing to clear.
+                    int rowWord = ty * tileWordsX;
+                    for (int w = txFirst >> 6; w <= txLast >> 6; w++)
+                    {
+                        int lo = w << 6;
+                        ulong word = 0;
+                        for (int c = 0; c < 4; c++)
+                            if ((channels & (1 << c)) != 0)
+                                word |= tileChannelBits[c * tilePlaneWords + rowWord + w];
+                        if (txFirst > lo)
+                            word &= ~0UL << (txFirst - lo);
+                        if (txLast - lo < 63)
+                            word &= (2UL << (txLast - lo)) - 1UL;
+                        while (word != 0)
+                        {
+                            int tx = lo + System.Numerics.BitOperations.TrailingZeroCount(word);
+                            word &= word - 1UL;
+                            InvalidateTile(x0, y0, x1, y1, tx, ty, channels);
+                        }
+                    }
+                    continue;
+                }
+                for (int tx = txFirst; tx <= txLast; tx++)
+                    InvalidateTile(x0, y0, x1, y1, tx, ty, channels);
+            }
+        }
+
+        private void InvalidateTile(int x0, int y0, int x1, int y1, int tx, int ty, byte channels)
+        {
                 {
                     int tile = ty * validTilesX + tx;
                     int index = tile * 4;
@@ -306,14 +448,25 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         if ((channels & (1 << channel)) != 0)
                             any |= validPixelChannels[index + channel];
                     if (any == 0)
-                        continue;
+                        return;
                     ulong bits = ~ValidBits(x0, y0, x1, y1, tx, ty);
                     for (int channel = 0; channel < 4; channel++)
                         if ((channels & (1 << channel)) != 0)
-                            validPixelChannels[index + channel] &= bits;
+                        {
+                            ulong old = validPixelChannels[index + channel];
+                            ulong kept = old & bits;
+                            if (old != 0 && kept == 0 && ty < validTilesY)
+                            {
+                                rowNonzeroMasks[ty * 4 + channel]--;
+                                nonzeroMasks[channel]--;
+                            }
+                            validPixelChannels[index + channel] = kept;
+                            if (kept == 0 && ty < validTilesY && tx < validTilesX)
+                                tileChannelBits[channel * tilePlaneWords + ty * tileWordsX + (tx >> 6)] &= ~(1UL << (tx & 63));
+                        }
                     // Clearing can only end "full" for these channels.
                     if ((validTileFull[tile] & channels) != 0)
-                        UpdateTileSummary(tile);
+                        UpdateTileSummary(tile, tx, ty);
                 }
         }
 
@@ -401,7 +554,26 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (validPixelChannels != null)
             {
                 Array.Clear(validPixelChannels, 0, validPixelChannels.Length);
-                RebuildTileSummaries();
+                // Every mask empty: no tile full in any channel (each tile of the current
+                // layout holds in-image pixels), every tile incomplete, nothing counted or
+                // marked. What RebuildTileSummaries would recompute tile by tile (a pooled
+                // target reused clears a whole 640x512 image's summaries this way).
+                int tiles = validTilesX * validTilesY;
+                if (validTilesX == (Width + ValidTileSize - 1) / ValidTileSize &&
+                    validTilesY == (Height + ValidTileSize - 1) / ValidTileSize &&
+                    validTileFull.Length == tiles && rowNonzeroMasks != null &&
+                    rowNonzeroMasks.Length == validTilesY * 4 && tileChannelBits != null &&
+                    tileChannelBits.Length == tilePlaneWords * 4 && tilePlaneWords == ((validTilesX + 63) >> 6) * validTilesY)
+                {
+                    Array.Clear(validTileFull);
+                    for (int c = 0; c < 4; c++)
+                        incompleteTiles[c] = tiles;
+                    Array.Clear(rowNonzeroMasks);
+                    Array.Clear(nonzeroMasks);
+                    Array.Clear(tileChannelBits);
+                }
+                else
+                    RebuildTileSummaries();
             }
         }
 
@@ -690,15 +862,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (x0 == x1 || y0 == y1)
                 return;
             EnsureGpuTiles();
+            // Every tile already marked: nothing below would change.
+            if (gpuTileCount == gpuTiles.Length)
+                return;
+            int tx0 = x0 / ValidTileSize, tiles = (x1 - 1) / ValidTileSize - tx0 + 1;
             for (int ty = y0 / ValidTileSize; ty <= (y1 - 1) / ValidTileSize; ty++)
             {
-                int row = ty * gpuTilesX;
-                for (int tx = x0 / ValidTileSize; tx <= (x1 - 1) / ValidTileSize; tx++)
-                    if (!gpuTiles[row + tx])
-                    {
-                        gpuTiles[row + tx] = true;
-                        gpuTileCount++;
-                    }
+                // The row's unmarked tiles found by a vector search: a drawn area is
+                // mostly marked already.
+                Span<bool> run = gpuTiles.AsSpan(ty * gpuTilesX + tx0, tiles);
+                int at = run.IndexOf(false);
+                while (at >= 0)
+                {
+                    run[at] = true;
+                    gpuTileCount++;
+                    int next = run.Slice(at + 1).IndexOf(false);
+                    at = next < 0 ? -1 : at + 1 + next;
+                }
             }
         }
 

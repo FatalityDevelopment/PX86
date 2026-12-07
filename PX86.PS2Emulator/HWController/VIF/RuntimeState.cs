@@ -209,8 +209,11 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x12000)] public fixed uint MaskBlend[4 * 12];
         // The native parser's masked UNPACK: per mask row (cycle 0, 1, 2, 3-and-on), the
         // lanes that keep their value, the constant lanes (ROW / COL) and the lanes written,
-        // 16 bytes each. Built per command; separate from the managed path's cached tables.
+        // 16 bytes each. Kept while NativeMaskKey matches; separate from the managed path's tables.
         [System.Runtime.InteropServices.FieldOffset(0x12100)] public fixed uint NativeMaskRows[4 * 12];
+        // What NativeMaskRows was built from: ROW, COL, MASK, and a built flag (zero until
+        // the first build). The tables are kept while ROW, COL and MASK still match.
+        [System.Runtime.InteropServices.FieldOffset(0x12200)] public fixed uint NativeMaskKey[12];
 
         // One descriptor pointer per write cycle, so the kernel indexes by cycle
         // rather than recomputing min(cycle, 3) and a multiply every vector. WL can be

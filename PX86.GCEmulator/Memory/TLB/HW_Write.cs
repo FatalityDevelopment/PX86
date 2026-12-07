@@ -74,6 +74,19 @@ namespace PX86.GCEmulator.Memory
 
         public int HW_Write_GEKKO(uint pAddr, int bits, uint value)
         {
+            // CP and PI registers (FIFO pointers, watermarks, control, the
+            // interrupt latch) decide the native burst commits; the write
+            // gather port itself does not. The count is taken again from the
+            // new register state, so later FIFO bursts stay native.
+            if (pAddr >= 0x80 && (pAddr & ~0xFFu) != 0x3000) return WriteGekkoRegister(pAddr, bits, value);
+            HWController.CP.DisableFastBursts();
+            int result = WriteGekkoRegister(pAddr, bits, value);
+            if (result >= 0) HWController.CP.ComputeFastBursts();
+            return result;
+        }
+
+        private int WriteGekkoRegister(uint pAddr, int bits, uint value)
+        {
             if (SystemMetrics.Enabled)
             {
                 SystemMetrics.GekkoMmioWrites++;
@@ -228,6 +241,12 @@ namespace PX86.GCEmulator.Memory
                     return 0;
                 case 0x302C:
                     if (bits != 32) break;
+                    return 0;
+                case 0x3030:
+                    // Undocumented Flipper PI register written by the IPL during
+                    // init; no known side effect. Kept as plain storage.
+                    if (bits != 32) break;
+                    RAM.HW_REGS[pAddr >> 2] = value;
                     return 0;
                 case 0x300C: case 0x3010: case 0x3014:
                     if (bits != 32) break;

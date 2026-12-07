@@ -7,19 +7,22 @@ namespace PX86.GCEmulator.Memory
     {
         // Overlapping views into one pinned backing, matching the PS2 map layout.
         // vBase translates a guest address to a byte offset within that backing.
+        // hostBias = mem8 - vBase: a Gekko load addresses [hostBias + EA]
+        // directly (Gekko maps; the DSP maps leave it unused). 32 bytes, the
+        // stride compiled code indexes by page.
         [StructLayout(LayoutKind.Explicit, Pack = 4, Size = 32)]
         public struct MapEntry
         {
             [FieldOffset(0)] public uint vBase;
-            [FieldOffset(4)] public uint size;
-            [FieldOffset(8)] public int ramType;
+            [FieldOffset(4)] public long hostBias;
             [FieldOffset(12)] public byte* mem8;
             [FieldOffset(12)] public ushort* mem16;
             [FieldOffset(12)] public uint* mem32;
             [FieldOffset(12)] public ulong* mem64;
             [FieldOffset(20)] public uint pBase;
             [FieldOffset(24)] public uint flags;
-            [FieldOffset(28)] public int backingIndex;
+            [FieldOffset(28)] public short ramType;
+            [FieldOffset(30)] public short backingIndex;
         }
 
         public struct MapEntry2
@@ -50,6 +53,7 @@ namespace PX86.GCEmulator.Memory
 
         internal void MarkCodePage(uint physicalPage)
         {
+            HWController.CP.DisableFastBursts();
             physicalPage &= 0xFFFFF;
             physicalWriteTable[physicalPage].flags |= FLAG_SLOW;
             for (int slot = 0; slot < 2; slot++)
@@ -65,12 +69,83 @@ namespace PX86.GCEmulator.Memory
         }
 
         // After the code cache is cleared: no page holds compiled code.
+        // Pages awaiting a deferred GX copy stay slow.
         internal void ClearCodePages()
         {
             for (int page = 0; page < physicalWriteTable.Length; page++)
-                if (physicalWriteTable[page].mem32 != null && physicalWriteTable[page].ramType != RAM_TYPE_HW)
+                if (physicalWriteTable[page].mem32 != null && physicalWriteTable[page].ramType != RAM_TYPE_HW &&
+                    !GpuPendingPage((uint)page))
                     physicalWriteTable[page].flags &= ~FLAG_SLOW;
             InvalidateDataTranslations();
+        }
+
+        // Main-RAM pages awaiting a deferred GX EFB-copy write (RAM.GpuPendingPages):
+        // every data-view entry of the page carries FLAG_SLOW, so compiled loads
+        // and stores take the software path, whose Translate() resolves the copy.
+        private static bool GpuPendingPage(uint physicalPage) =>
+            physicalPage < RAM.GX_RAM_PAGE_COUNT && RAM.GpuPendingPages[physicalPage] != 0;
+        // Translated read entries filled per physical page, as for writes.
+        private readonly uint[] readAliases = new uint[(1 << 20) * 2];
+        private readonly bool[] readAliasOverflow = new bool[1 << 20];
+
+        internal void MarkGpuPendingPage(uint physicalPage)
+        {
+            HWController.CP.DisableFastBursts();
+            physicalPage &= 0xFFFFF;
+            physicalReadTable[physicalPage].flags |= FLAG_SLOW;
+            physicalWriteTable[physicalPage].flags |= FLAG_SLOW;
+            SetAliasFlags(readAliases, table, physicalPage, true);
+            SetAliasFlags(writeAliases, writeTable, physicalPage, true);
+            if (readAliasOverflow[physicalPage] || writeAliasOverflow[physicalPage]) InvalidateDataTranslations();
+        }
+
+        internal void UnmarkGpuPendingPage(uint physicalPage)
+        {
+            physicalPage &= 0xFFFFF;
+            bool code = CodePageMap != null && CodePageMap[physicalPage] != 0;
+            if (physicalReadTable[physicalPage].ramType != RAM_TYPE_HW)
+            {
+                physicalReadTable[physicalPage].flags &= ~FLAG_SLOW;
+                if (!code) physicalWriteTable[physicalPage].flags &= ~FLAG_SLOW;
+            }
+            SetAliasFlags(readAliases, table, physicalPage, true, clear: true);
+            SetAliasFlags(writeAliases, writeTable, physicalPage, !code, clear: true);
+        }
+
+        private void SetAliasFlags(uint[] aliases, MapEntry[] view, uint physicalPage, bool apply, bool clear = false)
+        {
+            if (!apply) return;
+            for (int slot = 0; slot < 2; slot++)
+            {
+                uint alias = aliases[physicalPage * 2 + slot];
+                if (alias == 0) continue;
+                uint page = alias - 1;
+                ref MapEntry entry = ref view[page];
+                if (entry.mem32 == null || entry.ramType == RAM_TYPE_HW ||
+                    ((entry.pBase + ((page << 12) - entry.vBase)) >> 12) != physicalPage) continue;
+                if (clear) entry.flags &= ~FLAG_SLOW;
+                else entry.flags |= FLAG_SLOW;
+            }
+        }
+
+        private void RecordReadAlias(uint physicalPage, uint page)
+        {
+            physicalPage &= 0xFFFFF;
+            ref uint first = ref readAliases[physicalPage * 2];
+            ref uint second = ref readAliases[physicalPage * 2 + 1];
+            if (first == page + 1 || second == page + 1) return;
+            if (first == 0) first = page + 1;
+            else if (second == 0) second = page + 1;
+            else readAliasOverflow[physicalPage] = true;
+        }
+
+        // A software access that reaches a page awaiting a deferred GX copy
+        // writes that copy into RAM first.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static void ResolveGpuPage(uint physical)
+        {
+            if (RAM.GpuPendingCopies != 0 && physical < RAM.SIZE_MAIN_RAM && RAM.GpuPendingPages[physical >> 12] != 0)
+                RAM.ResolveAllGpuWrites();
         }
 
         private void RecordWriteAlias(uint physicalPage, uint page)
@@ -105,8 +180,24 @@ namespace PX86.GCEmulator.Memory
         private MapEntry* physicalMapPointer, translatedReadPointer, translatedWritePointer;
         private GCHandle physicalReadPin, physicalWritePin;
         private MapEntry* physicalReadPointer, physicalWritePointer;
-        internal MapEntry* readMap, storeMap;
-        internal uint dataMapTag;
+        // The selected data maps and tag live in the CPU's RuntimeState, the
+        // copy the JIT uses: compiled code switches them itself (exception
+        // entry, RFI), so managed accesses read that same selection.
+        internal MapEntry* readMap
+        {
+            get => cpu.runState == null ? null : (MapEntry*)cpu.runState->ReadMap;
+            set { if (cpu.runState != null) cpu.runState->ReadMap = (nint)value; }
+        }
+        internal MapEntry* storeMap
+        {
+            get => cpu.runState == null ? null : (MapEntry*)cpu.runState->WriteMap;
+            set { if (cpu.runState != null) cpu.runState->WriteMap = (nint)value; }
+        }
+        internal uint dataMapTag
+        {
+            get => cpu.runState == null ? 0 : cpu.runState->MapTag;
+            set { if (cpu.runState != null) cpu.runState->MapTag = value; }
+        }
 
         // The Gekko native dispatcher resolves instruction pages from these
         // pinned tables directly; a miss (or stale version) calls Translate().
@@ -126,6 +217,12 @@ namespace PX86.GCEmulator.Memory
             state->WriteMap = (nint)storeMap;
             state->PublishStoreMap();
             state->MapTag = dataMapTag;
+            // Both selections, for the JIT's own switches (supervisor tag).
+            state->PhysicalReadMap = (nint)physicalReadPointer;
+            state->PhysicalWriteMap = (nint)physicalWritePointer;
+            state->TranslatedReadMap = (nint)translatedReadPointer;
+            state->TranslatedWriteMap = (nint)translatedWritePointer;
+            state->TranslatedMapTag = (dataVersion << 4) | 1u;
             state->MapAccessTag = dataMapTag | 1u;
         }
 
@@ -178,8 +275,48 @@ namespace PX86.GCEmulator.Memory
             if (cpu.runState != null) cpu.runState->InstructionVersion = instructionVersion;
         }
 
+        // TLBIE. Gekko's TLBs are 2-way set associative with 64 sets indexed
+        // by EA[14:19], the page number's low six bits, and tlbie invalidates
+        // both ways of the EA's set whatever their segment. Software flushes
+        // the TLB that way: MGS: Twin Snakes' virtual memory remaps pages and
+        // issues one tlbie per set with EAs 0x00000000-0x0003F000. The caches
+        // here are per page, so each set keeps the pages cached since its last
+        // tlbie (TLB.Translate notes them) and tlbie drops all of them.
+        public const int TlbSets = 64;
+        private const int SetPagesLimit = 4096;
+        private readonly List<uint>[] setPages = CreateSetPages();
+        private static List<uint>[] CreateSetPages()
+        {
+            var sets = new List<uint>[TlbSets];
+            for (int i = 0; i < TlbSets; i++) sets[i] = new List<uint>();
+            return sets;
+        }
+        private void NoteCachedTranslation(uint page)
+        {
+            List<uint> pages = setPages[page & (TlbSets - 1)];
+            if (pages.Count < SetPagesLimit) { pages.Add(page); return; }
+            // A set that cached this many pages since its last tlbie: drop
+            // every cached translation instead (their tags go stale).
+            foreach (List<uint> set in setPages) set.Clear();
+            InvalidateDataTranslations();
+            InvalidateInstructionTranslations();
+        }
+
+        // A physical main RAM page with ordinary write access: no compiled
+        // code, no pending EFB copy (both keep FLAG_SLOW set).
+        internal bool PlainRamPage(uint physicalPage) =>
+            physicalPage < RAM.SIZE_MAIN_RAM >> 12 && physicalWriteTable[physicalPage].flags == 1;
+
         public void InvalidateTranslationPage(uint page)
         {
+            List<uint> pages = setPages[page & (TlbSets - 1)];
+            foreach (uint cached in pages)
+            {
+                table[cached].flags = 0;
+                writeTable[cached].flags = 0;
+                instructionTable[cached].flags = 0;
+            }
+            pages.Clear();
             table[page].flags = 0;
             writeTable[page].flags = 0;
             instructionTable[page].flags = 0;

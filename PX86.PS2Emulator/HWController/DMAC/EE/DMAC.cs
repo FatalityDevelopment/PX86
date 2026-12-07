@@ -158,7 +158,7 @@ namespace PX86.PS2Emulator.HWController
         // request (its native block), the MFIFO drain channel, D_ENABLE, the last VIF1
         // transfer's range, the qwords sent to each device and each channel's count of
         // queued requests. One copy, addressed by the managed members of the same names.
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x100)]
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x120)]
         internal unsafe struct DmacRuntimeState
         {
             [System.Runtime.InteropServices.FieldOffset(0x00)] public fixed ulong Active[10];
@@ -173,6 +173,12 @@ namespace PX86.PS2Emulator.HWController
             [System.Runtime.InteropServices.FieldOffset(0xD8)] public int WalkHandover;
             [System.Runtime.InteropServices.FieldOffset(0xDC)] public uint HandoverTagAddr;
             [System.Runtime.InteropServices.FieldOffset(0xE0)] public uint HandoverChcr;
+            // The metrics window's VIF/GIF all-at-once transfer statistics (RecordVifGifAllAtOnce-
+            // TransferBytes), also kept by the emitted VIF1 CheckQueue resume.
+            [System.Runtime.InteropServices.FieldOffset(0x100)] public ulong MaxVifGifAllAtOnceBytes;
+            [System.Runtime.InteropServices.FieldOffset(0x108)] public ulong VifGifOverBudgetCount;
+            [System.Runtime.InteropServices.FieldOffset(0x110)] public ulong VifGifOd1Count;
+            [System.Runtime.InteropServices.FieldOffset(0x118)] public ulong VifGifOd2Count;
         }
 
         // pending[channel]: the requests queued behind the active one, with each queue's
@@ -233,9 +239,9 @@ namespace PX86.PS2Emulator.HWController
         private uint activePumpMask;
         private uint pendingStartMask;
 
-        private readonly ulong[] dmaByteCredit = new ulong[10];
+        private readonly ulong[] dmaByteCredit = GC.AllocateArray<ulong>(10, pinned: true);
         private ulong nextSequence;
-        private readonly bool[] scheduledCompletion = new bool[10];
+        private readonly bool[] scheduledCompletion = GC.AllocateArray<bool>(10, pinned: true);
         private readonly int[] completionDelay = new int[10];
 
 
@@ -288,19 +294,23 @@ namespace PX86.PS2Emulator.HWController
         private int stallControl;
         private int stallDrain;
 
-        private bool[] dmaActive = new bool[10];
+        private readonly bool[] dmaActive = GC.AllocateArray<bool>(10, pinned: true);
 
         // CHCR[31:16] contains the most recently consumed source-chain tag.
         // After an END/REFE tag with QWC=0, repeated low-half STR writes can
         // otherwise re-arm a "new" DMA using the old terminal tag and stale TADR.
-        private readonly bool[] terminalResumeRetired = new bool[10];
+        private readonly bool[] terminalResumeRetired = GC.AllocateArray<bool>(10, pinned: true);
         private readonly uint[] terminalResumeChcr = new uint[10];
         private readonly uint[] terminalResumeTadr = new uint[10];
         private static ulong* qwordsToDeviceCount => Native->QwordsToDevice;
-        private ulong maxVifGifAllAtOnceTransferBytes;
-        private ulong vifGifOverBudgetTransferCount;
-        private ulong vifGifOd1TransferCount;
-        private ulong vifGifOd2TransferCount;
+        private ulong maxVifGifAllAtOnceTransferBytes { get => Native->MaxVifGifAllAtOnceBytes; set => Native->MaxVifGifAllAtOnceBytes = value; }
+        private ulong vifGifOverBudgetTransferCount { get => Native->VifGifOverBudgetCount; set => Native->VifGifOverBudgetCount = value; }
+        private ulong vifGifOd1TransferCount { get => Native->VifGifOd1Count; set => Native->VifGifOd1Count = value; }
+        private ulong vifGifOd2TransferCount { get => Native->VifGifOd2Count; set => Native->VifGifOd2Count = value; }
+        // The divided budget RecordVifGifAllAtOnceTransferBytes tests OD2 against: channels
+        // 3-9 are the pumpable ones it counts.
+        internal const ulong VifGifOd1Bytes = DiagnosticEeDmaPumpBudgetBytes;
+        internal const ulong VifGifOd2Bytes = DiagnosticEeDmaPumpBudgetBytes / 7ul;
         // Sized for the largest transfer one DMA request can carry (QWC is 16 bits), once,
         // so the copy path never allocates.
         private ulong[] dmaQwordCopyBuffer = new ulong[0x10000 * 2];
@@ -342,6 +352,17 @@ namespace PX86.PS2Emulator.HWController
             request.VifChainChcr = 0;
             request.VifChainTagAddr = 0;
             requestPool.Push(request);
+        }
+
+        // The per-channel flags the emitted SPR kick writes (all pinned for the instance's life).
+        internal void PublishChannelFlags(out byte* active, out byte* terminalRetired, out byte* atomicResume,
+            out ulong* byteCredit, out byte* scheduled)
+        {
+            active = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref dmaActive[0]);
+            terminalRetired = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref terminalResumeRetired[0]);
+            atomicResume = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref atomicResumeScheduled[0]);
+            byteCredit = (ulong*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref dmaByteCredit[0]);
+            scheduled = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref scheduledCompletion[0]);
         }
 
         public Dmac(HWController HW)
@@ -463,7 +484,8 @@ namespace PX86.PS2Emulator.HWController
 
         private readonly ChannelMode[] channelMode = new ChannelMode[10];
         private readonly ChannelHandler[] handlers = new ChannelHandler[10];
-        private readonly bool[] atomicResumeScheduled = new bool[10];
+        // Pinned: the emitted SPR kick (SprKickX86) leaves its channel's flags at rest.
+        private readonly bool[] atomicResumeScheduled = GC.AllocateArray<bool>(10, pinned: true);
 
         public void SetChannelMode(int channel, ChannelMode mode) => channelMode[channel] = mode;
         internal void SetHandler(int channel, ChannelHandler handler) => handlers[channel] = handler;
@@ -506,6 +528,37 @@ namespace PX86.PS2Emulator.HWController
 
         internal static readonly nint NativeFireMfifoEmptyEntry = (nint)(delegate* unmanaged[Cdecl]<void>)&NativeFireMfifoEmpty;
         internal static readonly nint NativeScheduleVif1AtomicResumeEntry = (nint)(delegate* unmanaged[Cdecl]<void>)&NativeScheduleVif1AtomicResume;
+
+        // The emitted VIF1 CheckQueue resume (VIFx86CheckQueue) ran ResumeChannel(1) as far as
+        // the walk itself, which returned walked: the rest of it, as ResumeChannel goes on.
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+        private static void NativeVif1ResumeAfterWalk(int walked, ulong beforeDirect)
+        {
+            Dmac d = instance;
+            DmaRequest request = d.activeRequests[1];
+            ulong budget = ulong.MaxValue;
+            byte traceChannel = DmaTrace.CurrentChannel;
+            DmaTrace.CurrentChannel = 1;
+            try
+            {
+                if (walked == 1 || walked == 2)
+                {
+                    d.RecordVifGifAllAtOnceTransferBytes((d.hw.vif.Vif1DirectQwordCount - beforeDirect) * 16ul);
+                    if (walked == 2)
+                        CompleteDMA(1);
+                }
+                else if (d.handlers[1](request, ref budget))
+                    CompleteDMA(1);
+            }
+            catch (DmaBusErrorException)
+            {
+                d.AbortBusError(1);
+            }
+            DmaTrace.CurrentChannel = traceChannel;
+        }
+
+        internal static readonly nint NativeVif1ResumeAfterWalkEntry =
+            (nint)(delegate* unmanaged[Cdecl]<int, ulong, void>)&NativeVif1ResumeAfterWalk;
 
         public void ResumeChannel(int channel)
         {

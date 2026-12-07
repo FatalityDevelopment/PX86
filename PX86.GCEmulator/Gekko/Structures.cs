@@ -56,12 +56,27 @@ namespace PX86.GCEmulator.Gekko
             // Native execution scratch. Not part of guest state or the save-state format.
             // The recompiler addresses the CPU-owned, pinned RuntimeState directly.
             public uint PC;
+            // The hottest native scratch fields sit within 127 bytes of the
+            // state base (RBX), so compiled code addresses them with disp8.
+            public int BlockInstructions;
+            public uint HostMxcsr;
+            public uint GuestMxcsr;
+            public uint MxcsrScratch;
+            public uint MxcsrSaved;
+            public ulong FprfValue;
+            // CR0's LT/GT/EQ bits (CrFieldBits[0], [8], [16]) for compiled compares.
+            public fixed uint CrField0Bits[3];
+            public byte FpRun;
+            public byte FprfPending;
+            // 1 when the guest MXCSR control bits (FPSCR.RN/NI) differ from
+            // the host's: only then does a run end reload the host MXCSR.
+            public byte MxcsrSwitch;
+            public ulong SliceEnd;
             public int Error;
             // Native slices use the authoritative CPU cycle counter, not a
             // separate completed-block counter. These scratch limits are
             // rebuilt for each RunX86Chain entry.
             public ulong SliceStart;
-            public ulong SliceEnd;
             public nint ReadMap;
             public nint WriteMap;
             public uint MapTag;
@@ -70,7 +85,6 @@ namespace PX86.GCEmulator.Gekko
             public uint MapAccessTag;
             public ulong WriteEpoch;
             public nint PageStamps;
-            public int BlockInstructions;
             public uint MultipleAddress;
             public uint TemporaryValue;
             public int StringIndex;
@@ -80,6 +94,9 @@ namespace PX86.GCEmulator.Gekko
             public int QuantType;
             public int QuantWidth;
             public uint QuantWord;
+            // Host address of a slot group's base + floor (0: the group's
+            // translation failed; its members take their slow handlers).
+            public nint GroupSlot;
             // Native chain's currently selected physically pinned instruction bank.
             public nint JitInstructionCache;
             public nint JitInstructionWords;
@@ -107,17 +124,16 @@ namespace PX86.GCEmulator.Gekko
             public uint ColdPC;
             public int ColdRetired;
             public nint ColdContinuation;
+            // The GPR bank (cpu.GPr): RCX's source after RCX is clobbered.
+            public nint GprBank;
+            // Both data map selections and the supervisor translated tag
+            // (TLB.PublishDataMap), for data map switches in compiled code.
+            public nint PhysicalReadMap, PhysicalWriteMap, TranslatedReadMap, TranslatedWriteMap;
+            public uint TranslatedMapTag;
             // Native FP run state, rebuilt at every RunX86Chain entry. A run of
             // FP arithmetic executes with GuestMxcsr loaded and merges the sticky
             // MXCSR flags into FPSCR once at its end; FprfValue is the result whose
             // class FPSCR.FPRF receives at that end (the last FPRF-setting op).
-            public uint HostMxcsr;
-            public uint GuestMxcsr;
-            public uint MxcsrScratch;
-            public uint MxcsrSaved;
-            public byte FpRun;
-            public byte FprfPending;
-            public ulong FprfValue;
             // Mirror of TLB.instructionVersion for the native page select.
             public uint InstructionVersion;
             // Shared slow-path handlers: continuation, metadata, EA, width.

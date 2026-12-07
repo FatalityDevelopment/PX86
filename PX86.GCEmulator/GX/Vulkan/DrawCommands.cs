@@ -12,12 +12,9 @@ namespace PX86.GCEmulator.GX
         // happens on this thread after emulation stops). No per-draw lock:
         // ~450k draws/s, and the lock's try/finally also kept the whole body's
         // locals out of registers.
-        // CPU copy of the current state slot's vertex layout (words 0x1180 on,
-        // same indexing as the slot; the rest is unused).
-        private const int DrawLayoutWords = 16 + 23 * 10;
-        private static readonly uint[] drawLayoutShadow = GC.AllocateArray<uint>(0x1180 + DrawLayoutWords, pinned: true);
-        private static uint* DrawLayoutShadow { get { fixed (uint* p = drawLayoutShadow) return p; } }
-
+        // Every Vulkan structure and barrier element is initialized before use.
+        // Retained draws do not need the cold state's scratch frame cleared.
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         public int Draw(uint primitive, uint vertexCount)
         {
             {
@@ -33,7 +30,9 @@ namespace PX86.GCEmulator.GX
                     return Gekko.Gekko.HardwareUnavailable;
                 }
                 uint format = RAM.GX_BP_REGS[0x43] & 7;
-                if (format > 2 || (RAM.GX_BP_REGS[0] & 0x200) != 0)
+                // GenMode multisampling (the RGB565_Z16 anti-aliasing mode, e.g.
+                // the IPL menu) is rendered with one sample per pixel.
+                if (format > 2)
                 {
                     ErrorContext = $"GX draw EFB format {format} or multisampling is not implemented.";
                     return Gekko.Gekko.HardwareUnavailable;
@@ -88,17 +87,17 @@ namespace PX86.GCEmulator.GX
                 // are expanded into quads by the vertex shader.
                 uint expandMode = 0;
                 int expandSegments = 0;
-                if (topology != 0 && ((RAM.GX_BP_REGS[0x22] >> (topology == 1 ? 0 : 8)) & 255) != 6)
-                {
-                    uint lpsize = RAM.GX_BP_REGS[0x22];
-                    bool offsets = false;
+                // Texture coordinate offsets and the field-mode aspect adjustment
+                // are applied by the same shader expansion. A 1-pixel line or
+                // point with offsets also takes the expansion (the native
+                // topology has no corners to offset).
+                uint lpsizeRegister = RAM.GX_BP_REGS[0x22];
+                bool coordinateOffsets = false;
+                if (topology != 0 && ((lpsizeRegister >> (topology == 1 ? 16 : 19)) & 7) != 0)
                     for (int coordinate = 0; coordinate < 8; coordinate++)
-                        if (((RAM.GX_BP_REGS[0x30 + coordinate * 2] >> (topology == 1 ? 18 : 19)) & 1) != 0) offsets = true;
-                    if ((lpsize & 0x400000) != 0 || (offsets && ((lpsize >> (topology == 1 ? 16 : 19)) & 7) != 0))
-                    {
-                        ErrorContext = "GX wide line/point texture offsets or aspect adjustment are not implemented.";
-                        return Gekko.Gekko.HardwareUnavailable;
-                    }
+                        if (((RAM.GX_BP_REGS[0x30 + coordinate * 2] >> (topology == 1 ? 18 : 19)) & 1) != 0) coordinateOffsets = true;
+                if (topology != 0 && (((lpsizeRegister >> (topology == 1 ? 0 : 8)) & 255) != 6 || coordinateOffsets))
+                {
                     expandMode = topology == 2 ? 3u : (primitive & 0xF8) == 0xA8 ? 1u : 2u;
                     expandSegments = expandMode == 3 ? (int)vertexCount :
                         expandMode == 1 ? (int)(vertexCount / 2) : (int)vertexCount - 1;
@@ -175,6 +174,12 @@ namespace PX86.GCEmulator.GX
                         drawStateTex == HWController.PE.TextureStateRevision &&
                         drawStateTMEM == HWController.PE.TextureSourceRevision &&
                         drawStateFormat == formatSlot;
+                    // Texture changes rewrite images the pending (not yet recorded)
+                    // indirect draws may sample: those draws are recorded first.
+                    // A change of any other state is only another state slot.
+                    bool textureChange = !drawStateValid ||
+                        drawStateTex != HWController.PE.TextureStateRevision ||
+                        drawStateTMEM != HWController.PE.TextureSourceRevision;
                     if (sameState && drawStateRAM != RAM.GX_RAM_WRITE_EPOCH)
                     {
                         // The FIFO itself is stored in guest main RAM. Its bursts
@@ -182,15 +187,13 @@ namespace PX86.GCEmulator.GX
                         // any indexed vertex or texture source. Check the actual
                         // dependencies before rebuilding a 19 KiB state snapshot.
                         if (!TextureSourcesUnchanged())
+                        {
                             sameState = false;
+                            textureChange = true;
+                        }
                         else
                         {
-                            // The current slot's layout, from its CPU copy (the slot
-                            // itself is write-combined GPU memory: slow to read).
-                            uint* cached = DrawLayoutShadow;
-                            long vertexStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                            int upload = UploadVertexArrays(cached, formatSlot);
-                            if (vertexStart != 0) SystemMetrics.GxVertexUploadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - vertexStart;
+                            int upload = UploadVertexArrays(formatSlot);
                             if (upload < 0) return upload;
                             if (upload > 0)
                             {
@@ -200,13 +203,14 @@ namespace PX86.GCEmulator.GX
                             }
                             else
                             {
+                                sameState = drawStateValid;
                                 drawStateRAM = RAM.GX_RAM_WRITE_EPOCH;
                                 if (SystemMetrics.Enabled) SystemMetrics.GxRamSourceReuses++;
                             }
                         }
                     }
                     if (multiDrawIndirect && indirectCount != 0 &&
-                        (!sameState || indirectPipeline != pipeline || indirectIndexed != indexed ||
+                        ((!sameState && textureChange) || indirectPipeline != pipeline || indirectIndexed != indexed ||
                          indirectCount >= indirectRunLimit))
                         EmitPendingDraws();
                     if (SystemMetrics.Enabled)
@@ -225,9 +229,20 @@ namespace PX86.GCEmulator.GX
                         int textureResult = BindTextures();
                         if (textureStart != 0) SystemMetrics.GxTextureBindTicks += System.Diagnostics.Stopwatch.GetTimestamp() - textureStart;
                         if (textureResult < 0) return textureResult;
-                        // Bound state may have forced a batch change under texture pressure.
-                        // The current slot is still the first unused descriptor in that batch.
-                    retryUpload:
+                        int upload = UploadVertexArrays(formatSlot);
+                        if (upload < 0) return upload;
+                        while (upload > 0)
+                        {
+                            int flush = FlushDraws(false);
+                            if (flush < 0) return flush;
+                            textureStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                            textureResult = BindTextures();
+                            if (textureStart != 0) SystemMetrics.GxTextureBindTicks += System.Diagnostics.Stopwatch.GetTimestamp() - textureStart;
+                            if (textureResult < 0) return textureResult;
+                            upload = UploadVertexArrays(formatSlot);
+                            if (upload < 0) return upload;
+                        }
+                        // Bindings and source storage now belong to the current batch.
                         byte* registers = (byte*)drawMapped[2] + drawSlot * DrawStateBytes;
                         fixed (uint* xf = RAM.GX_XF_REGS)
                         fixed (uint* bp = RAM.GX_BP_REGS)
@@ -248,25 +263,10 @@ namespace PX86.GCEmulator.GX
                         }
                         // The vertex byte offset comes from the Vulkan draw's firstVertex/
                         // vertexOffset, so the same GPU register snapshot can serve many draws.
-                        // Built in a CPU copy, which the vertex upload reads; the slot
-                        // receives one sequential copy.
-                        HWController.CP.WriteVertexLayout(formatSlot, DrawLayoutShadow + 0x1180, 0);
-                        Buffer.MemoryCopy(DrawLayoutShadow + 0x1180, (uint*)registers + 0x1180,
-                            DrawLayoutWords * sizeof(uint), DrawLayoutWords * sizeof(uint));
-                        long vertexStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                        int upload = UploadVertexArrays(DrawLayoutShadow, formatSlot);
-                        if (vertexStart != 0) SystemMetrics.GxVertexUploadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - vertexStart;
-                        if (upload < 0) return upload;
-                        if (upload > 0)
-                        {
-                            int flush = FlushDraws(false);
-                            if (flush < 0) return flush;
-                            textureStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                            textureResult = BindTextures();
-                            if (textureStart != 0) SystemMetrics.GxTextureBindTicks += System.Diagnostics.Stopwatch.GetTimestamp() - textureStart;
-                            if (textureResult < 0) return textureResult;
-                            goto retryUpload;
-                        }
+                        // Capture the immutable array-map root in this state slot.
+                        // Later source writes cannot change already queued vertices.
+                        HWController.CP.WriteVertexLayout(formatSlot, (uint*)registers + 0x1180,
+                            vertexMapRoot[drawBatch]);
                         drawCurrentStateSlot = drawSlot++;
                         drawStatePE = HWController.PE.RenderStateRevision;
                         drawStateXF = HWController.CP.XFRevision;
@@ -277,50 +277,13 @@ namespace PX86.GCEmulator.GX
                         drawStateFormat = formatSlot;
                         drawStateValid = true;
                     }
-                    if (!drawCommandsOpen)
-                    {
-                        VkResult begin = api.vkBeginCommandBuffer(drawCommand, VkCommandBufferUsageFlags.OneTimeSubmit);
-                        if (begin != VkResult.Success) { ErrorContext = $"GX command begin: {begin}."; return -2; }
-                        drawCommandsOpen = true;
-                    }
-                    if (!drawRenderingOpen)
-                    {
-                        var barriers = stackalloc VkImageMemoryBarrier2[2];
-                        for (int i = 0; i < 2; i++)
-                        {
-                            VkImageLayout layout = i == 0 ? VkImageLayout.ColorAttachmentOptimal : VkImageLayout.DepthStencilAttachmentOptimal;
-                            barriers[i] = new VkImageMemoryBarrier2
-                            {
-                                srcStageMask = VkPipelineStageFlags2.AllCommands, srcAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
-                                dstStageMask = VkPipelineStageFlags2.AllGraphics, dstAccessMask = i == 0
-                                    ? VkAccessFlags2.ColorAttachmentRead | VkAccessFlags2.ColorAttachmentWrite
-                                    : VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
-                                oldLayout = efbLayouts[i], newLayout = layout,
-                                srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue, image = efbImages[i],
-                                subresourceRange = new VkImageSubresourceRange(i == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth, 0, 1, 0, 1)
-                            };
-                            efbLayouts[i] = layout;
-                        }
-                        var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
-                        api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-                        var color = new VkRenderingAttachmentInfo
-                        {
-                            imageView = efbViews[0], imageLayout = efbLayouts[0], loadOp = VkAttachmentLoadOp.Load, storeOp = VkAttachmentStoreOp.Store
-                        };
-                        var depth = new VkRenderingAttachmentInfo
-                        {
-                            imageView = efbViews[1], imageLayout = efbLayouts[1], loadOp = VkAttachmentLoadOp.Load, storeOp = VkAttachmentStoreOp.Store
-                        };
-                        var rendering = new VkRenderingInfo
-                        {
-                            renderArea = new VkRect2D(0, 0, RAM.EFB_WIDTH, RAM.EFB_HEIGHT), layerCount = 1,
-                            colorAttachmentCount = 1, pColorAttachments = &color, pDepthAttachment = &depth
-                        };
-                        api.vkCmdBeginRendering(drawCommand, &rendering);
-                        drawRenderingOpen = true;
-                    }
+                    int opened = OpenDrawRendering();
+                    if (opened < 0) return opened;
+                    // Every command-buffer state change below first records the
+                    // pending indirect draws, which use the previous state.
                     if (!drawGraphicsStateValid || drawLastPipeline != pipeline)
                     {
+                        EmitPendingDraws();
                         api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Graphics, pipeline);
                         drawLastPipeline = pipeline;
                     }
@@ -331,6 +294,7 @@ namespace PX86.GCEmulator.GX
                     uint cullState = expandMode != 0 ? 0 : (RAM.GX_BP_REGS[0] >> 14) & 3;
                     if (!drawGraphicsStateValid || drawLastCull != cullState)
                     {
+                        EmitPendingDraws();
                         api.vkCmdSetCullMode(drawCommand, cullState switch
                         {
                             1 => VkCullModeFlags.Back,
@@ -342,24 +306,28 @@ namespace PX86.GCEmulator.GX
                     }
                     if (!drawGraphicsStateValid || drawLastDepth != depthState)
                     {
+                        EmitPendingDraws();
                         api.vkCmdSetDepthTestEnable(drawCommand, (depthState & 1) != 0);
                         api.vkCmdSetDepthWriteEnable(drawCommand, (depthState & 17) == 17);
                         api.vkCmdSetDepthCompareOp(drawCommand, (VkCompareOp)((depthState >> 1) & 7));
                         drawLastDepth = depthState;
                     }
-                    VkDescriptorSet set = drawSets[drawBatch * DrawSlots + drawCurrentStateSlot];
+                    VkDescriptorSet set = drawTextureSet;
                     if (!drawGraphicsStateValid || drawLastDescriptor != set)
                     {
+                        EmitPendingDraws();
                         api.vkCmdBindDescriptorSets(drawCommand, VkPipelineBindPoint.Graphics, drawPipelineLayout, 0, 1, &set, 0, null);
                         drawLastDescriptor = set;
                     }
                     if (indexed && !drawIndexBufferBound)
                     {
+                        EmitPendingDraws();
                         api.vkCmdBindIndexBuffer(drawCommand, drawBuffers[1], 0, VkIndexType.Uint32);
                         drawIndexBufferBound = true;
                     }
                     if (!drawGraphicsStateValid)
                     {
+                        EmitPendingDraws();
                         var viewport = new VkViewport(0, 0, RAM.EFB_WIDTH, RAM.EFB_HEIGHT, 0, 1);
                         api.vkCmdSetViewport(drawCommand, 0, 1, &viewport);
                     }
@@ -367,8 +335,8 @@ namespace PX86.GCEmulator.GX
                     // Recalculate only after a state change or command-buffer switch.
                     if (!sameState || !drawGraphicsStateValid)
                     {
-                        int offsetX = (int)(RAM.GX_BP_REGS[0x59] & 511) * 2;
-                        int offsetY = (int)(RAM.GX_BP_REGS[0x59] >> 10 & 511) * 2;
+                        int offsetX = (int)(RAM.GX_BP_REGS[0x59] & 1023) * 2;
+                        int offsetY = (int)(RAM.GX_BP_REGS[0x59] >> 10 & 1023) * 2;
                         int left = Math.Clamp((int)(RAM.GX_BP_REGS[0x20] >> 12 & 2047) - offsetX, 0, RAM.EFB_WIDTH);
                         int top = Math.Clamp((int)(RAM.GX_BP_REGS[0x20] & 2047) - offsetY, 0, RAM.EFB_HEIGHT);
                         int right = Math.Clamp((int)(RAM.GX_BP_REGS[0x21] >> 12 & 2047) - offsetX + 1, left, RAM.EFB_WIDTH);
@@ -376,6 +344,7 @@ namespace PX86.GCEmulator.GX
                         if (!drawGraphicsStateValid || left != drawLastScissorLeft || top != drawLastScissorTop ||
                             right != drawLastScissorRight || bottom != drawLastScissorBottom)
                         {
+                            EmitPendingDraws();
                             var scissor = new VkRect2D(left, top, (uint)(right - left), (uint)(bottom - top));
                             api.vkCmdSetScissor(drawCommand, 0, 1, &scissor);
                             drawLastScissorLeft = left;
@@ -403,6 +372,8 @@ namespace PX86.GCEmulator.GX
                     {
                         int count = Math.Min(QuadsPerDraw, expandSegments - first);
                         uint record = (uint)baseVertex + (uint)(expandMode == 1 ? first * 2 : first);
+                        uint expandSlot = (uint)drawCurrentStateSlot;
+                        api.vkCmdPushConstants(drawCommand, drawPipelineLayout, VkShaderStageFlags.Vertex, 0, 4, &expandSlot);
                         api.vkCmdDrawIndexed(drawCommand, (uint)(count * 6), 1, firstIndex, 0, record << 2 | expandMode);
                     }
                 }
@@ -461,6 +432,7 @@ namespace PX86.GCEmulator.GX
                         {
                             lastCommand0 += (uint)indexCount;
                             merged = true;
+                            if (SystemMetrics.Enabled) SystemMetrics.GxMergedNativeDraws++;
                         }
                         if (!merged)
                         {
@@ -477,7 +449,7 @@ namespace PX86.GCEmulator.GX
                             command[1] = 1;
                             command[2] = start;
                             command[3] = 0;
-                            command[4] = 0;
+                            command[4] = (uint)drawCurrentStateSlot << 2;   // firstInstance: state slot
                             indirectUsed++;
                             indirectCount++;
                             indirectMergePrimitive = 5;
@@ -522,9 +494,11 @@ namespace PX86.GCEmulator.GX
                         uint* command = (uint*)drawMapped[6] + indirectUsed * 5;
                         command[0] = (uint)indexCount;
                         command[1] = 1;
+                        // firstInstance (the state slot): word 4 of an indexed
+                        // command, word 3 of a non-indexed one.
                         command[2] = indexed ? firstIndex : (uint)baseVertex;
-                        command[3] = indexed ? (uint)baseVertex : 0;
-                        command[4] = 0;
+                        command[3] = indexed ? (uint)baseVertex : (uint)drawCurrentStateSlot << 2;
+                        command[4] = indexed ? (uint)drawCurrentStateSlot << 2 : 0;
                         indirectUsed++;
                         indirectCount++;
                         indirectMergePrimitive = mergePrimitive;
@@ -534,16 +508,19 @@ namespace PX86.GCEmulator.GX
                     }
                 }
                 else if (indexed)
-                    api.vkCmdDrawIndexed(drawCommand, (uint)indexCount, 1, firstIndex, baseVertex, 0);
+                    api.vkCmdDrawIndexed(drawCommand, (uint)indexCount, 1, firstIndex, baseVertex, (uint)drawCurrentStateSlot << 2);
                 else
-                    api.vkCmdDraw(drawCommand, (uint)indexCount, 1, (uint)baseVertex, 0);
+                    api.vkCmdDraw(drawCommand, (uint)indexCount, 1, (uint)baseVertex, (uint)drawCurrentStateSlot << 2);
                 vertexBytesUsed = vertexOffset + vertexBytes;
                 DrawCount++;
                 copyResultValid = false;
                 gpuEfbDirty = true;
                 EfbReadRequired = true;
-                if (++drawsSinceKick >= KickInterval && kickCount[drawBatch] < KicksPerBatch)
-                    return KickDraws();
+                // A full partial-command array finishes this batch through the
+                // existing ring. Do not hold further draws until a guest copy.
+                verticesSinceKick += (int)vertexCount;
+                if (verticesSinceKick >= KickInterval)
+                    return kickCount[drawBatch] < KicksPerBatch ? KickDraws() : FlushDraws(false);
                 return 0;
             }
         }

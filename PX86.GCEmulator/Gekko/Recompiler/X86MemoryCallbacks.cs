@@ -8,6 +8,43 @@ namespace PX86.GCEmulator.Gekko
     // Native memory slow boundaries: MMIO and faults, never opcode dispatch.
     public static unsafe partial class JITx86_Gekko
     {
+        // Hardware registers whose reads are plain RAM.HW_REGS storage in
+        // TLB.HW_Read_GEKKO (no device work, no read side effect), per
+        // halfword offset: X64Emitter.PlainMmioHalf / Word / Swapped. The
+        // integer memory handler reads these natively (CP FIFO pointers, PI
+        // FIFO registers, DSP mailbox polling); everything else takes the bus.
+        private static readonly byte[] plainMmioReads = CreatePlainMmioReads();
+        internal static readonly nint PlainMmioReadsPointer =
+            Marshal.UnsafeAddrOfPinnedArrayElement(plainMmioReads, 0);
+        private static byte[] CreatePlainMmioReads()
+        {
+            byte[] kinds = GC.AllocateArray<byte>((int)(RAM.SIZE_HW_REGS / 2), pinned: true);
+            void Set(uint offset, int kind) => kinds[offset >> 1] = (byte)kind;
+            const int half = X64Emitter.PlainMmioHalf, word = X64Emitter.PlainMmioWord;
+            // CP FIFO base/end/watermarks/distance/write/read pointers: the
+            // halfword at the lower address is the low half of the word.
+            for (uint offset = 0x20; offset < 0x40; offset += 2)
+                Set(offset, half | word | X64Emitter.PlainMmioSwapped);
+            // PI plain registers (interrupt cause/mask, FIFO base/end/write).
+            foreach (uint offset in new uint[] { 0x3000, 0x3004, 0x300C, 0x3010, 0x3014, 0x3024, 0x302C, 0x3030 })
+            {
+                Set(offset, half | word);
+                Set(offset + 2, half);
+            }
+            // DSP mailbox to the DSP (both halves) and the high half of the
+            // mailbox to the CPU (its low half clears the mail on read).
+            Set(0x5000, half | word);
+            Set(0x5002, half);
+            Set(0x5004, half);
+            // DSP control (low half of 0x5008; the high half reads 0) and the
+            // ARAM DMA main/ARAM addresses and count (low half of 0x5034).
+            Set(0x500A, half);
+            Set(0x5030, half | word);
+            Set(0x5032, half);
+            Set(0x5036, half);
+            return kinds;
+        }
+
         // Translation faults and non-RAM hardware accesses are serviced by
         // the existing MMU/device bus without executing guest opcode handlers.
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

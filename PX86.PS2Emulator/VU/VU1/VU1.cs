@@ -478,6 +478,9 @@ namespace PX86.PS2Emulator.VU.VU1
         // consumer picks between the two the way every other VU1 call site does.
         public static bool NativeSyncTraceEnabled = true;
 
+        // The records come only from code emitted under VU_SYNC_TRACE (X86ChainInit's
+        // EmitSyncDiagBegin/End); without it there is nothing to drain.
+        [System.Diagnostics.Conditional("VU_SYNC_TRACE")]
         internal void DrainNativeSyncTrace()
         {
             if (!NativeSyncTraceEnabled)

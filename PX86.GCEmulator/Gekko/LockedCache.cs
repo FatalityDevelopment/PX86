@@ -40,6 +40,7 @@ namespace PX86.GCEmulator.Gekko
             }
 
             uint cacheMask = RAM.SIZE_LOCKED_CACHE - 1;
+            RAM.ResolveGpuWrites(memoryAddress, bytes);
             for (uint offset = 0; offset < bytes; offset += 4)
             {
                 int mainIndex = (int)((memoryAddress + offset) >> 2);

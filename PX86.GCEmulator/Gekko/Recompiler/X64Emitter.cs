@@ -16,6 +16,10 @@ namespace PX86.GCEmulator.Gekko
         // Guest registers are still written through to their existing backing.
         private uint constantGprs;
         private readonly uint[] constantValues = new uint[32];
+        // Compile-time forwarding between adjacent cache-aware instructions.
+        // Architectural GPR writes remain write-through, as in EE.
+        private int eaxSource = -1, eaxResult = -1;
+        private bool recordCr0Emitted, cr0ResultInEax;
         public int Length => length;
         public ReadOnlySpan<byte> Code => code.AsSpan(0, length);
         internal void Truncate(int size) => length = size;
@@ -31,28 +35,107 @@ namespace PX86.GCEmulator.Gekko
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(length), value);
             length += 4;
         }
+        // Guest GPR cache: one guest register per block (CachedGpr) lives in
+        // EBP as well as in the bank. Writes go through to the bank, so every
+        // exit, handler and host callback sees the bank as it always did;
+        // reads use EBP. Each block head and entry stub loads EBP, and an op
+        // that may write the register other than through the helpers below
+        // is followed by a reload (X86BlockCompiler). EBP is nonvolatile.
+        internal int CachedGpr = -1;
+        private bool IsCached(int r) => r == CachedGpr && (uint)r < 32;
+        // Ops lowered by EmitInteger: every GPR write goes through StoreEax /
+        // StoreEdx / StoreR9d / MovGprImm / AluGprImm, which update EBP.
+        internal static bool WritesGprThroughCache(in Assembly.ICacheEntry op) => op.Index is
+            Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_ADDC or Assembly.OpIndexes.ASM_ADDE or
+            Assembly.OpIndexes.ASM_ADDI or Assembly.OpIndexes.ASM_ADDIC or Assembly.OpIndexes.ASM_ADDIC_ or
+            Assembly.OpIndexes.ASM_ADDIS or Assembly.OpIndexes.ASM_ADDME or Assembly.OpIndexes.ASM_ADDZE or
+            Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_ANDC or Assembly.OpIndexes.ASM_ANDI_ or
+            Assembly.OpIndexes.ASM_ANDIS_ or Assembly.OpIndexes.ASM_CNTLZW or Assembly.OpIndexes.ASM_DIVW or
+            Assembly.OpIndexes.ASM_DIVWU or Assembly.OpIndexes.ASM_EQV or Assembly.OpIndexes.ASM_EXTSB or
+            Assembly.OpIndexes.ASM_EXTSH or Assembly.OpIndexes.ASM_MULHW or Assembly.OpIndexes.ASM_MULHWU or
+            Assembly.OpIndexes.ASM_MULLI or Assembly.OpIndexes.ASM_MULLW or Assembly.OpIndexes.ASM_NAND or
+            Assembly.OpIndexes.ASM_NEG or Assembly.OpIndexes.ASM_NOR or Assembly.OpIndexes.ASM_OR or
+            Assembly.OpIndexes.ASM_ORC or Assembly.OpIndexes.ASM_ORI or Assembly.OpIndexes.ASM_ORIS or
+            Assembly.OpIndexes.ASM_RLWIMI or Assembly.OpIndexes.ASM_RLWINM or Assembly.OpIndexes.ASM_RLWNM or
+            Assembly.OpIndexes.ASM_SLW or Assembly.OpIndexes.ASM_SRAW or Assembly.OpIndexes.ASM_SRAWI or
+            Assembly.OpIndexes.ASM_SRW or Assembly.OpIndexes.ASM_SUBF or Assembly.OpIndexes.ASM_SUBFC or
+            Assembly.OpIndexes.ASM_SUBFE or Assembly.OpIndexes.ASM_SUBFIC or Assembly.OpIndexes.ASM_SUBFME or
+            Assembly.OpIndexes.ASM_SUBFZE or Assembly.OpIndexes.ASM_XOR or Assembly.OpIndexes.ASM_XORI or
+            Assembly.OpIndexes.ASM_XORIS;
+        // mov ebp,[GPR CachedGpr]
+        internal void LoadCachedGpr() { if (CachedGpr >= 0) { Byte(0x8b); GprOperand(5, CachedGpr); } }
         private void LoadEax(int r)
         {
-            if ((uint)r < 32) Bytes(0x8b, 0x41, (byte)(r * 4));
+            bool retained = eaxSource == r;
+            eaxSource = -1; // Later arithmetic may change EAX before another read.
+            if (retained) return;
+            if (IsCached(r)) Bytes(0x89, 0xe8);                   // mov eax,ebp
+            else if ((uint)r < 32) Bytes(0x8b, 0x41, (byte)(r * 4));
             else { Bytes(0x8b, 0x81); Dword(r * 4); }
         }
         private void LoadEdx(int r)
         {
-            if ((uint)r < 32) Bytes(0x8b, 0x51, (byte)(r * 4));
+            if (eaxSource == r) { Bytes(0x89, 0xc2); return; }
+            if (IsCached(r)) Bytes(0x89, 0xea);                   // mov edx,ebp
+            else if ((uint)r < 32) Bytes(0x8b, 0x51, (byte)(r * 4));
             else { Bytes(0x8b, 0x91); Dword(r * 4); }
         }
         private void StoreEax(int r)
         {
+            eaxResult = (uint)r < 32 ? r : -1;
             if ((uint)r < 32) Bytes(0x89, 0x41, (byte)(r * 4));
             else { Bytes(0x89, 0x81); Dword(r * 4); }
+            if (IsCached(r)) Bytes(0x89, 0xc5);                   // mov ebp,eax
         }
         private void ZeroEax() { Byte(0x31); Byte(0xc0); }
-        private void Imm(byte opcode, int value) { Byte(opcode); Dword(value); }
+        private void Imm(byte opcode, int value)
+        {
+            // EAX-form group-1 ALU (add/or/adc/sbb/and/sub/xor/cmp eax,imm32):
+            // an imm8-sized value uses the sign-extended 83 /n ib form.
+            if ((opcode & 0xC7) == 0x05 && value is >= -128 and <= 127)
+            {
+                Bytes(0x83, (byte)(0xc0 | (opcode & 0x38)), (byte)value);
+                return;
+            }
+            Byte(opcode); Dword(value);
+        }
+        // [rcx + r*4]: a GPR-bank operand, disp8 within the first 128 bytes.
+        // reg is the ModRM reg field (register or /n opcode extension).
+        // Always the bank: use it for writes (and reads that must see it).
+        private void GprOperand(int reg, int r)
+        {
+            int disp = r * 4;
+            if (disp is >= -128 and <= 127) { Byte((byte)(0x41 | (reg & 7) << 3)); Byte((byte)disp); }
+            else { Byte((byte)(0x81 | (reg & 7) << 3)); Dword(disp); }
+        }
+        // A 32-bit r/m operand the instruction only reads: EBP for the cached
+        // GPR, else the bank. Not for 8-bit r/m forms (EBP would encode CH).
+        private void GprSource(int reg, int r)
+        {
+            if (IsCached(r)) Byte((byte)(0xc5 | (reg & 7) << 3));
+            else GprOperand(reg, r);
+        }
+        // Group-1 ALU dword [rcx+r*4],imm (/0 add, /1 or, /4 and, /5 sub, /6 xor, /7 cmp).
+        // The cached GPR: the same operation (same flags) on EBP, stored through.
+        private void AluGprImm(int ext, int r, int imm)
+        {
+            bool shortImm = imm is >= -128 and <= 127;
+            Byte(shortImm ? (byte)0x83 : (byte)0x81);
+            if (IsCached(r)) Byte((byte)(0xc5 | (ext & 7) << 3)); else GprOperand(ext, r);
+            if (shortImm) Byte((byte)imm); else Dword(imm);
+            if (IsCached(r) && ext != 7) { Byte(0x89); GprOperand(5, r); } // mov [GPR],ebp
+        }
+        private void MovGprImm(int r, int value)
+        {
+            Byte(0xc7); GprOperand(0, r); Dword(value);
+            if (IsCached(r)) { Byte(0xbd); Dword(value); }       // mov ebp,imm32
+        }
 
         public void Finish() => Byte(0xc3);
 
         private void RecordCr0()
         {
+            recordCr0Emitted = true;
             // CR0 = LT/GT/EQ from signed EAX and SO from XER. Neither source
             // is read from x86 condition flags after another arithmetic op.
             Byte(0x85); Byte(0xc0);                // test eax,eax
@@ -104,13 +187,13 @@ namespace PX86.GCEmulator.Gekko
                         // PowerPC ADDI/ADDIS with RA=0 takes an immediate base.
                         // Use one host store instead of zero/add/store.
                         uint value = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) + (uint)immediate);
-                        Bytes(0xc7, 0x81); Dword(op.Rd * 4); Dword(unchecked((int)value));
+                        MovGprImm(op.Rd, unchecked((int)value));
                     }
-                    else if (op.Rd == op.Ra)
+                    else if (op.Rd == op.Ra && eaxSource != op.Ra)
                     {
                         if (immediate != 0)
                         {
-                            Bytes(0x81, 0x81); Dword(op.Rd * 4); Dword(immediate); // add [GPR],imm32
+                            AluGprImm(0, op.Rd, immediate); // add [GPR],imm (EBP too when cached)
                         }
                     }
                     else
@@ -131,13 +214,13 @@ namespace PX86.GCEmulator.Gekko
                     if ((constantGprs & (1u << op.Rd)) != 0)
                     {
                         uint value = or ? constantValues[op.Rd] | (uint)imm : constantValues[op.Rd] ^ (uint)imm;
-                        Bytes(0xc7, 0x81); Dword(op.Ra * 4); Dword(unchecked((int)value));
+                        MovGprImm(op.Ra, unchecked((int)value));
                     }
-                    else if (op.Ra == op.Rd)
+                    else if (op.Ra == op.Rd && eaxSource != op.Rd)
                     {
                         if (imm != 0)
                         {
-                            Bytes(0x81, or ? (byte)0x89 : (byte)0xB1); Dword(op.Ra * 4); Dword(imm);
+                            AluGprImm(or ? 1 : 6, op.Ra, imm);
                         }
                     }
                     else
@@ -151,11 +234,12 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_ANDIS_:
                 {
                     int immediate = op.Index == Assembly.OpIndexes.ASM_ANDI_ ? op.Immediate : op.Immediate << 16;
-                    if (op.Ra == op.Rd)
+                    if (op.Ra == op.Rd && eaxSource != op.Rd)
                     {
                         // In-place AND: one native memory instruction and one
-                        // result load for CR0, rather than load/AND/store.
-                        Bytes(0x81, 0xA1); Dword(op.Ra * 4); Dword(immediate);
+                        // result load for CR0, rather than load/AND/store
+                        // (the cached GPR: AND on EBP, stored through).
+                        AluGprImm(4, op.Ra, immediate);
                         LoadEax(op.Ra);
                     }
                     else
@@ -170,7 +254,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_ADD:
                 case Assembly.OpIndexes.ASM_SUBF:
                     if (op.OE != 0) return false;
-                    if (op.Record == 0 && (op.Rd == op.Ra ||
+                    if (op.Record == 0 && !IsCached(op.Rd) && (op.Rd == op.Ra ||
                         (op.Index == Assembly.OpIndexes.ASM_ADD && op.Rd == op.Rb) ||
                         (op.Index == Assembly.OpIndexes.ASM_SUBF && op.Rd == op.Rb)))
                     {
@@ -180,26 +264,25 @@ namespace PX86.GCEmulator.Gekko
                         if (op.Index == Assembly.OpIndexes.ASM_ADD)
                         {
                             LoadEax(op.Rd == op.Ra ? op.Rb : op.Ra);
-                            Bytes(0x01, 0x81); Dword(op.Rd * 4); // add [RD],eax
+                            Byte(0x01); GprOperand(0, op.Rd); // add [RD],eax
                         }
                         else if (op.Rd == op.Rb)
                         {
                             LoadEax(op.Ra);
-                            Bytes(0x29, 0x81); Dword(op.Rd * 4); // sub [RD],eax
+                            Byte(0x29); GprOperand(0, op.Rd); // sub [RD],eax
                         }
                         else
                         {
                             LoadEax(op.Rb);
-                            Bytes(0x2B, 0x81); Dword(op.Ra * 4);
+                            Byte(0x2B); GprOperand(0, op.Ra);
                             StoreEax(op.Rd);
                         }
                     }
                     else
                     {
                         LoadEax(op.Index == Assembly.OpIndexes.ASM_ADD ? op.Ra : op.Rb);
-                        Bytes(op.Index == Assembly.OpIndexes.ASM_ADD ? (byte)0x03 : (byte)0x2b,
-                            0x81); // add/sub eax,[rcx+source]
-                        Dword((op.Index == Assembly.OpIndexes.ASM_ADD ? op.Rb : op.Ra) * 4);
+                        Byte(op.Index == Assembly.OpIndexes.ASM_ADD ? (byte)0x03 : (byte)0x2b); // add/sub eax,[rcx+source]
+                        GprSource(0, op.Index == Assembly.OpIndexes.ASM_ADD ? op.Rb : op.Ra);
                         StoreEax(op.Rd);
                     }
                     if (op.Record != 0) RecordCr0();
@@ -215,14 +298,14 @@ namespace PX86.GCEmulator.Gekko
                     // AND/OR/XOR are commutative. When one source aliases the
                     // destination, update the pinned GPR directly. These paths
                     // do not need scratch registers or flags when Rc=0.
-                    if (op.Record == 0 && op.Index is
+                    if (op.Record == 0 && !IsCached(op.Ra) && op.Index is
                         (Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_OR or Assembly.OpIndexes.ASM_XOR))
                     {
                         if (op.Rd == op.Rb)
                         {
                             if (op.Index == Assembly.OpIndexes.ASM_XOR)
                             {
-                                Bytes(0xc7, 0x81); Dword(op.Ra * 4); Dword(0);
+                                MovGprImm(op.Ra, 0);
                             }
                             else if (op.Ra != op.Rd)
                             {
@@ -235,9 +318,8 @@ namespace PX86.GCEmulator.Gekko
                         {
                             LoadEax(op.Ra == op.Rd ? op.Rb : op.Rd);
                             Bytes(op.Index == Assembly.OpIndexes.ASM_AND ? (byte)0x21 :
-                                  op.Index == Assembly.OpIndexes.ASM_OR ? (byte)0x09 : (byte)0x31,
-                                  0x81);
-                            Dword(op.Ra * 4);
+                                  op.Index == Assembly.OpIndexes.ASM_OR ? (byte)0x09 : (byte)0x31);
+                            GprOperand(0, op.Ra);
                             return true;
                         }
                     }
@@ -252,9 +334,8 @@ namespace PX86.GCEmulator.Gekko
                     else
                     {
                         Bytes(op.Index is Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_NAND ? (byte)0x23 :
-                              op.Index is Assembly.OpIndexes.ASM_OR or Assembly.OpIndexes.ASM_NOR ? (byte)0x0b : (byte)0x33,
-                              0x81); // and/or/xor eax,[rcx+source]
-                        Dword(op.Rb * 4);
+                              op.Index is Assembly.OpIndexes.ASM_OR or Assembly.OpIndexes.ASM_NOR ? (byte)0x0b : (byte)0x33); // and/or/xor eax,[rcx+source]
+                        GprSource(0, op.Rb);
                     }
                     if (op.Index is Assembly.OpIndexes.ASM_EQV or Assembly.OpIndexes.ASM_NAND or Assembly.OpIndexes.ASM_NOR)
                     {
@@ -271,7 +352,7 @@ namespace PX86.GCEmulator.Gekko
                         (constantGprs & (1u << op.Rd)) != 0)
                     {
                         uint value = System.Numerics.BitOperations.RotateLeft(constantValues[op.Rd], op.SH) & mask;
-                        Bytes(0xc7, 0x81); Dword(op.Ra * 4); Dword(unchecked((int)value));
+                        MovGprImm(op.Ra, unchecked((int)value));
                         if (op.Record != 0) { ImmEax(unchecked((int)value)); RecordCr0(); }
                         return true;
                     }
@@ -299,14 +380,19 @@ namespace PX86.GCEmulator.Gekko
                 }
                 case Assembly.OpIndexes.ASM_EXTSB:
                 case Assembly.OpIndexes.ASM_EXTSH:
+                    // movsx eax,bpl needs REX (without it r/m 5 is CH).
+                    if (IsCached(op.Rd) && op.Index == Assembly.OpIndexes.ASM_EXTSB) Byte(0x40);
                     Byte(0x0f); Byte(op.Index == Assembly.OpIndexes.ASM_EXTSB ? (byte)0xbe : (byte)0xbf);
-                    Byte(0x81); Dword(op.Rd * 4); // movsx eax, [rcx + RS*4]
+                    if (IsCached(op.Rd)) Byte(0xc5);  // movsx eax,bpl / bp
+                    else GprOperand(0, op.Rd); // movsx eax, [rcx + RS*4]
                     StoreEax(op.Ra);
                     if (op.Record != 0) RecordCr0();
                     return true;
                 case Assembly.OpIndexes.ASM_MULLI:
                     // IMUL EAX, dword ptr [RCX+RA*4], sign-extended immediate.
-                    Byte(0x69); Byte(0x81); Dword(op.Ra * 4); Dword(op.Displacement);
+                    bool shortMul = op.Displacement is >= -128 and <= 127;
+                    Byte(shortMul ? (byte)0x6b : (byte)0x69); GprSource(0, op.Ra);
+                    if (shortMul) Byte((byte)op.Displacement); else Dword(op.Displacement);
                     StoreEax(op.Rd);
                     return true;
                 case Assembly.OpIndexes.ASM_MULLW:

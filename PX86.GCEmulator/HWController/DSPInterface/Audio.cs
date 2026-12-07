@@ -60,6 +60,7 @@ namespace PX86.GCEmulator.HWController
 
                 if (Output != null)
                 {
+                    RAM.ResolveGpuWrites(AudioAddress, 32);
                     int index = (int)(AudioAddress >> 2);
                     bool measurePcm = SystemMetrics.Enabled;
                     int nonzero = 0;

@@ -29,13 +29,19 @@ namespace PX86.PS2Emulator.EE
             return value;
         }
 
+        // The run state's statistics (cacheCounter, recacheCounter: the recompile count the
+        // metrics show) are not machine state: a save writes zeros in their slots (the layout
+        // is unchanged, older files still load) and a load leaves the live counters as they are.
+        private static readonly int StatsOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<RuntimeState>(nameof(RuntimeState.cacheCounter));
+        private static readonly int StatsEnd = (int)System.Runtime.InteropServices.Marshal.OffsetOf<RuntimeState>(nameof(RuntimeState.recacheCounter)) + sizeof(int);
+
         private void WriteRuntimeState(byte[] data, ref int offset)
         {
             byte* state = (byte*)runState;
 
-            // Everything before ICachePtr.
+            // Everything before ICachePtr, the statistics as zeros.
             for (int i = 0; i < RuntimeStatePointerOffset; i++)
-                data[offset++] = state[i];
+                data[offset++] = i >= StatsOffset && i < StatsEnd ? (byte)0 : state[i];
 
             // Everything after ICachePtr.
             for (int i = RuntimeStatePointerEnd; i < sizeof(RuntimeState); i++)
@@ -46,9 +52,10 @@ namespace PX86.PS2Emulator.EE
         {
             byte* state = (byte*)runState;
 
-            // Everything before ICachePtr.
-            for (int i = 0; i < RuntimeStatePointerOffset; i++)
-                state[i] = data[offset++];
+            // Everything before ICachePtr, except the statistics (left as they are).
+            for (int i = 0; i < RuntimeStatePointerOffset; i++, offset++)
+                if (i < StatsOffset || i >= StatsEnd)
+                    state[i] = data[offset];
 
             // Skip ICachePtr. Position already rebuilt the correct host pointer.
 

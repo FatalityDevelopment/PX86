@@ -39,9 +39,10 @@ namespace PX86.GCEmulator.HWController
                     LastError = $"Unsupported EFB texture-copy format {format}.";
                     return Gekko.Gekko.HardwareUnavailable;
             }
-            if (sourceFormat > 3 || (RAM.GX_BP_REGS[0] & 0x200) != 0)
+            // A multisampled (anti-aliased) EFB holds one sample per pixel here.
+            if (sourceFormat > 3)
             {
-                LastError = "GX texture copy requires a color or depth EFB without multisampling.";
+                LastError = "GX texture copy requires a color or depth EFB.";
                 return Gekko.Gekko.HardwareUnavailable;
             }
 

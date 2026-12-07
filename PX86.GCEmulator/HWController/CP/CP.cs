@@ -4,7 +4,19 @@ namespace PX86.GCEmulator.HWController
 {
     public static unsafe partial class CP
     {
-        public static ulong IssuedFifoBursts;
+        // Pinned for the Gekko JIT's native burst commit: [0] the number of
+        // bursts it may commit without this code (FastBursts), [1] the issued
+        // burst count, [2..3] the PSHUFB mask that byte-swaps each word.
+        internal static readonly ulong[] NativeFifo = CreateNativeFifo();
+        internal static readonly nint NativeFifoPointer = System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(NativeFifo, 0);
+        private static ulong[] CreateNativeFifo()
+        {
+            ulong[] slots = GC.AllocateArray<ulong>(4, pinned: true);
+            slots[2] = 0x0405060700010203UL;
+            slots[3] = 0x0C0D0E0F08090A0BUL;
+            return slots;
+        }
+        public static ref ulong IssuedFifoBursts => ref NativeFifo[1];
         public static ulong ConsumedFifoBursts;
         public static uint GatherCount
         {
@@ -32,6 +44,7 @@ namespace PX86.GCEmulator.HWController
             XFRevision++;
             VertexCount = 0;
             GatherCount = 0;
+            DisableFastBursts();
             IssuedFifoBursts = ConsumedFifoBursts = 0;
             ReadPosition = 32;
             ListAddress = ListRemaining = 0;

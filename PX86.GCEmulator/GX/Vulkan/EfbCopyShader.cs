@@ -172,12 +172,19 @@ namespace PX86.GCEmulator.GX
                     return;
                 }
 
-                if (p.x >= pc.columns || p.y >= pc.rows) return;
-                uint tile[16];
-                for (int i = 0; i < 16; ++i) tile[i] = 0u;
-                for (int pixel = 0; pixel < pc.tileWidth * pc.tileHeight; ++pixel)
+                // Eight invocations encode the eight words of each tile.
+                // RGBA8 writes matching AR/GB words from the same samples.
+                // Each invocation owns its output words; no shared array,
+                // atomics, or serial whole-tile packing is needed.
+                int tileX = p.x >> 3;
+                int word = p.x & 7;
+                if (tileX >= pc.columns || p.y >= pc.rows) return;
+                int pixelsPerWord = pc.tileWidth * pc.tileHeight / 8;
+                uint encoded = 0u, greenBlue = 0u;
+                for (int part = 0; part < pixelsPerWord; ++part)
                 {
-                    int x = pc.left + (p.x * pc.tileWidth + pixel % pc.tileWidth) * pc.scale;
+                    int pixel = word * pixelsPerWord + part;
+                    int x = pc.left + (tileX * pc.tileWidth + pixel % pc.tileWidth) * pc.scale;
                     int y = pc.top + (p.y * pc.tileHeight + pixel / pc.tileWidth) * pc.scale;
                     ivec4 c = filteredPixel(x, y, true);
                     int red = c.r, green = c.g, blue = c.b, alpha = c.a;
@@ -188,12 +195,11 @@ namespace PX86.GCEmulator.GX
                         blue = ((112 * c.r - 94 * c.g - 18 * c.b + 128) >> 8) + 128;
                     }
                     uint value = 0u;
-                    int index = pixel >> 1;
                     int halfShift = (1 - (pixel & 1)) * 16;
                     switch (pc.destinationFormat)
                     {
                         case 0:
-                            tile[pixel >> 3] |= uint(red >> 4) << ((7 - (pixel & 7)) * 4);
+                            encoded |= uint(red >> 4) << ((7 - (pixel & 7)) * 4);
                             break;
                         case 1: case 2: case 7: case 8: case 9: case 10:
                             if (pc.destinationFormat == 2) value = uint((alpha & 240) | (red >> 4));
@@ -201,7 +207,7 @@ namespace PX86.GCEmulator.GX
                             else if (pc.destinationFormat == 9) value = uint(green);
                             else if (pc.destinationFormat == 10) value = uint(blue);
                             else value = uint(red);
-                            tile[pixel >> 2] |= value << ((3 - (pixel & 3)) * 8);
+                            encoded |= value << ((3 - (pixel & 3)) * 8);
                             break;
                         case 3: case 4: case 5: case 11: case 12:
                             if (pc.destinationFormat == 3) value = uint((alpha << 8) | red);
@@ -213,17 +219,17 @@ namespace PX86.GCEmulator.GX
                                     : uint(((alpha & 224) << 7) | ((red & 240) << 4) | (green & 240) | (blue >> 4));
                             else if (pc.destinationFormat == 11) value = uint((green << 8) | red);
                             else value = uint((blue << 8) | green);
-                            tile[index] |= value << halfShift;
+                            encoded |= value << halfShift;
                             break;
                         case 6:
-                            tile[index] |= uint((alpha << 8) | red) << halfShift;
-                            tile[8 + index] |= uint((green << 8) | blue) << halfShift;
+                            encoded |= uint((alpha << 8) | red) << halfShift;
+                            greenBlue |= uint((green << 8) | blue) << halfShift;
                             break;
                     }
                 }
-                int offset = (p.y * pc.columns + p.x) * pc.tileWords;
-                for (int i = 0; i < pc.tileWords; ++i)
-                    outputWords.words[offset + i] = tile[i];
+                int offset = (p.y * pc.columns + tileX) * pc.tileWords + word;
+                outputWords.words[offset] = encoded;
+                if (pc.destinationFormat == 6) outputWords.words[offset + 8] = greenBlue;
             }
             """;
     }

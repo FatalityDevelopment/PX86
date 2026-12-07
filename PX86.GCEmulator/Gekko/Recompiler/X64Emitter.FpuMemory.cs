@@ -153,6 +153,17 @@ namespace PX86.GCEmulator.Gekko
             uint address = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) +
                 (indexed ? constantValues[op.Rb] : (uint)op.Displacement));
             EmitEffectiveAddress(op.Ra, op.Rb, op.Displacement, indexed);
+            if (store && bits == 32 && !update && knownAddress && IsGatherPort(address, 4))
+            {
+                // STFS to the GX write gather port: EAX = the single, appended inline.
+                List<int> fifoSlow = EmitGatherPortChecks(address, 4);
+                Bytes(0x41, 0x89, 0xc0); Bytes(0x41, 0x0f, 0xc8);   // r8d = bswap(single)
+                Bytes(0x45, 0x89, 0x01);                             // mov [r9],r8d
+                Bytes(0x41, 0x83, 0x02, 4);                          // count += 4
+                deferredMemory.Add((fifoSlow[0], fifoSlow[1], fifoSlow[2],
+                    SlowMetadata(pc, retiredBefore, bits, op.Rd, store, update, op.Ra), length, HandlerFloatingMemory, -1));
+                return true;
+            }
             if (update) Bytes(0x41, 0x89, 0xd0); // r8d = original EA
             int unaligned = -1;
             if (!knownAddress || (address & 3) != 0)
@@ -161,34 +172,34 @@ namespace PX86.GCEmulator.Gekko
                 unaligned = Near(0x85);
             }
             int crossesPage = -1;
-            if (bits == 64 && (!knownAddress || (address & (store ? 31u : 4095u)) == (store ? 28u : 4092u)))
+            if (bits == 64 && (!knownAddress || (address & 4095u) == 4092u))
             {
-                // A double crossing a page (or, for a store, a reservation
-                // line) takes the bus' second-page/line semantics.
+                // A double crossing a page takes the bus' second-page
+                // semantics. (Stores reach this path only while no
+                // reservation is held: the store map is otherwise invalid.)
                 Bytes(0x89, 0xd0);
-                if (store) { Bytes(0x83, 0xe0, 31); Bytes(0x83, 0xf8, 28); }
-                else { Bytes(0x25); Dword(0xfff); Bytes(0x3d); Dword(0xffc); }
+                Bytes(0x25); Dword(0xfff); Bytes(0x3d); Dword(0xffc);
                 crossesPage = Near(0x84);
             }
             byte mapSib = store ? (byte)0x0e : (byte)0x0d;
             int constantMap = knownAddress ? (int)(address >> 12) * 32 : -1;
             if (knownAddress)
             {
-                Bytes(0x4d, 0x8b, store ? (byte)0x96 : (byte)0x95); Dword(constantMap + 12);
+                Bytes(0x4d, 0x8b, store ? (byte)0x96 : (byte)0x95); Dword(constantMap + (store ? 12 : 4));
                 Bytes(0x45, 0x39, store ? (byte)0xbe : (byte)0xbd); Dword(constantMap + 24);
             }
             else
             {
-                Bytes(0x41, 0x89, 0xd1);
-                Bytes(0x41, 0xc1, 0xe9, 12);
-                Bytes(0x49, 0xc1, 0xe1, 5);
-                Bytes(0x4f, 0x8b, 0x54, mapSib, 0x0c);
+                PageIndexR9();
+                Bytes(0x4f, 0x8b, 0x54, mapSib, store ? (byte)0x0c : (byte)0x04); // backing / host bias
                 Bytes(0x47, 0x39, 0x7c, mapSib, 24);
             }
             // Exact map tag is still checked on every access, including
             // compiled code, reservation, device and translation changes.
             int tagMiss = Near(0x85);
-            if (knownAddress)
+            // Loads address [host bias + EA]; stores need the backing offset.
+            if (!store) { }
+            else if (knownAddress)
             {
                 Bytes(0x41, 0x2b, store ? (byte)0x96 : (byte)0x95); Dword(constantMap);
             }
@@ -206,14 +217,14 @@ namespace PX86.GCEmulator.Gekko
                 else
                 {
                     Bytes(0x41, 0x8b, 0x04, 0x12); // mov eax,[r10+rdx]
-                    Bytes(0x41, 0x89, 0xc3);       // mov r11d,eax
-                    Bytes(0x41, 0x81, 0xe3); Dword(0x7f800000);
+                    // r11d = (exponent + 1) mod 256 at bits 31..24, fraction
+                    // below: exponent 255 gives < 2^24, exponent 0 < 2^25.
+                    Bytes(0x44, 0x8d, 0x9c, 0x00); Dword(0x01000000); // lea r11d,[rax+rax+2^24]
                     // Inside an FP run the guest MXCSR may hold DAZ: a zero
-                    // exponent leaves the inline conversion (zero converts
+                    // exponent leaves the inline conversion too (zero converts
                     // natively; a subnormal converts with the host MXCSR).
-                    int zeroExponent = fpRunActive ? Near(0x84) : -1;
-                    Bytes(0x41, 0x81, 0xfb); Dword(0x7f800000);
-                    int nanOrInfinity = Near(0x84);
+                    Bytes(0x41, 0x81, 0xfb); Dword(fpRunActive ? 0x02000000 : 0x01000000);
+                    int special = Near(0x82);       // jb
                     int convertAt = length;
                     Bytes(0x66, 0x0f, 0x6e, 0xc0); // movd xmm0,eax
                     Bytes(0xf3, 0x0f, 0x5a, 0xc0); // cvtss2sd xmm0,xmm0
@@ -222,9 +233,16 @@ namespace PX86.GCEmulator.Gekko
                     bool pse = JITx86_Gekko.PseAssumed;
                     if (pse) { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr + 8); } // ps1 = ps0 (HID2.PSE)
                     int resumeAt = length;
-                    if (zeroExponent >= 0)
+                    int nanOrInfinity = special;
+                    if (fpRunActive)
+                    {
+                        int zeroExponent = special;
+                        nanOrInfinity = -1;
                         DeferStub(zeroExponent, () =>
                         {
+                            Bytes(0x41, 0x81, 0xfb); Dword(0x01000000);
+                            int nanStub = Near(0x82);           // exponent 255
+                            DeferStub(nanStub, () => EmitLoadSingleSpecial(fpr, pse, resumeAt));
                             Bytes(0xa9); Dword(0x007fffff);     // test eax,mantissa
                             int zero = Near(0x84); Patch(zero, convertAt);
                             StmxcsrRbx(MxcsrScratchOffset);
@@ -234,13 +252,9 @@ namespace PX86.GCEmulator.Gekko
                             LdmxcsrRbx(MxcsrScratchOffset);
                             int back = LongJump(); Patch(back, storeAt);
                         });
-                    DeferStub(nanOrInfinity, () =>
-                    {
-                        // Exact NaN/infinity expansion (shared per block).
-                        Bytes(0x41, 0xb9); Dword(fpr);   // r9d = target FPR offset
-                        Bytes(0x4c, 0x8d, 0x15); int lfsResume = length; Dword(0); Patch(lfsResume, resumeAt);
-                        JumpToHandler(pse ? HandlerLoadSinglePse : HandlerLoadSingle);
-                    });
+                    }
+                    if (nanOrInfinity >= 0)
+                        DeferStub(nanOrInfinity, () => EmitLoadSingleSpecial(fpr, pse, resumeAt));
                 }
             }
             else
@@ -263,8 +277,16 @@ namespace PX86.GCEmulator.Gekko
             // Bus/MMU: unaligned, unmapped, device or code page, protected
             // (EDX = EA on every edge): the shared handler.
             ulong metadata = SlowMetadata(pc, retiredBefore, bits, op.Rd, store, update, op.Ra);
-            deferredMemory.Add((unaligned, crossesPage, tagMiss, metadata, done, HandlerFloatingMemory));
+            deferredMemory.Add((unaligned, crossesPage, tagMiss, metadata, done, HandlerFloatingMemory, -1));
             return true;
+        }
+
+        // Exact NaN/infinity expansion of a loaded single (shared handler).
+        private void EmitLoadSingleSpecial(int fpr, bool pse, int resumeAt)
+        {
+            Bytes(0x41, 0xb9); Dword(fpr);   // r9d = target FPR offset
+            Bytes(0x4c, 0x8d, 0x15); int lfsResume = length; Dword(0); Patch(lfsResume, resumeAt);
+            JumpToHandler(pse ? HandlerLoadSinglePse : HandlerLoadSingle);
         }
     }
 }

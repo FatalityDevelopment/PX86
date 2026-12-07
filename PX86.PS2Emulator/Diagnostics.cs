@@ -475,6 +475,77 @@ namespace PX86.PS2Emulator
                     sb.AppendLine(line.ToString());
             }
 
+            // Leaves nothing names (runtime stubs, code JIT'd before the method map started):
+            // the hottest addresses with their next frame and the code there, to identify offline.
+            var unknownLeaves = new Dictionary<long, int>();
+            var unknownCaller = new Dictionary<long, long>();
+            for (int i = 0; i < taken; i++)
+            {
+                long leaf = frames[i * MaxFrames];
+                if (!Describe(leaf).StartsWith("unknown", StringComparison.Ordinal))
+                    continue;
+                unknownLeaves[leaf] = unknownLeaves.TryGetValue(leaf, out int n) ? n + 1 : 1;
+                if (depths[i] > 1)
+                    unknownCaller[leaf] = frames[i * MaxFrames + 1];
+            }
+            if (unknownLeaves.Count != 0)
+            {
+                sb.AppendLine("--- unknown leaves (address x samples, next frame, code from address - 16)");
+                var top = new List<KeyValuePair<long, int>>(unknownLeaves);
+                top.Sort((a, b) => b.Value.CompareTo(a.Value));
+                for (int k = 0; k < top.Count && k < 24; k++)
+                {
+                    long leaf = top[k].Key;
+                    string caller = unknownCaller.TryGetValue(leaf, out long c) ? $"0x{c:X} {Describe(c)}" : "-";
+                    // Only the leaf's own page is known to be mapped.
+                    long from = Math.Max(leaf - 16, leaf & ~0xFFFL);
+                    long to = Math.Min(leaf + 32, (leaf | 0xFFFL) + 1);
+                    var hex = new StringBuilder(96);
+                    for (long b = from; b < to; b++)
+                        hex.Append(((byte*)b)[0].ToString("X2"));
+                    sb.AppendLine($"  0x{leaf:X}x{top[k].Value}  <= {caller}");
+                    sb.AppendLine($"    bytes (from -0x{leaf - from:X}) {hex}");
+                }
+            }
+
+            // The hottest managed methods: sampled offsets and the method's code, to disassemble
+            // offline (as the emitted routines below).
+            var managedHits = new Dictionary<long, Dictionary<long, int>>();
+            var managedInfo = new Dictionary<long, (int Size, string Name)>();
+            var managedTotal = new Dictionary<long, int>();
+            for (int i = 0; i < taken; i++)
+            {
+                long leaf = frames[i * MaxFrames];
+                if (!ManagedCodeMap.Find(leaf, out long mStart, out int mSize, out string mName))
+                    continue;
+                if (!managedHits.TryGetValue(mStart, out var mh))
+                {
+                    managedHits[mStart] = mh = new Dictionary<long, int>();
+                    managedInfo[mStart] = (mSize, mName);
+                    managedTotal[mStart] = 0;
+                }
+                long mOff = leaf - mStart;
+                mh[mOff] = mh.TryGetValue(mOff, out int mc) ? mc + 1 : 1;
+                managedTotal[mStart]++;
+            }
+            var hotManaged = new List<KeyValuePair<long, int>>(managedTotal);
+            hotManaged.Sort((a, b) => b.Value.CompareTo(a.Value));
+            for (int r = 0; r < hotManaged.Count && r < 20; r++)
+            {
+                long mStart = hotManaged[r].Key;
+                (int mSize, string mName) = managedInfo[mStart];
+                sb.AppendLine($"--- managed method {mName.Replace(' ', '_')} @0x{mStart:X} {mSize} bytes: {hotManaged[r].Value} samples");
+                var line = new StringBuilder("  samples");
+                foreach (var kv in managedHits[mStart])
+                    line.Append($" +0x{kv.Key:X}x{kv.Value}");
+                sb.AppendLine(line.ToString());
+                int length = Math.Min(mSize, 65536);
+                var hex = new StringBuilder(length * 2);
+                for (int b = 0; b < length; b++)
+                    hex.Append(((byte*)mStart)[b].ToString("X2"));
+                sb.AppendLine($"  code {hex}");
+            }
+
             var hotRoutines = new List<KeyValuePair<string, int>>(routineTotal);
             hotRoutines.Sort((a, b) => b.Value.CompareTo(a.Value));
             if (hotRoutines.Count != 0)
@@ -698,6 +769,27 @@ namespace PX86.PS2Emulator
                 }
             }
 
+            // The managed method holding rip: its start, size and name.
+            internal static bool Find(long rip, out long start, out int size, out string name)
+            {
+                long[] s = snapStarts;
+                int lo = 0, hi = s.Length - 1, found = -1;
+                while (lo <= hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (s[mid] <= rip) { found = mid; lo = mid + 1; }
+                    else hi = mid - 1;
+                }
+                for (int i = found; i >= 0 && i > found - 8; i--)
+                    if (rip < s[i] + snapSizes[i])
+                    {
+                        start = s[i]; size = snapSizes[i]; name = snapNames[i];
+                        return true;
+                    }
+                start = 0; size = 0; name = "";
+                return false;
+            }
+
             internal static string? Describe(long rip)
             {
                 long[] s = snapStarts;
@@ -741,7 +833,7 @@ namespace PX86.PS2Emulator
             private static readonly bool Active = MetricsLog != null || setSize != null || dumpAt.Length != 0 || pad.Length != 0 || profileAt > 0 || exitAfter > 0;
             private static long vblanks;
             private static int padPos, dumpPos;
-            private static volatile int dumpRequested; // VBlank label of a requested dump, 0 none
+            private static int dumpRequested; // VBlank label of a requested dump not yet claimed by a present, 0 none
             private static int dumpsPending;
             private static VkBuffer dumpBuffer; private static VkDeviceMemory dumpMemory; private static void* dumpMapped;
             private static int dumpW, dumpH, dumpLabel; private static VkFormat dumpFormat;
@@ -785,7 +877,7 @@ namespace PX86.PS2Emulator
                 while (dumpPos < dumpAt.Length && dumpAt[dumpPos] <= v)
                 {
                     Interlocked.Increment(ref dumpsPending);
-                    dumpRequested = (int)dumpAt[dumpPos];
+                    Volatile.Write(ref dumpRequested, (int)dumpAt[dumpPos]);
                     dumpPos++;
                 }
                 // A live Render Size change, as committing it in the settings UI does
@@ -831,12 +923,23 @@ namespace PX86.PS2Emulator
                 catch { }
             }
 
-            // GS worker, inside PresentDisplay with the swapchain image in ColorAttachmentOptimal.
-            internal static void RecordDump(VkGsDevice device, VkCommandBuffer cmd)
+            // The emulation thread, queueing a present: a requested dump goes with that present
+            // (whatever the worker happens to be showing when the request is made is not it).
+            internal static int ClaimDump() => dumpRequested == 0 ? 0 : Interlocked.Exchange(ref dumpRequested, 0);
+
+            // A claimed dump whose present did not take it: the next present's.
+            internal static void RepostDump(int label)
             {
-                int label = dumpRequested;
-                if (label == 0 || dumpBuffer != VkBuffer.Null) return;
-                dumpRequested = 0;
+                if (label != 0)
+                    Interlocked.CompareExchange(ref dumpRequested, label, 0);
+            }
+
+            // GS worker, inside PresentDisplay with the swapchain image in ColorAttachmentOptimal:
+            // the dump the present carries (label), 0 none.
+            internal static void RecordDump(VkGsDevice device, VkCommandBuffer cmd, int label)
+            {
+                if (label == 0) return;
+                if (dumpBuffer != VkBuffer.Null) { RepostDump(label); return; }
                 int w = device.SwapchainWidth, h = device.SwapchainHeight;
                 dumpBuffer = device.CreateBuffer((ulong)w * (ulong)h * 4, VkBufferUsageFlags.TransferDst,
                     VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, out dumpMemory, out dumpMapped);

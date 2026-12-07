@@ -36,28 +36,47 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_RLWNM:
                 {
                     LoadEax(op.Rd);
-                    Bytes(0x8b, 0x89); Dword(op.Rb * 4); // mov ecx,[rcx+RB]
+                    SaveBankR11();
+                    Byte(0x8b); GprSource(1, op.Rb); // mov ecx,[rcx+RB]
                     Bytes(0xd3, 0xc0);                   // rol eax,cl
                     Imm(0x25, unchecked((int)RotateMask(op.MB, op.ME)));
-                    RestoreRegisterBank();
+                    RestoreBankR11();
+                    StoreEax(op.Ra);
+                    if (op.Record != 0) RecordCr0();
+                    return true;
+                }
+                case Assembly.OpIndexes.ASM_SRAWI:
+                {
+                    // Immediate count: CA = negative source with nonzero
+                    // shifted-out bits. No count register is needed.
+                    uint lost = (1u << op.SH) - 1;
+                    LoadEax(op.Rd);
+                    Bytes(0x41, 0x89, 0xc1);                 // mov r9d,eax (original)
+                    if (op.SH != 0) Bytes(0xc1, 0xf8, op.SH); // sar eax,SH
+                    Bytes(0x45, 0x31, 0xc0);                 // xor r8d,r8d
+                    Bytes(0x41, 0xf7, 0xc1); Dword(unchecked((int)lost)); // test r9d,lost
+                    Bytes(0x41, 0x0f, 0x95, 0xc0);           // setnz r8b
+                    Bytes(0x41, 0xc1, 0xe9, 31);             // shr r9d,31 (sign)
+                    Bytes(0x45, 0x21, 0xc8);                 // and r8d,r9d
+                    Bytes(0x41, 0xc1, 0xe0, 29);             // shl r8d,29: XER.CA
+                    LoadEdx(160 + Gekko.XER);
+                    Bytes(0x81, 0xe2); Dword(unchecked((int)~Gekko.XER_CA));
+                    Bytes(0x44, 0x09, 0xc2); // or edx,r8d
+                    StoreEdx(160 + Gekko.XER);
                     StoreEax(op.Ra);
                     if (op.Record != 0) RecordCr0();
                     return true;
                 }
                 case Assembly.OpIndexes.ASM_SRAW:
-                case Assembly.OpIndexes.ASM_SRAWI:
                 {
                     // Preserve original source and register-shift before any
                     // architectural destination is changed. Clamped arithmetic
                     // shift and XER.CA match the 32-bit PowerPC rule.
                     LoadEax(op.Rd);
                     Bytes(0x41, 0x89, 0xc1); // mov r9d,eax (original)
-                    if (op.Index == Assembly.OpIndexes.ASM_SRAW)
-                    {
-                        Bytes(0x8b, 0x91); Dword(op.Rb * 4); // mov edx,[rcx+RB]
-                        Bytes(0x83, 0xe2, 0x3f); // and edx,63
-                    }
-                    else { Bytes(0xba); Dword(op.SH); } // mov edx,shift
+                    Byte(0x8b); GprSource(2, op.Rb); // mov edx,[rcx+RB]
+                    Bytes(0x83, 0xe2, 0x3f); // and edx,63
+                    SaveBankR11();
                     Bytes(0x89, 0xd1); // mov ecx,edx
                     Bytes(0x83, 0xf9, 0x1f); // cmp ecx,31
                     int clamp = Near(0x86); // jbe shift
@@ -80,7 +99,7 @@ namespace PX86.GCEmulator.Gekko
                     Patch(noCarrySign, length);
                     Patch(noCarryZero, length);
                     Patch(noCarryBits, length);
-                    RestoreRegisterBank();
+                    RestoreBankR11();
                     // RAX still contains the result; XER is updated before CR0.
                     LoadEdx(160 + Gekko.XER);
                     Bytes(0x81, 0xe2); Dword(unchecked((int)~Gekko.XER_CA));
@@ -94,7 +113,8 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_SRW:
                 {
                     LoadEax(op.Rd);
-                    Bytes(0x8b, 0x89); Dword(op.Rb * 4); // mov ecx,[rcx+RB]
+                    SaveBankR11();
+                    Byte(0x8b); GprSource(1, op.Rb); // mov ecx,[rcx+RB]
                     Bytes(0x83, 0xe1, 0x3f);            // and ecx,63
                     Bytes(0x83, 0xf9, 0x20);            // cmp ecx,32
                     int overshift = Near(0x83);         // jae
@@ -103,7 +123,7 @@ namespace PX86.GCEmulator.Gekko
                     Patch(overshift, length);
                     ZeroEax();
                     Patch(end, length);
-                    RestoreRegisterBank();
+                    RestoreBankR11();
                     StoreEax(op.Ra);
                     if (op.Record != 0) RecordCr0();
                     return true;
@@ -111,11 +131,11 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_ADDIC:
                 case Assembly.OpIndexes.ASM_ADDIC_:
                 {
-                    if (op.Ra == op.Rd)
+                    if (op.Ra == op.Rd && eaxSource != op.Ra)
                     {
                         // In-place arithmetic preserves exactly the same host
                         // carry flag for XER.CA; Rc needs a result load only.
-                        Bytes(0x81, 0x81); Dword(op.Ra * 4); Dword(op.Displacement);
+                        AluGprImm(0, op.Ra, op.Displacement);
                         CaptureCarry(false);
                         if (op.Index == Assembly.OpIndexes.ASM_ADDIC_)
                         {
@@ -136,7 +156,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_SUBFIC:
                 {
                     ImmEax(op.Displacement);
-                    Bytes(0x2b, 0x81); Dword(op.Ra * 4); // sub eax,[rcx+RA]
+                    Byte(0x2b); GprSource(0, op.Ra); // sub eax,[rcx+RA]
                     CaptureCarry(true); // PowerPC CA = no unsigned borrow
                     StoreEax(op.Rd);
                     return true;
@@ -157,8 +177,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_MULHWU:
                 {
                     LoadEax(op.Ra);
-                    Bytes(0xf7, op.Index == Assembly.OpIndexes.ASM_MULHW ? (byte)0xa9 : (byte)0xa1);
-                    Dword(op.Rb * 4); // imul/mul dword [rcx+RB], high word in EDX
+                    Byte(0xf7); GprSource(op.Index == Assembly.OpIndexes.ASM_MULHW ? 5 : 4, op.Rb); // imul/mul dword [rcx+RB], high word in EDX
                     StoreEdx(op.Rd);
                     if (op.Record != 0)
                     {
@@ -291,22 +310,20 @@ namespace PX86.GCEmulator.Gekko
             }
         }
 
-        private void RestoreRegisterBank()
-        {
-            Bytes(0x4c, 0x89, 0xe1); // mov rcx,r12: nonvolatile register bank
-        }
+        // Register-count shifts keep the bank pointer in R11 while ECX holds the count.
+        private void SaveBankR11() => Bytes(0x49, 0x89, 0xcb);    // mov r11,rcx
+        private void RestoreBankR11() => Bytes(0x4c, 0x89, 0xd9); // mov rcx,r11
 
         private void CaptureCarry(bool subtract)
         {
-            // Preserve EAX, materialize x86 CF in EDX and merge into XER.CA.
-            // For subtract, x86 CF=borrow whereas PowerPC CA=no borrow.
-            Bytes(0x0f, subtract ? (byte)0x93 : (byte)0x92, 0xc2); // setae/setc dl
-            Bytes(0x0f, 0xb6, 0xd2);                           // movzx edx,dl
-            Bytes(0xc1, 0xe2, 0x1d);                           // shl edx,29
-            LoadR9d(160 + Gekko.XER);
-            Bytes(0x41, 0x81, 0xe1); Dword(unchecked((int)~Gekko.XER_CA));
-            Bytes(0x41, 0x09, 0xd1);                           // or r9d,edx
-            StoreR9d(160 + Gekko.XER);
+            // Preserve EAX, merge x86 CF into XER.CA through EDX:
+            // XER ^= (XER ^ -CF) & CA. For subtract, x86 CF=borrow whereas
+            // PowerPC CA=no borrow.
+            if (subtract) Byte(0xf5);                          // cmc
+            Bytes(0x19, 0xd2);                                 // sbb edx,edx
+            Bytes(0x33, 0x91); Dword((160 + Gekko.XER) * 4);  // xor edx,[XER]
+            Bytes(0x81, 0xe2); Dword(unchecked((int)Gekko.XER_CA)); // and edx,CA
+            Bytes(0x31, 0x91); Dword((160 + Gekko.XER) * 4);  // xor [XER],edx
         }
     }
 }

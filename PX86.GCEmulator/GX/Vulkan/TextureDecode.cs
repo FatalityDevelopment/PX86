@@ -287,24 +287,9 @@ namespace PX86.GCEmulator.GX
             };
             api.vkUpdateDescriptorSets(2, writes, 0, null);
 
-            var inputBarrier = new VkBufferMemoryBarrier2
-            {
-                srcStageMask = VkPipelineStageFlags2.Host,
-                srcAccessMask = VkAccessFlags2.HostWrite,
-                dstStageMask = VkPipelineStageFlags2.ComputeShader,
-                dstAccessMask = VkAccessFlags2.ShaderStorageRead,
-                srcQueueFamilyIndex = uint.MaxValue,
-                dstQueueFamilyIndex = uint.MaxValue,
-                buffer = texture.Upload,
-                offset = 0,
-                size = (ulong)(sourceBytes + paletteBytes)
-            };
-            var dependency = new VkDependencyInfo
-            {
-                bufferMemoryBarrierCount = 1, pBufferMemoryBarriers = &inputBarrier
-            };
-            api.vkCmdPipelineBarrier2(command, &dependency);
-            api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, textureDecodePipeline);
+            // Host writes of the encoded source are visible to this submission;
+            // GPU-filled sources are ordered by RecordDecodeSourceBarrier. The
+            // pipeline is bound once per decode command buffer.
             VkDescriptorSet set = texture.DecodeSet;
             api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, textureDecodePipelineLayout,
                 0, 1, &set, 0, null);
@@ -323,21 +308,94 @@ namespace PX86.GCEmulator.GX
                 api.vkCmdDispatch(command, (uint)((parameters.Width + 7) / 8),
                     (uint)((parameters.Height + 7) / 8), 1);
             }
-            var outputBarrier = new VkBufferMemoryBarrier2
-            {
-                srcStageMask = VkPipelineStageFlags2.ComputeShader,
-                srcAccessMask = VkAccessFlags2.ShaderStorageWrite,
-                dstStageMask = VkPipelineStageFlags2.AllTransfer,
-                dstAccessMask = VkAccessFlags2.TransferRead,
-                srcQueueFamilyIndex = uint.MaxValue,
-                dstQueueFamilyIndex = uint.MaxValue,
-                buffer = texture.Decoded,
-                offset = 0,
-                size = decodedSize
-            };
-            dependency.pBufferMemoryBarriers = &outputBarrier;
-            api.vkCmdPipelineBarrier2(command, &dependency);
             return 0;
+        }
+
+        // Texture decodes of the part being recorded go to a separate command
+        // buffer submitted just ahead of the part's draws, so all of them share
+        // one set of barriers and never interrupt the EFB render pass. Running
+        // them before the part's earlier draws is safe: a decoded image is new,
+        // or a recycled one no draw of this batch references; decode storage is
+        // only rented after its last use completed; and pending-copy sources
+        // were written by earlier, already submitted parts.
+        private readonly VkCommandBuffer[,] decodeCommands = new VkCommandBuffer[DrawBatches, KicksPerBatch + 1];
+        private VkCommandBuffer decodeCommand;
+        private bool decodeOpen;
+        private readonly List<(VkImage Image, VkBuffer Decoded, int Levels, int Regions)> decodeJobs = new();
+        private readonly List<VkBufferImageCopy> decodeRegions = new();
+
+        private int BeginTextureDecodes()
+        {
+            if (decodeOpen) return 0;
+            decodeCommand = decodeCommands[drawBatch, kickCount[drawBatch]];
+            VkResult result = api.vkBeginCommandBuffer(decodeCommand, VkCommandBufferUsageFlags.OneTimeSubmit);
+            if (result != VkResult.Success) { ErrorContext = $"GX texture decode begin: {result}."; return -2; }
+            decodeOpen = true;
+            api.vkCmdBindPipeline(decodeCommand, VkPipelineBindPoint.Compute, textureDecodePipeline);
+            return 0;
+        }
+
+        // A pending EFB copy's bytes, copied into an upload buffer, feed the decode.
+        private void RecordDecodeSourceBarrier()
+        {
+            var barrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.AllTransfer, srcAccessMask = VkAccessFlags2.TransferWrite,
+                dstStageMask = VkPipelineStageFlags2.ComputeShader, dstAccessMask = VkAccessFlags2.ShaderStorageRead
+            };
+            var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+            api.vkCmdPipelineBarrier2(decodeCommand, &dependency);
+        }
+
+        // Copies every decoded buffer into its image and makes the images
+        // readable by the part's draws; ends the decode command buffer.
+        private VkResult FinishTextureDecodes()
+        {
+            int count = decodeJobs.Count;
+            var images = new VkImageMemoryBarrier2[count];
+            for (int i = 0; i < count; i++)
+                images[i] = new VkImageMemoryBarrier2
+                {
+                    dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferWrite,
+                    oldLayout = VkImageLayout.Undefined, newLayout = VkImageLayout.TransferDstOptimal,
+                    srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
+                    image = decodeJobs[i].Image,
+                    subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, (uint)decodeJobs[i].Levels, 0, 1)
+                };
+            var decodedWrites = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.ComputeShader, srcAccessMask = VkAccessFlags2.ShaderStorageWrite,
+                dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferRead
+            };
+            fixed (VkImageMemoryBarrier2* imageBarriers = images)
+            fixed (VkBufferImageCopy* regions = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(decodeRegions))
+            {
+                var dependency = new VkDependencyInfo
+                {
+                    memoryBarrierCount = 1, pMemoryBarriers = &decodedWrites,
+                    imageMemoryBarrierCount = (uint)count, pImageMemoryBarriers = imageBarriers
+                };
+                api.vkCmdPipelineBarrier2(decodeCommand, &dependency);
+                for (int i = 0; i < count; i++)
+                    api.vkCmdCopyBufferToImage(decodeCommand, decodeJobs[i].Decoded, decodeJobs[i].Image,
+                        VkImageLayout.TransferDstOptimal, (uint)decodeJobs[i].Levels, regions + decodeJobs[i].Regions);
+                for (int i = 0; i < count; i++)
+                {
+                    imageBarriers[i].srcStageMask = VkPipelineStageFlags2.AllTransfer;
+                    imageBarriers[i].srcAccessMask = VkAccessFlags2.TransferWrite;
+                    imageBarriers[i].dstStageMask = VkPipelineStageFlags2.FragmentShader;
+                    imageBarriers[i].dstAccessMask = VkAccessFlags2.ShaderSampledRead;
+                    imageBarriers[i].oldLayout = VkImageLayout.TransferDstOptimal;
+                    imageBarriers[i].newLayout = VkImageLayout.ShaderReadOnlyOptimal;
+                }
+                dependency.memoryBarrierCount = 0;
+                dependency.pMemoryBarriers = null;
+                api.vkCmdPipelineBarrier2(decodeCommand, &dependency);
+            }
+            decodeJobs.Clear();
+            decodeRegions.Clear();
+            decodeOpen = false;
+            return api.vkEndCommandBuffer(decodeCommand);
         }
     }
 }

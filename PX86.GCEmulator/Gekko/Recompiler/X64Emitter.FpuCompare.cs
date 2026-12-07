@@ -19,17 +19,11 @@ namespace PX86.GCEmulator.Gekko
             // section: no FP-enabled exception can be taken here.
             bool traps = JITx86_Gekko.FpTrapChecks;
             if (!traps) EmitFeGuard(pc, retiredBefore);
-            // Inside an FP run (never with trap checks): a pending FPRF is
-            // classified first (the compare replaces FPCC, keeps C), and the
-            // compares run under the host MXCSR (no DAZ, no IE from a SNaN).
+            // A pending FPRF is classified first (the compare replaces FPCC,
+            // keeps C). Inside an FP run (never with trap checks) the compares
+            // run under the host MXCSR (no DAZ, no IE from a SNaN).
             bool inRun = fpRunActive;
-            if (inRun && fpRunFprf)
-            {
-                Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
-                Bytes(0x4c, 0x8b, 0x93); Dword(FprfValueOffset);
-                EmitFpClassifyBits();
-                fpRunFprf = false;
-            }
+            EmitMaterializeFprfForCompare();
             int lane = op.Index is Assembly.OpIndexes.ASM_PS_CMPO1 or Assembly.OpIndexes.ASM_PS_CMPU1 ? 8 : 0;
             int a = 128 + op.Ra * 16 + lane, b = 128 + op.Rb * 16 + lane;
             int field = op.Rd >> 2, shiftField = 28 - field * 4;
@@ -62,6 +56,14 @@ namespace PX86.GCEmulator.Gekko
             }
             int continuation = length;
             if (traps) { Patch(fastDone, continuation); Patch(fastNoTrap, continuation); }
+            if (!traps)
+            {
+                // NaN operand: the shared handler (the result is unordered).
+                ulong meta = ((ulong)pc << 32) | (ordered ? 1ul << 15 : 0) | ((ulong)(uint)field << 12) |
+                    ((ulong)(uint)((b - 128) >> 3) << 6) | (uint)((a - 128) >> 3);
+                DeferStub(nanOperand, () => EmitSlowStub(meta, continuation, HandlerFpCompareNaN));
+                return true;
+            }
             Assembly.ICacheEntry full = op;
             DeferStub(nanOperand, () =>
             {
@@ -71,6 +73,63 @@ namespace PX86.GCEmulator.Gekko
                 int back = LongJump(); Patch(back, continuation);
             });
             return true;
+        }
+
+        // FCMPU/FCMPO/PS_CMP* with a NaN operand, without FP trap checks: the
+        // complete compare for an unordered result (CR field and FPCC = FU,
+        // VXSNAN per signalling operand, VXVC for an ordered compare unless a
+        // signalling NaN meets VE, FX and the summary bits). No FP operation:
+        // the run's MXCSR is untouched. Metadata: [5:0] FRA, [11:6] FRB (FPR
+        // index * 2 + lane), [14:12] CR field, [15] ordered.
+        private void EmitFpCompareNaNHandler()
+        {
+            Bytes(0x4c, 0x89, 0x93); Dword(HandlerContinuationOffset);
+            Bytes(0x49, 0x89, 0xca);                                  // mov r10,rcx: bank
+            Bytes(0x44, 0x89, 0xd8);                                  // eax = metadata
+            Bytes(0xc1, 0xe8, 12); Bytes(0x83, 0xe0, 7);              // CR field
+            Bytes(0x8d, 0x0c, 0x85); Dword(0);                        // ecx = field*4
+            Bytes(0xf7, 0xd9); Bytes(0x83, 0xc1, 28);                 // cl = 28 - field*4
+            Bytes(0xba); Dword(15); Bytes(0xd3, 0xe2); Bytes(0xf7, 0xd2);
+            Bytes(0x41, 0x21, 0x92); Dword(1200 * 4);                 // and [r10+CR],~field
+            Bytes(0xba); Dword(1); Bytes(0xd3, 0xe2);
+            Bytes(0x41, 0x09, 0x92); Dword(1200 * 4);                 // or [r10+CR],FU
+            Bytes(0x4c, 0x89, 0xd1);                                  // mov rcx,r10
+            Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(unchecked((int)~0x0000F000u));
+            Bytes(0x81, 0x89); Dword(1202 * 4); Dword(0x1000);         // FPCC = FU
+            Bytes(0x45, 0x31, 0xc9);                                  // xor r9d,r9d
+            for (int shift = 0; shift <= 6; shift += 6)
+            {
+                Bytes(0x44, 0x89, 0xd8);
+                if (shift != 0) Bytes(0xc1, 0xe8, (byte)shift);
+                Bytes(0x83, 0xe0, 63);
+                Bytes(0x48, 0x8b, 0x84, 0xc1); Dword(128);            // rax = [rcx+rax*8+FPR]
+                Bytes(0x48, 0x01, 0xc0);                              // shl rax,1
+                Bytes(0x48, 0xba); Qword(unchecked((long)0xFFE0000000000000ul));
+                Bytes(0x48, 0x39, 0xd0);
+                int notNaN = Near(0x86);                              // jbe
+                Bytes(0x48, 0x0f, 0xba, 0xe0, 0x34);                  // bt rax,52: quiet
+                int quiet = Near(0x82);
+                Bytes(0x41, 0x81, 0xc9); Dword(0x01000000);           // VXSNAN
+                Patch(notNaN, length); Patch(quiet, length);
+            }
+            Bytes(0x41, 0xf7, 0xc3); Dword(1 << 15);                  // ordered?
+            int unorderedForm = Near(0x84);
+            Bytes(0x41, 0xf7, 0xc1); Dword(0x01000000);
+            int setInvalid = Near(0x84);                              // no signalling NaN
+            Bytes(0xf7, 0x81); Dword(1202 * 4); Dword(0x80);          // VE
+            int suppressInvalid = Near(0x85);
+            Patch(setInvalid, length);
+            Bytes(0x41, 0x81, 0xc9); Dword(0x00080000);               // VXVC
+            Patch(suppressInvalid, length); Patch(unorderedForm, length);
+            Bytes(0x8b, 0x81); Dword(1202 * 4);                       // eax = FPSCR
+            Bytes(0x41, 0x89, 0xc2); Bytes(0x41, 0xf7, 0xd2); Bytes(0x45, 0x21, 0xca);
+            int noNew = Near(0x84);
+            Imm(0x0d, unchecked((int)0x80000000));                    // FX
+            Patch(noNew, length);
+            Bytes(0x44, 0x09, 0xc8);                                  // or eax,r9d
+            EmitUpdateFpscrSummary();
+            Bytes(0x89, 0x81); Dword(1202 * 4);                       // FPSCR = eax
+            EmitHandlerReturn();
         }
 
         private void EmitFloatingCompareFull(ref Assembly.ICacheEntry op, int a, int b, bool ordered, uint pc, int retiredBefore, bool traps = true)

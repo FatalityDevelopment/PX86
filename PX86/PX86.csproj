@@ -23,4 +23,10 @@
   <ItemGroup>
     <Folder Include="GameDatabase\" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Tier-up call counting starts at once. With the default 100 ms delay,
+         restarted by every new tier-0 method, a hot emulation loop (GC CP.Decode)
+         could stay in its tier-0 code for the whole session (4x its cost). -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
+  </ItemGroup>
 </Project>

@@ -1440,6 +1440,9 @@ namespace PX86.PS2Emulator.EE
                     }
                 }
 
+                if (global::PX86.PS2Emulator.EE.EE.PollingLoopCarriesGprState(cache, targetIndex, branchIndex, delayIndex))
+                    return;
+
                 //ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"TryMarkPolling Success {cache[targetIndex].iAddress:X8}->{cache[delayIndex].iAddress:X8}");
                 for (int i = targetIndex; i <= delayIndex; i++)
                 {

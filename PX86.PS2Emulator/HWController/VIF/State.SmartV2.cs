@@ -124,23 +124,52 @@ internal sealed unsafe partial class VifMicroProgramCache
         return pi == pairs.Length && ei == entries.Length;
     }
 
+    // A state holds only the programs published when it was saved -- the code in micro
+    // memory then, which the rows point into. The rest of the catalog is a cache, not
+    // machine state: after a load it is compiled again on demand, as after a range reset.
+    // A state saved with the whole catalog still loads; its unpublished programs are
+    // skipped. Writes the published ones and returns each program's saved index (-1 for
+    // one not written), so the rows' owners can be written in the same numbering.
+    private static int[] StateWritePublished(BinaryWriter writer, int count, Func<int, bool> published,
+        Action<int> write)
+    {
+        int[] savedIndex = new int[count];
+        int written = 0;
+        for (int i = 0; i < count; i++)
+            savedIndex[i] = published(i) ? written++ : -1;
+        writer.Write(written);
+        for (int i = 0; i < count; i++)
+            if (savedIndex[i] >= 0)
+                write(i);
+        return savedIndex;
+    }
+
+    private static int StateOwner(int[] savedIndex, int owner) =>
+        (uint)owner < (uint)savedIndex.Length ? savedIndex[owner] : -1;
+
+    // Version 2: each VU1 program is saved as its master's compile inputs and how far from
+    // the master's base it sits (version 1 saved every program at delta 0).
     internal byte[] DumpSmartV2State()
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
-        writer.Write(1);
+        writer.Write(2);
         writer.Write(smartV2NextRegion);
         writer.Write(smartV2BatchRegion);
         writer.Write(smartV2BatchEnd);
         StateWriteInts(writer, smartV2RegionOf);
         StateWriteUints(writer, smartV2Seen);
-        writer.Write(smartV2Programs.Count);
-        foreach (SmartV2Program p in smartV2Programs)
-            StateWriteProgram(writer, p.Full, p.Published, p.RootPair, p.Pairs, p.Words,
-                p.Entries, p.CompileRegions, p.CompileStops, p.CompileImage);
+        int[] savedIndex = StateWritePublished(writer, smartV2Programs.Count, i => smartV2Programs[i].Published, i =>
+        {
+            SmartV2Program p = smartV2Programs[i];
+            SmartV2Master m = p.Master;
+            StateWriteProgram(writer, p.Full, p.Published, m.RootPair, p.Pairs, p.Words,
+                p.Entries, m.CompileRegions, m.CompileStops, m.CompileImage);
+            writer.Write(p.Delta);
+        });
         VU1.SmartV2_IndexEntry* rows = nativeVu != null ? nativeVu.SmartV2_Table : null;
         for (int i = 0; i < SmartV2PairCount; i++)
-            writer.Write(rows == null || rows[i].Entry == IntPtr.Zero ? -1 : rows[i].Owner);
+            writer.Write(rows == null || rows[i].Entry == IntPtr.Zero ? -1 : StateOwner(savedIndex, rows[i].Owner));
         return stream.ToArray();
     }
 
@@ -149,7 +178,8 @@ internal sealed unsafe partial class VifMicroProgramCache
         if (nativeVu == null || nativeVu.SmartV2_Table == null) return;
         using var stream = new MemoryStream(data, false);
         using var reader = new BinaryReader(stream);
-        if (reader.ReadInt32() != 1) throw new InvalidDataException("Unsupported VU1 smartV2 state.");
+        int version = reader.ReadInt32();
+        if (version is not (1 or 2)) throw new InvalidDataException("Unsupported VU1 smartV2 state.");
         int nextRegion = reader.ReadInt32();
         int batchRegion = reader.ReadInt32();
         int batchEnd = reader.ReadInt32();
@@ -160,7 +190,14 @@ internal sealed unsafe partial class VifMicroProgramCache
         int count = reader.ReadInt32();
         if (count < 0 || count > 65536) throw new InvalidDataException("Invalid VU1 smartV2 program count.");
         SavedV2Program[] saved = new SavedV2Program[count];
-        for (int i = 0; i < count; i++) saved[i] = StateReadProgram(reader, SmartV2PairCount);
+        int[] savedDelta = new int[count];
+        for (int i = 0; i < count; i++)
+        {
+            saved[i] = StateReadProgram(reader, SmartV2PairCount);
+            savedDelta[i] = version >= 2 ? reader.ReadInt32() : 0;
+            if (savedDelta[i] <= -SmartV2PairCount || savedDelta[i] >= SmartV2PairCount)
+                throw new InvalidDataException("Invalid VU1 smartV2 program placement.");
+        }
         int[] owners = new int[SmartV2PairCount];
         for (int i = 0; i < owners.Length; i++)
         {
@@ -172,33 +209,62 @@ internal sealed unsafe partial class VifMicroProgramCache
         uint[] code = nativeVu.CodeMem;
         uint[] live = (uint[])code.Clone();
         SmartV2ResetCatalog();
+        VU1_JITx86.SmartV2Compiled?[] rebuilt = new VU1_JITx86.SmartV2Compiled?[saved.Length];
+        SmartV2Master?[] rebuiltMaster = new SmartV2Master?[saved.Length];
+        int[] rebuiltDelta = new int[saved.Length];
         try
         {
             for (int i = 0; i < saved.Length; i++)
             {
                 SavedV2Program s = saved[i];
+                if (!s.Published)
+                    continue;
+                if (VU1_JITx86.SmartV2Arena.Free < VU1_JITx86.SmartV2CompileReserve)
+                    throw new InvalidDataException("VU1 smartV2 published programs exceed the code range.");
+                // The master from its own inputs (or one already rebuilt with the same key),
+                // then this program's place relative to it.
                 Array.Copy(s.Image, code, code.Length);
-                VU1_JITx86.SmartV2Compiled compiled = VU1_JITx86.CompileSmartV2Program(s.Root, s.Regions, s.Stops);
-                if (compiled == null || !StateMatchesCompiled(compiled.InProgram, compiled.EntryOffset, s.Pairs, s.Entries))
+                VU1_JITx86.SmartV2Plan plan = VU1_JITx86.DiscoverSmartV2Program(s.Root, s.Regions, s.Stops)
+                    ?? throw new InvalidDataException("VU1 smartV2 recompile failed.");
+                SmartV2Master master = SmartV2MasterFor(plan, s.Root, s.Regions, s.Stops, s.Image, false, out int found);
+                int delta = found + savedDelta[i];
+                if (delta != 0 && !master.Plain)
+                    throw new InvalidDataException("VU1 smartV2 saved program cannot be placed.");
+                VU1_JITx86.SmartV2Compiled compiled = SmartV2Place(master, delta);
+                if (!StateMatchesCompiled(compiled.InProgram, compiled.EntryOffset, s.Pairs, s.Entries))
                     throw new InvalidDataException("VU1 smartV2 recompile differed from saved program.");
-                var p = new SmartV2Program
-                {
-                    Id = i, Full = s.Full, Pairs = s.Pairs, Words = s.Words,
-                    Entries = s.Entries, Compiled = compiled, RootPair = s.Root,
-                    CompileRegions = s.Regions, CompileStops = s.Stops, CompileImage = s.Image
-                };
-                smartV2Programs.Add(p);
-                foreach (int entry in p.Entries)
-                    (smartV2ByEntry[entry] ??= new List<SmartV2Program>(2)).Add(p);
-                if (p.Full)
-                    foreach (int pair in p.Pairs)
-                        (smartV2Coverers[pair] ??= new List<SmartV2Program>(2)).Add(p);
+                rebuilt[i] = compiled;
+                rebuiltMaster[i] = master;
+                rebuiltDelta[i] = delta;
             }
         }
         finally { Array.Copy(live, code, code.Length); }
 
+        // The rebuilt programs keep their saved order; ids are their places in the catalog.
+        int[] newId = new int[saved.Length];
         for (int i = 0; i < saved.Length; i++)
-            if (saved[i].Published) SmartV2Publish(smartV2Programs[i]);
+        {
+            newId[i] = -1;
+            VU1_JITx86.SmartV2Compiled? compiled = rebuilt[i];
+            if (compiled == null)
+                continue;
+            SavedV2Program s = saved[i];
+            newId[i] = smartV2Programs.Count;
+            var p = new SmartV2Program
+            {
+                Id = newId[i], Full = s.Full, Pairs = s.Pairs, Words = s.Words,
+                Entries = s.Entries, Master = rebuiltMaster[i]!, Delta = rebuiltDelta[i], Compiled = compiled
+            };
+            smartV2Programs.Add(p);
+            foreach (int entry in p.Entries)
+                (smartV2ByEntry[entry] ??= new List<SmartV2Program>(2)).Add(p);
+            if (p.Full)
+                foreach (int pair in p.Pairs)
+                    (smartV2Coverers[pair] ??= new List<SmartV2Program>(2)).Add(p);
+        }
+
+        for (int i = 0; i < saved.Length; i++)
+            if (saved[i].Published) SmartV2Publish(smartV2Programs[newId[i]]);
         VU1.SmartV2_IndexEntry* rows = nativeVu.SmartV2_Table;
         for (int i = 0; i < owners.Length; i++)
         {
@@ -212,8 +278,10 @@ internal sealed unsafe partial class VifMicroProgramCache
                 rows[i].Flags = 0;
                 continue;
             }
+            owner = newId[owner];
+            if (owner < 0) throw new InvalidDataException("Invalid VU1 smartV2 saved entry ownership.");
             SmartV2Program p = smartV2Programs[owner];
-            int displacement = p.Compiled.EntryOffset[i];
+            int displacement = p.Compiled!.EntryOffset[i];
             if (!p.Published || displacement < 0) throw new InvalidDataException("Invalid VU1 smartV2 saved entry ownership.");
             rows[i].Entry = p.Compiled.Image + displacement;
             rows[i].Owner = owner;
@@ -238,13 +306,15 @@ internal sealed unsafe partial class VifMicroProgramCache
         writer.Write(smartV2Vu0BatchEnd);
         StateWriteInts(writer, smartV2Vu0RegionOf);
         StateWriteUints(writer, smartV2Vu0Seen);
-        writer.Write(smartV2Vu0Programs.Count);
-        foreach (SmartV2Vu0Program p in smartV2Vu0Programs)
+        int[] savedIndex = StateWritePublished(writer, smartV2Vu0Programs.Count, i => smartV2Vu0Programs[i].Published, i =>
+        {
+            SmartV2Vu0Program p = smartV2Vu0Programs[i];
             StateWriteProgram(writer, p.Full, p.Published, p.RootPair, p.Pairs, p.Words,
                 p.Entries, p.CompileRegions, p.CompileStops, p.CompileImage);
+        });
         VU0.SmartV2_IndexEntry* rows = nativeVu0 != null ? nativeVu0.SmartV2_Table : null;
         for (int i = 0; i < SmartV2Vu0PairCount; i++)
-            writer.Write(rows == null || rows[i].Entry == IntPtr.Zero ? -1 : rows[i].Owner);
+            writer.Write(rows == null || rows[i].Entry == IntPtr.Zero ? -1 : StateOwner(savedIndex, rows[i].Owner));
         return stream.ToArray();
     }
 
@@ -276,33 +346,51 @@ internal sealed unsafe partial class VifMicroProgramCache
         uint[] code = nativeVu0.CodeMem;
         uint[] live = (uint[])code.Clone();
         SmartV2Vu0ResetCatalog();
+        VU0_V2.SmartV2Compiled?[] rebuilt = new VU0_V2.SmartV2Compiled?[saved.Length];
         try
         {
             for (int i = 0; i < saved.Length; i++)
             {
                 SavedV2Program s = saved[i];
+                if (!s.Published)
+                    continue;
+                if (VU0_V2.SmartV2Arena.Free < VU0_V2.SmartV2CompileReserve)
+                    throw new InvalidDataException("VU0 smartV2 published programs exceed the code range.");
                 Array.Copy(s.Image, code, code.Length);
                 VU0_V2.SmartV2Compiled compiled = VU0_V2.CompileSmartV2Program(s.Root, s.Regions, s.Stops);
                 if (compiled == null || !StateMatchesCompiled(compiled.InProgram, compiled.EntryOffset, s.Pairs, s.Entries))
                     throw new InvalidDataException("VU0 smartV2 recompile differed from saved program.");
-                var p = new SmartV2Vu0Program
-                {
-                    Id = i, Full = s.Full, Pairs = s.Pairs, Words = s.Words,
-                    Entries = s.Entries, Compiled = compiled, RootPair = s.Root,
-                    CompileRegions = s.Regions, CompileStops = s.Stops, CompileImage = s.Image
-                };
-                smartV2Vu0Programs.Add(p);
-                foreach (int entry in p.Entries)
-                    (smartV2Vu0ByEntry[entry] ??= new List<SmartV2Vu0Program>(2)).Add(p);
-                if (p.Full)
-                    foreach (int pair in p.Pairs)
-                        (smartV2Vu0Coverers[pair] ??= new List<SmartV2Vu0Program>(2)).Add(p);
+                rebuilt[i] = compiled;
             }
         }
         finally { Array.Copy(live, code, code.Length); }
 
+        // The rebuilt programs keep their saved order; ids are their places in the catalog.
+        int[] newId = new int[saved.Length];
         for (int i = 0; i < saved.Length; i++)
-            if (saved[i].Published) SmartV2Vu0Publish(smartV2Vu0Programs[i]);
+        {
+            newId[i] = -1;
+            VU0_V2.SmartV2Compiled? compiled = rebuilt[i];
+            if (compiled == null)
+                continue;
+            SavedV2Program s = saved[i];
+            newId[i] = smartV2Vu0Programs.Count;
+            var p = new SmartV2Vu0Program
+            {
+                Id = newId[i], Full = s.Full, Pairs = s.Pairs, Words = s.Words,
+                Entries = s.Entries, Compiled = compiled, RootPair = s.Root,
+                CompileRegions = s.Regions, CompileStops = s.Stops, CompileImage = s.Image
+            };
+            smartV2Vu0Programs.Add(p);
+            foreach (int entry in p.Entries)
+                (smartV2Vu0ByEntry[entry] ??= new List<SmartV2Vu0Program>(2)).Add(p);
+            if (p.Full)
+                foreach (int pair in p.Pairs)
+                    (smartV2Vu0Coverers[pair] ??= new List<SmartV2Vu0Program>(2)).Add(p);
+        }
+
+        for (int i = 0; i < saved.Length; i++)
+            if (saved[i].Published) SmartV2Vu0Publish(smartV2Vu0Programs[newId[i]]);
         VU0.SmartV2_IndexEntry* rows = nativeVu0.SmartV2_Table;
         for (int i = 0; i < owners.Length; i++)
         {
@@ -313,6 +401,8 @@ internal sealed unsafe partial class VifMicroProgramCache
                 rows[i].Owner = -1;
                 continue;
             }
+            owner = newId[owner];
+            if (owner < 0) throw new InvalidDataException("Invalid VU0 smartV2 saved entry ownership.");
             SmartV2Vu0Program p = smartV2Vu0Programs[owner];
             int displacement = p.Compiled.EntryOffset[i];
             if (!p.Published || displacement < 0) throw new InvalidDataException("Invalid VU0 smartV2 saved entry ownership.");

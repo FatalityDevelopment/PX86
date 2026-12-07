@@ -434,7 +434,14 @@ namespace PX86.PS2Emulator.HWController
             // ---- the envelope, in full -----------------------------------------------
             EmitUpdateAdsr(x);
 
-            // Read adjacent source samples, including the tail preceding this block.
+            // ---- the envelope sample -------------------------------------------------
+            x.Xor32RegReg(R9, R9);
+            x.Cmp32Imm(R11, 0);
+            int notVoiced = x.JzRel32Placeholder();
+            // Read adjacent source samples, including the tail preceding this block. Only a
+            // voiced sample reads them (the Gaussian below), and every sample gathers them
+            // afresh from the decoded block -- here and in the managed Voice.Sample -- so a
+            // voice with its envelope off has nothing to gather.
             x.MovReg64Reg64(RAX, RCX);
             x.MovReg32Reg32(R8, R10);
             x.Shl64Imm(R8, 1);
@@ -458,11 +465,6 @@ namespace PX86.PS2Emulator.HWController
                 x.MovMem32(RCX, VoiceOffset.SampleHistory + tap * 4, R8);
             }
             x.MovMem32(RCX, VoiceOffset.PreviousSampleIndex, R10);
-
-            // ---- the envelope sample -------------------------------------------------
-            x.Xor32RegReg(R9, R9);
-            x.Cmp32Imm(R11, 0);
-            int notVoiced = x.JzRel32Placeholder();
 
             // gaussIndex = (counter >> 4) & 0xFF
             x.Mov32(R11, RCX, VoiceOffset.Counter);

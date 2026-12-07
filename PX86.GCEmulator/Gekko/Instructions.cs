@@ -1080,7 +1080,7 @@ namespace PX86.GCEmulator.Gekko
                 TLB.MapEntry memory;
                 uint offset;
                 if (cached.mem32 != null &&
-                    (cpu.tlb.dataMapTag == 0 || (cached.flags & ~4u) == cpu.tlb.dataMapTag))
+                    (cpu.tlb.dataMapTag == 0 ? (cached.flags & TLB.FLAG_SLOW) == 0 : (cached.flags & ~4u) == cpu.tlb.dataMapTag))
                 {
                     memory = cached;
                     offset = address - cached.vBase;
@@ -1303,7 +1303,7 @@ namespace PX86.GCEmulator.Gekko
                 TLB.MapEntry memory;
                 uint offset;
                 if (cached.mem32 != null &&
-                    (cpu.tlb.dataMapTag == 0 ? (cached.flags & 4) == 0 :
+                    (cpu.tlb.dataMapTag == 0 ? (cached.flags & (4 | TLB.FLAG_SLOW)) == 0 :
                         (cached.flags & ~4u) == cpu.tlb.dataMapTag))
                 {
                     memory = cached;
@@ -1545,6 +1545,10 @@ namespace PX86.GCEmulator.Gekko
                 case 285: // TBU write alias.
                     cpu.runState->TimeBase = (cpu.runState->TimeBase & 0xFFFFFFFF) | ((ulong)value << 32);
                     break;
+                case 921: // WPAR: resets the write-gather pipe (partial burst discarded).
+                    cpu.SPr[921] = value & ~1u;
+                    HWController.CP.GatherCount = 0;
+                    break;
                 case 923: // DMAL trigger: locked-cache/external-memory transfer.
                     cpu.SPr[923] = value;
                     return cpu.ExecuteLockedCacheDMA();
@@ -1642,7 +1646,8 @@ namespace PX86.GCEmulator.Gekko
             }
             uint page = cpu.GPr[op.Rb].u32 >> 12;
             cpu.tlb.InvalidateTranslationPage(page);
-            if (((cpu.runState->BaseAddress + (cpu.runState->GlobalIndex << 2)) >> 12) == page)
+            if ((((cpu.runState->BaseAddress + (cpu.runState->GlobalIndex << 2)) >> 12) & (Memory.TLB.TlbSets - 1)) ==
+                (page & (Memory.TLB.TlbSets - 1)))
                 cpu.runState->MappingValid = false;
             return 0;
         }

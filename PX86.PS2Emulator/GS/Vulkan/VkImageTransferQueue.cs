@@ -98,6 +98,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // return a transfer queue. Only a wait that actually blocks is timed.
         internal static long RentWaitTicks;
         internal static int AvailableCount => available.CurrentCount;
+        internal const int PoolCapacity = PoolSize;
 
         // The worker that returns queues; woken before a rent blocks (it may be parked
         // with fewer jobs queued than wake it on their own).

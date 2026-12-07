@@ -72,9 +72,9 @@ namespace PX86.GCEmulator.GX
         {
             lock (renderSync)
             {
+                // Recorded draws carry their format in their pipeline and
+                // shader state; only later reads interpret the EFB with it.
                 if (gpuEfbFormat == format) return 0;
-                int result = FlushDraws(false);
-                if (result < 0) return result;
                 gpuEfbFormat = format;
                 copyResultValid = false;
                 EfbReadRequired = true;
@@ -173,7 +173,7 @@ namespace PX86.GCEmulator.GX
             lock (renderSync)
             {
                 // Partially submitted work still needs the batch's fenced final part.
-                if (!drawCommandsOpen && kickCount[drawBatch] == 0 && (!readback || !gpuEfbDirty)) return 0;
+                if (!drawCommandsOpen && !decodeOpen && kickCount[drawBatch] == 0 && (!readback || !gpuEfbDirty)) return 0;
                 if (!drawCommandsOpen)
                 {
                     VkResult begin = api.vkBeginCommandBuffer(drawCommand, VkCommandBufferUsageFlags.OneTimeSubmit);

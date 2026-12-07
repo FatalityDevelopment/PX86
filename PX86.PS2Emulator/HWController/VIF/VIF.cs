@@ -252,6 +252,8 @@ namespace PX86.PS2Emulator.HWController
             {
                 VIFx86.Initialize(instance, instance.vif0.runState, instance.vif1.runState,
                     vu0 != null ? vu0.runState : null, vu1 != null ? vu1.runState : null);
+                // The EE's SPR DMA kick, natively (every device it writes exists by now).
+                SprKickX86.Install(Dmac.instance, HWController.instance?.ee);
 
                 // CDI publication remains owned by completed MPG/range uploads.
                 // Do not manufacture native ownership for untouched micro-memory here:
@@ -290,6 +292,37 @@ namespace PX86.PS2Emulator.HWController
             if (linkedVu1?.CodeMem != null && wordIndex < linkedVu1.CodeMem.Length)
                 WriteVu1CodeWord(linkedVu1, wordIndex, value);
 
+        }
+
+        // A run of MPG payload words, as WriteVuCodeWord one by one. VU1 outside smartVU
+        // and the CD cache (neither folds a hash nor withdraws a pair) is the store and the
+        // pair's decode invalidated, word by word in the same order; the rest go one at a
+        // time. Returns the index after the run.
+        private unsafe uint WriteVuCodeWords(int unit, uint index, uint* words, int count, uint wrap)
+        {
+            var vu = linkedVu1;
+            if (unit != 0 && vu?.CodeMem != null && !vu1CdMode && !vu1SmartVuMode)
+            {
+                uint[] code = vu.CodeMem;
+                var icache = vu.VU_ICache;
+                for (int i = 0; i < count; i++)
+                {
+                    if (index < (uint)code.Length)
+                    {
+                        uint w = index & 0xFFFu;
+                        code[w] = words[i];
+                        icache[(int)(w >> 1)].Valid = false;
+                    }
+                    index = (index + 1u) & wrap;
+                }
+                return index;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                WriteVuCodeWord(unit, index, words[i]);
+                index = (index + 1u) & wrap;
+            }
+            return index;
         }
 
         internal static void WriteVu0CodeWord(PX86.PS2Emulator.VU.VU0.VU0 vu, uint wordIndex, uint value)

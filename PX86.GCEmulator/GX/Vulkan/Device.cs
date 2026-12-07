@@ -116,11 +116,13 @@ namespace PX86.GCEmulator.GX
                 pNext = &features12, features = new VkPhysicalDeviceFeatures
                 {
                     logicOp = supported.logicOp,
-                    multiDrawIndirect = supported.multiDrawIndirect
+                    multiDrawIndirect = supported.multiDrawIndirect && supported.drawIndirectFirstInstance,
+                    drawIndirectFirstInstance = supported.multiDrawIndirect && supported.drawIndirectFirstInstance
                 }
             };
             logicOperations = supported.logicOp;
-            multiDrawIndirect = supported.multiDrawIndirect;
+            // Indirect draws carry each draw's state slot in firstInstance.
+            multiDrawIndirect = supported.multiDrawIndirect && supported.drawIndirectFirstInstance;
             var selectedLimits = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice).limits;
             indirectRunLimit = (int)Math.Max(1u, Math.Min((uint)IndirectCapacity, selectedLimits.maxDrawIndirectCount));
             using var extensions = new VkStringArray(new List<string> { "VK_KHR_swapchain" });

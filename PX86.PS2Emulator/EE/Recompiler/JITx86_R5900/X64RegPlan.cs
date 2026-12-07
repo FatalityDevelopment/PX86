@@ -83,6 +83,37 @@ namespace PX86.PS2Emulator.EE
         public uint Vu0ClampedVf;
         public bool Vu0ClampedAcc;
         public int Vu0ClampProducer;
+        // Compile-time: the smartV2 notes macros leave for VU0 (VF bits ORed into
+        // SmartVfMaybeRaw, ParkRow cleared) already made by the macros of an unbroken run
+        // ending at Vu0SmartNoteProducer with no VU0 gate or start in between: VU0 has not
+        // run since, so they still stand and a later macro of the run need not repeat them.
+        public uint Vu0SmartNotedVf;
+        public bool Vu0SmartParkCleared;
+        public int Vu0SmartNoteProducer = -1;
+        // Compile-time, chain blocks: XMM9 / XMM11 hold the clamped bits of the VF registers
+        // in Vu0ClampSlotVf (-1 none), copied there by a macro that clamped them for an
+        // operand. Valid through an unbroken run ending at Vu0ClampSlotProducer -- macros and
+        // VU0-neutral ops, no VU0 gate or start in between, each VF a macro writes dropped
+        // -- so a later operand read of the same VF is one register move. Vu0ClampSlotWant:
+        // the VF registers macros ahead read (set by the builder; only those take a slot).
+        public readonly int[] Vu0ClampSlotVf = { -1, -1 };
+        public int Vu0ClampSlotProducer = -1;
+        public uint Vu0ClampSlotWant;
+        // For each VF in Vu0ClampSlotWant: how many instructions ahead its next read is.
+        public readonly int[] Vu0VfNextRead = new int[32];
+        // Compile-time: XMM0 holds the clamped full result the macro at Vu0Xmm0Producer
+        // stored to Vu0Xmm0Reg (a VF, or 32 for ACC). Valid only for the macro right after
+        // it with no gate in between; TryEmit hands it to that macro as Vu0Xmm0In.
+        public int Vu0Xmm0Reg = -1;
+        public int Vu0Xmm0Producer = -1;
+        public int Vu0Xmm0In = -1;
+        // Compile-time, chain blocks: VU0 flag-cycle advances of earlier macros not yet
+        // added to Vu0Registers.FlagCycle. Only carried from a macro to the macro emitted
+        // right after it (Vu0FlagCycleMayDefer, set by the builder); every reader in a macro
+        // body adds it in register (LoadVu0FlagCycle), a gate gets it added first, and a
+        // macro's bus-error path adds it before the exception.
+        public int Vu0PendingFlagCycle;
+        public bool Vu0FlagCycleMayDefer;
         // Write-through guest GPR cache (JITx86.GprCache): the guest GPR each cache host
         // register holds (-1 none), the instruction that left the mapping, the next victim,
         // and the guests written through the cache by the instruction being emitted.
@@ -198,6 +229,10 @@ namespace PX86.PS2Emulator.EE
         public readonly int[] MemoryBaseUses = new int[32];
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        // Whether NoteMemoryBaseCompileAccess(reg) would report an earlier access (no change).
+        public bool MemoryBaseCompileSeen(int reg) =>
+            reg != 0 && (MemoryBaseReuseCompileSeenMask & (1u << (reg & 31))) != 0;
+
         public bool NoteMemoryBaseCompileAccess(int reg)
         {
             if (reg == 0)
@@ -309,6 +344,16 @@ namespace PX86.PS2Emulator.EE
             Vu0ClampedVf = 0;
             Vu0ClampedAcc = false;
             Vu0ClampProducer = -1;
+            Vu0SmartNoteProducer = -1;
+            Vu0ClampSlotVf[0] = -1;
+            Vu0ClampSlotVf[1] = -1;
+            Vu0ClampSlotProducer = -1;
+            Vu0ClampSlotWant = 0;
+            Vu0Xmm0Reg = -1;
+            Vu0Xmm0Producer = -1;
+            Vu0Xmm0In = -1;
+            Vu0PendingFlagCycle = 0;
+            Vu0FlagCycleMayDefer = false;
             GprCacheGuest[0] = -1;
             GprCacheGuest[1] = -1;
             GprCacheProducer = -1;

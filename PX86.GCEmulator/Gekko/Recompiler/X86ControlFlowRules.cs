@@ -12,7 +12,7 @@ namespace PX86.GCEmulator.Gekko
             Assembly.OpIndexes.ASM_RFI;
 
         public static bool IsTerminal(int index) => IsBranch(index) || index is
-            Assembly.OpIndexes.ASM_SC or Assembly.OpIndexes.ASM_MTMSR or
+            Assembly.OpIndexes.ASM_SC or
             Assembly.OpIndexes.ASM_MFSR or
             Assembly.OpIndexes.ASM_MFSRIN or Assembly.OpIndexes.ASM_ECIWX or
             Assembly.OpIndexes.ASM_ECOWX or Assembly.OpIndexes.ASM_DCBI or
@@ -37,7 +37,8 @@ namespace PX86.GCEmulator.Gekko
         public static bool IsTerminalForCFG(in Assembly.ICacheEntry op, uint pc)
         {
             if (op.Index is Assembly.OpIndexes.ASM_BC or Assembly.OpIndexes.ASM_ISYNC or
-                Assembly.OpIndexes.ASM_TW or Assembly.OpIndexes.ASM_TWI) return false;
+                Assembly.OpIndexes.ASM_TW or Assembly.OpIndexes.ASM_TWI or
+                Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_DCBZ) return false;
             if (op.Index == Assembly.OpIndexes.ASM_MTSPR && IsNativeSprWrite(op.SPR)) return false;
             if (op.Index == Assembly.OpIndexes.ASM_B &&
                 DirectTarget(pc, in op) == unchecked(pc + 4)) return false;

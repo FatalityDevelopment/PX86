@@ -77,6 +77,8 @@ namespace PX86.PS2Emulator.HWController
         public void Reset()
         {
             *LastEECount = hw.ee.CPr[9];
+            deferredCycles = 0;
+            deferLimit = 0;
             activeMask = 0;
             hBlanking = false;
             vBlanking = false;
@@ -90,10 +92,71 @@ namespace PX86.PS2Emulator.HWController
             uint now = hw.ee.CPr[9];
             uint cycles = now - *LastEECount;
             *LastEECount = now;
+            uint total = deferredCycles + cycles;
+            deferredCycles = 0;
+            deferLimit = 0;
+            uint mask = activeMask;
+            if (total == 0 || mask == 0)
+                return;
+            AdvanceActive(mask, total);
+        }
+
+        // The emulation loop's once-a-slice advance: IOPTimers.AdvanceSlice's scheme. A
+        // slice that, with the cycles already held back, brings no counting timer to its
+        // compare value or past 0xFFFF is held back; N slices counted at once equal one at
+        // a time when none holds an event (the prescaler carries its remainder, the count
+        // only adds). Held only while every counting timer is ungated, and applied before
+        // a register access (Advance), a blanking edge or a save (Settle).
+        public void AdvanceSlice()
+        {
+            uint now = hw.ee.CPr[9];
+            uint cycles = now - *LastEECount;
+            *LastEECount = now;
             uint mask = activeMask;
             if (cycles == 0 || mask == 0)
                 return;
+            uint total = deferredCycles + cycles;
+            if (total < deferLimit)
+            {
+                deferredCycles = total;
+                return;
+            }
+            deferredCycles = 0;
+            AdvanceActive(mask, total);
+            deferLimit = DeferLimit(activeMask);
+        }
 
+        // The cycles held back, applied: what the slices that held them would have ticked.
+        internal void Settle()
+        {
+            uint total = deferredCycles;
+            deferredCycles = 0;
+            deferLimit = 0;
+            uint mask = activeMask;
+            if (total == 0 || mask == 0)
+                return;
+            AdvanceActive(mask, total);
+        }
+
+        private uint deferredCycles;
+        private uint deferLimit;
+
+        private uint DeferLimit(uint mask)
+        {
+            ulong limit = uint.MaxValue;
+            for (int i = 0; i < timers.Length; i++)
+            {
+                if ((mask & (1u << i)) == 0)
+                    continue;
+                ulong cycles = timers[i].CyclesToEvent();
+                if (cycles < limit)
+                    limit = cycles;
+            }
+            return (uint)limit;
+        }
+
+        private void AdvanceActive(uint mask, uint cycles)
+        {
             if ((mask & 0x1u) != 0) timers[0].Advance(cycles);
             if ((mask & 0x2u) != 0) timers[1].Advance(cycles);
             if ((mask & 0x4u) != 0) timers[2].Advance(cycles);
@@ -167,6 +230,21 @@ namespace PX86.PS2Emulator.HWController
             if (t == null)
                 return RAM.HW_REGS[offset >> 2];
 
+            // While the time owed still holds no event (AdvanceSlice's limit), nothing an
+            // advance would do now can be seen but COUNT: it is read as the advance would
+            // leave it and the time stays owed.
+            uint now = hw.ee.CPr[9];
+            uint cycles = now - *LastEECount;
+            uint total = deferredCycles + cycles;
+            if (total < deferLimit)
+            {
+                *LastEECount = now;
+                deferredCycles = total;
+                if (reg == COUNT)
+                    return t.PeekCount((activeMask & (1u << t.Id)) != 0 ? total : 0u);
+                return t.Read32(reg);
+            }
+
             // The EE published COUNT before this access: count the time since the last
             // advance first, so COUNT and the EQUF/OVFF flags read as of now.
             Advance();
@@ -209,6 +287,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void HBlankStart()
         {
+            Settle();
             uint mask = activeMask;
             if ((mask & 0x1u) != 0) timers[0].AdvanceHBlank();
             if ((mask & 0x2u) != 0) timers[1].AdvanceHBlank();
@@ -222,6 +301,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void HBlankEnd()
         {
+            Settle();
             hBlanking = false;
             for (int i = 0; i < timers.Length; i++)
                 timers[i].EndGate(false);
@@ -229,6 +309,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void VBlankStart()
         {
+            Settle();
             vBlanking = true;
             for (int i = 0; i < timers.Length; i++)
                 timers[i].StartGate(true);
@@ -236,6 +317,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void VBlankEnd()
         {
+            Settle();
             vBlanking = false;
             for (int i = 0; i < timers.Length; i++)
                 timers[i].EndGate(true);
@@ -403,6 +485,36 @@ namespace PX86.PS2Emulator.HWController
             public void Tick()
             {
                 Advance(1);
+            }
+
+            // EE cycles this timer can count without reaching its compare value or passing
+            // 0xFFFF (Advance's tests); 0 when gated (a blanking edge decides whether it
+            // counts), unbounded when it does not count EE cycles.
+            internal int Id => id;
+
+            // COUNT after cycles more that reach no event (Advance's arithmetic, no wrap).
+            public uint PeekCount(uint cycles)
+            {
+                uint value = count & COUNT_MASK;
+                if (cycles == 0 || (mode & MODE_CUE) == 0 || ClockSource() == 3)
+                    return value;
+                ulong ticks = ((ulong)prescaleCounter + cycles) >> GetClockDividerShift();
+                return (uint)(value + ticks) & COUNT_MASK;
+            }
+
+            public ulong CyclesToEvent()
+            {
+                if ((mode & MODE_GATE) != 0)
+                    return 0;
+                if ((mode & MODE_CUE) == 0 || ClockSource() == 3)
+                    return uint.MaxValue;
+                uint oldCount = count & COUNT_MASK;
+                uint target = comp & COMP_MASK;
+                ulong ticks = 0x10000u - oldCount;                       // to the overflow
+                ulong toTarget = oldCount < target ? target - oldCount : 0x10000u - oldCount + target;
+                if (toTarget < ticks)
+                    ticks = toTarget;
+                return (ticks << GetClockDividerShift()) - prescaleCounter;
             }
 
             public void AdvanceHBlank()

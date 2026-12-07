@@ -597,10 +597,12 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Mov32(RDX, Reg.State, St.XgkickQwordAddress);
                 x.MovMem32(Reg.State, St.XgkickMergeStart, RDX);
                 x.PatchRel32(haveStart, x.Position);
+                x.Mov32(RDX, Reg.State, St.XgkickMergeQwords);
+                x.MovMem32(Reg.State, St.XgkickMergeLast, RDX);
                 x.Add32MemReg(Reg.State, St.XgkickMergeQwords, RAX);
                 x.MovMem32(Reg.State, St.XgkickTransferable, RAX);
                 EmitAdvanceXgkickCursor(x);
-                x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
+                EmitDeferNextPackets(x, loopTop);
                 // Not deferrable with packets deferred: they go first, then this one is taken
                 // afresh -- its admission asked again (or, after a rewind, from the loop's top).
                 foreach (int j in notDeferrable) x.PatchRel32(j, x.Position);
@@ -817,6 +819,79 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.AddRspImm32(40);
                 x.Ret();
             }
+        }
+
+        // ---- the packets after a deferred one ----
+        // What the loop does with each of them while it goes on deferring: the GIF's
+        // admission is the one it just read (nothing published since, so the call returns the
+        // same whole window), the tag at the cursor is loaded, the whole packet fits the
+        // credit, the data memory before the wrap and is not the transfer's last (EOP), and it
+        // is PACKED with every descriptor batchable -- then it joins the batch exactly as the
+        // loop's deferral leaves it. Anything else (the stream bound, an EOP, oversized or
+        // refused tag, a rewind's skip, too little credit) goes back to the loop's top with
+        // nothing touched, where the loop does with it what it always did.
+        private static void EmitDeferNextPackets(X64Emitter x, int loopTop)
+        {
+            var general = new System.Collections.Generic.List<int>();
+            int next = x.Position;
+            x.CmpMem32Imm8(Reg.State, St.XgkickMergeSkip, 0); general.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm32(Reg.State, St.XgkickStreamed, 0xFFFF); general.Add(x.JgRel32Placeholder());
+            x.Mov32(R11, Reg.State, St.XgkickQwordAddress);
+            x.MovReg32Reg32(RDX, R11);
+            x.Shl64Imm(RDX, 4);
+            x.Add64RegReg(RDX, Reg.Data);
+            x.Mov64(R8, RDX, 0);                                // the tag's low half
+            x.Test32Imm(R8, 0x8000); general.Add(x.JnzRel32Placeholder());   // EOP: the join
+            x.MovReg64Reg64(RCX, R8);
+            x.Shr64Imm(RCX, 58);
+            x.Test32Imm(RCX, 3); general.Add(x.JnzRel32Placeholder());       // not PACKED
+            x.MovReg64Reg64(R9, R8);
+            x.Shr64Imm(R9, 60);                                 // NREG, 0 = 16
+            int nregGiven = x.JnzRel32Placeholder();
+            x.MovReg32Imm32(R9, 16);
+            x.PatchRel32(nregGiven, x.Position);
+            x.MovReg32Reg32(RAX, R8);
+            x.And32Imm(RAX, 0x7FFF);
+            x.Imul32RegReg(RAX, R9);
+            x.Add32Imm(RAX, 1);                                 // the packet: tag and payload
+            x.MovReg32Imm32(RCX, 1024);
+            x.Sub32RegReg(RCX, R11);
+            x.Cmp32RegReg(RAX, RCX); general.Add(x.JgeRel32Placeholder());   // reaches the wrap (or oversized)
+            x.Mov32(RCX, Reg.State, St.XgkickCycleCredit);
+            x.Sar32Imm(RCX, CreditShift);
+            x.Cmp32RegReg(RAX, RCX); general.Add(x.JgRel32Placeholder());    // more than the credit pays
+            x.Mov64(RDX, RDX, 8);                               // the register list
+            x.Cmp32Imm(R9, 1);
+            int several = x.JnzRel32Placeholder();
+            x.MovReg32Reg32(RCX, RDX);
+            x.And32Imm(RCX, 0xF);
+            x.Cmp32Imm(RCX, 0xF); general.Add(x.JeRel32Placeholder());
+            x.PatchRel32(several, x.Position);
+            x.MovReg64Imm64(R8, (long)MergeBatchable);
+            int descTop = x.Position;
+            x.MovReg32Reg32(RCX, RDX);
+            x.And32Imm(RCX, 0xF);
+            x.Movzx32FromMem8BaseIndexDisp(RCX, R8, RCX, 0);
+            x.Test32Imm(RCX, 1); general.Add(x.JzRel32Placeholder());
+            x.Shr64Imm(RDX, 4);
+            x.Sub32Imm(R9, 1);
+            x.PatchRel32(x.JnzRel32Placeholder(), descTop);
+            // Deferred: the tag's load (remaining = the packet, EOP 0, as it was), the admission
+            // window, then the deferral and the cursor over the whole packet.
+            x.Mov32(RDX, Reg.State, St.XgkickMergeQwords);
+            x.MovMem32(Reg.State, St.XgkickMergeLast, RDX);
+            x.Add32RegReg(RDX, RAX);
+            x.MovMem32(Reg.State, St.XgkickMergeQwords, RDX);
+            x.MovMem32(Reg.State, St.XgkickTransferable, RAX);
+            x.Add32RegReg(R11, RAX);
+            x.And32Imm(R11, 0x3FF);
+            x.MovMem32(Reg.State, St.XgkickQwordAddress, R11);
+            x.Add32MemReg(Reg.State, St.XgkickStreamed, RAX);
+            x.Shl32Imm(RAX, CreditShift);
+            x.Neg32(RAX);
+            x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+            x.PatchRel32(x.JmpRel32Placeholder(), next);
+            foreach (int j in general) x.PatchRel32(j, loopTop);
         }
 
         // qwordAddress += transferable (wrapping the 1024-qword data memory),

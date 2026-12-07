@@ -12,6 +12,9 @@ namespace PX86.GCEmulator.GX
         {
             lock (renderSync)
             {
+                // Rows still awaiting a deferred copy land in pendingWords first.
+                int resolved = ResolvePendingCopy();
+                if (resolved < 0) throw new InvalidOperationException("GX copy resolution failed: " + ErrorContext);
                 byte[] data = new byte[SavedStateSize];
                 BinaryPrimitives.WriteInt32LittleEndian(data, pendingWidth);
                 BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(4), pendingHeight);

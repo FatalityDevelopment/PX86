@@ -57,6 +57,11 @@ namespace PX86.PS2Emulator.GS
             Register128,     // A reg, C lo, D hi
             FlushImageRows,
             FlushPending,
+            PackedTags,      // A qwords: whole PATH1 packets as VU1 kicked them, each a PACKED
+                             // GIFtag (FLG 0, every descriptor one WritePackedRegisterQwords
+                             // batches) and its payload
+            Present,         // a vblank's present (PS2Vulkan.QueuedPresent)
+            ClearFrameDirty, // the vblank's frame-dirtiness reset, where no present goes with it
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -90,6 +95,7 @@ namespace PX86.PS2Emulator.GS
             frontQueueIndex[0] = 0;
             frontQueueIndex[1] = 0;
             frontQueueIndex[8] = 0;
+            lastPresentTail = 0;
             *FrontPendingTag = 0;
             vkRenderer.FrontRunOne = FrontRunOne;
             vkRenderer.FrontPending = FrontPending;
@@ -121,6 +127,32 @@ namespace PX86.PS2Emulator.GS
             vkRenderer.WakeGpuWorker();
             int spins = 0;
             while (Volatile.Read(ref frontQueueIndex[8]) != tail)
+            {
+                if (++spins < 64)
+                    Thread.SpinWait(20);
+                else
+                {
+                    vkRenderer.WakeGpuWorker();
+                    Thread.Yield();
+                }
+            }
+        }
+
+        // The queue position past the last queued present.
+        private long lastPresentTail;
+
+        // The emulation thread, having queued a present: the worker is let run one frame behind,
+        // no more -- it must have finished the previous frame's present before the next frame
+        // is produced. Host pacing only: nothing the EE sees waits on it.
+        private void WaitForPreviousPresent()
+        {
+            long previous = lastPresentTail;
+            lastPresentTail = frontQueueIndex[0];
+            if (Volatile.Read(ref frontQueueIndex[8]) >= previous)
+                return;
+            vkRenderer.WakeGpuWorker();
+            int spins = 0;
+            while (Volatile.Read(ref frontQueueIndex[8]) < previous)
             {
                 if (++spins < 64)
                     Thread.SpinWait(20);
@@ -192,6 +224,35 @@ namespace PX86.PS2Emulator.GS
                 WriteGifRegister(GIF_PRIM, (t >> 8) & 0x7FF);
         }
 
+        // The worker: a PackedTags record, packet by packet -- what the emitted publish queues
+        // for each of them (GIFx86Path1's tag subroutine and run): a tag with a payload is
+        // BeginGifTag, PRE PRIM, then its whole payload as one PACKED run from its first
+        // register; a tag without one does nothing on the GS side.
+        private void RunPackedTags(ulong* words, int qwords)
+        {
+            byte* regs = stackalloc byte[16];
+            int at = 0;
+            while (at < qwords)
+            {
+                ulong lo = words[at * 2], hi = words[at * 2 + 1];
+                at++;
+                int nloop = (int)(lo & 0x7FFF);
+                if (nloop == 0)
+                    continue;
+                int nreg = (int)(lo >> 60);
+                if (nreg == 0)
+                    nreg = 16;
+                BeginGifTag();
+                if (((lo >> 46) & 1) != 0)
+                    WriteGifRegister(GIF_PRIM, (lo >> 47) & 0x7FF);
+                for (int i = 0; i < 16; i++)
+                    regs[i] = (byte)((hi >> (i * 4)) & 0xF);
+                int payload = nloop * nreg;
+                WritePackedRegisterQwords(words + at * 2, 0, payload, regs, nreg, 0);
+                at += payload;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void FrontCommit()
         {
@@ -199,12 +260,20 @@ namespace PX86.PS2Emulator.GS
             vkRenderer.WakeGpuWorker();
         }
 
-        // The worker: run the oldest record. False when none waits.
+        // The worker: run the oldest record. False when none waits. The empty test on its own:
+        // the worker loop asks on every pass, and the record body's frame (its zeroed locals)
+        // is set up only when there is a record to run.
         private bool FrontRunOne()
         {
             long head = frontQueueIndex[8];
             if (head == Volatile.Read(ref frontQueueIndex[0]))
                 return false;
+            return FrontRunRecord(head);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private bool FrontRunRecord(long head)
+        {
             FrontRecordHeader* h = (FrontRecordHeader*)(frontQueue + (head & (FrontQueueBytes - 1)));
             byte* p = (byte*)(h + 1);
             InFrontRecord = true;
@@ -248,6 +317,18 @@ namespace PX86.PS2Emulator.GS
                     case FrontRecord.FlushPending:
                         VkFlushPendingPrims();
                         break;
+                    case FrontRecord.Present:
+                        RunQueuedPresent((QueuedPresent*)p);
+                        break;
+                    case FrontRecord.ClearFrameDirty:
+                        frameDirty = false;
+                        displaySelectionDirty = false;
+                        break;
+                    case FrontRecord.PackedTags:
+                        if (h->D != 0)
+                            ApplyCarriedTag(h->D);
+                        RunPackedTags((ulong*)p, h->A);
+                        break;
                 }
             }
             finally
@@ -263,16 +344,16 @@ namespace PX86.PS2Emulator.GS
         // stream; TRXDIR starts a transfer the EE may read back. A write of one of these runs
         // inline after the queue drains.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool FrontRegisterIsGuestVisible(uint reg)
+        private static bool FrontRegisterIsGuestVisible(uint reg, ulong value)
         {
             reg &= 0x7F;
-            return reg == 0x60 || reg == 0x61 || reg == 0x62 || reg == 0x53;
+            return reg == 0x60 || reg == 0x61 || reg == 0x62 || (reg == 0x53 && !((value & 3) == 0 || (value & 3) == 2));
         }
 
         private static bool FrontAdPairsGuestVisible(ulong* words, int qwords)
         {
             for (int i = 0; i < qwords; i++)
-                if (FrontRegisterIsGuestVisible((uint)words[i * 2 + 1]))
+                if (FrontRegisterIsGuestVisible((uint)words[i * 2 + 1], words[i * 2]))
                     return true;
             return false;
         }

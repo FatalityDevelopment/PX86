@@ -10,12 +10,13 @@ using Vu1 = PX86.PS2Emulator.VU.VU1.VU1;
 namespace PX86.PS2Emulator.HWController
 {
     // ======================================================================================
-    //  The VU-synchronised VIF1 commands in the emitted parser: MSCAL, MSCALF, MSCNT and
-    //  FLUSHA, as ProcessWord -> ProcessCommand (Commands.cs) and Micro.cs run them for a
+    //  The VU-synchronised VIF1 commands in the emitted parser: MSCAL, MSCALF, MSCNT, FLUSH
+    //  and FLUSHA, as ProcessWord -> ProcessCommand (Commands.cs) and Micro.cs run them for a
     //  word without the I bit.
     //
-    //  The command waits (latched as waitingExecCommand) while VU1 is busy, or for FLUSHA /
-    //  MSCALF while the GIF paths they test are busy. Otherwise MSCAL/MSCALF/MSCNT do the
+    //  The command waits (latched as waitingExecCommand) while VU1 is busy, or for FLUSH /
+    //  FLUSHA / MSCALF while the GIF paths they test are busy. FLUSH's test (IsPath1Or2Busy)
+    //  first brings a running VU1 up to the EE, so FLUSH is taken here only with VU1 stopped. Otherwise MSCAL/MSCALF/MSCNT do the
     //  launch bookkeeping (PrepareMicroStart: ITOP, TOP, TOPS and the double-buffer flag),
     //  queue the start and take it straight off the queue (ExecuteQueuedVu), and start or
     //  continue VU1 (StartMicro / ResumeMicro with PrepareVu1Program's smartV2 path) --
@@ -86,9 +87,19 @@ namespace PX86.PS2Emulator.HWController
             x.CmpMem32Imm8(R8, 12, 0); exits.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueuedVuCount)), 0); exits.Add(x.JnzRel32Placeholder());
 
-            // gifSyncWait: FLUSHA IsAnyPathBusy, MSCALF IsPath1Or2BusySynchronous.
+            // gifSyncWait: FLUSHA IsAnyPathBusy, MSCALF IsPath1Or2BusySynchronous, FLUSH
+            // IsPath1Or2Busy -- with VU1 stopped its SyncVu1ToEe does nothing and the test is
+            // MSCALF's.
             x.Xor32RegReg(R10, R10);
             x.MovReg64Imm64(R9, (long)VuSyncContext.Gif);
+            x.Cmp32Imm(RCX, 0x11);
+            int notFlush = x.JnzRel32Placeholder();
+            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
+            x.CmpMem32Imm8(RDX, Vr(nameof(Vu1.RuntimeState.Running)), 0);
+            exits.Add(x.JnzRel32Placeholder());
+            EmitGifBusy(x, anyPath: false);
+            int flushGifDone = x.JmpRel32Placeholder();
+            x.PatchRel32(notFlush, x.Position);
             x.Cmp32Imm(RCX, 0x13);
             int notFlusha = x.JnzRel32Placeholder();
             EmitGifBusy(x, anyPath: true);
@@ -99,6 +110,7 @@ namespace PX86.PS2Emulator.HWController
             EmitGifBusy(x, anyPath: false);
             x.PatchRel32(notMscalf, x.Position);
             x.PatchRel32(gifDone, x.Position);
+            x.PatchRel32(flushGifDone, x.Position);
 
             // vuBlocked: VU1's busy bit, or Running.
             x.Xor32RegReg(R11, R11);
@@ -118,12 +130,14 @@ namespace PX86.PS2Emulator.HWController
             x.Or32RegReg(RAX, R11);
             int toLatch = x.JnzRel32Placeholder();
 
-            // ---- taken: the launch's preconditions (FLUSHA has none) ----
+            // ---- taken: the launch's preconditions (FLUSH / FLUSHA have none) ----
             x.Mov32(RCX, RBP, SpillCommand);
             x.Shr32Imm(RCX, 24);
             x.And32Imm(RCX, 0x7F);
             x.Cmp32Imm(RCX, 0x13);
             int flushaTaken = x.JzRel32Placeholder();
+            x.Cmp32Imm(RCX, 0x11);
+            int flushTaken = x.JzRel32Placeholder();
             // No EE micro upload to complete (CompleteEeMicroUpload).
             x.CmpMem32Imm8(R8, 16, 0); exits.Add(x.JgeRel32Placeholder());
             // smartV2 has an entry at the launch pair (SmartV2EnsureEntry's first test).
@@ -170,6 +184,7 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(noCatchUp2, x.Position);
             x.PatchRel32(noCatchUp3, x.Position);
             x.PatchRel32(flushaTaken, x.Position);
+            x.PatchRel32(flushTaken, x.Position);
 
             // ---- ProcessWord / ProcessCommand ----
             // ProcessWord's slot -- not for a held command retried (ProcessCommand alone).
@@ -194,6 +209,8 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsDecode);
             x.Cmp32Imm(RCX, 0x13);
             int toTail = x.JzRel32Placeholder();                         // FLUSHA: ExecuteQueuedVu, queue empty
+            x.Cmp32Imm(RCX, 0x11);
+            int flushToTail = x.JzRel32Placeholder();                    // FLUSH: the same
 
             // ---- PrepareMicroStart ----
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.VuExecuting)), 1);
@@ -323,6 +340,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ---- ProcessCommand's tail: VPS idle; the parser returns past the command ----
             x.PatchRel32(toTail, x.Position);
+            x.PatchRel32(flushToTail, x.Position);
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsIdle);
             x.Add32Imm(RDI, 1);
             exits.Add(x.JmpRel32Placeholder());

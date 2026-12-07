@@ -93,6 +93,9 @@ namespace PX86.GCEmulator.DSP
         {
             if (baseReg == 12 && WrapKnown && disp < 24 && 16 < disp + width) WrapKnown = false;
             if (baseReg != 12 || cachedAccumulators == 0) return;
+            // PRODL..PRODM2 (registers 20..23): the product is no longer the
+            // block's own normalized store.
+            if (disp < 48 && 40 < disp + width) cachedAccumulators &= ~ProductNormalized;
             for (int ac = 0; ac < 2; ac++)
             {
                 int high = (16 + ac) * 2, low = (28 + ac) * 2, middle = (30 + ac) * 2;
@@ -110,6 +113,8 @@ namespace PX86.GCEmulator.DSP
         // add/sub/inc/dec word [R12 + register*2]
         private void StepRegister16(int register, int kind, int stepRegister)
         {
+            SRAccess(12, register * 2, 2, 0xFFFF, false);
+            NoteWrite(12, register * 2, 2);
             if (kind is 0 or 1)
             {
                 Byte(0x66); Rex(false, 0, 0, 12);
@@ -128,15 +133,16 @@ namespace PX86.GCEmulator.DSP
             Rex(true, dst, 0, src);
             Byte(0x63); Modrm(3, dst, src);
         }
-        public void Load32(int dst, int baseReg, int disp) => RegMemory(0x8B, dst, baseReg, disp);
-        public void Load64(int dst, int baseReg, int disp) => RegMemory(0x8B, dst, baseReg, disp, true);
-        public void Store32(int baseReg, int disp, int src) { NoteWrite(baseReg, disp, 4); MemoryReg(0x89, baseReg, disp, src); }
-        public void Store64(int baseReg, int disp, int src) { NoteWrite(baseReg, disp, 8); MemoryReg(0x89, baseReg, disp, src, true); }
+        public void Load32(int dst, int baseReg, int disp) { SRAccess(baseReg, disp, 4, 0xFFFF, false); RegMemory(0x8B, dst, baseReg, disp); }
+        public void Load64(int dst, int baseReg, int disp) { SRAccess(baseReg, disp, 8, 0xFFFF, false); RegMemory(0x8B, dst, baseReg, disp, true); }
+        public void Store32(int baseReg, int disp, int src) { SRAccess(baseReg, disp, 4, 0xFFFF, disp <= DSP.SR * 2); NoteWrite(baseReg, disp, 4); MemoryReg(0x89, baseReg, disp, src); }
+        public void Store64(int baseReg, int disp, int src) { SRAccess(baseReg, disp, 8, 0xFFFF, disp <= DSP.SR * 2); NoteWrite(baseReg, disp, 8); MemoryReg(0x89, baseReg, disp, src, true); }
         // Compare the hardware-loop endpoint in pinned DSP registers directly.
         // A DSP instruction always retires exactly one cycle. Increment the
         // 64-bit runtime counter in place instead of loading, adding and storing.
         public void Inc64Memory(int baseReg, int displacement)
         {
+            SRAccess(baseReg, displacement, 8, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 8);
             Rex(true, 0, 0, baseReg);
             Byte(0xFF);
@@ -146,6 +152,7 @@ namespace PX86.GCEmulator.DSP
         // exact cycle retirement. Small immediates use ADD qword [mem], imm8.
         public void Add64ImmediateMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 8, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 8);
             if (value == 0) return;
             Rex(true, 0, 0, baseReg);
@@ -160,6 +167,7 @@ namespace PX86.GCEmulator.DSP
         }
         public void Cmp16ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 2, 0xFFFF, false);
             Byte(0x66);
             Rex(false, 0, 0, baseReg);
             Byte(0x81);
@@ -170,66 +178,78 @@ namespace PX86.GCEmulator.DSP
         // in EAX at every native DSP instruction boundary.
         public void Cmp32ZeroMemory(int baseReg, int displacement)
         {
+            SRAccess(baseReg, displacement, 4, 0xFFFF, false);
             Rex(false, 0, 0, baseReg);
             Byte(0x83); MemoryModrm(7, baseReg, displacement); Byte(0);
         }
         public void Cmp8ZeroMemory(int baseReg, int displacement)
         {
+            SRAccess(baseReg, displacement, 1, 0xFFFF, false);
             Rex(false, 0, 0, baseReg);
             Byte(0x80); MemoryModrm(7, baseReg, displacement); Byte(0);
         }
         public void Cmp8ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 1, 0xFFFF, false);
             Rex(false, 0, 0, baseReg);
             Byte(0x80); MemoryModrm(7, baseReg, displacement); Byte((byte)value);
         }
         public void Or16ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 2, value, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0x81); MemoryModrm(1, baseReg, displacement); Word(value);
         }
         public void Add32ImmediateMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 4, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 4);
             Rex(false, 0, 0, baseReg);
             Byte(0x81); MemoryModrm(0, baseReg, displacement); Dword(value);
         }
         public void And16ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 2, ~value, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0x81); MemoryModrm(4, baseReg, displacement); Word(value);
         }
         public void Xor16ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 2, value, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0x81); MemoryModrm(6, baseReg, displacement); Word(value);
         }
         public void Not16Memory(int baseReg, int displacement)
         {
+            SRAccess(baseReg, displacement, 2, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0xF7); MemoryModrm(2, baseReg, displacement);
         }
         public void And16RegMemory(int baseReg, int displacement, int source)
         {
+            SRAccess(baseReg, displacement, 2, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); MemoryReg(0x21, baseReg, displacement, source);
         }
         public void Or16RegMemory(int baseReg, int displacement, int source)
         {
+            SRAccess(baseReg, displacement, 2, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); MemoryReg(0x09, baseReg, displacement, source);
         }
         public void Xor16RegMemory(int baseReg, int displacement, int source)
         {
+            SRAccess(baseReg, displacement, 2, 0xFFFF, false);
             NoteWrite(baseReg, displacement, 2);
             Byte(0x66); MemoryReg(0x31, baseReg, displacement, source);
         }
         public void Test16ImmMemory(int baseReg, int displacement, int value)
         {
+            SRAccess(baseReg, displacement, 2, value, false);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0xF7); MemoryModrm(0, baseReg, displacement); Word(value);
         }
@@ -245,41 +265,48 @@ namespace PX86.GCEmulator.DSP
         }
         public void Store32Imm(int baseReg, int disp, int value)
         {
+            SRAccess(baseReg, disp, 4, 0xFFFF, disp <= DSP.SR * 2);
             NoteWrite(baseReg, disp, 4);
             Rex(false, 0, 0, baseReg);
             Byte(0xC7); MemoryModrm(0, baseReg, disp); Dword(value);
         }
         public void Store16Imm(int baseReg, int disp, int value)
         {
+            SRAccess(baseReg, disp, 2, 0xFFFF, disp <= DSP.SR * 2);
             NoteWrite(baseReg, disp, 2);
             Byte(0x66); Rex(false, 0, 0, baseReg);
             Byte(0xC7); MemoryModrm(0, baseReg, disp); Word(value);
         }
         public void Load16(int dst, int baseReg, int disp, bool signed = false)
         {
+            SRAccess(baseReg, disp, 2, 0xFFFF, false);
             Rex(false, dst, 0, baseReg);
             Bytes(0x0F, signed ? (byte)0xBF : (byte)0xB7);
             MemoryModrm(dst, baseReg, disp);
         }
         public void Load16Sx64(int dst, int baseReg, int disp)
         {
+            SRAccess(baseReg, disp, 2, 0xFFFF, false);
             Rex(true, dst, 0, baseReg);
             Bytes(0x0F, 0xBF);
             MemoryModrm(dst, baseReg, disp);
         }
         public void Load8(int dst, int baseReg, int disp, bool signed = false)
         {
+            SRAccess(baseReg, disp, 1, 0xFFFF, false);
             Rex(false, dst, 0, baseReg);
             Bytes(0x0F, signed ? (byte)0xBE : (byte)0xB6);
             MemoryModrm(dst, baseReg, disp);
         }
         public void Store16(int baseReg, int disp, int src)
         {
+            SRAccess(baseReg, disp, 2, 0xFFFF, disp <= DSP.SR * 2);
             NoteWrite(baseReg, disp, 2);
             Byte(0x66); MemoryReg(0x89, baseReg, disp, src);
         }
         public void Store8(int baseReg, int disp, int src)
         {
+            SRAccess(baseReg, disp, 1, 0xFFFF, true);
             NoteWrite(baseReg, disp, 1);
             Rex(false, src, 0, baseReg);
             Byte(0x88); MemoryModrm(src, baseReg, disp);
@@ -296,8 +323,11 @@ namespace PX86.GCEmulator.DSP
         public void Or64(int dst, int src) => RegReg(0x0B, dst, src, true);
         public void Xor64(int dst, int src) => RegReg(0x33, dst, src, true);
         public void Cmp64(int dst, int src) => RegReg(0x3B, dst, src, true);
-        public void Cmp64Memory(int dst, int baseReg, int displacement) =>
+        public void Cmp64Memory(int dst, int baseReg, int displacement)
+        {
+            SRAccess(baseReg, displacement, 8, 0xFFFF, false);
             RegMemory(0x3B, dst, baseReg, displacement, true);
+        }
         private void GroupImmediate(int reg, int group, int immediate, bool wide)
         {
             Rex(wide, 0, 0, reg);
@@ -379,18 +409,21 @@ namespace PX86.GCEmulator.DSP
         }
         public void Load16Indexed(int dst, int baseReg, int indexReg, int scale, int displacement = 0)
         {
+            SRIndexedAccess(baseReg);
             Rex(false, dst, indexReg, baseReg);
             Bytes(0x0F, 0xB7);
             IndexedModrm(dst, baseReg, indexReg, scale, displacement);
         }
         public void Load8Indexed(int dst, int baseReg, int indexReg, int scale, int displacement = 0)
         {
+            SRIndexedAccess(baseReg);
             Rex(false, dst, indexReg, baseReg);
             Bytes(0x0F, 0xB6);
             IndexedModrm(dst, baseReg, indexReg, scale, displacement);
         }
         public void Store16Indexed(int baseReg, int indexReg, int scale, int src, int displacement = 0)
         {
+            SRIndexedAccess(baseReg);
             if (baseReg == 12) WrapKnown = false;   // run-time register index
             Byte(0x66); Rex(false, src, indexReg, baseReg);
             Byte(0x89);
@@ -398,12 +431,14 @@ namespace PX86.GCEmulator.DSP
         }
         public void Load32Indexed(int dst, int baseReg, int indexReg, int scale, int displacement = 0)
         {
+            SRIndexedAccess(baseReg);
             Rex(false, dst, indexReg, baseReg);
             Byte(0x8B);
             IndexedModrm(dst, baseReg, indexReg, scale, displacement);
         }
         public void Store32Indexed(int baseReg, int indexReg, int scale, int src, int displacement = 0)
         {
+            SRIndexedAccess(baseReg);
             if (baseReg == 12) WrapKnown = false;   // run-time register index
             Rex(false, src, indexReg, baseReg);
             Byte(0x89);

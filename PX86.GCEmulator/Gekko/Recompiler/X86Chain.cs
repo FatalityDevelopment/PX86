@@ -107,12 +107,16 @@ namespace PX86.GCEmulator.Gekko
         internal static GCHandle stampPin;
         private static GCHandle fifoGatherPin, fifoCountPin, fifoMetricsPin;
         internal static nint FifoGatherPointer, FifoCountPointer, FifoMetricsPointer;
+        // Pinned MAIN_RAM and HW_REGS (TLB backings 0 and 2) for the native burst commit.
+        internal static nint MainRamPointer, HwRegsPointer;
         // Just like the EE/IOP code pool, retired native code is kept alive
         // until CPU reset/stop. Overwriting a head never frees an executable
         // pointer which the native chain could still be executing.
         private static readonly List<NativeBlock> codePool = new();
         // Compiled assumptions guarded once per section (see EmitCompileModeGuard).
         internal const int ModeFpTraps = 1, ModePse = 2, ModeSo = 3;
+        // Not an assumption: an entry stub's count ran out (X86EntryStubs.cs).
+        internal const int ModePromote = 4;
         // XER.SO is assumed clear by blocks without an XER write: their compares
         // and record forms omit it, guarded once at the block head. A set SO
         // switches to the dynamic form for good (flush + recompile).
@@ -126,6 +130,7 @@ namespace PX86.GCEmulator.Gekko
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static void SwitchCompileMode(int mode)
         {
+            if (mode == ModePromote) { PromoteStub(); return; }
             if (mode == ModeFpTraps) FpTrapChecks = true;
             else if (mode == ModePse) PseAssumed = !PseAssumed;
             else if (mode == ModeSo) SoAssumedClear = false;
@@ -154,9 +159,13 @@ namespace PX86.GCEmulator.Gekko
         // Every place a head's native entry is cleared or replaced.
         internal static void UnlinkEntry(nint entry)
         {
-            if (entry != 0) *LinkedValid(entry) = 0;
+            if (entry == 0) return;
+            *LinkedValid(entry) = 0;
+            DropBlockStubs(entry);
         }
         internal static readonly nint[] SlowHandlers = new nint[2 * X64Emitter.HandlerCount];
+        // Quantization constants (16-byte pairs) in the shared handler code.
+        internal static nint QuantConstants;
         private static int executableArenaBase;
         internal static readonly nint[] BackingWords = GC.AllocateArray<nint>(5, pinned: true);
         internal static readonly uint[] BackingCounts = GC.AllocateArray<uint>(5, pinned: true);
@@ -185,12 +194,19 @@ namespace PX86.GCEmulator.Gekko
         internal static void PrepareRuntimeState(Gekko cpu)
         {
             cpu.runState->ReservedStoreMap = reservedStoreMap;
+            cpu.runState->GprBank = (nint)cpu.GPr;
             for (int field = 0; field < 8; field++)
             {
                 int shift = 28 - field * 4;
                 cpu.runState->CrFieldBits[field] = 8u << shift;
                 cpu.runState->CrFieldBits[8 + field] = 4u << shift;
                 cpu.runState->CrFieldBits[16 + field] = 2u << shift;
+                if (field == 0)
+                {
+                    cpu.runState->CrField0Bits[0] = 8u << shift;
+                    cpu.runState->CrField0Bits[1] = 4u << shift;
+                    cpu.runState->CrField0Bits[2] = 2u << shift;
+                }
             }
             cpu.runState->PublishStoreMap();
         }
@@ -221,6 +237,8 @@ namespace PX86.GCEmulator.Gekko
             FifoGatherPointer = fifoGatherPin.AddrOfPinnedObject();
             FifoCountPointer = fifoCountPin.AddrOfPinnedObject();
             FifoMetricsPointer = fifoMetricsPin.AddrOfPinnedObject();
+            MainRamPointer = cpu.tlb.tableHandles[0].handle.AddrOfPinnedObject();
+            HwRegsPointer = cpu.tlb.tableHandles[2].handle.AddrOfPinnedObject();
             InitializeCodeOwners(cpu);
             executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, CommitReserve, PageExecuteReadWrite);
             executableArenaBase = 0;
@@ -261,6 +279,7 @@ namespace PX86.GCEmulator.Gekko
             byte[] handlerCode = handlers.Code.ToArray();
             Marshal.Copy(handlerCode, 0, handlerBase, handlerCode.Length);
             for (int i = 0; i < handlerOffsets.Length; i++) SlowHandlers[i] = handlerBase + handlerOffsets[i];
+            QuantConstants = handlerBase + handlers.QuantTableOffset;
             SlowHandlers[X64Emitter.HandlerChainLink] = SlowHandlers[X64Emitter.HandlerChainLink + X64Emitter.HandlerCount] = ChainLinkPtr;
             SlowHandlers[X64Emitter.HandlerChainResolve] = SlowHandlers[X64Emitter.HandlerChainResolve + X64Emitter.HandlerCount] =
                 chainEntry + resolveOffset;
@@ -411,6 +430,11 @@ namespace PX86.GCEmulator.Gekko
             state->TbSyncCycles = state->Cycles;
             ulong wrap = state->Cycles + 12 * ((ulong)cpu.SPr[Gekko.DEC] + 1) - state->TimeBasePhase;
             state->SliceEnd = Math.Min(state->RealSliceEnd, wrap);
+            // A deliverable interrupt ends the path at the next deadline
+            // compare (backedge, link, linked entry), where the dispatcher
+            // takes it: compiled code tests no interrupt flags itself.
+            if ((*cpu.MSR & 0x8000) != 0 && (state->JitInterruptPending || state->DecrementerPending))
+                state->SliceEnd = state->Cycles;
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -545,11 +569,38 @@ namespace PX86.GCEmulator.Gekko
             Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
             Gekko cpu = owner!;
             if (state->Error != 0) return 0;
+            // The scanner reads instruction words from RAM directly.
+            Memory.RAM.ResolveAllGpuWrites();
             if (!state->CodeValid)
             {
                 cpu.LastError = $"Gekko native compilation entered without a selected instruction page (-2) at 0x{state->PC:X8}.";
                 state->Error = Gekko.HardwareUnavailable;
                 return 0;
+            }
+            uint headIndex = (state->PC - state->JitVirtualBase) >> 2;
+            {
+                uint page = state->PC >> 12;
+                bool translated = (*cpu.MSR & 0x20) != 0;
+                TLB.MapEntry* map = (translated ? cpu.tlb.JitInstructionMap : cpu.tlb.JitPhysicalMap) + page;
+                int backingIndex = map->backingIndex;
+                bool known = (uint)backingIndex < (uint)BackingWords.Length;
+                compileLink = new X64Emitter.LinkInfo(
+                    headIndex < state->JitInstructionCount ? (nint)((Assembly.ICacheEntry*)state->JitInstructionCache + headIndex) : 0,
+                    page, translated, (nint)map, map->vBase, map->pBase, backingIndex,
+                    known ? ((nint*)InstructionBanksPointer)[backingIndex] : 0,
+                    known ? BackingWords[backingIndex] : 0, known ? BackingCounts[backingIndex] : 0,
+                    unchecked(state->PC - map->vBase + map->pBase) >> 12);
+            }
+            // A label of a compiled block that owns this word: a stub head.
+            if (headIndex < state->JitInstructionCount &&
+                compileLink.Backing == state->CodeBackingIndex && compileLink.PhysicalPage == state->CodePhysicalPage)
+            {
+                Assembly.ICacheEntry* owned = (Assembly.ICacheEntry*)state->JitInstructionCache + headIndex;
+                if (owned->ownerCount > 0)
+                {
+                    nint stub = promotedStubs.Contains(state->PC) ? 0 : CompileEntryStub(state, owned);
+                    if (stub != 0) return stub;
+                }
             }
             // Compile a stable physical cache head. Slice size and time-base
             // phase never form part of a compiled block's identity.
@@ -571,20 +622,6 @@ namespace PX86.GCEmulator.Gekko
                 state->CodeValid = false;
                 state->Error = Gekko.HardwareUnavailable;
                 return 0;
-            }
-            uint headIndex = (state->PC - state->JitVirtualBase) >> 2;
-            {
-                uint page = state->PC >> 12;
-                bool translated = (*cpu.MSR & 0x20) != 0;
-                TLB.MapEntry* map = (translated ? cpu.tlb.JitInstructionMap : cpu.tlb.JitPhysicalMap) + page;
-                int backingIndex = map->backingIndex;
-                bool known = (uint)backingIndex < (uint)BackingWords.Length;
-                compileLink = new X64Emitter.LinkInfo(
-                    headIndex < state->JitInstructionCount ? (nint)((Assembly.ICacheEntry*)state->JitInstructionCache + headIndex) : 0,
-                    page, translated, (nint)map, map->vBase, map->pBase, backingIndex,
-                    known ? ((nint*)InstructionBanksPointer)[backingIndex] : 0,
-                    known ? BackingWords[backingIndex] : 0, known ? BackingCounts[backingIndex] : 0,
-                    unchecked(state->PC - map->vBase + map->pBase) >> 12);
             }
             int result = CompileChainBlock(cpu, scan, out NativeBlock? block);
             if (result != 0 && executableArenaFull)
@@ -626,6 +663,7 @@ namespace PX86.GCEmulator.Gekko
             head->x86DelegatePtr = block.Entry;
             *LinkedValid(block.Entry) = 1;
             RegisterBlockOwners(cpu, scan, (nint)head, block.Entry);
+            RegisterBlockLabels(block.Entry, block.Count);
             head->isBlockJit = 1;
             head->isBlockHead = 1;
             head->cacheValid = 1;

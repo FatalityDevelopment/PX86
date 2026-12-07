@@ -6,6 +6,7 @@ namespace PX86.GCEmulator.Gekko
         {
             SPr[SRR0] = exception == EXC_SystemCall ? address + 4 : address;
             SPr[SRR1] = (*MSR & 0x87C0FFFF) | runState->ExceptionCause;
+            runState->ExceptionCause = 0;     // this exception's cause bits only
             uint vector = ((*MSR & 0x40) != 0 ? 0xFFF00000u : 0) | (uint)exception;
             runState->GlobalIndex = (vector - runState->BaseAddress) >> 2;
             uint entered = (*MSR & ~0x0004EF37u) | ((*MSR >> 16) & 1); // Exception LE comes from ILE.

@@ -4,10 +4,13 @@ namespace PX86.GCEmulator.HWController
 {
     public static unsafe partial class CP
     {
-        private struct VertexAttribute
+        internal struct VertexAttribute
         {
             public int Mode, Format, Components, Bytes, Input, Output, Array, ArrayOffset;
             public float Scale;
+            // Inclusive source bound, grown in 256-entry spans during capture.
+            // Derived host metadata; attribute conversion remains on the GPU.
+            public uint MaxIndex;
         }
 
         internal struct VertexFormat
@@ -19,20 +22,24 @@ namespace PX86.GCEmulator.HWController
             // A direct position has no sentinel; indexed positions use 0xFF
             // or 0xFFFF to suppress that single vertex.
             public int PositionIndexOffset, PositionIndexWidth;
+            // Attributes read through an array index (Mode 2/3), in layout
+            // order: the only ones whose capture bound LoadVertices tracks.
+            public int IndexedCount;
+            public fixed byte Indexed[23];
             public bool Valid;
         }
 
         // Derived execution layouts, rebuilt only after the corresponding CP
         // register changes or a state restore. They contain no guest memory.
         internal static readonly VertexFormat[] vertexFormats = new VertexFormat[8];
-        private static readonly VertexAttribute[] vertexAttributes = new VertexAttribute[8 * 23];
+        internal static readonly VertexAttribute[] vertexAttributes = new VertexAttribute[8 * 23];
         public static uint VertexCount;
         // GPU draw-state descriptor: one header and up to 23 ten-word attributes.
         // Kept outside the emulated CP register storage.
-        public static void WriteVertexLayout(int slot, uint* output, uint baseWord)
+        public static void WriteVertexLayout(int slot, uint* output, uint arrayMapRoot)
         {
             ref VertexFormat layout = ref vertexFormats[slot];
-            output[0] = baseWord;
+            output[0] = arrayMapRoot;
             output[1] = (uint)layout.Count;
             output[2] = RAM.GX_CP_REGS[0x30] & 63;
             output[3] = (uint)layout.RecordBytes;
@@ -156,6 +163,16 @@ namespace PX86.GCEmulator.HWController
                 LastError = "GX draw has no position attribute.";
                 return Gekko.Gekko.HardwareUnavailable;
             }
+            // A restored partial draw already contains captured vertices.
+            // Keep its full index range until the next layout decode; this
+            // preserves old save states without re-reading captured records.
+            if (VertexCount != 0)
+                for (int i = 0; i < layout.Count; i++)
+                    if (vertexAttributes[first + i].Mode > 1)
+                        vertexAttributes[first + i].MaxIndex = vertexAttributes[first + i].Mode == 2 ? 255u : 65535u;
+            for (int i = 0; i < layout.Count; i++)
+                if (vertexAttributes[first + i].Mode > 1)
+                    layout.Indexed[layout.IndexedCount++] = (byte)i;
             layout.RecordBytes = (layout.Bytes + 3) & ~3;
             layout.Valid = true;
             return 0;

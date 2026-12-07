@@ -71,6 +71,7 @@ namespace PX86.GCEmulator.Memory
                 if (entry.mem32 != null && (!write || (entry.flags & 4) == 0))
                 {
                     offset = address - entry.vBase;
+                    ResolveGpuPage(entry.pBase + offset);
                     return 0;
                 }
                 fault = entry.mem32 == null ? FAULT_TRANSLATION : FAULT_PROTECTION;
@@ -85,6 +86,7 @@ namespace PX86.GCEmulator.Memory
                 if ((entry.flags >> 4) == version && (entry.flags & 9u) == (user ? 9u : 1u))
                 {
                     offset = address - entry.vBase;
+                    ResolveGpuPage(entry.pBase + offset);
                     return 0;
                 }
             }
@@ -197,15 +199,20 @@ namespace PX86.GCEmulator.Memory
                         fault = FAULT_PROTECTION;
                     else
                     {
+                        ResolveGpuPage(physical);
                         entry.vBase = address - offset;
+                        entry.hostBias = (long)entry.mem8 - entry.vBase;
                         entry.flags = (entry.flags & (instruction || write ? 5u : 1u)) | (user ? 8u : 0u) | (version << 4);
                         if (!instruction && entry.ramType == RAM_TYPE_HW) entry.flags |= FLAG_SLOW;
+                        if (!instruction && GpuPendingPage(physical >> 12)) entry.flags |= FLAG_SLOW;
                         if (write)
                         {
                             if (CodePageMap != null && CodePageMap[physical >> 12] != 0) entry.flags |= FLAG_SLOW;
                             RecordWriteAlias(physical >> 12, page);
                         }
+                        else if (!instruction) RecordReadAlias(physical >> 12, page);
                         selected[page] = entry;
+                        NoteCachedTranslation(page);
                         return 0;
                     }
                 }

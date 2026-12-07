@@ -26,6 +26,7 @@ namespace PX86.PS2Emulator.HWController
 
         public byte[] DumpState()
         {
+            Settle();
             byte[] data = new byte[90];
             int offset = 0;
 
@@ -45,6 +46,8 @@ namespace PX86.PS2Emulator.HWController
             int offset = 0;
 
             activeMask = ReadUInt32(stateData, ref offset);
+            deferredCycles = 0;
+            deferLimit = 0;
             hBlanking = stateData[offset++] != 0;
             vBlanking = stateData[offset++] != 0;
 
@@ -78,6 +81,7 @@ namespace PX86.PS2Emulator.HWController
 
         public byte[] DumpState()
         {
+            Settle();
             byte[] data = new byte[22 + (timers.Length * 19)];
             int offset = 0;
 
@@ -141,6 +145,8 @@ namespace PX86.PS2Emulator.HWController
             }
 
             *LastIOPCount = ReadUInt32(stateData, ref offset);
+            deferredCycles = 0;
+            deferLimit = 0;
             ulong lo = ReadUInt32(stateData, ref offset);
             iopCycleClock = lo | ((ulong)ReadUInt32(stateData, ref offset) << 32);
         }

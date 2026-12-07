@@ -742,9 +742,24 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32Imm32(Reg.State, St.QBusy, 0);
             x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
             int ageNoPending = x.JzRel32Placeholder();
-            x.Push(RAX);
-            EmitCallRoutine(x, Routine.CommitQ);
-            x.Pop(RAX);
+            // CommitQ, inline: RAX (the age) stays live, so RDX (dead: QBusy is written)
+            // and RCX (CommitQ's own scratch) carry it.
+            x.Mov32(RDX, Reg.State, St.PendingQ);
+            x.MovMem32(Reg.Vu, Vu.Q, RDX);
+            x.Mov32(RCX, Reg.State, St.PendingQStatus);
+            x.And32Imm(RCX, 0xC30);
+            x.Mov32(RDX, Reg.Vu, Vu.STATUS);
+            x.And32Imm(RDX, 0xFCF);
+            x.Or32RegReg(RDX, RCX);
+            x.MovMem32(Reg.Vu, Vu.STATUS, RDX);
+            for (int k = 0; k < 4; k++)
+            {
+                x.Mov32(RDX, Reg.Vu, Vu.StatusPipe + 4 * k);
+                x.And32Imm(RDX, 0xFCF);
+                x.Or32RegReg(RDX, RCX);
+                x.MovMem32(Reg.Vu, Vu.StatusPipe + 4 * k, RDX);
+            }
+            x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
             x.PatchRel32(ageNoPending, x.Position);
             int ageQDone = x.JmpRel32Placeholder();
             x.PatchRel32(ageQStill, x.Position);

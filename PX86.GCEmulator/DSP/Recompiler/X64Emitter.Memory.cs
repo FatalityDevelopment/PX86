@@ -27,20 +27,17 @@ namespace PX86.GCEmulator.DSP
                 int address = (int)(op.Index == O.ASM_SI ? op.Reg2 : op.Immediate);
                 if ((uint)address < 0x1000)
                 {
-                    if (op.Index != O.ASM_SR)
-                        Load64(11, 14, 12); // pinned DSP data RAM
                     if (op.Index == O.ASM_LR)
                     {
-                        Load16(0, 11, address * 2);
+                        Load16(0, 14, address * 2);                 // data RAM (R14)
                         WriteDSPRegister(d);
                     }
                     else if (op.Index == O.ASM_SI)
-                        Store16Imm(11, address * 2, op.Immediate);
+                        Store16Imm(14, address * 2, op.Immediate);
                     else
                     {
                         ReadDSPRegister(d);
-                        Load64(11, 14, 12);
-                        Store16(11, address * 2, 0);
+                        Store16(14, address * 2, 0);
                     }
                     return true;
                 }

@@ -3796,7 +3796,10 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (upperEmitter && !EmitUpper(x, in p, macConsumed))
                     upperEmitter = false;
                 if (upperEmitter && _smartUpperLatch >= 0)
+                {
                     x.MovMem32(Reg.State, St.FlagLatch + _smartUpperLatch * 4, R8);
+                    RecordV2Reloc(x, 0);
+                }
             }
             else
             {
@@ -3804,7 +3807,10 @@ namespace PX86.PS2Emulator.VU.VU1
                     upperEmitter = false;
                 // R8 only contains a newly-published upper flag word when an upper emitter ran.
                 if (upperEmitter && _smartUpperLatch >= 0)
+                {
                     x.MovMem32(Reg.State, St.FlagLatch + _smartUpperLatch * 4, R8);
+                    RecordV2Reloc(x, 0);
+                }
 
                 if (p.I_BIT)
                 {
@@ -3915,6 +3921,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         // Parked branches are different because their outcome survives while
                         // the outer branch lands.
                         x.MovMem32Imm32(X64Reg.RSP, targetSlot, ((index + 1 + p.L_IMM11) << 3) & 0x3FFF);
+                        RecordV2Reloc(x, 8);
                     }
 
                     if ((op is L.ASM_LOWER_BAL or L.ASM_LOWER_JALR) && p.L_IT != 0)
@@ -3923,6 +3930,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         // for a branch sitting in another branch's delay pair, is that
                         // branch's own target when it lands.
                         x.MovReg32Imm32(RAX, (index + 2) & PairIndexMask);
+                        RecordV2Reloc(x, 1);
                         if (parkedBranch)
                         {
                             // Taken landing branch: its target + 1. A static landing branch
@@ -3931,7 +3939,10 @@ namespace PX86.PS2Emulator.VU.VU1
                             x.CmpMem8Imm8(X64Reg.RSP, Reg.ScratchBranch, 0);
                             int normalLink = x.JzRel32Placeholder();
                             if (_smartParkedOuterTarget >= 0)
+                            {
                                 x.MovReg32Imm32(RAX, (_smartParkedOuterTarget + 1) & PairIndexMask);
+                                RecordV2Reloc(x, 1);
+                            }
                             else
                             {
                                 x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);
@@ -3950,7 +3961,10 @@ namespace PX86.PS2Emulator.VU.VU1
                         lowerEmitter = false;
                     // FCSET: R8 holds the CLIP word it published only when the lower emitter ran.
                     if (lowerEmitter && _smartLowerLatch >= 0)
+                    {
                         x.MovMem32(Reg.State, St.FlagLatch + _smartLowerLatch * 4, R8);
+                        RecordV2Reloc(x, 0);
+                    }
                 }
             }
 

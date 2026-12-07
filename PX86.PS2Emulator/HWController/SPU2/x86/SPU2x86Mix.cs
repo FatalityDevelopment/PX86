@@ -141,6 +141,11 @@ namespace PX86.PS2Emulator.HWController
 
                 EmitNativeCall(x, sampleVoiceOffset);
 
+                // A voice whose output is 0 adds 0 to every bus (sample * VOLX >> 15): most
+                // of the 48 are stopped, still sampled for their address, ENDX and IRQ.
+                x.Cmp32Imm(RAX, 0);
+                int silent = x.JzRel32Placeholder();
+
                 // Four routing tests share one core-state base load. This is in the 2.3M
                 // voice-update/sec loop, so do not reload a 64-bit absolute pointer for
                 // every individual dry/wet test.
@@ -159,6 +164,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Sar32Imm(R8, 15);
                 EmitAccumulateGateLoaded(x, CoreVoiceDryR, 1 << i, RSI, R8);
                 EmitAccumulateGateLoaded(x, CoreVoiceWetR, 1 << i, R12, R8);
+                x.PatchRel32(silent, x.Position);
 
                 EmitNativeEndx(x, regsBase, R13, coreId, i);
 

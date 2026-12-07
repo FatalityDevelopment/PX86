@@ -23,6 +23,7 @@ namespace PX86.GCEmulator.Gekko
             if (runState == null)
                 throw new InvalidOperationException("Gekko is not initialized.");
 
+            RAM.ResolveAllGpuWrites();
             byte[] data = new byte[SavedStateSize];
             int offset = 0;
             MemoryMarshal.AsBytes(RAM.CPU_REGISTERS_GEKKO.AsSpan()).CopyTo(data.AsSpan(offset));
@@ -44,6 +45,8 @@ namespace PX86.GCEmulator.Gekko
             if (data.Length != SavedStateSize || data[^1] > 1)
                 throw new InvalidDataException("Invalid Gekko state size or interrupt flag.");
 
+            // A deferred EFB copy must not later overwrite the restored RAM.
+            RAM.ResolveAllGpuWrites();
             JITx86_Gekko.Invalidate(this);
             RuntimeState restored = default;
             data.AsSpan(SavedStateSize - ArchitecturalStateSize - 1, ArchitecturalStateSize).CopyTo(

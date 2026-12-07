@@ -344,6 +344,9 @@ namespace PX86.PS2Emulator.GS
                 vkPrimBatchReturned.Set();
         }
 
+        private static readonly int VulkanPresentDrainBudgetIdle =
+            Math.Clamp(Math.Min(VkPrimBatchPoolSize - 1, Vulkan.VkImageTransferQueue.PoolCapacity - 1) / 2, 0, 4096);
+
         private int VulkanPresentDrainBudget()
         {
             int primitiveRoom = unchecked(Volatile.Read(ref vkPrimBatchReturn) - vkPrimBatchRent);
@@ -766,6 +769,12 @@ namespace PX86.PS2Emulator.GS
             // NoRender is a GS sink, not a window shutdown. Keep the renderer/window
             // alive and simply stop accepting or presenting GS work.
             noRender = true;
+
+            // The front queue can still contain a present that submits GPU jobs.
+            // Finish those records before touching worker-owned state or releasing
+            // the swapchain; a GPU-job fence alone does not drain the front queue.
+            SyncFront();
+
             frameDirty = false;
             displaySelectionDirty = false;
             primitiveStream.Reset(state.CurrentPrimType);
@@ -1113,7 +1122,130 @@ namespace PX86.PS2Emulator.GS
             PresentFromGifWorker();
         }
 
-        internal void PresentFromGifWorker()
+        // Presenting a vblank's frame. With the front end on the worker, the present is queued as
+        // a Present record in stream order -- the display snapshot and the PCRTC mode taken here,
+        // where the EE wrote them -- and the emulation thread goes on with the next frame, waiting
+        // only for the previous frame's present (one frame in flight). Nothing the EE sees depends
+        // on it. clearDirty: the caller's frame-dirtiness reset goes in the queue with it. True
+        // when that reset was queued.
+        internal bool PresentFromGifWorker(bool clearDirty = false)
+        {
+            if (QueueFront && vkEnabled && !noRender && !Headless && vkRenderer != null && vkPendingRestoreState == null)
+                return QueuePresent(clearDirty);
+            PresentFromGifWorkerInline();
+            return false;
+        }
+
+        private bool QueuePresent(bool clearDirty)
+        {
+            if (!pendingVulkanVblankPresent)
+            {
+                pendingVulkanDisplay.Circuit1 = state.Display[0];
+                pendingVulkanDisplay.Circuit2 = state.Display[1];
+                pendingVulkanDisplay.Pmode = state.PMODE;
+                pendingVulkanDisplay.Smode2 = state.SMODE2;
+                pendingVulkanDisplay.Background = state.BGCOLOR;
+                pendingVulkanDisplay.Extbuf = state.EXTBUF;
+                pendingVulkanDisplay.Extwrite = state.EXTWRITE;
+                pendingVulkanVblankPresent = true;
+            }
+            // The GIF presents this frame itself when its drain reaches the vsync point; until
+            // then only move it toward the point.
+            PX86.PS2Emulator.HWController.Gif gifAtPresent = PX86.PS2Emulator.HWController.Gif.instance;
+            if (gifAtPresent != null && gifAtPresent.PresentPointPending)
+            {
+                // The budget is the pools' room with nothing in flight: the emulation thread never
+                // rents from them here (the front end is the worker's), and the worker's progress
+                // must not decide how far the GIF gets.
+                if (clearDirty)
+                    QueueSimple(FrontRecord.ClearFrameDirty);
+                gifAtPresent.DrainTowardPresentPoint(VulkanPresentDrainBudgetIdle);
+                return clearDirty;
+            }
+            byte* p = FrontReserve(FrontRecord.Present, sizeof(QueuedPresent), out FrontRecordHeader* h);
+            QueuedPresent* q = (QueuedPresent*)p;
+            q->Display = pendingVulkanDisplay;
+            q->Smode1 = state.SMODE1;
+            q->PalMode = video.IsPalMode ? 1 : 0;
+            q->RequestedLines = Vulkan.VkSurfaceCache.RequestedRenderLines;
+            q->RequestedScale = Vulkan.VkSurfaceCache.RequestedRenderScale;
+            q->RebuildRequests = Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
+            q->DumpLabel = Diagnostics.Headless.ClaimDump();
+            q->ClearDirty = clearDirty ? 1 : 0;
+            q->Producer = Environment.CurrentManagedThreadId;
+            q->Mxcsr = ReadMxcsr();
+            FrontCommit();
+            pendingVulkanVblankPresent = false;
+            WaitForPreviousPresent();
+            return clearDirty;
+        }
+
+        // The SSE control word: the present's float math (the display rectangles) rounds as it did
+        // on the emulation thread, whose word the EE's chain leaves in place there.
+        private static readonly delegate* unmanaged<uint> ReadMxcsr = (delegate* unmanaged<uint>)BuildMxcsrAccess(false);
+        private static readonly delegate* unmanaged<uint, void> WriteMxcsr = (delegate* unmanaged<uint, void>)BuildMxcsrAccess(true);
+        private static void* BuildMxcsrAccess(bool write)
+        {
+            var x = new PX86.PS2Emulator.EE.JITx86.X64Emitter();
+            x.SubRspImm32(8);
+            if (write)
+            {
+                x.MovMem32(PX86.PS2Emulator.EE.JITx86.X64Reg.RSP, 0, PX86.PS2Emulator.EE.JITx86.X64Reg.RCX);
+                x.Ldmxcsr(PX86.PS2Emulator.EE.JITx86.X64Reg.RSP, 0);
+            }
+            else
+            {
+                x.Stmxcsr(PX86.PS2Emulator.EE.JITx86.X64Reg.RSP, 0);
+                x.Mov32(PX86.PS2Emulator.EE.JITx86.X64Reg.RAX, PX86.PS2Emulator.EE.JITx86.X64Reg.RSP, 0);
+            }
+            x.AddRspImm32(8);
+            x.Ret();
+            return (void*)PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
+        }
+
+        // The worker: a queued present.
+        // Its enqueues publish deferred uploads as the emulation thread's did (UploadPublisherId).
+        private void RunQueuedPresent(QueuedPresent* q)
+        {
+            // The jobs ahead of it run first, as the worker runs them back to back once the
+            // queue the inline present waited for is drained: its present slot is then free.
+            while (vkRenderer.RunOneGpuJobInline()) { }
+            bool presented;
+            Vulkan.VkHardwareRenderer.PublishAsThread = q->Producer;
+            uint workerMxcsr = ReadMxcsr();
+            WriteMxcsr(q->Mxcsr);
+            try
+            {
+                presented = PresentVulkanFrame(in q->Display, q->Smode1, q->PalMode != 0, q->RequestedLines,
+                    q->RequestedScale, q->RebuildRequests, q->DumpLabel, imageRowsAfter: true);
+            }
+            finally
+            {
+                WriteMxcsr(workerMxcsr);
+                Vulkan.VkHardwareRenderer.PublishAsThread = 0;
+            }
+            if (presented)
+                FlushVulkanImageTransferRowsForGifInterleave();
+            else
+                Diagnostics.Headless.RepostDump(q->DumpLabel);
+            if (q->ClearDirty != 0)
+            {
+                frameDirty = false;
+                displaySelectionDirty = false;
+            }
+        }
+
+        private struct QueuedPresent
+        {
+            public VulkanDisplaySnapshot Display;
+            public ulong Smode1;
+            public int PalMode, RequestedLines;
+            public float RequestedScale;
+            public int RebuildRequests, DumpLabel, ClearDirty, Producer;
+            public uint Mxcsr;
+        }
+
+        private void PresentFromGifWorkerInline()
         {
             SyncFront();
             if (noRender || Headless)
@@ -1174,231 +1306,251 @@ namespace PX86.PS2Emulator.GS
 
             if (vkEnabled)
             {
-                if (!VulkanBeginIfNeeded())
-                    return;
-
-                ref readonly VulkanDisplaySnapshot display = ref pendingVulkanDisplay;
-                bool fieldMode = (display.Smode2 & 3UL) == 3UL;
-                // DISPFB can be programmed before DISPLAY. An unset DISPLAY has
-                // an encoded one-pixel raster, not the actual picture geometry.
-                // The producer and the pre-draw scale check must agree on this:
-                // otherwise a premature present changes a fixed-height setting
-                // to the maximum scale and later discards those enhanced images.
-                bool vkEn1 = (display.Pmode & 0x1UL) != 0 && display.Circuit1.DBW != 0 &&
-                    display.Circuit1.DISPLAY != 0;
-                bool vkEn2 = (display.Pmode & 0x2UL) != 0 && display.Circuit2.DBW != 0 &&
-                    display.Circuit2.DISPLAY != 0;
-                bool vkSlbg = ((display.Pmode >> 7) & 1UL) != 0;
-                bool vkMmod = ((display.Pmode >> 5) & 1UL) != 0;
-                bool vkAmod = ((display.Pmode >> 6) & 1UL) != 0;
-                byte vkAlp = (byte)((display.Pmode >> 8) & 0xFFUL);
-
-                var vd1 = display.Circuit1;
-                var vd2 = display.Circuit2;
-                int vw1 = Math.Max(1, vd1.Width);
-                int vh1 = Math.Max(1, vd1.Height);
-                int vw2 = Math.Max(1, vd2.Width);
-                int vh2 = Math.Max(1, vd2.Height);
-                // Interlaced DISPLAY extents describe a full pair of scanlines.
-                // An odd/even field-height difference must not change the host
-                // sampling rectangle when the source frame is otherwise identical.
-                bool interlaced = (display.Smode2 & 1UL) != 0;
-                if (interlaced)
-                {
-                    vh1 += vh1 & 1;
-                    vh2 += vh2 & 1;
-                }
-                if (fieldMode)
-                {
-                    vh1 = (vh1 + 1) >> 1;
-                    vh2 = (vh2 + 1) >> 1;
-                }
-                // DISPLAY positions and extents share raster-clock units. Normalize
-                // the enabled circuits together; magnification only changes source reads.
-                int dx1 = (int)(vd1.DISPLAY & 0xFFFUL), dy1 = (int)((vd1.DISPLAY >> 12) & 0x7FFUL);
-                int dx2 = (int)(vd2.DISPLAY & 0xFFFUL), dy2 = (int)((vd2.DISPLAY >> 12) & 0x7FFUL);
-                int dw1 = (int)((vd1.DISPLAY >> 32) & 0xFFFUL) + 1, dh1 = (int)((vd1.DISPLAY >> 44) & 0x7FFUL) + 1;
-                int dw2 = (int)((vd2.DISPLAY >> 32) & 0xFFFUL) + 1, dh2 = (int)((vd2.DISPLAY >> 44) & 0x7FFUL) + 1;
-                if (interlaced)
-                {
-                    dh1 += dh1 & 1;
-                    dh2 += dh2 & 1;
-                }
-                int originX = vkEn1 ? (vkEn2 ? Math.Min(dx1, dx2) : dx1) : dx2;
-                int originY = vkEn1 ? (vkEn2 ? Math.Min(dy1, dy2) : dy1) : dy2;
-                int endX = vkEn1 ? (vkEn2 ? Math.Max(dx1 + dw1, dx2 + dw2) : dx1 + dw1) : dx2 + dw2;
-                int endY = vkEn1 ? (vkEn2 ? Math.Max(dy1 + dh1, dy2 + dh2) : dy1 + dh1) : dy2 + dh2;
-                // The shown raster: at most 2560 VCK across and 224 (NTSC) / 256 (PAL) lines
-                // per field, both fields when interlaced. Display area past it is overscan a
-                // set never shows (a 512-line display over a 448-line frame). The picture
-                // takes the shape of the output it shows: its VCK width by the shown lines,
-                // a progressive field's lines doubled; a progressive display taller than
-                // both fields (a high-line mode) is shown whole, its lines as they are.
-                // An NTSC/PAL set (SMODE1.CMOD 2/3) scans 2560 VCK across the screen at any
-                // magnification: MAGH only says how many framebuffer pixels fill that width.
-                // The picture is measured in 640-pixel units (4 VCK each), so a 256- or
-                // 512-pixel mode (MAGH 9 / 4) fills the same screen a 640-pixel one does;
-                // dividing by the game's own MAGH squeezed a 256-wide mode to 256:448.
-                // Other video modes keep their magnification as the pixel unit.
-                int fieldLines = video.IsPalMode ? 256 : 224;
-                int lineScale = 1;
-                if ((display.Smode2 & 1UL) != 0)
-                    endY = Math.Min(endY, originY + fieldLines * 2);
-                else if (endY - originY <= fieldLines * 2)
-                {
-                    endY = Math.Min(endY, originY + fieldLines);
-                    lineScale = 2;
-                }
-                endX = Math.Min(endX, originX + 2560);
-                ulong shownDisplay = vkEn1 ? vd1.DISPLAY : vd2.DISPLAY;
-                int magh = (int)((shownDisplay >> 23) & 0xFUL) + 1;
-                int magv = (int)((shownDisplay >> 27) & 0x3UL) + 1;
-                bool sdtv = ((state.SMODE1 >> 13) & 3UL) >= 2UL;
-                int pictureAspectW = Math.Max(1, (endX - originX) / (sdtv ? 4 : magh));
-                int pictureAspectH = Math.Max(1, (endY - originY) * lineScale);
-                // Standard internal resolutions scale the actual framebuffer rows,
-                // not the CRT's full vertical span. In the field-sampled path above
-                // vh1/vh2 were halved: using the unhalved display height would make
-                // e.g. a requested 720p target only 360 physical rows high.
-                int pictureLines = Math.Max(1, (endY - originY) / magv);
-                if (fieldMode)
-                    pictureLines = Math.Max(1, (pictureLines + 1) >> 1);
-                float invWidth = 1.0f / Math.Max(1, endX - originX);
-                float invHeight = 1.0f / Math.Max(1, endY - originY);
-
-                bool feedbackMerge = (display.Extwrite & 1UL) != 0;
-                // EXTBUF field widths match the buffer-pointer-register family used
-                // everywhere else in this codebase (FRAME.FBP/ZBUF.ZBP/DISPFB.DBP are
-                // all 9-bit @ 8192-byte units, TBW/DBW are all 6-bit @ 64px units) --
-                // EXBP occupies bits 0-8 and EXBW bits 9-14, so FBIN (which PCRTC
-                // circuit feeds the capture) starts at bit 15, not bit 0. The previous
-                // "EXTBUF & 0x3" read the low 2 bits of EXBP's address instead of FBIN;
-                // harmless in practice since feedbackMerge (EXTWRITE.WRITE) is 0 for
-                // effectively every game, but wrong if a game ever sets it.
-                uint feedbackInput = (uint)((display.Extbuf >> 15) & 0x3UL);
-                bool useRc1 = vkEn1 &&
-                    ((!vkMmod || vkAlp != 0) || !vkAmod || (feedbackMerge && feedbackInput == 0));
-                bool rc1ContainsRc2 = vkEn1 && vkEn2 && dx1 <= dx2 && dy1 <= dy2 &&
-                    dx1 + dw1 >= dx2 + dw2 && dy1 + dh1 >= dy2 + dh2;
-                bool rc1OverwritesRc2 = useRc1 && rc1ContainsRc2 && vkMmod && vkAlp == 255;
-                bool useRc2 = vkEn2 &&
-                    ((!vkSlbg && !rc1OverwritesRc2) || vkAmod || (feedbackMerge && feedbackInput == 1));
-                vkEn1 = useRc1;
-                vkEn2 = useRc2;
-
-                var vkC1 = new Vulkan.VkHardwareRenderer.PresentCircuit
-                {
-                    Enabled = vkEn1,
-                    OutputX = (dx1 - originX) * invWidth, OutputY = (dy1 - originY) * invHeight,
-                    OutputWidth = dw1 * invWidth, OutputHeight = dh1 * invHeight,
-                    TargetKey = GSVram.FrameBaseBytes(vd1.DBP),
-                    Width = vw1,
-                    Height = vh1,
-                    DispFbBase = GSVram.FrameBaseBytes(vd1.DBP),
-                    WidthPixels = vd1.DBW * 64u,
-                    Psm = vd1.PSM,
-                    Dbx = vd1.DBX,
-                    Dby = vd1.DBY,
-                    VramWidth = vw1,
-                    VramHeight = vh1,
-                    FieldMode = fieldMode,
-                    PictureAspectW = pictureAspectW,
-                    PictureAspectH = pictureAspectH,
-                    PictureLines = pictureLines,
-                };
-                var vkC2 = new Vulkan.VkHardwareRenderer.PresentCircuit
-                {
-                    Enabled = vkEn2,
-                    OutputX = (dx2 - originX) * invWidth, OutputY = (dy2 - originY) * invHeight,
-                    OutputWidth = dw2 * invWidth, OutputHeight = dh2 * invHeight,
-                    TargetKey = GSVram.FrameBaseBytes(vd2.DBP),
-                    Width = vw2,
-                    Height = vh2,
-                    DispFbBase = GSVram.FrameBaseBytes(vd2.DBP),
-                    WidthPixels = vd2.DBW * 64u,
-                    Psm = vd2.PSM,
-                    Dbx = vd2.DBX,
-                    Dby = vd2.DBY,
-                    VramWidth = vw2,
-                    VramHeight = vh2,
-                    FieldMode = fieldMode,
-                    PictureAspectW = pictureAspectW,
-                    PictureAspectH = pictureAspectH,
-                    PictureLines = pictureLines,
-                };
-                
-                // The present job is enqueued last, after every draw/upload job decided
-                // for this frame -- strict FIFO ordering on the GPU worker means it can
-                // only ever show a fully-applied frame, the same guarantee
-                // DrainBeforePresent used to provide by forcing a synchronous drain.
-                // Flush any buffered-but-not-yet-enqueued primitives first so they don't
-                // land after the present job that's about to be enqueued.
-                // EXTWRITE: real GS hardware materializes the feedback-read circuit's
-                // output into local VRAM at EXBP/EXBW once per output when WRITE=1.
-                // This was previously stored/read back for the CPU but never actually
-                // written to VRAM -- the only consumer was feedbackMerge above, a
-                // display-circuit-selection heuristic, not the real memory side effect.
-                // Games relying on that VRAM region afterward (mirror/feedback effects)
-                // would read stale data. EXTDATA's WW/WH/DX/DY sub-window bit layout
-                // isn't cross-checked against anything else in this codebase, so rather
-                // than guess it, capture the full active rect of the selected circuit
-                // (vw1/vh1 or vw2/vh2), which is already verified correct.
-                if (feedbackMerge)
-                {
-                    var srcDisp = feedbackInput == 1 ? vd2 : vd1;
-                    bool srcEnabled = feedbackInput == 1 ? vkEn2 : vkEn1;
-                    int srcW = feedbackInput == 1 ? vw2 : vw1;
-                    int srcH = feedbackInput == 1 ? vh2 : vh1;
-                    uint exbp = (uint)(display.Extbuf & 0x1FFUL);
-                    uint exbw = (uint)((display.Extbuf >> 9) & 0x3FUL);
-                    if (srcEnabled && srcDisp.DBW != 0 && exbw != 0 && srcW > 0 && srcH > 0)
-                    {
-                        VkFlushPendingPrims();
-                        vkRenderer.EnqueueLocalToLocalCopy(
-                            GSVram.FrameBaseBytes(srcDisp.DBP), srcDisp.DBW * 64u, srcDisp.PSM,
-                            srcDisp.DBX, srcDisp.DBY,
-                            GSVram.FrameBaseBytes(exbp), exbw * 64u, srcDisp.PSM,
-                            0, 0, srcW, srcH, false, false);
-                    }
-                }
-
-                FlushVulkanImageTransferRowsForGifInterleave();
-                VkFlushPendingPrims();
-                // PCRTC mode writes do not always have a subsequent GS primitive.
-                // Ensure their cache rebuild is ordered before a presentation too;
-                // otherwise a static Browser frame can retain the previous mode.
-                int rebuildRequests = Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
-                bool forceSameScale = rebuildRequests != 0;
-                bool forceRebuild = (rebuildRequests & 2) != 0;
-                int modeLines = vkC1.Enabled ? vkC1.PictureLines :
-                    vkC2.Enabled ? vkC2.PictureLines : 0;
-                bool modeChanged = vkScaleModeDirty ||
-                    vkQueuedRenderLines != Vulkan.VkSurfaceCache.RequestedRenderLines ||
-                    vkQueuedRenderScale != Vulkan.VkSurfaceCache.RequestedRenderScale ||
-                    VulkanPictureScaleChanged(modeLines, Vulkan.VkSurfaceCache.RequestedRenderLines);
-                if (modeChanged || forceSameScale)
-                {
-                    // A real display/scale change takes precedence over a coincident GIF reset.
-                    vkRenderer.EnqueueRenderScaleBeforeDraw(modeLines, true,
-                        forceSameScale && !modeChanged, forceRebuild);
-                    vkScaleModeDirty = false;
-                    vkQueuedRenderLines = Vulkan.VkSurfaceCache.RequestedRenderLines;
-                    vkQueuedRenderScale = Vulkan.VkSurfaceCache.RequestedRenderScale;
-                    vkQueuedPictureLines = modeLines;
-                    vkLastBoundTargetKey = uint.MaxValue;
-                    vkDrawTargetDirty = true;
-                }
-                Vulkan.VkHardwareRenderer.PresentCircuit vkC1Copy = vkC1, vkC2Copy = vkC2;
-                bool vkSlbgCopy = vkSlbg, vkMmodCopy = vkMmod;
-                byte vkAlpCopy = vkAlp;
-                uint bgArgbCopy = ToArgbBackground(display.Background);
-
-                vkRenderer.EnqueuePresentDisplay(in vkC1Copy, in vkC2Copy, vkSlbgCopy, vkMmodCopy, vkAlpCopy, bgArgbCopy);
-                pendingVulkanVblankPresent = false;
-                
-                vkFrameActive = false;
-                return;
+                int dumpLabel = Diagnostics.Headless.ClaimDump();
+                if (PresentVulkanFrame(in pendingVulkanDisplay, state.SMODE1, video.IsPalMode,
+                        Vulkan.VkSurfaceCache.RequestedRenderLines, Vulkan.VkSurfaceCache.RequestedRenderScale, -1, dumpLabel))
+                    pendingVulkanVblankPresent = false;
+                else
+                    Diagnostics.Headless.RepostDump(dumpLabel);
             }
+        }
+
+        // The Vulkan half of a present: the display circuits from the snapshot and the PCRTC mode
+        // (SMODE1, PAL) as they stood when it was decided, the pending primitives and image rows
+        // flushed, a render-scale change ordered before it, and the present job. Runs where the
+        // front end runs -- inline after a drain, or as a queued Present record on the worker.
+        // False when the renderer could not begin a frame (nothing done). rebuildArg < 0: read
+        // the same-scale rebuild request here.
+        // imageRowsAfter: the received IMAGE rows are not published here; the caller publishes them
+        // after the present -- where the inline present's FlushVulkanImageTransferRowsForGifInterleave
+        // lands: queued as a record from the emulation thread, it runs on the worker after the
+        // present's jobs, with the frame already ended.
+        private bool PresentVulkanFrame(in VulkanDisplaySnapshot display, ulong smode1, bool palMode,
+            int requestedLines, float requestedScale, int rebuildArg, int dumpLabel, bool imageRowsAfter = false)
+        {
+            if (!VulkanBeginIfNeeded())
+                return false;
+
+            bool fieldMode = (display.Smode2 & 3UL) == 3UL;
+            // DISPFB can be programmed before DISPLAY. An unset DISPLAY has
+            // an encoded one-pixel raster, not the actual picture geometry.
+            // The producer and the pre-draw scale check must agree on this:
+            // otherwise a premature present changes a fixed-height setting
+            // to the maximum scale and later discards those enhanced images.
+            bool vkEn1 = (display.Pmode & 0x1UL) != 0 && display.Circuit1.DBW != 0 &&
+                display.Circuit1.DISPLAY != 0;
+            bool vkEn2 = (display.Pmode & 0x2UL) != 0 && display.Circuit2.DBW != 0 &&
+                display.Circuit2.DISPLAY != 0;
+            bool vkSlbg = ((display.Pmode >> 7) & 1UL) != 0;
+            bool vkMmod = ((display.Pmode >> 5) & 1UL) != 0;
+            bool vkAmod = ((display.Pmode >> 6) & 1UL) != 0;
+            byte vkAlp = (byte)((display.Pmode >> 8) & 0xFFUL);
+
+            var vd1 = display.Circuit1;
+            var vd2 = display.Circuit2;
+            int vw1 = Math.Max(1, vd1.Width);
+            int vh1 = Math.Max(1, vd1.Height);
+            int vw2 = Math.Max(1, vd2.Width);
+            int vh2 = Math.Max(1, vd2.Height);
+            // Interlaced DISPLAY extents describe a full pair of scanlines.
+            // An odd/even field-height difference must not change the host
+            // sampling rectangle when the source frame is otherwise identical.
+            bool interlaced = (display.Smode2 & 1UL) != 0;
+            if (interlaced)
+            {
+                vh1 += vh1 & 1;
+                vh2 += vh2 & 1;
+            }
+            if (fieldMode)
+            {
+                vh1 = (vh1 + 1) >> 1;
+                vh2 = (vh2 + 1) >> 1;
+            }
+            // DISPLAY positions and extents share raster-clock units. Normalize
+            // the enabled circuits together; magnification only changes source reads.
+            int dx1 = (int)(vd1.DISPLAY & 0xFFFUL), dy1 = (int)((vd1.DISPLAY >> 12) & 0x7FFUL);
+            int dx2 = (int)(vd2.DISPLAY & 0xFFFUL), dy2 = (int)((vd2.DISPLAY >> 12) & 0x7FFUL);
+            int dw1 = (int)((vd1.DISPLAY >> 32) & 0xFFFUL) + 1, dh1 = (int)((vd1.DISPLAY >> 44) & 0x7FFUL) + 1;
+            int dw2 = (int)((vd2.DISPLAY >> 32) & 0xFFFUL) + 1, dh2 = (int)((vd2.DISPLAY >> 44) & 0x7FFUL) + 1;
+            if (interlaced)
+            {
+                dh1 += dh1 & 1;
+                dh2 += dh2 & 1;
+            }
+            int originX = vkEn1 ? (vkEn2 ? Math.Min(dx1, dx2) : dx1) : dx2;
+            int originY = vkEn1 ? (vkEn2 ? Math.Min(dy1, dy2) : dy1) : dy2;
+            int endX = vkEn1 ? (vkEn2 ? Math.Max(dx1 + dw1, dx2 + dw2) : dx1 + dw1) : dx2 + dw2;
+            int endY = vkEn1 ? (vkEn2 ? Math.Max(dy1 + dh1, dy2 + dh2) : dy1 + dh1) : dy2 + dh2;
+            // The shown raster: at most 2560 VCK across and 224 (NTSC) / 256 (PAL) lines
+            // per field, both fields when interlaced. Display area past it is overscan a
+            // set never shows (a 512-line display over a 448-line frame). The picture
+            // takes the shape of the output it shows: its VCK width by the shown lines,
+            // a progressive field's lines doubled; a progressive display taller than
+            // both fields (a high-line mode) is shown whole, its lines as they are.
+            // An NTSC/PAL set (SMODE1.CMOD 2/3) scans 2560 VCK across the screen at any
+            // magnification: MAGH only says how many framebuffer pixels fill that width.
+            // The picture is measured in 640-pixel units (4 VCK each), so a 256- or
+            // 512-pixel mode (MAGH 9 / 4) fills the same screen a 640-pixel one does;
+            // dividing by the game's own MAGH squeezed a 256-wide mode to 256:448.
+            // Other video modes keep their magnification as the pixel unit.
+            int fieldLines = palMode ? 256 : 224;
+            int lineScale = 1;
+            if ((display.Smode2 & 1UL) != 0)
+                endY = Math.Min(endY, originY + fieldLines * 2);
+            else if (endY - originY <= fieldLines * 2)
+            {
+                endY = Math.Min(endY, originY + fieldLines);
+                lineScale = 2;
+            }
+            endX = Math.Min(endX, originX + 2560);
+            ulong shownDisplay = vkEn1 ? vd1.DISPLAY : vd2.DISPLAY;
+            int magh = (int)((shownDisplay >> 23) & 0xFUL) + 1;
+            int magv = (int)((shownDisplay >> 27) & 0x3UL) + 1;
+            bool sdtv = ((smode1 >> 13) & 3UL) >= 2UL;
+            int pictureAspectW = Math.Max(1, (endX - originX) / (sdtv ? 4 : magh));
+            int pictureAspectH = Math.Max(1, (endY - originY) * lineScale);
+            // Standard internal resolutions scale the actual framebuffer rows,
+            // not the CRT's full vertical span. In the field-sampled path above
+            // vh1/vh2 were halved: using the unhalved display height would make
+            // e.g. a requested 720p target only 360 physical rows high.
+            int pictureLines = Math.Max(1, (endY - originY) / magv);
+            if (fieldMode)
+                pictureLines = Math.Max(1, (pictureLines + 1) >> 1);
+            float invWidth = 1.0f / Math.Max(1, endX - originX);
+            float invHeight = 1.0f / Math.Max(1, endY - originY);
+
+            bool feedbackMerge = (display.Extwrite & 1UL) != 0;
+            // EXTBUF field widths match the buffer-pointer-register family used
+            // everywhere else in this codebase (FRAME.FBP/ZBUF.ZBP/DISPFB.DBP are
+            // all 9-bit @ 8192-byte units, TBW/DBW are all 6-bit @ 64px units) --
+            // EXBP occupies bits 0-8 and EXBW bits 9-14, so FBIN (which PCRTC
+            // circuit feeds the capture) starts at bit 15, not bit 0. The previous
+            // "EXTBUF & 0x3" read the low 2 bits of EXBP's address instead of FBIN;
+            // harmless in practice since feedbackMerge (EXTWRITE.WRITE) is 0 for
+            // effectively every game, but wrong if a game ever sets it.
+            uint feedbackInput = (uint)((display.Extbuf >> 15) & 0x3UL);
+            bool useRc1 = vkEn1 &&
+                ((!vkMmod || vkAlp != 0) || !vkAmod || (feedbackMerge && feedbackInput == 0));
+            bool rc1ContainsRc2 = vkEn1 && vkEn2 && dx1 <= dx2 && dy1 <= dy2 &&
+                dx1 + dw1 >= dx2 + dw2 && dy1 + dh1 >= dy2 + dh2;
+            bool rc1OverwritesRc2 = useRc1 && rc1ContainsRc2 && vkMmod && vkAlp == 255;
+            bool useRc2 = vkEn2 &&
+                ((!vkSlbg && !rc1OverwritesRc2) || vkAmod || (feedbackMerge && feedbackInput == 1));
+            vkEn1 = useRc1;
+            vkEn2 = useRc2;
+
+            var vkC1 = new Vulkan.VkHardwareRenderer.PresentCircuit
+            {
+                Enabled = vkEn1,
+                OutputX = (dx1 - originX) * invWidth, OutputY = (dy1 - originY) * invHeight,
+                OutputWidth = dw1 * invWidth, OutputHeight = dh1 * invHeight,
+                TargetKey = GSVram.FrameBaseBytes(vd1.DBP),
+                Width = vw1,
+                Height = vh1,
+                DispFbBase = GSVram.FrameBaseBytes(vd1.DBP),
+                WidthPixels = vd1.DBW * 64u,
+                Psm = vd1.PSM,
+                Dbx = vd1.DBX,
+                Dby = vd1.DBY,
+                VramWidth = vw1,
+                VramHeight = vh1,
+                FieldMode = fieldMode,
+                PictureAspectW = pictureAspectW,
+                PictureAspectH = pictureAspectH,
+                PictureLines = pictureLines,
+            };
+            var vkC2 = new Vulkan.VkHardwareRenderer.PresentCircuit
+            {
+                Enabled = vkEn2,
+                OutputX = (dx2 - originX) * invWidth, OutputY = (dy2 - originY) * invHeight,
+                OutputWidth = dw2 * invWidth, OutputHeight = dh2 * invHeight,
+                TargetKey = GSVram.FrameBaseBytes(vd2.DBP),
+                Width = vw2,
+                Height = vh2,
+                DispFbBase = GSVram.FrameBaseBytes(vd2.DBP),
+                WidthPixels = vd2.DBW * 64u,
+                Psm = vd2.PSM,
+                Dbx = vd2.DBX,
+                Dby = vd2.DBY,
+                VramWidth = vw2,
+                VramHeight = vh2,
+                FieldMode = fieldMode,
+                PictureAspectW = pictureAspectW,
+                PictureAspectH = pictureAspectH,
+                PictureLines = pictureLines,
+            };
+            
+            // The present job is enqueued last, after every draw/upload job decided
+            // for this frame -- strict FIFO ordering on the GPU worker means it can
+            // only ever show a fully-applied frame, the same guarantee
+            // DrainBeforePresent used to provide by forcing a synchronous drain.
+            // Flush any buffered-but-not-yet-enqueued primitives first so they don't
+            // land after the present job that's about to be enqueued.
+            // EXTWRITE: real GS hardware materializes the feedback-read circuit's
+            // output into local VRAM at EXBP/EXBW once per output when WRITE=1.
+            // This was previously stored/read back for the CPU but never actually
+            // written to VRAM -- the only consumer was feedbackMerge above, a
+            // display-circuit-selection heuristic, not the real memory side effect.
+            // Games relying on that VRAM region afterward (mirror/feedback effects)
+            // would read stale data. EXTDATA's WW/WH/DX/DY sub-window bit layout
+            // isn't cross-checked against anything else in this codebase, so rather
+            // than guess it, capture the full active rect of the selected circuit
+            // (vw1/vh1 or vw2/vh2), which is already verified correct.
+            if (feedbackMerge)
+            {
+                var srcDisp = feedbackInput == 1 ? vd2 : vd1;
+                bool srcEnabled = feedbackInput == 1 ? vkEn2 : vkEn1;
+                int srcW = feedbackInput == 1 ? vw2 : vw1;
+                int srcH = feedbackInput == 1 ? vh2 : vh1;
+                uint exbp = (uint)(display.Extbuf & 0x1FFUL);
+                uint exbw = (uint)((display.Extbuf >> 9) & 0x3FUL);
+                if (srcEnabled && srcDisp.DBW != 0 && exbw != 0 && srcW > 0 && srcH > 0)
+                {
+                    VkFlushPendingPrims();
+                    vkRenderer.EnqueueLocalToLocalCopy(
+                        GSVram.FrameBaseBytes(srcDisp.DBP), srcDisp.DBW * 64u, srcDisp.PSM,
+                        srcDisp.DBX, srcDisp.DBY,
+                        GSVram.FrameBaseBytes(exbp), exbw * 64u, srcDisp.PSM,
+                        0, 0, srcW, srcH, false, false);
+                }
+            }
+
+            if (!imageRowsAfter)
+                FlushVulkanImageTransferRowsForGifInterleave();
+            VkFlushPendingPrims();
+            // PCRTC mode writes do not always have a subsequent GS primitive.
+            // Ensure their cache rebuild is ordered before a presentation too;
+            // otherwise a static Browser frame can retain the previous mode.
+            int rebuildRequests = rebuildArg >= 0 ? rebuildArg : Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
+            bool forceSameScale = rebuildRequests != 0;
+            bool forceRebuild = (rebuildRequests & 2) != 0;
+            int modeLines = vkC1.Enabled ? vkC1.PictureLines :
+                vkC2.Enabled ? vkC2.PictureLines : 0;
+            bool modeChanged = vkScaleModeDirty ||
+                vkQueuedRenderLines != requestedLines ||
+                vkQueuedRenderScale != requestedScale ||
+                VulkanPictureScaleChanged(modeLines, requestedLines);
+            if (modeChanged || forceSameScale)
+            {
+                // A real display/scale change takes precedence over a coincident GIF reset.
+                vkRenderer.EnqueueRenderScaleBeforeDraw(modeLines, true,
+                    forceSameScale && !modeChanged, forceRebuild);
+                vkScaleModeDirty = false;
+                vkQueuedRenderLines = requestedLines;
+                vkQueuedRenderScale = requestedScale;
+                vkQueuedPictureLines = modeLines;
+                vkLastBoundTargetKey = uint.MaxValue;
+                vkDrawTargetDirty = true;
+            }
+            Vulkan.VkHardwareRenderer.PresentCircuit vkC1Copy = vkC1, vkC2Copy = vkC2;
+            bool vkSlbgCopy = vkSlbg, vkMmodCopy = vkMmod;
+            byte vkAlpCopy = vkAlp;
+            uint bgArgbCopy = ToArgbBackground(display.Background);
+
+            vkRenderer.EnqueuePresentDisplay(in vkC1Copy, in vkC2Copy, vkSlbgCopy, vkMmodCopy, vkAlpCopy, bgArgbCopy, dumpLabel);
+
+            vkFrameActive = false;
+            return true;
         }
 
         // different page than what was written.
@@ -1557,9 +1709,14 @@ namespace PX86.PS2Emulator.GS
         internal void Write64FromGifWorker(uint addr, ulong value)
         {
             // Privileged registers: the emulation thread reads them (vblank, video timing)
-            // and the front end reads some (SMODE2): written here, in stream order.
-            SyncFront();
+            // and the front end reads some (SMODE2): written here, in stream order. IMR and
+            // CSR (short of a reset) are the emulation thread's alone: its IRQ tests and CSR
+            // events (SIGNAL/LABEL/FINISH, which run inline after a drain, VSync, these
+            // writes), the FINISH state and the GIF's SIGNAL stall. No queued record reads or
+            // sets any of it, so their writes do not wait for the queue.
             uint off = GsRegAlignedOffset(addr);
+            if (off != GS_IMR && (off != GS_CSR || (value & CSR_RESET) != 0))
+                SyncFront();
             switch (off)
             {
                 case 0x0000:
@@ -1700,9 +1857,11 @@ namespace PX86.PS2Emulator.GS
             if (!pendingVulkanVblankPresent || !vkEnabled || noRender || Headless)
                 return;
 
-            PresentFromGifWorker();
-            frameDirty = false;
-            displaySelectionDirty = false;
+            if (!PresentFromGifWorker(clearDirty: true))
+            {
+                frameDirty = false;
+                displaySelectionDirty = false;
+            }
         }
 
         public void Write32(uint addr, uint value)
@@ -2138,7 +2297,7 @@ namespace PX86.PS2Emulator.GS
         {
             if (QueueFront)
             {
-                if (!FrontRegisterIsGuestVisible(reg))
+                if (!FrontRegisterIsGuestVisible(reg, value))
                 {
                     QueueSimple(FrontRecord.Register, (int)reg, value);
                     return;
@@ -3642,7 +3801,7 @@ namespace PX86.PS2Emulator.GS
             {
                 // Keep accumulating: the next transfer appends to this queue, and the renderer's
                 // enqueue funnels publish it before any other GPU job (PublishDeferredImageUploads).
-                vkRenderer.DeferredUploadsThread = Environment.CurrentManagedThreadId;
+                vkRenderer.DeferredUploadsThread = Vulkan.VkHardwareRenderer.UploadPublisherId;
                 vkRenderer.DeferredUploadsPending = true;
             }
         }
@@ -3770,7 +3929,7 @@ namespace PX86.PS2Emulator.GS
                 for (int i = 0, lane = startRegIndex; i < qwordCount && !visible; i++)
                 {
                     if ((regs[lane] & 0x0F) == 0x0E &&
-                        FrontRegisterIsGuestVisible((uint)words[payloadIndex + i * 2 + 1]))
+                        FrontRegisterIsGuestVisible((uint)words[payloadIndex + i * 2 + 1], words[payloadIndex + i * 2]))
                         visible = true;
                     lane = lane + 1 == regCount ? 0 : lane + 1;
                 }
@@ -4555,7 +4714,7 @@ namespace PX86.PS2Emulator.GS
             if (QueueFront)
             {
                 uint target = (reg & 0x7F) == 0x0E ? (uint)hi : reg;
-                if (!FrontRegisterIsGuestVisible(target))
+                if (!FrontRegisterIsGuestVisible(target, lo))
                 {
                     QueueSimple(FrontRecord.Register128, (int)reg, lo, hi);
                     return;

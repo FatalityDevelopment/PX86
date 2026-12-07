@@ -15,7 +15,7 @@ namespace PX86.GCEmulator.HWController
         {
             byte[] data = new byte[SavedStateSize];
             MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(0, 0x68 / 4)).CopyTo(data);
-            RAM.GX_WRITE_GATHER.CopyTo(data, 0x68);
+            RAM.GX_WRITE_GATHER.AsSpan(0, 32).CopyTo(data.AsSpan(0x68));
             RAM.GX_READ_FIFO.CopyTo(data, 0x88);
             MemoryMarshal.AsBytes(RAM.GX_CP_REGS.AsSpan()).CopyTo(data.AsSpan(0xA8));
             MemoryMarshal.AsBytes(RAM.GX_XF_REGS.AsSpan()).CopyTo(data.AsSpan(0x4A8));
@@ -38,6 +38,7 @@ namespace PX86.GCEmulator.HWController
 
         public static void LoadState(byte[] data)
         {
+            DisableFastBursts();
             if (data.Length != SavedStateSize)
                 throw new InvalidDataException("Invalid CP state size.");
             ReadOnlySpan<uint> registers = MemoryMarshal.Cast<byte, uint>(data.AsSpan(0, 0x68));

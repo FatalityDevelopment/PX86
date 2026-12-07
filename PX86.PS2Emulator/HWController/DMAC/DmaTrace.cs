@@ -27,7 +27,17 @@ namespace PX86.PS2Emulator.HWController
     /// </summary>
     public static unsafe class DmaTrace
     {
-        public static bool Enabled = false;
+        public static bool Enabled
+        {
+            get => enabled;
+            set { enabled = value; RefreshNativeActive(); }
+        }
+        private static bool enabled;
+
+        // Nonzero while records are kept or a watch is armed: emitted copies that bypass the
+        // managed copiers (SprKickX86) leave those to them.
+        internal static readonly int* NativeActive = (int*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(4);
+        private static void RefreshNativeActive() => *NativeActive = enabled || watchPtr != 0 ? 1 : 0;
 
         public const int Capacity = 8192;
         public const int WatchCapacity = 256;
@@ -68,6 +78,7 @@ namespace PX86.PS2Emulator.HWController
                     watchPtr = (nuint)p;   // RAM.EE / RAM.IOP / RAM.EE_SCRATCHPAD are pinned for process lifetime
             }
             WatchHits = 0;
+            RefreshNativeActive();
             ConsoleOutput.PrintLine(ConsoleColor.Magenta, backing == null
                 ? "[DMA-WATCH] cleared"
                 : $"[DMA-WATCH] {BlockName(backing)}[0x{watchStart:X8}..0x{watchEnd - 1:X8}] armed");

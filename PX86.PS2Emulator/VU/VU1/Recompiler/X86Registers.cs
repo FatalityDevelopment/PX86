@@ -286,6 +286,7 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int XgkickMergeMode = Off(nameof(VU1.RuntimeState.XgkickMergeMode));
             internal static readonly int XgkickPublishTaken = Off(nameof(VU1.RuntimeState.XgkickPublishTaken));
             internal static readonly int XgkickMergeSkip = Off(nameof(VU1.RuntimeState.XgkickMergeSkip));
+            internal static readonly int XgkickMergeLast = Off(nameof(VU1.RuntimeState.XgkickMergeLast));
             private static int Off(string field) => (int)Marshal.OffsetOf<VU1.RuntimeState>(field);
         }
 

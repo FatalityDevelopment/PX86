@@ -74,8 +74,8 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x8b, 0x93); Dword(JITx86_Gekko.QuantTypeOffset);
             Bytes(0x85, 0xd2);
             int integer = Near(0x85);
-            Bytes(0xf2, 0x0f, 0x5a, 0xc0); // cvtsd2ss xmm0,xmm0
-            Bytes(0x66, 0x0f, 0x7e, 0xc0); // movd eax,xmm0
+            Bytes(0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+            EmitSingleFtzFromRax();              // float type: bit conversion (EDX type no longer needed)
             int done = LongJump();
             Patch(integer, length);
             Bytes(0xf2, 0x0f, 0x59, 0x83); Dword(JITx86_Gekko.QuantScaleOffset);
@@ -138,12 +138,10 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0xf7, 0xc2); Dword(1);
             int misalign2 = Near(0x85);
             Patch(afterFour, length); Patch(widthReady, length);
-            Bytes(0x41, 0x89, 0xd1); // r9d=address
-            Bytes(0x41, 0xc1, 0xe9, 12);
-            Bytes(0x49, 0xc1, 0xe1, 5);
+            PageIndexR9();
             Bytes(0x4d, 0x01, store ? (byte)0xf1 : (byte)0xe9); // add r9,r14/r13
             Bytes(0x4d, 0x8b, 0x51, 12); // valid map flags imply pinned backing
-            Bytes(0x41, 0x83, 0x79, 8, 1);
+            Bytes(0x66, 0x41, 0x83, 0x79, 28, 1);
             int hardware = Near(0x84); // JE ramType==HW; preserve MMIO semantics
             // Same direct writable-tag gate as ordinary integer stores.
             // A read accepts read-only tags; a store does not.
@@ -213,12 +211,12 @@ namespace PX86.GCEmulator.Gekko
                 MarkExecutableWrite(4, JITx86_Gekko.QuantWidthOffset);
                 // Track dirty RAM pages and invalidate reservations when a
                 // guest store overlaps the reserved physical cache line.
-                Bytes(0x41, 0x83, 0x79, 28, 0);
+                Bytes(0x66, 0x41, 0x83, 0x79, 30, 0);
                 int notRam = Near(0x85);
                 Bytes(0x8b, 0x83); Dword(JITx86_Gekko.MultipleAddressOffset);
                 Bytes(0x41, 0x2b, 0x01);
                 Bytes(0xc1, 0xe8, 12);
-                Bytes(0x48, 0x89, 0x74, 0xc5, 0x00); // mov [rbp+rax*8],rsi (pinned stamps/epoch)
+                Bytes(0x49, 0x89, 0x34, 0xc4); // mov [r12+rax*8],rsi (pinned stamps/epoch)
                 Patch(notRam, length);
             }
             else
@@ -236,12 +234,11 @@ namespace PX86.GCEmulator.Gekko
             {
                 List<int> other = new();
                 Bytes(0x8b, 0x93); Dword(JITx86_Gekko.MultipleAddressOffset); // edx = EA
-                Bytes(0x41, 0x89, 0xd1); Bytes(0x41, 0xc1, 0xe9, 12);
-                Bytes(0x49, 0xc1, 0xe1, 5); Bytes(0x4d, 0x01, 0xf1);         // r9 = store-map entry
+                PageIndexR9(); Bytes(0x4d, 0x01, 0xf1);         // r9 = store-map entry
                 Bytes(0x41, 0x8b, 0x41, 24);
                 Imm(0x25, unchecked((int)~Memory.TLB.FLAG_SLOW));
                 Bytes(0x44, 0x39, 0xf8); other.Add(Near(0x85));
-                Bytes(0x41, 0x83, 0x79, 0x08, 0x01); other.Add(Near(0x85));
+                Bytes(0x66, 0x41, 0x83, 0x79, 28, 1); other.Add(Near(0x85));
                 Bytes(0x89, 0xd0);
                 EmitFifoPhysicalCheck(other);
                 Bytes(0x44, 0x8b, 0x83); Dword(JITx86_Gekko.QuantWidthOffset); // r8d = 1, 2, 4
@@ -273,7 +270,7 @@ namespace PX86.GCEmulator.Gekko
             {
                 int okay = Near(0x84);
                 Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
-                Bytes(0x81, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset); Dword(retiredBefore);
+                EmitCfgRetire(retiredBefore);
                 ImmEax(unchecked((int)pc));
                 ExitChain();
                 Patch(okay, length);
@@ -282,6 +279,19 @@ namespace PX86.GCEmulator.Gekko
             RestoreMemoryMappings();
             Patch(complete, length);
             if (gathered >= 0) Patch(gathered, length);
+        }
+
+        // HID2 bits a PSQ form requires, tested once per CFG section.
+        private void EmitPsqGuard(uint hid2, uint pc, int retiredBefore)
+        {
+            uint proven = psqProven | (pairedSectionEnabled ? 0x20000000u : 0);
+            if ((hid2 & ~proven) == 0) return;
+            LoadSpecialEax(920);
+            Bytes(0xf7, 0xd0);                                      // not eax
+            Imm(0xa9, unchecked((int)hid2));                        // test eax,mask
+            int disabled = Near(0x85);                              // the fault is out of line
+            DeferStub(disabled, () => EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true));
+            psqProven |= hid2;
         }
 
         private bool EmitQuantized(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
@@ -302,25 +312,21 @@ namespace PX86.GCEmulator.Gekko
             EmitFpAccess(pc, retiredBefore, false);
             // HID2.PSE (and LSQE for the immediate forms) must be set; HID2 is
             // constant within a CFG section, so each mask is tested once.
-            uint hid2 = indexed ? 0x20000000u : 0xA0000000u;
-            uint proven = psqProven | (pairedSectionEnabled ? 0x20000000u : 0);
-            if ((hid2 & ~proven) != 0)
-            {
-                LoadSpecialEax(920);
-                Bytes(0xf7, 0xd0);                                  // not eax
-                Imm(0xa9, unchecked((int)hid2));                    // test eax,mask
-                int enabled = Near(0x84);
-                EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
-                Patch(enabled, length);
-                psqProven |= hid2;
-            }
+            EmitPsqGuard(indexed ? 0x20000000u : 0xA0000000u, pc, retiredBefore);
             if (update && op.Ra == 0)
             {
                 EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
                 return true;
             }
             int gqrIndex = indexed ? ((op.FC >> 1) & 7) : op.GQR;
-            var (genericEdges, laneEdges) = EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex);
+            uint gqrValue = GqrValues[gqrIndex];
+            List<int> genericEdges, laneEdges;
+            if (((store ? gqrValue : gqrValue >> 16) & 7) >= 4)
+            {
+                genericEdges = EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue);
+                laneEdges = new();
+            }
+            else (genericEdges, laneEdges) = EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex);
             // GQR selects a non-float type, the access is misaligned, crosses a
             // page/reservation line, misses the RAM map, or (inside an FP run)
             // loads a value needing host MXCSR semantics: the shared handler.
@@ -328,12 +334,9 @@ namespace PX86.GCEmulator.Gekko
             ulong metadata = SlowMetadata(pc, retiredBefore, gqrIndex | (one ? 8 : 0), op.Rd, store, update, op.Ra);
             int handler = store ? HandlerQuantizedStore : HandlerQuantizedLoad;
             DeferStub(genericEdges, () => EmitSlowStub(metadata, continuation, handler));
+            // Lane checks follow a biased load: EDX is still the EA.
             if (laneEdges.Count != 0)
-                DeferStub(laneEdges, () =>
-                {
-                    Bytes(0x43, 0x03, 0x54, 0x0d, 0x00);                 // add edx,[r13+r9]: EA again
-                    EmitSlowStub(metadata, continuation, handler);
-                });
+                DeferStub(laneEdges, () => EmitSlowStub(metadata, continuation, handler));
             return true;
         }
     }

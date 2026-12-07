@@ -573,6 +573,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Command counts for the title-bar breakdown: every pipeline barrier, compute
         // dispatch and render-pass begin recorded, whichever path records it.
         internal static long CmdBarrierCount, CmdDispatchCount, CmdRenderPassCount;
+        // The stream written through a CPU copy (VkStreamBuffer cpuShadow): copied out before
+        // every queue submission.
+        internal VkStreamBuffer ShadowedStream, ShadowedStream2;
         // What the dispatches/barriers are for: CLUT loads, CLUT snapshot copies,
         // texture decodes and host->GS image uploads (title bar, per second).
         internal static long ClutLoadCount, ClutSnapshotCount, DecodeCount, UploadCount;
@@ -752,6 +755,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 signalSemaphoreInfoCount = 1,
                 pSignalSemaphoreInfos = &signal,
             };
+            ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null),
                 "vkQueueSubmit2(mid-frame)");
         }
@@ -803,6 +807,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 signalSemaphoreInfoCount = (uint)signalCount,
                 pSignalSemaphoreInfos = signals,
             };
+            ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2");
 
             if (imageAcquired)
@@ -1258,6 +1263,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 signalSemaphoreInfoCount = 1,
                 pSignalSemaphoreInfos = &signal,
             };
+            ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(readback)");
             WaitForSubmittedWork();
             // Everything has retired: the other slots hold the older work.
@@ -1289,6 +1295,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
             };
+            ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(in-slot)");
 
             slotSubmitIndex++;

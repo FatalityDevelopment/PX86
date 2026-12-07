@@ -19,10 +19,10 @@ namespace PX86.GCEmulator.HWController
                 LastError = "GX EFB-to-texture transfer is not implemented.";
                 return Gekko.Gekko.HardwareUnavailable;
             }
-            if (format > 2 || (command & 0x3000) != 0 || RAM.GX_BP_REGS[0x4E] != 256 ||
-                (RAM.GX_BP_REGS[0] & 0x200) != 0)
+            // A multisampled (anti-aliased) EFB holds one sample per pixel here.
+            if (format > 2 || (command & 0x3000) != 0 || RAM.GX_BP_REGS[0x4E] != 256)
             {
-                LastError = "GX scaled, interlaced, multisampled or depth display copy is not implemented.";
+                LastError = "GX scaled, interlaced or depth display copy is not implemented.";
                 return Gekko.Gekko.HardwareUnavailable;
             }
             if ((width & 15) != 0 || left + width > RAM.EFB_WIDTH || top + height > RAM.EFB_HEIGHT ||

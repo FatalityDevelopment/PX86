@@ -37,9 +37,7 @@ namespace PX86.GCEmulator.Gekko
                 read.Ra = 0;
                 if (!EmitMemory(ref read, pc, retiredBefore, multiple: true)) return false;
                 Bytes(0x8b, 0x93); Dword(JITx86_Gekko.MultipleAddressOffset);
-                Bytes(0x41, 0x89, 0xd1);       // mov r9d,edx
-                Bytes(0x41, 0xc1, 0xe9, 12);  // shr r9d,12
-                Bytes(0x49, 0xc1, 0xe1, 5);   // shl r9,5
+                PageIndexR9();
                 Bytes(0x4d, 0x01, 0xe9); // add r9,r13 (read map)
                 Bytes(0x41, 0x2b, 0x11);       // sub edx,[r9+0] (vBase)
                 Bytes(0x41, 0x03, 0x51, 20);   // add edx,[r9+20] (pBase)
@@ -60,13 +58,11 @@ namespace PX86.GCEmulator.Gekko
             StoreAtomicAlignmentFault(pc, retiredBefore);
             Patch(aligned, length);
             int retry = length;
-            Bytes(0x41, 0x89, 0xd1);       // mov r9d,edx
-            Bytes(0x41, 0xc1, 0xe9, 12);
-            Bytes(0x49, 0xc1, 0xe1, 5);
+            PageIndexR9();
             Bytes(0x4c, 0x03, 0x8b); Dword(JITx86_Gekko.WriteMapOffset); // add r9,[write map]: the real map
             // Mapped RAM entries always have a valid pinned backing.
             Bytes(0x4d, 0x8b, 0x51, 12);
-            Bytes(0x41, 0x83, 0x79, 8, 1); // HW must not enter native atomic RAM path
+            Bytes(0x66, 0x41, 0x83, 0x79, 28, 1); // HW must not enter native atomic RAM path
             int nonRam = Near(0x84);
             Bytes(0x41, 0x8b, 0x41, 24); // flags, ignoring the code-page slow bit:
             Imm(0x25, unchecked((int)~TLB.FLAG_SLOW)); // the store below handles code pages
@@ -107,7 +103,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x85, 0xc0);
             int translated = Near(0x84);
             Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
-            Bytes(0x81, 0x83); Dword(JITx86_Gekko.BlockInstructionsOffset); Dword(retiredBefore);
+            EmitCfgRetire(retiredBefore);
             ImmEax(unchecked((int)pc));
             ExitChain();
             Patch(translated, length);

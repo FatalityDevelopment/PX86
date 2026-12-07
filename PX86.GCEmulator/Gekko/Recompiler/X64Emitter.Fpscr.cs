@@ -64,6 +64,7 @@ namespace PX86.GCEmulator.Gekko
             }
 
             EmitFpUnitEnabled(pc, retiredBefore);
+            EmitMaterializeFprf();
             if (op.Index == Assembly.OpIndexes.ASM_MFFS)
             {
                 LoadEax(1202);

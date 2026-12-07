@@ -19,6 +19,9 @@ namespace PX86.PS2Emulator.HWController.X86
         // EE RAM DMA destination: native copy chained into the native code-cache InvalidateRange.
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, nuint, void> copyToEe;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, int, int, void> invalidateEeRange;
+        // The two copiers as native entry points, for emitted callers (SprKickX86).
+        internal static long CopyRoutine => (long)copy;
+        internal static long CopyToEeRoutine => (long)copyToEe;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ulong, nuint, ulong> fillSequence;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, void> zeroFill;
         private static readonly nint[] vifUnpackV1 = new nint[6];

@@ -1661,9 +1661,14 @@ namespace PX86.PS2Emulator.GS
             }
             // The registers before the vertex for a steady list (count of them, combo = their
             // codes in base 5: 0 NOP, 1 RGBAQ, 2 ST, 3 UV, 4 FOG), RSI the iteration's first qword.
-            void EmitSteadyBody(int count, int combo)
+            // gatherInXmm14: the caller holds RgbaqGather in XMM14 (the lean strip), so the
+            // RGBAQ shuffle takes it from there instead of loading its address.
+            void EmitSteadyBody(int count, int combo, bool gatherInXmm14 = false)
             {
                 int rest = combo;
+                // EmitPackedSt leaves the Q bits it stored in EAX (upper half clear): an RGBAQ
+                // after it, with only NOP slots between, takes Q from there.
+                bool qInRax = false;
                 for (int k = 0; k < count; k++)
                 {
                     int code = rest % 5; rest /= 5;
@@ -1671,26 +1676,44 @@ namespace PX86.PS2Emulator.GS
                     {
                         // RGBAQ: the four low bytes gathered, Q from the last ST.
                         x.MovdquLoad(0, RSI, 16 * k);
-                        x.MovReg64Imm64(RCX, (long)RgbaqGather);
-                        x.PshufbMem(0, RCX, 0);
-                        x.MovdReg32FromXmm(RAX, 0);
-                        x.Mov32(RCX, R15, Pk.PackedQBits);
-                        x.Shl64Imm(RCX, 32);
-                        x.Or64RegReg(RAX, RCX);
+                        if (gatherInXmm14)
+                            x.Pshufb(0, 14);
+                        else
+                        {
+                            x.MovReg64Imm64(RCX, (long)RgbaqGather);
+                            x.PshufbMem(0, RCX, 0);
+                        }
+                        if (qInRax)
+                        {
+                            x.MovdReg32FromXmm(RCX, 0);
+                            x.Shl64Imm(RAX, 32);
+                            x.Or64RegReg(RAX, RCX);
+                        }
+                        else
+                        {
+                            x.MovdReg32FromXmm(RAX, 0);
+                            x.Mov32(RCX, R15, Pk.PackedQBits);
+                            x.Shl64Imm(RCX, 32);
+                            x.Or64RegReg(RAX, RCX);
+                        }
                         x.MovMem64(R15, Pk.RGBAQ, RAX);
+                        qInRax = false;
                     }
                     else if (code == 2)
                     {
                         x.Mov64(R8, RSI, 16 * k); x.Mov64(R9, RSI, 16 * k + 8);
                         EmitPackedSt();
+                        qInRax = true;
                     }
                     else if (code == 3)
                     {
                         x.Mov64(R8, RSI, 16 * k);
                         EmitPackedUv();
+                        qInRax = false;
                     }
                     else if (code == 4)
                     {
+                        qInRax = false;
                         x.Mov64(RAX, RSI, 16 * k + 8);
                         x.Shr64Imm(RAX, 36); x.And32Imm(RAX, 0xFF);
                         x.MovMem64(R15, Pk.FOG, RAX);
@@ -2021,7 +2044,7 @@ namespace PX86.PS2Emulator.GS
                     x.MovMem64(R15, Pk.RGBAQ, RAX);
                 }
                 else
-                    EmitSteadyBody(count, combo);
+                    EmitSteadyBody(count, combo, gatherInXmm14: true);
 
                 // The vertex qword: past it, RSI is the next iteration.
                 x.Add64Imm(RSI, stride * 16);

@@ -61,6 +61,7 @@ namespace PX86.GCEmulator.HWController
                     case 0:
                         int main = (int)(ARAMMainAddress >> 2);
                         int aram = (int)(ARAMAddress >> 2);
+                        RAM.ResolveGpuWrites(ARAMMainAddress, 32);
                         if (ARAMDirection != 0)
                         {
                             Array.Copy(RAM.ARAM, aram, RAM.MAIN_RAM, main, 8);
@@ -129,6 +130,13 @@ namespace PX86.GCEmulator.HWController
             }
 
             RAM.DSP_HW_REGS[DSCR] |= 4;
+            RAM.ResolveGpuWrites(main, count);
+            // Instruction-RAM DMA overwrites physical DSP instruction words.
+            // Only words whose value changes invalidate their compiled heads:
+            // games re-upload the same microcode, and a block compiled from
+            // unchanged words still matches instruction RAM exactly. DSP
+            // data-RAM transfers never touch the instruction cache.
+            int changedFirst = -1, changedLast = -1;
             for (uint offset = 0; offset < count; offset += 2)
             {
                 uint byteAddress = main + offset;
@@ -142,14 +150,25 @@ namespace PX86.GCEmulator.HWController
                 }
                 else
                 {
-                    backing[dspIndex] = (ushort)(RAM.MAIN_RAM[index] >> shift);
+                    ushort value = (ushort)(RAM.MAIN_RAM[index] >> shift);
+                    if (instruction)
+                    {
+                        if (backing[dspIndex] != value)
+                        {
+                            if (changedFirst < 0) changedFirst = dspIndex;
+                            changedLast = dspIndex;
+                        }
+                        else if (changedFirst >= 0)
+                        {
+                            DSP.JITx86_DSP.InvalidateInstructionWrite(HWController.Dsp, 0, changedFirst, changedLast - changedFirst + 1);
+                            changedFirst = -1;
+                        }
+                    }
+                    backing[dspIndex] = value;
                 }
             }
-            // Instruction-RAM DMA overwrites physical DSP instruction words.
-            // The instruction entries invalidate only their recorded compiled
-            // heads; DSP data-RAM transfers never touch the instruction cache.
-            if (instruction && !toMain && count != 0)
-                DSP.JITx86_DSP.InvalidateInstructionWrite(HWController.Dsp, 0, (int)address, (int)(count / 2));
+            if (changedFirst >= 0)
+                DSP.JITx86_DSP.InvalidateInstructionWrite(HWController.Dsp, 0, changedFirst, changedLast - changedFirst + 1);
 
             // DSP DMA completes synchronously. Mark its contiguous main-RAM
             // destination once, rather than incrementing the GPU page epoch

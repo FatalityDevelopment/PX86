@@ -130,17 +130,28 @@ namespace PX86
 
         // Single emulation-thread producer and single WASAPI callback consumer.
         // The endpoint format follows each console's output sample rate.
+        //
+        // Emulators deliver PCM in bursts (one emulated frame at a time) while the
+        // device drains it in periods, so the queue level swings by about a burst plus
+        // a period. The consumer measures that swing, primes to it (again after any
+        // underrun), and holds the lowest level near a small margin by playing up to
+        // 0.5% faster or slower (linear interpolation). Rate drift between the
+        // emulated clock and the device is absorbed the same way. Only a real backlog
+        // (uncapped speed, resume) is cut, with a fade.
         private sealed class AudioOutput : WaveProvider32, IDisposable
         {
             private const int BufferFrames = 8192;
             private const int BufferMask = BufferFrames - 1;
+            private const double MaximumRateAdjust = 0.005;
             private readonly int fadeFrames;
             private readonly AudioSystem owner;
 
 
             private readonly int startupFrames;
+            private readonly int marginFrames;
             private readonly int maximumQueuedFrames;
             private readonly int retainedQueuedFrames;
+            private readonly int windowFrames;
             private WasapiOut device = null!;
 
 
@@ -150,8 +161,19 @@ namespace PX86
             private float previousLeft;
             private float previousRight;
             private bool primed;
-            private bool underrun;
             private bool initialized;
+
+            // Resampler: output lies between frames a and b at fraction phase.
+            private bool haveFrames;
+            private double phase;
+            private double rate = 1.0;
+            private float aLeft, aRight, bLeft, bRight;
+
+            // Queue level over the current measurement window.
+            private int windowHigh;
+            private int windowLow = int.MaxValue;
+            private int windowConsumed;
+            private int swing;
 
             public readonly int SampleRate;
 
@@ -160,8 +182,10 @@ namespace PX86
                 this.owner = owner;
                 SampleRate = sampleRate;
                 startupFrames = sampleRate / 100;        // Prime 10 ms on playback start.
-                maximumQueuedFrames = sampleRate * 30 / 1000;
+                marginFrames = sampleRate * 8 / 1000;    // Lowest queue level to hold.
+                maximumQueuedFrames = sampleRate * 120 / 1000;
                 retainedQueuedFrames = sampleRate * 15 / 1000;
+                windowFrames = sampleRate / 4;
                 fadeFrames = Math.Max(1, sampleRate / 1000);
             }
 
@@ -192,17 +216,74 @@ namespace PX86
                 Interlocked.Exchange(ref flushRequested, 1);
             }
 
+            private void ResetWindow()
+            {
+                windowHigh = 0;
+                windowLow = int.MaxValue;
+                windowConsumed = 0;
+            }
+
+            // The level to fill before playing: the measured swing plus the margin.
+            private int PrimeFrames() =>
+                Math.Clamp(swing + marginFrames, startupFrames, maximumQueuedFrames / 2);
+
+            private bool NextFrame(ref int read, int write, out float left, out float right)
+            {
+                if (!haveFrames)
+                {
+                    if (write - read < 2)
+                    {
+                        left = right = 0;
+                        return false;
+                    }
+                    int first = owner.samples[read & BufferMask];
+                    int second = owner.samples[(read + 1) & BufferMask];
+                    read += 2;
+                    windowConsumed += 2;
+                    aLeft = (short)first;
+                    aRight = (short)(first >> 16);
+                    bLeft = (short)second;
+                    bRight = (short)(second >> 16);
+                    phase = 0;
+                    haveFrames = true;
+                }
+                while (phase >= 1.0)
+                {
+                    if (read == write)
+                    {
+                        left = right = 0;
+                        return false;
+                    }
+                    int stereo = owner.samples[read & BufferMask];
+                    read++;
+                    windowConsumed++;
+                    aLeft = bLeft;
+                    aRight = bRight;
+                    bLeft = (short)stereo;
+                    bRight = (short)(stereo >> 16);
+                    phase -= 1.0;
+                }
+                float t = (float)phase;
+                left = aLeft + (bLeft - aLeft) * t;
+                right = aRight + (bRight - aRight) * t;
+                phase += rate;
+                return true;
+            }
+
             public override int Read(float[] buffer, int offset, int sampleCount)
             {
                 if (Interlocked.Exchange(ref flushRequested, 0) != 0)
                 {
                     owner.NativeState->ReadFrame = Volatile.Read(ref owner.NativeState->WriteFrame);
                     primed = false;
-                    underrun = false;
                     recoveryFrames = 0;
                     underrunFrames = 0;
                     previousLeft = 0;
                     previousRight = 0;
+                    haveFrames = false;
+                    rate = 1.0;
+                    swing = 0;
+                    ResetWindow();
                 }
 
                 int read = owner.NativeState->ReadFrame;
@@ -212,25 +293,26 @@ namespace PX86
                 // Bound host-device latency without disturbing the emulated DSP timeline.
                 if (available > maximumQueuedFrames)
                 {
-                    Interlocked.Add(ref owner.DroppedPCMFrames, available - retainedQueuedFrames);
-                    read = write - retainedQueuedFrames;
+                    int retain = Math.Max(retainedQueuedFrames, PrimeFrames());
+                    Interlocked.Add(ref owner.DroppedPCMFrames, available - retain);
+                    read = write - retain;
                     Volatile.Write(ref owner.NativeState->ReadFrame, read);
-                    available = retainedQueuedFrames;
+                    available = retain;
                     recoveryFrames = fadeFrames;
                     previousLeft = 0;
                     previousRight = 0;
+                    haveFrames = false;
+                    ResetWindow();
                 }
 
-                if (!primed)
+                if (!primed && available >= PrimeFrames())
                 {
-                    if (available < startupFrames)
-                    {
-                        Array.Clear(buffer, offset, sampleCount);
-                        return sampleCount;
-                    }
-
                     primed = true;
+                    recoveryFrames = fadeFrames;
+                    ResetWindow();
                 }
+                if (primed && available > windowHigh)
+                    windowHigh = available;
 
                 int end = offset + sampleCount;
                 for (int i = offset; i + 1 < end; i += 2)
@@ -238,21 +320,8 @@ namespace PX86
                     float left;
                     float right;
 
-                    if (read != write)
+                    if (primed && NextFrame(ref read, write, out left, out right))
                     {
-                        int stereo = owner.samples[read & BufferMask];
-                        read++;
-                        left = (short)stereo;
-                        right = (short)(stereo >> 16);
-
-                        if (underrun)
-                        {
-                            underrun = false;
-                            recoveryFrames = fadeFrames;
-                            previousLeft = 0;
-                            previousRight = 0;
-                        }
-
                         if (recoveryFrames > 0)
                         {
                             float blend = (fadeFrames - recoveryFrames + 1) / (float)fadeFrames;
@@ -263,11 +332,16 @@ namespace PX86
                     }
                     else
                     {
-                        if (!underrun)
+                        if (primed)
                         {
+                            // Ran dry: fade out, then wait for a full prime again.
                             Interlocked.Increment(ref owner.UnderrunEvents);
-                            underrun = true;
+                            primed = false;
                             underrunFrames = fadeFrames;
+                            // Grow the prime when a dry spell shows it was too small;
+                            // completed windows bring it back to the measured swing.
+                            swing = Math.Max(swing, windowHigh);
+                            ResetWindow();
                         }
 
                         if (underrunFrames > 0)
@@ -296,6 +370,22 @@ namespace PX86
                     buffer[end - 1] = 0;
 
                 Volatile.Write(ref owner.NativeState->ReadFrame, read);
+
+                if (primed)
+                {
+                    // The level left after this period is the window's low point.
+                    int remaining = write - read;
+                    if (remaining < windowLow)
+                        windowLow = remaining;
+                    if (windowConsumed >= windowFrames)
+                    {
+                        swing = Math.Max(0, windowHigh - windowLow);
+                        // Remove the low point's distance from the margin over about two seconds.
+                        double adjust = (windowLow - marginFrames) / (2.0 * SampleRate);
+                        rate = 1.0 + Math.Clamp(adjust, -MaximumRateAdjust, MaximumRateAdjust);
+                        ResetWindow();
+                    }
+                }
                 return sampleCount;
             }
 

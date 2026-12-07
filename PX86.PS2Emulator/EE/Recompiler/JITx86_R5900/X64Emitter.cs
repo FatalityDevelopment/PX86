@@ -195,6 +195,18 @@ namespace PX86.PS2Emulator.EE
             // Kind 2: where the op's direct access begins, for an EE hardware access the
             // rare path finds is plain storage (0 = none).
             public int FastAt;
+            // Kind 1 from a reused base's range check: 1 + the index of the op's special
+            // (hardware) path, which the resolve sends a ramType > CACHED page to (0 = none).
+            public int SpecialPlusOne;
+            // Kind 10: VU0 flag-cycle advances still pending at the op (added before the
+            // exception, as each earlier macro would have added its own).
+            public int PendingFlagCycle;
+            // Kind 2/3: the common path tested ramType in the MapEntry (R10) without loading
+            // it; the rare path loads it into its register first.
+            public bool ReloadRamType;
+            // Kind 1: the op computed its address in ECX (no RDX copy); ECX is vAddr - the
+            // slot's vBase at the range check, so the resolve first rebuilds RDX = vAddr.
+            public bool AddrInRcx;
         }
 
         public readonly DeferredMemoryPath[] DeferredMemoryPaths = new DeferredMemoryPath[8192];
@@ -599,11 +611,27 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Lea32(X64Reg dst, X64Reg baseReg, int disp)
+        {
+            Rex(false, dst, baseReg);
+            U8(0x8D);
+            ModRmDisp32(Low3(dst), baseReg, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Lea64(X64Reg dst, X64Reg baseReg, int disp)
         {
             Rex(true, dst, baseReg);
             U8(0x8D);
             ModRmDisp32(Low3(dst), baseReg, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Lea32BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            RexBaseIndex(false, dst, index, baseReg, false);
+            U8(0x8D);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp, 0);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1014,6 +1042,15 @@ namespace PX86.PS2Emulator.EE
             U8(0x81);
             U8((byte)(0xE8 | Low3(dst)));
             I32(imm);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        // cmp reg8, byte [base + disp] (AL/CL/DL/BL or R8B-R15B only: no REX-only byte regs).
+        public void Cmp8RegMem(X64Reg reg, X64Reg baseReg, int disp)
+        {
+            Rex(false, reg, baseReg);
+            U8(0x3A);
+            ModRmDisp32(Low3(reg), baseReg, disp);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2772,6 +2809,23 @@ namespace PX86.PS2Emulator.EE
             RexBaseIndex(true, dst, index, baseReg, false);
             U8(0x8B);
             ModRmBaseIndex(Low3(dst), baseReg, index, disp);
+        }
+
+        // scale: 0..3 for x1/x2/x4/x8.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Cmp32BaseIndexScaleDisp(X64Reg left, X64Reg baseReg, X64Reg index, byte scale, int disp)
+        {
+            RexBaseIndex(false, left, index, baseReg, false);
+            U8(0x3B);
+            ModRmBaseIndex(Low3(left), baseReg, index, disp, scale);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Mov64BaseIndexScaleDisp(X64Reg dst, X64Reg baseReg, X64Reg index, byte scale, int disp)
+        {
+            RexBaseIndex(true, dst, index, baseReg, false);
+            U8(0x8B);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp, scale);
         }
 
         public void Mov32BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)

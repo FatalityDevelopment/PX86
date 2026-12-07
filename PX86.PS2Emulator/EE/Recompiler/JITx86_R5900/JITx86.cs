@@ -1185,7 +1185,9 @@ namespace PX86.PS2Emulator.EE
         internal static readonly IntPtr NativeEeHwLoad128Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwLoad128;
         internal static readonly IntPtr NativeEeHwStore8Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore8;
         internal static readonly IntPtr NativeEeHwStore16Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore16;
-        internal static readonly IntPtr NativeEeHwStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore32;
+        // The SPR DMA kick runs natively in front of the managed store (SprKickX86).
+        internal static readonly IntPtr NativeEeHwStore32Ptr = PX86.PS2Emulator.HWController.SprKickX86.BuildStore32(
+            (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore32);
         internal static readonly IntPtr NativeEeHwStore64Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore64;
         internal static readonly IntPtr NativeEeHwStore128Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeEeHwStore128;
 

@@ -660,6 +660,18 @@ namespace PX86.PS2Emulator.EE
             FpuBinaryEmitters[(int)binOp](x);
         }
 
+        // One unsigned check for both exceptional exponents (0 and 255): (bits << 1) puts
+        // the exponent in the top byte, adding 1 << 24 wraps 255 to 0 and takes 0 to 1
+        // with nothing carried in from the mantissa, so the sum is below 2 << 24 exactly
+        // for those two. One LEA forms it; the jump is taken for them.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static int EmitExceptionalExponentJump(X64Emitter x, X64Reg temp, X64Reg bits)
+        {
+            x.Lea32BaseIndexDisp(temp, bits, bits, 0x01000000);
+            x.Cmp32Imm(temp, 0x01FFFFFF);
+            return x.JbeRel32Placeholder();
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitLoadFpuDoubleToXmmFastFinite(X64Emitter x, X64RegPlan p, int freg, X64Reg temp, byte xmm)
         {
@@ -674,31 +686,23 @@ namespace PX86.PS2Emulator.EE
                 X86InstructionSet.FpuOperandCache.RememberRead(x, p, freg, xmm);
                 return;
             }
-            // One unsigned exponent-range check covers both exceptional encodings:
-            // exp == 0 underflows to 0xFFFFFFFF after subtracting one, and exp ==
-            // 0x7F800000 becomes 0x7F7FFFFF. Every finite nonzero exponent is below
-            // that threshold. This removes one compare/branch from normal operands.
             x.Mov32(temp, p.FPrBase, p.FprOffsetFromBase(freg << FprShift));
-            x.MovReg32Reg32(X64Reg.R10, temp);
-            x.And32Imm(X64Reg.R10, 0x7F800000);
-            x.Sub32Imm(X64Reg.R10, 1);
-            x.Cmp32Imm(X64Reg.R10, unchecked((int)(PosInfinity - 1)));
-            int exceptional = x.JaeRel32Placeholder();
+            int exceptional = EmitExceptionalExponentJump(x, X64Reg.R10, temp);
+            // An exponent of 0 or 255 is canonicalized after the block body, then rejoins
+            // at the MOVD: a normal operand runs straight through.
+            int canonical = x.Position;
             x.MovdXmmFromReg32(xmm, temp);
-            int done = x.JmpRel32Placeholder();
-
-            x.PatchRel32(exceptional, x.Position);
-            // Signed zeros already have the exact PS2-normalized encoding. They
-            // appear frequently in geometry/math workloads and should not pay the
-            // full denormal/NaN canonicalization sequence.
-            x.MovReg32Reg32(X64Reg.R10, temp);
-            x.And32Imm(X64Reg.R10, 0x7FFFFFFF);
-            x.Cmp32Imm(X64Reg.R10, 0);
-            int signedZero = x.JzRel32Placeholder();
-            EmitFpuDoubleNormalizeBits(x, temp);
-            x.PatchRel32(signedZero, x.Position);
-            x.MovdXmmFromReg32(xmm, temp);
-            x.PatchRel32(done, x.Position);
+            x.AddColdPath(exceptional, c =>
+            {
+                // Signed zeros already have the exact PS2-normalized encoding.
+                c.MovReg32Reg32(X64Reg.R10, temp);
+                c.And32Imm(X64Reg.R10, 0x7FFFFFFF);
+                c.Cmp32Imm(X64Reg.R10, 0);
+                int signedZero = c.JzRel32Placeholder();
+                EmitFpuDoubleNormalizeBits(c, temp);
+                c.PatchRel32(signedZero, c.Position);
+                c.PatchRel32(c.JmpRel32Placeholder(), canonical);
+            });
             X86InstructionSet.FpuOperandCache.RememberRead(x, p, freg, xmm);
         }
 
@@ -899,59 +903,53 @@ namespace PX86.PS2Emulator.EE
             // Normal finite results are the overwhelming common case. Check the
             // exponent range once and clear the current exception flags directly;
             // preserve the existing exact overflow/denormal/zero handling below.
-            x.MovReg32Reg32(p.T2, bits);
-            x.And32Imm(p.T2, 0x7F800000);
-            x.Sub32Imm(p.T2, 1);
-            x.Cmp32Imm(p.T2, unchecked((int)(PosInfinity - 1)));
-            int exceptional = x.JaeRel32Placeholder();
+            X64Reg t2 = p.T2;
+            X64Reg fcrBase = p.FCrBase;
+            int fcr31 = p.FcrOffsetFromBase(FcrOff(31));
+            int exceptional = EmitExceptionalExponentJump(x, t2, bits);
             uint clearMask = 0;
             if ((overflowFlags & FpuFlagO) != 0) clearMask |= FpuFlagO;
             if ((underflowFlags & FpuFlagU) != 0) clearMask |= FpuFlagU;
             if (clearMask != 0)
-                ClearFcr31(x, p, clearMask);
-            int normalDone = x.JmpRel32Placeholder();
+                x.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~clearMask));
+            // An exponent of 0 or 255 is settled after the block body, then rejoins here:
+            // a normal result runs straight through.
+            int done = x.Position;
+            x.AddColdPath(exceptional, c =>
+            {
+                // Overflow: if ((bits & ~sign) == +inf) { bits = sign | PosFmax; FCR31 |= overflowFlags; }
+                c.MovReg32Reg32(t2, bits);
+                c.And32Imm(t2, 0x7FFFFFFF);
+                c.Cmp32Imm(t2, unchecked((int)PosInfinity));
+                int noOverflow = c.JnzRel32Placeholder();
+                c.And32Imm(bits, unchecked((int)0x80000000u));
+                c.Or32Imm(bits, unchecked((int)PosFmax));
+                c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)overflowFlags));
+                c.PatchRel32(c.JmpRel32Placeholder(), done);
 
-            x.PatchRel32(exceptional, x.Position);
-            // Overflow: if ((bits & ~sign) == +inf) { bits = sign | PosFmax; FCR31 |= overflowFlags; return; }
-            x.MovReg32Reg32(p.T2, bits);
-            x.And32Imm(p.T2, 0x7FFFFFFF);
-            x.Cmp32Imm(p.T2, unchecked((int)PosInfinity));
-            int noOverflow = x.JnzRel32Placeholder();
+                c.PatchRel32(noOverflow, c.Position);
+                // Underflow: if exp == 0 && mantissa != 0 { bits &= sign; clear stale O; set U/SU. }
+                c.MovReg32Reg32(t2, bits);
+                c.And32Imm(t2, 0x7F800000);
+                c.Cmp32Imm(t2, 0);
+                int noUnderflow = c.JnzRel32Placeholder();
+                c.MovReg32Reg32(t2, bits);
+                c.And32Imm(t2, 0x007FFFFF);
+                c.Cmp32Imm(t2, 0);
+                int zeroMantissa = c.JzRel32Placeholder();
+                c.And32Imm(bits, unchecked((int)0x80000000u));
+                if ((overflowFlags & FpuFlagO) != 0)
+                    c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~FpuFlagO));
+                c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)underflowFlags));
+                c.PatchRel32(c.JmpRel32Placeholder(), done);
 
-            x.And32Imm(bits, unchecked((int)0x80000000u));
-            x.Or32Imm(bits, unchecked((int)PosFmax));
-            OrFcr31(x, p, overflowFlags);
-            int done = x.JmpRel32Placeholder();
-
-            x.PatchRel32(noOverflow, x.Position);
-
-            // Underflow: if exp == 0 && mantissa != 0 { bits &= sign; clear stale O; set U/SU. }
-            // Do not clear O on the common path here; combine the common O|U clear into one RMW below.
-            x.MovReg32Reg32(p.T2, bits);
-            x.And32Imm(p.T2, 0x7F800000);
-            x.Cmp32Imm(p.T2, 0);
-            int noUnderflow = x.JnzRel32Placeholder();
-
-            x.MovReg32Reg32(p.T2, bits);
-            x.And32Imm(p.T2, 0x007FFFFF);
-            x.Cmp32Imm(p.T2, 0);
-            int zeroMantissa = x.JzRel32Placeholder();
-
-            x.And32Imm(bits, unchecked((int)0x80000000u));
-            if ((overflowFlags & FpuFlagO) != 0)
-                ClearFcr31(x, p, FpuFlagO);
-            OrFcr31(x, p, underflowFlags);
-            int underflowDone = x.JmpRel32Placeholder();
-
-            // Normal/zero result: clear both current O and U in one memory RMW where both apply.
-            x.PatchRel32(noUnderflow, x.Position);
-            x.PatchRel32(zeroMantissa, x.Position);
-            if (clearMask != 0)
-                ClearFcr31(x, p, clearMask);
-
-            x.PatchRel32(underflowDone, x.Position);
-            x.PatchRel32(done, x.Position);
-            x.PatchRel32(normalDone, x.Position);
+                // Zero result: clear both current O and U in one memory RMW where both apply.
+                c.PatchRel32(noUnderflow, c.Position);
+                c.PatchRel32(zeroMantissa, c.Position);
+                if (clearMask != 0)
+                    c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~clearMask));
+                c.PatchRel32(c.JmpRel32Placeholder(), done);
+            });
         }
 
         private delegate int FpuCompareBranchEmitter(X64Emitter x);

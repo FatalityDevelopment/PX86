@@ -21,11 +21,19 @@ namespace PX86.GCEmulator.DSP
         // compiler owner. Clear their contents between heads, retain capacity.
         // Runtime invalidation still uses only each instruction's owner list.
         private static readonly HashSet<int> visitedHeads = new(256);
+        private const int CheckpointInterval = 32;
+        // A conditional branch, call, return or IF tests SR status bits.
+        private static bool ReadsStatus(ref ICacheEntry op) => op.Flags < 15 && op.Index is
+            O.ASM_JMP or O.ASM_JR or O.ASM_CALL or O.ASM_CALLR or O.ASM_RET or O.ASM_RTI or O.ASM_IF;
+        private static readonly List<(int Site, int PreciseOffset)> fastCheckpoints = new(8), guardedCheckpoints = new(8);
         private static readonly HashSet<int> ownedWords = new(512);
         private static readonly Dictionary<int, (int Fast, int Precise, int Ordinal, int FastPending, int Mode, bool Wrap,
             uint FastAccumulators, uint PreciseAccumulators)> emittedLabels = new(256);
         private static readonly List<(ICacheEntry Op, ushort Pc, int Position, bool Observe, bool Conditional, bool First,
             bool Inline, int Ahead, bool Branch)> emittedOps = new(256);
+        // Per emitted instruction: dead SR status proof (see NextOverwritesFlags).
+        // Record: the status may be left as a lazy record (LazyStatusOk).
+        private static readonly List<(bool Kill, bool Lazy, bool Record)> emittedFlagKills = new(256);
         // Decoded lookahead belongs only to this compilation, never to runtime
         // instruction ownership. Generation changes before every native head.
         private static readonly ICacheEntry[] decodedWork = new ICacheEntry[4096];
@@ -166,7 +174,7 @@ namespace PX86.GCEmulator.DSP
         // takes the unchanged variants that follow the guard.
         private static byte[]? EmitLoopSpecializedHead(DSP cpu, int backing, int head,
             List<(ICacheEntry Op, ushort Pc, int Position, bool Observe, bool Conditional, bool First,
-                bool Inline, int Ahead, bool Branch)> ops)
+                bool Inline, int Ahead, bool Branch)> ops, List<(bool Kill, bool Lazy, bool Record)> flagKills)
         {
             int baseAddress = backing == 0 ? 0 : 0x8000;
             ushort headPc = unchecked((ushort)(baseAddress + head));
@@ -185,6 +193,7 @@ namespace PX86.GCEmulator.DSP
             int mode = cpu.R[DSP.SR] & X64DspEmitter.ModeBits;
             bool wrap = cpu.R[8] == 0xFFFF && cpu.R[9] == 0xFFFF && cpu.R[10] == 0xFFFF && cpu.R[11] == 0xFFFF;
             X64DspEmitter body = new(loopEmission) { WrapKnown = wrap, OmitHardwareLoopChecks = true, AggregateRetirement = true, backingBase = baseAddress,
+                LazyStatusHooks = true,
                
                 ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode };
             int bodyStart = body.Length;
@@ -194,6 +203,11 @@ namespace PX86.GCEmulator.DSP
                 ICacheEntry op = o.Op;
                 body.AheadWordWidth = o.Ahead;
                 body.SetLocalJmpBackedge(-1, -1, false, 0);
+                // The instruction ending at E is followed by the loop-end
+                // observer, not by the straight-line successor.
+                body.NextOverwritesFlags = i < last && flagKills[i].Kill;
+                body.FlagsEventLazy = flagKills[i].Lazy;
+                body.LazyStatusOk = flagKills[i].Record;
                 if (!body.EmitDSPInstruction(ref op, o.Pc, o.Position, backing, true,
                     o.Observe, o.Conditional, o.First, false, out bool terminal) || terminal)
                     return null;
@@ -209,13 +223,19 @@ namespace PX86.GCEmulator.DSP
             int other1 = gate.Jcc(5);
             gate.Cmp16ImmMemory(12, 12 * 2, headPc);
             int other2 = gate.Jcc(5);
+            // The head's fast entry needs only its first checkpoint segment:
+            // the first iteration must itself fit the slice here.
+            gate.Load64(0, 13, JITx86_DSP.OffsetCycles);
+            gate.AddImm(0, last + 1, true);
+            gate.Cmp64Memory(0, 3, JITx86_DSP.OffsetSliceEnd);
+            int other3 = gate.Jcc(7);
             int gateLength = gate.Length;
             ReadOnlySpan<byte> gateCode = gate.Code;
             byte[] result = new byte[gateLength + bodyCode.Length];
             gateCode.CopyTo(result);
             bodyCode.CopyTo(result.AsSpan(gateLength));
             // Mismatch: the unchanged variants start right after this one.
-            foreach (int at in new[] { other1, other2 })
+            foreach (int at in new[] { other1, other2, other3 })
             {
                 int relative = result.Length - (at + 4);
                 for (int b = 0; b < 4; b++) result[at + b] = (byte)(relative >> (b * 8));
@@ -268,14 +288,14 @@ namespace PX86.GCEmulator.DSP
                 if (op.ExtIndex != 0) return false;
                 if (ends[(path[i].Pc + op.Width - 1) & 0xFFFF]) return false;
                 List<int> r = new(), w = new();
+                bool unclassified = false;   // a written register outside the tracked groups
                 void WriteRegister(uint register)
                 {
                     int group = RegisterGroup(register);
-                    if (group < 0) throw new InvalidOperationException();
+                    if (group < 0) { unclassified = true; return; }
                     w.Add(group);
                     if (group is GroupAc0 or GroupAc1) r.Add(GroupSrMode);
                 }
-                try
                 {
                     switch (op.Index)
                     {
@@ -336,7 +356,7 @@ namespace PX86.GCEmulator.DSP
                             return false;
                     }
                 }
-                catch (InvalidOperationException) { return false; }
+                if (unclassified) return false;
                 reads[i] = r; writes[i] = w;
                 foreach (int group in w) written.Add(group);
             }
@@ -417,8 +437,10 @@ namespace PX86.GCEmulator.DSP
             int mode = cpu.R[DSP.SR] & X64DspEmitter.ModeBits;
             bool wrap = cpu.R[8] == 0xFFFF && cpu.R[9] == 0xFFFF && cpu.R[10] == 0xFFFF && cpu.R[11] == 0xFFFF;
             X64DspEmitter fast = new(fastEmission) { WrapKnown = wrap, AggregateRetirement = true, LoopEnds = ends,
-                ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode };
-            X64DspEmitter precise = new(preciseEmission) { LoopEnds = ends };
+                ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode, LazyStatusHooks = true };
+            // Precise computes status eagerly but honors a record left by a
+            // fast variant that continued here at a checkpoint.
+            X64DspEmitter precise = new(preciseEmission) { LoopEnds = ends, LazyStatusHooks = true };
             // Fast heads need not pay a hardware-loop check after every safe
             // instruction. Unlike the old full-head eligibility test, this
             // emitter keeps the guarded prefix even when later opcodes are
@@ -427,7 +449,8 @@ namespace PX86.GCEmulator.DSP
             {
                 ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode, WrapKnown = wrap,
                 OmitHardwareLoopChecks = true,
-                AggregateRetirement = true
+                AggregateRetirement = true,
+                LazyStatusHooks = true
             };
             bool prefixOpen = true;
             // When the first unsafe opcode is reached, finish the optimized
@@ -457,8 +480,29 @@ namespace PX86.GCEmulator.DSP
             // Per instruction: what the fast variant was emitted with, for the
             // loop-specialized variant below.
             emittedOps.Clear();
-            while (position < words.Length && instructions < 256)
+            emittedFlagKills.Clear();
+            // A head entered inside code another head already covers (a slice
+            // that ran out mid-block resumes there) stays short: compiling
+            // the full 256-op window again from every resume point filled the
+            // code arena and recompiled everything (Paper Mario's audio).
+            int headLimit = state->ResumeKey == (backing << 16 | head) && cache[head].ownerCount != 0 ? 32 : 256;
+            fastCheckpoints.Clear();
+            guardedCheckpoints.Clear();
+            while (position < words.Length && instructions < headLimit)
             {
+                // Every CheckpointInterval instructions the fast variants test
+                // the next segment against the slice and otherwise continue in
+                // the precise variant here, so a long head runs fast whenever
+                // its first segment fits (not only when all of it does). The
+                // precise code at this point assumes no cached accumulators.
+                if (instructions > 0 && instructions % CheckpointInterval == 0)
+                {
+                    precise.cachedAccumulators = 0;
+                    int preciseAt = precise.Length;
+                    fastCheckpoints.Add((fast.EmitBudgetCheckpoint(CheckpointInterval), preciseAt));
+                    if (prefixOpen)
+                        guardedCheckpoints.Add((loopGuarded.EmitBudgetCheckpoint(CheckpointInterval), preciseAt));
+                }
                 // Do not unroll a guest cycle back-edge indefinitely. The
                 // native chain handles a repeated head and its cycle budget.
                 if (!visitedHeads.Add(position)) break;
@@ -577,13 +621,39 @@ namespace PX86.GCEmulator.DSP
                 // this one in the same straight line, with no boundary
                 // observation in between) rewrites bits 0..5.
                 bool nextKills = false;
+                // A conditional instruction ahead reads the status: compute it
+                // now. Otherwise an unproven status is left as a lazy record.
+                bool readerAhead = false;
+                // Only the conditional hardware-event exit at the next boundary
+                // observes status: that exit materializes it (lazy status).
+                bool eventOnly = HasConditionalMemoryBoundary(ref op) &&
+                    (IsDirectDataRamMemory(ref op) || PreservesDSPBoundaryState(ref op));
                 {
                     int next = inlineTarget ? target : position + op.Width;
-                    bool observeNext = HasConditionalMemoryBoundary(ref op) ||
-                        (!IsDirectDataRamMemory(ref op) && !PreservesDSPBoundaryState(ref op));
+                    bool observeNext = !eventOnly && (HasConditionalMemoryBoundary(ref op) ||
+                        (!IsDirectDataRamMemory(ref op) && !PreservesDSPBoundaryState(ref op)));
+                    // An observed boundary skips the proof; a conditional
+                    // successor still reads the status at once.
+                    if (observeNext && (uint)next < (uint)words.Length && next != position)
+                    {
+                        if (decodedGeneration[next] != compileGeneration)
+                        {
+                            int nextIndex = Assembly.Fetch(words[next]);
+                            ICacheEntry decoded = default;
+                            if (nextIndex >= 0 && Assembly.FetchRegs(words, next, nextIndex, &decoded) >= 0)
+                            {
+                                decodedWork[next] = decoded;
+                                decodedGeneration[next] = compileGeneration;
+                            }
+                        }
+                        if (decodedGeneration[next] == compileGeneration) readerAhead = ReadsStatus(ref decodedWork[next]);
+                    }
                     // Status can stay dead across register-only instructions
                     // until a full overwrite. Stop at any observer or edge.
+                    // A checkpoint may continue in the precise variant, which
+                    // can link out before the overwrite: stop there.
                     for (int ahead = 1; !observeNext && ahead <= 8 && instructions + ahead < 256 &&
+                        (instructions + ahead) % CheckpointInterval != 0 &&
                         (uint)next < (uint)words.Length && next != position && !visitedHeads.Contains(next); ahead++)
                     {
                         if (decodedGeneration[next] != compileGeneration)
@@ -597,12 +667,16 @@ namespace PX86.GCEmulator.DSP
                         ICacheEntry nextOp = decodedWork[next];
                         if (X64DspEmitter.WritesAllAccumulatorFlags(ref nextOp))
                         {
-                            // A memory extension runs before the primary and
-                            // may fail before its SR overwrite. Keep the old
-                            // status observable on that exit as well.
-                            nextKills = nextOp.ExtIndex == 0 || nextOp.ExtIndex is
-                                PX86.DSP16.ExtensionOpIndexes.ASM_DR or PX86.DSP16.ExtensionOpIndexes.ASM_IR or
-                                PX86.DSP16.ExtensionOpIndexes.ASM_NR or PX86.DSP16.ExtensionOpIndexes.ASM_MV;
+                            // A memory extension runs before the primary. Its
+                            // only exit before the SR overwrite is a fatal bus
+                            // error (the run stops); an MMIO event is acted on
+                            // at the boundary after this primary.
+                            nextKills = true;
+                            break;
+                        }
+                        if (ReadsStatus(ref nextOp))
+                        {
+                            readerAhead = true;
                             break;
                         }
                         if (nextOp.ExtIndex != 0 ||
@@ -625,6 +699,9 @@ namespace PX86.GCEmulator.DSP
                     }
                 }
                 fast.NextOverwritesFlags = loopGuarded.NextOverwritesFlags = nextKills;
+                fast.FlagsEventLazy = loopGuarded.FlagsEventLazy = eventOnly;
+                bool record = !nextKills && !readerAhead;
+                fast.LazyStatusOk = loopGuarded.LazyStatusOk = record;
                 bool fastValid = fast.EmitDSPInstruction(ref op, pc, position, backing, true,
                     observePreviousInstruction, conditionalMemoryBoundary, firstInstruction, inlineTarget, out bool branch);
                 bool preciseValid = precise.EmitDSPInstruction(ref op, pc, position, backing, false,
@@ -649,6 +726,7 @@ namespace PX86.GCEmulator.DSP
                 }
                 emittedOps.Add((op, pc, position, observePreviousInstruction, conditionalMemoryBoundary,
                     firstInstruction, inlineTarget, width, branch));
+                emittedFlagKills.Add((nextKills, eventOnly, record));
                 if (trace != null)
                     trace.Add(new TraceInstruction(pc, op.Raw0, op.Raw1, op.Width, op.Index,
                         op.ExtIndex, nativeStart, fast.Length - nativeStart));
@@ -699,7 +777,7 @@ namespace PX86.GCEmulator.DSP
                 guard.Patch(useChecked, guard.Length + optimized.Length);
             }
             ReadOnlySpan<byte> gate = guard.Code;
-            byte[]? loopCode = EmitLoopSpecializedHead(cpu, backing, head, emittedOps);
+            byte[]? loopCode = EmitLoopSpecializedHead(cpu, backing, head, emittedOps, emittedFlagKills);
 
             X64DspEmitter modeGate = new(modeEmission);
             int generic = -1;
@@ -744,6 +822,13 @@ namespace PX86.GCEmulator.DSP
                 System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
                     code.Slice(source), target - source - 4);
             }
+            foreach (var (site, at) in fastCheckpoints)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+                    code.Slice(fastOffset + site), preciseOffset + at - (fastOffset + site) - 4);
+            if (!optimized.IsEmpty)
+                foreach (var (site, at) in guardedCheckpoints)
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+                        code.Slice(optimizedOffset + site), preciseOffset + at - (optimizedOffset + site) - 4);
             nint entry = AllocateBlock(code);
             if (entry == 0)
             {
@@ -763,7 +848,8 @@ namespace PX86.GCEmulator.DSP
             // Decoder fields on an instruction entry are owned by FetchRegs;
             // publication changes only native head fields.
             cache[head].nativeEntry = entry;
-            cache[head].nativeCount = instructions;
+            // Budget the fast entry needs: its first checkpoint segment.
+            cache[head].nativeCount = Math.Min(instructions, CheckpointInterval);
             cache[head].nativeSlowOffset = preciseOffset;
             cache[head].isBlockHead = 1;
             cache[head].cacheValid = 1;

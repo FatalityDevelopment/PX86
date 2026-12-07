@@ -79,12 +79,10 @@ namespace PX86.GCEmulator.Gekko
             pages.Add(address >> 12, firstMap);
             uint originalExceptionCause = cpu.runState->ExceptionCause;
 
-            // Reachability, not an already-published native head, defines the
-            // compiler CFG. Source words can legitimately belong to several
-            // compiled heads; RegisterBlockOwners records each physical word
-            // and invalidates exactly the heads affected by a write. Ending a
-            // scan at an existing head artificially fragments long B/BL/BC
-            // paths and forces repeated native-chain transitions.
+            // Match EE branch discovery: forward branches may extend the CFG,
+            // but an existing compiled target uses its native chain entry.
+            // Calls can still retain a callee; physical instruction owners
+            // invalidate every compiled head that includes its source words.
 
             Dictionary<uint, Instruction> retained = work.Retained;
             HashSet<uint> queued = work.Queued;
@@ -97,9 +95,32 @@ namespace PX86.GCEmulator.Gekko
             pending.Push(address);
             queued.Add(address);
 
-            void Queue(uint target)
+            void Queue(uint target, bool branchTarget = false)
             {
-                if ((target & 3) == 0 && queued.Add(target)) pending.Push(target);
+                if ((target & 3) != 0 || queued.Contains(target)) return;
+                if (branchTarget && target != address)
+                {
+                    if (!pages.TryGetValue(target >> 12, out TLB.MapEntry mapping))
+                    {
+                        int translation = cpu.tlb.Translate(target, false, true, out mapping, out _);
+                        cpu.runState->ExceptionCause = originalExceptionCause;
+                        if (translation != 0) return;
+                        pages.Add(target >> 12, mapping);
+                    }
+                    if ((uint)mapping.backingIndex < (uint)cpu.RegionCaches.Length)
+                    {
+                        Assembly.ICacheEntry[] cache = cpu.RegionCaches[mapping.backingIndex];
+                        uint index = unchecked(target - mapping.vBase) >> 2;
+                        if (index < (uint)cache.Length)
+                        {
+                            ref Assembly.ICacheEntry head = ref cache[index];
+                            if (head.cacheValid != 0 && head.isBlockHead != 0 && head.isBlockJit != 0 &&
+                                head.x86PC == target && head.x86DelegatePtr != 0) return;
+                        }
+                    }
+                }
+                queued.Add(target);
+                pending.Push(target);
             }
 
             while (pending.Count != 0 && retained.Count < maximumInstructions)
@@ -126,25 +147,41 @@ namespace PX86.GCEmulator.Gekko
                     continue;
                 }
                 uint raw = table.backing32[indexInBacking];
-                int opIndex = Assembly.Fetch(raw);
-                if (opIndex < 0)
+                Assembly.ICacheEntry[] cache = cpu.RegionCaches[map.backingIndex];
+                if (indexInBacking >= (uint)cache.Length) continue;
+                Assembly.ICacheEntry op = cache[indexInBacking];
+                int opIndex = op.Index;
+                if (op.Width != 4 || op.Raw32 != raw)
                 {
-                    if (pc == address)
+                    opIndex = Assembly.Fetch(raw);
+                    if (opIndex < 0)
                     {
-                        cpu.LastError = $"Gekko JIT instruction unavailable at 0x{pc:X8}: 0x{raw:X8}, decode {opIndex}.";
-                        return opIndex == Gekko.UnknownInstruction ? Gekko.UnknownInstruction : Gekko.HardwareUnavailable;
+                        if (pc == address)
+                        {
+                            cpu.LastError = $"Gekko JIT instruction unavailable at 0x{pc:X8}: 0x{raw:X8}, decode {opIndex}.";
+                            return opIndex == Gekko.UnknownInstruction ? Gekko.UnknownInstruction : Gekko.HardwareUnavailable;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Assembly.ICacheEntry op = default;
-                if (Assembly.FetchRegs(raw, opIndex, &op) != 4)
-                {
-                    if (pc == address)
+                    op = default;
+                    if (Assembly.FetchRegs(raw, opIndex, &op) != 4)
                     {
-                        cpu.LastError = $"Gekko JIT decode unavailable at 0x{pc:X8}: 0x{raw:X8}.";
-                        return Gekko.HardwareUnavailable;
+                        if (pc == address)
+                        {
+                            cpu.LastError = $"Gekko JIT decode unavailable at 0x{pc:X8}: 0x{raw:X8}.";
+                            return Gekko.HardwareUnavailable;
+                        }
+                        continue;
                     }
-                    continue;
+                    // Share the CPU's decoded physical instruction, as EE does.
+                    // FetchRegs clears Reserved0/1, which overlap the native head
+                    // pointer; publish only the decoded prefix, preserving owners.
+                    fixed (Assembly.ICacheEntry* entry = &cache[indexInBacking])
+                    {
+                        long decodedBytes = (byte*)&entry->x86DelegatePtr - (byte*)entry;
+                        Buffer.MemoryCopy(&op, entry, decodedBytes, decodedBytes);
+                    }
+                    cpu.RegionXCaches[map.backingIndex][indexInBacking].Exec = cpu.ExecTable[opIndex];
                 }
                 retained.Add(pc, new Instruction(in op, raw, map.backingIndex, indexInBacking));
                 if (X86ControlFlowRules.IsBranch(opIndex)) hasBranch = true;
@@ -158,9 +195,10 @@ namespace PX86.GCEmulator.Gekko
                         if (!returns.Contains(continuation)) returns.Add(continuation);
                         Queue(continuation);
                     }
-                    // Visit the callee even if it also has a published native
-                    // entry. Compiled-head ownership is not a CFG boundary.
-                    Queue(target);
+                    // Calls may retain a callee in either address direction.
+                    // A backward non-call edge reuses a retained local target
+                    // or chains to its head; it does not grow the CFG backwards.
+                    if (op.LK != 0 || target > pc) Queue(target, op.LK == 0);
                     continue;
                 }
                 if (opIndex == Assembly.OpIndexes.ASM_BC)
@@ -168,7 +206,8 @@ namespace PX86.GCEmulator.Gekko
                     // BO=20 is an unconditional direct branch; its sequential
                     // successor is dead unless another reachable edge owns it.
                     if ((op.BO & 20) != 20) Queue(unchecked(pc + 4));
-                    Queue(X86ControlFlowRules.DirectTarget(pc, in op));
+                    uint target = X86ControlFlowRules.DirectTarget(pc, in op);
+                    if (target > pc) Queue(target, true);
                     continue;
                 }
                 if (opIndex is Assembly.OpIndexes.ASM_BCLR or Assembly.OpIndexes.ASM_BCCTR)

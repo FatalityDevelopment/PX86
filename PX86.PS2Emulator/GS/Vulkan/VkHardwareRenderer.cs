@@ -154,7 +154,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     case GpuJobKind.PresentDisplay:
                         try
                         {
-                            renderer.PresentDisplay(in Circuit1, in Circuit2, BoolA, BoolB, ByteA, U32A);
+                            renderer.PresentDisplay(in Circuit1, in Circuit2, BoolA, BoolB, ByteA, U32A, I32A);
                         }
                         finally
                         {
@@ -230,9 +230,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
             int slot = (int)(tail & (GpuRingSlots - 1));
             GpuJobData* d = gpuRingData + slot;
             d->Kind = job.Kind;
-            d->DrawConfig = job.DrawConfig;
-            d->Circuit1 = job.Circuit1;
-            d->Circuit2 = job.Circuit2;
+            // The draw state only for SetState and the circuits only for PresentDisplay: no
+            // other kind reads them (Execute, ReleaseWithoutExecution).
+            if (job.Kind == GpuJobKind.SetState)
+                d->DrawConfig = job.DrawConfig;
+            else if (job.Kind == GpuJobKind.PresentDisplay)
+            {
+                d->Circuit1 = job.Circuit1;
+                d->Circuit2 = job.Circuit2;
+            }
             d->U64A = job.U64A; d->U64B = job.U64B;
             d->U32A = job.U32A; d->U32B = job.U32B; d->U32C = job.U32C; d->U32D = job.U32D; d->U32E = job.U32E; d->U32F = job.U32F;
             d->I32A = job.I32A; d->I32B = job.I32B; d->I32C = job.I32C; d->I32D = job.I32D; d->I32E = job.I32E; d->I32F = job.I32F;
@@ -254,25 +260,36 @@ namespace PX86.PS2Emulator.GS.Vulkan
             long head = GpuRing[8];
             if (head == Volatile.Read(ref GpuRing[0]))
             {
-                job = default;
+                // Empty: neither caller reads the job on false, so it is not zeroed (a 0x1D0-byte
+                // clear on every idle poll of the worker loop). Its references are whatever the
+                // caller's local last held -- live objects, or null from its prologue.
+                Unsafe.SkipInit(out job);
                 return false;
             }
             int slot = (int)(head & (GpuRingSlots - 1));
             GpuJobData* d = gpuRingData + slot;
             object payload = gpuRingRefs[slot];
             gpuRingRefs[slot] = null;
-            job = new GpuJob
+            // Every field written straight into the job: no zeroed temporary to fill and copy.
+            Unsafe.SkipInit(out job);
+            job.Kind = d->Kind;
+            job.Action = null;
+            job.PrimitiveBatch = null;
+            job.Signal = null;
+            job.ImageTransferQueue = null;
+            // As GpuRingPush: only the kinds that read them (the rest stay unwritten, unread).
+            if (d->Kind == GpuJobKind.SetState)
+                job.DrawConfig = d->DrawConfig;
+            else if (d->Kind == GpuJobKind.PresentDisplay)
             {
-                Kind = d->Kind,
-                DrawConfig = d->DrawConfig,
-                Circuit1 = d->Circuit1,
-                Circuit2 = d->Circuit2,
-                U64A = d->U64A, U64B = d->U64B,
-                U32A = d->U32A, U32B = d->U32B, U32C = d->U32C, U32D = d->U32D, U32E = d->U32E, U32F = d->U32F,
-                I32A = d->I32A, I32B = d->I32B, I32C = d->I32C, I32D = d->I32D, I32E = d->I32E, I32F = d->I32F,
-                BoolA = d->BoolA, BoolB = d->BoolB, BoolC = d->BoolC,
-                ByteA = d->ByteA,
-            };
+                job.Circuit1 = d->Circuit1;
+                job.Circuit2 = d->Circuit2;
+            }
+            job.U64A = d->U64A; job.U64B = d->U64B;
+            job.U32A = d->U32A; job.U32B = d->U32B; job.U32C = d->U32C; job.U32D = d->U32D; job.U32E = d->U32E; job.U32F = d->U32F;
+            job.I32A = d->I32A; job.I32B = d->I32B; job.I32C = d->I32C; job.I32D = d->I32D; job.I32E = d->I32E; job.I32F = d->I32F;
+            job.BoolA = d->BoolA; job.BoolB = d->BoolB; job.BoolC = d->BoolC;
+            job.ByteA = d->ByteA;
             switch (d->Kind)
             {
                 case GpuJobKind.Action: job.Action = (Action)payload; break;
@@ -348,7 +365,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             JobU64BOff = (int)((byte*)&j.U64B - jb);
         }
         private ref bool gpuWorkerParked => ref Shared->GpuWorkerParked;
-        private int gpuWakePosted;
+        // Claimed by whoever posts the wake of a park (the emitted GIF wake too):
+        // PS2Vulkan.FrontWakeCells[3].
+        private ref int gpuWakePosted => ref *(int*)(PS2Vulkan.FrontWakeCells + 3);
 
         // A parked worker is woken once GpuWakeBatch jobs have piled up, or at once for a
         // job something waits on or shows (Signal, PresentDisplay, ResetGsState) -- not
@@ -424,6 +443,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             cells[1] = (long)&Shared->GpuWorkerParked;
             cells[2] = (long)System.Runtime.InteropServices.NativeLibrary.GetExport(
                 System.Runtime.InteropServices.NativeLibrary.Load("kernel32.dll"), "SetEvent");
+            cells[3] = 0;
             gpuWorkerThread = new System.Threading.Thread(GpuWorkerLoop) { IsBackground = true, Name = "GS/GPU Worker" };
             gpuWorkerThread.Start();
         }
@@ -570,6 +590,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // after an upload can never run before it. Set and published on the GS thread.
         internal ref bool DeferredUploadsPending => ref Shared->DeferredUploadsPending;
         internal ref int DeferredUploadsThread => ref Shared->DeferredUploadsThread;
+        // Whose enqueues publish the deferred uploads: this thread's, or -- while the worker runs
+        // a present queued by the emulation thread -- that thread's, as when it ran there.
+        [ThreadStatic] internal static int PublishAsThread;
+        internal static int UploadPublisherId => PublishAsThread != 0 ? PublishAsThread : Environment.CurrentManagedThreadId;
         internal Action PublishDeferredUploads;
 
         public void EnqueueGpuJob(Action job)
@@ -580,7 +604,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             }
 
-            if (DeferredUploadsPending && Environment.CurrentManagedThreadId == DeferredUploadsThread)
+            if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
                 PublishDeferredUploads();
             if (downloadImageValid)
             {
@@ -600,7 +624,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             }
 
-            if (DeferredUploadsPending && Environment.CurrentManagedThreadId == DeferredUploadsThread)
+            if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
                 PublishDeferredUploads();
             // A batch writes only what the state ahead of it lets it write: its frame pages
             // unless fully masked, its Z pages when depth writes are on, both within the
@@ -622,7 +646,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             }
 
-            if (DeferredUploadsPending && Environment.CurrentManagedThreadId == DeferredUploadsThread)
+            if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
                 PublishDeferredUploads();
             // Only work that writes the pages the downloaded image was taken from makes it
             // stale. State, target selection, CLUT latching, texture-cache flushes, presents
@@ -819,12 +843,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             EnqueueGpuJob(new GpuJob { Kind = GpuJobKind.ResetGsState });
 
         public void EnqueuePresentDisplay(in PresentCircuit circuit1, in PresentCircuit circuit2,
-            bool slbg, bool mmod, byte alp, uint backgroundArgb)
+            bool slbg, bool mmod, byte alp, uint backgroundArgb, int dumpLabel = 0)
         {
             if (gpuWorkerThread == null ||
                 (System.Threading.Thread.CurrentThread == gpuWorkerThread && !PS2Vulkan.InFrontRecord))
             {
-                PresentDisplay(in circuit1, in circuit2, slbg, mmod, alp, backgroundArgb);
+                PresentDisplay(in circuit1, in circuit2, slbg, mmod, alp, backgroundArgb, dumpLabel);
                 return;
             }
 
@@ -832,7 +856,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // transfers ordered, but omit excess host scanouts when the worker lags.
             // The existing primitive/upload pools still bound outstanding GS work.
             if (!TryReservePresentSlot())
+            {
+                Diagnostics.Headless.RepostDump(dumpLabel);
                 return;
+            }
             EnqueueGpuJob(new GpuJob
             {
                 Kind = GpuJobKind.PresentDisplay,
@@ -841,7 +868,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 BoolA = slbg,
                 BoolB = mmod,
                 ByteA = alp,
-                U32A = backgroundArgb
+                U32A = backgroundArgb,
+                I32A = dumpLabel
             });
         }
 
@@ -1322,7 +1350,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private VkDescriptorSetLayout computeSetLayout;
         private VkPipelineLayout computePipelineLayout;
         private VkDescriptorSet computeDescriptorSet;
-        private VkPipeline imageTransferPipeline;
+        private VkPipeline imageTransferPipeline, imageTransferMultiPipeline;
         private VkPipeline localToLocalPipeline;
         private VkPipeline clutLoadPipeline;
         private VkDescriptorSet clutComputeDescriptorSet;
@@ -1682,6 +1710,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             uint firstCol = (uint)x0 / pageW, lastCol = (uint)(x1 - 1) / pageW;
             uint firstRow = (uint)y0 / pageH, lastRow = (uint)(y1 - 1) / pageH;
+            byte** blockSource = stackalloc byte*[32];
+            uint* blockAt = stackalloc uint[32];
             for (uint row = firstRow; row <= lastRow; row++)
             {
                 int pageY = (int)(row * pageH);
@@ -1690,6 +1720,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     int pageX = (int)(col * pageW);
                     uint logicalPage = rowPage + col;
+                    // The page's blocks to hash, then hashed two at a time: each block's hash
+                    // is the same serial chain as before, two independent chains interleaved.
+                    int blocks = 0;
                     for (uint block = 0; block < 32u; block++)
                     {
                         int bx0 = pageX + blockOriginX[block];
@@ -1704,22 +1737,40 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         ulong bitAt = c.SourceBitOffset + (ulong)(first - pixelFirst) * bpp;
                         if ((bitAt & 7u) != 0u)
                             continue;
-                        byte* p = source + bitAt / 8u;
-                        ulong ha = 0x9E3779B97F4A7C15UL ^ c.DstPsm, hb = 0xC2B2AE3D27D4EB4FUL + bpp;
-                        for (int r = 0; r < blockHeight; r++, p += stride)
+                        blockSource[blocks] = source + bitAt / 8u;
+                        blockAt[blocks] = (baseBlock + logicalPage * 32u + block) & 0x3FFFu;
+                        blocks++;
+                    }
+                    uint words = rowBytes / 8u;
+                    for (int i = 0; i < blocks; i += 2)
+                    {
+                        bool pair = i + 1 < blocks;
+                        byte* p0 = blockSource[i], p1 = pair ? blockSource[i + 1] : blockSource[i];
+                        ulong ha0 = 0x9E3779B97F4A7C15UL ^ c.DstPsm, hb0 = 0xC2B2AE3D27D4EB4FUL + bpp;
+                        ulong ha1 = ha0, hb1 = hb0;
+                        for (int r = 0; r < blockHeight; r++, p0 += stride, p1 += stride)
                         {
-                            ulong* q = (ulong*)p;
-                            for (uint k = 0; k < rowBytes / 8u; k++)
+                            ulong* q0 = (ulong*)p0, q1 = (ulong*)p1;
+                            for (uint k = 0; k < words; k++)
                             {
-                                ulong v = q[k];
-                                ha = System.Numerics.BitOperations.RotateLeft((ha ^ v) * 0x87C37B91114253D5UL, 31);
-                                hb = System.Numerics.BitOperations.RotateLeft((hb + v) * 0x4CF5AD432745937FUL, 33) ^ ha;
+                                ulong v0 = q0[k], v1 = q1[k];
+                                ha0 = System.Numerics.BitOperations.RotateLeft((ha0 ^ v0) * 0x87C37B91114253D5UL, 31);
+                                ha1 = System.Numerics.BitOperations.RotateLeft((ha1 ^ v1) * 0x87C37B91114253D5UL, 31);
+                                hb0 = System.Numerics.BitOperations.RotateLeft((hb0 + v0) * 0x4CF5AD432745937FUL, 33) ^ ha0;
+                                hb1 = System.Numerics.BitOperations.RotateLeft((hb1 + v1) * 0x4CF5AD432745937FUL, 33) ^ ha1;
                             }
                         }
-                        ha ^= ha >> 33; ha *= 0xFF51AFD7ED558CCDUL; ha ^= hb ^ (hb >> 29);
-                        uint abs = (baseBlock + logicalPage * 32u + block) & 0x3FFFu;
-                        vramBlockHash[abs] = ha | 1UL;
-                        vramBlockHashGeneration[abs] = Math.Max(vramBlockGeneration[abs], vramPageWholeGeneration[abs >> 5]);
+                        ha0 ^= ha0 >> 33; ha0 *= 0xFF51AFD7ED558CCDUL; ha0 ^= hb0 ^ (hb0 >> 29);
+                        uint abs0 = blockAt[i];
+                        vramBlockHash[abs0] = ha0 | 1UL;
+                        vramBlockHashGeneration[abs0] = Math.Max(vramBlockGeneration[abs0], vramPageWholeGeneration[abs0 >> 5]);
+                        if (pair)
+                        {
+                            ha1 ^= ha1 >> 33; ha1 *= 0xFF51AFD7ED558CCDUL; ha1 ^= hb1 ^ (hb1 >> 29);
+                            uint abs1 = blockAt[i + 1];
+                            vramBlockHash[abs1] = ha1 | 1UL;
+                            vramBlockHashGeneration[abs1] = Math.Max(vramBlockGeneration[abs1], vramPageWholeGeneration[abs1 >> 5]);
+                        }
                     }
                 }
             }
@@ -2008,8 +2059,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 surfaces = new VkSurfaceCache(device);
                 // 64 MB/slot ≈ 1.5M vertices: the first emulated frame drains the whole
                 // boot backlog in one go and overflows a smaller ring.
-                vertexRing = new VkStreamBuffer(device, 64UL * 1024 * 1024, VkBufferUsageFlags.VertexBuffer, "vertexRing");
-                indexRing = new VkStreamBuffer(device, 16UL * 1024 * 1024, VkBufferUsageFlags.IndexBuffer, "indexRing");
+                vertexRing = new VkStreamBuffer(device, 64UL * 1024 * 1024, VkBufferUsageFlags.VertexBuffer, "vertexRing",
+                    cpuShadow: true);
+                device.ShadowedStream2 = vertexRing;
+                indexRing = new VkStreamBuffer(device, 16UL * 1024 * 1024, VkBufferUsageFlags.IndexBuffer, "indexRing",
+                    cpuShadow: true);
+                device.ShadowedStream = indexRing;
                 uniformRing = new VkStreamBuffer(device, 8UL * 1024 * 1024, VkBufferUsageFlags.UniformBuffer, "uniformRing");
                 storageRing = new VkStreamBuffer(device, 32UL * 1024 * 1024,
                     VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst | VkBufferUsageFlags.TransferSrc, "storageRing");
@@ -2340,6 +2395,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(api.vkCreatePipelineLayout(in computePlInfo, out computePipelineLayout), "vkCreatePipelineLayout(compute)");
 
             imageTransferPipeline = CreateComputePipeline(VkShaders.ImageTransferComp, "image_transfer.comp");
+            imageTransferMultiPipeline = CreateComputePipeline(VkShaders.ImageTransferMultiComp, "image_transfer_multi.comp");
             localToLocalPipeline = CreateComputePipeline(VkShaders.LocalToLocalComp, "local_to_local.comp");
             imageDownloadPipeline = CreateComputePipeline(VkShaders.ImageDownloadComp, "image_download.comp");
             clutLoadPipeline = CreateComputePipeline(VkShaders.ClutLoadComp, "clut_load.comp");
@@ -3879,6 +3935,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint tPagesPerRow = Math.Max(1u, tPitch / tPageW);
             uint tPageRows = Math.Max(1u, ((uint)Math.Max(target.Height, 1) + tPageH - 1u) / tPageH);
             int added = 0;
+            // Pages next to each other in a target row, all with the same attributes, go in
+            // as one rectangle: the joins AddDirtyRect would make of them one by one.
+            int pendX0 = 0, pendY0 = 0, pendX1 = 0, pendY1 = 0;
+            bool pending = false;
             for (uint py = (uint)y0 / pageH; py <= (uint)(y1 - 1) / pageH; py++)
             {
                 for (uint px = (uint)x0 / pageW; px <= (uint)(x1 - 1) / pageW; px++)
@@ -3895,7 +3955,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                                 physical << 13, out int tx, out int ty, out uint delta))
                             continue;
                         if ((delta & 31u) != 0u)
+                        {
+                            if (pending)
+                                AddTouchedPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch, writeRgb, writeAlpha, writePsm, gpuDraw, gpuChannels, gpuSource, importChannels);
                             return false;
+                        }
                         if (delta >= tPagesPerRow * tPageRows * 32u)
                             continue;
                         int qx0 = tx - dstBx[0], qy0 = ty - dstBy[0];
@@ -3904,21 +3968,42 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         if (cx1 <= cx0 || cy1 <= cy0)
                             continue;
                         if (++added > 512)
-                            return false;
-                        target.AddDirtyRect(new DirtyRect
                         {
-                            X0 = cx0, Y0 = cy0, X1 = cx1, Y1 = cy1,
-                            SrcBaseBytes = target.BaseBytes, SrcWidthPixels = tPitch, SrcPsm = target.Psm,
-                            SrcX0 = cx0, SrcY0 = cy0,
-                            Rgb = writeRgb,
-                            Alpha = writeAlpha && writePsm != GSPsm.PSMCT24 && writePsm != GSPsm.PSMZ24,
-                            GpuDraw = gpuDraw, GpuChannels = gpuChannels, GpuSource = gpuSource,
-                            ImportChannels = importChannels
-                        });
+                            if (pending)
+                                AddTouchedPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch, writeRgb, writeAlpha, writePsm, gpuDraw, gpuChannels, gpuSource, importChannels);
+                            return false;
+                        }
+                        if (pending && pendY0 == cy0 && pendY1 == cy1 && pendX1 == cx0)
+                        {
+                            pendX1 = cx1;
+                            continue;
+                        }
+                        if (pending)
+                            AddTouchedPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch, writeRgb, writeAlpha, writePsm, gpuDraw, gpuChannels, gpuSource, importChannels);
+                        pendX0 = cx0; pendY0 = cy0; pendX1 = cx1; pendY1 = cy1;
+                        pending = true;
                     }
                 }
             }
+            if (pending)
+                AddTouchedPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch, writeRgb, writeAlpha, writePsm, gpuDraw, gpuChannels, gpuSource, importChannels);
             return true;
+        }
+
+        private static void AddTouchedPageRect(VkColorTarget target, int x0, int y0, int x1, int y1, uint tPitch,
+            bool writeRgb, bool writeAlpha, uint writePsm, bool gpuDraw, byte gpuChannels, VkColorTarget gpuSource,
+            byte importChannels)
+        {
+            target.AddDirtyRect(new DirtyRect
+            {
+                X0 = x0, Y0 = y0, X1 = x1, Y1 = y1,
+                SrcBaseBytes = target.BaseBytes, SrcWidthPixels = tPitch, SrcPsm = target.Psm,
+                SrcX0 = x0, SrcY0 = y0,
+                Rgb = writeRgb,
+                Alpha = writeAlpha && writePsm != GSPsm.PSMCT24 && writePsm != GSPsm.PSMZ24,
+                GpuDraw = gpuDraw, GpuChannels = gpuChannels, GpuSource = gpuSource,
+                ImportChannels = importChannels
+            });
         }
 
         private bool AddTouchedPagesDirty(VkDepthTarget target,
@@ -3938,6 +4023,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint tPagesPerRow = Math.Max(1u, tPitch / tPageW);
             uint tPageRows = Math.Max(1u, ((uint)Math.Max(target.Height, 1) + tPageH - 1u) / tPageH);
             int added = 0;
+            // Pages next to each other in a target row, all with the same attributes, go in
+            // as one rectangle: the joins AddDirtyRect would make of them one by one.
+            int pendX0 = 0, pendY0 = 0, pendX1 = 0, pendY1 = 0;
+            bool pending = false;
             for (uint py = (uint)y0 / pageH; py <= (uint)(y1 - 1) / pageH; py++)
             {
                 for (uint px = (uint)x0 / pageW; px <= (uint)(x1 - 1) / pageW; px++)
@@ -3954,7 +4043,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                                 physical << 13, out int tx, out int ty, out uint delta))
                             continue;
                         if ((delta & 31u) != 0u)
+                        {
+                            if (pending)
+                                AddTouchedDepthPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch);
                             return false;
+                        }
                         if (delta >= tPagesPerRow * tPageRows * 32u)
                             continue;
                         int qx0 = tx - dstBx[0], qy0 = ty - dstBy[0];
@@ -3963,19 +4056,38 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         if (cx1 <= cx0 || cy1 <= cy0)
                             continue;
                         if (++added > 512)
-                            return false;
-                        target.AddDirtyRect(new DirtyRect
                         {
-                            X0 = cx0, Y0 = cy0, X1 = cx1, Y1 = cy1,
-                            SrcBaseBytes = target.BaseBytes, SrcWidthPixels = tPitch, SrcPsm = target.Psm,
-                            SrcX0 = cx0, SrcY0 = cy0,
-                            Rgb = true,
-                            Alpha = true
-                        });
+                            if (pending)
+                                AddTouchedDepthPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch);
+                            return false;
+                        }
+                        if (pending && pendY0 == cy0 && pendY1 == cy1 && pendX1 == cx0)
+                        {
+                            pendX1 = cx1;
+                            continue;
+                        }
+                        if (pending)
+                            AddTouchedDepthPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch);
+                        pendX0 = cx0; pendY0 = cy0; pendX1 = cx1; pendY1 = cy1;
+                        pending = true;
                     }
                 }
             }
+            if (pending)
+                AddTouchedDepthPageRect(target, pendX0, pendY0, pendX1, pendY1, tPitch);
             return true;
+        }
+
+        private static void AddTouchedDepthPageRect(VkDepthTarget target, int x0, int y0, int x1, int y1, uint tPitch)
+        {
+            target.AddDirtyRect(new DirtyRect
+            {
+                X0 = x0, Y0 = y0, X1 = x1, Y1 = y1,
+                SrcBaseBytes = target.BaseBytes, SrcWidthPixels = tPitch, SrcPsm = target.Psm,
+                SrcX0 = x0, SrcY0 = y0,
+                Rgb = true,
+                Alpha = true
+            });
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -4128,6 +4240,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 requireRgb, requireAlpha);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static (uint W, uint H) PagePixelDims(uint psm) => psm switch
         {
             0x02u or 0x0Au or 0x32u or 0x3Au => (64u, 64u),
@@ -4211,6 +4324,22 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             uint pages = Math.Min(512u, Math.Max(1u, pageCount));
+            // The same page range again over the same page index: that walk's candidates. Four
+            // ranges are kept -- the CLUT's page (every palette change) and the texture-source
+            // spans the draws look up interleave, and one entry evicted the other.
+            for (int r = 0; r < pageRangeWalks.Length; r++)
+            {
+                ref CandidateWalk hit = ref pageRangeWalks[r];
+                if (hit.Colors != null && hit.Generation == indexedSurfaceGeneration &&
+                    hit.BasePage == (firstPage & 511u) && hit.PagesPerRow == pages)
+                {
+                    colorTargetCandidateScratch.AddRange(hit.Colors);
+                    depthTargetCandidateScratch.AddRange(hit.Depths);
+                    return;
+                }
+            }
+            ref CandidateWalk last = ref pageRangeWalks[pageRangeWalkNext];
+            pageRangeWalkNext = (pageRangeWalkNext + 1) & (pageRangeWalks.Length - 1);
             for (uint i = 0; i < pages; i++)
             {
                 int page = (int)((firstPage + i) & 511u);
@@ -4243,7 +4372,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     }
                 }
             }
+            last.Colors ??= new List<VkColorTarget>(32);
+            last.Depths ??= new List<VkDepthTarget>(16);
+            last.Colors.Clear();
+            last.Colors.AddRange(colorTargetCandidateScratch);
+            last.Depths.Clear();
+            last.Depths.AddRange(depthTargetCandidateScratch);
+            last.Generation = indexedSurfaceGeneration;
+            last.BasePage = firstPage & 511u;
+            last.PagesPerRow = pages;   // the range's page count
         }
+        private readonly CandidateWalk[] pageRangeWalks = new CandidateWalk[4];
+        private int pageRangeWalkNext;
 
         private void CollectSurfaceCandidates(uint baseBytes, uint widthPixels, uint psm, int heightPixels)
         {
@@ -4293,6 +4433,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint lastCol = (uint)((x1 - 1) / pageW);
             uint firstRow = (uint)(y0 / pageH);
             uint lastRow = (uint)((y1 - 1) / pageH);
+
+            // The same pages walked again over the same page index: the same candidates, in
+            // the same order. A draw's color and depth walks alternate (the alias test, then
+            // the collection), so two walks are kept.
+            for (int slot = 0; slot < 2; slot++)
+            {
+                ref CandidateWalk walk = ref candidateWalks[slot];
+                if (walk.Colors != null && walk.Generation == indexedSurfaceGeneration &&
+                    walk.BasePage == basePage && walk.PagesPerRow == pagesPerRow &&
+                    walk.FirstCol == firstCol && walk.LastCol == lastCol &&
+                    walk.FirstRow == firstRow && walk.LastRow == lastRow && walk.Split == splitPhysicalPage)
+                {
+                    colorTargetCandidateScratch.AddRange(walk.Colors);
+                    depthTargetCandidateScratch.AddRange(walk.Depths);
+                    return;
+                }
+            }
 
             for (uint row = firstRow; row <= lastRow; row++)
             {
@@ -4345,7 +4502,30 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     }
                 }
             }
+            ref CandidateWalk keep = ref candidateWalks[candidateWalkNext];
+            candidateWalkNext ^= 1;
+            keep.Colors ??= new List<VkColorTarget>(32);
+            keep.Depths ??= new List<VkDepthTarget>(16);
+            keep.Colors.Clear();
+            keep.Colors.AddRange(colorTargetCandidateScratch);
+            keep.Depths.Clear();
+            keep.Depths.AddRange(depthTargetCandidateScratch);
+            keep.Generation = indexedSurfaceGeneration;
+            keep.BasePage = basePage; keep.PagesPerRow = pagesPerRow;
+            keep.FirstCol = firstCol; keep.LastCol = lastCol; keep.FirstRow = firstRow; keep.LastRow = lastRow;
+            keep.Split = splitPhysicalPage;
         }
+
+        private struct CandidateWalk
+        {
+            public List<VkColorTarget> Colors;
+            public List<VkDepthTarget> Depths;
+            public ulong Generation;
+            public uint BasePage, PagesPerRow, FirstCol, LastCol, FirstRow, LastRow;
+            public bool Split;
+        }
+        private readonly CandidateWalk[] candidateWalks = new CandidateWalk[2];
+        private int candidateWalkNext;
 
         // GS local memory is a 4 MiB ring: page 511 is followed by page 0. Treat page
         // footprints as wrapped intervals instead of host-linear ranges.
@@ -4609,6 +4789,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 uint firstRow = (uint)y0 / pageH;
                 uint lastRow = (uint)(y1 - 1) / pageH;
                 int columnHeight = blockHeight >> 2;
+                // Every block geometry is a power of two: the per-cell divisions are shifts
+                // (their operands are never negative). Kept as divisions if one ever is not.
+                bool pow2 = System.Numerics.BitOperations.IsPow2(blockWidth) &&
+                    System.Numerics.BitOperations.IsPow2(blockHeight) && System.Numerics.BitOperations.IsPow2(columnHeight);
+                int blockWidthShift = System.Numerics.BitOperations.TrailingZeroCount(blockWidth);
+                int blockHeightShift = System.Numerics.BitOperations.TrailingZeroCount(blockHeight);
+                int columnShift = System.Numerics.BitOperations.TrailingZeroCount(columnHeight);
+                // A block the rect spans top to bottom takes all four of its columns.
+                bool fourColumns = columnHeight > 0 && columnHeight * 4 == blockHeight;
+                // The page layout's cell -> block table depends on the geometry alone.
+                int gridColumns = (int)pageW / blockWidth;
+                byte[] blockAt = VramMarkGrid ? BlockGrid(blockOriginX, blockOriginY, blockWidth, blockHeight, gridColumns) : null;
+                // The decoded-page stamp is the same for every cell of a page (the call is
+                // idempotent per generation): made once per page reached, not per cell.
+                uint lastStampedPage = uint.MaxValue;
 
                 for (uint row = firstRow; row <= lastRow; row++)
                 {
@@ -4645,10 +4840,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
                         // Only the grid cells the rect reaches: a batch's rect is a few blocks
                         // of a page, and this runs for its colour and its depth on every flush.
-                        int gridColumns = (int)pageW / blockWidth;
-                        byte[] blockAt = VramMarkGrid ? BlockGrid(blockOriginX, blockOriginY, blockWidth, blockHeight, gridColumns) : null;
                         int cellX0 = 0, cellY0 = 0, cellX1 = 7, cellY1 = 3;
-                        if (blockAt != null)
+                        if (blockAt != null && pow2)
+                        {
+                            cellX0 = Math.Max(x0 - pageX, 0) >> blockWidthShift;
+                            cellY0 = Math.Max(y0 - pageY, 0) >> blockHeightShift;
+                            cellX1 = (Math.Min(x1 - pageX, (int)pageW) - 1) >> blockWidthShift;
+                            cellY1 = (Math.Min(y1 - pageY, (int)pageH) - 1) >> blockHeightShift;
+                        }
+                        else if (blockAt != null)
                         {
                             cellX0 = Math.Max(x0 - pageX, 0) / blockWidth;
                             cellY0 = Math.Max(y0 - pageY, 0) / blockHeight;
@@ -4658,6 +4858,48 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         else
                         {
                             cellX0 = 0; cellY0 = 0; cellX1 = 31; cellY1 = 0;
+                        }
+                        if (blockAt != null && pow2)
+                        {
+                            // Grid cell (cx, cy) is the block whose origin is (cx, cy) * block
+                            // size (BlockGrid), and the cell range is the rect's: every cell
+                            // overlaps it. Its rows share one column range. Every index is in
+                            // range by construction (a cell of the 32-cell grid, a block masked
+                            // to 0x3FFF of the 16384, its columns inside the 65536): the walk
+                            // addresses the three arrays directly, with no per-cell reload or
+                            // bounds test.
+                            uint pageBlocks = baseBlock + logicalPage * 32u;
+                            ref byte cells = ref MemoryMarshal.GetArrayDataReference(blockAt);
+                            ref ulong blockGen = ref MemoryMarshal.GetArrayDataReference(vramBlockGeneration);
+                            ref ulong columnGen = ref MemoryMarshal.GetArrayDataReference(vramColumnGeneration);
+                            Vector256<ulong> generations = Vector256.Create(generation);
+                            for (int cellY = cellY0; cellY <= cellY1; cellY++)
+                            {
+                                int by0 = pageY + (cellY << blockHeightShift);
+                                int by1 = by0 + blockHeight;
+                                bool wholeHeight = fourColumns && y0 <= by0 && by1 <= y1;
+                                int firstColumn = (Math.Max(y0, by0) - by0) >> columnShift;
+                                int lastColumn = (Math.Min(y1, by1) - by0 - 1) >> columnShift;
+                                int rowCell = cellY * gridColumns;
+                                for (int cellX = cellX0; cellX <= cellX1; cellX++)
+                                {
+                                    uint absoluteBlock = (pageBlocks + Unsafe.Add(ref cells, rowCell + cellX)) & 0x3FFFu;
+                                    Unsafe.Add(ref blockGen, (nint)absoluteBlock) = generation;
+                                    uint columnBase = absoluteBlock << 2;
+                                    if (wholeHeight)
+                                        // absoluteBlock <= 0x3FFF: its four columns end inside the 65536.
+                                        generations.StoreUnsafe(ref columnGen, columnBase);
+                                    else
+                                        for (int column = firstColumn; column <= lastColumn; column++)
+                                            Unsafe.Add(ref columnGen, (nint)(columnBase + (uint)column)) = generation;
+                                    if ((absoluteBlock >> 5) != lastStampedPage)
+                                    {
+                                        lastStampedPage = absoluteBlock >> 5;
+                                        MarkDecodedPageChanged(lastStampedPage, generation);
+                                    }
+                                }
+                            }
+                            continue;
                         }
                         for (int cellY = cellY0; cellY <= cellY1; cellY++)
                         for (int cellX = cellX0; cellX <= cellX1; cellX++)
@@ -4672,12 +4914,27 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
                             uint absoluteBlock = (baseBlock + logicalPage * 32u + block) & 0x3FFFu;
                             vramBlockGeneration[absoluteBlock] = generation;
-                            int firstColumn = (Math.Max(y0, by0) - by0) / columnHeight;
-                            int lastColumn = (Math.Min(y1, by1) - by0 - 1) / columnHeight;
+                            if (fourColumns && y0 <= by0 && by1 <= y1)
+                            {
+                                // absoluteBlock <= 0x3FFF: its four columns end inside the 65536.
+                                Vector256.Create(generation).StoreUnsafe(ref vramColumnGeneration[absoluteBlock << 2]);
+                                if ((absoluteBlock >> 5) != lastStampedPage)
+                                {
+                                    lastStampedPage = absoluteBlock >> 5;
+                                    MarkDecodedPageChanged(lastStampedPage, generation);
+                                }
+                                continue;
+                            }
+                            int firstColumn = pow2 ? (Math.Max(y0, by0) - by0) >> columnShift : (Math.Max(y0, by0) - by0) / columnHeight;
+                            int lastColumn = pow2 ? (Math.Min(y1, by1) - by0 - 1) >> columnShift : (Math.Min(y1, by1) - by0 - 1) / columnHeight;
                             uint columnBase = absoluteBlock << 2;
                             for (int column = firstColumn; column <= lastColumn; column++)
                                 vramColumnGeneration[columnBase + (uint)column] = generation;
-                            MarkDecodedPageChanged(absoluteBlock >> 5, generation);
+                            if ((absoluteBlock >> 5) != lastStampedPage)
+                            {
+                                lastStampedPage = absoluteBlock >> 5;
+                                MarkDecodedPageChanged(lastStampedPage, generation);
+                            }
                         }
                     }
                 }
@@ -6918,6 +7175,71 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
         }
 
+        // ---- one dispatch for a run of uploads ------------------------------------------------
+        // The upload loop records no barrier between transfers into disjoint GS blocks, so
+        // those dispatches already may run together. They are gathered here and recorded as
+        // one dispatch of ImageTransferMultiComp over a table of their parameters (one entry
+        // each), flushed before anything else is recorded -- a barrier, a resolve, the end
+        // of the queue -- so every command keeps its place. A lone transfer, or a table the
+        // storage ring cannot take, goes through the single-transfer shader as before.
+        private const int UploadBatchMax = 64;
+        private const int UploadEntryWords = 13;
+        private readonly TransferPush[] pendingUploads = new TransferPush[UploadBatchMax];
+        private int pendingUploadCount;
+        private uint pendingUploadGroups;
+
+        private void QueueUploadDispatch(in TransferPush push)
+        {
+            uint groups = (push.PixelCount + 63) / 64;
+            if (pendingUploadCount == UploadBatchMax || pendingUploadGroups + groups > 65535u)
+                FlushUploadBatch();
+            pendingUploads[pendingUploadCount++] = push;
+            pendingUploadGroups += groups;
+        }
+
+        private void FlushUploadBatch()
+        {
+            int n = pendingUploadCount;
+            if (n == 0)
+                return;
+            pendingUploadCount = 0;
+            pendingUploadGroups = 0;
+            var api = device.Api;
+            VkDescriptorSet set = computeDescriptorSet;
+            if (n > 1 && storageRing.Allocate(n * UploadEntryWords * sizeof(uint), 4, out ulong tableOffset, out byte* tablePtr))
+            {
+                uint* entry = (uint*)tablePtr;
+                uint firstGroup = 0;
+                for (int k = 0; k < n; k++, entry += UploadEntryWords)
+                {
+                    TransferPush t = pendingUploads[k];
+                    *(TransferPush*)entry = t;
+                    entry[12] = firstGroup;
+                    firstGroup += (t.PixelCount + 63) / 64;
+                }
+                VkCommandBuffer cmd = device.CurrentCommandBuffer;
+                api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, imageTransferMultiPipeline);
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, computePipelineLayout, 0, 1, &set, 0, null);
+                uint* multiPush = stackalloc uint[2];
+                multiPush[0] = (uint)(tableOffset / 4);
+                multiPush[1] = (uint)n;
+                api.vkCmdPushConstants(cmd, computePipelineLayout, VkShaderStageFlags.Compute, 0, 8, multiPush);
+                VkGsDevice.CmdDispatchCount++;
+                api.vkCmdDispatch(cmd, firstGroup, 1, 1);
+                return;
+            }
+            VkCommandBuffer single = device.CurrentCommandBuffer;
+            api.vkCmdBindPipeline(single, VkPipelineBindPoint.Compute, imageTransferPipeline);
+            api.vkCmdBindDescriptorSets(single, VkPipelineBindPoint.Compute, computePipelineLayout, 0, 1, &set, 0, null);
+            for (int k = 0; k < n; k++)
+            {
+                TransferPush t = pendingUploads[k];
+                api.vkCmdPushConstants(single, computePipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(TransferPush), &t);
+                VkGsDevice.CmdDispatchCount++;
+                api.vkCmdDispatch(single, (t.PixelCount + 63) / 64, 1, 1);
+            }
+        }
+
         private void UploadImageTransferQueueCore(VkImageTransferQueue queue)
         {
             RequireInitialized();
@@ -7024,10 +7346,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 UploadVramBarrier();
                 Array.Clear(uploadBlocksSinceBarrier);
             }
-            api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, imageTransferPipeline);
-            VkDescriptorSet set = computeDescriptorSet;
-            api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, computePipelineLayout, 0, 1, &set, 0, null);
-
+            // The dispatches go through the pending batch (FlushUploadBatch), which binds.
             List<VkImageTransferQueue.Command> transferCommands = queue.Commands;
             // Uploads into different GS blocks write disjoint VRAM words, so they run back to
             // back; a barrier is owed only when one writes a block an upload since the last
@@ -7052,25 +7371,39 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // a fragment shader that binds VRAM ran since (UploadVramBarrier decides).
                 if (UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: false))
                 {
+                    // The batch so far is recorded before the barrier, as each of its
+                    // dispatches was.
+                    FlushUploadBatch();
                     UploadVramBarrier();
                     Array.Clear(uploadBlocksSinceBarrier);
                 }
-                bool resolved = ResolveDeferredWritersBeforeWrite(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
-                    (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height);
                 // A partial row must preserve neighboring pixels still resident in a target.
-                if (c.PixelOffset != 0 || c.PixelCount != c.Width * c.Height)
+                bool partialRows = c.PixelOffset != 0 || c.PixelCount != c.Width * c.Height;
+                // The resolves record only for a pending lane run or a drawn target the write
+                // reaches (ResolveTargetsOverlap, the test they make first); otherwise they do
+                // nothing at all. When they will record, the batch goes first, so every
+                // earlier upload still precedes them.
+                bool resolved = false;
+                if (laneRunPending ||
+                    ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
+                        (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height, preserveAllocatedTargets: true) ||
+                    (partialRows && ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
+                        (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height)))
                 {
-                    resolved |= ResolveTargetsOverlappingRect(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
+                    FlushUploadBatch();
+                    resolved = ResolveDeferredWritersBeforeWrite(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
                         (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height);
+                    if (partialRows)
+                    {
+                        resolved |= ResolveTargetsOverlappingRect(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
+                            (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height);
+                    }
                 }
-                // A deferred resolve can replace the compute binding.
+                // A deferred resolve can replace the compute binding (the next flush binds).
                 if (resolved)
                 {
-                    cmd = device.CurrentCommandBuffer;
                     VramWritersToComputeBarrier();
                     Array.Clear(uploadBlocksSinceBarrier);
-                    api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, imageTransferPipeline);
-                    api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, computePipelineLayout, 0, 1, &set, 0, null);
                 }
                 MarkVramRectChanged(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
                     (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height);
@@ -7203,13 +7536,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     SourceBitOffset = c.SourceBitOffset,
                     BitsPerPixel = c.BitsPerPixel,
                 };
-                api.vkCmdPushConstants(cmd, computePipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(TransferPush), &push);
-                uint total = c.PixelCount;
-                VkGsDevice.CmdDispatchCount++;
                 VkGsDevice.UploadCount++;
-                api.vkCmdDispatch(cmd, (total + 63) / 64, 1, 1);
+                QueueUploadDispatch(in push);
                 UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: true);
             }
+            FlushUploadBatch();
             // Every operation counted so far is behind a barrier this run issued (or the one it
             // continued): the next run may follow on with disjoint blocks.
             uploadChainValid = true;
@@ -7429,6 +7760,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             lastTransientResetSlot = slot;
             device.Api.vkResetDescriptorPool(transientPools[slot], 0);
             rtTexSetCaches[slot]?.Clear();
+            rtTexSetCacheEpoch++;
             ReleaseQuarantinedDecodedImages(slot);
             presentSetCaches[slot]?.Clear();
         }
@@ -8236,7 +8568,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // Host->local uploads still held for merging are GS memory writes that precede
             // this read: hand them over first. Publishing enqueues the upload, which retires
             // the cached image if it writes any of its pages, so the read below sees them.
-            if (DeferredUploadsPending && Environment.CurrentManagedThreadId == DeferredUploadsThread)
+            if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
                 PublishDeferredUploads();
             int staleWriterPage = -1;
             if (downloadImageValid && srcBaseBytes == imgBase && srcWidthPixels == imgWidthPixels &&
@@ -12243,9 +12575,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             dynScX = scX; dynScY = scY; dynScW = scW; dynScH = scH;
             dynBlendConstant = constant;
 
-            api.vkCmdBindVertexBuffer(cmd, 0, vertexRing.Buffer, batchVertexOffset);
+            BindBatchVertexBuffer(cmd);
             if (batchIndexed)
-                api.vkCmdBindIndexBuffer(cmd, indexRing.Buffer, batchIndexOffset, VkIndexType.Uint32);
+                BindBatchIndexBuffer(cmd, batchIndexOffset);
             if (fullFeedbackBarrier && !nativeFeedbackLoop && boundColor.ShadowView == VkImageView.Null)
             {
                 // The first feedback wave can sample TEX0 outside its destination.
@@ -12272,10 +12604,31 @@ namespace PX86.PS2Emulator.GS.Vulkan
             VkImageLayout texLayout = texIsSelf && nativeFeedbackLoop
                 ? AttachmentFeedbackLoopLayout : VkImageLayout.General;
             VkDescriptorSet texSet = GetOrCreateRtTexSet(texView, linearFilter: false, texLayout);
-            api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 1, texSet);
             VkDescriptorSet feedbackSet = GetOrCreateRtTexSet(feedbackView, linearFilter: false,
                 nativeFeedbackLoop ? AttachmentFeedbackLoopLayout : VkImageLayout.General);
-            api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 2, feedbackSet);
+            // Sets 1 and 2 stay bound from the previous batch while nothing but draw (and
+            // clamp) pipelines took the graphics bind point since: what disturbs them -- an
+            // import or present layout -- goes through BindAuxiliaryGraphicsPipeline, which
+            // the set-0 tracking already keys on. Consecutive batches mostly sample the same
+            // texture through the same feedback view.
+            bool drawSetsKept = boundDrawSetsRecording == device.RecordingSerial &&
+                (hasBoundDrawPipeline || (clampKeptDrawSets && clampKeptDrawSetsRecording == device.RecordingSerial));
+            if (!drawSetsKept)
+            {
+                boundDrawSet1 = VkDescriptorSet.Null;
+                boundDrawSet2 = VkDescriptorSet.Null;
+                boundDrawSetsRecording = device.RecordingSerial;
+            }
+            if (boundDrawSet1 != texSet)
+            {
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 1, texSet);
+                boundDrawSet1 = texSet;
+            }
+            if (boundDrawSet2 != feedbackSet)
+            {
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 2, feedbackSet);
+                boundDrawSet2 = feedbackSet;
+            }
 
             // AFAIL two-pass: pass 1 draws alpha-test-passing fragments with full
             // writes; pass 2 draws failing fragments with AFAIL-restricted writes
@@ -12752,12 +13105,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkDescriptorSet feedbackSet = GetOrCreateRtTexSet(view, linearFilter: false);
                 api.vkCmdBindDescriptorSets(device.CurrentCommandBuffer, VkPipelineBindPoint.Graphics,
                     drawPipelineLayout, 2, feedbackSet);
+                boundDrawSet2 = feedbackSet;
 
                 if (texIsSelf)
                 {
                     VkDescriptorSet texSet = GetOrCreateRtTexSet(view, linearFilter: false);
                     api.vkCmdBindDescriptorSets(device.CurrentCommandBuffer, VkPipelineBindPoint.Graphics,
                         drawPipelineLayout, 1, texSet);
+                    boundDrawSet1 = texSet;
                 }
 
                 EmitFeedbackWave(ref ubo, uboOffset, uboPtr, alphaPassMode, writeMaskVariant,
@@ -12884,13 +13239,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // two short edges holds its centre: two edges per row, no test of all three.
         // top = first row, rows = spans written (a row can be empty: start == end).
         internal static void TriangleWaveSpans(int x0, int y0, int x1, int y1, int x2, int y2,
-            int width, int height, int[] spanStart, int[] spanEnd, out int top, out int rows)
+            int width, int height, int[] spanStart, int[] spanEnd, out int top, out int rows, int offset = 0)
         {
             int xt = x0, yt = y0, xm = x1, ym = y1, xb = x2, yb = y2, swap;
             if (ym < yt) { swap = xt; xt = xm; xm = swap; swap = yt; yt = ym; ym = swap; }
             if (yb < ym) { swap = xm; xm = xb; xb = swap; swap = ym; ym = yb; yb = swap; }
             if (ym < yt) { swap = xt; xt = xm; xm = swap; swap = yt; yt = ym; ym = swap; }
 
+            // Rows stay below height, which the caller holds to the arrays' length (from offset).
+            ref int spanStartRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(spanStart), offset);
+            ref int spanEndRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(spanEnd), offset);
             top = (yt + 15) >> 4;
             if (top < 0) top = 0;
             int bottom = (yb + 15) >> 4;
@@ -12901,8 +13259,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // Flat: no edge crosses a row centre.
                 for (int py = top; py < bottom; py++)
                 {
-                    spanStart[rows] = 0;
-                    spanEnd[rows] = 0;
+                    Unsafe.Add(ref spanStartRef, rows) = 0;
+                    Unsafe.Add(ref spanEndRef, rows) = 0;
                     rows++;
                 }
                 return;
@@ -12920,9 +13278,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             Vector128<double> sample = Vector128.Create(sampleOffset);
             Vector128<double> perPixel = Vector128.Create(1.0 / 16.0);
             Vector128<double> widen = Vector128.Create(-1e-9, 1e-9);
-            for (int py = top; py < bottom; py++)
+            // The row centre steps by 16 from the first: 16 * py + sampleOffset needs about 36
+            // significant bits (py below 2^12, sampleOffset a float-derived constant whose last
+            // bit is 2^-21), so every sum is exact and equals the direct product's value.
+            double yc = ((long)top << 4) + sampleOffset;
+            for (int py = top; py < bottom; py++, yc += 16.0)
             {
-                double yc = ((long)py << 4) + sampleOffset;
                 int start = 0, end = 0;
                 if (yt <= yc && yc <= yb)
                 {
@@ -12942,8 +13303,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     if (end > width) end = width;
                     if (end < start) end = start;
                 }
-                spanStart[rows] = start;
-                spanEnd[rows] = end;
+                Unsafe.Add(ref spanStartRef, rows) = start;
+                Unsafe.Add(ref spanEndRef, rows) = end;
                 rows++;
             }
         }
@@ -12976,6 +13337,38 @@ namespace PX86.PS2Emulator.GS.Vulkan
             packSpanUsed = 0;
         }
 
+        // Every triangle's spans for one PackOrderedWaves call, up front and in one loop, into
+        // the pack span store: each claim -- the first and every retest -- then reads them
+        // in place (ClaimWaveCoverage's stored-span path) instead of computing them inside
+        // the claim and copying them out when the triangle is deferred. The spans are the
+        // same ones (the same TriangleWaveSpans, the same clamped width and height). The
+        // store is not grown here: a batch that does not fit leaves the rest to the claims.
+        private void PrecomputePackSpans(int n, int width, int height)
+        {
+            int capacity = packSpanStoreStart.Length;
+            for (int i = 0; i < n; i++)
+            {
+                ref BatchPrimitiveSpan sp = ref batchPrimitiveSpans[i];
+                // The row count TriangleWaveSpans will write, from the y extent alone.
+                int ymin = Math.Min(sp.RawY0, Math.Min(sp.RawY1, sp.RawY2));
+                int ymax = Math.Max(sp.RawY0, Math.Max(sp.RawY1, sp.RawY2));
+                int top = (ymin + 15) >> 4;
+                if (top < 0) top = 0;
+                int bottom = (ymax + 15) >> 4;
+                if (bottom > height) bottom = height;
+                int bound = Math.Max(0, bottom - top);
+                if (packSpanUsed + bound > capacity)
+                    return;
+                TriangleWaveSpans(sp.RawX0, sp.RawY0, sp.RawX1, sp.RawY1, sp.RawX2, sp.RawY2,
+                    width, height, packSpanStoreStart, packSpanStoreEnd, out int spanTop, out int rows, packSpanUsed);
+                packSpanOffset[i] = packSpanUsed;
+                packSpanTop[i] = spanTop;
+                packSpanRows[i] = rows;
+                packSpanEpochOf[i] = packSpanEpoch;
+                packSpanUsed += rows;
+            }
+        }
+
         private void StorePackSpans(int slot, int top, int rows)
         {
             if (packSpanUsed + rows > packSpanStoreStart.Length)
@@ -12995,11 +13388,136 @@ namespace PX86.PS2Emulator.GS.Vulkan
             packSpanUsed += rows;
         }
 
+        // A coverage row's words [start, start + count) zeroed inline, 32 bytes a store where
+        // it can (ZeroCoverageWords, as the triangle claim does) -- no runtime call for a
+        // wide row. The range is inside the coverage by construction.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ClearCoverageWords(int start, int count)
+        {
+            ZeroCoverageWords(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(waveCoverage),
+                start, start + count);
+        }
+
+        // Modes 0 and 3 for a triangle's spans (waveSpanStart/End, rows from top): test and mark
+        // in one walk -- nearly every claim succeeds. 0: it fits (marked); 1: it hit something
+        // (markAnyway: marked all the same); 2: it hit something and the rows it had marked were
+        // taken back (those bits were all clear, so clearing them restores the rows exactly).
+        // On its own, so the walk's state stays in registers. Rows are inside the coverage
+        // (top + rows <= height <= WaveCoverageSize) and spans inside the width.
+        private int ClaimTriangleRows(int top, int rows, uint epoch, bool markAnyway,
+            int[] starts, int[] ends, int offset)
+        {
+            ref ulong coverage = ref MemoryMarshal.GetArrayDataReference(waveCoverage);
+            ref int spanStart = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(starts), offset);
+            ref int spanEnd = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ends), offset);
+            ref uint rowEpoch = ref MemoryMarshal.GetArrayDataReference(waveCoverageRowEpoch);
+            ref int rowWords = ref MemoryMarshal.GetArrayDataReference(waveCoverageRowWords);
+            bool hit = false;
+            for (int r = 0; r < rows; r++)
+            {
+                int start = Unsafe.Add(ref spanStart, r), end = Unsafe.Add(ref spanEnd, r);
+                if (end <= start) continue;
+                int y = top + r;
+                ref ulong row = ref Unsafe.Add(ref coverage, y * WaveCoverageWords);
+                int firstWord = start >> 6, lastWord = (end - 1) >> 6;
+                ulong firstMask = ulong.MaxValue << (start & 63);
+                ulong lastMask = ulong.MaxValue >> (63 - ((end - 1) & 63));
+                ref uint epochOfRow = ref Unsafe.Add(ref rowEpoch, y);
+                ref int wordsOfRow = ref Unsafe.Add(ref rowWords, y);
+                if (epochOfRow != epoch)
+                {
+                    epochOfRow = epoch;
+                    ZeroCoverageWords(ref row, 0, lastWord + 1);
+                    wordsOfRow = lastWord + 1;
+                }
+                else
+                {
+                    if (wordsOfRow <= lastWord)
+                        ZeroCoverageWords(ref row, wordsOfRow, lastWord + 1);
+                    if (wordsOfRow <= lastWord)
+                        wordsOfRow = lastWord + 1;
+                    if (!hit)
+                    {
+                        bool conflict;
+                        if (firstWord == lastWord)
+                            conflict = (Unsafe.Add(ref row, firstWord) & firstMask & lastMask) != 0;
+                        else
+                        {
+                            conflict = (Unsafe.Add(ref row, firstWord) & firstMask) != 0 ||
+                                (Unsafe.Add(ref row, lastWord) & lastMask) != 0;
+                            for (int w = firstWord + 1; w < lastWord && !conflict; w++)
+                                conflict = Unsafe.Add(ref row, w) != 0;
+                        }
+                        if (conflict)
+                        {
+                            if (!markAnyway)
+                            {
+                                UnclaimTriangleRows(top, r, starts, ends, offset);
+                                return 2;
+                            }
+                            hit = true;
+                        }
+                    }
+                }
+                if (firstWord == lastWord)
+                    Unsafe.Add(ref row, firstWord) |= firstMask & lastMask;
+                else
+                {
+                    Unsafe.Add(ref row, firstWord) |= firstMask;
+                    for (int w = firstWord + 1; w < lastWord; w++)
+                        Unsafe.Add(ref row, w) = ulong.MaxValue;
+                    Unsafe.Add(ref row, lastWord) |= lastMask;
+                }
+            }
+            return hit ? 1 : 0;
+        }
+
+        // Words [from, to) of a coverage row set to zero, 32 bytes a store where it can.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ZeroCoverageWords(ref ulong row, int from, int to)
+        {
+            int w = from;
+            if (Vector256.IsHardwareAccelerated)
+                for (; w + 4 <= to; w += 4)
+                    Vector256<ulong>.Zero.StoreUnsafe(ref row, (nuint)w);
+            for (; w + 2 <= to; w += 2)
+                Vector128<ulong>.Zero.StoreUnsafe(ref row, (nuint)w);
+            if (w < to)
+                Unsafe.Add(ref row, w) = 0;
+        }
+
+        // The first `rows` rows of the spans, unmarked.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void UnclaimTriangleRows(int top, int rows, int[] starts, int[] ends, int offset)
+        {
+            ref ulong coverage = ref MemoryMarshal.GetArrayDataReference(waveCoverage);
+            for (int back = 0; back < rows; back++)
+            {
+                int s = starts[offset + back], e = ends[offset + back];
+                if (e <= s) continue;
+                int b = (top + back) * WaveCoverageWords;
+                int fw = s >> 6, lw = (e - 1) >> 6;
+                ulong fm = ulong.MaxValue << (s & 63), lm = ulong.MaxValue >> (63 - ((e - 1) & 63));
+                if (fw == lw)
+                    Unsafe.Add(ref coverage, b + fw) &= ~(fm & lm);
+                else
+                {
+                    Unsafe.Add(ref coverage, b + fw) &= ~fm;
+                    for (int w = fw + 1; w < lw; w++)
+                        Unsafe.Add(ref coverage, b + w) = 0;
+                    Unsafe.Add(ref coverage, b + lw) &= ~lm;
+                }
+            }
+        }
+
         private bool ClaimWaveCoverage(ref BatchPrimitiveSpan span, uint primClass, int width, int height, int mode = 0)
         {
             if (width > WaveCoverageSize) width = WaveCoverageSize;
             if (height > WaveCoverageSize) height = WaveCoverageSize;
             int top, rows;
+            // PackOrderedWaves: the spans are kept for a primitive this wave defers (it is
+            // tested again in the next one); one that fits is never tested again.
+            bool keepIfDeferred = false;
 
             if (primClass == 2u && span.First == waveSpanCacheFirst && span.Count == waveSpanCacheCount &&
                 batchSerial == waveSpanCacheEpoch && span.RawX0 == waveSpanCacheX0 && span.RawY0 == waveSpanCacheY0 &&
@@ -13017,6 +13535,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 int slot = packSpanSlot;
                 top = packSpanTop[slot];
                 rows = packSpanRows[slot];
+                if (mode == 0 || mode == 3)
+                {
+                    // Claimed straight from the stored spans: nothing copied back.
+                    int stored = ClaimTriangleRows(top, rows, feedbackWaveEpoch, mode == 3,
+                        packSpanStoreStart, packSpanStoreEnd, packSpanOffset[slot]);
+                    return stored == 0;
+                }
                 Array.Copy(packSpanStoreStart, packSpanOffset[slot], waveSpanStart, 0, rows);
                 Array.Copy(packSpanStoreEnd, packSpanOffset[slot], waveSpanEnd, 0, rows);
                 waveSpanCacheFirst = -1;
@@ -13025,8 +13550,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 TriangleWaveSpans(span.RawX0, span.RawY0, span.RawX1, span.RawY1, span.RawX2, span.RawY2,
                     width, height, waveSpanStart, waveSpanEnd, out top, out rows);
-                if (packSpanSlot >= 0)
-                    StorePackSpans(packSpanSlot, top, rows);
+                keepIfDeferred = packSpanSlot >= 0;
                 waveSpanCacheFirst = span.First;
                 waveSpanCacheCount = span.Count;
                 waveSpanCacheEpoch = batchSerial;
@@ -13094,12 +13618,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     if (waveCoverageRowEpoch[y] != rectEpoch)
                     {
                         waveCoverageRowEpoch[y] = rectEpoch;
-                        System.Array.Clear(waveCoverage, rowBase, lastWord + 1);
+                        ClearCoverageWords(rowBase, lastWord + 1);
                         waveCoverageRowWords[y] = lastWord + 1;
                     }
                     else if (waveCoverageRowWords[y] <= lastWord)
                     {
-                        System.Array.Clear(waveCoverage, rowBase + waveCoverageRowWords[y], lastWord + 1 - waveCoverageRowWords[y]);
+                        ClearCoverageWords(rowBase + waveCoverageRowWords[y], lastWord + 1 - waveCoverageRowWords[y]);
                         waveCoverageRowWords[y] = lastWord + 1;
                     }
                     for (int w = firstWord; w <= lastWord; w++)
@@ -13116,80 +13640,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint epoch = feedbackWaveEpoch;
             if (mode == 0 || mode == 3)
             {
-                bool hit = false;
-                // Test and mark in one walk: nearly every claim succeeds. A conflict takes
-                // back the rows it marked; those bits were all clear, so clearing them
-                // restores the rows exactly.
-                ref ulong coverage = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(waveCoverage);
-                for (int r = 0; r < rows; r++)
-                {
-                    int start = waveSpanStart[r], end = waveSpanEnd[r];
-                    if (end <= start) continue;
-                    int y = top + r;
-                    int rowBase = y * WaveCoverageWords;
-                    int firstWord = start >> 6, lastWord = (end - 1) >> 6;
-                    ulong firstMask = ulong.MaxValue << (start & 63);
-                    ulong lastMask = ulong.MaxValue >> (63 - ((end - 1) & 63));
-                    if (waveCoverageRowEpoch[y] != epoch)
-                    {
-                        waveCoverageRowEpoch[y] = epoch;
-                        System.Array.Clear(waveCoverage, rowBase, lastWord + 1);
-                        waveCoverageRowWords[y] = lastWord + 1;
-                    }
-                    else
-                    {
-                        if (waveCoverageRowWords[y] <= lastWord)
-                        {
-                            System.Array.Clear(waveCoverage, rowBase + waveCoverageRowWords[y], lastWord + 1 - waveCoverageRowWords[y]);
-                            waveCoverageRowWords[y] = lastWord + 1;
-                        }
-                        bool conflict;
-                        if (hit)
-                            conflict = false;
-                        else if (firstWord == lastWord)
-                            conflict = (Unsafe.Add(ref coverage, rowBase + firstWord) & firstMask & lastMask) != 0;
-                        else
-                        {
-                            conflict = (Unsafe.Add(ref coverage, rowBase + firstWord) & firstMask) != 0 ||
-                                (Unsafe.Add(ref coverage, rowBase + lastWord) & lastMask) != 0;
-                            for (int w = firstWord + 1; w < lastWord && !conflict; w++)
-                                conflict = Unsafe.Add(ref coverage, rowBase + w) != 0;
-                        }
-                        if (conflict && mode == 3)
-                            hit = true;
-                        else if (conflict)
-                        {
-                            for (int back = 0; back < r; back++)
-                            {
-                                int s = waveSpanStart[back], e = waveSpanEnd[back];
-                                if (e <= s) continue;
-                                int b = (top + back) * WaveCoverageWords;
-                                int fw = s >> 6, lw = (e - 1) >> 6;
-                                ulong fm = ulong.MaxValue << (s & 63), lm = ulong.MaxValue >> (63 - ((e - 1) & 63));
-                                if (fw == lw)
-                                    Unsafe.Add(ref coverage, b + fw) &= ~(fm & lm);
-                                else
-                                {
-                                    Unsafe.Add(ref coverage, b + fw) &= ~fm;
-                                    for (int w = fw + 1; w < lw; w++)
-                                        Unsafe.Add(ref coverage, b + w) = 0;
-                                    Unsafe.Add(ref coverage, b + lw) &= ~lm;
-                                }
-                            }
-                            return false;
-                        }
-                    }
-                    if (firstWord == lastWord)
-                        Unsafe.Add(ref coverage, rowBase + firstWord) |= firstMask & lastMask;
-                    else
-                    {
-                        Unsafe.Add(ref coverage, rowBase + firstWord) |= firstMask;
-                        for (int w = firstWord + 1; w < lastWord; w++)
-                            Unsafe.Add(ref coverage, rowBase + w) = ulong.MaxValue;
-                        Unsafe.Add(ref coverage, rowBase + lastWord) |= lastMask;
-                    }
-                }
-                return !hit;
+                int claim = ClaimTriangleRows(top, rows, epoch, mode == 3, waveSpanStart, waveSpanEnd, 0);
+                if (claim != 0 && keepIfDeferred)
+                    StorePackSpans(packSpanSlot, top, rows);
+                return claim == 0;
             }
 
             // Test, then mark (one or the other only).
@@ -13224,12 +13678,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     waveCoverageRowEpoch[y] = epoch;
                     int clearWords = lastWord + 1;
-                    System.Array.Clear(waveCoverage, rowBase, clearWords);
+                    ClearCoverageWords(rowBase, clearWords);
                     waveCoverageRowWords[y] = clearWords;
                 }
                 else if (waveCoverageRowWords[y] <= lastWord)
                 {
-                    System.Array.Clear(waveCoverage, rowBase + waveCoverageRowWords[y], lastWord + 1 - waveCoverageRowWords[y]);
+                    ClearCoverageWords(rowBase + waveCoverageRowWords[y], lastWord + 1 - waveCoverageRowWords[y]);
                     waveCoverageRowWords[y] = lastWord + 1;
                 }
                 for (int w = start >> 6; w <= lastWord; w++)
@@ -13287,6 +13741,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int i = 0; i < n; i++)
                 packRemaining[i] = i;
             BeginPackSpans(n);
+            if (primClass == 2u)
+                PrecomputePackSpans(n, Math.Min(width, WaveCoverageSize), Math.Min(height, WaveCoverageSize));
             int remaining = n, placed = 0, waves = 0;
             while (remaining > 0)
             {
@@ -13308,7 +13764,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // earlier primitive it would move ahead of.
                     // Mode 3: marked either way (a deferred primitive blocks the ones after it).
                     packSpanSlot = s;
-                    bool fits = ClaimWaveCoverage(ref span, primClass, width, height, mode: 3);
+                    // A precomputed triangle is claimed straight from its stored spans: what
+                    // ClaimWaveCoverage's stored-span path does, without entering it.
+                    bool fits = primClass == 2u && packSpanEpochOf[s] == packSpanEpoch
+                        ? ClaimTriangleRows(packSpanTop[s], packSpanRows[s], feedbackWaveEpoch, true,
+                            packSpanStoreStart, packSpanStoreEnd, packSpanOffset[s]) == 0
+                        : ClaimWaveCoverage(ref span, primClass, width, height, mode: 3);
                     packSpanSlot = -1;
                     if (fits)
                     {
@@ -13391,10 +13852,59 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
             }
             if (moved)
-            {
-                device.Api.vkCmdBindIndexBuffer(device.CurrentCommandBuffer, indexRing.Buffer, newOffset, VkIndexType.Uint32);
-            }
+                BindBatchIndexBuffer(device.CurrentCommandBuffer, newOffset);
             return waves;
+        }
+
+        // The vertex and index rings stay bound across batches of a recording: a batch whose
+        // data starts a whole number of vertices (indices) past the bound offset draws with
+        // that base in vertexOffset/firstVertex (firstIndex) instead of a rebind -- the same
+        // vertices and indices fetched (no draw shader reads gl_VertexIndex), two driver
+        // calls fewer per batch.
+        private VkBuffer boundVertexBuffer, boundIndexBuffer;
+        private ulong boundVertexBufferOffset, boundIndexBufferOffset;
+        private ulong boundVertexRecording = ulong.MaxValue, boundIndexRecording = ulong.MaxValue;
+        private int drawVertexBase;
+        private uint drawIndexBase;
+
+        private void BindBatchVertexBuffer(VkCommandBuffer cmd)
+        {
+            ulong offset = batchVertexOffset;
+            if (boundVertexRecording == device.RecordingSerial && boundVertexBuffer == vertexRing.Buffer &&
+                offset >= boundVertexBufferOffset)
+            {
+                ulong delta = offset - boundVertexBufferOffset;
+                ulong vertices = delta / (ulong)sizeof(VkHwVertex);
+                if (vertices * (ulong)sizeof(VkHwVertex) == delta && vertices <= int.MaxValue / 2)
+                {
+                    drawVertexBase = (int)vertices;
+                    return;
+                }
+            }
+            device.Api.vkCmdBindVertexBuffer(cmd, 0, vertexRing.Buffer, offset);
+            boundVertexBuffer = vertexRing.Buffer;
+            boundVertexBufferOffset = offset;
+            boundVertexRecording = device.RecordingSerial;
+            drawVertexBase = 0;
+        }
+
+        private void BindBatchIndexBuffer(VkCommandBuffer cmd, ulong offset)
+        {
+            if (boundIndexRecording == device.RecordingSerial && boundIndexBuffer == indexRing.Buffer &&
+                offset >= boundIndexBufferOffset)
+            {
+                ulong delta = offset - boundIndexBufferOffset;
+                if ((delta & 3UL) == 0 && (delta >> 2) <= int.MaxValue / 2)
+                {
+                    drawIndexBase = (uint)(delta >> 2);
+                    return;
+                }
+            }
+            device.Api.vkCmdBindIndexBuffer(cmd, indexRing.Buffer, offset, VkIndexType.Uint32);
+            boundIndexBuffer = indexRing.Buffer;
+            boundIndexBufferOffset = offset;
+            boundIndexRecording = device.RecordingSerial;
+            drawIndexBase = 0;
         }
 
         private void NextFeedbackWave()
@@ -13507,6 +14017,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The clamp pipelines share drawPipelineLayout: binding one leaves the draw's
         // descriptor sets (and set 0's uniform offset) bound for the next wave's draw.
         private bool clampKeptDrawSets;
+        // The texture (1) and feedback (2) sets the draw layout holds, in this recording.
+        private VkDescriptorSet boundDrawSet1, boundDrawSet2;
+        private ulong boundDrawSetsRecording = ulong.MaxValue;
         private ulong clampKeptDrawSetsRecording;
 
         private void BindAuxiliaryGraphicsPipeline(VkCommandBuffer cmd, VkPipeline pipeline, bool keepsDrawSets = false)
@@ -13612,11 +14125,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 boundDrawPipelineKey = key;
                 hasBoundDrawPipeline = true;
             }
-            if (!dynDepthValid || dynDepthRecording != device.RecordingSerial ||
-                dynDepthWrite != depthWrite || dynDepthOp != drawDepthOp)
+            bool depthKnown = dynDepthValid && dynDepthRecording == device.RecordingSerial;
+            if (!depthKnown || dynDepthWrite != depthWrite || dynDepthOp != drawDepthOp)
             {
-                api.vkCmdSetDepthWriteEnable(cmd, depthWrite);
-                api.vkCmdSetDepthCompareOp(cmd, drawDepthOp);
+                // Each only when it differs: consecutive batches mostly change one of them.
+                if (!depthKnown || dynDepthWrite != depthWrite)
+                    api.vkCmdSetDepthWriteEnable(cmd, depthWrite);
+                if (!depthKnown || dynDepthOp != drawDepthOp)
+                    api.vkCmdSetDepthCompareOp(cmd, drawDepthOp);
                 dynDepthWrite = depthWrite;
                 dynDepthOp = drawDepthOp;
                 dynDepthRecording = device.RecordingSerial;
@@ -13633,12 +14149,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (batchIndexed)
             {
                 uint count = (uint)(elementCount < 0 ? batchIndexCount : elementCount);
-                api.vkCmdDrawIndexed(cmd, count, 1, (uint)Math.Max(0, firstElement), 0, alphaPassMode);
+                api.vkCmdDrawIndexed(cmd, count, 1, drawIndexBase + (uint)Math.Max(0, firstElement), drawVertexBase, alphaPassMode);
             }
             else
             {
                 uint count = (uint)(elementCount < 0 ? batchCount : elementCount);
-                api.vkCmdDraw(cmd, count, 1, (uint)Math.Max(0, firstElement), alphaPassMode);
+                api.vkCmdDraw(cmd, count, 1, (uint)drawVertexBase + (uint)Math.Max(0, firstElement), alphaPassMode);
             }
             // Once per batch: it only says something was drawn.
             if (!waveUboWritten)
@@ -13892,15 +14408,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly VkPipeline[] colorClampPipelines = new VkPipeline[4];
 
         // RGB = min(RGB, 1) (clamp bit 1) then max(RGB, 0) (bit 2) over a target rectangle,
-        // in the open pass. Leaves topology, viewport, scissor and depth test changed.
+        // in the open pass. Leaves topology, viewport and scissor changed.
         // Returns whether it drew (and so bound a clamp pipeline).
         //
         // The clamp and draw pipelines share their dynamic viewport, scissor, topology, depth
         // write and compare op and blend constants, so a clamp sets only what differs from
         // the tracked draw state and leaves the tracking describing what it left: the next
         // wave or batch then re-sets only what differs again. The depth write needs no
-        // setting at all: with the depth test off (dynamic in the clamp pipelines, static
-        // on in the draw ones) nothing writes depth. (Each wave used to pay ~12 calls:
+        // setting at all: with the depth test off (static in the clamp pipelines, as it is
+        // static on in the draw ones) nothing writes depth. (Each wave used to pay ~12 calls:
         // topology, viewport, scissor, both depth enables, then the draw's topology,
         // viewport, scissor, depth write and compare op again.)
         private bool EmitColorClamps(uint clamp, bool feedbackLoop, int x0, int y0, int x1, int y1)
@@ -13928,7 +14444,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         PhysViewport(cmd, 0, 0, vw, vh);
                     if (!dynCurrent || dynScX != x0 || dynScY != y0 || dynScW != sw || dynScH != sh)
                         PhysScissor(cmd, x0, y0, sw, sh);
-                    api.vkCmdSetDepthTestEnable(cmd, false);
+                    // The depth test is static off in the clamp pipelines (static on in the
+                    // draw ones): nothing to set for it.
                     if (!depthCurrent)
                         api.vkCmdSetDepthWriteEnable(cmd, false);
                     stateSet = true;
@@ -13952,11 +14469,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The batch clamp: a fullscreen triangle cut to the batch rectangle by the scissor,
         // blending 1 with MIN (or 0 with MAX) into RGB. Same rendering formats and dynamic
         // state as the draw pipelines, so it runs inside whatever pass the batch drew in.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private VkPipeline EnsureColorClampPipeline(bool high, bool feedbackLoop)
         {
+            // Built once per variant: the lookup inlines into each clamp, the build does not.
+            VkPipeline built = colorClampPipelines[(high ? 0 : 1) | (feedbackLoop ? 2 : 0)];
+            return built != VkPipeline.Null ? built : CreateColorClampPipeline(high, feedbackLoop);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private VkPipeline CreateColorClampPipeline(bool high, bool feedbackLoop)
+        {
             int slot = (high ? 0 : 1) | (feedbackLoop ? 2 : 0);
-            if (colorClampPipelines[slot] != VkPipeline.Null)
-                return colorClampPipelines[slot];
 
             var api = device.Api;
             VkShaderModule vert = CreateShaderModule(ShadercNative.Compile(VkShaders.PresentVert, "present.vert", VkShaderKind.Vertex));
@@ -13992,17 +14516,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     colorWriteMask = VkColorComponentFlags.R | VkColorComponentFlags.G | VkColorComponentFlags.B,
                 };
                 var colorBlend = new VkPipelineColorBlendStateCreateInfo { attachmentCount = 1, pAttachments = &blendAttachment };
-                var dynamicStates = stackalloc VkDynamicState[7]
+                // Depth test static off (depthStencil above): the draw pipelines hold it
+                // static on, so it was set back and forth around every clamp for nothing.
+                var dynamicStates = stackalloc VkDynamicState[6]
                 {
                     VkDynamicState.Viewport,
                     VkDynamicState.Scissor,
                     VkDynamicState.PrimitiveTopology,
-                    VkDynamicState.DepthTestEnable,
                     VkDynamicState.DepthWriteEnable,
                     VkDynamicState.DepthCompareOp,
                     VkDynamicState.BlendConstants,
                 };
-                var dynamicState = new VkPipelineDynamicStateCreateInfo { dynamicStateCount = 7, pDynamicStates = dynamicStates };
+                var dynamicState = new VkPipelineDynamicStateCreateInfo { dynamicStateCount = 6, pDynamicStates = dynamicStates };
                 VkFormat colorFormat = VkSurfaceCache.ColorFormat;
                 var renderingCreate = new VkPipelineRenderingCreateInfo
                 {
@@ -15228,6 +15753,25 @@ namespace PX86.PS2Emulator.GS.Vulkan
             ApplyRequestedRenderScale(in none, in none, true, false, true);
         }
 
+        // The headless harness's frame dump this present carries (0 none); RecordDump takes it,
+        // and a present that ends before it hands it on to the next.
+        private int presentDumpLabel;
+
+        public void PresentDisplay(in PresentCircuit circuit1, in PresentCircuit circuit2,
+            bool slbg, bool mmod, byte alp, uint backgroundArgb, int dumpLabel)
+        {
+            presentDumpLabel = dumpLabel;
+            try
+            {
+                PresentDisplay(in circuit1, in circuit2, slbg, mmod, alp, backgroundArgb);
+            }
+            finally
+            {
+                Diagnostics.Headless.RepostDump(presentDumpLabel);
+                presentDumpLabel = 0;
+            }
+        }
+
         public void PresentDisplay(in PresentCircuit circuit1, in PresentCircuit circuit2,
             bool slbg, bool mmod, byte alp, uint backgroundArgb)
         {
@@ -15582,7 +16126,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             SavePipelinesInBackgroundIfDirty();
             presentCount++;
             ulong presentedBefore = device.PresentedFrameCount;
-            Diagnostics.Headless.RecordDump(device, cmd);
+            Diagnostics.Headless.RecordDump(device, cmd, presentDumpLabel);
+            presentDumpLabel = 0;
             device.TransitionSwapchainForPresent();
             device.EndFrameAndPresent();
             Diagnostics.Headless.WriteDump(device);
@@ -16853,8 +17398,26 @@ namespace PX86.PS2Emulator.GS.Vulkan
             var cache = rtTexSetCaches[slot];
 
             var key = (view, linearFilter, imageLayout);
+            // The two most recent answers in front of the dictionary (a batch asks for its
+            // texture and feedback sets; consecutive batches mostly ask for the same two).
+            // Only from this slot's cache since its last reset (rtTexSetCacheEpoch).
+            if (rtTexMemoEpoch == rtTexSetCacheEpoch && rtTexMemoSlot == slot)
+            {
+                if (rtTexMemoKey0.Equals(key)) return rtTexMemoSet0;
+                if (rtTexMemoKey1.Equals(key)) return rtTexMemoSet1;
+            }
+            else
+            {
+                rtTexMemoEpoch = rtTexSetCacheEpoch;
+                rtTexMemoSlot = slot;
+                rtTexMemoKey0 = rtTexMemoKey1 = default;
+                rtTexMemoSet0 = rtTexMemoSet1 = VkDescriptorSet.Null;
+            }
             if (cache.TryGetValue(key, out VkDescriptorSet cached))
+            {
+                RememberRtTexSet(key, cached);
                 return cached;
+            }
 
             var api = device.Api;
             VkDescriptorSetLayout layout = drawTexSetLayout;
@@ -16884,7 +17447,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             api.vkUpdateDescriptorSets(write);
             cache[key] = set;
+            RememberRtTexSet(key, set);
             return set;
+        }
+
+        private (VkImageView, bool, VkImageLayout) rtTexMemoKey0, rtTexMemoKey1;
+        private VkDescriptorSet rtTexMemoSet0, rtTexMemoSet1;
+        private int rtTexMemoSlot = -1;
+        private ulong rtTexMemoEpoch, rtTexSetCacheEpoch = 1;
+
+        private void RememberRtTexSet((VkImageView, bool, VkImageLayout) key, VkDescriptorSet set)
+        {
+            if (set == VkDescriptorSet.Null)
+                return;
+            rtTexMemoKey1 = rtTexMemoKey0; rtTexMemoSet1 = rtTexMemoSet0;
+            rtTexMemoKey0 = key; rtTexMemoSet0 = set;
         }
 
         private void BarrierTargetForSampling(VkColorTarget target)
@@ -17293,6 +17870,22 @@ namespace PX86.PS2Emulator.GS.Vulkan
             VkColorTarget exceptColor = null, VkDepthTarget exceptDepth = null)
         {
             FlushLaneRun();
+            if (!ResolveTargetsOverlap(baseBytes, widthPixels, psm, x, y, width, height, preserveAllocatedTargets,
+                    exceptColor, exceptDepth))
+                return false;
+
+            EndRenderingIfOpen();
+            VramWritersToComputeBarrier();
+            return ResolveOverlappingCandidates(baseBytes, widthPixels, psm, x, y, width, height, preserveAllocatedTargets,
+                exceptColor, exceptDepth);
+        }
+
+        // Whether a drawn target overlaps the write (what ResolveTargetsOverlappingRect would
+        // resolve): CPU only, leaving the candidates in the scratch lists.
+        private bool ResolveTargetsOverlap(uint baseBytes, uint widthPixels, uint psm,
+            int x, int y, int width, int height, bool preserveAllocatedTargets = false,
+            VkColorTarget exceptColor = null, VkDepthTarget exceptDepth = null)
+        {
             if (width <= 0 || height <= 0)
                 return false;
 
@@ -17328,12 +17921,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     }
                 }
             }
-            if (!any)
-                return false;
+            return any;
+        }
 
-            EndRenderingIfOpen();
-            VramWritersToComputeBarrier();
-
+        private bool ResolveOverlappingCandidates(uint baseBytes, uint widthPixels, uint psm,
+            int x, int y, int width, int height, bool preserveAllocatedTargets,
+            VkColorTarget exceptColor, VkDepthTarget exceptDepth)
+        {
             for (int i = 0; i < colorTargetCandidateScratch.Count; i++)
             {
                 VkColorTarget t = colorTargetCandidateScratch[i];
@@ -18661,6 +19255,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (tfxFragFastDepthClampModule != VkShaderModule.Null) { api.vkDestroyShaderModule(tfxFragFastDepthClampModule); tfxFragFastDepthClampModule = VkShaderModule.Null; }
             if (linearSampler != VkSampler.Null) { api.vkDestroySampler(linearSampler); linearSampler = VkSampler.Null; }
             if (imageTransferPipeline != VkPipeline.Null) { api.vkDestroyPipeline(imageTransferPipeline); imageTransferPipeline = VkPipeline.Null; }
+            if (imageTransferMultiPipeline != VkPipeline.Null) { api.vkDestroyPipeline(imageTransferMultiPipeline); imageTransferMultiPipeline = VkPipeline.Null; }
             if (imageDownloadPipeline != VkPipeline.Null) { api.vkDestroyPipeline(imageDownloadPipeline); imageDownloadPipeline = VkPipeline.Null; }
             if (localToLocalPipeline != VkPipeline.Null) { api.vkDestroyPipeline(localToLocalPipeline); localToLocalPipeline = VkPipeline.Null; }
             if (computePipelineLayout != VkPipelineLayout.Null) { api.vkDestroyPipelineLayout(computePipelineLayout); computePipelineLayout = VkPipelineLayout.Null; }
@@ -18727,7 +19322,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
             indexRing?.Dispose();
             uniformRing?.Dispose();
             storageRing?.Dispose();
+            if (device.ShadowedStream2 == vertexRing)
+                device.ShadowedStream2 = null;
             vertexRing = null;
+            if (device.ShadowedStream == indexRing)
+                device.ShadowedStream = null;
             indexRing = null;
             uniformRing = null;
             storageRing = null;

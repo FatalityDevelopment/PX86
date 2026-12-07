@@ -21,7 +21,7 @@ namespace PX86.GCEmulator.DSP
             GuestRead(0, source);
             if (source < 30) return;
             if (KnownMode(0x4000, out bool sxm)) { if (sxm) EmitSaturatedACMiddle(source); return; }
-            GuestRead(1, DSP.SR);
+            ReadSRMode(1);
             TestImm(1, 0x4000);
             int bypass = Jcc(4);
             EmitSaturatedACMiddle(source);
@@ -117,7 +117,7 @@ namespace PX86.GCEmulator.DSP
                     }
                     else if (d >= 30)
                     {
-                        GuestRead(0, DSP.SR);
+                        ReadSRMode(0);
                         TestImm(0, 0x4000);
                         int unextended = Jcc(4);
                         // The interpreter adds the high and low extension
@@ -169,24 +169,21 @@ namespace PX86.GCEmulator.DSP
                 {
                     // Two physical DSP data buses. If both addresses select
                     // the same 1K-word area, the second bus reuses the first.
+                    // First bus: EAX = value, staged at once. Same area:
+                    // (AR ^ AR3) < 0x400, then EAX still holds that value.
+                    // A different area reads AR3 (the cold path returns EAX).
                     GuestRead(0, ar);
-                    Store32(3, JITx86_DSP.OffsetColdAddress, 0);
                     ReadDSPWord(addressAlreadyMasked: true);
-                    Store32(3, JITx86_DSP.OffsetColdValue, 0);
-                    GuestRead(1, 3);
-                    Load32(0, 3, JITx86_DSP.OffsetColdAddress);
-                    ShrImm(0, 10); ShrImm(1, 10);
-                    Cmp32(0, 1);
-                    int same = Jcc(4);
-                    GuestRead(0, 3);
-                    ReadDSPWord(addressAlreadyMasked: true);
-                    int completed = Jmp();
-                    Patch(same, Length);
-                    Load32(0, 3, JITx86_DSP.OffsetColdValue);
-                    Patch(completed, Length);
-                    StageDSPWrite(1, s, 0);
-                    Load32(0, 3, JITx86_DSP.OffsetColdValue);
                     StageDSPWrite(0, d, 0);
+                    GuestRead(1, 3);
+                    GuestRead(2, ar);
+                    Xor32(2, 1);
+                    CmpImm(2, 0x3FF);
+                    int same = Jcc(6); // JBE
+                    Mov32(0, 1);
+                    ReadDSPWord(addressAlreadyMasked: true);
+                    Patch(same, Length);
+                    StageDSPWrite(1, s, 0);
                     bool n0 = op.ExtIndex is E.ASM_LDAXN or E.ASM_LDAXNM or E.ASM_LDN or E.ASM_LDNM;
                     bool n3 = op.ExtIndex is E.ASM_LDAXM or E.ASM_LDAXNM or E.ASM_LDM or E.ASM_LDNM;
                     StageDSPAddressUpdate(2, ar, n0);

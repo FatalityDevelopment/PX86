@@ -83,6 +83,33 @@ namespace PX86.PS2Emulator.EE
             };
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static bool MacroGateRuns(byte gate, bool startsVu0, bool knownIdle) =>
+            (!knownIdle || startsVu0) && gate != MacroGateNone;
+
+        // A COP2 macro at instructionIndex whose VU0 gate will not run (VU0 proven idle
+        // straight from the previous macro, as TryEmit decides it): the gate is the only
+        // thing in a macro that reads COUNT (its sync debt), and every other rare path a
+        // macro has carries the pending count, so its retirement can join the batch.
+        // Gateless macros (the BC2 branches) are control flow and stay out.
+        internal bool MacroCountFree(X64RegPlan p, ref R5900.ICacheEntry op, int instructionIndex)
+        {
+            if (op.Index != -2 || p.CompileMode != X86CompileMode.Chain)
+                return false;
+            int macroIndex = op.MacroIndex;
+            if ((uint)macroIndex >= (uint)_macroEmitters.Length || _macroEmitters[macroIndex] == null)
+                return false;
+            byte gate = (uint)macroIndex < (uint)MacroVu0Gate.Length ? MacroVu0Gate[macroIndex] : MacroGateNone;
+            // A control register write (FBRST, CMSAR, ...) stays out as well.
+            if (gate == MacroGateNone || macroIndex == global::PX86.OpIndexes.ASM_MACRO_CTC2)
+                return false;
+            bool startsVu0 = macroIndex == global::PX86.OpIndexes.ASM_MACRO_VCALLMS ||
+                             macroIndex == global::PX86.OpIndexes.ASM_MACRO_VCALLMSR;
+            bool knownIdle = p.Vu0KnownIdle && p.Vu0KnownIdleProducer >= 0 &&
+                             p.Vu0KnownIdleProducer == instructionIndex - 1;
+            return !MacroGateRuns(gate, startsVu0, knownIdle);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public bool TryEmit(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
         {
@@ -114,7 +141,7 @@ namespace PX86.PS2Emulator.EE
                 // between (an inlined call, the other path of a branch) may have started VU0.
                 bool knownIdle = p.Vu0KnownIdle && p.Vu0KnownIdleProducer >= 0 &&
                                  p.Vu0KnownIdleProducer == p.CurrentInstructionIndex - 1;
-                bool gateRuns = (!knownIdle || startsVu0) && gate != MacroGateNone;
+                bool gateRuns = MacroGateRuns(gate, startsVu0, knownIdle);
                 // Clamp knowledge holds only straight from the previous instruction, and a
                 // gate may finish a running micro program that rewrites any VF.
                 if (gateRuns || p.Vu0ClampProducer < 0 || p.Vu0ClampProducer != p.CurrentInstructionIndex - 1)
@@ -133,13 +160,42 @@ namespace PX86.PS2Emulator.EE
                 p.GprCacheProducer = -1;
                 p.FpuNormalizedProducer = -1;
                 FpuOperandCache.Clear(p);
+                // The gate may run VU0, which reads the flag cycle: earlier advances land first.
+                if (gateRuns && p.Vu0PendingFlagCycle != 0)
+                {
+                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
+                    p.Vu0PendingFlagCycle = 0;
+                }
                 if (gateRuns)
                     EmitVu0MacroGate(x, p, ref op, gate, macroIndex);
                 // smartV2 VU0 re-enters fast code only after checking what the EE may have
                 // written: the VF registers this op can write (VU0.MacroVfWriteMask).
+                // Clamped VF copies in XMM9/XMM11 and the previous macro's result in XMM0 hold
+                // only straight from that run with no gate (which may run VU0) in between.
+                bool slotsStand = !gateRuns && p.CompileMode == X86CompileMode.Chain &&
+                                  p.Vu0ClampSlotProducer >= 0 && p.Vu0ClampSlotProducer == p.CurrentInstructionIndex - 1;
+                if (!slotsStand)
+                {
+                    p.Vu0ClampSlotVf[0] = -1;
+                    p.Vu0ClampSlotVf[1] = -1;
+                }
+                p.Vu0ClampSlotProducer = -1;
+                bool xmm0Stands = !gateRuns && p.CompileMode == X86CompileMode.Chain &&
+                                  p.Vu0Xmm0Producer >= 0 && p.Vu0Xmm0Producer == p.CurrentInstructionIndex - 1;
+                p.Vu0Xmm0In = xmm0Stands ? p.Vu0Xmm0Reg : -1;
+                p.Vu0Xmm0Reg = -1;
+                p.Vu0Xmm0Producer = -1;
+                bool smartNotesStand = !gateRuns && p.Vu0SmartNoteProducer >= 0 &&
+                                       p.Vu0SmartNoteProducer == p.CurrentInstructionIndex - 1;
+                if (!smartNotesStand)
+                {
+                    p.Vu0SmartNotedVf = 0;
+                    p.Vu0SmartParkCleared = false;
+                }
+                p.Vu0SmartNoteProducer = -1;
                 if (Vu0RunsSmartV2)
                 {
-                    uint vfBits = PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32);
+                    uint vfBits = PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32) & ~p.Vu0SmartNotedVf;
                     // Off RBP (VU0's register base) when the run state is within reach of it.
                     long rawDelta = (long)&_ee.VectorUnit0.runState->SmartVfMaybeRaw - (long)NativeVu0Registers;
                     long parkDelta = (long)&_ee.VectorUnit0.runState->ParkRow - (long)NativeVu0Registers;
@@ -148,6 +204,7 @@ namespace PX86.PS2Emulator.EE
                         parkDelta > int.MinValue / 2 && parkDelta < int.MaxValue / 2;
                     if (vfBits != 0)
                     {
+                        p.Vu0SmartNotedVf |= vfBits;
                         if (near)
                             x.OrMem32Imm32(X64Reg.RBP, (int)rawDelta, unchecked((int)vfBits));
                         else
@@ -157,8 +214,9 @@ namespace PX86.PS2Emulator.EE
                         }
                     }
                     // A VI it may write ends the park prediction (VU0.MacroMayWriteVi).
-                    if (PX86.PS2Emulator.VU.VU0.VU0.MacroMayWriteVi(macroIndex))
+                    if (PX86.PS2Emulator.VU.VU0.VU0.MacroMayWriteVi(macroIndex) && !p.Vu0SmartParkCleared)
                     {
+                        p.Vu0SmartParkCleared = true;
                         if (near)
                             x.MovMem64Imm32(X64Reg.RBP, (int)parkDelta, 0);
                         else
@@ -181,6 +239,29 @@ namespace PX86.PS2Emulator.EE
                 }
                 p.Vu0KnownIdle = !startsVu0 && (knownIdle || gate == MacroGateFinish);
                 p.Vu0KnownIdleProducer = p.CurrentInstructionIndex;
+                // A macro that starts VU0 lets it run before anything after it; a control
+                // register write (FBRST, CMSAR, ...) is not assumed to leave VU0 alone either.
+                if (emitted && !startsVu0 && macroIndex != global::PX86.OpIndexes.ASM_MACRO_CTC2)
+                    p.Vu0SmartNoteProducer = p.CurrentInstructionIndex;
+                p.Vu0Xmm0In = -1;
+                if (emitted && !startsVu0 && macroIndex != global::PX86.OpIndexes.ASM_MACRO_CTC2 &&
+                    p.CompileMode == X86CompileMode.Chain)
+                {
+                    // A VF this macro writes no longer matches its clamped copy.
+                    uint writes = PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32);
+                    for (int sl = 0; sl < p.Vu0ClampSlotVf.Length; sl++)
+                        if (p.Vu0ClampSlotVf[sl] >= 0 && (writes & (1u << p.Vu0ClampSlotVf[sl])) != 0)
+                            p.Vu0ClampSlotVf[sl] = -1;
+                    p.Vu0ClampSlotProducer = p.CurrentInstructionIndex;
+                    if (p.Vu0Xmm0Reg >= 0)
+                        p.Vu0Xmm0Producer = p.CurrentInstructionIndex;
+                }
+                else
+                {
+                    p.Vu0ClampSlotVf[0] = -1;
+                    p.Vu0ClampSlotVf[1] = -1;
+                    p.Vu0Xmm0Reg = -1;
+                }
                 if (emitted)
                 {
 
@@ -206,7 +287,21 @@ namespace PX86.PS2Emulator.EE
                         macroIndex == global::PX86.OpIndexes.ASM_MACRO_VDIV ||
                         macroIndex == global::PX86.OpIndexes.ASM_MACRO_VSQRT ? 7 :
                         macroIndex == global::PX86.OpIndexes.ASM_MACRO_VRSQRT ? 13 : 1;
-                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)flagCycleAdvance);
+                    // Carried to the next macro when the builder emits it right after this one
+                    // (bounded so one ADD imm8 always settles it).
+                    int advance = p.Vu0PendingFlagCycle + flagCycleAdvance;
+                    if (p.Vu0FlagCycleMayDefer && p.CompileMode == X86CompileMode.Chain && advance <= 64)
+                        p.Vu0PendingFlagCycle = advance;
+                    else
+                    {
+                        x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)advance);
+                        p.Vu0PendingFlagCycle = 0;
+                    }
+                }
+                else if (p.Vu0PendingFlagCycle != 0)
+                {
+                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
+                    p.Vu0PendingFlagCycle = 0;
                 }
                 return emitted;
             }
@@ -231,12 +326,24 @@ namespace PX86.PS2Emulator.EE
                     p.Vu0ClampProducer = p.CurrentInstructionIndex;
                 else
                     p.Vu0ClampProducer = -1;
+                if (p.Vu0SmartNoteProducer >= 0 && p.Vu0SmartNoteProducer == previous)
+                    p.Vu0SmartNoteProducer = p.CurrentInstructionIndex;
+                else
+                    p.Vu0SmartNoteProducer = -1;
+                // Neutral ops leave XMM9/XMM11 alone (COP1, MMI and ALU bodies use XMM0-8).
+                if (p.Vu0ClampSlotProducer >= 0 && p.Vu0ClampSlotProducer == previous)
+                    p.Vu0ClampSlotProducer = p.CurrentInstructionIndex;
+                else
+                    p.Vu0ClampSlotProducer = -1;
             }
             else
             {
                 p.Vu0KnownIdle = false;
                 p.Vu0ClampProducer = -1;
+                p.Vu0SmartNoteProducer = -1;
+                p.Vu0ClampSlotProducer = -1;
             }
+            p.Vu0Xmm0Producer = -1;
 
             // GPR cache: trusted only straight from the previous instruction.
             if (p.GprCacheProducer < 0 || p.GprCacheProducer != p.CurrentInstructionIndex - 1)
@@ -261,19 +368,58 @@ namespace PX86.PS2Emulator.EE
 
             // An ALU result that something ahead reads is produced straight in its cache
             // register: for this one instruction the emitter's working register is that
-            // host register, so the write-through stores it with no copy. Only when the
-            // destination is not also a source (the emitter would overwrite it before
-            // reading it); otherwise T0 stays RAX and the result is copied as before.
+            // host register, so the write-through stores it with no copy. When the
+            // destination is also a source, only if that source already sits in its host
+            // register and is the emitter's first read into T0 (InPlaceAlu): the read is
+            // then no copy at all and the operation runs on the register in place. A
+            // commutative operation whose destination is its second source runs with the
+            // two sources exchanged. Otherwise T0 stays RAX and the result is copied.
             X64Reg workingT0 = p.T0;
             byte hostResult = (uint)index < (uint)HostResultAlu.Length ? HostResultAlu[index] : (byte)0;
+            bool exchangeSources = false;
             if (hostResult != 0 && p.CompileMode == X86CompileMode.Chain)
             {
                 int dest = hostResult == 1 ? op.Rt : op.Rd;
                 bool destIsSource = dest == op.Rs || (hostResult == 2 && dest == op.Rt);
                 if (dest != 0 && !destIsSource)
                     p.T0 = GprCache.TargetFor(p, dest);
+                else if (dest != 0)
+                {
+                    int host = GprCache.HostIndexOf(p, dest);
+                    byte inPlace = InPlaceAlu[index];
+                    // Not cached but read ahead: the register its write-through will allocate,
+                    // when that register holds neither source -- the source read then loads
+                    // the bank into it (the guest is not mapped yet) and Write64 allocates the
+                    // same slot, with no copy.
+                    if (host < 0 && inPlace != 0 && (p.GprCacheWantMask & (1u << dest)) != 0)
+                    {
+                        int slot = GprCache.PeekAllocate(p, dest);
+                        int held = p.GprCacheGuest[slot];
+                        if (held < 0 || (held != op.Rs && held != op.Rt))
+                            host = slot;
+                    }
+                    if (host >= 0 && inPlace != 0)
+                    {
+                        if (inPlace == 3 ? dest == op.Rt : dest == op.Rs)
+                            p.T0 = GprCache.Hosts[host];
+                        else if (inPlace == 2 && dest == op.Rt)
+                        {
+                            p.T0 = GprCache.Hosts[host];
+                            exchangeSources = true;
+                        }
+                    }
+                }
             }
-            bool emittedOp = emitter(x, p, ref op);
+            bool emittedOp;
+            if (exchangeSources)
+            {
+                R5900.ICacheEntry exchanged = op;
+                exchanged.Rs = op.Rt;
+                exchanged.Rt = op.Rs;
+                emittedOp = emitter(x, p, ref exchanged);
+            }
+            else
+                emittedOp = emitter(x, p, ref op);
             p.T0 = workingT0;
             p.PendingCountCycles = 0;
             if (emittedOp && p.CompileMode == X86CompileMode.Chain && X86BlockBuilder.IsGprCachePreserving(ref op))
@@ -855,6 +1001,43 @@ namespace PX86.PS2Emulator.EE
         // 2 = the result is Rd. For these, a result something ahead reads is produced
         // straight in its cache register.
         private static readonly byte[] HostResultAlu = BuildHostResultAlu();
+
+        // ALU emitters that may run in place on the destination's host register when the
+        // destination is a source: every path reads that source into T0 before anything
+        // writes T0, and reads each other source once, before or by the one operation
+        // that first writes T0. 1: the destination may be Rs (the first read). 2: also
+        // Rt, by exchanging the sources (commutative). 3: the destination may be Rt, the
+        // only source (constant shifts).
+        private static readonly byte[] InPlaceAlu = BuildInPlaceAlu();
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static byte[] BuildInPlaceAlu()
+        {
+            byte[] table = new byte[4096];
+            table[R5900.OpIndexes.ASM_ADDIU] = 1;
+            table[R5900.OpIndexes.ASM_DADDIU] = 1;
+            table[R5900.OpIndexes.ASM_ANDI] = 1;
+            table[R5900.OpIndexes.ASM_ORI] = 1;
+            table[R5900.OpIndexes.ASM_XORI] = 1;
+            table[R5900.OpIndexes.ASM_SUBU] = 1;
+            table[R5900.OpIndexes.ASM_DSUBU] = 1;
+            table[R5900.OpIndexes.ASM_ADDU] = 2;
+            table[R5900.OpIndexes.ASM_DADDU] = 2;
+            table[R5900.OpIndexes.ASM_AND] = 2;
+            table[R5900.OpIndexes.ASM_OR] = 2;
+            table[R5900.OpIndexes.ASM_XOR] = 2;
+            table[R5900.OpIndexes.ASM_NOR] = 2;
+            table[R5900.OpIndexes.ASM_SLL] = 3;
+            table[R5900.OpIndexes.ASM_SRL] = 3;
+            table[R5900.OpIndexes.ASM_SRA] = 3;
+            table[R5900.OpIndexes.ASM_DSLL] = 3;
+            table[R5900.OpIndexes.ASM_DSRL] = 3;
+            table[R5900.OpIndexes.ASM_DSRA] = 3;
+            table[R5900.OpIndexes.ASM_DSLL32] = 3;
+            table[R5900.OpIndexes.ASM_DSRL32] = 3;
+            table[R5900.OpIndexes.ASM_DSRA32] = 3;
+            return table;
+        }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static byte[] BuildHostResultAlu()

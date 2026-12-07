@@ -442,6 +442,17 @@ namespace PX86.PS2Emulator
             return true;
         }
 
+        // A save state carries HLE RAM, and with it the host's FPS-limiter flag as it was when
+        // the state was saved: loading one switched the limiter back on whatever the setting
+        // says now. The flag is the host's, not the guest's -- it survives the load.
+        private bool LoadStateKeepingHostSettings(string path)
+        {
+            bool fpsLimit = HLE_Ram.Registers->LimitFPS;
+            bool loaded = SaveStates.SaveState.Load(path);
+            HLE_Ram.Registers->LimitFPS = fpsLimit;
+            return loaded;
+        }
+
         public void SetFpsLimit(bool enabled)
         {
             if (initialized)
@@ -663,7 +674,7 @@ namespace PX86.PS2Emulator
             }
             if (!freshBoot && pendingState.Length != 0)
             {
-                if (!SaveStates.SaveState.Load(pendingState))
+                if (!LoadStateKeepingHostSettings(pendingState))
                 {
                     error = "Unable to load PS2 state: " + pendingState;
                     return -1;
@@ -897,6 +908,7 @@ namespace PX86.PS2Emulator
             uint iopBudget = IOPCycleLimit;
             uint spu2Cycles = IOPCycleLimit;
             uint cdvdRtcCycles = IOPCycleLimit;
+            uint cdvdRtcSlice = 0;
             long throttleTarget = 0;
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
@@ -968,7 +980,7 @@ namespace PX86.PS2Emulator
                             }
                             break;
                         case CrossThreadCMD.CMD.LoadState:
-                            if (!SaveStates.SaveState.Load(message))
+                            if (!LoadStateKeepingHostSettings(message))
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "PS2 save-state load failed: " + message);
                             break;
                         case CrossThreadCMD.CMD.SendKeyboardInput:
@@ -1138,8 +1150,10 @@ namespace PX86.PS2Emulator
                     ee.GPr[29].s64_1 = returnSp;
                 }
 
-                // The CDVD real-time clock is the one host-time domain the slice advances.
-                cdvdRtcCycles = CycleClock.ElapsedCycles(CycleProcessor.CDVD);
+                // The CDVD real-time clock is the one host-time domain the slice advances. It
+                // counts whole seconds, so host time is taken every 64 slices (~0.5 ms), not
+                // every slice; the elapsed time between reads is carried in full.
+                cdvdRtcCycles = (++cdvdRtcSlice & 63) == 0 ? CycleClock.ElapsedCycles(CycleProcessor.CDVD) : 0;
 
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter
                 if (HLE_Ram.Registers->LimitFPS)

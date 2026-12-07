@@ -11,8 +11,7 @@ namespace PX86.GCEmulator.DSP
         // R8 = left, R9 = right, R10 = result, R11/EAX/ECX/EDX = scratch.
         private void LoadDSPAuxiliary(int source, int dest)
         {
-            GuestRead(dest, 26 + source, true);
-            SignExtend32To64(dest, dest);
+            Load16Sx64(dest, 12, (26 + source) * 2);
             ShlImm(dest, 16, true);
             GuestRead(10, 24 + source);
             Or64(dest, 10);
@@ -22,10 +21,12 @@ namespace PX86.GCEmulator.DSP
         // four adjacent product words. R10 scratch.
         private void LoadDSPProduct(int dest)
         {
+            // After this block's own 40-bit product store PRODM2 is zero:
+            // the 64-bit load alone is the product.
+            if ((cachedAccumulators & ProductNormalized) != 0) { Load64(dest, 12, 20 * 2); return; }
             Load64(dest, 12, 20 * 2);
-            Mov64(10, dest);
-            ShrImm(10, 48, true);
-            ShlImm(10, 16, true);
+            GuestRead(10, 23);          // PRODM2 (bits 48..63 of the load)
+            ShlImm(10, 16);
             Add64(dest, 10);
         }
         private void StoreDSPAccumulator(int destination)
@@ -51,21 +52,46 @@ namespace PX86.GCEmulator.DSP
         // R8/9 contain the unwrapped operands; R10 is the guest result.
         private void SetDSPAccumulatorFlags(int carryMode)
         {
-            if (flagsDead)
+            if (flagsDead || flagsLazy)
             {
+                // Lazy: R8/R9/R10 stay live to the next boundary, whose
+                // hardware-event exit computes the complete status.
+                if (flagsLazy) lazyFlagsCarry = carryMode;
                 // Bits 0..5 are rewritten by the next instruction; a signed
                 // overflow still sets the sticky bit 7.
-                if (carryMode == 0) return;
-                Mov64(11, 8);
-                Xor64(11, carryMode == 1 ? 10 : 9);
-                Mov64(2, carryMode == 1 ? 9 : 8);
-                Xor64(2, 10);
-                And64(11, 2);
-                int noOverflowDead = Jcc(9); // JNS (AND set SF)
-                Or16ImmMemory(12, DSP.SR * 2, 0x80);
-                Patch(noOverflowDead, Length);
+                EmitStickyOverflow(carryMode);
                 return;
             }
+            if (lazyStatus)
+            {
+                // Status may be read later, or overwritten first: record it.
+                EmitStickyOverflow(carryMode);
+                EmitLazyStatusStore(carryMode);
+                return;
+            }
+            EmitAccumulatorStatus(carryMode);
+        }
+        private void EmitStickyOverflow(int carryMode)
+        {
+            if (carryMode == 0) return;
+            Mov64(11, 8);
+            Xor64(11, carryMode == 1 ? 10 : 9);
+            Mov64(2, carryMode == 1 ? 9 : 8);
+            Xor64(2, 10);
+            And64(11, 2);
+            int noOverflow = Jcc(9); // JNS (AND set SF)
+            Or16ImmMemory(12, DSP.SR * 2, 0x80);
+            Patch(noOverflow, Length);
+        }
+
+        private void EmitAccumulatorStatus(int carryMode)
+        {
+            BeginStatusWrite();
+            EmitAccumulatorStatusCore(carryMode);
+            EndStatusWrite();
+        }
+        private void EmitAccumulatorStatusCore(int carryMode)
+        {
             GuestRead(1, DSP.SR);
             AndImm(1, ~0x3F);
             if (carryMode != 0)
@@ -101,9 +127,11 @@ namespace PX86.GCEmulator.DSP
             int fits32 = Jcc(4); // JE: no signed-32 accumulator overflow
             OrImm(1, 0x10);
             Patch(fits32, Length);
-            Mov64(11, 10); ShlImm(11, 1, true); Xor64(11, 10);
-            TestImm(11, unchecked((int)0x80000000));
-            int transitions = Jcc(5); // JNE: adjacent sign bits differ
+            // TB: result bits 31 and 30 equal <=> bit 31 of (low32 +
+            // 0x40000000) is clear (00 -> 01, 11 -> 00; 01/10 -> 1x).
+            Bytes(0x45, 0x8D, 0x9A); Dword(0x40000000); // lea r11d,[r10+0x40000000]
+            Test32(11, 11);
+            int transitions = Jcc(8); // JS: adjacent sign bits differ
             OrImm(1, 0x20);
             Patch(transitions, Length);
             GuestWrite(DSP.SR, 1);
@@ -185,6 +213,7 @@ namespace PX86.GCEmulator.DSP
                 {
                     if (flagsDead) return true;
                     GuestRead(10, d, true);
+                    BeginStatusWrite();
                     GuestRead(1, DSP.SR); AndImm(1, ~0x3F);
                     Test32(10, 10);
                     // Capture sign before SHL modifies EFLAGS.
@@ -195,6 +224,7 @@ namespace PX86.GCEmulator.DSP
                     TestImm(11, 0x8000);
                     Setcc(4, 2); MovzxLow8(2, 2); ShlImm(2, 5); Or32(1, 2);
                     GuestWrite(DSP.SR, 1);
+                    EndStatusWrite();
                     return true;
                 }
                 case O.ASM_TST:

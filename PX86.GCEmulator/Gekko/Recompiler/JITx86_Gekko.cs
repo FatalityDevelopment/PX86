@@ -119,9 +119,8 @@ namespace PX86.GCEmulator.Gekko
             if (scanned != 0 || scan == null)
                 return scanned;
             X64Emitter emitter = new();
-            // The extended integer emitter uses R12 to restore the live GPR
-            // pointer after register-count shifts. Standalone blocks must
-            // initialize it too, with a balanced Win64 prologue/epilogue.
+            // Standalone blocks keep a balanced Win64 prologue/epilogue
+            // (RBX/R12 saved) around the integer body.
             emitter.BeginStandalone();
             // A native register block is complete or unavailable. Never
             // publish a prefix of decoded instructions and silently drop the rest.

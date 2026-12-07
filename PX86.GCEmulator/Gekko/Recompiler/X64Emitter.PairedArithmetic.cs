@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics.X86;
 using Assembly = PX86.Gekko;
 
 namespace PX86.GCEmulator.Gekko
@@ -113,32 +114,63 @@ namespace PX86.GCEmulator.Gekko
             return true;
         }
 
-        // Both lanes in one SSE2 packed operation: identical per-lane IEEE
-        // results, rounding and MXCSR flags as the two scalar passes. Fused
-        // forms keep the per-lane path.
+        // Both lanes in one packed operation: identical per-lane IEEE results,
+        // rounding and MXCSR flags as the scalar passes. Packed FMA uses the
+        // same host feature gate and operand order as the existing scalar FMA.
         private bool EmitPairedPacked(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
-            byte opcode;
-            int second;
             int a = 128 + op.Ra * 16, b = 128 + op.Rb * 16, c = 128 + op.FC * 16;
-            switch (op.Index)
+            bool fused = op.Index is Assembly.OpIndexes.ASM_PS_MADD or Assembly.OpIndexes.ASM_PS_MSUB or
+                Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB or
+                Assembly.OpIndexes.ASM_PS_MADDS0 or Assembly.OpIndexes.ASM_PS_MADDS1;
+            if (fused)
             {
-                case Assembly.OpIndexes.ASM_PS_ADD: opcode = 0x58; second = b; break;
-                case Assembly.OpIndexes.ASM_PS_SUB: opcode = 0x5c; second = b; break;
-                case Assembly.OpIndexes.ASM_PS_DIV: opcode = 0x5e; second = b; break;
-                case Assembly.OpIndexes.ASM_PS_MUL: opcode = 0x59; second = c; break;
-                case Assembly.OpIndexes.ASM_PS_MULS0: opcode = 0x59; second = -1; break;
-                case Assembly.OpIndexes.ASM_PS_MULS1: opcode = 0x59; second = -2; break;
-                default: return false;
+                if (!Fma.IsSupported) return false;
+                bool subtract = op.Index is Assembly.OpIndexes.ASM_PS_MSUB or Assembly.OpIndexes.ASM_PS_NMSUB;
+                bool negate = op.Index is Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB;
+                // Match the scalar FMA operand order: B + A*C. Both lanes
+                // keep their original NaN operands and fused rounding.
+                Bytes(0x66, 0x0f, 0x10, 0x81); Dword(b); // movupd xmm0,[B]
+                Bytes(0x66, 0x0f, 0x10, 0x89); Dword(a); // movupd xmm1,[A]
+                if (op.Index is Assembly.OpIndexes.ASM_PS_MADDS0 or Assembly.OpIndexes.ASM_PS_MADDS1)
+                {
+                    Bytes(0xf2, 0x0f, 0x10, 0x91); Dword(c + (op.Index == Assembly.OpIndexes.ASM_PS_MADDS1 ? 8 : 0));
+                    Bytes(0x66, 0x0f, 0x14, 0xd2); // unpcklpd xmm2,xmm2
+                }
+                else { Bytes(0x66, 0x0f, 0x10, 0x91); Dword(c); } // movupd xmm2,[C]
+                if (subtract || negate)
+                {
+                    Bytes(0x49, 0xba); Qword(unchecked((long)0x8000000000000000ul));
+                    Bytes(0x66, 0x49, 0x0f, 0x6e, 0xda); // movq xmm3,r10
+                    Bytes(0x66, 0x0f, 0x14, 0xdb); // unpcklpd xmm3,xmm3
+                }
+                if (subtract) Bytes(0x66, 0x0f, 0x57, 0xc3); // xorpd xmm0,xmm3
+                Bytes(0xc4, 0xe2, 0xf1, 0xb8, 0xc2); // vfmadd231pd xmm0,xmm1,xmm2
+                if (negate) Bytes(0x66, 0x0f, 0x57, 0xc3); // xorpd xmm0,xmm3
             }
-            Bytes(0x66, 0x0f, 0x10, 0x81); Dword(a);                    // movupd xmm0,[a]
-            if (second >= 0) { Bytes(0x66, 0x0f, 0x10, 0x89); Dword(second); } // movupd xmm1,[b/c]
             else
             {
-                Bytes(0xf2, 0x0f, 0x10, 0x89); Dword(c + (second == -2 ? 8 : 0)); // movsd xmm1,[c lane]
-                Bytes(0x66, 0x0f, 0x14, 0xc9);                          // unpcklpd xmm1,xmm1
+                byte opcode;
+                int second;
+                switch (op.Index)
+                {
+                    case Assembly.OpIndexes.ASM_PS_ADD: opcode = 0x58; second = b; break;
+                    case Assembly.OpIndexes.ASM_PS_SUB: opcode = 0x5c; second = b; break;
+                    case Assembly.OpIndexes.ASM_PS_DIV: opcode = 0x5e; second = b; break;
+                    case Assembly.OpIndexes.ASM_PS_MUL: opcode = 0x59; second = c; break;
+                    case Assembly.OpIndexes.ASM_PS_MULS0: opcode = 0x59; second = -1; break;
+                    case Assembly.OpIndexes.ASM_PS_MULS1: opcode = 0x59; second = -2; break;
+                    default: return false;
+                }
+                Bytes(0x66, 0x0f, 0x10, 0x81); Dword(a);                    // movupd xmm0,[a]
+                if (second >= 0) { Bytes(0x66, 0x0f, 0x10, 0x89); Dword(second); } // movupd xmm1,[b/c]
+                else
+                {
+                    Bytes(0xf2, 0x0f, 0x10, 0x89); Dword(c + (second == -2 ? 8 : 0)); // movsd xmm1,[c lane]
+                    Bytes(0x66, 0x0f, 0x14, 0xc9);                          // unpcklpd xmm1,xmm1
+                }
+                Bytes(0x66, 0x0f, opcode, 0xc1);                            // op xmm0,xmm1
             }
-            Bytes(0x66, 0x0f, opcode, 0xc1);                            // op xmm0,xmm1
             Bytes(0x66, 0x0f, 0x5a, 0xc0);                              // cvtpd2ps xmm0,xmm0
             Bytes(0x0f, 0x5a, 0xc0);                                    // cvtps2pd xmm0,xmm0
             StashFprf(0);

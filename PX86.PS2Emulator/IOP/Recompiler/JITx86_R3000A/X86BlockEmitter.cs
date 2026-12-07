@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using ICacheEntry = global::PX86.R3000A.ICacheEntry;
 namespace PX86.PS2Emulator.IOP.Recompiler
 {
@@ -127,6 +128,114 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovMem8Imm8(p.IsBranchingBase, RunStateIsBranching, value);
             }
 
+
+            // ---- links made in place ------------------------------------------------
+            // A compiled exit to a known successor does here what the shared normal or
+            // static-branch link does on its common way through, and ends in its own
+            // indirect jump into the successor (one shared jump served every IOP block
+            // transition and mispredicted; an exit nearly always goes to the same block).
+            // Every case the common way does not cover goes to the shared code in exactly
+            // the state it would have had there: COUNT == Compare or a parked IOP to the
+            // shared link itself (R10/R11 set, nothing yet done), an asserted external
+            // INTC level to the interrupt footer (mode 2, RDI the target), a spent budget to
+            // the finish (RDX the elapsed COUNT), a stale or uncompiled successor to the
+            // generic loop (GlobalIndex published).
+            private static void EmitLinkTail(X64Emitter x, long entryPtr, List<int> toFinish, List<int> toLoop)
+            {
+                x.MovReg32Reg32(X64Reg.RDX, X64Reg.R15);
+                x.Sub32(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
+                x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
+                toFinish.Add(x.JgeRel32Placeholder());
+                x.MovReg64Imm64(X64Reg.RDI, entryPtr);
+                x.Movzx32FromMem8(X64Reg.RAX, X64Reg.RDI, EntryCacheValid);
+                x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
+                toLoop.Add(x.JzRel32Placeholder());
+                x.Mov64(X64Reg.RAX, X64Reg.RDI, EntryDelegate);
+                x.Test64RegReg(X64Reg.RAX, X64Reg.RAX);
+                toLoop.Add(x.JzRel32Placeholder());
+                x.JmpReg(X64Reg.RAX);
+            }
+
+            private static void EmitLinkStubs(X64Emitter x, List<int> toFinish, List<int> toLoop)
+            {
+                foreach (int j in toFinish) x.PatchRel32(j, x.Position);
+                x.MovReg64Imm64(X64Reg.R9, (long)_iopChainFinishPtr);
+                x.JmpReg(X64Reg.R9);
+                foreach (int j in toLoop) x.PatchRel32(j, x.Position);
+                x.MovReg64Imm64(X64Reg.R9, (long)_iopChainLoopPtr);
+                x.JmpReg(X64Reg.R9);
+            }
+
+            private static void EmitToSharedLink(X64Emitter x, long entryPtr, int targetIndex, long linkPtr)
+            {
+                x.MovReg64Imm64(X64Reg.R10, entryPtr);
+                x.MovReg32Imm32(X64Reg.R11, targetIndex);
+                x.MovReg64Imm64(X64Reg.R9, linkPtr);
+                x.JmpReg(X64Reg.R9);
+            }
+
+            // The normal (fallthrough) link: COUNT/Compare, parked, publish, budget, enter.
+            private static void EmitInPlaceNormalLink(X64Emitter x, X64RegPlan p, long entryPtr, int targetIndex)
+            {
+                var shared = new List<int>(2);
+                var toFinish = new List<int>(1);
+                var toLoop = new List<int>(2);
+                x.Cmp32(X64Reg.R15, X64Reg.R13, 11 * 4);
+                shared.Add(x.JzRel32Placeholder());
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsParked);
+                x.Test32RegReg(X64Reg.RDX, X64Reg.RDX);
+                shared.Add(x.JnzRel32Placeholder());
+                x.MovMem32Imm32(X64Reg.R14, RunStateGlobalIndex, targetIndex);
+                EmitLinkTail(x, entryPtr, toFinish, toLoop);
+                foreach (int j in shared) x.PatchRel32(j, x.Position);
+                EmitToSharedLink(x, entryPtr, targetIndex, p.NormalChainLinkPtr);
+                EmitLinkStubs(x, toFinish, toLoop);
+            }
+
+            // The static-branch link: COUNT/Compare, publish, SetPolling (RDI the source),
+            // the interrupt footer's no-interrupt way (wasPolling, the external INTC level not
+            // asserted, Cause.IP2 cleared), then the static resume: budget, enter.
+            private static void EmitInPlaceStaticLink(X64Emitter x, X64RegPlan p, long entryPtr, int targetIndex)
+            {
+                var toFinish = new List<int>(1);
+                var toLoop = new List<int>(2);
+                x.Cmp32(X64Reg.R15, X64Reg.R13, 11 * 4);
+                int shared = x.JzRel32Placeholder();
+                x.MovMem32Imm32(X64Reg.R14, RunStateGlobalIndex, targetIndex);
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsInterrupted);
+                x.Test32RegReg(X64Reg.RDX, X64Reg.RDX);
+                int skipPolling = x.JnzRel32Placeholder();
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, EntryIsPolling);
+                x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
+                x.PatchRel32(skipPolling, x.Position);
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStatePollingMode);
+                x.MovMem8FromReg8(X64Reg.R14, RunStateWasPolling, X64Reg.RDX);
+                x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcCtrl);
+                x.Mov32(X64Reg.RDX, X64Reg.RAX, 0);
+                x.Test32Imm(X64Reg.RDX, 1);
+                int noExternalCtrl = x.JzRel32Placeholder();
+                x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcStat);
+                x.Mov32(X64Reg.RDX, X64Reg.RAX, 0);
+                x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcMask);
+                x.And32(X64Reg.RDX, X64Reg.RAX, 0);
+                int external = x.JnzRel32Placeholder();
+                x.PatchRel32(noExternalCtrl, x.Position);
+                x.Mov32(X64Reg.RDX, X64Reg.R13, 13 * 4);
+                x.And32Imm(X64Reg.RDX, unchecked((int)~0x00000400u));
+                x.MovMem32(X64Reg.R13, 13 * 4, X64Reg.RDX);
+                EmitLinkTail(x, entryPtr, toFinish, toLoop);
+
+                x.PatchRel32(external, x.Position);
+                x.MovReg64Imm64(X64Reg.RDI, entryPtr);
+                x.MovMem32Imm32(X64Reg.RSP, ChainInterruptModeRsp, 2);
+                x.MovReg64Imm64(X64Reg.R9, (long)_iopChainFooterPtr);
+                x.JmpReg(X64Reg.R9);
+
+                x.PatchRel32(shared, x.Position);
+                EmitToSharedLink(x, entryPtr, targetIndex, p.StaticBranchChainLinkPtr);
+                EmitLinkStubs(x, toFinish, toLoop);
+            }
+
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static void EmitKnownNormalChainExit(X64Emitter x, X64RegPlan p, int result, int endIndex, int targetIndex)
             {
@@ -139,10 +248,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // path performs the architectural block-boundary checks and jumps
                     // directly through this entry when it is still valid.
                     long entryPtr = p.ICacheBasePtr + ((long)targetIndex * ICacheEntrySize);
-                    x.MovReg64Imm64(X64Reg.R10, entryPtr);
-                    x.MovReg32Imm32(X64Reg.R11, targetIndex);
-                    x.MovReg64Imm64(X64Reg.R9, p.NormalChainLinkPtr);
-                    x.JmpReg(X64Reg.R9);
+                    EmitInPlaceNormalLink(x, p, entryPtr, targetIndex);
                     return;
                 }
 
@@ -195,10 +301,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // directly to the dedicated branch linker.  That linker preserves
                     // the existing polling + interrupt boundary before entering target.
                     long entryPtr = p.ICacheBasePtr + ((long)targetIndex * ICacheEntrySize);
-                    x.MovReg64Imm64(X64Reg.R10, entryPtr);
-                    x.MovReg32Imm32(X64Reg.R11, targetIndex);
-                    x.MovReg64Imm64(X64Reg.R9, p.StaticBranchChainLinkPtr);
-                    x.JmpReg(X64Reg.R9);
+                    EmitInPlaceStaticLink(x, p, entryPtr, targetIndex);
                     return;
                 }
 
@@ -228,10 +331,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         // linker already performs those same final-state operations when
                         // handed the exact target, so do not manufacture isBranching=4.
                         long entryPtr = p.ICacheBasePtr + ((long)targetIndex * ICacheEntrySize);
-                        x.MovReg64Imm64(X64Reg.R10, entryPtr);
-                        x.MovReg32Imm32(X64Reg.R11, targetIndex);
-                        x.MovReg64Imm64(X64Reg.R9, p.StaticBranchChainLinkPtr);
-                        x.JmpReg(X64Reg.R9);
+                        EmitInPlaceStaticLink(x, p, entryPtr, targetIndex);
                         return;
                     }
                 }

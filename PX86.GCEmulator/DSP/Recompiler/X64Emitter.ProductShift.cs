@@ -44,7 +44,8 @@ namespace PX86.GCEmulator.DSP
                 }
                 else Mov64(10, 8);
                 if (roundAccumulator) { RoundDSPAccumulator(10); WrapDSPAccumulator40(); }
-                Store64(3, JITx86_DSP.OffsetProductResult, 10);
+                // R10 remains live through the multiply below: its operands
+                // and product use R8/R9, and the mode check uses ECX.
             }
 
             // Source signedness for MULX: SR.UM (0x8000) AND the respective
@@ -55,7 +56,7 @@ namespace PX86.GCEmulator.DSP
             if (KnownMode(0x2000, out bool am)) { if (!am) ShlImm(8, 1, true); }
             else
             {
-                GuestRead(1, DSP.SR);
+                ReadSRMode(1);
                 TestImm(1, 0x2000); // AM=0 doubles the product
                 int amMode = Jcc(5);
                 ShlImm(8, 1, true);
@@ -76,10 +77,10 @@ namespace PX86.GCEmulator.DSP
             Mov64Imm(9, 0xFFFFFFFFFFL);
             And64(9, 8);
             Store64(12, 20 * 2, 9);
+            cachedAccumulators |= ProductNormalized;
 
             if (replaceAccumulator)
             {
-                Load64(10, 3, JITx86_DSP.OffsetProductResult);
                 StoreDSPAccumulator(destination);
                 SetDSPAccumulatorFlags(0);
             }
@@ -96,7 +97,7 @@ namespace PX86.GCEmulator.DSP
             }
             Load16Sx64(target, 12, register * 2);   // movsx r64,word
             if (!canBeUnsigned) return;
-            GuestRead(1, DSP.SR);
+            ReadSRMode(1);
             TestImm(1, 0x8000);
             int signed = Jcc(4);
             GuestRead(target, register);

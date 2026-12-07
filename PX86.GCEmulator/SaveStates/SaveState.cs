@@ -129,7 +129,7 @@ namespace PX86.GCEmulator.SaveStates
             byte[] dspRomHash = new byte[64];
             SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_IROM.AsSpan())).CopyTo(dspRomHash, 0);
             SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_DROM.AsSpan())).CopyTo(dspRomHash, 32);
-            byte[] iplHash = SHA256.HashData(MemoryMarshal.AsBytes(RAM.IPL.AsSpan()));
+            byte[] iplHash = RAM.IPLStateHash ?? SHA256.HashData(MemoryMarshal.AsBytes(RAM.IPL.AsSpan()));
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
@@ -228,7 +228,7 @@ namespace PX86.GCEmulator.SaveStates
                         return false;
                     states[index] = state;
                 }
-                if (!SHA256.HashData(MemoryMarshal.AsBytes(RAM.IPL.AsSpan())).AsSpan().SequenceEqual(states[2]))
+                if (!(RAM.IPLStateHash ?? SHA256.HashData(MemoryMarshal.AsBytes(RAM.IPL.AsSpan()))).AsSpan().SequenceEqual(states[2]))
                     return false;
                 if (!SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_IROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(0, 32)) ||
                     !SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_DROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(32, 32)))

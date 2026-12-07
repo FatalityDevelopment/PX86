@@ -135,6 +135,7 @@ namespace PX86.PS2Emulator.HWController
             internal static readonly int VPublishTaken = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickPublishTaken));
             internal static readonly int VMergeQwords = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickMergeQwords));
             internal static readonly int VMergeEop = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickMergeEop));
+            internal static readonly int VMergeLast = V(nameof(PX86.PS2Emulator.VU.VU1.VU1.RuntimeState.XgkickMergeLast));
         }
 
         // GIF_REG_A_D / NOP, the A+D barriers SIGNAL/FINISH/LABEL (0x60-0x62), and the
@@ -151,6 +152,8 @@ namespace PX86.PS2Emulator.HWController
         // a boot builds a new Gif, so the routine reads its state through this slot
         // rather than having the first one's address baked in. Gif's constructor sets it.
         internal static readonly ulong* CurrentState = (ulong*)NativeMemory.AllocZeroed(8);
+        // The emitted PATH2 publish, for VIF1's emitted walk (0 until built).
+        internal static readonly ulong* Path2PublishCell = (ulong*)NativeMemory.AllocZeroed(8);
         private static void* _publish;
         private static void* _publish2;
 
@@ -175,6 +178,7 @@ namespace PX86.PS2Emulator.HWController
         private static void* BuildPathPublishCore(int path)
         {
             var x = new X64Emitter();
+            marks.Clear();
             pendingTagFlushCalls = new List<int>();
             var toManaged = new List<int>();
             var toHandover = new List<int>();
@@ -299,6 +303,52 @@ namespace PX86.PS2Emulator.HWController
             // Subroutine entry points, emitted after the body.
             var callRunFront = new List<int>();
             var callTag = new List<int>();
+            var callRaw = new List<int>();
+
+            // ---- a merged batch: the packets before its last go to the worker whole ----
+            // Every packet of a merged batch is a native PACKED one (the drain deferred only
+            // those, and nothing ran between), and the walk takes them all where the GIF is at a
+            // tag boundary, its FIFO count is one the tag steps leave as it is, and each later
+            // packet goes on as its own publication would (the stops below, which none of them
+            // changes). What the walk would leave behind after the packets before the last is
+            // then rewritten by the last one's tag and run, except the path's ownership and the
+            // processed flag, set here; their GS side -- each tag's BeginGifTag, PRE PRIM and
+            // PACKED run, the tag pending from before first -- is one PackedTags record the
+            // worker runs packet by packet. The last packet is walked as before -- or, in a final
+            // batch (MergeMode 2), every packet before the EOP packet goes in the record: the
+            // walk is then always extended to the EOP packet (the extension's refusals are among
+            // the stops), whose tag and run rewrite what the others would have left.
+            int rawToWalk = -1;
+            if (path == 1)
+            {
+                Mark(x, "raw batch");
+                var noRaw = new List<int>();
+                x.CmpMem32Imm8(RDI, P1.VMergeMode, 0); noRaw.Add(x.JzRel32Placeholder());
+                x.Mov32(RBP, RDI, P1.VMergeLast);
+                x.Cmp32RegReg(RBP, R12); noRaw.Add(x.JgeRel32Placeholder());   // the last packet is in the batch
+                x.CmpMem32Imm8(RDI, P1.VMergeMode, 2);
+                int notFinal = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(RBP, R12);                           // R12: the batch short of the EOP packet
+                x.PatchRel32(notFinal, x.Position);
+                x.Cmp32Imm(RBP, 0); noRaw.Add(x.JleRel32Placeholder());
+                // The walk takes the last packet's first qword as a tag (idle or not).
+                x.CmpMem32Imm8(R15, P1.ExpectingTag, 0);
+                int atTag = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(R15, P1.Nloop, 0); noRaw.Add(x.JnzRel32Placeholder());
+                x.PatchRel32(atTag, x.Position);
+                x.Mov32(RAX, R15, P1.FifoQwc);
+                x.Cmp32Imm(RAX, 16); noRaw.Add(x.JaeRel32Placeholder());   // 0..15: +1 then -1
+                EmitMergeStops(x, noRaw);
+                EmitGate(x, noRaw);
+                x.MovReg64Reg64(RDX, R13);
+                x.MovReg32Reg32(R8, RBP);
+                callRaw.Add(x.CallRel32Placeholder());
+                x.MovReg32Reg32(RBX, RBP);
+                x.Or32Imm(RSI, 1);
+                x.MovMem32Imm32(R15, P1.ActivePath, 1);
+                rawToWalk = x.JmpRel32Placeholder();
+                foreach (int j in noRaw) x.PatchRel32(j, x.Position);
+            }
 
             // ---- the idle tag step ----
             Mark(x, "idle tag");
@@ -317,6 +367,7 @@ namespace PX86.PS2Emulator.HWController
             // ---- the run walk (ContinueStagedPath1 -> DrainOneRun) ----
             var toAfterLoop = new List<int>();
             int walkEntry = x.Position;
+            if (rawToWalk >= 0) x.PatchRel32(rawToWalk, walkEntry);
             x.Cmp32RegReg(RBX, R12); toAfterLoop.Add(x.JgeRel32Placeholder());
             x.CmpMem32Imm8(R15, P1.ActivePath, (sbyte)path); toAfterLoop.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(R15, P1.Stopped, 0); toAfterLoop.Add(x.JnzRel32Placeholder());
@@ -339,7 +390,8 @@ namespace PX86.PS2Emulator.HWController
             x.CmpMem32Imm8(R15, P1.Nloop, 0);
             int tagQword2 = x.JzRel32Placeholder();
             x.Mov32(RAX, R15, P1.Format);
-            x.Cmp32Imm(RAX, 2); toHandover.Add(x.JaeRel32Placeholder());     // IMAGE: TryDrainImageRun
+            x.Cmp32Imm(RAX, 2);
+            int imageRun = x.JaeRel32Placeholder();                       // IMAGE: TryDrainImageRun
             x.Cmp32Imm(RAX, 1);
             int reglist = x.JeRel32Placeholder();
             x.CmpMem32Imm8(R15, P1.Regs, 1);
@@ -521,6 +573,28 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(R15, P1.RegsConsumedInLoop, RDX);
             int toRunTail2 = x.JmpRel32Placeholder();
 
+            // ---- TryDrainImageRun ----
+            // available = min(left, NLOOP): WriteGifImageQwords queues them as one Image record
+            // (the pending tag first, as FrontReserve queues it), NLOOP -= available, and the
+            // run's epilogue completes the payload at NLOOP 0.
+            x.PatchRel32(imageRun, x.Position);
+            Mark(x, "image");
+            EmitGate(x, toHandover);
+            x.Mov32(RBP, R15, P1.Nloop);
+            x.MovReg32Reg32(RAX, R12);
+            x.Sub32RegReg(RAX, RBX);
+            x.Cmp32RegReg(RAX, RBP);
+            int imageKeep = x.JgeRel32Placeholder();
+            x.MovReg32Reg32(RBP, RAX);
+            x.PatchRel32(imageKeep, x.Position);
+            EmitRunWords(x);
+            x.MovReg32Reg32(R8, RBP);
+            var callImage = new List<int> { x.CallRel32Placeholder() };
+            x.Mov32(RAX, R15, P1.Nloop);
+            x.Sub32RegReg(RAX, RBP);
+            x.MovMem32(R15, P1.Nloop, RAX);
+            int toRunTail3 = x.JmpRel32Placeholder();
+
             // ---- TryDrainReglistRun ----
             x.PatchRel32(reglist, x.Position);
             Mark(x, "reglist");
@@ -589,6 +663,7 @@ namespace PX86.PS2Emulator.HWController
             // ---- a run's epilogue: cnt = NLOOP; the payload complete at NLOOP 0 ----
             x.PatchRel32(toRunTail, x.Position);
             x.PatchRel32(toRunTail2, x.Position);
+            x.PatchRel32(toRunTail3, x.Position);
             Mark(x, "run tail");
             x.Mov32(RAX, R15, P1.Nloop);
             x.MovMem32(R15, P1.Cnt, RAX);
@@ -619,22 +694,7 @@ namespace PX86.PS2Emulator.HWController
                 int notMerged = x.JzRel32Placeholder();
                 x.Test64RegReg(RBX, RBX);
                 int firstPacket = x.JzRel32Placeholder();
-                x.CmpMem32Imm8(R15, P1.PendingPath1Publications, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Path1Count, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Path2Count, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Path3Count, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Path3FinishAfterDrain, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Path1Concurrent, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.NoRenderSink, 0); stop.Add(x.JnzRel32Placeholder());
-                x.Mov32(RAX, R15, P1.DisabledPathMask);
-                x.Test32Imm(RAX, 2); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.Stopped, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); stop.Add(x.JnzRel32Placeholder());
-                x.CmpMem64Imm8(R15, P1.PresentMark, 0); stop.Add(x.JgeRel32Placeholder());
-                x.Mov32(RAX, R15, P1.ActivePath);
-                x.Cmp32Imm(RAX, 1); stop.Add(x.JaRel32Placeholder());
+                EmitMergeStops(x, stop);
                 EmitRunWords(x);                                   // RDX = the tag qword
                 EmitNativePacketCheck(x, stop);
                 int goOn = x.JmpRel32Placeholder();
@@ -1022,18 +1082,49 @@ namespace PX86.PS2Emulator.HWController
             }
 
             // ---- subroutines ----
+            int imageEntry = x.Position;
+            Mark(x, "image record");
+            EmitFrontAppendImage(x);
+            foreach (int c in callImage) x.PatchRel32(c, imageEntry);
             int tagEntry = x.Position;
             Mark(x, "tag sub");
             EmitTagSubroutine(x, callRunFront);
             int runFrontEntry = x.Position;
             Mark(x, "run setup");
             EmitFrontAppendRoutines(x);
+            int rawEntry = x.Position;
+            Mark(x, "raw record");
+            EmitFrontAppendRaw(x);
             foreach (int c in callTag) x.PatchRel32(c, tagEntry);
             foreach (int c in callRunFront) x.PatchRel32(c, runFrontEntry);
+            foreach (int c in callRaw) x.PatchRel32(c, rawEntry);
 
             IntPtr entry = JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
             JITx86ExecutableMemory.NameRegionLabels(entry, path == 1 ? "GIF PATH1 publish" : "GIF PATH2 publish", marks.ConvertAll(m => m.Name).ToArray(), marks.ConvertAll(m => m.Offset).ToArray());
             return (void*)entry;
+        }
+
+        // Where a merged batch's later packet goes on as its own publication would have: the GIF
+        // wholly open to PATH1, the previous publication's tail doing nothing, its precheck
+        // passing. Nothing a native packet's walk does changes any of these. Clobbers RAX.
+        private static void EmitMergeStops(X64Emitter x, List<int> stop)
+        {
+            x.CmpMem32Imm8(R15, P1.PendingPath1Publications, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path1Count, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path2Count, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path3Count, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path3FinishAfterDrain, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path1Concurrent, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.NoRenderSink, 0); stop.Add(x.JnzRel32Placeholder());
+            x.Mov32(RAX, R15, P1.DisabledPathMask);
+            x.Test32Imm(RAX, 2); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Stopped, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); stop.Add(x.JnzRel32Placeholder());
+            x.CmpMem64Imm8(R15, P1.PresentMark, 0); stop.Add(x.JgeRel32Placeholder());
+            x.Mov32(RAX, R15, P1.ActivePath);
+            x.Cmp32Imm(RAX, 1); stop.Add(x.JaRel32Placeholder());
         }
 
         // A merged batch's packet, tag qword at RDX: PACKED, every descriptor one the walkers
@@ -1306,6 +1397,21 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(within, x.Position);
         }
 
+        // The tag decode's constants: [0] 0x0F in every byte, [16] per descriptor 0xFF where
+        // BatchableRegMask has it, [32] A+D (0x0E) in every byte.
+        private static readonly byte* DecodeConstants = InitDecodeConstants();
+        private static byte* InitDecodeConstants()
+        {
+            byte* t = (byte*)NativeMemory.AlignedAlloc(48, 16);
+            for (int i = 0; i < 16; i++)
+            {
+                t[i] = 0x0F;
+                t[16 + i] = (byte)(((BatchableRegMask >> i) & 1) != 0 ? 0xFF : 0);
+                t[32 + i] = (byte)RegAd;
+            }
+            return t;
+        }
+
         // WriteFifo128ForPath(tag qword at EBX, PATH1): WriteQword128 -> CaptureTagWords,
         // DecodeGifTag (register list decode, BeginGifTag, PRE PRIM), the FIFO count, and
         // the payload completed at once for NLOOP 0. Volatile registers only.
@@ -1379,47 +1485,50 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32Imm32(R15, P1.DecodeKeyValid, 1);
             x.MovMem64(R15, P1.DecodeKeyRegList, RDX);
             x.MovMem32(R15, P1.DecodeKeyRegsFormat, R11);
-            x.MovReg64Reg64(RAX, RDX);
-            for (int i = 0; i < 16; i++)
-            {
-                x.MovReg32Reg32(R11, RAX);
-                x.And32Imm(R11, 0xF);
-                x.MovMem8FromReg8(R15, P1.DecodedRegs + i, R11);
-                x.Shr64Imm(RAX, 4);
-            }
-            x.MovReg32Reg32(R11, RDX);
-            x.And32Imm(R11, 0xF);
-            x.MovMem32(R15, P1.SingleReg, R11);
-            // R8D AllAdPattern, R11D BatchablePackedPattern, over the first NREG descriptors.
+            // The sixteen descriptors at once: the low and high nibble of each byte, interleaved.
+            x.MovReg64Imm64(R11, (long)DecodeConstants);
+            x.MovqXmmFromReg64(0, RDX);
+            x.MovdquReg(1, 0);
+            x.PsrlwImm(1, 4);
+            x.PandMem(0, R11, 0);
+            x.PandMem(1, R11, 0);
+            x.Punpcklbw(0, 1);
+            x.MovdquStore(R15, P1.DecodedRegs, 0);
+            x.MovReg32Reg32(RAX, RDX);
+            x.And32Imm(RAX, 0xF);
+            x.MovMem32(R15, P1.SingleReg, RAX);
+            // R8D AllAdPattern, EAX BatchablePackedPattern, over the first NREG descriptors:
+            // lane masks of the batchable table and of A+D, against the first NREG lanes.
             x.Xor32RegReg(R8, R8);
-            x.Xor32RegReg(R11, R11);
+            x.Xor32RegReg(RAX, RAX);
             x.Test64RegReg(R9, R9);
             int flagsDone = x.JnzRel32Placeholder();
-            x.MovReg32Imm32(R11, 1);
+            x.MovReg32Reg32(RCX, R10);
+            x.MovReg32Imm32(RDX, 1);
+            x.Shl32Cl(RDX);
+            x.Sub32Imm(RDX, 1);                               // the first NREG lanes
+            x.MovdquLoad(2, R11, 16);
+            x.Pshufb(2, 0);
+            x.Pmovmskb(RCX, 2);
+            x.And32RegReg(RCX, RDX);
+            x.Cmp32RegReg(RCX, RDX);
+            int notBatchable = x.JnzRel32Placeholder();
+            x.MovReg32Imm32(RAX, 1);
+            x.PatchRel32(notBatchable, x.Position);
             x.Cmp32Imm(R10, 2);
             int noAd = x.JlRel32Placeholder();
+            x.MovdquLoad(3, R11, 32);
+            x.Pcmpeqb(3, 0);
+            x.Pmovmskb(RCX, 3);
+            x.And32RegReg(RCX, RDX);
+            x.Cmp32RegReg(RCX, RDX);
+            int notAllAd = x.JnzRel32Placeholder();
             x.MovReg32Imm32(R8, 1);
+            x.PatchRel32(notAllAd, x.Position);
             x.PatchRel32(noAd, x.Position);
-            x.Xor32RegReg(RDX, RDX);
-            int descTop = x.Position;
-            x.Cmp32RegReg(RDX, R10);
-            int descDone = x.JgeRel32Placeholder();
-            x.Movzx32FromMem8BaseIndexDisp(RAX, R15, RDX, P1.DecodedRegs);
-            x.Cmp32Imm(RAX, RegAd);
-            int isAd = x.JeRel32Placeholder();
-            x.Xor32RegReg(R8, R8);
-            x.PatchRel32(isAd, x.Position);
-            x.MovReg32Reg32(RCX, RAX);
-            x.MovReg32Imm32(RAX, BatchableRegMask);
-            x.Shr32Cl(RAX);
-            x.And32Imm(RAX, 1);
-            x.And32RegReg(R11, RAX);
-            x.Add32Imm(RDX, 1);
-            x.PatchRel32(x.JmpRel32Placeholder(), descTop);
-            x.PatchRel32(descDone, x.Position);
             x.PatchRel32(flagsDone, x.Position);
             x.MovMem32(R15, P1.AllAdPattern, R8);
-            x.MovMem32(R15, P1.BatchablePackedPattern, R11);
+            x.MovMem32(R15, P1.BatchablePackedPattern, RAX);
             x.MovReg64Reg64(RAX, RBX);
             x.Shl64Imm(RAX, 4);
             x.Add64RegReg(RAX, R13);
@@ -1487,7 +1596,8 @@ namespace PX86.PS2Emulator.HWController
         // ---- the front end on the GPU worker: the run, or a register write, as a queue record ----
         // PS2Vulkan.FrontQueue's records (FrontRecordHeader: kind, bytes, A, B, C, D; then the
         // payload). Kinds as PS2Vulkan.FrontRecord.
-        private const int FrontRecordPacked = 1, FrontRecordAd = 2, FrontRecordBeginTag = 6, FrontRecordRegister = 7;
+        private const int FrontRecordPacked = 1, FrontRecordAd = 2, FrontRecordImage = 4, FrontRecordBeginTag = 6, FrontRecordRegister = 7,
+            FrontRecordPackedTags = 11;
         // Calls to the pending-tag flush routine from the tag subroutine, patched when it is placed.
         [ThreadStatic] private static List<int> pendingTagFlushCalls;
 
@@ -1544,7 +1654,8 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem64(X64Reg.RSP, 96, RCX);
         }
 
-        // SetEvent on the worker's wake event while it is parked. Volatile registers clobbered.
+        // SetEvent on the worker's wake event while it is parked, once per park: the posted
+        // cell ([3]) is the one the managed wake claims too. Volatile registers clobbered.
         private static void EmitFrontWake(X64Emitter x)
         {
             x.MovReg64Imm64(RAX, (long)Gs.FrontWakeCells);
@@ -1553,11 +1664,16 @@ namespace PX86.PS2Emulator.HWController
             int none = x.JzRel32Placeholder();
             x.CmpMem8Imm8(RCX, 0, 0);
             int awake = x.JeRel32Placeholder();
+            x.MovReg32Imm32(RDX, 1);
+            x.Code.Add(0x87); x.Code.Add(0x50); x.Code.Add(0x18);   // xchg [rax+24], edx
+            x.Test32Imm(RDX, 1);
+            int posted = x.JnzRel32Placeholder();
             x.Mov64(RCX, RAX, 0);
             x.Mov64(RAX, RAX, 16);
             x.CallReg(RAX);
             x.PatchRel32(none, x.Position);
             x.PatchRel32(awake, x.Position);
+            x.PatchRel32(posted, x.Position);
         }
 
         // [RSP+96] becomes the tail; the worker woken if parked.
@@ -1613,6 +1729,109 @@ namespace PX86.PS2Emulator.HWController
             x.MovdquStore(R9, 0, 0);
             x.Add64Imm(R9, 16);
             x.PatchRel32(noRegs, x.Position);
+            x.Mov64(RDX, X64Reg.RSP, 48);
+            x.Mov32(RCX, X64Reg.RSP, 56);
+            x.Test32Imm(RCX, 1);
+            int even = x.JzRel32Placeholder();
+            x.MovdquLoad(0, RDX, 0);
+            x.MovdquStore(R9, 0, 0);
+            x.Add64Imm(RDX, 16);
+            x.Add64Imm(R9, 16);
+            x.PatchRel32(even, x.Position);
+            x.Shr32Imm(RCX, 1);
+            int none = x.JzRel32Placeholder();
+            int copy = x.Position;
+            x.MovdquLoad(0, RDX, 0);
+            x.MovdquStore(R9, 0, 0);
+            x.MovdquLoad(0, RDX, 16);
+            x.MovdquStore(R9, 16, 0);
+            x.Add64Imm(RDX, 32);
+            x.Add64Imm(R9, 32);
+            x.Sub32Imm(RCX, 1);
+            x.PatchRel32(x.JnzRel32Placeholder(), copy);
+            x.PatchRel32(none, x.Position);
+            EmitFrontCommit(x);
+            x.AddRspImm32(104);
+            x.Ret();
+        }
+
+        // RDX words, R8D qwords: an Image record (WriteGifImageQwords), after the tag pending
+        // from before as its own records -- the Image record carries none. Volatile registers
+        // only. Emitted before the pending-tag flush routine, whose calls that patches.
+        private static void EmitFrontAppendImage(X64Emitter x)
+        {
+            x.SubRspImm32(104);
+            x.MovMem64(X64Reg.RSP, 48, RDX);
+            x.MovMem64(X64Reg.RSP, 56, R8);
+            x.MovReg64Imm64(R10, (long)Gs.FrontPendingTag);
+            x.CmpMem64Imm8(R10, 0, 0);
+            int nonePending = x.JeRel32Placeholder();
+            pendingTagFlushCalls.Add(x.CallRel32Placeholder());
+            x.PatchRel32(nonePending, x.Position);
+            x.Mov32(RAX, X64Reg.RSP, 56);
+            x.Shl32Imm(RAX, 4);
+            x.Add32Imm(RAX, 32);
+            x.MovMem32(X64Reg.RSP, 88, RAX);
+            EmitFrontReserve(x);
+            x.MovMem32Imm32(R8, 0, FrontRecordImage);
+            x.Mov32(RCX, X64Reg.RSP, 88);
+            x.MovMem32(R8, 4, RCX);
+            x.Mov32(RCX, X64Reg.RSP, 56);
+            x.MovMem32(R8, 8, RCX);                              // A qwords
+            x.MovMem32Imm32(R8, 12, 0);
+            x.MovMem64Imm32(R8, 16, 0);
+            x.MovMem64Imm32(R8, 24, 0);
+            x.Lea64(R9, R8, 32);
+            x.Mov64(RDX, X64Reg.RSP, 48);
+            x.Mov32(RCX, X64Reg.RSP, 56);
+            x.Test32Imm(RCX, 1);
+            int even = x.JzRel32Placeholder();
+            x.MovdquLoad(0, RDX, 0);
+            x.MovdquStore(R9, 0, 0);
+            x.Add64Imm(RDX, 16);
+            x.Add64Imm(R9, 16);
+            x.PatchRel32(even, x.Position);
+            x.Shr32Imm(RCX, 1);
+            int none = x.JzRel32Placeholder();
+            int copy = x.Position;
+            x.MovdquLoad(0, RDX, 0);
+            x.MovdquStore(R9, 0, 0);
+            x.MovdquLoad(0, RDX, 16);
+            x.MovdquStore(R9, 16, 0);
+            x.Add64Imm(RDX, 32);
+            x.Add64Imm(R9, 32);
+            x.Sub32Imm(RCX, 1);
+            x.PatchRel32(x.JnzRel32Placeholder(), copy);
+            x.PatchRel32(none, x.Position);
+            EmitFrontCommit(x);
+            x.AddRspImm32(104);
+            x.Ret();
+        }
+
+        // RDX words, R8D qwords: a PackedTags record (whole native PACKED packets, tags inline),
+        // carrying the tag pending from before. Volatile registers only.
+        private static void EmitFrontAppendRaw(X64Emitter x)
+        {
+            x.SubRspImm32(104);
+            x.MovMem64(X64Reg.RSP, 48, RDX);
+            x.MovMem64(X64Reg.RSP, 56, R8);
+            x.MovReg32Reg32(RAX, R8);
+            x.Shl32Imm(RAX, 4);
+            x.Add32Imm(RAX, 32);
+            x.MovMem32(X64Reg.RSP, 88, RAX);
+            EmitFrontReserve(x);
+            x.MovMem32Imm32(R8, 0, FrontRecordPackedTags);
+            x.Mov32(RCX, X64Reg.RSP, 88);
+            x.MovMem32(R8, 4, RCX);
+            x.Mov32(RCX, X64Reg.RSP, 56);
+            x.MovMem32(R8, 8, RCX);                              // A qwords
+            x.MovMem32Imm32(R8, 12, 0);
+            x.MovMem64Imm32(R8, 16, 0);
+            x.MovReg64Imm64(R10, (long)Gs.FrontPendingTag);
+            x.Mov64(RCX, R10, 0);
+            x.MovMem64(R8, 24, RCX);                             // D the tag it carries
+            x.MovMem64Imm32(R10, 0, 0);
+            x.Lea64(R9, R8, 32);
             x.Mov64(RDX, X64Reg.RSP, 48);
             x.Mov32(RCX, X64Reg.RSP, 56);
             x.Test32Imm(RCX, 1);

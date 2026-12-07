@@ -12,11 +12,28 @@ namespace PX86.GCEmulator.DSP
         private static int Register(uint index) => checked((int)index) & 31;
         private void GuestRead(int dst, int number, bool signed = false) => LoadReg16(dst, number, signed);
         private void GuestWrite(int number, int src) => StoreReg16(number, src);
+        // SR mode bits only (AM/SXM/SU): never needs a pending status.
+        private void ReadSRMode(int dst)
+        {
+            bool saved = inStatusCore;
+            inStatusCore = true;
+            LoadReg16(dst, DSP.SR);
+            inStatusCore = saved;
+        }
         private void GuestWriteImmediate(int number, int value) => Store16Imm(12, number * 2, value);
         private void Error(int code)
         {
             Store32Imm(3, JITx86_DSP.OffsetError, code);
             EmitNativeLink();
+        }
+
+        // R14 holds the pinned DSP data RAM (dataMap[0].mem16, the same value
+        // every data-RAM access read from the map before). The chain loads it
+        // at entry and after its host callbacks; so does every block callback.
+        private void ReloadDataRamBase()
+        {
+            Load64(14, 3, JITx86_DSP.OffsetDataMap);
+            Load64(14, 14, 12);
         }
 
         // Decode the data-page index into the existing pinned 32-byte MapEntry.
@@ -28,7 +45,7 @@ namespace PX86.GCEmulator.DSP
             ShrImm(1, 8);
             ShlImm(1, 5);
             if (instruction) Load64(10, 3, JITx86_DSP.OffsetInstructionMap);
-            else Mov64(10, 14);
+            else Load64(10, 3, JITx86_DSP.OffsetDataMap);
             Add64(10, 1);
             Load64(11, 10, 12); // mem16
             Test64(11);
@@ -51,8 +68,7 @@ namespace PX86.GCEmulator.DSP
             {
                 CmpImm(0, 0x1000);
                 int cold = Jcc(3); // JAE: DROM, MMIO or invalid mapping
-                Load64(11, 14, 12); // pinned dataMap[0].mem16
-                Load16Indexed(0, 11, 0, 1);
+                Load16Indexed(0, 14, 0, 1);                      // data RAM (R14)
                 coldDataReads.Add((cold, Length));
                 return;
             }
@@ -60,12 +76,13 @@ namespace PX86.GCEmulator.DSP
             // path is rare relative to data RAM and preserves its full width
             // and hardware-validation logic without a second interpreter.
             SelectDSPDataPage(true);
-            Load32(2, 10, 8); // ramType
+            Load32(2, 10, 28); AndImm(2, 0xFFFF); // ramType (int16)
             CmpImm(2, 1);
             int normal = Jcc(5);
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, long>)&JITx86_DSP.ReadHardware);
             CallReg(0);
+            ReloadDataRamBase();
             Mov64(2, 0);
             ShrImm(2, 32, true);
             Test32(2, 2);
@@ -91,15 +108,14 @@ namespace PX86.GCEmulator.DSP
             if (!addressAlreadyMasked) AndImm(0, 0xFFFF);
             CmpImm(0, 0x1000);
             int cold = Jcc(3);
-            Load64(11, 14, 12); // pinned dataMap[0].mem16
-            Store16Indexed(11, 0, 1, 2);
+            Store16Indexed(14, 0, 1, 2);                         // data RAM (R14)
             coldDataWrites.Add((cold, Length));
         }
 
         private void EmitColdDSPRead()
         {
             SelectDSPDataPage(false);
-            Load32(2, 10, 8);
+            Load32(2, 10, 28); AndImm(2, 0xFFFF); // ramType (int16)
             CmpImm(2, 1);
             int normal = Jcc(5);
             // Only MMIO can introduce a new asynchronous DSP boundary event.
@@ -126,11 +142,12 @@ namespace PX86.GCEmulator.DSP
                 mailbox.Add(Jmp());
                 Patch(other, Length);
             }
-            // Any other hardware read may create a DSP boundary event.
-            Store8Imm(3, JITx86_DSP.OffsetMemoryHardwareEvent, 1);
+            // The read callback marks actual pending accelerator exceptions.
+            // Register reads and ordinary samples stay in the current head.
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, long>)&JITx86_DSP.ReadHardware);
             CallReg(0);
+            ReloadDataRamBase();
             Mov64(2, 0);
             ShrImm(2, 32, true);
             Test32(2, 2);
@@ -155,7 +172,7 @@ namespace PX86.GCEmulator.DSP
         private void EmitColdDSPWrite()
         {
             SelectDSPDataPage(false);
-            Load32(8, 10, 8);
+            Load32(8, 10, 28); AndImm(8, 0xFFFF); // ramType (int16)
             CmpImm(8, 1);
             int normal = Jcc(5);
             // Only MMIO can introduce a new asynchronous DSP boundary event.
@@ -165,6 +182,7 @@ namespace PX86.GCEmulator.DSP
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, ushort, int>)&JITx86_DSP.WriteHardware);
             CallReg(0);
+            ReloadDataRamBase();
             Test32(0, 0);
             int good = Jcc(4);
             Store32(3, JITx86_DSP.OffsetError, 0);
@@ -333,19 +351,18 @@ namespace PX86.GCEmulator.DSP
             // formula directly instead of building a step register and a
             // WR-derived mask which the old path overwrote before testing.
             // Old: result = (AR + 1) - (AR^(AR+1) >= 2*(WR|1)+1 ? WR+1 : 0).
+            // (WR|1)<<1 == (WR<<1)|2, and "< that + 1" is "<= that".
             if (kind == 0)
             {
                 GuestRead(0, ar);
                 GuestRead(1, ar + 8);
-                Mov32(8, 0);
-                AddImm(0, 1);
+                Bytes(0x44, 0x8D, 0x40, 0x01); // lea r8d,[rax+1]
                 Xor32(8, 0);
-                Mov32(10, 1);
-                OrImm(10, 1);
-                ShlImm(10, 1);
-                AddImm(10, 1);
+                Bytes(0x44, 0x8D, 0x14, 0x09); // lea r10d,[rcx+rcx]
+                OrImm(10, 2);
+                AddImm(0, 1);
                 Cmp32(8, 10);
-                int noWrap = Jcc(2);
+                int noWrap = Jcc(6); // JBE
                 AddImm(1, 1);
                 Sub32(0, 1);
                 Patch(noWrap, Length);

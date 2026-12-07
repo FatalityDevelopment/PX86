@@ -113,6 +113,9 @@ namespace PX86.GCEmulator.DSP
                     int targetWord = (ushort)(op.Immediate - (pc & 0x8000));
                     bool constantBankTarget = (op.Index is O.ASM_JMP or O.ASM_CALL) &&
                         targetWord < 4096;
+                    // CALL/RET/RTI hold a 16-bit target in EDX across the
+                    // stack operation (push/pop use EAX, R8, R9 only).
+                    int targetReg = 0;
                     if (op.Index is O.ASM_CALL or O.ASM_CALLR)
                     {
                         // A statically decoded same-bank CALL does not need
@@ -122,15 +125,13 @@ namespace PX86.GCEmulator.DSP
                         // afterward as a literal guest word index.
                         if (!constantBankTarget)
                         {
-                            if (op.Index == O.ASM_CALLR) GuestRead(0, d);
-                            else Mov32Imm(0, op.Immediate);
-                            Store32(3, JITx86_DSP.OffsetColdAddress, 0);
+                            if (op.Index == O.ASM_CALLR) GuestRead(2, d);
+                            else Mov32Imm(2, (ushort)op.Immediate);
+                            targetReg = 2;
                         }
                         GuestRead(0, 12);
                         PushDSPStack(0);
                         GuestWriteImmediate(12, nextPC);
-                        if (!constantBankTarget)
-                            Load32(0, 3, JITx86_DSP.OffsetColdAddress);
                     }
                     else if (op.Index is O.ASM_RET or O.ASM_RTI)
                     {
@@ -140,8 +141,8 @@ namespace PX86.GCEmulator.DSP
                             Load8(9, 8, 1); Test32(9, 9);
                             int room = Jcc(5); Error(DSP.StackFault); Patch(room, Length);
                         }
-                        GuestRead(0, 12);
-                        Store32(3, JITx86_DSP.OffsetColdAddress, 0);
+                        GuestRead(2, 12);
+                        targetReg = 2;
                         PopDSPStack(0);
                         GuestWrite(12, 0);
                         if (op.Index == O.ASM_RTI)
@@ -149,7 +150,6 @@ namespace PX86.GCEmulator.DSP
                             GuestRead(0, 13); GuestWrite(DSP.SR, 0); ModeKnown = 0;
                             PopDSPStack(1); GuestWrite(13, 0);
                         }
-                        Load32(0, 3, JITx86_DSP.OffsetColdAddress);
                     }
                     else if (op.Index == O.ASM_JR) GuestRead(0, d);
                     else if (!constantBankTarget) Mov32Imm(0, op.Immediate);
@@ -159,6 +159,8 @@ namespace PX86.GCEmulator.DSP
                     // Dynamic targets still use the existing native decoder.
                     if (constantBankTarget)
                         Store16Imm(13, JITx86_DSP.OffsetGlobalIndex, targetWord);
+                    else if (targetReg == 2)
+                        EmitDynamicTarget(2, word16: true);
                     else
                         EmitDynamicTarget(0);
                     if (skip >= 0 && op.ExtIndex == 0)

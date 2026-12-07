@@ -28,7 +28,7 @@ namespace PX86.GCEmulator.Memory
             ref MapEntry memory = ref cached;
             uint pAddr;
             if (cached.mem32 != null &&
-                (dataMapTag == 0 || (cached.flags & ~4u) == dataMapTag))
+                (dataMapTag == 0 ? (cached.flags & FLAG_SLOW) == 0 : (cached.flags & ~4u) == dataMapTag))
                 pAddr = memAddr - cached.vBase;
             else
             {
@@ -182,7 +182,7 @@ namespace PX86.GCEmulator.Memory
             uint pAddr;
             int result;
             if (cached.mem32 != null &&
-                (dataMapTag == 0 || (cached.flags & ~4u) == dataMapTag))
+                (dataMapTag == 0 ? (cached.flags & FLAG_SLOW) == 0 : (cached.flags & ~4u) == dataMapTag))
                 pAddr = memAddr - cached.vBase;
             else
             {
@@ -246,7 +246,7 @@ namespace PX86.GCEmulator.Memory
             uint offset;
             int result;
             if (cached.mem32 != null &&
-                (dataMapTag == 0 || (cached.flags & ~4u) == dataMapTag))
+                (dataMapTag == 0 ? (cached.flags & FLAG_SLOW) == 0 : (cached.flags & ~4u) == dataMapTag))
                 offset = address - cached.vBase;
             else
             {
@@ -359,7 +359,7 @@ namespace PX86.GCEmulator.Memory
                 ref MapEntry memory = ref cached;
                 uint offset;
                 if (cached.mem32 != null &&
-                    (dataMapTag == 0 || (cached.flags & ~4u) == dataMapTag))
+                    (dataMapTag == 0 ? (cached.flags & FLAG_SLOW) == 0 : (cached.flags & ~4u) == dataMapTag))
                     offset = address - cached.vBase;
                 else
                 {
@@ -442,7 +442,7 @@ namespace PX86.GCEmulator.Memory
                     // and MMIO side effects occur in the original byte order.
                     ref MapEntry cached = ref readMap[address >> 12];
                     if (cached.mem32 != null &&
-                        (dataMapTag == 0 || (cached.flags & ~4u) == dataMapTag))
+                        (dataMapTag == 0 ? (cached.flags & FLAG_SLOW) == 0 : (cached.flags & ~4u) == dataMapTag))
                     {
                         memory = cached;
                         offset = address - cached.vBase;

@@ -1,4 +1,4 @@
-using PX86;
+﻿using PX86;
 using System;
 using static global::PX86.PS2Emulator.EE.EE;
 
@@ -195,17 +195,25 @@ namespace PX86.PS2Emulator.EE
             if (!store && op.Rt == 0)
                 return;
 
+            // A reused base's range-check path (EmitResolveMapEntryAddressCached's last
+            // case: not a direct lineage, a cached base already seen or not straight-line)
+            // with a plain access computes the address straight into ECX, where its
+            // vAddr - vBase is formed: no RDX copy. Merge accesses read RDX's lane bits.
+            uint addrBit = op.Rs == 0 ? 0u : 1u << (op.Rs & 31);
+            bool addrInRcx = p.CompileMode == X86CompileMode.Chain && bits >= 0 && op.Rs != 0 &&
+                (p.DirectMemoryReuseMask & addrBit) == 0 && (p.MemoryResolveCacheMask & addrBit) != 0 &&
+                (!p.MemoryReuseStraightLine || p.MemoryBaseCompileSeen(op.Rs));
+            X64Reg addr = addrInRcx ? X64Reg.RCX : X64Reg.RDX;
+
             if (op.Rs == 0)
                 x.MovReg32Imm32(X64Reg.RDX, op.Imm);
             else
             {
-                GprCache.Read32(x, p, X64Reg.RDX, op.Rs);
-                if (op.Imm != 0)
-                    x.Add32Imm(X64Reg.RDX, op.Imm);
+                GprCache.ReadAddress32(x, p, addr, op.Rs, op.Imm);
             }
 
             if (bits == 128)
-                x.And32Imm(X64Reg.RDX, unchecked((int)0xFFFFFFF0u));
+                x.And32Imm(addr, unchecked((int)0xFFFFFFF0u));
 
             // Byte accesses (8/9) and merge accesses return a zero mask and emit no
             // alignment machinery at all. Only the width-specific aligned forms below
@@ -228,7 +236,7 @@ namespace PX86.PS2Emulator.EE
                 else
                 {
                     // The address error exits from the end of the block.
-                    x.Test32Imm(X64Reg.RDX, alignMask);
+                    x.Test32Imm(addr, alignMask);
                     x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                     {
                     PendingCount = p.PendingCountCycles,
@@ -267,8 +275,13 @@ namespace PX86.PS2Emulator.EE
                 // which comes back to the same direct load or goes on to the special load.
                 x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
                 x.Shr32Imm(X64Reg.R10, 12);
-                x.MovReg64Imm64(X64Reg.R11, (long)FastLoadTable);
-                x.Mov64BaseIndexScale8(X64Reg.R11, X64Reg.R11, X64Reg.R10);
+                if (p.CompileMode == X86CompileMode.Chain && FastLoadTableNear(out int fastLoadDisp))
+                    x.Mov64BaseIndexScale8Disp32(X64Reg.R11, X64Reg.RBP, X64Reg.R10, fastLoadDisp);
+                else
+                {
+                    x.MovReg64Imm64(X64Reg.R11, (long)FastLoadTable);
+                    x.Mov64BaseIndexScale8(X64Reg.R11, X64Reg.R11, X64Reg.R10);
+                }
                 x.Test64RegReg(X64Reg.R11, X64Reg.R11);
                 int walk = x.JzRel32Placeholder();
                 x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);          // R11 + RCX = the host address
@@ -292,18 +305,23 @@ namespace PX86.PS2Emulator.EE
                 });
                 return;
             }
-            else
-            {
-                EmitResolveMapEntryAddressCached(x, p, op.Rs, store, op.iIndex, X64Reg.R8);
-            }
+            int reuseK1 = -1;
+            // (the single-use load above has returned)
+            if (!directReuse)
+                reuseK1 = EmitResolveMapEntryAddressCached(x, p, op.Rs, store, op.iIndex, X64Reg.R8, addrInRcx);
+            // The reused base's ramType, for a store's cached/uncached choice (R8 is not
+            // loaded on that path).
+            int reuseRamTypeSlot = X86BlockEmitter.ResolvedRamTypeSlot(op.Rs);
 
             if (!store)
             {
                 // MapEntry owns the backing. ramType is consulted only to divert
                 // special/HW mappings; cached (0) and uncached (-1) both access
-                // the resolved backing directly.
-                x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
-                int specialLoad = x.JgRel32Placeholder();
+                // the resolved backing directly. A reused base inside its extent is
+                // plain RAM already (its resolve diverts the rest).
+                int specialLoad = 0;
+                if (reuseK1 < 0)
+                    specialLoad = EmitSpecialRamTypeJump(x, reuseK1, X64Reg.R8);
                 int fastLoadAt = x.Position;
 
                 // All MapEntry mem8/mem16/mem32/mem64 fields are typed views of the
@@ -313,10 +331,12 @@ namespace PX86.PS2Emulator.EE
                 EmitFastLoad(x, p, op.Rt, bits);
 
                 // The HW access runs at the end of the block and comes back here.
+                if (reuseK1 >= 0)
+                    PairSpecialWithResolve(x, reuseK1, x.DeferredMemoryPathCount);
                 x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                 {
                     PendingCount = p.PendingCountCycles,
-                    Kind = 2, Entry = specialLoad, Resume = x.Position,
+                    Kind = 2, Entry = specialLoad, ReloadRamType = reuseK1 == FoldedRamType, Resume = x.Position,
                     Reg = op.Rt, Bits = bits, Store = false, OpIndex = op.iIndex,
                     CacheHostPlusOne = GprCache.HostIndexOf(p, op.Rt) + 1,
                     FastAt = InlineEeHwStorage(bits, store: false) ? fastLoadAt : 0
@@ -326,9 +346,13 @@ namespace PX86.PS2Emulator.EE
 
             // MapEntry owns the backing. Only positive ramType values divert to
             // special/HW stores. Cached and uncached RAM share one direct store body;
-            // only cached RAM falls through to code invalidation afterward.
-            x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
-            int specialStore = x.JgRel32Placeholder();
+            // only cached RAM falls through to code invalidation afterward. A reused base
+            // inside its extent is plain RAM: only its cached/uncached choice is read.
+            int specialStore = 0;
+            if (reuseK1 < 0)
+                specialStore = EmitSpecialRamTypeJump(x, reuseK1, X64Reg.R8);
+            else
+                x.CmpMem32Imm8(X86BlockEmitter.FrameBase, reuseRamTypeSlot, (sbyte)PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
             int fastStoreAt = x.Position;
 
             // Reuse the resolver's mem32 backing for every access width; x64 operand
@@ -348,7 +372,10 @@ namespace PX86.PS2Emulator.EE
             if (mergeStore)
             {
                 x.MovReg32Reg32(X64Reg.RCX, X64Reg.R10);
-                x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+                if (reuseK1 < 0)
+                    x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+                else
+                    x.CmpMem32Imm8(X86BlockEmitter.FrameBase, reuseRamTypeSlot, (sbyte)PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
             }
             int doneUncachedStore = x.JnzRel32Placeholder();
             // No code in the written words: straight to the end of the store.
@@ -358,10 +385,12 @@ namespace PX86.PS2Emulator.EE
             x.PatchRel32(doneUncachedStore, storeDone);
 
             // The HW access runs at the end of the block and comes back here.
+            if (reuseK1 >= 0)
+                PairSpecialWithResolve(x, reuseK1, x.DeferredMemoryPathCount);
             x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
             {
                     PendingCount = p.PendingCountCycles,
-                Kind = 2, Entry = specialStore, Resume = storeDone,
+                Kind = 2, Entry = specialStore, ReloadRamType = reuseK1 == FoldedRamType, Resume = storeDone,
                 Reg = op.Rt, Bits = bits, Store = true, OpIndex = op.iIndex,
                 FastAt = InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0
             });
@@ -376,9 +405,7 @@ namespace PX86.PS2Emulator.EE
                 x.MovReg32Imm32(X64Reg.RDX, op.Imm);
             else
             {
-                GprCache.Read32(x, p, X64Reg.RDX, op.Rs);
-                if (op.Imm != 0)
-                    x.Add32Imm(X64Reg.RDX, op.Imm);
+                GprCache.ReadAddress32(x, p, X64Reg.RDX, op.Rs, op.Imm);
             }
 
             if (op.Rs == 0)
@@ -417,31 +444,36 @@ namespace PX86.PS2Emulator.EE
                 EmitSeedResolvedMemoryBase(x, op.Rs, X64Reg.R9, true);
                 p.DirectMemorySeedMask |= directBit;
             }
-            else
-            {
-                EmitResolveMapEntryAddressCached(x, p, op.Rs, store, op.iIndex, X64Reg.R9);
-            }
+            int reuseK1 = -1;
+            if (!directReuse)
+                reuseK1 = EmitResolveMapEntryAddressCached(x, p, op.Rs, store, op.iIndex, X64Reg.R9);
 
             if (!store)
             {
-                x.Cmp32Imm(X64Reg.R9, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
-                int specialLoad = x.JgRel32Placeholder();
+                int specialLoad = 0;
+                if (reuseK1 < 0)
+                    specialLoad = EmitSpecialRamTypeJump(x, reuseK1, X64Reg.R9);
 
                 // Resolver already left mem32 in R11.
                 EmitAddFastMemoryAddress(x, 32);
                 EmitFastLoadCop1(x, p, op.Ft);
 
+                if (reuseK1 >= 0)
+                    PairSpecialWithResolve(x, reuseK1, x.DeferredMemoryPathCount);
                 x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                 {
                     PendingCount = p.PendingCountCycles,
-                    Kind = 3, Entry = specialLoad, Resume = x.Position,
+                    Kind = 3, Entry = specialLoad, ReloadRamType = reuseK1 == FoldedRamType, Resume = x.Position,
                     Reg = op.Ft, Bits = 32, Store = false, OpIndex = op.iIndex
                 });
                 return;
             }
 
-            x.Cmp32Imm(X64Reg.R9, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
-            int specialStore = x.JgRel32Placeholder();
+            int specialStore = 0;
+            if (reuseK1 < 0)
+                specialStore = EmitSpecialRamTypeJump(x, reuseK1, X64Reg.R9);
+            else
+                x.CmpMem32Imm8(X86BlockEmitter.FrameBase, X86BlockEmitter.ResolvedRamTypeSlot(op.Rs), (sbyte)PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
 
             EmitAddFastMemoryAddress(x, 32);
             EmitFastStoreCop1(x, p, op.Ft);
@@ -455,10 +487,12 @@ namespace PX86.PS2Emulator.EE
             int storeDone = x.Position;
             x.PatchRel32(doneUncachedStore, storeDone);
 
+            if (reuseK1 >= 0)
+                PairSpecialWithResolve(x, reuseK1, x.DeferredMemoryPathCount);
             x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
             {
                     PendingCount = p.PendingCountCycles,
-                Kind = 3, Entry = specialStore, Resume = storeDone,
+                Kind = 3, Entry = specialStore, ReloadRamType = reuseK1 == FoldedRamType, Resume = storeDone,
                 Reg = op.Ft, Bits = 32, Store = true, OpIndex = op.iIndex
             });
             p.StoreMapEntryInR10 = false;
@@ -491,7 +525,15 @@ namespace PX86.PS2Emulator.EE
             X86BlockEmitter.StoreResolvedMem32(x, baseReg, X64Reg.R11);
             x.Mov32(X64Reg.RAX, X64Reg.R10, TlbMapEntryVBaseOffset);
             X86BlockEmitter.StoreResolvedVBase(x, baseReg, X64Reg.RAX);
+            // The extent the reuse range check reads: zero for a page the plain path does
+            // not take (ramType > CACHED: hardware, unmapped), so every access through the
+            // base goes to the resolver, which sends it on to the special path. A reused
+            // base inside its extent is then plain RAM without testing ramType.
             x.Mov32(X64Reg.RAX, X64Reg.R10, TlbMapEntrySizeOffset);
+            x.Cmp32Imm(ramTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+            int plainPage = x.JleRel32Placeholder();
+            x.MovReg32Imm32(X64Reg.RAX, 0);
+            x.PatchRel32(plainPage, x.Position);
             x.MovMem32(X86BlockEmitter.FrameBase,
                 X86BlockEmitter.LocalResolvedSizeBaseRsp + ((baseReg & 31) * X86BlockEmitter.LocalResolvedSizeStride), X64Reg.RAX);
             X86BlockEmitter.StoreResolvedRamType(x, baseReg, ramTypeReg);
@@ -553,8 +595,12 @@ namespace PX86.PS2Emulator.EE
                 // minus the page's region base -- host = entry + vAddr -- for a page the plain
                 // load path takes (mapped, ramType <= 0: cached or uncached RAM); 0 for any
                 // other, which goes the whole MapEntry way.
+                // Placed within reach of VU0's register base when a slot is free there, so a
+                // chain block (RBP = that base) reads it with no 64-bit address load.
                 if (FastLoadTable == null)
-                    FastLoadTable = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)table.Length, 8);
+                    FastLoadTable = NativeVu0Registers != 0
+                        ? (long*)PX86.PS2Emulator.VU.VU0.VU0.AllocNear((void*)NativeVu0Registers, (nuint)table.Length * 8)
+                        : (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)table.Length, 8);
                 for (int page = 0; page < table.Length; page++)
                     FastLoadTable[page] = table[page].mem32 != null && table[page].ramType <= 0
                         ? (long)table[page].mem32 - table[page].vBase : 0;
@@ -563,13 +609,43 @@ namespace PX86.PS2Emulator.EE
         // Process lifetime; the EE MapEntry table is only ever built at start-up.
         internal static long* FastLoadTable;
 
+        // The table's displacement from VU0's register base (a chain block's RBP), when
+        // every entry is within disp32 reach of it.
+        private static bool FastLoadTableNear(out int disp)
+        {
+            long d = (long)FastLoadTable - (long)NativeVu0Registers;
+            if (FastLoadTable != null && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+            {
+                disp = (int)d;
+                return true;
+            }
+            disp = 0;
+            return false;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void EmitResolveMapEntryAddressCached(X64Emitter x, X64RegPlan p, int baseReg, bool store, int opIndex, X64Reg ramTypeReg)
+        // Returns the index of the reuse path's Kind 1 record when the op's common path
+        // came through a reused base's range check: ramTypeReg is then NOT loaded (inside
+        // the extent the page is plain RAM, cached or uncached), and the caller pairs its
+        // special path with that record. -1: ramTypeReg holds the ramType as before.
+        private static int EmitResolveMapEntryAddressCached(X64Emitter x, X64RegPlan p, int baseReg, bool store, int opIndex, X64Reg ramTypeReg, bool addrInRcx = false)
         {
             uint cacheBit = baseReg == 0 ? 0u : 1u << (baseReg & 31);
+            // The caller predicted the range-check path; any other path takes RDX as before.
+            bool rangePath = (p.MemoryResolveCacheMask & cacheBit) != 0 &&
+                             (!p.MemoryReuseStraightLine || p.MemoryBaseCompileSeen(baseReg));
+            if (addrInRcx && !rangePath)
+            {
+                x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+                addrInRcx = false;
+            }
             if ((p.MemoryResolveCacheMask & cacheBit) == 0)
             {
-                EmitResolveMapEntryAddressShared(x, p, store, opIndex, ramTypeReg);
+                // A plain (not merge) access tests ramType in the MapEntry: its register is
+                // loaded only on the special path (Kind 2/3 ReloadRamType). Merge stores
+                // re-test it after their shifts take R10.
+                bool fold = !p.PendingMergeStore;
+                EmitResolveMapEntryAddressShared(x, p, store, opIndex, ramTypeReg, loadRamType: !fold);
                 // A single-use store reads its ICache backing straight from the MapEntry,
                 // still in R10 when the invalidation test runs (plain stores only: a merge
                 // store's shifts take R10). Merge stores seed the slot as before.
@@ -580,7 +656,7 @@ namespace PX86.PS2Emulator.EE
                     else
                         p.StoreMapEntryInR10 = true;
                 }
-                return;
+                return fold ? FoldedRamType : -1;
             }
 
             bool previouslyResolved = p.NoteMemoryBaseCompileAccess(baseReg);
@@ -595,17 +671,16 @@ namespace PX86.PS2Emulator.EE
             {
                 EmitResolveMapEntryAddressShared(x, p, store, opIndex, ramTypeReg);
                 EmitSeedResolvedMemoryBase(x, baseReg, ramTypeReg, (p.MemoryStoreBaseMask & cacheBit) != 0);
-                return;
+                return -1;
             }
 
-            // Try resolved frame-local state first. mem32==0 means this runtime CFG path
-            // has not seeded the base yet. Architectural base replacement clears mem32;
-            // self immediate pointer walks deliberately preserve it.
+            // Try resolved frame-local state first. A zero extent means this runtime CFG
+            // path has not seeded the base yet: no offset is below it, so the one range
+            // check below sends an unseeded base to the resolver too. Architectural base
+            // replacement clears the extent; self immediate pointer walks preserve it.
             X86BlockEmitter.LoadResolvedMem32(x, baseReg, X64Reg.R11);
-            x.Test64RegReg(X64Reg.R11, X64Reg.R11);
-            int fullResolve = x.JzRel32Placeholder();
-
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            if (!addrInRcx)
+                x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
             x.Sub32(X64Reg.RCX, X86BlockEmitter.FrameBase,
                 X86BlockEmitter.LocalResolvedVBaseBaseRsp + ((baseReg & 31) * X86BlockEmitter.LocalResolvedVBaseStride));
             // Unsigned (vAddr - vBase) must still be inside the resolved MapEntry.
@@ -613,20 +688,32 @@ namespace PX86.PS2Emulator.EE
             x.Cmp32(X64Reg.RCX, X86BlockEmitter.FrameBase,
                 X86BlockEmitter.LocalResolvedSizeBaseRsp + ((baseReg & 31) * X86BlockEmitter.LocalResolvedSizeStride));
             int outOfRange = x.JaeRel32Placeholder();
-            X86BlockEmitter.LoadResolvedRamType(x, baseReg, ramTypeReg);
 
-            // First use on this runtime path: resolve and seed at the end of the block,
-            // then come back here with the same registers the seeded path leaves.
+            // First use on this runtime path (or a page the plain path does not take):
+            // resolve and seed at the end of the block, then come back here with the same
+            // registers the seeded path leaves, or go on to the op's special path.
+            int k1 = x.DeferredMemoryPathCount;
             x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
             {
                     PendingCount = p.PendingCountCycles,
-                Kind = 1, Entry = fullResolve, Entry1 = outOfRange, Resume = x.Position,
-                Reg = baseReg, RamTypeReg = ramTypeReg, Store = store, OpIndex = opIndex
+                Kind = 1, Entry = outOfRange, Resume = x.Position,
+                Reg = baseReg, RamTypeReg = ramTypeReg, Store = store, OpIndex = opIndex,
+                AddrInRcx = addrInRcx
             });
+            return k1;
+        }
+
+        // The op's special path (just recorded, at index special) is entered from the
+        // Kind 1 resolve at k1 rather than from an inline ramType test.
+        private static void PairSpecialWithResolve(X64Emitter x, int k1, int special)
+        {
+            X64Emitter.DeferredMemoryPath d = x.DeferredMemoryPaths[k1];
+            d.SpecialPlusOne = special + 1;
+            x.DeferredMemoryPaths[k1] = d;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void EmitResolveMapEntryAddressShared(X64Emitter x, X64RegPlan p, bool store, int opIndex, X64Reg ramTypeReg)
+        private static void EmitResolveMapEntryAddressShared(X64Emitter x, X64RegPlan p, bool store, int opIndex, X64Reg ramTypeReg, bool loadRamType = true)
         {
             // Hot TLB resolve is emitted inline.  Successful mapped accesses fall straight
             // through into the load/store with:
@@ -667,7 +754,23 @@ namespace PX86.PS2Emulator.EE
             // failed-translation sentinel; once mapped, pAddr is simply vAddr - vBase.
             x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
             x.Sub32(X64Reg.RCX, X64Reg.R10, TlbMapEntryVBaseOffset);
-            x.Mov32(ramTypeReg, X64Reg.R10, TlbMapEntryRamTypeOffset);
+            if (loadRamType)
+                x.Mov32(ramTypeReg, X64Reg.R10, TlbMapEntryRamTypeOffset);
+        }
+
+        // EmitResolveMapEntryAddressCached's result for a single-use access whose caller
+        // tests ramType straight in the MapEntry (R10): the register is not loaded.
+        private const int FoldedRamType = -2;
+
+        // The op's jump to its special (hardware) path: ramType in its register, or for a
+        // folded single-use resolve compared in the MapEntry itself (one instruction).
+        private static int EmitSpecialRamTypeJump(X64Emitter x, int reuse, X64Reg ramTypeReg)
+        {
+            if (reuse == FoldedRamType)
+                x.CmpMem32Imm8(X64Reg.R10, TlbMapEntryRamTypeOffset, (sbyte)PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+            else
+                x.Cmp32Imm(ramTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+            return x.JgRel32Placeholder();
         }
 
         // The rarely-run memory paths recorded by this block's ops, each generated with
@@ -717,6 +820,8 @@ namespace PX86.PS2Emulator.EE
                 {
                     // An LQC2/SQC2 address outside every COP2 region (EmitCop2Address): the bus
                     // error its inline stub raised -- GlobalIndex the op, EAX the code, no BadVAddr.
+                    if (d.PendingFlagCycle != 0)
+                        x.AddMem64Imm8(X64Reg.RBP, Vu0RegistersFlagCycleOffset, (sbyte)d.PendingFlagCycle);
                     x.MovEaxImm32(EXC_BusError_Data);
                     EmitMemoryExceptionExitShared(x, d.OpIndex);
                     continue;
@@ -731,21 +836,22 @@ namespace PX86.PS2Emulator.EE
                 }
                 if (d.Kind == 7)
                 {
-                    // Register-jump target not in main RAM (R11 = its backing, T2 =
-                    // RuntimeState): ROM0 or expansion RAM selects that cache, as the
-                    // interpreter's Position does; anything else is the address error the
-                    // jump always raised.
+                    // Register-jump target not in main RAM (R11 = its backing, RuntimeState
+                    // in RegisterJumpRunStateReg): ROM0 or expansion RAM selects that cache,
+                    // as the interpreter's Position does; anything else is the address
+                    // error the jump always raised.
+                    X64Reg runState = X86BlockBuilder.RegisterJumpRunStateReg(p);
                     x.MovReg64Imm64(p.T1, (long)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(PX86.PS2Emulator.Memory.RAM.ROM0, 0));
                     x.Cmp64RegReg(X64Reg.R11, p.T1);
                     int notRom = x.JnzRel32Placeholder();
-                    x.MovMem8Imm8(p.T2, X86BlockEmitter.RunStateNewRamOffset, 0);
+                    x.MovMem8Imm8(runState, X86BlockEmitter.RunStateNewRamOffset, 0);
                     int romBack = x.JmpRel32Placeholder();
                     x.PatchRel32(romBack, d.Resume);
                     x.PatchRel32(notRom, x.Position);
                     x.MovReg64Imm64(p.T1, (long)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM, 0));
                     x.Cmp64RegReg(X64Reg.R11, p.T1);
                     int notExpansion = x.JnzRel32Placeholder();
-                    x.MovMem8Imm8(p.T2, X86BlockEmitter.RunStateNewRamOffset, 2);
+                    x.MovMem8Imm8(runState, X86BlockEmitter.RunStateNewRamOffset, 2);
                     int expansionBack = x.JmpRel32Placeholder();
                     x.PatchRel32(expansionBack, d.Resume);
                     x.PatchRel32(notExpansion, x.Position);
@@ -764,11 +870,28 @@ namespace PX86.PS2Emulator.EE
                 }
                 if (d.Kind == 1)
                 {
+                    if (d.AddrInRcx)
+                    {
+                        x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+                        x.Add32(X64Reg.RDX, X86BlockEmitter.FrameBase,
+                            X86BlockEmitter.LocalResolvedVBaseBaseRsp + ((d.Reg & 31) * X86BlockEmitter.LocalResolvedVBaseStride));
+                    }
                     EmitResolveMapEntryAddressShared(x, p, d.Store, d.OpIndex, d.RamTypeReg);
                     EmitSeedResolvedMemoryBase(x, d.Reg, d.RamTypeReg, (p.MemoryStoreBaseMask & (1u << d.Reg)) != 0);
+                    if (d.SpecialPlusOne != 0)
+                    {
+                        // The op's common path no longer tests ramType: a page it does not
+                        // take goes on to its special path from here (emitted after this one).
+                        x.Cmp32Imm(d.RamTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+                        X64Emitter.DeferredMemoryPath sp = x.DeferredMemoryPaths[d.SpecialPlusOne - 1];
+                        sp.Entry = x.JgRel32Placeholder();
+                        x.DeferredMemoryPaths[d.SpecialPlusOne - 1] = sp;
+                    }
                 }
                 else if (d.Kind == 2)
                 {
+                    if (d.ReloadRamType)
+                        x.Mov32(X64Reg.R8, X64Reg.R10, TlbMapEntryRamTypeOffset);
                     EmitUnmappedBusError(x, p, X64Reg.R8, d);
                     if (d.FastAt != 0)
                         EmitEeHwStorageShortcut(x, d.FastAt, d.Store);
@@ -782,6 +905,8 @@ namespace PX86.PS2Emulator.EE
                 }
                 else if (d.Kind == 3)
                 {
+                    if (d.ReloadRamType)
+                        x.Mov32(X64Reg.R9, X64Reg.R10, TlbMapEntryRamTypeOffset);
                     EmitUnmappedBusError(x, p, X64Reg.R9, d);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
                     EmitSlowCop1MemoryCallShared(x, p, d.Reg, d.Store, d.OpIndex);
@@ -1733,10 +1858,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             if (rt == 0)
                 x.MovMem32Imm32BaseIndex(X64Reg.R11, X64Reg.RCX, 0);
             else
-            {
-                GprCache.Read32(x, p, X64Reg.RAX, rt);
-                x.MovMem32BaseIndex(X64Reg.R11, X64Reg.RCX, X64Reg.RAX);
-            }
+                x.MovMem32BaseIndex(X64Reg.R11, X64Reg.RCX, GprCache.Source64(x, p, rt, wide: false));
             return;
         }
 
@@ -1746,10 +1868,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             if (rt == 0)
                 x.MovMem64Imm32BaseIndex(X64Reg.R11, X64Reg.RCX, 0);
             else
-            {
-                GprCache.Read64(x, p, X64Reg.RAX, rt);
-                x.MovMem64BaseIndex(X64Reg.R11, X64Reg.RCX, X64Reg.RAX);
-            }
+                x.MovMem64BaseIndex(X64Reg.R11, X64Reg.RCX, GprCache.Source64(x, p, rt, wide: true));
             return;
         }
 
@@ -1887,6 +2006,20 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             // backing's ICache. The ICache base comes from the base register's resolved
             // slot, filled when the lineage was seeded. A $zero base is a compile-time
             // address: its backing, and so its ICache, is known now.
+            // Chain blocks test the dense page marks first: they index by the backing
+            // offset's page alone, so a store to a page no code was ever in loads no
+            // ICache base and scales no word index.
+            int codePageDisp = 0;
+            bool pageMarksFirst = p.CompileMode == X86CompileMode.Chain && CodePageTableNear(out codePageDisp);
+            int noCodeInPage = 0;
+            if (pageMarksFirst)
+            {
+                x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
+                x.Shr32Imm(X64Reg.R11, 12);
+                x.TestMem8Imm8BaseIndex(X64Reg.RBP, X64Reg.R11, codePageDisp, 1);
+                noCodeInPage = x.JzRel32Placeholder();
+            }
+
             if (baseReg != 0 && p.StoreMapEntryInR10)
             {
                 // R10 is still this store's MapEntry: its ICache backing directly.
@@ -1932,22 +2065,15 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             // A page no valid entry has ever been in (its first entry's pageMayHoldCode
             // clear) skips the per-word test: a store to data never reads the code cache's
             // 80-byte entries (one cache line per stored word) at all.
-            if (p.CompileMode == X86CompileMode.Chain && CodePageTableNear(out int codePageDisp))
-            {
-                // The dense page marks, off the chain's RBP (VU0's register file).
-                x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
-                x.Shr32Imm(X64Reg.R11, 10);
-                x.TestMem8Imm8BaseIndex(X64Reg.RBP, X64Reg.R11, codePageDisp, 1);
-            }
-            else
+            if (!pageMarksFirst)
             {
                 x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
                 x.And32Imm(X64Reg.R11, ~1023);
                 x.Lea64BaseIndexScale4(X64Reg.R11, X64Reg.R11, X64Reg.R11);
                 x.Shl64Imm(X64Reg.R11, 4);
                 x.TestMem8Imm8BaseIndex(X64Reg.R10, X64Reg.R11, ICachePageMayHoldCodeOffset, 1);
+                noCodeInPage = x.JzRel32Placeholder();
             }
-            int noCodeInPage = x.JzRel32Placeholder();
             if (ICacheEntrySize == 80)
             {
                 // 80 * wordIndex = (wordIndex + 4 * wordIndex) << 4: no multiply.

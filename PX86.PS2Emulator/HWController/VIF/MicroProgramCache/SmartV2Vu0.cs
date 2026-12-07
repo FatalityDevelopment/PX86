@@ -36,6 +36,13 @@ internal sealed unsafe partial class VifMicroProgramCache
         internal required bool[]? CompileStops;
         internal required uint[] CompileImage;
         internal bool Published;
+        // Its place in smartV2Vu0Published while published.
+        internal int PublishedIndex = -1;
+        // Pairs as a bitmap and as ascending runs {start, length}, built on first use.
+        private ulong[]? pairBits;
+        private int[]? runs;
+        internal ulong[] PairBits => pairBits ??= ProgramPairBits(Pairs, SmartV2Vu0PairCount);
+        internal int[] Runs => runs ??= ProgramPairRuns(Pairs);
     }
 
     private const int SmartV2Vu0PairCount = 512;
@@ -46,8 +53,8 @@ internal sealed unsafe partial class VifMicroProgramCache
     private readonly List<SmartV2Vu0Program>?[] smartV2Vu0ByEntry = new List<SmartV2Vu0Program>?[SmartV2Vu0PairCount];
     // Every cataloged FULL program holding code at the pair.
     private readonly List<SmartV2Vu0Program>?[] smartV2Vu0Coverers = new List<SmartV2Vu0Program>?[SmartV2Vu0PairCount];
-    // The published programs holding code at each pair.
-    private readonly List<SmartV2Vu0Program>?[] smartV2Vu0Holders = new List<SmartV2Vu0Program>?[SmartV2Vu0PairCount];
+    // The published programs, in no particular order (each knows its index).
+    private readonly List<SmartV2Vu0Program> smartV2Vu0Published = new List<SmartV2Vu0Program>(32);
 
     // The upload region each pair belongs to, and micro memory as it was last seen, so
     // an upload knows which words it really changed.
@@ -69,9 +76,13 @@ internal sealed unsafe partial class VifMicroProgramCache
     // changed (the seen words move only there).
     internal void SmartV2Vu0WithdrawChanged(uint wordIndex)
     {
-        List<SmartV2Vu0Program>? holders = smartV2Vu0Holders[(wordIndex & (SmartV2Vu0WordCount - 1)) >> 1];
-        while (holders != null && holders.Count != 0)
-            SmartV2Vu0Unpublish(holders[holders.Count - 1]);
+        int pair = (int)((wordIndex & (SmartV2Vu0WordCount - 1)) >> 1);
+        for (int i = smartV2Vu0Published.Count - 1; i >= 0; i--)
+        {
+            SmartV2Vu0Program program = smartV2Vu0Published[i];
+            if ((program.PairBits[pair >> 6] & (1UL << (pair & 63))) != 0)
+                SmartV2Vu0Unpublish(program);
+        }
     }
 
     // VU0 micro memory over [startWord, startWord + wordCount) was written (an MPG, an SPR
@@ -92,13 +103,9 @@ internal sealed unsafe partial class VifMicroProgramCache
 
         // Identical code re-sent changes nothing: the pairs keep the region they were
         // compiled in, and the batch stops here.
-        bool changed = false;
-        for (int k = 0; k < (int)wordCount && !changed; k++)
-        {
-            int w = (firstWord + k) & (SmartV2Vu0WordCount - 1);
-            changed = smartV2Vu0Seen[w] != code[w];
-        }
-        if (!changed)
+        Span<ulong> changedPairs = stackalloc ulong[SmartV2Vu0PairCount / 64];
+        changedPairs.Clear();
+        if (!TakeChangedWords(code, smartV2Vu0Seen, firstWord, (int)wordCount, changedPairs))
         {
             smartV2Vu0BatchRegion = -1;
             return;
@@ -112,16 +119,12 @@ internal sealed unsafe partial class VifMicroProgramCache
         for (int p = firstPair; p < endPair; p++)
             smartV2Vu0RegionOf[p & (SmartV2Vu0PairCount - 1)] = region;
 
-        for (int k = 0; k < (int)wordCount; k++)
+        // Every published program holding a pair whose words changed is withdrawn.
+        for (int i = smartV2Vu0Published.Count - 1; i >= 0; i--)
         {
-            int w = (firstWord + k) & (SmartV2Vu0WordCount - 1);
-            uint value = code[w];
-            if (smartV2Vu0Seen[w] == value)
-                continue;
-            smartV2Vu0Seen[w] = value;
-            List<SmartV2Vu0Program>? holders = smartV2Vu0Holders[w >> 1];
-            while (holders != null && holders.Count != 0)
-                SmartV2Vu0Unpublish(holders[holders.Count - 1]);
+            SmartV2Vu0Program program = smartV2Vu0Published[i];
+            if (PairBitsIntersect(program.PairBits, changedPairs))
+                SmartV2Vu0Unpublish(program);
         }
 
         // The EE gate's touch distances follow the words (an upload that wraps refreshes
@@ -289,30 +292,21 @@ internal sealed unsafe partial class VifMicroProgramCache
         return rows[pair].Entry != IntPtr.Zero;
     }
 
+    // A published FULL program holds the pair (the coverers are every full one that does).
     private bool SmartV2Vu0HeldByFull(int pair)
     {
-        List<SmartV2Vu0Program>? holders = smartV2Vu0Holders[pair];
-        if (holders == null)
+        List<SmartV2Vu0Program>? coverers = smartV2Vu0Coverers[pair];
+        if (coverers == null)
             return false;
-        for (int k = 0; k < holders.Count; k++)
-            if (holders[k].Full)
+        for (int k = 0; k < coverers.Count; k++)
+            if (coverers[k].Published)
                 return true;
         return false;
     }
 
     // The program's pairs still hold the words it was compiled from.
-    private static bool SmartV2Vu0Matches(SmartV2Vu0Program program, uint[] code)
-    {
-        int[] pairs = program.Pairs;
-        uint[] words = program.Words;
-        for (int k = 0; k < pairs.Length; k++)
-        {
-            int p = pairs[k];
-            if (code[p * 2] != words[k * 2] || code[p * 2 + 1] != words[k * 2 + 1])
-                return false;
-        }
-        return true;
-    }
+    private static bool SmartV2Vu0Matches(SmartV2Vu0Program program, uint[] code) =>
+        ProgramWordsMatch(program.Runs, program.Words, code);
 
     // Writes the rows of the program's entry pairs and registers it as holding its
     // pairs, so an upload changing any of them withdraws it.
@@ -335,9 +329,8 @@ internal sealed unsafe partial class VifMicroProgramCache
             rows[p].Entry = image + entryOffset[p];
             rows[p].Owner = program.Id;
         }
-        int[] pairs = program.Pairs;
-        for (int k = 0; k < pairs.Length; k++)
-            (smartV2Vu0Holders[pairs[k]] ??= new List<SmartV2Vu0Program>(2)).Add(program);
+        program.PublishedIndex = smartV2Vu0Published.Count;
+        smartV2Vu0Published.Add(program);
         program.Published = true;
     }
 
@@ -358,9 +351,12 @@ internal sealed unsafe partial class VifMicroProgramCache
                 rows[p].Owner = -1;
             }
         }
-        int[] pairs = program.Pairs;
-        for (int k = 0; k < pairs.Length; k++)
-            smartV2Vu0Holders[pairs[k]]?.Remove(program);
+        int last = smartV2Vu0Published.Count - 1;
+        SmartV2Vu0Program moved = smartV2Vu0Published[last];
+        smartV2Vu0Published[program.PublishedIndex] = moved;
+        moved.PublishedIndex = program.PublishedIndex;
+        smartV2Vu0Published.RemoveAt(last);
+        program.PublishedIndex = -1;
         program.Published = false;
         // A run that left off inside this program resumes through dispatch instead.
         if (nativeVu0 != null)
@@ -401,7 +397,7 @@ internal sealed unsafe partial class VifMicroProgramCache
         smartV2Vu0Programs.Clear();
         Array.Clear(smartV2Vu0ByEntry);
         Array.Clear(smartV2Vu0Coverers);
-        Array.Clear(smartV2Vu0Holders);
+        smartV2Vu0Published.Clear();
         VU0_V2.SmartV2Arena.Reset();
         if (nativeVu0 != null)
         {

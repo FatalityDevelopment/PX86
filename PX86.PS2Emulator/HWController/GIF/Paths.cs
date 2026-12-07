@@ -274,7 +274,22 @@ namespace PX86.PS2Emulator.HWController
                 return;
             }
 
-            DrainInline(cycleBudget: (int)Math.Min(eeCycles, int.MaxValue));
+            // The slice's usual case: no path owns the GIF and nothing is queued. Here the
+            // drain below picks no path (CanDrainPath2Head is false on an empty ring),
+            // retires nothing and schedules nothing; what it does reduces to the queued
+            // flags, the STAT commit (its two commits, inside and closing the batch, see
+            // the same state) and the DMA wake-ups.
+            if (activePath == 0 && path1Queue.Count == 0 && path2Queue.Count == 0 && path3Queue.Count == 0 &&
+                presentMark < 0 && !stopped && !inlineDrainInProgress && !path2TransferEndPending &&
+                !path3FinishAfterDrain && statCommitBatchDepth == 0)
+            {
+                UpdateQueuedFlagsAndFifo();
+                statCommitPending = false;
+                CommitStat();
+                ResumeDrainedDma();
+            }
+            else
+                DrainInline(cycleBudget: (int)Math.Min(eeCycles, int.MaxValue));
 
             // XGKICK is a GIF transfer once issued; it can outlive VU1 micro execution.
             // If VU1 stopped while PATH1 was backpressured, advance one admission-sized

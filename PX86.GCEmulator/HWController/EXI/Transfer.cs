@@ -41,6 +41,7 @@ namespace PX86.GCEmulator.HWController
                         HWController.Gekko.runState->ClearReservation();
                 }
                 uint response = 0;
+                if (dma) RAM.ResolveGpuWrites(state.Address, state.Length);
                 for (uint i = 0; i < state.Length; i++)
                 {
                     uint address = state.Address + i;

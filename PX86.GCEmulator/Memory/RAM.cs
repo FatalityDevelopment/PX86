@@ -62,6 +62,56 @@ namespace PX86.GCEmulator.Memory
         public static readonly ulong[] GX_RAM_PAGE_STAMP = new ulong[GX_RAM_PAGE_COUNT];
         public static ulong GX_RAM_WRITE_EPOCH = 1;
 
+        // Deferred GX EFB-copy results. An EFB copy into main RAM is submitted
+        // without waiting for the GPU; its destination pages are marked here
+        // (and FLAG_SLOW in the Gekko data maps) until the copy is written into
+        // MAIN_RAM. Anything that reads or writes main RAM by other means calls
+        // ResolveGpuWrites for its range first (ResolveAllGpuWrites where the
+        // range is not known or the access is rare), so every observer sees
+        // exactly the RAM contents the synchronous copy produced.
+        public static int GpuPendingCopies;
+        public static readonly byte[] GpuPendingPages = new byte[GX_RAM_PAGE_COUNT];
+        public static Func<int>? GpuCopyResolver;
+        // First error of a resolution made outside the renderer; the renderer
+        // reports it at its next Advance.
+        public static int GpuResolveError;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static void ResolveGpuWrites(uint address, uint bytes)
+        {
+            if (GpuPendingCopies != 0) ResolveGpuWritesRange(address, bytes);
+        }
+        public static void ResolveAllGpuWrites()
+        {
+            if (GpuPendingCopies != 0) RunGpuResolver();
+        }
+        private static void ResolveGpuWritesRange(uint address, uint bytes)
+        {
+            if (bytes == 0) return;
+            address &= 0x03FFFFFF;
+            if (address >= SIZE_MAIN_RAM) return;
+            ulong end = Math.Min((ulong)address + bytes, SIZE_MAIN_RAM) - 1;
+            for (uint page = address >> 12; page <= (uint)(end >> 12); page++)
+                if (GpuPendingPages[page] != 0)
+                {
+                    // Pages only filter. A copy completes when its own bytes
+                    // overlap the range; a neighbour on a shared page waits for nothing.
+                    int result = GpuRangeResolver != null ? GpuRangeResolver(address, (uint)(end + 1 - address)) : -2;
+                    if (result < 0 && GpuResolveError == 0) GpuResolveError = result;
+                    return;
+                }
+        }
+        public static Func<uint, uint, int>? GpuRangeResolver;
+        private static void RunGpuResolver()
+        {
+            int result = GpuCopyResolver != null ? GpuCopyResolver() : -2;
+            if (result < 0 && GpuResolveError == 0) GpuResolveError = result;
+        }
+
+        // SHA-256 of the IPL dump as loaded (scrambled), which save states
+        // record; RAM.IPL itself holds the descrambled ROM.
+        public static byte[]? IPLStateHash;
+
         // For DMA engines and state restores. Not called from the CPU store path.
         public static void MarkGXMainRamWrite(uint address, uint bytes)
         {
@@ -152,7 +202,9 @@ namespace PX86.GCEmulator.Memory
         // Gekko writes 0x0C008000-0x0C00801F (normally EA 0xCC008000).
         // One 32-byte burst in guest byte order; full bursts go to the PI FIFO
         // in MAIN_RAM. This hardware transport buffer is not a CPU cache.
-        public static readonly byte[] GX_WRITE_GATHER = new byte[32];
+        // One 32-byte burst, plus room for the bytes of a store that crosses
+        // into the next burst (the JIT's native commit carries them over).
+        public static readonly byte[] GX_WRITE_GATHER = new byte[40];
 
         //---------------------------------------------------------------------------------------------------------- GX READ FIFO
         // One 32-byte CP fetch from MAIN_RAM, in guest byte order. No CPU mapping.

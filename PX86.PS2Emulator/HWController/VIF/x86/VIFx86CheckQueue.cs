@@ -29,6 +29,87 @@ namespace PX86.PS2Emulator.HWController
         private const int QueueFrame = 0x58;
         private const int C_Outer = 0x30, C_Allow = 0x34;
 
+        // Dmac.ResumeVif(1) for a transfer refused inside the pass: ResumeChannel(1)'s tests
+        // (any of them failing, it returns having done nothing), the emitted walk it would call,
+        // and -- for the walk's usual answer, 1 -- RecordVifGifAllAtOnceTransferBytes. Any other
+        // answer finishes in managed code exactly as ResumeChannel goes on (its bus-error
+        // catch included); a DMA trace or watch, or a walk not built, takes the managed resume.
+        private static void EmitVif1Resume(X64Emitter x, System.Action<nint> managed)
+        {
+            nint mfifoWalk = (nint)Dmac.Vif1WalkX86, chainWalk = (nint)Dmac.Vif1ChainWalkX86;
+            if (mfifoWalk == 0 || chainWalk == 0)
+            {
+                x.MovReg32Imm32(RCX, 6);
+                managed(Vif.NativeVif1QueueResumeEntry);
+                return;
+            }
+            int directCount = Off(nameof(VifRuntimeState.DirectQwordCount));
+            var nothing = new List<int>();
+            x.MovReg64Imm64(R8, (long)Dmac.Native);
+            x.Mov32(RAX, R8, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.Enable)));
+            x.Test32Imm(RAX, 0x10000);
+            nothing.Add(x.JnzRel32Placeholder());                        // DMA suspended
+            x.MovReg64Imm64(R9, (long)SprKickX86.HwRegsAddress);
+            x.Mov32(RAX, R9, 0xE000);
+            x.Test32Imm(RAX, 1);
+            nothing.Add(x.JzRel32Placeholder());                         // DMAC disabled
+            x.Mov64(RDX, R8, 8);                                         // Active[1]
+            x.Test64RegReg(RDX, RDX);
+            nothing.Add(x.JzRel32Placeholder());
+            x.CmpMem32Imm8(RDX, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Dmac.DmaRequestNative>(nameof(Dmac.DmaRequestNative.CompletionScheduled)), 0);
+            nothing.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(RDX, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Dmac.DmaRequestNative>(nameof(Dmac.DmaRequestNative.HandlerExecuting)), 0);
+            nothing.Add(x.JnzRel32Placeholder());
+            x.Mov32(RAX, R9, 0x9000);                                    // D1_CHCR
+            x.Test32Imm(RAX, 0x100);
+            nothing.Add(x.JzRel32Placeholder());
+            x.MovReg64Imm64(RAX, (long)DmaTrace.NativeActive);
+            x.CmpMem32Imm8(RAX, 0, 0);
+            int traced = x.JnzRel32Placeholder();
+            // The MFIFO drain's walk or the source chain's.
+            x.MovReg64Imm64(RAX, chainWalk);
+            x.MovReg64Imm64(RCX, mfifoWalk);
+            x.CmpMem32Imm8(R8, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Dmac.DmacRuntimeState>(nameof(Dmac.DmacRuntimeState.MfifoDrainChannel)), 1);
+            x.Cmove64RegReg(RAX, RCX);
+            x.Mov64(RSI, RBX, directCount);                              // VIF1's DIRECT qwords before
+            x.MovMem32Imm32(R13, 20, 0);
+            x.CallReg(RAX);
+            x.MovMem32Imm32(R13, 20, 1);
+            x.Cmp32Imm(RAX, 1);
+            int rest = x.JnzRel32Placeholder();
+            // RecordVifGifAllAtOnceTransferBytes((after - before) * 16).
+            int stat(string f) => (int)System.Runtime.InteropServices.Marshal.OffsetOf<Dmac.DmacRuntimeState>(f);
+            x.Mov64(RCX, RBX, directCount);
+            x.Sub64RegReg(RCX, RSI);
+            x.Shl64Imm(RCX, 4);
+            x.MovReg64Imm64(R8, (long)Dmac.Native);
+            x.Cmp64(RCX, R8, stat(nameof(Dmac.DmacRuntimeState.MaxVifGifAllAtOnceBytes)));
+            int notLarger = x.JbeRel32Placeholder();
+            x.MovMem64(R8, stat(nameof(Dmac.DmacRuntimeState.MaxVifGifAllAtOnceBytes)), RCX);
+            x.PatchRel32(notLarger, x.Position);
+            x.Cmp64Imm(RCX, (int)Dmac.VifGifOd1Bytes);
+            int notOd1 = x.JbRel32Placeholder();
+            x.AddMem64Imm8(R8, stat(nameof(Dmac.DmacRuntimeState.VifGifOd1Count)), 1);
+            x.AddMem64Imm8(R8, stat(nameof(Dmac.DmacRuntimeState.VifGifOverBudgetCount)), 1);
+            nothing.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(notOd1, x.Position);
+            x.Cmp64Imm(RCX, (int)Dmac.VifGifOd2Bytes);
+            nothing.Add(x.JbRel32Placeholder());
+            x.AddMem64Imm8(R8, stat(nameof(Dmac.DmacRuntimeState.VifGifOd2Count)), 1);
+            x.AddMem64Imm8(R8, stat(nameof(Dmac.DmacRuntimeState.VifGifOverBudgetCount)), 1);
+            nothing.Add(x.JmpRel32Placeholder());
+            // Any other answer: the rest of ResumeChannel.
+            x.PatchRel32(rest, x.Position);
+            x.MovReg32Reg32(RCX, RAX);
+            x.MovReg64Reg64(RDX, RSI);
+            managed(Dmac.NativeVif1ResumeAfterWalkEntry);
+            nothing.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(traced, x.Position);
+            x.MovReg32Imm32(RCX, 6);
+            managed(Vif.NativeVif1QueueResumeEntry);
+            foreach (int j in nothing) x.PatchRel32(j, x.Position);
+        }
+
         internal static nint BuildCheckQueue(VifRuntimeState* state, nint parser, nint retryHeld)
         {
             X64Emitter x = new X64Emitter();
@@ -269,8 +350,7 @@ namespace PX86.PS2Emulator.HWController
             x.CmpMem32Imm8(RBX, sRefused, 0);
             int notRefused = x.JzRel32Placeholder();
             x.MovMem32Imm32(RBX, sRefused, 0);
-            x.MovReg32Imm32(RCX, 6);
-            Managed(Vif.NativeVif1QueueResumeEntry);
+            EmitVif1Resume(x, Managed);
             x.PatchRel32(nested, x.Position);
             x.PatchRel32(notRefused, x.Position);
             x.Mov32(RAX, RBP, C_Allow);
