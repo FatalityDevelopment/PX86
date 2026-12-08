@@ -1,77 +1,105 @@
+using PX86.PS1Emulator.Memory;
+using Processor = PX86.PS1Emulator.CPU.CPU;
+
 namespace PX86.PS1Emulator.Debugger
 {
-    // The backend is a placeholder. Version and host audio commands are handled
-    // by its IPINE adapter; hardware commands must wait for the console core.
-    // TODO: Link the implemented CPU/bus/renderer/input owners when available.
-    // Define register/CPU selectors, loaded-game metadata and completion callbacks
-    // before adding memory, execution control, save states or debugger services.
-    public static class Debugger
+    public static unsafe class Debugger
     {
         internal static readonly object BreakPointLock = new();
-        // CPU selectors: 0 = R3000A (reserved for the core). Preserve the supplied addresses.
         internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new()];
 
         public static bool CpuStep(int cpuIndex)
         {
-            // This backend has no executable CPU yet.
-            return false;
-        }
+            Program? backend = Program.instance;
+            if (cpuIndex != 0 || backend == null || backend.DebuggerWindow.Paused != true || backend.running || CrossThreadCMD.UI_MSG_READY || CrossThreadCMD.GameCMD != (int)CrossThreadCMD.CMD.None)
+                return false;
 
-        public static void CpuStepOver(int cpuIndex)
-        {
-            // This backend has no executable CPU yet.
+            Processor cpu = backend.cpu;
+            bool enabled = cpu.EnableBreakpoints;
+            cpu.EnableBreakpoints = false;
+            long cycles = cpu.RunX(1);
+            cpu.EnableBreakpoints = enabled;
+            if (cycles < 0)
+                return false;
+            if (backend.hw.SystemAdvance(cycles) < 0)
+                return false;
+            return backend.renderer.Advance(cycles) >= 0;
         }
 
         public static bool ReapplyBreakpoints()
         {
-            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
+            Program? backend = Program.instance;
+            if (backend == null || backend.cpu == null)
+                return false;
             lock (BreakPointLock)
             {
-                foreach (var breakpoints in BreakPoints)
+                foreach (var point in BreakPoints[0])
                 {
-                    if (breakpoints.Count != 0)
+                    uint baseAddress = 0, offset = 0;
+                    uint[] backing = null!;
+                    if (backend.cpu.tlb.TranslateAddress(point.Key, ref baseAddress, ref offset, ref backing) < 0)
                         return false;
+                    var cache = backing == RAM.MainRAM ? backend.cpu.CPU_RAM_Cache : backend.cpu.CPU_ROM0_Cache;
+                    ref var entry = ref cache[offset >> 2];
+                    entry.breakPointOpType = point.Value.Type;
+                    entry.breakPointFlags = point.Value.Flags;
+                    entry.breakPointResume = 0;
                 }
+                backend.cpu.EnableBreakpoints = BreakPoints[0].Count != 0;
             }
             return true;
         }
 
-        public static int ResetSystem()
-        {
-            return Program.instance?.Restart() ?? -2;
-        }
+        public static int ResetSystem() => Program.instance?.Restart() ?? -2;
 
         public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            Program? backend = Program.instance;
+            if (cpuIndex != 0 || bpType != 1 || backend == null || backend.cpu == null || !backend.DebuggerWindow.Paused || backend.running)
                 return false;
-
-            // Management only; installing the CPU breakpoint remains unwired.
+            uint baseAddress = 0, offset = 0;
+            uint[] backing = null!;
+            if (backend.cpu.tlb.TranslateAddress(vAddr, ref baseAddress, ref offset, ref backing) < 0)
+                return false;
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
-
-            return true;
+            {
+                BreakPoints[0][vAddr] = (bpType, bpFlags);
+                return ReapplyBreakpoints();
+            }
         }
 
         public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            Program? backend = Program.instance;
+            if (cpuIndex != 0 || backend == null || backend.cpu == null || !backend.DebuggerWindow.Paused || backend.running)
                 return false;
-
             lock (BreakPointLock)
-                return BreakPoints[cpuIndex].Remove(vAddr);
+            {
+                if (!BreakPoints[0].Remove(vAddr))
+                    return false;
+                uint baseAddress = 0, offset = 0;
+                uint[] backing = null!;
+                if (backend.cpu.tlb.TranslateAddress(vAddr, ref baseAddress, ref offset, ref backing) == 0)
+                {
+                    var cache = backing == RAM.MainRAM ? backend.cpu.CPU_RAM_Cache : backend.cpu.CPU_ROM0_Cache;
+                    ref var entry = ref cache[offset >> 2];
+                    entry.breakPointOpType = entry.breakPointFlags = entry.breakPointResume = 0;
+                }
+                return ReapplyBreakpoints();
+            }
         }
 
         public static bool ClearAllBreakPoints(int cpuIndex)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            if (cpuIndex != 0 || Program.instance?.DebuggerWindow.Paused != true)
                 return false;
-
             lock (BreakPointLock)
-                BreakPoints[cpuIndex].Clear();
-
+            {
+                foreach (uint address in BreakPoints[0].Keys.ToArray())
+                    if (!ClearBreakPoint(0, address))
+                        return false;
+            }
             return true;
         }
-
     }
 }

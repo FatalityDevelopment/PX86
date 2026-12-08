@@ -528,7 +528,7 @@ internal static class Program
         if (platform.Length > 0 && discord != null && ui != null)
         {
             var game = ui.GetGamePresence(file, (byte)GameConsole.ActiveType);
-            string key = game.DatabaseId > 0
+            string key = game.ArtworkKey.Length > 0 ? game.ArtworkKey : game.DatabaseId > 0
                 ? "id:" + game.DatabaseId.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 : game.Title;
             discord.UpdateGamePresence(platform, key, game.Title, "Playing " + platform, hasArtwork: game.HasArtwork);
@@ -569,6 +569,8 @@ internal static class Program
             RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.GameCube)
             RegisterConsoleProject("PX86.GCEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.PS1)
+            RegisterConsoleProject("PX86.PS1Emulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.PS2)
             RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
     }

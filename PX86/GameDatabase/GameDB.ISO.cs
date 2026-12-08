@@ -22,10 +22,11 @@ namespace PX86.GameDatabase
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
             // GameCube GCM discs have a native disc header rather than ISO-9660.
-            GameInfo? gameCube = IdentifyGameCube(path);
+            bool cue = Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase);
+            GameInfo? gameCube = cue ? null : IdentifyGameCube(path);
             if (gameCube != null) return gameCube;
 
-            GameInfo? xbox = ResolveXboxISO(path);
+            GameInfo? xbox = cue ? null : ResolveXboxISO(path);
             if (xbox != null) return xbox;
 
             string console = string.Empty;

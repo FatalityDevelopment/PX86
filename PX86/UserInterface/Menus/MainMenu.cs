@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
@@ -80,17 +80,27 @@ namespace PX86.Menus
         // Entries own their artwork bytes and are never reloaded on navigation.
         private GameLibrary[] allGameLibraries = [];
 
-        public (string Title, long DatabaseId, bool HasArtwork) GetGamePresence(string filePath, byte consoleType)
+        public (string Title, long DatabaseId, bool HasArtwork, string ArtworkKey) GetGamePresence(string filePath, byte consoleType, bool resolveArtworkKey = false)
         {
             for (int i = 0; i < allGameLibraries.Length && i < consoles.Length; i++)
             {
                 if (consoles[i].ConsoleType != consoleType) continue;
                 foreach (GameEntry game in allGameLibraries[i].Games)
                     if (string.Equals(game.FilePath, filePath, StringComparison.OrdinalIgnoreCase))
-                        return (game.Name, game.DatabaseId, (game.Artwork?.Length ?? 0) > 0 || game.ArtworkLength > 0);
+                    {
+                        // Hash the original encoded cover already resident in the library.
+                        // The server stores the identical SHA-256; no GDB format change.
+                        bool hasArtwork = (game.Artwork?.Length ?? 0) > 0 || game.ArtworkLength > 0;
+                        // GB can intentionally use a GBC cover via the existing
+                        // compatibility resolver; retain that legacy route.
+                        string artworkKey = resolveArtworkKey && consoleType != (byte)Consoles.GameBoy && game.Artwork is { Length: > 0 }
+                            ? "art:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(game.Artwork))
+                            : string.Empty;
+                        return (game.Name, game.DatabaseId, hasArtwork, artworkKey);
+                    }
                 break;
             }
-            return (Path.GetFileNameWithoutExtension(filePath), 0, false);
+            return (Path.GetFileNameWithoutExtension(filePath), 0, false, string.Empty);
         }
 
 

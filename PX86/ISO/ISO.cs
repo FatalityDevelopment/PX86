@@ -14,6 +14,7 @@ namespace PX86
         private readonly string? directory;
         private readonly int physicalSectorBytes;
         private readonly int userDataOffset;
+        private readonly long fileBase;
         private readonly Record root;
         private readonly long mediaLength;
         private bool disposed;
@@ -43,12 +44,26 @@ namespace PX86
                 return;
             }
 
-            stream = new FileStream(PathName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            CueSheet.Track? cueTrack = null;
+            if (System.IO.Path.GetExtension(PathName).Equals(".cue", StringComparison.OrdinalIgnoreCase))
+            {
+                var cue = CueSheet.Open(PathName);
+                cueTrack = cue.Tracks[0];
+                if (cueTrack.Audio) throw new InvalidDataException("CUE has no initial data track.");
+                fileBase = (long)cueTrack.Index1 * 2352;
+            }
+            stream = new FileStream(cueTrack?.Path ?? PathName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             try
             {
                 // ISO-9660 data may be stored as plain 2048-byte sectors or
                 // MODE1/MODE2 CD sectors, optionally with 96-byte subchannels.
-                if (Probe(stream, 2048, 0))
+                if (cueTrack != null)
+                {
+                    physicalSectorBytes = 2352;
+                    userDataOffset = cueTrack.Mode == "MODE2/2352" ? 24 : 16;
+                    if (!Probe(stream, physicalSectorBytes, userDataOffset, fileBase)) throw new InvalidDataException("No ISO-9660 descriptor in CUE data track.");
+                }
+                else if (Probe(stream, 2048, 0))
                 {
                     physicalSectorBytes = 2048;
                     userDataOffset = 0;
@@ -82,7 +97,7 @@ namespace PX86
                     throw new InvalidDataException("No ISO-9660 primary volume descriptor at sector 16.");
                 try
                 {
-                    mediaLength = stream.Length / physicalSectorBytes * SectorBytes;
+                    mediaLength = cueTrack != null ? (long)(cueTrack.FileEnd - cueTrack.Start) * SectorBytes : stream.Length / physicalSectorBytes * SectorBytes;
                 }
                 catch (Exception ex)when (ex is IOException or NotSupportedException)
                 {

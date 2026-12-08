@@ -1,0 +1,629 @@
+using System.Runtime.InteropServices;
+using PX86.PS1Emulator.GPU.Vulkan;
+using Vortice.Vulkan;
+
+namespace PX86.PS1Emulator.GPU
+{
+    public sealed unsafe partial class PS1Vulkan
+    {
+        private const ulong VramBytes = 1024 * 512 * sizeof(uint);
+        private VkBuffer vram, transfer, readback, drawBuffer, scaledVram, scaledTransfer;
+        private VkDeviceMemory scaledMemory, scaledTransferMemory;
+        private int scaleNumerator = 1, scaleDenominator = 1;
+        private int activeDisplayHeight = 240;
+        private string activeRenderSize = string.Empty;
+        private bool Enhanced => scaleNumerator != scaleDenominator;
+        private int GridEnd(int value) => (int)(((long)value * scaleNumerator + scaleDenominator - 1) / scaleDenominator);
+        private ulong ScaledBytes => (ulong)GridEnd(1024) * (ulong)GridEnd(512) * sizeof(uint);
+
+        private static (int Numerator, int Denominator) RenderRatio(string setting, int height)
+        {
+            int lines = PX86.Menus.ConsoleSettings.Playstation1.RenderLinesOf(setting);
+            if (lines != 0) return (lines, height);
+            float factor = PX86.Menus.ConsoleSettings.Playstation1.RenderScaleOf(setting);
+            if (factor == (int)factor) return ((int)factor, 1);
+            return ((int)Math.Round(factor * 65536.0), 65536);
+        }
+        private VkDeviceMemory vramMemory, transferMemory, readMemory, drawMemory;
+        private void* readMapped;
+        private VkImage scanout, previousScanout;
+        private VkDeviceMemory scanoutMemory, previousScanoutMemory;
+        private VkImageView scanoutView, previousScanoutView;
+        private VkBuffer frameDifference, frameResult;
+        private VkDeviceMemory frameDifferenceMemory, frameResultMemory;
+        private uint* frameResultMapped;
+        private readonly ulong[] frameResultSubmission = new ulong[VkGpuDevice.FramesInFlight];
+        private readonly bool[] frameResultAccepted = new bool[VkGpuDevice.FramesInFlight];
+        private long changedPresentedFrames;
+        private bool hasPresentedScanout;
+        private int presentedWidth, presentedHeight;
+        private VkImageLayout scanoutLayout = VkImageLayout.Undefined;
+        private VkDescriptorSetLayout setLayout;
+        private VkDescriptorPool pool;
+        private VkDescriptorSet set, alternateSet;
+        private VkPipelineLayout pipelineLayout;
+        private VkPipeline pipeline;
+        private ulong boundRecording;
+        private const int MaxBatchDraws = 512;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RasterPush { public Draw Command; public int Numerator, Denominator; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+
+        private int InitializeGPU()
+        {
+            VkDeviceApi api = device.Api;
+            VkBufferUsageFlags storage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferSrc | VkBufferUsageFlags.TransferDst;
+            vram = device.CreateBuffer(VramBytes, storage, VkMemoryPropertyFlags.DeviceLocal, out vramMemory, out _);
+            transfer = device.CreateBuffer(VramBytes, storage, VkMemoryPropertyFlags.DeviceLocal, out transferMemory, out _);
+            readback = device.CreateBuffer(VramBytes / 2, storage, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, out readMemory, out readMapped);
+            drawBuffer = device.CreateBuffer((ulong)(MaxBatchDraws * sizeof(Draw)), storage,
+                VkMemoryPropertyFlags.DeviceLocal, out drawMemory, out _);
+            frameDifference = device.CreateBuffer(sizeof(uint), storage, VkMemoryPropertyFlags.DeviceLocal,
+                out frameDifferenceMemory, out _);
+            frameResult = device.CreateBuffer((ulong)(VkGpuDevice.FramesInFlight * sizeof(uint)), VkBufferUsageFlags.TransferDst,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, out frameResultMemory, out void* resultMapped);
+            frameResultMapped = (uint*)resultMapped;
+            activeRenderSize = requestedRenderSize;
+            (scaleNumerator, scaleDenominator) = RenderRatio(activeRenderSize, activeDisplayHeight);
+            int resourceResult = CreateScaledResources();
+            if (resourceResult < 0) return resourceResult;
+
+            var bindings = stackalloc VkDescriptorSetLayoutBinding[9];
+            for (uint i = 0; i < 9; i++)
+            {
+                bindings[i] = new VkDescriptorSetLayoutBinding
+                {
+                    binding = i,
+                    descriptorType = i is 3 or 7 ? VkDescriptorType.StorageImage : VkDescriptorType.StorageBuffer,
+                    descriptorCount = 1,
+                    stageFlags = VkShaderStageFlags.Compute
+                };
+            }
+            var layoutInfo = new VkDescriptorSetLayoutCreateInfo { bindingCount = 9, pBindings = bindings };
+            VkGpuDevice.CheckResult(api.vkCreateDescriptorSetLayout(in layoutInfo, out setLayout), "vkCreateDescriptorSetLayout (PS1)");
+
+            VkDescriptorSetLayout layout = setLayout;
+            var push = new VkPushConstantRange { offset = 0, size = (uint)sizeof(RasterPush), stageFlags = VkShaderStageFlags.Compute };
+            var pipelineInfo = new VkPipelineLayoutCreateInfo
+            {
+                setLayoutCount = 1,
+                pSetLayouts = &layout,
+                pushConstantRangeCount = 1,
+                pPushConstantRanges = &push
+            };
+            VkGpuDevice.CheckResult(api.vkCreatePipelineLayout(in pipelineInfo, out pipelineLayout), "vkCreatePipelineLayout (PS1)");
+
+            var sizes = stackalloc VkDescriptorPoolSize[2];
+            sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = 14 };
+            sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = 4 };
+            var poolInfo = new VkDescriptorPoolCreateInfo { maxSets = 2, poolSizeCount = 2, pPoolSizes = sizes };
+            VkGpuDevice.CheckResult(api.vkCreateDescriptorPool(in poolInfo, out pool), "vkCreateDescriptorPool (PS1)");
+            var allocation = new VkDescriptorSetAllocateInfo { descriptorPool = pool, descriptorSetCount = 1, pSetLayouts = &layout };
+            VkGpuDevice.CheckResult(api.vkAllocateDescriptorSets(in allocation, out set), "vkAllocateDescriptorSets (PS1)");
+
+            VkGpuDevice.CheckResult(api.vkAllocateDescriptorSets(in allocation, out alternateSet), "vkAllocateDescriptorSets (PS1 alternate scanout)");
+            UpdateDescriptors();
+
+            byte[] spirv = ShadercNative.CompileCompute(VkShaders.Raster, "ps1_native_raster");
+            fixed (byte* code = spirv)
+            fixed (byte* entry = "main\0"u8)
+            {
+                var module = new VkShaderModuleCreateInfo { codeSize = (nuint)spirv.Length, pCode = (uint*)code };
+                VkGpuDevice.CheckResult(api.vkCreateShaderModule(in module, out VkShaderModule shader), "vkCreateShaderModule (PS1)");
+                var create = new VkComputePipelineCreateInfo
+                {
+                    layout = pipelineLayout,
+                    stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = shader, pName = entry }
+                };
+                VkResult result = api.vkCreateComputePipeline(VkPipelineCache.Null, create, out pipeline);
+                api.vkDestroyShaderModule(shader);
+                VkGpuDevice.CheckResult(result, "vkCreateComputePipeline (PS1)");
+            }
+
+            device.BeginRecording();
+            api.vkCmdFillBuffer(device.CurrentCommandBuffer, vram, 0, VramBytes, 0);
+            if (Enhanced) api.vkCmdFillBuffer(device.CurrentCommandBuffer, scaledVram, 0, ScaledBytes, 0);
+            device.ImageBarrier(scanout, VkImageLayout.Undefined, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite);
+            device.ImageBarrier(previousScanout, VkImageLayout.Undefined, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
+            scanoutLayout = VkImageLayout.General;
+            device.GlobalMemoryBarrier();
+            device.SubmitRecordedWork();
+            return 0;
+        }
+
+        private int CreateScaledResources()
+        {
+            VkBufferUsageFlags storage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferSrc | VkBufferUsageFlags.TransferDst;
+            ulong bytes = Enhanced ? ScaledBytes : 4;
+            var limits = device.InstanceApi.vkGetPhysicalDeviceProperties(device.PhysicalDevice).limits;
+            if (bytes > limits.maxStorageBufferRange || GridEnd(1024) > limits.maxImageDimension2D || GridEnd(512) > limits.maxImageDimension2D)
+            {
+                ErrorContext = $"PS1 render size {activeRenderSize} requires a {GridEnd(1024)}x{GridEnd(512)} VRAM grid ({bytes} bytes per buffer), beyond this Vulkan device's limits.";
+                return PX86.PS1Emulator.CPU.CPU.CriticalError;
+            }
+            scaledVram = device.CreateBuffer(bytes, storage, VkMemoryPropertyFlags.DeviceLocal, out scaledMemory, out _);
+            scaledTransfer = device.CreateBuffer(bytes, storage, VkMemoryPropertyFlags.DeviceLocal, out scaledTransferMemory, out _);
+            scanout = device.CreateImage2D(VkFormat.R8G8B8A8Unorm, GridEnd(1024), GridEnd(512),
+                VkImageUsageFlags.Storage | VkImageUsageFlags.TransferSrc, out scanoutMemory);
+            scanoutView = device.CreateImageView(scanout, VkFormat.R8G8B8A8Unorm, VkImageAspectFlags.Color);
+            previousScanout = device.CreateImage2D(VkFormat.R8G8B8A8Unorm, GridEnd(1024), GridEnd(512),
+                VkImageUsageFlags.Storage | VkImageUsageFlags.TransferSrc, out previousScanoutMemory);
+            previousScanoutView = device.CreateImageView(previousScanout, VkFormat.R8G8B8A8Unorm, VkImageAspectFlags.Color);
+            hasPresentedScanout = false;
+            return 0;
+        }
+
+        private void UpdateDescriptors()
+        {
+            VkDeviceApi api = device.Api;
+            var buffers = stackalloc VkDescriptorBufferInfo[7];
+            buffers[0] = new VkDescriptorBufferInfo { buffer = vram, range = VramBytes };
+            buffers[1] = new VkDescriptorBufferInfo { buffer = transfer, range = VramBytes };
+            buffers[2] = new VkDescriptorBufferInfo { buffer = readback, range = VramBytes / 2 };
+            buffers[3] = new VkDescriptorBufferInfo { buffer = drawBuffer, range = (ulong)(MaxBatchDraws * sizeof(Draw)) };
+            buffers[4] = new VkDescriptorBufferInfo { buffer = scaledVram, range = Enhanced ? ScaledBytes : 4 };
+            buffers[5] = new VkDescriptorBufferInfo { buffer = scaledTransfer, range = Enhanced ? ScaledBytes : 4 };
+            buffers[6] = new VkDescriptorBufferInfo { buffer = frameDifference, range = sizeof(uint) };
+            var images = stackalloc VkDescriptorImageInfo[2];
+            images[0] = new VkDescriptorImageInfo { imageView = scanoutView, imageLayout = VkImageLayout.General };
+            images[1] = new VkDescriptorImageInfo { imageView = previousScanoutView, imageLayout = VkImageLayout.General };
+            var writes = stackalloc VkWriteDescriptorSet[9];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (uint i = 0; i < 9; i++)
+                {
+                    bool imageBinding = i is 3 or 7;
+                    writes[i] = new VkWriteDescriptorSet
+                    {
+                        dstSet = pass == 0 ? set : alternateSet,
+                        dstBinding = i,
+                        descriptorCount = 1,
+                        descriptorType = imageBinding ? VkDescriptorType.StorageImage : VkDescriptorType.StorageBuffer,
+                        pBufferInfo = imageBinding ? null : buffers + (i > 7 ? i - 2 : i > 3 ? i - 1 : i),
+                        pImageInfo = imageBinding ? images + (i == 3 ? pass : 1 - pass) : null
+                    };
+                }
+                api.vkUpdateDescriptorSets(9, writes, 0, null);
+            }
+
+        }
+
+        private void BindRaster()
+        {
+            if (boundRecording == device.RecordingSerial) return;
+            boundRecording = device.RecordingSerial;
+            VkDescriptorSet descriptors = set;
+            device.Api.vkCmdBindPipeline(device.CurrentCommandBuffer, VkPipelineBindPoint.Compute, pipeline);
+            device.Api.vkCmdBindDescriptorSets(device.CurrentCommandBuffer, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &descriptors, 0, null);
+        }
+
+        private void DispatchRaster(Draw draw)
+        {
+            // Native guest rasterization remains identical; the enhanced surface is a
+            // second GPU raster pass, never the source for guest readback or DMA.
+            VkDeviceApi api = device.Api;
+            VkCommandBuffer cmd = device.CurrentCommandBuffer;
+            var push = new RasterPush { Command = draw, Numerator = scaleNumerator, Denominator = scaleDenominator };
+            bool segment = draw.Kind == 8 && (draw.Flags & 512u) != 0;
+            int nativeRows = segment ? (int)draw.Count : draw.Height;
+            if ((draw.Kind != 8 || !Enhanced) && draw.Kind != 11)
+            {
+                api.vkCmdPushConstants(cmd, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(RasterPush), &push);
+                api.vkCmdDispatch(cmd, (uint)(draw.Width + 7) / 8, (uint)(nativeRows + 7) / 8, 1);
+            }
+            if (!Enhanced || draw.Kind == 7) return;
+            device.GlobalMemoryBarrier();
+            int width = draw.Width, height = draw.Height;
+            if (draw.Kind is 0 or 1 or 9)
+            {
+                width = GridEnd(draw.Left + draw.Width) - GridEnd(draw.Left);
+                height = GridEnd(draw.Top + draw.Height) - GridEnd(draw.Top);
+            }
+            else if (draw.Kind == 8)
+            {
+                width = GridEnd(draw.Width);
+                height = segment ? GridEnd(draw.Top + nativeRows) - GridEnd(draw.Top) : GridEnd(draw.Height);
+            }
+            push.Command.Kind |= 0x80000000u;
+            api.vkCmdPushConstants(cmd, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(RasterPush), &push);
+            api.vkCmdDispatch(cmd, (uint)(width + 7) / 8, (uint)(height + 7) / 8, 1);
+        }
+
+        private void SeedScaledVRAM()
+        {
+            if (!Enhanced) return;
+            BindRaster();
+            DispatchRaster(new Draw { Kind = 11, Width = 1024, Height = 512 });
+            device.GlobalMemoryBarrier();
+        }
+
+        private void ReleaseScaledResources()
+        {
+            VkDeviceApi api = device.Api;
+            if (previousScanoutView != VkImageView.Null) api.vkDestroyImageView(previousScanoutView);
+            if (previousScanout != VkImage.Null) api.vkDestroyImage(previousScanout);
+            if (previousScanoutMemory != VkDeviceMemory.Null) api.vkFreeMemory(previousScanoutMemory);
+            previousScanoutView = default; previousScanout = default; previousScanoutMemory = default;
+            hasPresentedScanout = false;
+            if (scanoutView != VkImageView.Null) api.vkDestroyImageView(scanoutView);
+            if (scanout != VkImage.Null) api.vkDestroyImage(scanout);
+            if (scanoutMemory != VkDeviceMemory.Null) api.vkFreeMemory(scanoutMemory);
+            if (scaledVram != VkBuffer.Null) api.vkDestroyBuffer(scaledVram);
+            if (scaledTransfer != VkBuffer.Null) api.vkDestroyBuffer(scaledTransfer);
+            if (scaledMemory != VkDeviceMemory.Null) api.vkFreeMemory(scaledMemory);
+            if (scaledTransferMemory != VkDeviceMemory.Null) api.vkFreeMemory(scaledTransferMemory);
+            scanoutView = default; scanout = default; scanoutMemory = default;
+            scaledVram = scaledTransfer = default; scaledMemory = scaledTransferMemory = default;
+        }
+
+        private int ChangeRenderScale(int height = 0)
+        {
+            string setting = requestedRenderSize;
+            if (setting == activeRenderSize && (height <= 0 || height == activeDisplayHeight)) return 0;
+            if (height > 0) activeDisplayHeight = height;
+            (int numerator, int denominator) = RenderRatio(setting, activeDisplayHeight);
+            activeRenderSize = setting;
+            if ((long)numerator * scaleDenominator == (long)scaleNumerator * denominator) return 0;
+            device.SubmitRecordedWork();
+            device.WaitForSubmittedWork();
+            ReleaseScaledResources();
+            scaleNumerator = numerator;
+            scaleDenominator = denominator;
+            int resourceResult = CreateScaledResources();
+            if (resourceResult < 0) return resourceResult;
+            UpdateDescriptors();
+            device.BeginRecording();
+            device.ImageBarrier(scanout, VkImageLayout.Undefined, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite);
+            device.ImageBarrier(previousScanout, VkImageLayout.Undefined, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
+            scanoutLayout = VkImageLayout.General;
+            SeedScaledVRAM();
+            device.SubmitRecordedWork();
+            return 0;
+        }
+
+        // Batch only commands which cannot read other destination pixels. A
+        // workgroup owns an 8x8 tile, and each invocation applies the overlapping
+        // primitives in original GP0 order. Texture feedback and transfers split batches.
+        private void RecordDrawBatch(Job[] jobs, int first, int count)
+        {
+            Draw* commands = stackalloc Draw[MaxBatchDraws];
+            int left = 1024, top = 512, right = 0, bottom = 0;
+
+            for (int i = 0; i < count; i++)
+            {
+                Draw draw = jobs[first + i].Command;
+                commands[i] = draw;
+                left = Math.Min(left, draw.Left);
+                top = Math.Min(top, draw.Top);
+                right = Math.Max(right, draw.Left + draw.Width);
+                bottom = Math.Max(bottom, draw.Top + draw.Height);
+                jobs[first + i] = default;
+            }
+
+            left &= ~7;
+            top &= ~7;
+            Draw batch = new Draw
+            {
+                Kind = 9,
+                Left = left,
+                Top = top,
+                Width = right - left,
+                Height = bottom - top,
+                Count = (uint)count
+            };
+
+            device.BeginRecording();
+            VkDeviceApi api = device.Api;
+            VkCommandBuffer cmd = device.CurrentCommandBuffer;
+            device.GlobalMemoryBarrier();
+            api.vkCmdUpdateBuffer(cmd, drawBuffer, 0, (ulong)(count * sizeof(Draw)), commands);
+            device.GlobalMemoryBarrier();
+
+            if (boundRecording != device.RecordingSerial)
+            {
+                boundRecording = device.RecordingSerial;
+                VkDescriptorSet descriptors = set;
+                api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, pipeline);
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &descriptors, 0, null);
+            }
+
+            DispatchRaster(batch);
+            Interlocked.Add(ref draws, count);
+            Interlocked.Add(ref mergedDraws, count - 1);
+            Interlocked.Increment(ref dispatches);
+        }
+
+        private void Record(ref Job job)
+        {
+            Draw draw = job.Command;
+            device.BeginRecording();
+            if (draw.Kind == 12)
+            {
+                Present(GridEnd(draw.Width), GridEnd(draw.Height));
+                return;
+            }
+            VkDeviceApi api = device.Api;
+            VkCommandBuffer cmd = device.CurrentCommandBuffer;
+
+            // Preserve GP0 ordering, including destination reads and texture feedback.
+            device.GlobalMemoryBarrier();
+            if ((draw.Flags & 16) != 0)
+            {
+                // Keep the native VRAM address space in the snapshot, but copy only
+                // the rows this primitive can sample (and its palette, if separate).
+                VkBufferCopy* copies = stackalloc VkBufferCopy[2];
+                ulong offset = (ulong)job.TextureRead.Top * 1024 * sizeof(uint);
+                copies[0] = new VkBufferCopy
+                {
+                    srcOffset = offset,
+                    dstOffset = offset,
+                    size = (ulong)job.TextureRead.Height * 1024 * sizeof(uint)
+                };
+                uint count = 1;
+                if (job.PaletteRead.Width != 0 &&
+                    (job.PaletteRead.Top < job.TextureRead.Top || job.PaletteRead.Top >= job.TextureRead.Bottom))
+                {
+                    offset = (ulong)job.PaletteRead.Top * 1024 * sizeof(uint);
+                    copies[1] = new VkBufferCopy
+                    {
+                        srcOffset = offset,
+                        dstOffset = offset,
+                        size = 1024 * sizeof(uint)
+                    };
+                    count = 2;
+                }
+                api.vkCmdCopyBuffer(cmd, vram, transfer, count, copies);
+                if (Enhanced)
+                {
+                    ulong rowBytes = (ulong)GridEnd(1024) * sizeof(uint);
+                    for (uint i = 0; i < count; i++)
+                    {
+                        int firstRow = (int)(copies[i].srcOffset / (1024 * sizeof(uint)));
+                        int rows = (int)(copies[i].size / (1024 * sizeof(uint)));
+                        copies[i].srcOffset = copies[i].dstOffset = (ulong)GridEnd(firstRow) * rowBytes;
+                        copies[i].size = (ulong)(GridEnd(firstRow + rows) - GridEnd(firstRow)) * rowBytes;
+                    }
+                    api.vkCmdCopyBuffer(cmd, scaledVram, scaledTransfer, count, copies);
+                }
+                device.GlobalMemoryBarrier();
+            }
+
+            if (job.Data != null)
+            {
+                fixed (uint* data = job.Data)
+                {
+                    int words = job.Data.Length;
+                    for (int i = 0; i < words; i += 16384)
+                    {
+                        int count = Math.Min(16384, words - i);
+                        api.vkCmdUpdateBuffer(cmd, transfer, (ulong)i * 4, (ulong)count * 4, data + i);
+                    }
+                }
+                device.GlobalMemoryBarrier();
+            }
+
+            if (draw.Kind == 8 && scanoutLayout != VkImageLayout.General)
+            {
+                device.ImageBarrier(scanout, scanoutLayout, VkImageLayout.General,
+                    VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead,
+                    VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite);
+                scanoutLayout = VkImageLayout.General;
+            }
+
+            if (boundRecording != device.RecordingSerial)
+            {
+                boundRecording = device.RecordingSerial;
+                VkDescriptorSet descriptors = set;
+                api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, pipeline);
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &descriptors, 0, null);
+            }
+            DispatchRaster(draw);
+
+            Interlocked.Increment(ref dispatches);
+            switch (draw.Kind)
+            {
+                case 0:
+                case 1:
+                case 2:
+                    Interlocked.Increment(ref draws);
+                    break;
+
+                case 3:
+                case 4:
+                case 5:
+                case 6:
+                    Interlocked.Increment(ref transfers);
+                    break;
+
+                case 7:
+                    Interlocked.Increment(ref readbacks);
+                    // Make the GPU-produced transfer words visible to the explicit GPUREAD.
+                    var barrier = new VkMemoryBarrier2
+                    {
+                        srcStageMask = VkPipelineStageFlags2.ComputeShader,
+                        srcAccessMask = VkAccessFlags2.ShaderStorageWrite,
+                        dstStageMask = VkPipelineStageFlags2.Host,
+                        dstAccessMask = VkAccessFlags2.HostRead
+                    };
+                    var dep = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+                    api.vkCmdPipelineBarrier2(cmd, &dep);
+                    break;
+
+                case 8:
+                    if ((draw.Flags & 512u) == 0)
+                        Present(GridEnd(draw.Width), GridEnd(draw.Height));
+                    break;
+            }
+        }
+
+        // Only inspect a four-byte GPU result after its existing timeline signal.
+        // Neither scanout image is mapped, and no new fence wait is introduced.
+        private void CollectPresentedFrames()
+        {
+            bool pendingResult = false;
+            for (int i = 0; i < frameResultSubmission.Length; i++)
+                pendingResult |= frameResultSubmission[i] != 0;
+            if (!pendingResult) return;
+            ulong completed = device.CompletedSubmissionCount();
+            for (int i = 0; i < frameResultSubmission.Length; i++)
+            {
+                ulong submission = frameResultSubmission[i];
+                if (submission == 0 || submission > completed) continue;
+                if (frameResultAccepted[i] && frameResultMapped[i] != 0)
+                    Interlocked.Increment(ref changedPresentedFrames);
+                frameResultSubmission[i] = 0;
+            }
+        }
+
+        private void Present(int nativeWidth, int nativeHeight)
+        {
+            if (!GetClientRect(host.WindowHandle, out Rect rect))
+                return;
+            int width = rect.Right - rect.Left;
+            int height = rect.Bottom - rect.Top;
+            if (!device.AcquireSwapchainImage(width, height))
+                return;
+
+            VkDeviceApi api = device.Api;
+            VkCommandBuffer cmd = device.CurrentCommandBuffer;
+            CollectPresentedFrames();
+            int resultSlot = device.CurrentFrameSlot;
+            // BeginRecording has already retired any previous use of this slot.
+            bool compare = hasPresentedScanout && presentedWidth == nativeWidth && presentedHeight == nativeHeight;
+            device.GlobalMemoryBarrier();
+            api.vkCmdFillBuffer(cmd, frameDifference, 0, sizeof(uint), compare ? 0u : 1u);
+            if (compare)
+            {
+                device.GlobalMemoryBarrier();
+                BindRaster();
+                var push = new RasterPush { Command = new Draw { Kind = 13, Width = nativeWidth, Height = nativeHeight },
+                    Numerator = scaleNumerator, Denominator = scaleDenominator };
+                api.vkCmdPushConstants(cmd, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(RasterPush), &push);
+                api.vkCmdDispatch(cmd, (uint)(nativeWidth + 31) / 32, (uint)(nativeHeight + 31) / 32, 1);
+                Interlocked.Increment(ref dispatches);
+            }
+            device.GlobalMemoryBarrier();
+            var resultCopy = new VkBufferCopy { dstOffset = (ulong)resultSlot * sizeof(uint), size = sizeof(uint) };
+            api.vkCmdCopyBuffer(cmd, frameDifference, frameResult, 1, &resultCopy);
+            var resultBarrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.AllTransfer,
+                srcAccessMask = VkAccessFlags2.TransferWrite,
+                dstStageMask = VkPipelineStageFlags2.Host,
+                dstAccessMask = VkAccessFlags2.HostRead
+            };
+            var resultDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &resultBarrier };
+            api.vkCmdPipelineBarrier2(cmd, &resultDependency);
+            VkImage target = device.CurrentSwapchainImage;
+            device.ImageBarrier(scanout, VkImageLayout.General, VkImageLayout.TransferSrcOptimal,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead);
+            scanoutLayout = VkImageLayout.TransferSrcOptimal;
+            device.ImageBarrier(target, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
+
+            width = device.SwapchainWidth;
+            height = device.SwapchainHeight;
+            int w = width;
+            int h = height;
+            if ((long)w * 3 > (long)h * 4)
+                w = h * 4 / 3;
+            else
+                h = w * 3 / 4;
+            int x = (width - w) / 2;
+            int y = (height - h) / 2;
+            var color = new VkClearColorValue();
+            var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
+            api.vkCmdClearColorImage(cmd, target, VkImageLayout.TransferDstOptimal, &color, 1, &range);
+            device.GlobalMemoryBarrier();
+
+            var region = new BlitRegion
+            {
+                Source = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                SourceStart = new VkOffset3D(0, 0, 0),
+                SourceEnd = new VkOffset3D(nativeWidth, nativeHeight, 1),
+                Destination = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                DestinationStart = new VkOffset3D(x, y, 0),
+                DestinationEnd = new VkOffset3D(x + w, y + h, 1)
+            };
+            api.vkCmdBlitImage(cmd, scanout, VkImageLayout.TransferSrcOptimal,
+                target, VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, VkFilter.Nearest);
+            device.ImageBarrier(scanout, VkImageLayout.TransferSrcOptimal, VkImageLayout.General,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead,
+                VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite);
+            scanoutLayout = VkImageLayout.General;
+            device.ImageBarrier(target, VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None);
+            ulong before = device.PresentedFrameCount;
+            device.EndFrameAndPresent();
+            bool accepted = device.PresentedFrameCount != before;
+            frameResultSubmission[resultSlot] = device.SubmittedFrameCount;
+            frameResultAccepted[resultSlot] = accepted;
+            if (accepted)
+            {
+                // The completed image becomes the next comparison baseline. The
+                // other image receives the next scanout, with no image copy.
+                (scanout, previousScanout) = (previousScanout, scanout);
+                (scanoutMemory, previousScanoutMemory) = (previousScanoutMemory, scanoutMemory);
+                (scanoutView, previousScanoutView) = (previousScanoutView, scanoutView);
+                (set, alternateSet) = (alternateSet, set);
+                boundRecording = 0;
+                hasPresentedScanout = true;
+                presentedWidth = nativeWidth;
+                presentedHeight = nativeHeight;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BlitRegion
+        {
+            public VkImageSubresourceLayers Source;
+            public VkOffset3D SourceStart, SourceEnd;
+            public VkImageSubresourceLayers Destination;
+            public VkOffset3D DestinationStart, DestinationEnd;
+        }
+
+        private void ReleaseGPU()
+        {
+            if (device.Device == VkDevice.Null)
+                return;
+            device.WaitIdle();
+            VkDeviceApi api = device.Api;
+            if (pipeline != VkPipeline.Null) api.vkDestroyPipeline(pipeline);
+            if (pipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(pipelineLayout);
+            if (pool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(pool);
+            if (setLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(setLayout);
+            ReleaseScaledResources();
+            if (frameResultMapped != null) api.vkUnmapMemory(frameResultMemory);
+            if (frameResult != VkBuffer.Null) api.vkDestroyBuffer(frameResult);
+            if (frameDifference != VkBuffer.Null) api.vkDestroyBuffer(frameDifference);
+            if (frameResultMemory != VkDeviceMemory.Null) api.vkFreeMemory(frameResultMemory);
+            if (frameDifferenceMemory != VkDeviceMemory.Null) api.vkFreeMemory(frameDifferenceMemory);
+            if (readMapped != null) api.vkUnmapMemory(readMemory);
+            if (readback != VkBuffer.Null) api.vkDestroyBuffer(readback);
+            if (transfer != VkBuffer.Null) api.vkDestroyBuffer(transfer);
+            if (drawBuffer != VkBuffer.Null) api.vkDestroyBuffer(drawBuffer);
+            if (vram != VkBuffer.Null) api.vkDestroyBuffer(vram);
+            if (readMemory != VkDeviceMemory.Null) api.vkFreeMemory(readMemory);
+            if (transferMemory != VkDeviceMemory.Null) api.vkFreeMemory(transferMemory);
+            if (drawMemory != VkDeviceMemory.Null) api.vkFreeMemory(drawMemory);
+            if (vramMemory != VkDeviceMemory.Null) api.vkFreeMemory(vramMemory);
+        }
+    }
+}

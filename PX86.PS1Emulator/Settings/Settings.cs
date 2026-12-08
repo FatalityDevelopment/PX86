@@ -1,0 +1,292 @@
+namespace PX86.Menus.ConsoleSettings
+{
+    public sealed class Playstation1 : ConsoleSettingsPage
+    {
+        public const string Console = "Playstation 1";
+        public const string DefaultSettings = """
+        bios_file =
+        mc0_mode = Folder Mode
+        mc0_path =
+        mc1_mode = Folder Mode
+        mc1_path =
+        key_select = Backspace
+        key_start = Enter
+        key_dpad_up = Up
+        key_dpad_right = Right
+        key_dpad_down = Down
+        key_dpad_left = Left
+        key_l2 = Q
+        key_r2 = O
+        key_l1 = E
+        key_r1 = U
+        key_triangle = I
+        key_circle = L
+        key_cross = K
+        key_square = J
+        key_l3 = F
+        key_r3 = H
+        key_analog = VKDC
+        left_stick_input_level = 100
+        key_left_stick_up = W
+        key_left_stick_down = S
+        key_left_stick_left = A
+        key_left_stick_right = D
+        key_left_stick_partial = Shift
+        left_stick_partial_level = 50
+        right_stick_input_level = 100
+        key_right_stick_up = Num5
+        key_right_stick_down = Num2
+        key_right_stick_left = Num1
+        key_right_stick_right = Num3
+        key_right_stick_partial = Shift
+        right_stick_partial_level = 50
+        controller_layout = Analog ON
+        key_off_select = Backspace
+        key_off_start = Enter
+        key_off_dpad_up = Up
+        key_off_dpad_right = Right
+        key_off_dpad_down = Down
+        key_off_dpad_left = Left
+        key_off_l2 = Q
+        key_off_r2 = O
+        key_off_l1 = E
+        key_off_r1 = U
+        key_off_triangle = I
+        key_off_circle = L
+        key_off_cross = K
+        key_off_square = J
+        key_off_analog = VKDC
+        controller2_enabled = 0
+        p2_key_select =
+        p2_key_start =
+        p2_key_dpad_up =
+        p2_key_dpad_right =
+        p2_key_dpad_down =
+        p2_key_dpad_left =
+        p2_key_l2 =
+        p2_key_r2 =
+        p2_key_l1 =
+        p2_key_r1 =
+        p2_key_triangle =
+        p2_key_circle =
+        p2_key_cross =
+        p2_key_square =
+        p2_key_l3 =
+        p2_key_r3 =
+        p2_key_analog =
+        p2_left_stick_input_level = 100
+        p2_key_left_stick_up =
+        p2_key_left_stick_down =
+        p2_key_left_stick_left =
+        p2_key_left_stick_right =
+        p2_key_left_stick_partial =
+        p2_left_stick_partial_level = 50
+        p2_right_stick_input_level = 100
+        p2_key_right_stick_up =
+        p2_key_right_stick_down =
+        p2_key_right_stick_left =
+        p2_key_right_stick_right =
+        p2_key_right_stick_partial =
+        p2_right_stick_partial_level = 50
+        p2_controller_layout = Analog ON
+        p2_key_off_select =
+        p2_key_off_start =
+        p2_key_off_dpad_up =
+        p2_key_off_dpad_right =
+        p2_key_off_dpad_down =
+        p2_key_off_dpad_left =
+        p2_key_off_l2 =
+        p2_key_off_r2 =
+        p2_key_off_l1 =
+        p2_key_off_r1 =
+        p2_key_off_triangle =
+        p2_key_off_circle =
+        p2_key_off_cross =
+        p2_key_off_square =
+        p2_key_off_analog =
+        render_size = Native (No Scaling)
+        fps_limiter_enabled = 1
+        volume = 100
+        """;
+
+        private bool customizeKeys, customizeKeys2;
+
+        public Playstation1() : base(Console, "Playstation 1 Settings")
+        {
+            const int paneWidth = 456;
+            const int keyWidth = 64;
+            const int centerKey = (paneWidth - keyWidth) / 2;
+            const int dpadCenterKey = centerKey - 108;
+            const int faceCenterKey = centerKey + 108;
+            const int crossSpacing = 38;
+            const int shoulderLeft = (paneWidth - keyWidth * 2 - 256) / 2;
+            const int shoulderRight = shoulderLeft + keyWidth + 256;
+            const int selectLeft = (paneWidth - keyWidth * 2 - 24) / 2;
+            const int selectRight = selectLeft + keyWidth + 24;
+
+            const int stickLeft = (paneWidth - keyWidth * 2 - 56) / 2;
+            const int stickRight = stickLeft + keyWidth + 56;
+
+            Section("System");
+            PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
+
+            Section("Controller");
+            Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
+                captionWhen: () => customizeKeys ? "Close" : "Customize");
+            Choice("controller_layout", "Controller Layout", "Analog ON", ["Analog ON", "Analog OFF"], visible: ShowKeys);
+            PositionedBindings(ShowAnalogKeys, 240,
+                ("L2", "key_l2", shoulderLeft, 5), ("R2", "key_r2", shoulderRight, 5),
+                ("L1", "key_l1", shoulderLeft, 43), ("R1", "key_r1", shoulderRight, 43),
+                ("Select", "key_select", selectLeft, 47), ("Start", "key_start", selectRight, 47),
+                ("Up", "key_dpad_up", dpadCenterKey, 86), ("Triangle", "key_triangle", faceCenterKey, 86),
+                ("Analog", "key_analog", centerKey, 86),
+                ("Left", "key_dpad_left", dpadCenterKey - crossSpacing, 125),
+                ("Right", "key_dpad_right", dpadCenterKey + crossSpacing, 125),
+                ("Square", "key_square", faceCenterKey - crossSpacing, 125),
+                ("Circle", "key_circle", faceCenterKey + crossSpacing, 125),
+                ("Down", "key_dpad_down", dpadCenterKey, 164), ("Cross", "key_cross", faceCenterKey, 164),
+                ("L3", "key_l3", stickLeft, 190), ("R3", "key_r3", stickRight, 190));
+            PositionedBindings(ShowDigitalKeys, 210,
+                ("L2", "key_off_l2", shoulderLeft, 5), ("R2", "key_off_r2", shoulderRight, 5),
+                ("L1", "key_off_l1", shoulderLeft, 43), ("R1", "key_off_r1", shoulderRight, 43),
+                ("Select", "key_off_select", selectLeft, 47), ("Start", "key_off_start", selectRight, 47),
+                ("Up", "key_off_dpad_up", dpadCenterKey, 86), ("Triangle", "key_off_triangle", faceCenterKey, 86),
+                ("Analog", "key_off_analog", centerKey, 86),
+                ("Left", "key_off_dpad_left", dpadCenterKey - crossSpacing, 125),
+                ("Right", "key_off_dpad_right", dpadCenterKey + crossSpacing, 125),
+                ("Square", "key_off_square", faceCenterKey - crossSpacing, 125),
+                ("Circle", "key_off_circle", faceCenterKey + crossSpacing, 125),
+                ("Down", "key_off_dpad_down", dpadCenterKey, 164), ("Cross", "key_off_cross", faceCenterKey, 164));
+
+            DualStickLevels("left_stick_input_level", "right_stick_input_level", ShowAnalogKeys);
+            const int leftStickCenter = paneWidth / 4 - keyWidth / 2;
+            const int rightStickCenter = paneWidth * 3 / 4 - keyWidth / 2;
+            PositionedBindings(ShowAnalogKeys, 128,
+                ("Up", "key_left_stick_up", leftStickCenter, 2), ("Up", "key_right_stick_up", rightStickCenter, 2),
+                ("Left", "key_left_stick_left", leftStickCenter - crossSpacing, 41),
+                ("Right", "key_left_stick_right", leftStickCenter + crossSpacing, 41),
+                ("Left", "key_right_stick_left", rightStickCenter - crossSpacing, 41),
+                ("Right", "key_right_stick_right", rightStickCenter + crossSpacing, 41),
+                ("Down", "key_left_stick_down", leftStickCenter, 80), ("Down", "key_right_stick_down", rightStickCenter, 80));
+            DualStickPartials("key_left_stick_partial", "left_stick_partial_level",
+                "key_right_stick_partial", "right_stick_partial_level", ShowAnalogKeys);
+
+            Section("Controller 2");
+            Toggle("controller2_enabled", "Connected", false);
+            Button("Keybindings", "Customize", () => customizeKeys2 = !customizeKeys2,
+                captionWhen: () => customizeKeys2 ? "Close" : "Customize");
+            Choice("p2_controller_layout", "Controller Layout", "Analog ON", ["Analog ON", "Analog OFF"], visible: ShowKeys2);
+            PositionedBindings(ShowAnalogKeys2, 240,
+                ("L2", "p2_key_l2", shoulderLeft, 5), ("R2", "p2_key_r2", shoulderRight, 5),
+                ("L1", "p2_key_l1", shoulderLeft, 43), ("R1", "p2_key_r1", shoulderRight, 43),
+                ("Select", "p2_key_select", selectLeft, 47), ("Start", "p2_key_start", selectRight, 47),
+                ("Up", "p2_key_dpad_up", dpadCenterKey, 86), ("Triangle", "p2_key_triangle", faceCenterKey, 86),
+                ("Analog", "p2_key_analog", centerKey, 86),
+                ("Left", "p2_key_dpad_left", dpadCenterKey - crossSpacing, 125),
+                ("Right", "p2_key_dpad_right", dpadCenterKey + crossSpacing, 125),
+                ("Square", "p2_key_square", faceCenterKey - crossSpacing, 125),
+                ("Circle", "p2_key_circle", faceCenterKey + crossSpacing, 125),
+                ("Down", "p2_key_dpad_down", dpadCenterKey, 164), ("Cross", "p2_key_cross", faceCenterKey, 164),
+                ("L3", "p2_key_l3", stickLeft, 190), ("R3", "p2_key_r3", stickRight, 190));
+            PositionedBindings(ShowDigitalKeys2, 210,
+                ("L2", "p2_key_off_l2", shoulderLeft, 5), ("R2", "p2_key_off_r2", shoulderRight, 5),
+                ("L1", "p2_key_off_l1", shoulderLeft, 43), ("R1", "p2_key_off_r1", shoulderRight, 43),
+                ("Select", "p2_key_off_select", selectLeft, 47), ("Start", "p2_key_off_start", selectRight, 47),
+                ("Up", "p2_key_off_dpad_up", dpadCenterKey, 86), ("Triangle", "p2_key_off_triangle", faceCenterKey, 86),
+                ("Analog", "p2_key_off_analog", centerKey, 86),
+                ("Left", "p2_key_off_dpad_left", dpadCenterKey - crossSpacing, 125),
+                ("Right", "p2_key_off_dpad_right", dpadCenterKey + crossSpacing, 125),
+                ("Square", "p2_key_off_square", faceCenterKey - crossSpacing, 125),
+                ("Circle", "p2_key_off_circle", faceCenterKey + crossSpacing, 125),
+                ("Down", "p2_key_off_dpad_down", dpadCenterKey, 164), ("Cross", "p2_key_off_cross", faceCenterKey, 164));
+
+            DualStickLevels("p2_left_stick_input_level", "p2_right_stick_input_level", ShowAnalogKeys2);
+            PositionedBindings(ShowAnalogKeys2, 128,
+                ("Up", "p2_key_left_stick_up", leftStickCenter, 2), ("Up", "p2_key_right_stick_up", rightStickCenter, 2),
+                ("Left", "p2_key_left_stick_left", leftStickCenter - crossSpacing, 41),
+                ("Right", "p2_key_left_stick_right", leftStickCenter + crossSpacing, 41),
+                ("Left", "p2_key_right_stick_left", rightStickCenter - crossSpacing, 41),
+                ("Right", "p2_key_right_stick_right", rightStickCenter + crossSpacing, 41),
+                ("Down", "p2_key_left_stick_down", leftStickCenter, 80), ("Down", "p2_key_right_stick_down", rightStickCenter, 80));
+            DualStickPartials("p2_key_left_stick_partial", "p2_left_stick_partial_level",
+                "p2_key_right_stick_partial", "p2_right_stick_partial_level", ShowAnalogKeys2);
+
+            Section("Memory Cards");
+            Choice("mc0_mode", "Slot 1 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
+            PathChoice("mc0_path", "Slot 1", "mc0_mode", defaultFolder: "MemoryCards");
+            Choice("mc1_mode", "Slot 2 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
+            PathChoice("mc1_path", "Slot 2", "mc1_mode", defaultFolder: "MemoryCards");
+
+            Section("Graphics");
+            Toggle("fps_limiter_enabled", "FPS Limiter", true);
+            Dropdown("render_size", "Render Size", "Native (No Scaling)", RenderSizes, RenderSizeGroups);
+            Note("Internal resolution; Standard follows the active display height.");
+
+            Section("Audio");
+            Slider("volume", "Volume", 100);
+        }
+
+        private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
+
+        // Use the same render-size families as the other consoles. The picture's size is the game's (its
+        // display mode), so a choice names a factor or a video height, not pixels:
+        // Dimensional (width and height times N), Standard (the shown picture rendered at a
+        // video height, its own aspect kept) and Pixel Count (N times the pixels).
+        private static string[] RenderSizes()
+        {
+            var sizes = new System.Collections.Generic.List<string> { "Native (No Scaling)", "Dimensional" };
+            for (int scale = 2; scale <= 8; scale++)
+                sizes.Add($"{scale}x (width and height x{scale})");
+            sizes.Add("Standard");
+            (string Name, int Height)[] standards = [("HD", 720), ("FHD", 1080), ("QHD", 1440), ("UHD", 2160)];
+            foreach ((string name, int targetHeight) in standards)
+                sizes.Add($"{name} ({targetHeight}p, aspect kept)");
+            sizes.Add("Pixel Count");
+            for (int count = 2; count <= 8; count++)
+                sizes.Add($"{count}x Pixels ({count}x the pixel count)");
+            return sizes.ToArray();
+        }
+
+        // The fixed internal resolution scale a render_size value names: Dimensional N, Pixel
+        // Count sqrt(N), 1 for native. A Standard size has no fixed scale (RenderLinesOf).
+        public static float RenderScaleOf(string? value)
+        {
+            float factor = 1f;
+            if (!string.IsNullOrEmpty(value) && RenderLinesOf(value) == 0)
+            {
+                if (value.Contains("x Pixels", System.StringComparison.Ordinal) && value[0] >= '2' && value[0] <= '8')
+                    factor = System.MathF.Sqrt(value[0] - '0');
+                else if (value[0] >= '2' && value[0] <= '8') factor = value[0] - '0';
+            }
+            return System.Math.Clamp(factor, 1f, 8f);
+        }
+
+        // The video height a Standard render_size value names (0 for the other families): the
+        // shown picture is rendered at exactly that many lines, its width following at the
+        // picture's own aspect. The scale is the height over the picture's content lines,
+        // so it follows the game's display mode.
+        public static int RenderLinesOf(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return 0;
+            if (value.StartsWith("HD (", System.StringComparison.Ordinal)) return 720;
+            if (value.StartsWith("FHD (", System.StringComparison.Ordinal)) return 1080;
+            if (value.StartsWith("QHD (", System.StringComparison.Ordinal)) return 1440;
+            if (value.StartsWith("UHD (", System.StringComparison.Ordinal)) return 2160;
+            return 0;
+        }
+
+        private bool ShowKeys() => customizeKeys;
+        private bool ShowAnalogKeys() => ShowKeys() && Is("controller_layout", "Analog ON");
+        private bool ShowDigitalKeys() => ShowKeys() && !Is("controller_layout", "Analog ON");
+
+        private bool ShowKeys2() => customizeKeys2;
+        private bool ShowAnalogKeys2() => ShowKeys2() && Is("p2_controller_layout", "Analog ON");
+        private bool ShowDigitalKeys2() => ShowKeys2() && !Is("p2_controller_layout", "Analog ON");
+
+        public override void OnSelected()
+        {
+            customizeKeys = customizeKeys2 = false;
+            LoadSettings(DefaultSettings);
+        }
+    }
+}

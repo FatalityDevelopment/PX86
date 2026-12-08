@@ -1,77 +1,673 @@
+using System.Diagnostics;
 using PX86.PINE;
-using PX86;
-using System.Threading;
+using PX86.PS1Emulator.GPU;
+using PX86.PS1Emulator.Memory;
+using Processor = PX86.PS1Emulator.CPU.CPU;
+using GeometryProcessor = PX86.PS1Emulator.GTE.GTE;
 
 namespace PX86.PS1Emulator
 {
-    public sealed unsafe partial class Program : IConsoleBackend
+    public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
+        private const string ConsoleName = PX86.Menus.ConsoleSettings.Playstation1.Console;
+        private const int CpuSliceCycles = 256;
         public IPINE PINE { get; } = new Debugger.PINE();
-
         public static Program? instance;
-
         private readonly GraphicsSystem gs;
-        public SidePanel SidePanel = null!;
-        SidePanel IConsoleBackend.SidePanel => SidePanel;
+        internal PS1Vulkan renderer = null!;
+        public Processor cpu = null!;
+        public GeometryProcessor gte = null!;
+        public HWController.HWController hw = null!;
+        public SidePanel SidePanel { get; private set; } = null!;
         public string ErrorMessageString = string.Empty;
+        private bool initialized;
+        internal bool running;
+        private bool paused;
+        private bool fastBootEnabled;
+        private int fastBootMode;
+        private volatile bool limitFPS = true;
+        private bool analogIndicator;
+        private string gameFile = string.Empty;
+        private string pendingState = string.Empty;
+
         public Program(GraphicsSystem graphics)
         {
             instance = this;
             gs = graphics;
         }
 
-        public string ReadError()
-        {
-            return ErrorMessageString;
-        }
+        public string ReadError() => ErrorMessageString;
+
         public void Init()
         {
+            if (initialized)
+                return;
+            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName);
+            Directory.CreateDirectory(Path.Combine(directory, "BIOS"));
+            Directory.CreateDirectory(Path.Combine(directory, "MemoryCards"));
+            Directory.CreateDirectory(Path.Combine(directory, "RomData"));
+            renderer = new PS1Vulkan(gs);
+            renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+            if (renderer.Init() < 0)
+            {
+                ErrorMessageString = renderer.ErrorContext;
+                renderer.Dispose();
+                return;
+            }
 
+            gte = new GeometryProcessor();
+            gte.Init();
+            cpu = new Processor(gte);
+            hw = new HWController.HWController(cpu, renderer);
+            cpu.tlb.hw = hw;
+            cpu.Init();
+            hw.Reset();
+            SidePanel = new SidePanel(ConsoleName, "PS1");
+            SetupSidePanel();
+            initialized = true;
         }
 
         private void SetupSidePanel()
         {
+            SidePanel.AddStateButton("Playback", [
+                new SidePanel.ButtonState("Resources/SidePanel/Play.png", "Play / Resume", () => CrossThreadCMD.SendUI("resume")),
+                new SidePanel.ButtonState("Resources/SidePanel/Pause.png", "Pause", () => CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause))
+            ], 0, 0, PX86.SidePanel.Alignment.Top);
+            SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                {
+                    Stop();
+                    CrossThreadCMD.SendUI("stop");
+                }
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
+            });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused)
+                    CrossThreadCMD.SendUI("restart");
+                else
+                    CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
+            SidePanel.AddStateButton("Metrics",
+            [
+                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.SetSaveStateConsole(ConsoleName);
+            SidePanel.AddConsoleButtons(ConsoleName);
+            SidePanel.AddStateButton("Analog",
+            [
+                new("Resources/SidePanel/PS1AnalogOff.png", "Analog: OFF", () => hw.sio.ToggleAnalog()),
+                new("Resources/SidePanel/PS1AnalogOn.png", "Analog: ON", () => hw.sio.ToggleAnalog())
+            ], 0, 2, PX86.SidePanel.Alignment.Center);
+        }
 
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel.SetButtonState("Metrics", visible ? 1 : 0);
         }
 
         public bool LoadGame(string romFile)
         {
-            return false;
+            if (!initialized || running)
+            {
+                ErrorMessageString = "Initialize and stop PS1 before inserting a disc.";
+                return false;
+            }
+            if (!hw.cdrom.SetDisc(romFile))
+            {
+                ErrorMessageString = hw.cdrom.LastError;
+                return false;
+            }
+            gameFile = romFile;
+            pendingState = string.Empty;
+            SidePanel.SetActiveGameFileName(gameFile);
+            // Ejecting a temporary disc after a failed run must not discard its error.
+            if (romFile.Length != 0)
+                ErrorMessageString = string.Empty;
+            return true;
         }
+
+        public bool EjectGame() => LoadGame(string.Empty);
 
         public bool LoadFile(string exeFile)
         {
+            ErrorMessageString = "PS-X EXE launch requires FastStart(file, 1).";
             return false;
         }
 
-        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => [];
-        public int GetSelectedSaveStateSlot(string gameFile) => -1;
-        public bool SelectSaveStateSlot(string gameFile, int slot) => false;
-        public bool PrepareState(int slot) => false;
-
-        public int Restart()
+        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => PX86.SidePanel.GetQuickPlaySlots(ConsoleName, gameFile);
+        public int GetSelectedSaveStateSlot(string gameFile)
         {
-            // No executable core or command loop exists in this backend yet.
-            return -1;
+            int slot = PX86.SidePanel.GetQuickPlayIndex(ConsoleName, gameFile);
+            return PX86.SidePanel.GetQuickPlayPath(ConsoleName, gameFile, slot).Length != 0 ? slot : -1;
+        }
+        public bool SelectSaveStateSlot(string gameFile, int slot) => PX86.SidePanel.SetQuickPlayIndex(ConsoleName, gameFile, slot);
+
+        public bool PrepareState(int slot)
+        {
+            pendingState = PX86.SidePanel.GetQuickPlayPath(ConsoleName, gameFile, slot);
+            if (pendingState.Length != 0)
+                return true;
+            ErrorMessageString = "PS1 save-state slot not found: " + slot;
+            return false;
+        }
+
+        public void ApplyLiveSettings(bool fpsLimit)
+        {
+            limitFPS = fpsLimit;
+            if (initialized)
+            {
+                hw.sio.LoadBindings();
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+                GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            }
+        }
+        public void SetFpsLimit(bool enabled) => limitFPS = enabled;
+
+        private int PrepareLaunch(bool freshBoot)
+        {
+            if (!initialized)
+            {
+                ErrorMessageString = "PS1 backend is not initialized.";
+                return Processor.NotImplementedYet;
+            }
+            ErrorMessageString = string.Empty;
+            if (freshBoot || !paused)
+            {
+                string? selected = Settings.GetString("bios_file", ConsoleName);
+                if (string.IsNullOrWhiteSpace(selected))
+                {
+                    ErrorMessageString = "Select a 512 KiB PlayStation BIOS in console settings.";
+                    return Processor.NotImplementedYet;
+                }
+                try
+                {
+                    string path = Path.GetFullPath(selected, AppContext.BaseDirectory);
+                    byte[] bios = File.ReadAllBytes(path);
+                    if (bios.Length != RAM.SIZE_ROM0)
+                    {
+                        ErrorMessageString = "PlayStation BIOS must be exactly 512 KiB.";
+                        return Processor.NotImplementedYet;
+                    }
+                    Buffer.BlockCopy(bios, 0, RAM.ROM0, 0, bios.Length);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    ErrorMessageString = e.Message;
+                    return Processor.NotImplementedYet;
+                }
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+                int gpuResult = renderer.Reset();
+                if (gpuResult < 0)
+                {
+                    ErrorMessageString = renderer.ErrorContext;
+                    return gpuResult;
+                }
+
+                Array.Clear(RAM.MainRAM);
+                gte.Reset();
+                cpu.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
+                hw.Reset();
+                hw.sio.InitCards();
+                cpu.tlb.FastBootPending = false;
+                if (!freshBoot && pendingState.Length != 0)
+                {
+                    string path = pendingState;
+                    pendingState = string.Empty;
+                    if (!SaveStates.SaveState.Load(path, this, gameFile))
+                    {
+                        ErrorMessageString = "PS1 state load failed: " + path + " " + ErrorMessageString;
+                        return Processor.CriticalError;
+                    }
+                }
+            }
+            limitFPS = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
+            ErrorMessageString = string.Empty;
+            if (GameConsole.Audio.Init(44100) < 0)
+            {
+                ErrorMessageString = "Unable to initialize PS1 audio output.";
+                return Processor.NotImplementedYet;
+            }
+            GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            GameConsole.Audio.Clear();
+            hw.sio.LoadBindings();
+            analogIndicator = hw.sio.AnalogMode;
+            SidePanel.SetButtonState("Analog", analogIndicator ? 1 : 0);
+            gs.LinkInput((key, lParam, ctrl) => hw.sio.Key(key, lParam, true),
+                (key, lParam) => hw.sio.Key(key, lParam, false), hw.sio.ClearInput, null);
+            gs.LinkResize(renderer.Resize);
+            paused = false;
+            running = true;
+            gs.SetCaptionPlaying("[PS1] " + (gameFile.Length == 0 ? "BIOS" : Path.GetFileNameWithoutExtension(gameFile)));
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            return 0;
         }
 
         public int Start()
         {
+            if (!paused) fastBootEnabled = false;
 
-            return -1;
+            int prepared = PrepareLaunch(false);
+            if (prepared != 0)
+                return prepared;
+
+            int result = RunEmulator();
+            running = false;
+            if (result < 0)
+            {
+                // The backend owns the failure until the next launch or insertion.
+                string failure = ErrorMessageString;
+                if (result == Processor.CriticalError)
+                {
+                    failure = $"PS1 critical halt: PC={unchecked((uint)cpu.Position):X8}, GPUSTAT={hw.gpu.Status:X8}, " +
+                        $"DMA2 MADR={RAM.HW_REGS[0xA0 >> 2]:X8} BCR={RAM.HW_REGS[0xA4 >> 2]:X8} CHCR={RAM.HW_REGS[0xA8 >> 2]:X8}.\r\n" + failure;
+                    if (hw.dmac.LastError.Length != 0 && !failure.Contains(hw.dmac.LastError))
+                        failure += "\r\n" + hw.dmac.LastError;
+                    if (renderer.ErrorContext.Length != 0 && !failure.Contains(renderer.ErrorContext))
+                        failure += "\r\n" + renderer.ErrorContext;
+                }
+                Stop();
+                ErrorMessageString = failure;
+            }
+            return result;
+        }
+
+        public int FastStart(string file, int mode)
+        {
+            if ((mode != 0 && mode != 1) || !initialized || running || paused || (mode == 0 && !hw.cdrom.HasDisc))
+            {
+                ErrorMessageString = "PS1 fast boot requires a stopped console and a disc or PS-X EXE.";
+                return -1;
+            }
+
+            EXE? exe = null;
+            string error = string.Empty;
+            if (mode == 1 && !EXE.BootEXE(file, out exe, out error))
+            {
+                ErrorMessageString = error;
+                return -1;
+            }
+            fastBootEnabled = true;
+            fastBootMode = mode;
+            gameFile = file;
+            SidePanel.SetActiveGameFileName(gameFile);
+            pendingState = string.Empty;
+
+            int prepared = PrepareLaunch(true);
+            if (prepared != 0)
+                return prepared;
+
+            int fastResult = RunFastBoot();
+            if (fastResult != 0)
+            {
+                running = false;
+                Stop();
+                return fastResult;
+            }
+
+            if ((mode == 0 && !EXE.BootDisk(gameFile, out exe, out error)) || exe == null)
+            {
+                ErrorMessageString = error;
+                running = false;
+                Stop();
+                return -1;
+            }
+
+            hw.cdrom.Init();
+            cpu.ExecPS1(exe);
+            ConsoleOutput.PrintLine(ConsoleColor.Green, $"[BOOT EXE] {exe.PathName} Entry=0x{exe.EntryPoint:X8}");
+            int result = RunEmulator();
+            running = false;
+            if (result < 0)
+            {
+                // The backend owns the failure until the next launch or insertion.
+                string failure = ErrorMessageString;
+                if (result == Processor.CriticalError)
+                {
+                    failure = $"PS1 critical halt: PC={unchecked((uint)cpu.Position):X8}, GPUSTAT={hw.gpu.Status:X8}, " +
+                        $"DMA2 MADR={RAM.HW_REGS[0xA0 >> 2]:X8} BCR={RAM.HW_REGS[0xA4 >> 2]:X8} CHCR={RAM.HW_REGS[0xA8 >> 2]:X8}.\r\n" + failure;
+                    if (hw.dmac.LastError.Length != 0 && !failure.Contains(hw.dmac.LastError))
+                        failure += "\r\n" + hw.dmac.LastError;
+                    if (renderer.ErrorContext.Length != 0 && !failure.Contains(renderer.ErrorContext))
+                        failure += "\r\n" + renderer.ErrorContext;
+                }
+                Stop();
+                ErrorMessageString = failure;
+            }
+            return result;
+        }
+
+        private int RunFastBoot()
+        {
+            bool wasFpsLimit = limitFPS;
+
+            limitFPS = false;
+            cpu.tlb.FastBootPending = true;
+            int result = RunEmulator();
+            if (result != Processor.FastBootReturn)
+            {
+                limitFPS = wasFpsLimit;
+                cpu.tlb.FastBootPending = false;
+                if (result == 0)
+                    ErrorMessageString = "PS1 Fast Boot Error.";
+                return result == 0 ? -1 : result;
+            }
+
+            cpu.tlb.FastBootPending = false;
+            ConsoleOutput.PrintLine(ConsoleColor.Magenta, "POST 07 Caught For FastBoot");
+
+            limitFPS = wasFpsLimit;
+            return 0;
+        }
+
+        public int Restart()
+        {
+            Stop();
+            if (fastBootEnabled) return FastStart(gameFile, fastBootMode);
+            else return Start();
+        }
+
+        private int RunEmulator()
+        {
+            long throttleTarget = Stopwatch.GetTimestamp();
+            long throttleRemainder = 0;
+            long elapsedCycles = 0;
+            ulong throttleFrame = hw.gpu.TimingFields;
+
+            long rateTime = throttleTarget;
+            long rateCycles = 0;
+            ulong rateFrames = hw.gpu.Frames;
+            ulong ratePresented = renderer.PresentedFrames;
+            ulong rateDraws = renderer.DrawCount;
+
+            bool wasLimited = limitFPS;
+            bool measuring = false;
+
+            while (true)
+            {
+                //---------------------------------------------------------------------------------------------------------------- Cross Thread Commands
+                CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
+                if (command != CrossThreadCMD.CMD.None)
+                {
+                    string message = CrossThreadCMD.GameMSG;
+                    CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+
+                    switch (command)
+                    {
+                        case CrossThreadCMD.CMD.Pause:
+                            paused = true;
+                            renderer.Stop();
+                            GameConsole.Audio.Stop();
+                            hw.sio.ClearInput();
+                            hw.sio.FlushCards();
+                            return 0;
+
+                        case CrossThreadCMD.CMD.Stop:
+                        case CrossThreadCMD.CMD.Exit:
+                            Stop();
+                            CrossThreadCMD.SendUI("stop");
+                            return 0;
+
+                        case CrossThreadCMD.CMD.Restart:
+                            return Restart();
+
+                        case CrossThreadCMD.CMD.SaveState:
+                            if (SaveStates.SaveState.Save(message, this, gameFile))
+                            {
+                                SidePanel.SaveStateComplete();
+                                ConsoleOutput.PrintLine(ConsoleColor.Green, "PS1 state saved: " + message);
+                            }
+                            else
+                            {
+                                SidePanel.SaveStateFailed();
+                                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 state save failed: " + message + " " + ErrorMessageString);
+                            }
+                            break;
+
+                        case CrossThreadCMD.CMD.LoadState:
+                            if (!SaveStates.SaveState.Load(message, this, gameFile))
+                            {
+                                ErrorMessageString = "PS1 state load failed: " + message + " " + ErrorMessageString;
+                                return Processor.CriticalError;
+                            }
+
+                            throttleTarget = rateTime = Stopwatch.GetTimestamp();
+                            throttleRemainder = 0;
+                            elapsedCycles = rateCycles = 0;
+                            throttleFrame = hw.gpu.TimingFields;
+                            rateFrames = hw.gpu.Frames;
+                            ratePresented = renderer.PresentedFrames;
+                            rateDraws = renderer.DrawCount;
+
+                            measuring = false;
+                            break;
+
+                        default:
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 command is not implemented.");
+                            break;
+                    }
+                }
+
+                //---------------------------------------------------------------------------------------------------------------- CPU Runner
+                bool metrics = SystemMetrics.Enabled;
+                if (metrics && !measuring)
+                {
+                    SystemMetrics.Reset(cpu, hw, renderer);
+                    rateTime = Stopwatch.GetTimestamp();
+                    rateCycles = 0;
+                    rateFrames = hw.gpu.Frames;
+                    ratePresented = renderer.PresentedFrames;
+                    rateDraws = renderer.DrawCount;
+
+                }
+                measuring = metrics;
+                long phase = metrics ? Stopwatch.GetTimestamp() : 0;
+                long cycles = cpu.RunX(CpuSliceCycles);
+                if (cycles < 0)
+                {
+                    if (cycles == Processor.FastBootReturn)
+                        return Processor.FastBootReturn;
+
+                    ErrorMessageString = cpu.GetExceptionDetails((int)cycles) + "\r\n" + hw.LastError;
+                    if (hw.dmac.LastError.Length != 0)
+                        ErrorMessageString += "\r\n" + hw.dmac.LastError;
+                    return (int)cycles;
+                }
+
+                if (metrics)
+                    SystemMetrics.Mark(ref SystemMetrics.Cpu, cycles, phase);
+                if (cycles < CpuSliceCycles && cpu.runState->PollingMode)
+                    cycles = CpuSliceCycles;
+
+                //---------------------------------------------------------------------------------------------------------------- Hardware Runner
+                int result = hw.SystemAdvance(cycles);
+                if (result < 0)
+                {
+                    ErrorMessageString = $"PS1 PC={unchecked((uint)cpu.Position):X8}: {hw.LastError}";
+                    return result;
+                }
+
+                if (analogIndicator != hw.sio.AnalogMode)
+                {
+                    analogIndicator = hw.sio.AnalogMode;
+                    SidePanel.SetButtonState("Analog", analogIndicator ? 1 : 0);
+                }
+
+                phase = metrics ? Stopwatch.GetTimestamp() : 0;
+                result = renderer.Advance(cycles);
+                if (result < 0)
+                {
+                    ErrorMessageString = renderer.ErrorContext;
+                    return result;
+                }
+
+                if (metrics)
+                    SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
+
+                if (cpu.runState->isParked)
+                {
+                    cpu.runState->isParked = false;
+                    paused = true;
+                    renderer.Stop();
+                    GameConsole.Audio.Stop();
+                    hw.sio.ClearInput();
+                    hw.sio.FlushCards();
+                    return 0;
+                }
+
+                //---------------------------------------------------------------------------------------------------------------- Performance Counter
+                elapsedCycles += cycles;
+                rateCycles += cycles;
+
+                long now = Stopwatch.GetTimestamp();
+                if (now - rateTime >= Stopwatch.Frequency)
+                {
+                    double seconds = (double)(now - rateTime) / Stopwatch.Frequency;
+                    double vbs = (hw.gpu.Frames - rateFrames) / seconds;
+                    ulong presented = renderer.PresentedFrames;
+                    double fps = (presented - ratePresented) / seconds;
+                    ulong draws = renderer.DrawCount;
+
+                    gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    if (metrics)
+                        gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, hw.gpu.Frames, draws - rateDraws,
+                            rateCycles, limitFPS, cpu, hw, renderer));
+
+                    rateTime = now;
+                    rateFrames = hw.gpu.Frames;
+                    ratePresented = presented;
+                    rateDraws = draws;
+                    rateCycles = 0;
+                }
+
+                //---------------------------------------------------------------------------------------------------------------- FPS Limiter
+                if (!limitFPS)
+                {
+                    wasLimited = false;
+                    elapsedCycles = 0;
+                    continue;
+                }
+
+                ulong frame = hw.gpu.TimingFields;
+                if (!wasLimited || frame < throttleFrame)
+                {
+                    throttleTarget = now;
+                    throttleFrame = frame;
+                    throttleRemainder = 0;
+                    elapsedCycles = 0;
+                    wasLimited = true;
+                    continue;
+                }
+
+                // Like the PS2 limiter, throttle at a completed video field,
+                // never inside a CPU slice. Use actual elapsed PS1 master clocks
+                // rather than assuming exactly 60 (or 50) fields per second.
+                if (frame == throttleFrame)
+                    continue;
+                throttleFrame = frame;
+                long scaled = elapsedCycles * Stopwatch.Frequency + throttleRemainder;
+                throttleTarget += scaled / HWController.HWController.Clock;
+                throttleRemainder = scaled % HWController.HWController.Clock;
+                elapsedCycles = 0;
+
+                now = Stopwatch.GetTimestamp();
+                long recoveryLimit = Stopwatch.Frequency / ((hw.gpu.Status & 0x100000u) != 0 ? 25 : 30);
+                if (now - throttleTarget > recoveryLimit)
+                {
+                    throttleTarget = now;
+                    throttleRemainder = 0;
+                }
+                else
+                {
+                    long waitTarget = throttleTarget - Stopwatch.Frequency / 4000;
+                    if (now < waitTarget)
+                    {
+                        // Release already-accepted host GPU work before the CPU throttle.
+                        // The Vulkan worker can finish it independently during this wait.
+                        result = renderer.Flush();
+                        if (result < 0)
+                        {
+                            ErrorMessageString = renderer.ErrorContext;
+                            return result;
+                        }
+                        while (limitFPS && Stopwatch.GetTimestamp() < waitTarget)
+                            Thread.SpinWait(16);
+                    }
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            running = paused = false;
+            if (initialized)
+            {
+                cpu.tlb.FastBootPending = false;
+                renderer.Stop();
+            }
+            GameConsole.Audio.Stop();
+            if (initialized)
+            {
+                hw.sio.ClearInput();
+                hw.sio.FlushCards();
+            }
+            gs.HideDebugger();
+            if (initialized)
+                SetMetricsVisible(false);
+            gs.SetMetrics(string.Empty);
+            gs.ClearConsoleCallbacks();
+            gs.SetCaptionPlaying(string.Empty);
+            gs.SetCaptionRates(string.Empty);
         }
 
         public void TearDown()
-        { 
-
+        {
+            if (!initialized)
+                return;
+            Stop();
+            renderer.Dispose();
+            hw.cdrom.Dispose();
+            hw.spu.Dispose();
+            hw.sio.Dispose();
+            cpu.Dispose();
+            gte.Dispose();
+            initialized = false;
         }
     }
+
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            // Placeholder backend is not ready; show the console as disabled.
-            ui.RegisterConsole(Consoles.PS1, "Playstation 1", "Console-00.png", null, [], "Console-DVD.png", false);
+            GameConsole.RegisterBackend(Consoles.PS1, new Program(graphics));
+            ui?.RegisterConsole(Consoles.PS1, PX86.Menus.ConsoleSettings.Playstation1.Console, "Console-00.png",
+                new PX86.Menus.ConsoleSettings.Playstation1(),
+                [
+                    new ConsoleMenuAction("Insert Disc", "insert_game", 1),
+                    new ConsoleMenuAction("Swap Disc", "swap_game", 1),
+                    new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
+                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                    new ConsoleMenuAction("────────", ""),
+                    new ConsoleMenuAction("Quick Play", "quick_play", 1),
+                    new ConsoleMenuAction("────────", ""),
+                    new ConsoleMenuAction("Boot BIOS", "boot_bios")
+                ], "Console-DVD.png");
         }
     }
 }

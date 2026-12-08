@@ -1,0 +1,167 @@
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using PX86.PS1Emulator.Memory;
+using Processor = PX86.PS1Emulator.CPU.CPU;
+
+namespace PX86.PS1Emulator.SaveStates
+{
+    public static unsafe class SaveState
+    {
+        private const int FormatVersion = 8;
+
+        public static bool Save(string path, Program console, string gameFile)
+        {
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(gameFile))
+                return false;
+            uint[] video = new uint[1024 * 512 * 3 / 2];
+            if (console.renderer.DumpState(video) < 0)
+                return false;
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+                using MemoryStream payload = new();
+                using (BinaryWriter writer = new(payload, System.Text.Encoding.UTF8, true))
+                {
+                    writer.Write(FormatVersion);
+                    writer.Write(Path.GetFileName(gameFile));
+                    writer.Write(new FileInfo(gameFile).Length);
+                    writer.Write(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan())));
+
+                    //------------------------------- Processor and memory
+                    writer.Write(new ReadOnlySpan<byte>(console.cpu.runState, sizeof(Processor.RuntimeState)));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.CPU_REGISTERS.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.GTE_REGISTERS.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.MainRAM.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.ICACHE_DATA.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.ICACHE_TAG.AsSpan()));
+                    writer.Write(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
+
+                    //------------------------------- Hardware
+                    console.hw.gpu.DumpState(writer);
+                    console.hw.timers.DumpState(writer);
+                    console.hw.dmac.DumpState(writer);
+                    console.hw.cdrom.DumpState(writer);
+                    console.hw.mdec.DumpState(writer);
+                    console.hw.spu.DumpState(writer);
+                    console.hw.sio.DumpState(writer);
+
+                    //------------------------------- Vulkan VRAM and guest readback FIFO
+                    writer.Write(MemoryMarshal.AsBytes(video.AsSpan()));
+                    console.hw.cdrom.DumpXAState(writer);
+                }
+                byte[] bytes = payload.ToArray();
+                using (FileStream file = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (ZipArchive archive = new(file, ZipArchiveMode.Create))
+                using (Stream entry = archive.CreateEntry("ps1.sbin", CompressionLevel.Optimal).Open())
+                {
+                    entry.Write(SHA256.HashData(bytes));
+                    entry.Write(bytes);
+                }
+                File.Move(temporary, path, true);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                console.ErrorMessageString = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(temporary))
+                        File.Delete(temporary);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        public static bool Load(string path, Program console, string gameFile)
+        {
+            try
+            {
+                byte[] bytes;
+                using (ZipArchive archive = ZipFile.OpenRead(path))
+                {
+                    ZipArchiveEntry? stateEntry = archive.GetEntry("ps1.sbin");
+                    if (stateEntry == null || stateEntry.Length < 64 || stateEntry.Length > 128 * 1024 * 1024)
+                        return false;
+                    using Stream entry = stateEntry.Open();
+                    byte[] hash = new byte[32];
+                    entry.ReadExactly(hash);
+                    bytes = new byte[(int)stateEntry.Length - 32];
+                    entry.ReadExactly(bytes);
+                    if (!SHA256.HashData(bytes).AsSpan().SequenceEqual(hash))
+                        return false;
+                }
+                using MemoryStream payload = new(bytes, false);
+                using BinaryReader reader = new(payload);
+                int version = reader.ReadInt32();
+                if (version is < 1 or > FormatVersion ||
+                    !reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
+                    reader.ReadInt64() != new FileInfo(gameFile).Length ||
+                    !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan()))))
+                    return false;
+
+                Processor cpu = console.cpu;
+                Processor.RuntimeState state = default;
+                payload.ReadExactly(new Span<byte>(&state, sizeof(Processor.RuntimeState)));
+                if (state.OldRam > 1 || state.NewRam > 2 || state.isBranching > 2 ||
+                    state.GlobalMaxIndex < -1 || state.GlobalMaxIndex >= (state.OldRam == 1 ? RAM.MainRAM.Length : RAM.ROM0.Length) ||
+                    state.LoadReg is < 0 or > 31 || state.NextLoadReg is < 0 or > 31)
+                    return false;
+                if (console.renderer.Reset() < 0)
+                    return false;
+                cpu.Reset();
+                *cpu.runState = state;
+                cpu.execRAM = state.OldRam == 1 ? RAM.MainRAM : RAM.ROM0;
+                cpu.newRAM = state.NewRam == 1 ? RAM.MainRAM : RAM.ROM0;
+                cpu.ICache = state.OldRam == 1 ? cpu.CPU_RAM_Cache : cpu.CPU_ROM0_Cache;
+                cpu.XCache = state.OldRam == 1 ? cpu.CPU_RAM_XCache : cpu.CPU_ROM0_XCache;
+                cpu.runState->isParked = false;
+                cpu.runState->PollingMode = cpu.runState->wasPolling = false;
+
+                //------------------------------- Processor and memory
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.CPU_REGISTERS.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.GTE_REGISTERS.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.MainRAM.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.ICACHE_DATA.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.ICACHE_TAG.AsSpan()));
+                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
+
+                //------------------------------- Hardware
+                console.hw.gpu.LoadState(reader);
+                console.hw.timers.LoadState(reader);
+                if (!console.hw.dmac.LoadState(reader, version)) return false;
+                console.hw.cdrom.LoadState(reader, version);
+                console.hw.mdec.LoadState(reader, version);
+                console.hw.spu.LoadState(reader, version);
+                console.hw.sio.LoadState(reader, version);
+
+                //------------------------------- Vulkan VRAM and guest readback FIFO
+                uint[] video = new uint[1024 * 512 * 3 / 2];
+                payload.ReadExactly(MemoryMarshal.AsBytes(video.AsSpan()));
+                console.hw.cdrom.LoadXAState(reader, version);
+                if (payload.Position != payload.Length || console.renderer.LoadState(video) < 0)
+                    return false;
+                Debugger.Debugger.ReapplyBreakpoints();
+                GameConsole.Audio.Clear();
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+            {
+                console.ErrorMessageString = ex.Message;
+                return false;
+            }
+        }
+    }
+}

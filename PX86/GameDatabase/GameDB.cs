@@ -94,6 +94,7 @@ namespace PX86.GameDatabase
 
             string extension = Path.GetExtension(path);
             if (extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".cue", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".img", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".gcm", StringComparison.OrdinalIgnoreCase) ||

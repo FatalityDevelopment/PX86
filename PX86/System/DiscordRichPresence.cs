@@ -92,7 +92,7 @@ namespace PX86
             // the numeric GameDB ID exactly; older entries use a normalized title key.
             if (hasArtwork && string.IsNullOrEmpty(artworkUrl) && !string.IsNullOrWhiteSpace(gameSerial))
             {
-                string key = ArtworkLookupKey(gameSerial);
+                string key = console == "PS1" ? gameSerial : ArtworkLookupKey(gameSerial);
                 if (key.Length > 0)
                     artworkUrl = "https://boxart.gamedb.fatalitygaming.net/?console=" +
                         Uri.EscapeDataString(console) + "&game=" + Uri.EscapeDataString(key);
@@ -114,7 +114,8 @@ namespace PX86
         // display titles or ROM filenames. Exact database IDs remain unchanged.
         private static string ArtworkLookupKey(string value)
         {
-            if (value.StartsWith("id:", StringComparison.OrdinalIgnoreCase)) return value;
+            if (value.StartsWith("id:", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("art:", StringComparison.OrdinalIgnoreCase)) return value;
 
             // Legacy Games.gdb entries may contain No-Intro region suffixes or
             // the local modified-title marker. Those are not part of the title.

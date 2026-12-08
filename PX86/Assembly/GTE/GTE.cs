@@ -32,10 +32,22 @@ namespace PX86
         public const int INVALID = -1;
         public const int InstructionCount = 30;
         private static readonly byte[] CommandTable = [
-            0, 27, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 26, 0, 0, 0,
-            10, 14, 18, 21, 6, 0, 22, 0, 0, 0, 0, 19, 5, 0, 24, 0,
-            25, 0, 0, 0, 0, 0, 0, 0, 29, 9, 11, 0, 0, 1, 2, 0,
-            28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 13, 20,
+            0, OpIndexes.ASM_RTPS + 1, 0, 0,
+            0, 0, OpIndexes.ASM_NCLIP + 1, 0,
+            0, 0, 0, 0,
+            OpIndexes.ASM_OP + 1, 0, 0, 0,
+            OpIndexes.ASM_DPCS + 1, OpIndexes.ASM_INTPL + 1, OpIndexes.ASM_MVMVA + 1, OpIndexes.ASM_NCDS + 1,
+            OpIndexes.ASM_CDP + 1, 0, OpIndexes.ASM_NCDT + 1, 0,
+            0, 0, 0, OpIndexes.ASM_NCCS + 1,
+            OpIndexes.ASM_CC + 1, 0, OpIndexes.ASM_NCS + 1, 0,
+            OpIndexes.ASM_NCT + 1, 0, 0, 0,
+            0, 0, 0, 0,
+            OpIndexes.ASM_SQR + 1, OpIndexes.ASM_DCPL + 1, OpIndexes.ASM_DPCT + 1, 0,
+            0, OpIndexes.ASM_AVSZ3 + 1, OpIndexes.ASM_AVSZ4 + 1, 0,
+            OpIndexes.ASM_RTPT + 1, 0, 0, 0,
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            0, OpIndexes.ASM_GPF + 1, OpIndexes.ASM_GPL + 1, OpIndexes.ASM_NCCT + 1,
         ];
     }
 }

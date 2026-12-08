@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using PX86.Menus;
@@ -25,8 +25,8 @@ namespace PX86
             lock (stateLock) trackingCommands.Enqueue((true, System.Diagnostics.Stopwatch.GetTimestamp(), file));
             SignalHost();
         }
-        public (string Title, long DatabaseId, bool HasArtwork) GetGamePresence(string filePath, byte consoleType) =>
-            mainMenu.GetGamePresence(filePath, consoleType);
+        public (string Title, long DatabaseId, bool HasArtwork, string ArtworkKey) GetGamePresence(string filePath, byte consoleType) =>
+            mainMenu.GetGamePresence(filePath, consoleType, resolveArtworkKey: true);
 
         public void StopTracking()
         {

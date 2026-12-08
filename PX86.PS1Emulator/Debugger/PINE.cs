@@ -58,9 +58,9 @@ namespace PX86.PS1Emulator.Debugger
                     uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
                     int cpuIndex = data.Length >= 5 ? data[4] : 0;
                     byte type = data.Length == 7 ? data[5] : (byte)0x01; // Pause.
-                    byte flags = data.Length == 7 ? data[6] : (byte)0x08; // PINE callback.
+                    byte flags = data.Length == 7 ? data[6] : (byte)0x00;
                     bool stored = Debugger.SetBreakPoint(cpuIndex, address, type, flags);
-                    // Acceptance into the list only; CPU breakpoint handling is not wired.
+                    // Only supported execution breakpoints are accepted.
                     PINECallback?.Invoke(command, stored ? Commands.IPC_OK : Commands.IPC_FAIL, []);
                     return;
                 }
@@ -125,6 +125,52 @@ namespace PX86.PS1Emulator.Debugger
                     PINECallback?.Invoke(command, Commands.IPC_OK, [GameConsole.Audio.Muted ? (byte)1 : (byte)0, 0]);
                     return;
                 }
+                case Commands.MsgStatus:
+                {
+                    if (data.Length != 0)
+                        break;
+                    Program? backend = GameConsole.ActiveConsole as Program;
+                    uint status = backend == null ? 2u : backend.DebuggerWindow.Paused ? 1u : backend.running ? 0u : 2u;
+                    byte[] response = new byte[4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, status);
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgGetProgramCounter:
+                {
+                    if (data.Length > 1 || (data.Length == 1 && data[0] != 0) || GameConsole.ActiveConsole is not Program backend)
+                        break;
+                    ulong pc = backend.DebuggerWindow.ExecutionPC(0);
+                    if (pc > uint.MaxValue)
+                        break;
+                    byte[] response = new byte[5];
+                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)pc);
+                    response[4] = backend.DebuggerWindow.Paused ? (byte)1 : (byte)0;
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
+                case Commands.MsgPause:
+                case Commands.MsgResume:
+                {
+                    if (data.Length != 0 || GameConsole.ActiveConsole is not Program backend)
+                        break;
+                    bool queued = command == Commands.MsgPause
+                        ? !backend.DebuggerWindow.Paused && CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause)
+                        : backend.DebuggerWindow.Paused && CrossThreadCMD.SendUI("resume");
+                    PINECallback?.Invoke(command, queued ? Commands.IPC_OK : Commands.IPC_FAIL, []);
+                    return;
+                }
+                case Commands.MsgStep:
+                case Commands.MsgStepInto:
+                {
+                    if (data.Length > 1 || (data.Length == 1 && data[0] != 0) || GameConsole.ActiveConsole is not Program backend || !Debugger.CpuStep(0))
+                        break;
+                    byte[] response = command == Commands.MsgStep ? new byte[4] : [];
+                    if (response.Length == 4)
+                        BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)backend.DebuggerWindow.ExecutionPC(0));
+                    PINECallback?.Invoke(command, Commands.IPC_OK, response);
+                    return;
+                }
                 case Commands.MsgRead8:
                 case Commands.MsgRead16:
                 case Commands.MsgRead32:
@@ -139,11 +185,6 @@ namespace PX86.PS1Emulator.Debugger
                 case Commands.MsgID:
                 case Commands.MsgUUID:
                 case Commands.MsgGameVersion:
-                case Commands.MsgStatus:
-                case Commands.MsgGetProgramCounter:
-                case Commands.MsgPause:
-                case Commands.MsgResume:
-                case Commands.MsgStep:
                 case Commands.MsgGetRegisters:
                 case Commands.MsgGetRegister:
                 case Commands.MsgSetRegister:
@@ -151,7 +192,6 @@ namespace PX86.PS1Emulator.Debugger
                 case Commands.MsgGetIOPThreads:
                 case Commands.MsgGetModules:
                 case Commands.MsgGetStack:
-                case Commands.MsgStepInto:
                 case Commands.MsgStepOver:
                 case Commands.MsgStepOut:
                 case Commands.MsgGetSymbol:
@@ -187,7 +227,7 @@ namespace PX86.PS1Emulator.Debugger
                 case Commands.MsgGSStreamGetPort:
                 case Commands.MsgGSStreamGetStatus:
                 case Commands.MsgGSStreamPing:
-                    // Requires console state/owner-thread hooks; see Debugger.cs TODOs.
+                    // Unsupported operations return IPC_FAIL.
                     break;
                 default:
                     break;
