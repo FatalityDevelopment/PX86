@@ -577,6 +577,13 @@ namespace PX86.PS2Emulator.HWController
                     {
                         activePath = 0;
                     }
+                    else if (activePath == 3 && Path3TransferEndedBetweenTags)
+                    {
+                        // Same rule as PATH2 after its DIRECT (SettleEndedPath2Transfer):
+                        // the parser keeps the EOP=0 packet open for the next transfer,
+                        // but APATH describes the transfer, which has ended.
+                        activePath = 0;
+                    }
                 }
 
                 bool h1 = path1Queue.Count != 0;

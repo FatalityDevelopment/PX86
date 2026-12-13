@@ -1,0 +1,357 @@
+            #version 450
+            layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+            layout(set=0,binding=0,std430) buffer GuestMemory { uint words[]; } guest;
+            layout(set=0,binding=1,std430) buffer ScratchMemory { uint pixels[]; } scratch;
+            struct Surface { uint address; uint pitch; uint bytes; uint logWidth; uint logHeight; uint x; uint y; };
+            layout(push_constant,std430) uniform Parameters {
+                uint operation; uint width; uint height; uint mask; uint value; uint alpha;
+                Surface src; Surface dst;
+            } pc;
+            uint spreadMorton(uint v) {
+                v=(v|(v<<8u))&0x00ff00ffu;
+                v=(v|(v<<4u))&0x0f0f0f0fu;
+                v=(v|(v<<2u))&0x33333333u;
+                return (v|(v<<1u))&0x55555555u;
+            }
+            uint swizzle(uint x,uint y,uint lx,uint ly) {
+                uint sharedBits=min(lx,ly);
+                if(lx<=16u&&ly<=16u) {
+                    uint mask=(1u<<sharedBits)-1u;
+                    uint index=spreadMorton(x&mask)|(spreadMorton(y&mask)<<1u);
+                    if(sharedBits==16u) return index;
+                    uint extra=((x&((1u<<lx)-1u))>>sharedBits)|((y&((1u<<ly)-1u))>>sharedBits);
+                    return index|(extra<<(2u*sharedBits));
+                }
+                uint index=0u,bit=0u;
+                for(uint i=0u;i<max(lx,ly);++i) {
+                    if(i<lx) { index|=((x>>i)&1u)<<bit; ++bit; }
+                    if(i<ly) { index|=((y>>i)&1u)<<bit; ++bit; }
+                }
+                return index;
+            }
+            uint addressOf(Surface s,uvec2 p) {
+                p+=uvec2(s.x,s.y);
+                return s.address+(s.pitch!=0u ? p.y*s.pitch+p.x*s.bytes : swizzle(p.x,p.y,s.logWidth,s.logHeight)*s.bytes);
+            }
+            uint pixelMask(uint bytes) { return bytes==4u ? 0xffffffffu : (1u<<(bytes*8u))-1u; }
+            uint readPixel(Surface s,uvec2 p) {
+                uint address=addressOf(s,p);
+                return (guest.words[address>>2u]>>((address&3u)*8u))&pixelMask(s.bytes);
+            }
+            // Invert the validated surface layout to identify all active lanes
+            // of a physical word, including words shared across pitched rows.
+            uint compactMorton(uint v) {
+                v&=0x55555555u;
+                v=(v|(v>>1u))&0x33333333u;
+                v=(v|(v>>2u))&0x0f0f0f0fu;
+                v=(v|(v>>4u))&0x00ff00ffu;
+                return (v|(v>>8u))&0x0000ffffu;
+            }
+            bool pixelAtAddress(Surface s,uint address,out uvec2 p) {
+                if(address<s.address) return false;
+                uint offset=address-s.address;
+                if(offset%s.bytes!=0u) return false;
+                uvec2 xy;
+                if(s.pitch!=0u) xy=uvec2((offset%s.pitch)/s.bytes,offset/s.pitch);
+                else {
+                    uint index=offset/s.bytes;
+                    if(index>=(1u<<(s.logWidth+s.logHeight))) return false;
+                    uint sharedBits=min(s.logWidth,s.logHeight);
+                    uint mask=(1u<<sharedBits)-1u;
+                    xy=uvec2(compactMorton(index)&mask,compactMorton(index>>1u)&mask);
+                    uint extra=(index>>(2u*sharedBits))<<sharedBits;
+                    if(s.logWidth>s.logHeight) xy.x|=extra; else xy.y|=extra;
+                }
+                if(any(lessThan(xy,uvec2(s.x,s.y)))) return false;
+                p=xy-uvec2(s.x,s.y);
+                return p.x<pc.width&&p.y<pc.height;
+            }
+            uvec2 outputPixel(uvec2 p);
+            void writeOutputWord(Surface s,uvec2 p) {
+                uint address=addressOf(s,p),base=address&~3u,lane=address&3u;
+                uint mask=0u,value=0u;
+                if(s.bytes==4u) {
+                    uvec2 v=outputPixel(p); mask=v.x; value=v.y&mask;
+                } else {
+                    // Only the lowest active lane writes. All other invocations
+                    // return without touching RAM. No atomics or retry loops.
+                    for(uint off=0u;off<lane;off+=s.bytes) {
+                        uvec2 q;
+                        if(pixelAtAddress(s,base+off,q)) return;
+                    }
+                    for(uint off=lane;off<4u;off+=s.bytes) {
+                        uvec2 q=p;
+                        if(off!=lane&&!pixelAtAddress(s,base+off,q)) continue;
+                        uvec2 v=outputPixel(q);
+                        uint bits=(v.x&pixelMask(s.bytes))<<(off*8u);
+                        mask|=bits; value|=(v.y<<(off*8u))&bits;
+                    }
+                }
+                if(mask!=0u) guest.words[base>>2u]=mask==0xffffffffu?value:(guest.words[base>>2u]&~mask)|value;
+            }
+            vec4 decodeColor(uint v,uint fmt) {
+                if(fmt==1u||fmt==2u) return vec4(vec3((v>>10u)&31u,(v>>5u)&31u,v&31u)/31.0,1);
+                if(fmt==3u) return vec4(float((v>>11u)&31u)/31.0,float((v>>5u)&63u)/63.0,float(v&31u)/31.0,1);
+                if(fmt==9u) return vec4(0,0,float(v)/255.0,1);
+                if(fmt==10u) return vec4(0,float(v>>8u)/255.0,float(v&255u)/255.0,1);
+                vec4 c=unpackUnorm4x8(v).bgra;
+                if(fmt==4u||fmt==5u) c.a=1.0;
+                if(fmt==6u||fmt==7u) c.a=float((v>>24u)&127u)/127.0;
+                return c;
+            }
+            uint encodeColor(vec4 c,uint fmt) {
+                if(fmt==1u||fmt==2u) {
+                    uvec3 rgb=uvec3(round(clamp(c.rgb,0,1)*31.0));
+                    return (fmt==2u?0x8000u:0u)|(rgb.r<<10u)|(rgb.g<<5u)|rgb.b;
+                }
+                if(fmt==3u) {
+                    uvec3 rgb=uvec3(round(clamp(c.rgb,0,1)*vec3(31,63,31)));
+                    return (rgb.r<<11u)|(rgb.g<<5u)|rgb.b;
+                }
+                uint v=packUnorm4x8(c.bgra);
+                if(fmt==9u) return v&255u;
+                if(fmt==10u) return v&65535u;
+                if(fmt==4u) return v&0xffffffu;
+                if(fmt==5u) return v|0xff000000u;
+                if(fmt==6u||fmt==7u) return (v&0xffffffu)|(uint(round(clamp(c.a,0,1)*127.0))<<24u)|(fmt==7u?0x80000000u:0u);
+                return v;
+            }
+            // Nearest-centre mapping, with no floating-point coordinate drift.
+            uint nearestSample(uint at,uint fromSize,uint toSize) {
+                return (at*toSize+toSize/2u)/fromSize;
+            }
+            uint scaledDepthSource(uint index) {
+                uint sw=pc.dst.bytes, sh=pc.dst.pitch;
+                uvec2 p=uvec2(index%sw,index/sw+pc.dst.logHeight);
+                return readPixel(pc.src,uvec2(nearestSample(p.x,sw,pc.value),nearestSample(p.y,sh,pc.dst.address)));
+            }
+            void scaledDepthTransfer(uvec2 p) {
+                uint sw=pc.dst.bytes, sh=pc.dst.pitch;
+                uint count=sw*pc.dst.logWidth;
+                bool depth=(pc.dst.x&1u)!=0u, stencil=(pc.dst.x&2u)!=0u, floatDepth=(pc.dst.x&4u)!=0u;
+                uint stencilBase=depth?(pc.alpha==1u?(count+1u)/2u:count):0u;
+                if(pc.operation==22u) {
+                    uint index=p.y*sw+p.x;
+                    if(depth) {
+                        if(pc.alpha==1u) {
+                            if((index&1u)==0u) {
+                                uint v=scaledDepthSource(index);
+                                if(index+1u<count) v|=scaledDepthSource(index+1u)<<16u;
+                                scratch.pixels[index>>1u]=v;
+                            }
+                        } else {
+                            uint z=scaledDepthSource(index)>>8u;
+                            scratch.pixels[index]=floatDepth?floatBitsToUint(float(z)*(1.0/16777216.0))+uint(z!=0u):z;
+                        }
+                    }
+                    if(stencil&&(index&3u)==0u) {
+                        uint v=0u;
+                        for(uint i=0u;i<4u&&index+i<count;++i) v|=(scaledDepthSource(index+i)&255u)<<(i*8u);
+                        scratch.pixels[stencilBase+(index>>2u)]=v;
+                    }
+                    return;
+                }
+            }
+            uvec2 scaledDepthOutput(uvec2 p) {
+                uint sw=pc.dst.bytes, sh=pc.dst.pitch;
+                uint count=sw*pc.dst.logWidth;
+                bool depth=(pc.dst.x&1u)!=0u, stencil=(pc.dst.x&2u)!=0u, floatDepth=(pc.dst.x&4u)!=0u;
+                uint stencilBase=depth?(pc.alpha==1u?(count+1u)/2u:count):0u;
+                // Resolve one invocation per native pixel. The CPU chooses only
+                // rows whose nearest sample belongs to the current scratch strip.
+                p.y+=pc.dst.y;
+                uint sx=nearestSample(p.x,pc.value,sw), sy=nearestSample(p.y,pc.dst.address,sh);
+                uint index=(sy-pc.dst.logHeight)*sw+sx;
+                uint value=0u, mask=0u;
+                if(depth) {
+                    if(pc.alpha==1u) {
+                        value=(scratch.pixels[index>>1u]>>((index&1u)*16u))&65535u;
+                        mask=65535u;
+                    } else {
+                        uint z=scratch.pixels[index];
+                        if(floatDepth) z=uint(roundEven(clamp(uintBitsToFloat(z),0.0,1.0)*16777215.0));
+                        value=(z&0xffffffu)<<8u; mask=0xffffff00u;
+                    }
+                }
+                if(stencil) {
+                    value|=(scratch.pixels[stencilBase+(index>>2u)]>>((index&3u)*8u))&255u;
+                    mask|=pc.mask&255u;
+                }
+                return uvec2(mask,value);
+            }
+            uvec2 outputPixel(uvec2 p) {
+                if(pc.operation==23u) return scaledDepthOutput(p);
+                uint index=p.y*pc.width+p.x;
+                if(pc.operation==6u||pc.operation==15u) {
+                    uint v=scratch.pixels[index];
+                    if(pc.value==4u||pc.value==5u||pc.value==8u) {
+                        if(pc.operation==6u) v=(v&0xff00ff00u)|((v&255u)<<16u)|((v>>16u)&255u);
+                        if(pc.value==4u) v&=0xffffffu;
+                        if(pc.value==5u) v|=0xff000000u;
+                    } else {
+                        vec4 c=unpackUnorm4x8(v);
+                        v=encodeColor(pc.operation==15u?c.bgra:c,pc.value);
+                    }
+                    return uvec2(pc.mask,v);
+                }
+                if(pc.operation==17u||pc.operation==19u) {
+                    uint z=scratch.pixels[index];
+                    if(pc.operation==19u) z=uint(roundEven(clamp(uintBitsToFloat(z),0.0,1.0)*16777215.0));
+                    uint stencil=(scratch.pixels[pc.width*pc.height+(index>>2u)]>>((index&3u)*8u))&255u;
+                    return uvec2(0xffffff00u|pc.mask,((z&0xffffffu)<<8u)|stencil);
+                }
+                if(pc.operation==8u) {
+                    if(pc.alpha==1u) {
+                        uint v=(scratch.pixels[index>>1u]>>((index&1u)*16u))&65535u;
+                        return uvec2(65535u,v);
+                    } else return uvec2(0xffffff00u,(scratch.pixels[index]&0xffffffu)<<8u);
+                }
+                if(pc.operation==10u) {
+                    if(pc.alpha==2u) return uvec2(pc.mask,(scratch.pixels[index>>2u]>>((index&3u)*8u))&255u);
+                    return uvec2(0u);
+                }
+                if(pc.operation==12u) {
+                    float z=clamp(uintBitsToFloat(scratch.pixels[index]),0.0,1.0);
+                    uint depth24=uint(roundEven(z*16777215.0));
+                    return uvec2(0xffffff00u,depth24<<8u);
+                }
+                if(pc.operation==0u) return uvec2(pc.mask,pc.value);
+                uint value=scratch.pixels[index];
+                if(pc.operation==3u) {
+                    uint old=readPixel(pc.dst,p),result=0u;
+                    for(uint shift=0u;shift<24u;shift+=8u) {
+                        uint a=(value>>shift)&255u,b=(old>>shift)&255u;
+                        result|=((a*pc.alpha+b*(0x7f80u-pc.alpha))/0x7f80u)<<shift;
+                    }
+                    value=(result&~pc.mask)|(pc.value&pc.mask);
+                    return uvec2(0x00ffffffu|pc.mask,value);
+                } else {
+                    value=(value&~pc.mask)|(pc.value&pc.mask);
+                    return uvec2(pixelMask(pc.dst.bytes),value);
+                }
+            }
+            void main() {
+                uvec2 p=gl_GlobalInvocationID.xy;
+                // Beyond the 64 MiB blit scratch:
+                // NV2A.SurfaceTransferCapacity result words, the running sample
+                // counter, then this batch's report records (read back by the host).
+                const uint resultBase=0x01000000u, counter=resultBase+1024u, reportOut=counter+4u, reportEvents=reportOut+1024u;
+                // All ZPASS resets and reports of a batch, in command order, after
+                // its draws: events {kind<<31 | first query after it, mask, value,
+                // record}; pc.width events, pc.height queries, pc.value scale.
+                if(pc.operation==23u) {
+                    if(gl_LocalInvocationIndex==0u) {
+                        uint total=scratch.pixels[counter], query=0u;
+                        float scale=pc.value==0u?1.0:uintBitsToFloat(pc.value);
+                        for(uint e=0u;e<=pc.width;++e) {
+                            uint at=reportEvents+e*4u, word=e<pc.width?scratch.pixels[at]:pc.height, upto=word&65535u;
+                            if(e<pc.width&&(word>>31u)!=0u) { total=0u; query=upto; continue; } // reset discards earlier samples
+                            for(;query<upto;++query) {
+                                uint samples=scratch.pixels[resultBase+query];
+                                total+=scale==1.0?samples:uint(roundEven(float(samples)*scale));
+                            }
+                            if(e==pc.width) break;
+                            uint record=reportOut+scratch.pixels[at+3u]*4u;
+                            scratch.pixels[record]=scratch.pixels[at+1u]; scratch.pixels[record+1u]=scratch.pixels[at+2u];
+                            scratch.pixels[record+2u]=total; scratch.pixels[record+3u]=0u;
+                        }
+                        scratch.pixels[counter]=total;
+                    }
+                    return;
+                }
+                if(pc.operation==20u) {
+                    if(gl_LocalInvocationIndex==0u) {
+                        uint total=scratch.pixels[counter];
+                        float scale=pc.value==0u?1.0:uintBitsToFloat(pc.value);
+                        for(uint i=0u;i<pc.width;++i) {
+                            uint samples=scratch.pixels[resultBase+i];
+                            total+=scale==1.0?samples:uint(roundEven(float(samples)*scale));
+                        }
+                        scratch.pixels[counter]=total;
+                    }
+                    return;
+                }
+                if(pc.operation==21u) {
+                    if(gl_LocalInvocationIndex==0u) {
+                        uint at=reportOut+pc.alpha*4u;
+                        scratch.pixels[at]=pc.mask; scratch.pixels[at+1u]=pc.value;
+                        scratch.pixels[at+2u]=scratch.pixels[counter]; scratch.pixels[at+3u]=0u;
+                    }
+                    return;
+                }
+                if(p.x>=pc.width||p.y>=pc.height) return;
+                if(pc.operation==22u) { scaledDepthTransfer(p); return; }
+                uint index=p.y*pc.width+p.x;
+                // Native attachment import/resolve. Depth and stencil are
+                // separate Vulkan copy aspects but share the packed NV2A word.
+                // Exact eight-bit color channels need no float conversion. Swap
+                // red/blue only for RGBA attachment backing; force XRGB alpha
+                // on import for destination-alpha blending, and on export as
+                // required by the guest format (respecting the guest mask).
+                if(pc.operation==5u||pc.operation==14u) {
+                    uint v=readPixel(pc.dst,p);
+                    if(pc.value==4u||pc.value==5u||pc.value==8u) {
+                        if(pc.value!=8u) v|=0xff000000u;
+                        if(pc.operation==5u) v=(v&0xff00ff00u)|((v&255u)<<16u)|((v>>16u)&255u);
+                        scratch.pixels[index]=v;
+                    } else {
+                        vec4 c=decodeColor(v,pc.value);
+                        scratch.pixels[index]=packUnorm4x8(pc.operation==14u?c.bgra:c);
+                    }
+                    return;
+                }
+                // Combined Z24/S8 transfers. Depth occupies one word per sample;
+                // stencil follows in packed bytes. The two regions never overlap.
+                if(pc.operation==16u||pc.operation==18u) {
+                    uint z=readPixel(pc.src,p)>>8u;
+                    scratch.pixels[index]=pc.operation==18u?floatBitsToUint(float(z)*(1.0/16777216.0))+uint(z!=0u):z;
+                    if((index&3u)==0u) {
+                        uint v=0u;
+                        for(uint i=0u;i<4u&&index+i<pc.width*pc.height;++i) {
+                            uint n=index+i;
+                            v|=(readPixel(pc.src,uvec2(n%pc.width,n/pc.width))&255u)<<(i*8u);
+                        }
+                        scratch.pixels[pc.width*pc.height+(index>>2u)]=v;
+                    }
+                    return;
+                }
+                if(pc.operation==7u) {
+                    // Vulkan D16 copies use two packed 16-bit texels per word;
+                    // D24 copies use X8_D24 with depth in the low 24 bits.
+                    if(pc.alpha==1u) {
+                        if((index&1u)!=0u) return;
+                        uint v=readPixel(pc.src,p);
+                        uint next=index+1u;
+                        if(next<pc.width*pc.height)
+                            v|=readPixel(pc.src,uvec2(next%pc.width,next/pc.width))<<16u;
+                        scratch.pixels[index>>1u]=v;
+                    } else scratch.pixels[index]=readPixel(pc.src,p)>>8u;
+                    return;
+                }
+                if(pc.operation==9u) {
+                    // A single invocation owns each complete stencil word.
+                    if((index&3u)!=0u) return;
+                    uint v=0u;
+                    for(uint i=0u;i<4u&&index+i<pc.width*pc.height;++i) {
+                        uint n=index+i;
+                        v|=(readPixel(pc.src,uvec2(n%pc.width,n/pc.width))&255u)<<(i*8u);
+                    }
+                    scratch.pixels[index>>2u]=v;
+                    return;
+                }
+                // D32_SFLOAT_S8_UINT depth-aspect copies use IEEE float32.
+                // Correctly round Z24/(2^24-1) to float32 without a rounded
+                // reciprocal (which loses integer Z24 values on round-trip).
+                // For every nonzero Z24, the correctly rounded result is the
+                // next float above the exact Z24 * 2^-24, including Z24=max.
+                if(pc.operation==11u) {
+                    uint z=readPixel(pc.src,p)>>8u;
+                    scratch.pixels[index]=floatBitsToUint(float(z)*(1.0/16777216.0))+uint(z!=0u);
+                    return;
+                }
+                if(pc.operation==1u) { scratch.pixels[index]=readPixel(pc.src,p); return; }
+                Surface target=pc.dst;
+                if(pc.operation==8u||pc.operation==10u||pc.operation==12u||pc.operation==17u||pc.operation==19u||pc.operation==23u) target=pc.src;
+                if(pc.operation==23u) target.y+=pc.dst.y;
+                writeOutputWord(target,p);
+            }

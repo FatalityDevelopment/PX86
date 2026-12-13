@@ -26,7 +26,7 @@ namespace PX86.PS1Emulator.GPU
         private struct Job
         {
             public Draw Command;
-            public int DisplayHeight;
+            public long FrameSerial; // Host-only scanout marker; zero for guest work.
             public uint[]? Data;
             public Rectangle TextureRead, PaletteRead;
         }
@@ -37,6 +37,7 @@ namespace PX86.PS1Emulator.GPU
             public int Count;
             public int Control; // 0: ordinary, 1: explicit read, 2: reset, 3: stop, 4: save, 5: load
             public uint[]? Readback;
+            public long ReadbackSerial;
             public int Completed;
         }
 
@@ -52,12 +53,14 @@ namespace PX86.PS1Emulator.GPU
         private int error;
         private Batch pending;
         private bool framePending;
+        private long latestFrameSerial;
+        private long issuedReadbackSerial, completedReadbackSerial;
+        private long lastScanoutTicks, lastPresentationTicks; // Worker-owned.
+        private static readonly long HostPresentInterval = Stopwatch.Frequency / 60;
         // Worker-owned: a partially captured image must keep its grid until present.
         private bool scanoutInProgress;
         private volatile string requestedRenderSize = "Native (No Scaling)";
-        private int displayHeight = 240;
         public void SetRenderSize(string? size) => requestedRenderSize = size ?? "Native (No Scaling)";
-        internal void SetDisplayHeight(int height) => displayHeight = height;
         private long draws, mergedDraws, dispatches, transfers, readbacks;
         private long workerTicks, queuedBatches, completedBatches;
         internal long MergedDraws => Interlocked.Read(ref mergedDraws);
@@ -100,12 +103,12 @@ namespace PX86.PS1Emulator.GPU
             return Result;
         }
 
-        internal int Enqueue(Draw command, uint[]? data = null)
+        internal int Enqueue(Draw command, uint[]? data = null, long frameSerial = 0)
         {
             if (Result < 0)
                 return Result;
 
-            pending.Jobs[pending.Count++] = new Job { Command = command, Data = data, DisplayHeight = displayHeight };
+            pending.Jobs[pending.Count++] = new Job { Command = command, Data = data, FrameSerial = frameSerial };
             if (pending.Count == pending.Jobs.Length)
                 return Flush();
             return 0;
@@ -145,9 +148,39 @@ namespace PX86.PS1Emulator.GPU
             return Result;
         }
 
-        internal int ReadVRAM(uint[] data)
+        // Submit C0 and its result destination together, as the final job of
+        // this batch. The emulation thread does not wait for a Vulkan fence.
+        internal int EnqueueReadVRAM(Draw command, uint[] data, out long serial)
         {
-            return Synchronize(1, data);
+            serial = 0;
+            if (Result < 0)
+                return Result;
+
+            serial = Interlocked.Increment(ref issuedReadbackSerial);
+            pending.Jobs[pending.Count++] = new Job { Command = command };
+            pending.Readback = data;
+            pending.ReadbackSerial = serial;
+            return Flush();
+        }
+
+        internal bool ReadVRAMReady(long serial) => Volatile.Read(ref completedReadbackSerial) >= serial;
+
+        internal int ReadVRAM(uint[] data, long serial)
+        {
+            // Legacy/restored transfers have their packed result in the saved
+            // readback buffer, but no live host submission serial.
+            if (serial == 0)
+                return Synchronize(1, data);
+
+            // Only a direct guest GPUREAD that needs the result immediately
+            // can wait here. DMA admission tests ReadVRAMReady instead.
+            while (!ReadVRAMReady(serial))
+            {
+                if (Result < 0)
+                    return Result;
+                retired.WaitOne(10);
+            }
+            return Result;
         }
 
         internal int DumpState(uint[] data) => Synchronize(4, data);
@@ -159,7 +192,9 @@ namespace PX86.PS1Emulator.GPU
 
         internal int Frame(Draw display)
         {
-            int result = Enqueue(display);
+            // One complete scanout/present job, never split across host batches.
+            long serial = Interlocked.Increment(ref latestFrameSerial);
+            int result = Enqueue(display, frameSerial: serial);
             if (result < 0)
                 return result;
             framePending = true;
@@ -210,6 +245,7 @@ namespace PX86.PS1Emulator.GPU
                     signal.WaitOne();
                     while (queue.TryDequeue(out Batch? batch))
                     {
+                        bool readbackBatch = batch.ReadbackSerial != 0 || batch.Control == 1;
                         if (batch.Control == 0)
                         {
                             long start = Stopwatch.GetTimestamp();
@@ -315,13 +351,25 @@ namespace PX86.PS1Emulator.GPU
                             while (i < batch.Count)
                             {
                                 ref Job job = ref batch.Jobs[i];
+                                // Presentation is not guest VRAM work. Retire stale host-only
+                                // scanouts when a newer field is waiting. Never starve output
+                                // if the producer keeps running ahead: allow the worker's
+                                // current completed field at the host presentation cadence.
+                                if (job.FrameSerial != 0 &&
+                                    job.FrameSerial < Volatile.Read(ref latestFrameSerial) &&
+                                    lastScanoutTicks != 0 && Stopwatch.GetTimestamp() - lastScanoutTicks < HostPresentInterval)
+                                {
+                                    job = default;
+                                    i++;
+                                    continue;
+                                }
                                 // A copy's snapshot and write, and a quad's two triangles,
                                 // must use the same grid even across host batch boundaries.
                                 if (job.Command.Kind != 12 &&
                                     (!scanoutInProgress || (job.Command.Kind == 8 && (job.Command.Flags & 1024u) != 0)) &&
                                     job.Command.Kind != 6 && (job.Command.Kind != 0 || (job.Command.Flags & 256u) == 0))
                                 {
-                                    int scaleResult = ChangeRenderScale(job.DisplayHeight);
+                                    int scaleResult = ChangeRenderScale();
                                     if (scaleResult < 0) { Volatile.Write(ref error, scaleResult); return; }
                                 }
                                 int end = i;
@@ -331,7 +379,7 @@ namespace PX86.PS1Emulator.GPU
                                 {
                                     ref Job next = ref batch.Jobs[end];
                                     ref Draw draw = ref next.Command;
-                                    if (next.DisplayHeight != job.DisplayHeight || draw.Kind > 1 || (draw.Flags & 16) != 0)
+                                    if (draw.Kind > 1 || (draw.Flags & 16) != 0)
                                         break;
 
                                     Rectangle destination = new(draw.Left, draw.Top, draw.Width, draw.Height);
@@ -362,11 +410,27 @@ namespace PX86.PS1Emulator.GPU
                                 if (job.Command.Kind == 8 && (job.Command.Flags & 512u) != 0)
                                     scanoutInProgress = true;
                                 Record(ref job);
+                                if (job.FrameSerial != 0) lastScanoutTicks = Stopwatch.GetTimestamp();
                                 if (job.Command.Kind == 12) scanoutInProgress = false;
                                 job = default;
                                 i++;
                             }
                             device.SubmitRecordedWork();
+                            if (batch.ReadbackSerial != 0)
+                            {
+                                // This batch ends at C0. No later GP0 work is
+                                // needed for the result, and no second queue job
+                                // or CPU-side fence is necessary for DMA.
+                                device.WaitForSubmittedWork();
+                                fixed (uint* output = batch.Readback!)
+                                {
+                                    long bytes = (long)batch.Readback!.Length * sizeof(uint);
+                                    Buffer.MemoryCopy(readMapped, output, bytes, bytes);
+                                }
+                                Volatile.Write(ref completedReadbackSerial, batch.ReadbackSerial);
+                                batch.Readback = null;
+                                batch.ReadbackSerial = 0;
+                            }
                             CollectPresentedFrames();
                             Interlocked.Add(ref workerTicks, Stopwatch.GetTimestamp() - start);
                             Interlocked.Increment(ref completedBatches);
@@ -387,6 +451,8 @@ namespace PX86.PS1Emulator.GPU
                                     break;
 
                                 case 2:
+                                    pendingScanoutWidth = pendingScanoutHeight = 0;
+                                    lastScanoutTicks = lastPresentationTicks = 0;
                                     scanoutInProgress = false;
                                     hasPresentedScanout = false;
                                     device.BeginRecording();
@@ -401,6 +467,8 @@ namespace PX86.PS1Emulator.GPU
                                     break;
 
                                 case 3:
+                                    pendingScanoutWidth = pendingScanoutHeight = 0;
+                                    lastScanoutTicks = lastPresentationTicks = 0;
                                     device.WaitIdle();
                                     CollectPresentedFrames();
                                     hasPresentedScanout = false;
@@ -442,6 +510,8 @@ namespace PX86.PS1Emulator.GPU
                                 }
                                 case 5:
                                 {
+                                    pendingScanoutWidth = pendingScanoutHeight = 0;
+                                    lastScanoutTicks = lastPresentationTicks = 0;
                                     scanoutInProgress = false;
                                     hasPresentedScanout = false;
                                     device.WaitForSubmittedWork();
@@ -464,6 +534,10 @@ namespace PX86.PS1Emulator.GPU
                             Volatile.Write(ref batch.Completed, 1);
                         }
                         retired.Set();
+                        // Do not starve presentation if uncapped guest work keeps
+                        // the queue nonempty. Host presentation remains a separate
+                        // submission and never precedes an outstanding C0 result.
+                        if (!readbackBatch) PresentPendingScanout();
                     }
                 }
             }

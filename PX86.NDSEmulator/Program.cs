@@ -1,6 +1,15 @@
 using PX86.PINE;
-using PX86;
-using System.Threading;
+using System.IO;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Runtime.InteropServices;
+using PX86.NDSEmulator.HWController;
+using PX86.NDSEmulator.Memory;
+using Hardware = PX86.NDSEmulator.HWController.HWController;
+using ARM9Processor = PX86.NDSEmulator.ARM9.ARM9;
+using ARM7Processor = PX86.NDSEmulator.ARM7.ARM7;
+using PX86.Menus.ConsoleSettings;
 
 namespace PX86.NDSEmulator
 {
@@ -10,60 +19,705 @@ namespace PX86.NDSEmulator
 
         public static Program? instance;
 
+        private const string ConsoleName = NintendoDS.Console;
         private readonly GraphicsSystem gs;
+        public ARM9Processor arm9 = null!;
+        public ARM7Processor arm7 = null!;
+        private const int CpuSliceCycles = 128;
+        private const long ARM9Clock = 67027964;
+        private volatile bool limit = true;
+        private volatile bool paused;
+        private volatile bool running;
+        public bool LiveControlsPaused => paused;
+        private Hardware hw = null!;
+        private PPUVulkan renderer = null!;
+        internal string loadedGameFile = string.Empty;
+        private string pendingState = string.Empty;
+        private string gameTitle = string.Empty;
+        private enum BootMode { Full, Fast, BIOS }
+        private BootMode bootMode;
+
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
+
         public Program(GraphicsSystem graphics)
         {
             instance = this;
             gs = graphics;
         }
 
-        public string ReadError()
+        public string ReadError() => ErrorMessageString;
+
+        public void SetFpsLimit(bool enabled) => limit = enabled;
+
+        public void ApplyLiveSettings(bool fpsLimit)
         {
-            return ErrorMessageString;
+            limit = fpsLimit;
+            GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            if (renderer != null)
+            {
+                renderer.SetOrientation(Settings.GetString("screen_orientation", ConsoleName));
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+                renderer.SetGraphicsMode(Settings.GetString("graphics_mode", ConsoleName));
+                renderer.SetOutputSize(Settings.GetString("output_size", ConsoleName));
+            }
         }
+
         public void Init()
         {
+            if (arm9 != null) return;
+            ErrorMessageString = string.Empty;
 
+            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName);
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(directory, "BIOS"));
+                Directory.CreateDirectory(Path.Combine(directory, "SaveStates"));
+                Directory.CreateDirectory(Path.Combine(directory, "RomData"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ErrorMessageString = "Nintendo DS directory initialization failed: " + ex.Message;
+                return;
+            }
+
+            Array.Clear(RAM.MainRAM);
+            Array.Clear(RAM.SharedWRAM);
+            Array.Clear(RAM.ARM7_WRAM);
+            Array.Clear(RAM.ARM9_HW_REGS);
+            Array.Clear(RAM.ARM7_HW_REGS);
+            arm9 = new ARM9Processor();
+            arm7 = new ARM7Processor();
+            arm9.Init();
+            arm7.Init();
+            hw = new Hardware(arm9, arm7);
+
+            SidePanel = new SidePanel("Nintendo DS Panel", "NDS");
+            SetupSidePanel();
+            limit = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
         }
 
         private void SetupSidePanel()
         {
+            SidePanel.AddStateButton("Playback", [
+                new SidePanel.ButtonState("Resources/SidePanel/Play.png", "Play / Resume", () => CrossThreadCMD.SendUI("resume")),
+                new SidePanel.ButtonState("Resources/SidePanel/Pause.png", "Pause", () => CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause))
+            ], 0, 0, SidePanel.Alignment.Top);
+            SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, SidePanel.Alignment.Top,
+                () =>
+                {
+                    if (paused)
+                    {
+                        Stop();
+                        CrossThreadCMD.SendUI("stop");
+                    }
+                    else
+                        CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
+                });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, SidePanel.Alignment.Top,
+                () =>
+                {
+                    if (paused)
+                        CrossThreadCMD.SendUI("restart");
+                    else
+                        CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+                });
+            SidePanel.AddStateButton("Metrics",
+            [
+                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, SidePanel.Alignment.Bottom);
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.SetSaveStateConsole(ConsoleName);
+            SidePanel.AddConsoleButtons(ConsoleName);
+        }
 
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel.SetButtonState("Metrics", visible ? 1 : 0);
         }
 
         public bool LoadGame(string romFile)
         {
-            return false;
+            if (arm9 == null || arm7 == null || hw == null)
+            {
+                ErrorMessageString = "Nintendo DS hardware is not initialized.";
+                return false;
+            }
+            if (hw.cartridge.backup.Flush() < 0)
+            {
+                ErrorMessageString = hw.cartridge.backup.Error;
+                return false;
+            }
+            if (!string.Equals(Path.GetExtension(romFile), ".nds", StringComparison.OrdinalIgnoreCase))
+            {
+                ErrorMessageString = "Nintendo DS requires an .nds ROM.";
+                return false;
+            }
+            try
+            {
+                string path = Path.GetFullPath(romFile);
+                using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (hw.cartridge.LoadROM(stream) < 0)
+                {
+                    ErrorMessageString = "Invalid Nintendo DS cartridge size.";
+                    return false;
+                }
+                loadedGameFile = path;
+                pendingState = string.Empty;
+                paused = false;
+                bootMode = BootMode.Full;
+                gameTitle = string.IsNullOrWhiteSpace(CrossThreadCMD.UI_GAME_TITLE)
+                    ? Path.GetFileNameWithoutExtension(romFile) : CrossThreadCMD.UI_GAME_TITLE;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                ErrorMessageString = "Nintendo DS ROM could not be opened: " + ex.Message;
+                return false;
+            }
+            ErrorMessageString = string.Empty;
+            return true;
         }
 
-        public bool LoadFile(string exeFile)
+        public bool LoadFile(string exeFile) => LoadGame(exeFile);
+
+        public int FastStart(string file, int mode)
         {
-            return false;
+            if (mode != 0)
+            {
+                ErrorMessageString = "Nintendo DS unsupported boot mode: " + mode;
+                return -2;
+            }
+            if (!LoadGame(file)) return -2;
+            bootMode = BootMode.Fast;
+            return Start();
         }
 
-        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => [];
-        public int GetSelectedSaveStateSlot(string gameFile) => -1;
-        public bool SelectSaveStateSlot(string gameFile, int slot) => false;
-        public bool PrepareState(int slot) => false;
+        public bool EjectGame()
+        {
+            if (hw == null)
+            {
+                ErrorMessageString = "Nintendo DS hardware is not initialized.";
+                return false;
+            }
+            if (hw.cartridge.backup.Detach() < 0)
+            {
+                ErrorMessageString = hw.cartridge.backup.Error;
+                return false;
+            }
+            hw.cartridge.ROMSize = 0;
+            loadedGameFile = pendingState = string.Empty;
+            gameTitle = "BIOS";
+            bootMode = BootMode.BIOS;
+            paused = false;
+            ErrorMessageString = string.Empty;
+            return true;
+        }
+
+        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => SidePanel.GetQuickPlaySlots(ConsoleName, gameFile);
+        public int GetSelectedSaveStateSlot(string gameFile)
+        {
+            int slot = SidePanel.GetQuickPlayIndex(ConsoleName, gameFile);
+            return SidePanel.GetQuickPlayPath(ConsoleName, gameFile, slot).Length != 0 ? slot : -1;
+        }
+        public bool SelectSaveStateSlot(string gameFile, int slot) => SidePanel.SetQuickPlayIndex(ConsoleName, gameFile, slot);
+        public bool PrepareState(int slot)
+        {
+            pendingState = SidePanel.GetQuickPlayPath(ConsoleName, loadedGameFile, slot);
+            if (pendingState.Length != 0) return true;
+            ErrorMessageString = "Nintendo DS save-state slot not found: " + slot;
+            return false;
+        }
 
         public int Restart()
         {
-            // No executable core or command loop exists in this backend yet.
-            return -1;
+            Stop();
+            return Start();
         }
 
         public int Start()
         {
+            // Restart leaves the current session before entering another one.
+            // Never retain nested Start/RunEmulator frames across restarts.
+            int result;
+            do { result = StartSession(); }
+            while (result == (int)CrossThreadCMD.CMD.Restart);
+            return result;
+        }
 
-            return -1;
+        private int StartSession()
+        {
+            if (arm9 == null || arm7 == null || hw == null)
+            {
+                ErrorMessageString = "Nintendo DS hardware is not initialized.";
+                return -2;
+            }
+            if (bootMode != BootMode.BIOS && (loadedGameFile.Length == 0 || hw.cartridge.ROMSize < 0x200))
+            {
+                ErrorMessageString = "Load a Nintendo DS ROM before starting.";
+                return -2;
+            }
+            ErrorMessageString = string.Empty;
+            bool coldStart = !paused && pendingState.Length == 0;
+
+            if (!paused)
+            {
+                string? bios9 = Settings.GetString("bios9_file", ConsoleName);
+                string? bios7 = Settings.GetString("bios7_file", ConsoleName);
+                string? firmwareFile = Settings.GetString("firmware_file", ConsoleName);
+                string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "BIOS");
+                if (string.IsNullOrWhiteSpace(bios9)) bios9 = Path.Combine(directory, "bios9.bin");
+                if (string.IsNullOrWhiteSpace(bios7)) bios7 = Path.Combine(directory, "bios7.bin");
+                if (string.IsNullOrWhiteSpace(firmwareFile)) firmwareFile = Path.Combine(directory, "firmware.bin");
+                try
+                {
+                    using FileStream bios9Stream = new(Path.GetFullPath(bios9, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using FileStream bios7Stream = new(Path.GetFullPath(bios7, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using FileStream firmwareStream = new(Path.GetFullPath(firmwareFile, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (bios9Stream.Length != RAM.SIZE_ARM9_BIOS || bios7Stream.Length != RAM.SIZE_ARM7_BIOS)
+                    {
+                        ErrorMessageString = "Nintendo DS requires a 4 KiB ARM9 BIOS and a 16 KiB ARM7 BIOS.";
+                        return -2;
+                    }
+                    if (firmwareStream.Length != 0x40000 && firmwareStream.Length != 0x80000)
+                    {
+                        ErrorMessageString = "Nintendo DS requires 256 or 512 KiB DS/DS Lite firmware.";
+                        return -2;
+                    }
+                    bios9Stream.ReadExactly(RAM.ARM9_BIOS);
+                    bios7Stream.ReadExactly(RAM.ARM7_BIOS);
+                    hw.firmware.Load(firmwareStream);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    ErrorMessageString = "Nintendo DS BIOS/firmware load failed: " + ex.Message;
+                    return -2;
+                }
+
+                if (bootMode != BootMode.BIOS)
+                {
+                    string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(loadedGameFile))));
+                    string backupPath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "RomData", hash + ".bin");
+                    // Quick Play restores the recorded hardware, even if the ROM's
+                    // backup declaration is ambiguous or the manual setting changed.
+                    int backupResult = pendingState.Length != 0
+                        ? hw.cartridge.backup.PrepareStateLoad(backupPath)
+                        : hw.cartridge.LoadBackup(backupPath, Settings.GetString("backup_type", ConsoleName) ?? Backup.Automatic);
+                    if (backupResult < 0)
+                    {
+                        ErrorMessageString = hw.cartridge.backup.Error;
+                        return -2;
+                    }
+                }
+
+                Array.Clear(RAM.VRAM);
+                Array.Clear(RAM.Palette);
+                Array.Clear(RAM.OAM);
+                Array.Clear(RAM.MainRAM);
+                Array.Clear(RAM.SharedWRAM);
+                Array.Clear(RAM.ARM7_WRAM);
+                Array.Clear(RAM.ITCM);
+                Array.Clear(RAM.DTCM);
+                Array.Clear(RAM.ARM9_HW_REGS);
+                Array.Clear(RAM.ARM7_HW_REGS);
+                // Active-low idle input state.
+                fixed (byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS)
+                {
+                    *(ushort*)(r9 + 0x130) = *(ushort*)(r7 + 0x130) = 0x03FF;
+                    *(ushort*)(r7 + 0x136) = 0x007F;
+                }
+                arm9.Reset();
+                arm7.Reset();
+                hw.Reset();
+                limit = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
+                if (renderer != null) renderer.Reset(coldStart);
+                if (pendingState.Length != 0)
+                {
+                    string path = pendingState;
+                    pendingState = string.Empty;
+                    if (!SaveStates.SaveState.Load(path, hw))
+                    {
+                        ErrorMessageString = "Nintendo DS save-state load failed: " + path;
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, ErrorMessageString);
+                        return -2;
+                    }
+                    ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state loaded: " + path);
+                }
+                else if (bootMode == BootMode.Fast)
+                {
+                    int bootResult = hw.BootCartridge();
+                    if (bootResult < 0)
+                    {
+                        ErrorMessageString = hw.LastError;
+                        return bootResult;
+                    }
+                }
+            }
+
+            // Only recreate a failed renderer. Normal launches retain it.
+            if (renderer != null && renderer.Result < 0)
+            {
+                renderer.Dispose();
+                renderer = null!;
+            }
+            if (renderer == null)
+            {
+                renderer = new PPUVulkan(gs, hw.ppu);
+                renderer.Reset(coldStart);
+                ApplyLiveSettings(limit);
+                int graphicsResult = renderer.Init();
+                if (graphicsResult < 0)
+                {
+                    ErrorMessageString = "Nintendo DS Vulkan initialization: " + renderer.ErrorContext;
+                    renderer.Dispose();
+                    renderer = null!;
+                    return graphicsResult;
+                }
+            }
+            ApplyLiveSettings(limit);
+            if (renderer.Activate() < 0)
+            {
+                ErrorMessageString = "Nintendo DS Vulkan presentation: " + renderer.ErrorContext;
+                Stop();
+                return -2;
+            }
+            if (GameConsole.Audio.Init(32728) < 0)
+            {
+                ErrorMessageString = "Nintendo DS audio initialization failed.";
+                Stop();
+                return -2;
+            }
+            GameConsole.Audio.Clear();
+            GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            gs.LinkResize(renderer.Resize);
+            gs.LinkInput(hw.controller.keyboard.KeyDown, hw.controller.keyboard.KeyUp, InputLost, MouseInput);
+            PPUVulkan cursorRenderer = renderer;
+            gs.LinkGameCursor((x, y) => running && cursorRenderer.MapPointer(x, y, out _, out _), crosshair: true);
+            paused = false;
+            running = true;
+            gs.SetCaptionRates(string.Empty);
+            gs.SetCaptionPlaying("[NDS] " + gameTitle);
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            int result = RunEmulator();
+            running = false;
+            if (result < 0 || result == (int)CrossThreadCMD.CMD.Restart)
+            {
+                Stop();
+                if (renderer.Result < 0 || hw.cartridge.backup.Dirty) return -2;
+            }
+            return result;
+        }
+
+        private int RunEmulator()
+        {
+            long origin = Stopwatch.GetTimestamp();
+            long scheduledCycles = 0;
+            long nextLimiterCheck = ARM9Clock / 200;
+            bool previousLimit = limit;
+            long rateTimestamp = origin;
+            ulong rateVBlanks = hw.ppu.Frames, rateFrames = renderer.PresentedFrames;
+            long rateARM9 = arm9.runState->Count, rateARM7 = arm7.runState->Count;
+            long ticks9 = 0, ticks7 = 0, ticksHW = 0;
+            long rateCaptureLines = renderer.CaptureLines, rateCaptureDispatches = renderer.CaptureDispatches;
+            long rateCaptureWait = renderer.CaptureWaitTicks, rateCaptureUpload = renderer.CaptureUploadBytes;
+            long ratePresentTicks = Interlocked.Read(ref renderer.PresentationTicks);
+            SystemMetrics.Reset();
+            while (true)
+            {
+                switch ((CrossThreadCMD.CMD)CrossThreadCMD.GameCMD)
+                {
+                    case CrossThreadCMD.CMD.Pause:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (hw.cartridge.backup.Flush() < 0)
+                        {
+                            ErrorMessageString = hw.cartridge.backup.Error;
+                            return -2;
+                        }
+                        hw.spi.touchscreen.Release();
+                        renderer.Stop();
+                        if (renderer.Result < 0)
+                        {
+                            ErrorMessageString = "Nintendo DS Vulkan: " + renderer.ErrorContext;
+                            return -2;
+                        }
+                        paused = true;
+                        GameConsole.Audio.Clear();
+                        return 0;
+                    case CrossThreadCMD.CMD.Stop:
+                    case CrossThreadCMD.CMD.Exit:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop();
+                        CrossThreadCMD.SendUI("stop");
+                        return hw.cartridge.backup.Dirty || renderer.Result < 0 ? -2 : 0;
+                    case CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return (int)CrossThreadCMD.CMD.Restart;
+                    case CrossThreadCMD.CMD.SaveState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveStates.SaveState.Save(path, hw))
+                        {
+                            SidePanel.SaveStateComplete();
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state saved: " + path);
+                        }
+                        else
+                        {
+                            SidePanel.SaveStateFailed();
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "NDS state save failed: " + path);
+                        }
+                        origin = rateTimestamp = Stopwatch.GetTimestamp();
+                        scheduledCycles = 0;
+                        nextLimiterCheck = ARM9Clock / 200;
+                        rateVBlanks = hw.ppu.Frames; rateFrames = renderer.PresentedFrames;
+                        rateARM9 = arm9.runState->Count; rateARM7 = arm7.runState->Count;
+                        ticks9 = ticks7 = ticksHW = 0;
+                        rateCaptureLines = renderer.CaptureLines; rateCaptureDispatches = renderer.CaptureDispatches;
+                        rateCaptureWait = renderer.CaptureWaitTicks; rateCaptureUpload = renderer.CaptureUploadBytes;
+                        ratePresentTicks = Interlocked.Read(ref renderer.PresentationTicks);
+                        continue;
+                    }
+                    case CrossThreadCMD.CMD.LoadState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        renderer.Reset();
+                        if (SaveStates.SaveState.Load(path, hw))
+                        {
+                            GameConsole.Audio.Clear();
+                            ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state loaded: " + path);
+                        }
+                        else ConsoleOutput.PrintLine(ConsoleColor.Red, "NDS state load failed: " + path);
+                        origin = rateTimestamp = Stopwatch.GetTimestamp();
+                        scheduledCycles = 0;
+                        nextLimiterCheck = ARM9Clock / 200;
+                        rateVBlanks = hw.ppu.Frames; rateFrames = renderer.PresentedFrames;
+                        rateARM9 = arm9.runState->Count; rateARM7 = arm7.runState->Count;
+                        ticks9 = ticks7 = ticksHW = 0;
+                        rateCaptureLines = renderer.CaptureLines; rateCaptureDispatches = renderer.CaptureDispatches;
+                        rateCaptureWait = renderer.CaptureWaitTicks; rateCaptureUpload = renderer.CaptureUploadBytes;
+                        ratePresentTicks = Interlocked.Read(ref renderer.PresentationTicks);
+                        continue;
+                    }
+                    case CrossThreadCMD.CMD.None:
+                        break;
+                    default:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        break;
+                }
+
+                if (renderer.Result < 0)
+                {
+                    ErrorMessageString = "Nintendo DS Vulkan: " + renderer.ErrorContext;
+                    return -2;
+                }
+                bool measure = SystemMetrics.Enabled;
+                long stamp = measure ? Stopwatch.GetTimestamp() : 0;
+                arm9.tlb.LastAccessWidth = 0;
+                long result = arm9.RunX(CpuSliceCycles);
+                if (result < 0)
+                {
+                    ErrorMessageString = arm9.LastError;
+                    if (arm9.tlb.LastAccessWidth != 0)
+                        ErrorMessageString += $"; memory {(arm9.tlb.LastAccessWrite ? "write" : "read")} {arm9.tlb.LastAccessWidth} at {arm9.tlb.LastAccessAddress:X8} (type={arm9.tlb.LastAccessType})";
+                    if (arm9.tlb.LastAccessWidth != 0 && (arm9.tlb.LastAccessAddress is >= 0x040001A0 and <= 0x040001BB or 0x04100010))
+                        ErrorMessageString += "; " + hw.cartridge.ErrorContext;
+                    if (arm9.tlb.LastAccessWidth != 0 && arm9.tlb.LastAccessAddress is >= 0x04000400 and <= 0x040005C8)
+                        ErrorMessageString += "; " + hw.ppu.geometry.ErrorContext;
+                    ErrorMessageString += $"; CPSR={(*arm9.CPSR):X8} R12={arm9.GPr[12].u32:X8} SP={arm9.GPr[13].u32:X8} LR={arm9.GPr[14].u32:X8}";
+                    fixed (byte* regs = RAM.ARM9_HW_REGS)
+                        ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(regs + 0x304):X4} DISPCNT_A={*(uint*)regs:X8} DISPCNT_B={*(uint*)(regs + 0x1000):X8} VCOUNT={*(ushort*)(regs + 6)} VBlanks={hw.ppu.Frames}";
+                    return (int)result;
+                }
+                if (measure) { long t = Stopwatch.GetTimestamp(); ticks9 += t - stamp; stamp = t; }
+                arm7.tlb.LastAccessWidth = 0;
+                result = arm7.RunX(CpuSliceCycles / 2);
+                if (result < 0)
+                {
+                    ErrorMessageString = arm7.LastError;
+                    if (arm7.tlb.LastAccessWidth != 0)
+                        ErrorMessageString += $"; memory {(arm7.tlb.LastAccessWrite ? "write" : "read")} {arm7.tlb.LastAccessWidth} at {arm7.tlb.LastAccessAddress:X8} (type={arm7.tlb.LastAccessType})";
+                    if (arm7.tlb.LastAccessWidth != 0 && (arm7.tlb.LastAccessAddress is >= 0x040001A0 and <= 0x040001BB or 0x04100010))
+                        ErrorMessageString += "; " + hw.cartridge.ErrorContext;
+                    ErrorMessageString += $"; CPSR={(*arm7.CPSR):X8} R12={arm7.GPr[12].u32:X8} SP={arm7.GPr[13].u32:X8} LR={arm7.GPr[14].u32:X8}";
+                    fixed (byte* regs = RAM.ARM9_HW_REGS)
+                        ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(regs + 0x304):X4} DISPCNT_A={*(uint*)regs:X8} DISPCNT_B={*(uint*)(regs + 0x1000):X8} VCOUNT={*(ushort*)(regs + 6)} VBlanks={hw.ppu.Frames}";
+                    return (int)result;
+                }
+                if (measure) { long t = Stopwatch.GetTimestamp(); ticks7 += t - stamp; stamp = t; }
+                ulong frame = hw.ppu.Frames;
+                result = hw.SystemAdvance(CpuSliceCycles / 2);
+                if (result < 0)
+                {
+                    ErrorMessageString = hw.LastError;
+                    return (int)result;
+                }
+                if (hw.ppu.Frames != frame)
+                    renderer.QueueFrame();
+                if (measure) ticksHW += Stopwatch.GetTimestamp() - stamp;
+                scheduledCycles += CpuSliceCycles;
+
+                if (scheduledCycles < nextLimiterCheck) continue;
+                nextLimiterCheck = scheduledCycles + ARM9Clock / 200;
+                long now = Stopwatch.GetTimestamp();
+                long rateElapsed = now - rateTimestamp;
+                if (rateElapsed >= Stopwatch.Frequency)
+                {
+                    if (hw.cartridge.backup.Flush() < 0)
+                    {
+                        ErrorMessageString = hw.cartridge.backup.Error;
+                        return -2;
+                    }
+                    double seconds = (double)rateElapsed / Stopwatch.Frequency;
+                    ulong frames = renderer.PresentedFrames;
+                    ulong vblanks = hw.ppu.Frames;
+                    long count9 = arm9.runState->Count, count7 = arm7.runState->Count;
+                    double vbs = (vblanks - rateVBlanks) / seconds;
+                    double fps = (frames - rateFrames) / seconds;
+                    gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    if (SystemMetrics.Enabled)
+                        gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, count9 - rateARM9, count7 - rateARM7,
+                            limit, arm9, arm7, hw, ticks9, ticks7, ticksHW,
+                            renderer.CaptureLines - rateCaptureLines, renderer.CaptureDispatches - rateCaptureDispatches,
+                            renderer.CaptureWaitTicks - rateCaptureWait, renderer.CaptureUploadBytes - rateCaptureUpload,
+                            Interlocked.Read(ref renderer.PresentationTicks) - ratePresentTicks));
+                    rateTimestamp = now;
+                    rateFrames = frames; rateVBlanks = vblanks;
+                    rateARM9 = count9; rateARM7 = count7;
+                    ticks9 = ticks7 = ticksHW = 0;
+                    rateCaptureLines = renderer.CaptureLines; rateCaptureDispatches = renderer.CaptureDispatches;
+                    rateCaptureWait = renderer.CaptureWaitTicks; rateCaptureUpload = renderer.CaptureUploadBytes;
+                    ratePresentTicks = Interlocked.Read(ref renderer.PresentationTicks);
+                }
+                if (previousLimit != limit)
+                {
+                    previousLimit = limit;
+                    origin = now;
+                    scheduledCycles = 0;
+                    nextLimiterCheck = ARM9Clock / 200;
+                }
+                if (!limit) continue;
+                long target = origin + (long)(scheduledCycles * ((double)Stopwatch.Frequency / ARM9Clock));
+                if (now - target > Stopwatch.Frequency / 250)
+                {
+                    origin += now - target;
+                    continue;
+                }
+                while (limit && Stopwatch.GetTimestamp() < target && CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None)
+                    Thread.SpinWait(8);
+            }
+        }
+
+        private void InputLost()
+        {
+            hw.controller.keyboard.InputLost();
+            hw.spi.touchscreen.Release();
+        }
+
+        private void MouseInput(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
+        {
+            if (message is 0x0202 or 0x02A3 or 0x0215 || !running || paused)
+            {
+                hw.spi.touchscreen.Release();
+                return;
+            }
+            if (message is not (0x0200 or 0x0201 or 0x0203)) return;
+            // Request leave notifications so a drag outside the surface cannot leave the pen down.
+            var tracking = new TRACKMOUSEEVENT
+            {
+                cbSize = (uint)sizeof(TRACKMOUSEEVENT),
+                dwFlags = 2,
+                hwndTrack = hwnd
+            };
+            TrackMouseEvent(ref tracking);
+            if (message == 0x0200 && (wParam.ToInt64() & 1) == 0)
+            {
+                hw.spi.touchscreen.Release();
+                return;
+            }
+            long packed = lParam.ToInt64();
+            int clientX = (short)(packed & 0xFFFF);
+            int clientY = (short)((packed >> 16) & 0xFFFF);
+            if (renderer.MapPointer(clientX, clientY, out int x, out int y))
+                hw.spi.touchscreen.SetContact(x, y);
+            else
+                hw.spi.touchscreen.Release();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TRACKMOUSEEVENT
+        {
+            public uint cbSize, dwFlags;
+            public IntPtr hwndTrack;
+            public uint dwHoverTime;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT tracking);
+
+        public void Stop()
+        {
+            running = paused = false;
+            if (hw != null)
+            {
+                hw.spi.touchscreen.Release();
+                if (hw.cartridge.backup.Flush() < 0)
+                    ErrorMessageString += (ErrorMessageString.Length == 0 ? "" : "; ") + hw.cartridge.backup.Error;
+            }
+            if (renderer != null)
+            {
+                renderer.Stop();
+                if (renderer.Result < 0 && ErrorMessageString.Length == 0)
+                    ErrorMessageString = "Nintendo DS Vulkan: " + renderer.ErrorContext;
+            }
+            GameConsole.Audio.Stop();
+            gs.HideDebugger();
+            if (SidePanel != null)
+                SetMetricsVisible(false);
+            else
+                gs.HideMetrics();
+            gs.ClearConsoleCallbacks();
         }
 
         public void TearDown()
-        { 
-
+        {
+            // Only the active session owns the shared callbacks and caption.
+            if (running || paused)
+                Stop();
+            if (renderer != null)
+            {
+                renderer.Dispose();
+                renderer = null!;
+            }
+            arm9?.Dispose();
+            arm7?.Dispose();
+            arm9 = null!;
+            arm7 = null!;
+            if (hw != null)
+            {
+                hw.cartridge.ROMSize = 0;
+                hw.cartridge.ROM = [];
+                hw.firmware.Data = [];
+                hw = null!;
+            }
+            paused = false;
+            loadedGameFile = string.Empty;
+            pendingState = string.Empty;
+            gameTitle = string.Empty;
+            bootMode = BootMode.Full;
+            SidePanel = null!;
         }
     }
 }

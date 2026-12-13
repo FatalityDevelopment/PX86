@@ -60,10 +60,12 @@ namespace PX86.PS1Emulator.HWController
                         RAM.HW_REGS[0x70 >> 2] |= 0x200;
                     }
                 }
-                long filtered = 0;
-                int index = (pos - 38) & 63;
-                for (int tap = 0; tap < 39; tap++)
-                    filtered += history[channel * 128 + index + tap] * ReverbCoefficients[tap];
+                int index = channel * 128 + ((pos - 38) & 63);
+                // Symmetric 39-tap FIR: combine mirrored samples and omit
+                // exactly-zero odd taps. Preserve the original final rounding.
+                long filtered = (long)history[index + 19] * ReverbCoefficients[19];
+                for (int tap = 0; tap < 19; tap += 2)
+                    filtered += (long)(history[index + tap] + history[index + 38 - tap]) * ReverbCoefficients[tap];
                 int input = ((int)Math.Clamp(filtered >> 15, -32768L, 32767L) * (short)regs[(0xDFC + side) >> 1]) >> 15;
                 int wall = (short)regs[0xDCE >> 1];
                 int iir = (short)regs[0xDC4 >> 1];
@@ -98,12 +100,14 @@ namespace PX86.PS1Emulator.HWController
             reverbChannel ^= 1;
             if (channel != 0) reverbOffset = (reverbOffset + 1) % length;
             int outputIndex = (reverbPosition - 39) & 63;
-            long outputLeft = 0, outputRight = 0;
-            for (int tap = 0; tap < 39; tap++)
+            int centerCoefficient = ReverbCoefficients[19] * 2;
+            long outputLeft = (long)history[256 + outputIndex + 19] * centerCoefficient;
+            long outputRight = (long)history[384 + outputIndex + 19] * centerCoefficient;
+            for (int tap = 0; tap < 19; tap += 2)
             {
                 int coefficient = ReverbCoefficients[tap] * 2;
-                outputLeft += history[256 + outputIndex + tap] * coefficient;
-                outputRight += history[384 + outputIndex + tap] * coefficient;
+                outputLeft += (long)(history[256 + outputIndex + tap] + history[256 + outputIndex + 38 - tap]) * coefficient;
+                outputRight += (long)(history[384 + outputIndex + tap] + history[384 + outputIndex + 38 - tap]) * coefficient;
             }
             resultLeft = ((int)Math.Clamp(outputLeft >> 15, -32768L, 32767L) * (short)regs[0xD84 >> 1]) >> 15;
             resultRight = ((int)Math.Clamp(outputRight >> 15, -32768L, 32767L) * (short)regs[0xD86 >> 1]) >> 15;

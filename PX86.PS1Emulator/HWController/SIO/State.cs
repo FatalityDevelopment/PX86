@@ -37,6 +37,8 @@ namespace PX86.PS1Emulator.HWController
             writer.Write(pad.padWatchdog);
             writer.Write(pad.padResponse);
             writer.Write(pad.motorMap);
+            writer.Write(controller1Port);
+            writer.Write(pads[0].connected);
         }
 
         internal void LoadState(BinaryReader reader, int version)
@@ -83,6 +85,9 @@ namespace PX86.PS1Emulator.HWController
                 reader.BaseStream.ReadExactly(pad.motorMap);
             }
             pad.seenAnalogSequence = Volatile.Read(ref pad.analogSequence);
+            controller1Port = version >= 10 ? reader.ReadInt32() : 1;
+            pads[0].connected = version < 10 || reader.ReadBoolean();
+            if (controller1Port is not (1 or 2)) throw new InvalidDataException("Invalid controller port.");
             if (pads[0].responseLength is < 0 or > 9 || pad.responseLength is < 0 or > 9)
                 throw new InvalidDataException("Invalid controller response length.");
             for (int i = 0; i < 2; i++)

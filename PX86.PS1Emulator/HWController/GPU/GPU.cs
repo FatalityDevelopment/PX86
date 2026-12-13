@@ -41,15 +41,8 @@ namespace PX86.PS1Emulator.HWController
         private int downloadIndex;
         private bool downloadPending;
         private bool downloadIssued;
+        private long downloadSerial; // Host-only result ticket; not guest state.
         private readonly Queue<(PS1Vulkan.Draw Command, uint[]? Data)> drawFIFO = new();
-        // Host output geometry only; not guest GPU state.
-        private int scanoutHeight;
-
-        private void ResetScanout()
-        {
-            scanoutHeight = 0;
-        }
-
         // Present one coherent VRAM image at the existing VBlank boundary.
         // The rasterizer commits primitives atomically, so constructing a scanout
         // from pieces captured around those commits invents intra-frame transitions.
@@ -73,15 +66,9 @@ namespace PX86.PS1Emulator.HWController
             }
             width = Math.Min(width, 1024);
             height = Math.Min(height, 512);
-            if ((displayFlags & 0x00800000u) == 0 && scanoutHeight != height)
-            {
-                renderer.SetDisplayHeight(height);
-                scanoutHeight = height;
-            }
-            int result = renderer.Enqueue(new PS1Vulkan.Draw
+            int result = renderer.Frame(new PS1Vulkan.Draw
             {
                 Kind = 8,
-                Flags = 512u | 1024u,
                 Width = width,
                 Height = height,
                 Count = (uint)height,
@@ -89,8 +76,6 @@ namespace PX86.PS1Emulator.HWController
                 DisplayFlags = displayFlags,
                 Start = (uint)(field ^ 1)
             });
-            if (result < 0) { LastError = renderer.ErrorContext; return result; }
-            result = renderer.Frame(new PS1Vulkan.Draw { Kind = 12, Width = width, Height = height });
             if (result < 0) LastError = renderer.ErrorContext;
             return result;
         }
@@ -115,12 +100,16 @@ namespace PX86.PS1Emulator.HWController
             textureDisableAllowed = false;
             upload = download = Array.Empty<uint>();
             downloadPending = downloadIssued = false;
+            downloadSerial = 0;
             drawFIFO.Clear();
-            ResetScanout();
             LastError = string.Empty;
         }
 
         public bool DMAReadReady => downloadIssued && downloadIndex < download.Length;
+        // GPUSTAT keeps reporting the guest C0 transfer state. The DMA engine
+        // can consume it only after Vulkan has produced the actual words.
+        internal bool DMAReadAvailable => DMAReadReady &&
+            (!downloadPending || downloadSerial == 0 || renderer.ReadVRAMReady(downloadSerial));
         // DREQ is a guest protocol condition, not host worker capacity.
         // Ordinary decoded operations are drained immediately; a pending read
         // can hold later commands in order until its data is consumed.
@@ -137,13 +126,14 @@ namespace PX86.PS1Emulator.HWController
                     {
                         if (downloadPending)
                         {
-                            int result = renderer.ReadVRAM(download);
+                            int result = renderer.ReadVRAM(download, downloadSerial);
                             if (result < 0)
                             {
                                 LastError = renderer.ErrorContext;
                                 return result;
                             }
                             downloadPending = false;
+                            downloadSerial = 0;
                         }
                         readLatch = download[downloadIndex++];
                         if (downloadIndex == download.Length)
@@ -223,6 +213,7 @@ namespace PX86.PS1Emulator.HWController
                                 download = Array.Empty<uint>();
                                 downloadIndex = 0;
                                 downloadPending = downloadIssued = false;
+                                downloadSerial = 0;
                                 Status &= ~0x08000000u;
                             }
                             packetCount = packetLength = uploadWords = uploadCount = uploadPixels = uploadStart = 0;
@@ -315,20 +306,26 @@ namespace PX86.PS1Emulator.HWController
                         continue;
                 }
 
-                int result = renderer.Enqueue(draw, job.Data);
-                if (result < 0)
-                {
-                    LastError = renderer.ErrorContext;
-                    return result;
-                }
-
+                int result;
                 if (draw.Kind == 7)
                 {
                     int words = (int)((draw.TransferWidth * draw.TransferHeight + 1u) / 2u);
                     download = new uint[words];
-                    downloadIndex = 0;
-                    downloadPending = downloadIssued = true;
-                    Status |= 0x08000000u;
+                    result = renderer.EnqueueReadVRAM(draw, download, out downloadSerial);
+                    if (result >= 0)
+                    {
+                        downloadIndex = 0;
+                        downloadPending = downloadIssued = true;
+                        Status |= 0x08000000u;
+                    }
+                }
+                else
+                    result = renderer.Enqueue(draw, job.Data);
+
+                if (result < 0)
+                {
+                    LastError = renderer.ErrorContext;
+                    return result;
                 }
             }
             return 0;

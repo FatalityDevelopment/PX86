@@ -51,7 +51,8 @@ namespace PX86
         private bool rawKeyboardRegistered;
         public Action OnFocusLost;
         public Action<IntPtr, uint, IntPtr, IntPtr> OnMouseMessage;
-        public Func<int, int, bool> OnGameCursor;
+        public volatile Func<int, int, bool> OnGameCursor;
+        internal bool GameCursorCrosshair;
         public Action OnBeforeProcessExit;
         public Action OnCloseRequested;
 
@@ -64,6 +65,8 @@ namespace PX86
         private readonly bool hidden;
         private WndProcDelegate wndProcThunk;
         private IntPtr gameReticleCursor;
+        private IntPtr arrowCursor;
+        private IntPtr crosshairCursor;
         private IntPtr windowIconLarge;
         private IntPtr windowIconSmall;
         private MetricsWindow metricsWindow;
@@ -395,6 +398,9 @@ namespace PX86
             wc.hInstance = GetModuleHandle(null);
             wc.lpszClassName = "PX86MainWindow";
             wc.hbrBackground = GetStockObject(4); // BLACK_BRUSH
+            arrowCursor = LoadCursor(IntPtr.Zero, (IntPtr)32512); // IDC_ARROW
+            crosshairCursor = LoadCursor(IntPtr.Zero, (IntPtr)32515); // IDC_CROSS
+            wc.hCursor = arrowCursor;
 
             RegisterClass(ref wc);
 
@@ -607,16 +613,26 @@ namespace PX86
                 case 0x0020: // WM_SETCURSOR
                     if (userInterface?.HandleHostPointer(msg, wParam, lParam) == true)
                         return (IntPtr)1;
-                    if (OnGameCursor != null && (lParam.ToInt64() & 0xFFFF) == 1 &&
-                        GetCursorPos(out POINT aim) && ScreenToClient(hWnd, ref aim) &&
-                        OnGameCursor(aim.x, aim.y))
+                    if ((lParam.ToInt64() & 0xFFFF) == 1) // HTCLIENT
                     {
-                        if (gameReticleCursor == IntPtr.Zero)
+                        var gameCursor = OnGameCursor;
+                        if (gameCursor != null && GetCursorPos(out POINT aim) &&
+                            ScreenToClient(hWnd, ref aim) && gameCursor(aim.x, aim.y))
                         {
-                            string cursorPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Resources", "Cursors", "AimReticle.cur");
-                            gameReticleCursor = LoadImage(IntPtr.Zero, cursorPath, 2, 0, 0, 0x10);
+                            if (GameCursorCrosshair)
+                            {
+                                SetCursor(crosshairCursor);
+                                return (IntPtr)1;
+                            }
+                            if (gameReticleCursor == IntPtr.Zero)
+                            {
+                                string cursorPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Resources", "Cursors", "AimReticle.cur");
+                                gameReticleCursor = LoadImage(IntPtr.Zero, cursorPath, 2, 0, 0, 0x10);
+                            }
+                            SetCursor(gameReticleCursor != IntPtr.Zero ? gameReticleCursor : crosshairCursor);
                         }
-                        SetCursor(gameReticleCursor != IntPtr.Zero ? gameReticleCursor : LoadCursor(IntPtr.Zero, (IntPtr)32515));
+                        else
+                            SetCursor(arrowCursor);
                         return (IntPtr)1;
                     }
                     break;

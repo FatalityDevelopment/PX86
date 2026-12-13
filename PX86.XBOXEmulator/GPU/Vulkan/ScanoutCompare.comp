@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer GuestMemory { uint words[]; } guest;
+layout(set=0,binding=3,std430) buffer PreviousScanout { uint previous[]; } scanout;
+layout(set=0,binding=4,std430) buffer ScanoutFlags { uint changed[]; } flags;
+struct Surface { uint address; uint pitch; uint bytes; uint logWidth; uint logHeight; uint x; uint y; };
+layout(push_constant,std430) uniform Parameters {
+    uint operation; uint width; uint height; uint mask; uint value; uint alpha;
+    Surface src; Surface dst;
+} pc;
+shared uint groupChanged;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if(gl_LocalInvocationIndex==0u) groupChanged=0u;
+    barrier();
+    if(p.x<pc.width&&p.y<pc.height) {
+        uint at=p.y*pc.width+p.x;
+        // CRTC scanout is validated pitched 16-bit or 32-bit guest memory.
+        uint address=pc.src.address+p.y*pc.src.pitch+p.x*pc.src.bytes;
+        uint pixel=guest.words[address>>2u];
+        if(pc.src.bytes==2u) pixel=(pixel>>((address&3u)*8u))&65535u;
+        if(pc.mask!=0u || scanout.previous[at]!=pixel) atomicOr(groupChanged,1u);
+        if((pixel & (pc.src.bytes==4u ? 0x00ffffffu : 0xffffu))!=0u) atomicOr(groupChanged,2u);
+        scanout.previous[at]=pixel;
+    }
+    barrier();
+    if(gl_LocalInvocationIndex==0u && groupChanged!=0u) atomicOr(flags.changed[pc.alpha],groupChanged);
+}

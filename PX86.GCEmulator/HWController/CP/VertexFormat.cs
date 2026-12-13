@@ -22,8 +22,8 @@ namespace PX86.GCEmulator.HWController
             // A direct position has no sentinel; indexed positions use 0xFF
             // or 0xFFFF to suppress that single vertex.
             public int PositionIndexOffset, PositionIndexWidth;
-            // Attributes read through an array index (Mode 2/3), in layout
-            // order: the only ones whose capture bound LoadVertices tracks.
+            // Array-indexed attributes whose capture bound can still grow.
+            // LoadVertices removes entries once their full range is covered.
             public int IndexedCount;
             public fixed byte Indexed[23];
             public bool Valid;
@@ -171,9 +171,12 @@ namespace PX86.GCEmulator.HWController
                     if (vertexAttributes[first + i].Mode > 1)
                         vertexAttributes[first + i].MaxIndex = vertexAttributes[first + i].Mode == 2 ? 255u : 65535u;
             for (int i = 0; i < layout.Count; i++)
-                if (vertexAttributes[first + i].Mode > 1)
+                if (vertexAttributes[first + i].Mode > 1 &&
+                    vertexAttributes[first + i].MaxIndex < (vertexAttributes[first + i].Mode == 2 ? 255u : 65535u))
                     layout.Indexed[layout.IndexedCount++] = (byte)i;
-            layout.RecordBytes = (layout.Bytes + 3) & ~3;
+            // The shader addresses individual FIFO bytes. Retain the guest
+            // stride so a complete burst copies directly into the capture.
+            layout.RecordBytes = layout.Bytes;
             layout.Valid = true;
             return 0;
         }

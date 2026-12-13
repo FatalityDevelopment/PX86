@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Optimize>true</Optimize>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>PX86.XBOXEmulator</RootNamespace>
+    <AssemblyName>PX86.XBOXEmulator</AssemblyName>
+    <XboxShaderOutput>$(BaseIntermediateOutputPath)$(Configuration)/$(TargetFramework)/XboxShaders/</XboxShaderOutput>
+    <XboxGlslc Condition="'$(XboxGlslc)' == '' and '$(VULKAN_SDK)' != ''">$(VULKAN_SDK)/Bin/glslc.exe</XboxGlslc>
+    <XboxGlslc Condition="'$(XboxGlslc)' == ''">glslc</XboxGlslc>
+    <XboxShaderOptions>-O --target-env=vulkan1.3</XboxShaderOptions>
+    <XboxShaderCompilerInput Condition="Exists('$(XboxGlslc)')">$(XboxGlslc)</XboxShaderCompilerInput>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PX86/PX86.csproj" />
+    <XboxShader Include="GPU/Vulkan/Kelvin.vert;GPU/Vulkan/Kelvin.frag;GPU/Vulkan/KelvinSampled.frag;GPU/Vulkan/KelvinNoDepth.frag;GPU/Vulkan/KelvinSampledNoDepth.frag;GPU/Vulkan/KelvinUnchanged.frag;GPU/Vulkan/KelvinSampledUnchanged.frag;GPU/Vulkan/KelvinDecode.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/Kelvin.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinTexel.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinFragment.glsl" />
+    <XboxShader Include="GPU/Vulkan/Surface.comp;GPU/Vulkan/ColorResolve.comp;GPU/Vulkan/ScanoutCompare.comp" />
+    <XboxShader Include="GPU/Vulkan/DepthResolve16.comp;GPU/Vulkan/DepthResolve24.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/DepthResolve.glsl" />
+    <UpToDateCheckInput Include="@(XboxShader);GPU/Vulkan/Kelvin.glsl;GPU/Vulkan/KelvinTexel.glsl;GPU/Vulkan/KelvinFragment.glsl;GPU/Vulkan/DepthResolve.glsl" />
+    <EmbeddedResource Include="$(XboxShaderOutput)Kelvin.vert.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.Kelvin.vert.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)Kelvin.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.Kelvin.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinDecode.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinDecode.comp.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampled.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampled.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinNoDepth.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinNoDepth.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampledNoDepth.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampledNoDepth.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinUnchanged.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinUnchanged.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampledUnchanged.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampledUnchanged.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)DepthResolve16.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.DepthResolve16.comp.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)DepthResolve24.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.DepthResolve24.comp.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)Surface.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.Surface.comp.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)ScanoutCompare.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.ScanoutCompare.comp.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)ColorResolve.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.ColorResolve.comp.spv" />
+  </ItemGroup>
+  <Target Name="PrepareXboxShaderBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MakeDir Directories="$(XboxShaderOutput)" />
+    <!-- Only compiler/options changes invalidate every shader. Editing unrelated C# project metadata does not. -->
+    <WriteLinesToFile File="$(XboxShaderOutput)compiler.options" Lines="$(XboxGlslc)|$(XboxShaderOptions)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup><FileWrites Include="$(XboxShaderOutput)compiler.options" /></ItemGroup>
+  </Target>
+  <Target Name="CompileXboxShaders" BeforeTargets="PrepareForBuild" DependsOnTargets="PrepareXboxShaderBuild" Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="%(XboxShader.FullPath);%(XboxShader.AdditionalInputs);$(XboxShaderOutput)compiler.options;$(XboxShaderCompilerInput)"
+          Outputs="$(XboxShaderOutput)%(XboxShader.Filename)%(XboxShader.Extension).spv">
+    <MakeDir Directories="$(XboxShaderOutput)" />
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)" Command="&quot;$(XboxGlslc)&quot; $(XboxShaderOptions) -I &quot;$(MSBuildProjectDirectory)/GPU/Vulkan&quot; &quot;%(XboxShader.FullPath)&quot; -o &quot;$(XboxShaderOutput)%(XboxShader.Filename)%(XboxShader.Extension).spv&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(XboxShaderOutput)%(XboxShader.Filename)%(XboxShader.Extension).spv" />
+    </ItemGroup>
+  </Target>
+  <Target Name="DeployConsoleBackend" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

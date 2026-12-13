@@ -62,6 +62,7 @@ namespace PX86.PS2Emulator.GS
                              // batches) and its payload
             Present,         // a vblank's present (PS2Vulkan.QueuedPresent)
             ClearFrameDirty, // the vblank's frame-dirtiness reset, where no present goes with it
+            PcrtcWrite,      // A offset, C value: a PCRTC display register write
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -99,6 +100,7 @@ namespace PX86.PS2Emulator.GS
             *FrontPendingTag = 0;
             vkRenderer.FrontRunOne = FrontRunOne;
             vkRenderer.FrontPending = FrontPending;
+            SyncPcrtcShadow();
             frontQueueActive = true;
             *FrontQueueLive = 1;
         }
@@ -319,6 +321,9 @@ namespace PX86.PS2Emulator.GS
                         break;
                     case FrontRecord.Present:
                         RunQueuedPresent((QueuedPresent*)p);
+                        break;
+                    case FrontRecord.PcrtcWrite:
+                        ApplyPrivilegedWrite((uint)h->A, h->C);
                         break;
                     case FrontRecord.ClearFrameDirty:
                         frameDirty = false;

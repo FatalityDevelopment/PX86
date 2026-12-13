@@ -53,7 +53,11 @@ namespace PX86
             Restart,
             Restarted,
             Pause,
-            Exit
+            Exit,
+            EjectSwapDisc,
+            HotSwapDisc,
+            ControllerPadState,
+            ControllerAnalogMode
         }
         public static volatile string GameMSG = "";
         public static volatile int GameCMD;

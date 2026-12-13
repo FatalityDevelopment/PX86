@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "Kelvin.glsl"
+#include "KelvinTexel.glsl"
+// Batch texture decode for hardware sampling: one texel of one stored level and
+// face, fetched exactly as the software sampler does (texelPrepared), packed
+// RGBA16 (depth formats: the guest Z value as one float) for a buffer-to-image
+// copy. pc.mask: the draw state that names the texture, pc.value: stage (bit 8:
+// depth), pc.operation: level, pc.width/height: level size, pc.alpha: first
+// output word in scratch.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1,std430) writeonly buffer Scratch { uint words[]; } scratch;
+void main() {
+    uvec3 p=gl_GlobalInvocationID;
+    if(p.x>=pc.width||p.y>=pc.height) return;
+    TextureLevelState t=prepareTextureLevel(284u+(pc.value&255u)*16u,pc.operation,p.z);
+    vec4 c=texelPrepared(t,ivec3(p.xy,0));
+    uint index=(p.z*pc.height+p.y)*pc.width+p.x;
+    if((pc.value&256u)!=0u) { scratch.words[pc.alpha+index]=floatBitsToUint(c.r); return; }
+    scratch.words[pc.alpha+index*2u]=packUnorm2x16(c.rg);
+    scratch.words[pc.alpha+index*2u+1u]=packUnorm2x16(c.ba);
+}

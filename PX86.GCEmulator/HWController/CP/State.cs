@@ -28,8 +28,8 @@ namespace PX86.GCEmulator.HWController
             RAM.GX_VERTEX_FIFO.CopyTo(data, VertexStateOffset + 4);
             RAM.GX_VERTEX_RECORDS.AsSpan().CopyTo(data.AsSpan(VertexDataOffset));
             // The state format keeps its original 144-byte record slots. Only
-            // live capture and GPU upload use the VAT's word-aligned stride.
-            int recordBytes = (int)((Packet.Array + 3) & ~3u);
+            // live capture and GPU upload use the packed guest stride.
+            int recordBytes = (int)Packet.Array;
             for (int vertex = 0; vertex < VertexCount; vertex++)
                 RAM.GX_VERTEX_RECORDS.AsSpan(vertex * recordBytes, (int)Packet.Array).CopyTo(
                     data.AsSpan(VertexDataOffset + vertex * RAM.GX_VERTEX_RECORD_BYTES));
@@ -93,7 +93,7 @@ namespace PX86.GCEmulator.HWController
             VertexCount = vertices;
             data.AsSpan(VertexStateOffset + 4, 129).CopyTo(RAM.GX_VERTEX_FIFO);
             data.AsSpan(VertexDataOffset).CopyTo(RAM.GX_VERTEX_RECORDS.AsSpan());
-            int recordBytes = (int)((packet.Array + 3) & ~3u);
+            int recordBytes = (int)packet.Array;
             for (int vertex = 0; vertex < vertices; vertex++)
                 data.AsSpan(VertexDataOffset + vertex * RAM.GX_VERTEX_RECORD_BYTES, (int)packet.Array).CopyTo(
                     RAM.GX_VERTEX_RECORDS.AsSpan(vertex * recordBytes));

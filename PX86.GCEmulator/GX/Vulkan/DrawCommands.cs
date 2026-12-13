@@ -287,6 +287,13 @@ namespace PX86.GCEmulator.GX
                         api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Graphics, pipeline);
                         drawLastPipeline = pipeline;
                     }
+                    if (!drawGraphicsStateValid)
+                    {
+                        // The vertex shader declares this range for expanded
+                        // primitives; ordinary draws must initialize it too.
+                        uint expandSlot = 0;
+                        api.vkCmdPushConstants(drawCommand, drawPipelineLayout, VkShaderStageFlags.Vertex, 0, 4, &expandSlot);
+                    }
                     // Graphics bindings and dynamic state persist across consecutive
                     // draws in the same command buffer, including compute transfers.
                     uint depthState = RAM.GX_BP_REGS[0x40] & 31;

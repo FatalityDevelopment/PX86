@@ -49,6 +49,9 @@ namespace PX86.PS1Emulator.HWController
             writer.Write(scanStep);
             writer.Write(qPoint);
             writer.Write(completionFailed);
+            writer.Write(lidOpenCycles);
+            writer.Write(shellOpened);
+            writer.Write(lidInterruptPending);
         }
 
         internal void LoadState(BinaryReader reader, int version)
@@ -105,6 +108,16 @@ namespace PX86.PS1Emulator.HWController
                 completionFailed = reader.ReadBoolean();
                 if (scanStep is < -32 or > 32 || (completion == 0x1D && !completionFailed && !ValidQPoint(qPoint)))
                     throw new InvalidDataException("Invalid CD-ROM scan/TOC state.");
+            }
+            lidOpenCycles = 0;
+            shellOpened = lidInterruptPending = false;
+            if (version >= 10)
+            {
+                lidOpenCycles = reader.ReadInt64();
+                shellOpened = reader.ReadBoolean();
+                lidInterruptPending = reader.ReadBoolean();
+                if (lidOpenCycles < 0 || lidOpenCycles > HWController.Clock / 2)
+                    throw new InvalidDataException("Invalid CD-ROM lid state.");
             }
             if (sectorSize is not (0 or 2048 or 2352) || sectors < 0 || parameterCount is < 0 or > 16 ||
                 responseRead < 0 || responseRead > responseCount || responseCount > 16 ||

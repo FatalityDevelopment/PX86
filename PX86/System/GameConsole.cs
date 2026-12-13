@@ -102,7 +102,7 @@ namespace PX86
             for (int i = 0; i < backends.Length; i++)
             {
                 Consoles type = backends[i].Type;
-                if (type != required && configured.TryGetValue(PreInitKey(type), out string? setting) && setting == "0")
+                if (type != required && (!configured.TryGetValue(PreInitKey(type), out string? setting) || setting != "1"))
                     continue;
                 if (!EnsureInitialized(type)) success = false;
             }
@@ -152,6 +152,13 @@ namespace PX86
         bool LoadGame(string romFile);
         bool LoadFile(string exeFile);
         bool EjectGame() => false;
+        string? MountedDiscPath => null;
+        bool LiveControlsPaused => false;
+        bool SwapDisc(string file, bool eject) => false;
+        (bool Inserted, int Port) ControllerPadState => (false, 1);
+        bool SetControllerPadState(bool inserted, int port) => false;
+        bool ControllerAnalogMode => false;
+        bool SetControllerAnalogMode(bool enabled) => false;
         int FastStart(string file, int mode) => -2;
         (int Slot, string Name)[] GetSaveStateSlots(string gameFile);
         int GetSelectedSaveStateSlot(string gameFile);
@@ -183,6 +190,8 @@ namespace PX86
         bool WriteRegister(int processor, string name, string value);
         (int Processor, uint Address, byte Type, byte Flags)[] Breakpoints();
         string Disassemble(int processor, byte[] data, int offset, out int width);
+        string Disassemble(int processor, byte[] data, int offset, uint address, out int width) =>
+            Disassemble(processor, data, offset, out width);
         bool Paused { get; }
     }
 

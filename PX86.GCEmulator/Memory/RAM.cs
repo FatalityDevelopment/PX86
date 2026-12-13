@@ -263,7 +263,7 @@ namespace PX86.GCEmulator.Memory
         public static readonly byte[] GX_VERTEX_FIFO = new byte[129];
         // Raw FIFO vertex records. Indexed arrays remain in guest MAIN_RAM
         // until each draw snapshots its referenced ranges for the GPU.
-        // Live records use the decoded VAT's FIFO size rounded to four bytes.
+        // Live records use the decoded VAT's packed FIFO byte stride.
         // State files retain 144-byte record slots and the original backing
         // length of 192 bytes per maximum vertex; CP owns that serialization.
         public const int GX_VERTEX_RECORD_BYTES = 144;

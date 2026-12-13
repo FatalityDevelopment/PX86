@@ -1,0 +1,718 @@
+using PX86.XBOXEmulator.CPU;
+using System.Diagnostics;
+using PX86.GameDatabase;
+using PX86.XBOXEmulator.GPU;
+using Processor = PX86.XBOXEmulator.CPU.CPU;
+
+namespace PX86.XBOXEmulator
+{
+    public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
+    {
+        private const string ConsoleName = PX86.Menus.ConsoleSettings.Xbox.Console;
+        private const int HardwareUnavailable = -2;
+        private readonly GraphicsSystem gs;
+        public SidePanel SidePanel { get; private set; } = null!;
+        private Processor cpu = null!;
+        private HWController.HWController hw = null!;
+        private XboxVulkan renderer = null!;
+        private const int CpuSliceCycles = Processor.SliceCycles;
+        private const long CpuClockNumerator = 2200000000;
+        private const long CpuClockDenominator = 3;
+        private bool initialized, paused;
+        private volatile bool running;
+        public bool LiveControlsPaused => paused;
+        private volatile bool limitFPS = true;
+        private string mountedDiscPath = string.Empty;
+        private string gameTitle = string.Empty;
+        private string executablePath = string.Empty;
+        private string error = string.Empty;
+        private string eepromPath = string.Empty;
+        private string rtcPath = string.Empty;
+        private bool rtcLoaded;
+
+        public Program(GraphicsSystem graphics)
+        {
+            gs = graphics;
+        }
+
+        public string ReadError() => error;
+        public string? MountedDiscPath => initialized ? mountedDiscPath : null;
+
+        public void Init()
+        {
+            if (initialized) return;
+            error = string.Empty;
+            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName);
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(directory, "BIOS"));
+                Directory.CreateDirectory(Path.Combine(directory, "HDD"));
+                Directory.CreateDirectory(Path.Combine(directory, "RomData"));
+                eepromPath = Path.Combine(directory, "RomData", "eeprom.bin");
+                rtcPath = Path.Combine(directory, "RomData", "rtc.bin");
+                Directory.CreateDirectory(Path.Combine(directory, "SaveStates"));
+                SidePanel = new SidePanel(ConsoleName, "XBOX");
+                SidePanel.SetSaveStateConsole(ConsoleName);
+                SetupSidePanel();
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                error = "Xbox initialization failed: " + failure.Message;
+                return;
+            }
+            cpu = new Processor();
+            hw = new HWController.HWController(cpu.memory.ram, cpu);
+            renderer = new XboxVulkan(gs, hw.gpu);
+            renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+            if (renderer.Init() < 0)
+            {
+                error = renderer.ErrorContext;
+                renderer.Dispose(); hw.Dispose(); cpu.Dispose(); return;
+            }
+            if (cpu.Init() < 0)
+            {
+                error = cpu.LastError;
+                renderer.Dispose(); hw.Dispose(); cpu.Dispose(); return;
+            }
+            hw.Reset();
+            limitFPS = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
+            initialized = true;
+        }
+
+        private void SetupSidePanel()
+        {
+            SidePanel.AddStateButton("Playback", [
+                new SidePanel.ButtonState("Resources/SidePanel/Play.png", "Play / Resume", () => CrossThreadCMD.SendUI("resume")),
+                new SidePanel.ButtonState("Resources/SidePanel/Pause.png", "Pause", () => CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Pause))
+            ], 0, 0, PX86.SidePanel.Alignment.Top);
+            SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused) { Stop(); CrossThreadCMD.SendUI("stop"); }
+                else CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Stop);
+            });
+            SidePanel.AddButton("Restart", "\uE72C", "Restart", 2, PX86.SidePanel.Alignment.Top, () =>
+            {
+                if (paused) CrossThreadCMD.SendUI("restart");
+                else CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
+            });
+            SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top,
+                () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4, PX86.SidePanel.Alignment.Top,
+                SidePanel.ShowDiscSwap);
+            SidePanel.AddStateButton("Metrics", [
+                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+            SidePanel.AddConsoleButtons(ConsoleName);
+        }
+
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel.SetButtonState("Metrics", visible ? 1 : 0);
+        }
+
+        public bool LoadGame(string romFile)
+        {
+            if (!initialized)
+            {
+                error = "Xbox backend is not initialized.";
+                return false;
+            }
+            if (string.IsNullOrEmpty(romFile)) return EjectGame();
+            string extension = Path.GetExtension(romFile);
+            if ((!extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) &&
+                 !extension.Equals(".xiso", StringComparison.OrdinalIgnoreCase)) ||
+                GameDB.ResolveXboxISO(romFile) == null)
+            {
+                error = "Invalid or inaccessible Xbox XDVDFS disc image: " + romFile;
+                return false;
+            }
+            pendingState = string.Empty;
+            mountedDiscPath = romFile;
+            gameTitle = string.IsNullOrWhiteSpace(CrossThreadCMD.UI_GAME_TITLE)
+                ? Path.GetFileNameWithoutExtension(romFile) : CrossThreadCMD.UI_GAME_TITLE;
+            executablePath = string.Empty;
+            SidePanel.SetActiveGameFileName(romFile);
+            error = string.Empty;
+            return true;
+        }
+
+        public bool EjectGame()
+        {
+            if (!initialized)
+            {
+                error = "Xbox backend is not initialized.";
+                return false;
+            }
+            pendingState = string.Empty;
+            mountedDiscPath = string.Empty;
+            gameTitle = string.Empty;
+            executablePath = string.Empty;
+            SidePanel.SetActiveGameFileName(string.Empty);
+            return true;
+        }
+
+        public bool SwapDisc(string file, bool eject)
+        {
+            string path = file;
+            if (!initialized || GameDB.ResolveXboxISO(path) == null)
+            { error = "Invalid or inaccessible Xbox disc image."; return false; }
+            if (hw.ide.MountDVD(path, eject) < 0) { error = hw.ide.LastError; return false; }
+            mountedDiscPath = path;
+            gameTitle = Path.GetFileNameWithoutExtension(path);
+            gs.SetCaptionPlaying("[XBOX] " + gameTitle);
+            SidePanel.SetActiveGameFileName(path);
+            error = string.Empty;
+            return true;
+        }
+
+        public bool LoadFile(string exeFile)
+        {
+            if (!initialized)
+            {
+                error = "Xbox backend is not initialized.";
+                return false;
+            }
+            if (!Path.GetExtension(exeFile).Equals(".xbe", StringComparison.OrdinalIgnoreCase) || !File.Exists(exeFile))
+            {
+                error = "Invalid or inaccessible Xbox executable: " + exeFile;
+                return false;
+            }
+            try
+            {
+                using FileStream file = new(exeFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+                byte[] magic = new byte[4];
+                if (file.Length < 4 || file.ReadAtLeast(magic, 4, false) != 4 || !magic.AsSpan().SequenceEqual("XBEH"u8))
+                {
+                    error = "Invalid Xbox executable header: " + exeFile;
+                    return false;
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                error = "Xbox executable selection failed: " + failure.Message;
+                return false;
+            }
+            executablePath = exeFile;
+            SidePanel.SetActiveGameFileName(exeFile);
+            error = string.Empty;
+            return true;
+        }
+
+        public (int Slot, string Name)[] GetSaveStateSlots(string gameFile) => PX86.SidePanel.GetQuickPlaySlots(ConsoleName, gameFile);
+        public int GetSelectedSaveStateSlot(string gameFile)
+        {
+            int slot = PX86.SidePanel.GetQuickPlayIndex(ConsoleName, gameFile);
+            return PX86.SidePanel.GetQuickPlayPath(ConsoleName, gameFile, slot).Length != 0 ? slot : -1;
+        }
+        public bool SelectSaveStateSlot(string gameFile, int slot) => PX86.SidePanel.SetQuickPlayIndex(ConsoleName, gameFile, slot);
+        public bool PrepareState(int slot)
+        {
+            pendingState = PX86.SidePanel.GetQuickPlayPath(ConsoleName, mountedDiscPath, slot);
+            if (pendingState.Length != 0) return true;
+            error = "Xbox save state slot not found.";
+            return false;
+        }
+
+        public void ApplyLiveSettings(bool fpsLimit)
+        {
+            SetFpsLimit(fpsLimit);
+            if (initialized)
+            {
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+                GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            }
+        }
+
+        public void SetFpsLimit(bool enabled)
+        {
+            limitFPS = enabled;
+            if (initialized) SidePanel.SetButtonState("FpsLimit", limitFPS ? 1 : 0);
+        }
+
+        // Fast boot (mode 0, disc image): the real BIOS and kernel run unchanged;
+        // the SMC reports the quick-reboot short animation, so the kernel starts
+        // the disc at once. Direct XBE launching (mode 1) is not implemented.
+        public int FastStart(string file, int mode)
+        {
+            if (!initialized) { error = "Xbox backend is not initialized."; return HardwareUnavailable; }
+            if (paused || running) { error = "Xbox fast boot requires a stopped console."; return HardwareUnavailable; }
+            if (mode != 0 || Path.GetExtension(file).Equals(".xbe", StringComparison.OrdinalIgnoreCase))
+            { error = "Xbox direct XBE loading is not implemented."; return HardwareUnavailable; }
+            if (file.Length != 0 && !string.Equals(file, mountedDiscPath, StringComparison.OrdinalIgnoreCase) && !LoadGame(file)) return HardwareUnavailable;
+            if (mountedDiscPath.Length == 0) { error = "Xbox fast boot requires a disc image."; return HardwareUnavailable; }
+            return StartCore(fast: true);
+        }
+
+        public int Start() => StartCore(fast: false);
+
+        private int StartCore(bool fast)
+        {
+            if (!initialized)
+            {
+                error = "Xbox backend is not initialized.";
+                return HardwareUnavailable;
+            }
+            if (!paused)
+            {
+                if (executablePath.Length != 0)
+                {
+                    error = "Xbox direct XBE loading is not implemented.";
+                    return HardwareUnavailable;
+                }
+                hw.smbus.smc.ShortAnimation = fast;
+                SetFpsLimit(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
+                string? biosPath = Settings.GetString("bios_file", ConsoleName);
+                string? mcpxPath = Settings.GetString("mcpx_rom_file", ConsoleName);
+                if (string.IsNullOrWhiteSpace(biosPath) || string.IsNullOrWhiteSpace(mcpxPath))
+                {
+                    error = "Select the BIOS and MCPX Boot ROM under Xbox System settings.";
+                    return HardwareUnavailable;
+                }
+                byte[] bios, mcpx;
+                try
+                {
+                    bios = File.ReadAllBytes(Path.GetFullPath(biosPath, AppContext.BaseDirectory));
+                    mcpx = File.ReadAllBytes(Path.GetFullPath(mcpxPath, AppContext.BaseDirectory));
+                }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    error = "Xbox firmware load failed: " + failure.Message;
+                    return HardwareUnavailable;
+                }
+                hw.pci.Revision = Settings.GetString("mcpx_revision", ConsoleName) == "C3" ? (byte)0xC3 : (byte)0xB2;
+                bool nativeDSP = Settings.GetString("dsp_execution", ConsoleName) != "Interpreter";
+                if (hw.apu.gp.SetNativeMode(nativeDSP) < 0) { error=hw.apu.gp.LastError; return HardwareUnavailable; }
+                if (hw.apu.ep.SetNativeMode(nativeDSP) < 0) { error=hw.apu.ep.LastError; return HardwareUnavailable; }
+                int reset = cpu.ResetFirmware(bios, mcpx);
+                if (reset < 0) { error = cpu.LastError; return reset; }
+                hw.Reset();
+                if (HWController.EEPROM.Load(eepromPath, hw.pci.Revision, out byte[] eeprom, out error) < 0)
+                    return HardwareUnavailable;
+                Array.Copy(eeprom, hw.smbus.EEPROM, 256);
+                hw.smbus.EEPROMReady = true;
+                hw.smbus.EEPROMDirty = false;
+                rtcLoaded = false;
+                if (hw.rtc.Load(rtcPath, out error) < 0) return HardwareUnavailable;
+                rtcLoaded = true;
+                bool folderMode = Settings.GetString("hdd_mode", ConsoleName) != "Image Mode";
+                string? hddPath = Settings.GetString("hdd_path", ConsoleName);
+                if (string.IsNullOrWhiteSpace(hddPath))
+                {
+                    if (!folderMode) { error = "Xbox Image Mode requires a raw HDD image."; return HardwareUnavailable; }
+                    hddPath = Path.Combine("Devices", "Consoles", ConsoleName, "HDD");
+                }
+                if (!Path.IsPathRooted(hddPath)) hddPath = Path.Combine(AppContext.BaseDirectory, hddPath);
+                hw.ide.LogicalDVDCompatibility = Settings.GetString("logical_dvd_compatibility", ConsoleName) != "0";
+                if (hw.ide.Attach(hddPath, mountedDiscPath, eeprom, hw.pci.Revision, folderMode) < 0)
+                { error = hw.ide.LastError; return HardwareUnavailable; }
+                if (folderMode)
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox FATX Folder Mode: " + hddPath);
+                }
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+                reset = renderer.Reset();
+                if (reset < 0) { error = renderer.ErrorContext; return reset; }
+                ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox reset PC=" + cpu.PC.ToString("X8"));
+                ConsoleOutput.PrintLine(ConsoleColor.Green, $"Xbox DSP execution: {(hw.apu.gp.NativeMode ? "Recompiler" : "Interpreter")}");
+            }
+            bool restoring = !paused && pendingState.Length != 0;
+            if (restoring)
+            {
+                string path = pendingState; pendingState = string.Empty;
+                if (LoadCurrentState(path, false) != 0) { Stop(); return HardwareUnavailable; }
+            }
+            if (GameConsole.Audio.Init(48000) < 0)
+            {
+                error = "Unable to initialize Xbox audio output.";
+                return HardwareUnavailable;
+            }
+            GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            GameConsole.Audio.Clear();
+            // Swapchain acquisition belongs to launch, not the first guest frame.
+            int result = renderer.StartPresentation();
+            if (result < 0) { error = renderer.ErrorContext; Stop(); return result; }
+            paused = false;
+            running = true;
+            if (!restoring) renderer.BeginPresentation();
+            hw.usb0.keyboard.LoadBindings(Settings.GetAllValues(ConsoleName));
+            gs.LinkInput(hw.usb0.keyboard.KeyDown, hw.usb0.keyboard.KeyUp, hw.usb0.keyboard.InputLost, null);
+            gs.LinkResize(renderer.Resize);
+            gs.SetCaptionPlaying("[XBOX] " + (mountedDiscPath.Length == 0 ? "BIOS" : gameTitle));
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            result = renderer.Advance(0); // enqueue the host clear before the first CPU slice
+            if (result == 0) result = RunEmulator();
+            else error = renderer.ErrorContext;
+            running = false;
+            if (result < 0) Stop();
+            return result;
+        }
+
+        public int Restart()
+        {
+            Stop();
+            return Start();
+        }
+
+        // IA-32 -> GP -> EP -> SystemAdvance -> GPU. Fixed guest slices.
+        private int RunEmulator()
+        {
+            long target = limitFPS ? Stopwatch.GetTimestamp() : 0, remainder = 0, throttleCycles = 0;
+            uint smcErrorWrites = hw.smbus.smc.ErrorWrites;
+            long rateTime = Stopwatch.GetTimestamp();
+            ulong lastVblanks = hw.gpu.VBlankStartCount, lastFrames = renderer.PresentedFrames;
+            ulong lastFlips = hw.gpu.CompletedFlipCount, lastQueuedScanouts = renderer.QueuedScanouts;
+            ulong throttleFrame = lastVblanks;
+            bool limited = limitFPS;
+            bool measuring = false;
+            while (true)
+            {
+                CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
+                switch (command)
+                {
+                    case CrossThreadCMD.CMD.None: break;
+                    case CrossThreadCMD.CMD.Pause:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        renderer.Stop();
+                        GameConsole.Audio.Stop();
+                        paused = true;
+                        SavePersistentState(true);
+                        // Capture the stopped CPU once, on the existing Pause command.
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                            $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions} EFLAGS={cpu.EFLAGS:X8}\n" +
+                            $"EAX={cpu.GPr[0]:X8} ECX={cpu.GPr[1]:X8} EDX={cpu.GPr[2]:X8} EBX={cpu.GPr[3]:X8} ESP={cpu.GPr[4]:X8} EBP={cpu.GPr[5]:X8} ESI={cpu.GPr[6]:X8} EDI={cpu.GPr[7]:X8}\n" +
+                            $"CR0={cpu.CR0:X8} CR3={cpu.CR3:X8} CR4={cpu.CR4:X8} VBS={hw.gpu.VBlankStartCount} SMBus={hw.smbus.CompletedTransfers}/{hw.smbus.FailedTransfers}");
+                        ReadDebugState();
+                        return 0;
+                    case CrossThreadCMD.CMD.Stop:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop(); CrossThreadCMD.SendUI("stop"); return 0;
+                    case CrossThreadCMD.CMD.Exit:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        Stop(); return 0;
+                    case CrossThreadCMD.CMD.Restart:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        return Restart();
+                    case CrossThreadCMD.CMD.SaveState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        if (SaveCurrentState(path))
+                        { SidePanel.SaveStateComplete(); ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state saved: " + path); }
+                        else
+                        { SidePanel.SaveStateFailed(); ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state save failed: " + error); }
+                        target = rateTime = Stopwatch.GetTimestamp(); remainder = throttleCycles = 0;
+                        lastVblanks = throttleFrame = hw.gpu.VBlankStartCount; lastFrames = renderer.PresentedFrames;
+                        lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
+                        measuring = false;
+                        break;
+                    }
+                    case CrossThreadCMD.CMD.MemoryDump:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        int dump = renderer.SuspendForState();
+                        if (dump < 0) { error = renderer.ErrorContext; return dump; }
+                        try
+                        {
+                            using var stream = File.Create(path);
+                            stream.Write(cpu.memory.ram.MainRAM);
+                        }
+                        catch (IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox memory dump failed: " + ex.Message); }
+                        catch (UnauthorizedAccessException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox memory dump access denied: " + ex.Message); }
+                        int resume = renderer.StartPresentation();
+                        if (resume < 0) { error = renderer.ErrorContext; return resume; }
+                        // Synchronization is a debugger operation, never part of the ordinary slice.
+                        target = rateTime = Stopwatch.GetTimestamp(); remainder = throttleCycles = 0;
+                        lastVblanks = throttleFrame = hw.gpu.VBlankStartCount; lastFrames = renderer.PresentedFrames;
+                        lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
+                        measuring = false;
+                        break;
+                    }
+                    case CrossThreadCMD.CMD.LoadState:
+                    {
+                        string path = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        int load = LoadCurrentState(path, true);
+                        if (load < 0) return load;
+                        if (load != 0) ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state load failed: " + error);
+                        else ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state loaded: " + path);
+                        target = rateTime = Stopwatch.GetTimestamp(); remainder = throttleCycles = 0;
+                        lastVblanks = throttleFrame = hw.gpu.VBlankStartCount; lastFrames = renderer.PresentedFrames;
+                        lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
+                        smcErrorWrites = hw.smbus.smc.ErrorWrites;
+                        measuring = false;
+                        break;
+                    }
+                    case CrossThreadCMD.CMD.EjectSwapDisc: case CrossThreadCMD.CMD.HotSwapDisc:
+                        string file = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        bool success = SwapDisc(file, command == CrossThreadCMD.CMD.EjectSwapDisc);
+                        SidePanel.CompleteLiveOperation(success, success ? "" : ReadError());
+                        break;
+                    default:
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Xbox command unavailable: " + command);
+                        break;
+                }
+
+                //---------------------------------------------------------------------------------------------------------------- CPU Runner
+                bool metrics = SystemMetrics.Enabled;
+                if (metrics && !measuring)
+                {
+                    SystemMetrics.Reset(cpu, hw, renderer.DroppedFrames);
+                    renderer.ResetMetrics();
+                    rateTime = Stopwatch.GetTimestamp();
+                    lastVblanks = hw.gpu.VBlankStartCount;
+                    lastFrames = renderer.PresentedFrames;
+                    lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
+                }
+                measuring = metrics;
+                bool timed = SystemMetrics.BeginSlice();
+                long phase = timed ? Stopwatch.GetTimestamp() : 0;
+                ulong doubleFaults = cpu.ExceptionCounts[8];
+                int cycles = cpu.RunSlice(CpuSliceCycles, hw);
+                if (timed) SystemMetrics.Mark(ref SystemMetrics.Cpu, cycles, phase);
+                if (cycles < 0)
+                {
+                    if (cpu.runState->NativeFailure != 0)
+                        cpu.LastError = $"Xbox native CPU event {cpu.runState->NativeFailure}, vector={cpu.runState->InterruptVector:X2}, fault={cpu.runState->PageFaultCode}, address={cpu.runState->FaultAddress:X8}, CR2={cpu.runState->CR2:X8}.";
+                    error = $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions}: {cpu.LastError}\n" +
+                        cpu.ReadDebugRegisters() + "\n" + cpu.ReadFaultInstruction() + "\n" + cpu.ReadPageFaults() + JITx86_x86ia32.ReadCodeWrites() +
+                        $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState();
+                    return cycles;
+                }
+                if (cpu.ExceptionCounts[8] != doubleFaults)
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox double fault:\n" + cpu.ReadPageFaults() +
+                        $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState());
+
+                //---------------------------------------------------------------------------------------------------------------- GP / EP Runners
+                phase = timed ? Stopwatch.GetTimestamp() : 0;
+                // Each processor owns its independent guest clock remainder.
+                var gp = hw.apu.gp;
+                int gpCycles = gp.RunSlice(gp.ClockBudget(cycles));
+                if (gpCycles < 0)
+                {
+                    error = $"Xbox GP DSP PC={gp.GlobalIndex:X6}: {gp.ReadExecutionError(gpCycles)} {gp.LastError}";
+                    return gpCycles;
+                }
+                if (timed) phase = SystemMetrics.Mark(ref SystemMetrics.Gp, gpCycles, phase);
+                var ep = hw.apu.ep;
+                if (metrics) SystemMetrics.SampleEpEntry(ep);
+                int epCycles = ep.RunSlice(ep.ClockBudget(cycles));
+                if (epCycles < 0)
+                {
+                    error = $"Xbox EP DSP PC={ep.GlobalIndex:X6}: {ep.ReadExecutionError(epCycles)} {ep.LastError}";
+                    return epCycles;
+                }
+                if (timed) SystemMetrics.Mark(ref SystemMetrics.Ep, epCycles, phase);
+
+                //---------------------------------------------------------------------------------------------------------------- Hardware Runner
+                int result = hw.SystemAdvance(cycles);
+                var serviceSMC = hw.smbus.smc;
+                if (serviceSMC.ErrorWrites != smcErrorWrites)
+                {
+                    smcErrorWrites = serviceSMC.ErrorWrites;
+                    if (serviceSMC.ErrorCode != 0)
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                            $"Xbox SMC error register 0E={serviceSMC.ErrorCode:X2} ({serviceSMC.ErrorCode})\n" +
+                            hw.ide.ReadDebugState());
+                }
+                switch (result)
+                {
+                    case HWController.HWController.ResetRequested:
+                    case HWController.HWController.PowerCycleRequested:
+                    case HWController.HWController.BootFailed:
+                        var smc = hw.smbus.smc;
+                        var smbus = hw.smbus;
+                        string resetContext = $"Xbox SMC {(smc.WatchdogExpired ? "watchdog" : "power request")} attempt={smc.BootFailures} " +
+                            $"PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions} " +
+                            $"ROMDisabled={hw.pci.ROMDisabled} EFLAGS={cpu.EFLAGS:X8}\n" +
+                            $"EAX={cpu.GPr[0]:X8} ECX={cpu.GPr[1]:X8} EDX={cpu.GPr[2]:X8} EBX={cpu.GPr[3]:X8} " +
+                            $"ESP={cpu.GPr[4]:X8} EBP={cpu.GPr[5]:X8} ESI={cpu.GPr[6]:X8} EDI={cpu.GPr[7]:X8}\n" +
+                            $"SMBus BAR={hw.pci.SMBBase:X4} command={hw.pci.SMBCommand:X4} complete={smbus.CompletedTransfers} failed={smbus.FailedTransfers} " +
+                            $"last={smbus.LastAddress:X2}/{smbus.LastCommand:X2}/{smbus.LastData:X4}/{smbus.LastStatus:X2} " +
+                            $"challengeReads={smc.ChallengeReads:X2} responseWrites={smc.ResponseWrites:X2} response={smc.LastResponse0:X2}/{smc.LastResponse1:X2} passed={smc.WatchdogPassed}";
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, resetContext);
+                        if (result == HWController.HWController.BootFailed)
+                        { error = hw.LastError + "\n" + resetContext; return result; }
+                        // Drain the existing renderer before resetting guest RAM/state.
+                        // Preserve its preinitialized Vulkan resources and swapchain.
+                        int rendererReset = renderer.Reset(keepPresentation: true);
+                        if (rendererReset < 0) { error = renderer.ErrorContext; return rendererReset; }
+                        SavePersistentState(true);
+                        cpu.Reset(true);
+                        hw.Reset(result == HWController.HWController.PowerCycleRequested);
+                        int presentation = renderer.StartPresentation();
+                        if (presentation < 0) { error = renderer.ErrorContext; return presentation; }
+                        smcErrorWrites = hw.smbus.smc.ErrorWrites;
+                        target = remainder = throttleCycles = 0;
+                        throttleFrame = hw.gpu.VBlankStartCount;
+                        lastVblanks = hw.gpu.VBlankStartCount; lastFrames = renderer.PresentedFrames;
+                        lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
+                        rateTime = Stopwatch.GetTimestamp();
+                        measuring = false;
+                        continue;
+                    case HWController.HWController.PowerOffRequested:
+                        Stop(); CrossThreadCMD.SendUI("stop"); return 0;
+                    case < 0: error = string.IsNullOrEmpty(hw.LastError) ? renderer.ErrorContext : hw.LastError; return result;
+                }
+                phase = timed ? Stopwatch.GetTimestamp() : 0;
+                result = renderer.Advance(cycles);
+                if (timed)
+                    SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
+                if (result < 0) { error = renderer.ErrorContext; return result; }
+
+                // Follow PS1/PS2 field pacing. Account actual retired clock units;
+                // no limiter wait occurs inside RunX or on the Vulkan worker.
+                ulong field = hw.gpu.VBlankStartCount;
+                if (limited != limitFPS || field < throttleFrame)
+                {
+                    limited = limitFPS;
+                    target = limited ? Stopwatch.GetTimestamp() : 0;
+                    throttleFrame = field;
+                    remainder = throttleCycles = 0;
+                }
+                else if (limited)
+                {
+                    if (target == 0) target = Stopwatch.GetTimestamp();
+                    throttleCycles += cycles;
+                    // If the encoder is not generating fields, pace at a
+                    // bounded clock interval instead of waiting indefinitely.
+                    if (field != throttleFrame ||
+                        throttleCycles >= CpuClockNumerator / (CpuClockDenominator * 30))
+                    {
+                        throttleFrame = field;
+                        long scaled = throttleCycles * Stopwatch.Frequency * CpuClockDenominator + remainder;
+                        target += scaled / CpuClockNumerator;
+                        remainder = scaled % CpuClockNumerator;
+                        throttleCycles = 0;
+                        long now = Stopwatch.GetTimestamp();
+                        // Two PAL fields is the maximum retained host pacing debt.
+                        if (now - target > Stopwatch.Frequency / 25)
+                        {
+                            target = now;
+                            remainder = 0;
+                        }
+                        else
+                        {
+                            long waitTarget = target - Stopwatch.Frequency / 4000;
+                            while (limitFPS && CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None &&
+                                Stopwatch.GetTimestamp() < waitTarget)
+                            {
+                                // Pacing waits are host time only. GPU barriers are
+                                // resolved inside the slice, so nothing is serviced here.
+                                Thread.SpinWait(16);
+                            }
+                        }
+                    }
+                }
+                //---------------------------------------------------------------------------------------------------------------- Performance Counter
+                long rateNow = Stopwatch.GetTimestamp();
+                if (rateNow - rateTime >= Stopwatch.Frequency)
+                {
+                    long now = rateNow;
+                    double seconds = (now - rateTime) / (double)Stopwatch.Frequency;
+                    ulong vblanks = hw.gpu.VBlankStartCount, frames = renderer.PresentedFrames;
+                    ulong flips = hw.gpu.CompletedFlipCount, queuedScanouts = renderer.QueuedScanouts;
+                    double displayFPS = (frames >= lastFrames ? frames - lastFrames : 0) / seconds;
+                    double flipFPS = (flips >= lastFlips ? flips - lastFlips : 0) / seconds;
+                    double queuedFPS = (queuedScanouts >= lastQueuedScanouts ? queuedScanouts - lastQueuedScanouts : 0) / seconds;
+                    // Like PS2, report guest-produced frames where the hardware
+                    // explicitly identifies them. Otherwise use changed scanouts.
+                    // Neither counter derives frames from VBlank frequency.
+                    bool flipRing = hw.gpu.UsesFlipRing;
+                    double fps = flipRing ? flipFPS : displayFPS;
+                    double vbs = (vblanks >= lastVblanks ? vblanks - lastVblanks : 0) / seconds;
+                    gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    if (metrics)
+                        gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, vblanks, limitFPS, cpu, hw, renderer.DroppedFrames,
+                            renderer.ReadDrawMetrics(seconds), renderer.ReadWorkMetrics(), renderer.ReadScaleMetrics() +
+                            $"\n  FPS source {(flipRing ? "guest flip completion" : "changed scanout")} | guest flips {flipFPS:0.0}/s | queued scanouts {queuedFPS:0.0}/s | retired changed scanouts {displayFPS:0.0}/s"));
+                    lastVblanks = vblanks;
+                    lastFrames = frames;
+                    lastFlips = flips; lastQueuedScanouts = queuedScanouts;
+                    rateTime = now;
+                    SavePersistentState();
+                }
+            }
+        }
+
+        private void SavePersistentState(bool clock = false)
+        {
+            if (hw.smbus.EEPROMReady && hw.smbus.EEPROMDirty)
+            {
+                if (HWController.EEPROM.Save(eepromPath, hw.smbus.EEPROM, out string failure) == 0)
+                    hw.smbus.EEPROMDirty = false;
+                else ConsoleOutput.PrintLine(ConsoleColor.Red, failure);
+            }
+            if (rtcLoaded && (clock || hw.rtc.Dirty) && hw.rtc.Save(rtcPath, out string rtcFailure) < 0)
+                ConsoleOutput.PrintLine(ConsoleColor.Red, rtcFailure);
+        }
+
+        public void Stop()
+        {
+            if (!initialized || GameConsole.ActiveConsole != this) return;
+            paused = false;
+            running = false;
+            GameConsole.Audio.Stop();
+            renderer.Stop(discardPending: true);
+            if (!stateLoadStarted) SavePersistentState(true);
+            rtcLoaded = false;
+            if (hw.ide.Close(!stateLoadStarted, durable: false) < 0) ConsoleOutput.PrintLine(ConsoleColor.Red, hw.ide.LastError);
+            stateLoadStarted = false; pendingState = string.Empty;
+            gs.HideDebugger();
+            SetMetricsVisible(false);
+            gs.SetMetrics(string.Empty);
+            hw.usb0.keyboard.InputLost();
+            gs.ClearConsoleCallbacks();
+            gs.SetCaptionPlaying(string.Empty);
+            gs.SetCaptionRates(string.Empty);
+            SidePanel.SetButtonState("Playback", 0);
+        }
+
+        public void TearDown()
+        {
+            if (!initialized) return;
+            Stop();
+            mountedDiscPath = executablePath = gameTitle = string.Empty;
+            renderer.Dispose();
+            hw.Dispose();
+            cpu.Dispose();
+            initialized = false;
+        }
+    }
+
+    public sealed class ConsoleRegistration : IConsoleRegistration
+    {
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        {
+            GameConsole.RegisterBackend(Consoles.Xbox, new Program(graphics));
+            ui?.RegisterConsole(Consoles.Xbox, PX86.Menus.ConsoleSettings.Xbox.Console, "Console-02.png",
+                new PX86.Menus.ConsoleSettings.Xbox(),
+                [
+                    new ConsoleMenuAction("Insert Disc", "insert_game", 1),
+                    new ConsoleMenuAction("Swap Disc", "swap_game", 1),
+                    new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
+                    new ConsoleMenuAction("Boot XBE", "boot_file", 2),
+                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                    new ConsoleMenuAction("────────", ""),
+                    new ConsoleMenuAction("Quick Play", "quick_play", 1),
+                    new ConsoleMenuAction("────────", ""),
+                    new ConsoleMenuAction("Boot BIOS", "boot_bios"),
+                    new ConsoleMenuAction("Launch File", "launch_file", filePatterns: "*.xbe")
+                ], "Console-DVD.png");
+        }
+    }
+}

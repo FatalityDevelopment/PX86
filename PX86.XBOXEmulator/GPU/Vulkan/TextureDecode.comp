@@ -1,0 +1,12 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "Kelvin.glsl"
+#include "TextureFormats.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=5,std430) writeonly buffer DecodedTextures { vec4 pixels[]; } decoded;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if(p.x>=pc.width||p.y>=pc.height) return;
+    uint face=gl_GlobalInvocationID.z;
+    decoded.pixels[pc.alpha+(face*pc.height+p.y)*pc.width+p.x]=texel(284u+pc.value*16u,pc.operation,face,ivec3(p,0));
+}

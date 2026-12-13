@@ -37,18 +37,28 @@ namespace PX86.GameDatabase
             string extension = Path.GetExtension(path);
             byte[] header = new byte[HeaderSize];
             int length;
+            long fileLength;
 
             try
             {
                 using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                length = (int)Math.Min(stream.Length, header.Length);
+                fileLength = stream.Length;
+                length = (int)Math.Min(fileLength, header.Length);
                 stream.ReadExactly(header.AsSpan(0, length));
                 if (length < 16) return null;
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
 
-            if (header.AsSpan(0, 4).SequenceEqual("NES\x1A"u8))
+            if (extension.Equals(".nds", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsNintendoDS(header, length, fileLength)) return null;
+                console = "NDS";
+                serial = ReadTitle(header, 0x0C, 4);
+                headerTitle = ReadTitle(header, 0, 12);
+                region = NintendoRegion(serial);
+            }
+            else if (header.AsSpan(0, 4).SequenceEqual("NES\x1A"u8))
             {
                 console = "NES";
             }
@@ -158,6 +168,20 @@ namespace PX86.GameDatabase
             return length > 0xC0 && header[0xB2] == 0x96 &&
                    header[4] == 0x24 && header[5] == 0xFF &&
                    header[6] == 0xAE && header[7] == 0x51;
+        }
+
+        private static unsafe bool IsNintendoDS(byte[] header, int length, long fileLength)
+        {
+            if (length < 0x200) return false;
+            fixed (byte* p = header)
+            {
+                uint arm9Offset = *(uint*)(p + 0x20);
+                uint arm9Size = *(uint*)(p + 0x2C);
+                uint arm7Offset = *(uint*)(p + 0x30);
+                uint arm7Size = *(uint*)(p + 0x3C);
+                return arm9Offset >= 0x200 && arm9Size != 0 && (ulong)arm9Offset + arm9Size <= (ulong)fileLength &&
+                       arm7Offset >= 0x200 && arm7Size != 0 && (ulong)arm7Offset + arm7Size <= (ulong)fileLength;
+            }
         }
 
         private static bool IsNintendo64(byte[] header)

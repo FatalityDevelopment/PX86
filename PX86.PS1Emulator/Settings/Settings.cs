@@ -43,10 +43,10 @@ namespace PX86.Menus.ConsoleSettings
         controller_layout = Analog ON
         key_off_select = Backspace
         key_off_start = Enter
-        key_off_dpad_up = Up
-        key_off_dpad_right = Right
-        key_off_dpad_down = Down
-        key_off_dpad_left = Left
+        key_off_dpad_up = W
+        key_off_dpad_right = D
+        key_off_dpad_down = S
+        key_off_dpad_left = A
         key_off_l2 = Q
         key_off_r2 = O
         key_off_l1 = E
@@ -220,7 +220,7 @@ namespace PX86.Menus.ConsoleSettings
             Section("Graphics");
             Toggle("fps_limiter_enabled", "FPS Limiter", true);
             Dropdown("render_size", "Render Size", "Native (No Scaling)", RenderSizes, RenderSizeGroups);
-            Note("Internal resolution; Standard follows the active display height.");
+            Note("Internal resolution; Standard uses a stable 240-line raster reference and the selected output height.");
 
             Section("Audio");
             Slider("volume", "Volume", 100);
@@ -230,8 +230,7 @@ namespace PX86.Menus.ConsoleSettings
 
         // Use the same render-size families as the other consoles. The picture's size is the game's (its
         // display mode), so a choice names a factor or a video height, not pixels:
-        // Dimensional (width and height times N), Standard (the shown picture rendered at a
-        // video height, its own aspect kept) and Pixel Count (N times the pixels).
+        // Dimensional (width and height times N), Standard (a fixed video-height output with a persistent raster grid) and Pixel Count (N times the pixels).
         private static string[] RenderSizes()
         {
             var sizes = new System.Collections.Generic.List<string> { "Native (No Scaling)", "Dimensional" };
@@ -261,10 +260,8 @@ namespace PX86.Menus.ConsoleSettings
             return System.Math.Clamp(factor, 1f, 8f);
         }
 
-        // The video height a Standard render_size value names (0 for the other families): the
-        // shown picture is rendered at exactly that many lines, its width following at the
-        // picture's own aspect. The scale is the height over the picture's content lines,
-        // so it follows the game's display mode.
+        // Standard output height (0 for the other families). The enhanced VRAM
+        // lattice uses a stable 240-line reference, independently of GP1 crops.
         public static int RenderLinesOf(string? value)
         {
             if (string.IsNullOrEmpty(value)) return 0;

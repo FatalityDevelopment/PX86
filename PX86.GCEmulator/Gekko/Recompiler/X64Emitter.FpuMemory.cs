@@ -229,9 +229,15 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0x66, 0x0f, 0x6e, 0xc0); // movd xmm0,eax
                     Bytes(0xf3, 0x0f, 0x5a, 0xc0); // cvtss2sd xmm0,xmm0
                     int storeAt = length;
-                    Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr);          // movq [ps0],xmm0
                     bool pse = JITx86_Gekko.PseAssumed;
-                    if (pse) { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr + 8); } // ps1 = ps0 (HID2.PSE)
+                    // PSE replicates ps0 into ps1. Store the complete FPR so
+                    // the next paired load can forward from a single write.
+                    if (pse)
+                    {
+                        Bytes(0x66, 0x0f, 0x14, 0xc0);                 // unpcklpd xmm0,xmm0
+                        Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);     // movupd [FPR],xmm0
+                    }
+                    else { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr); }
                     int resumeAt = length;
                     int nanOrInfinity = special;
                     if (fpRunActive)

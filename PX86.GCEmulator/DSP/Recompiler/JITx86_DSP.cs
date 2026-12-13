@@ -381,6 +381,7 @@ namespace PX86.GCEmulator.DSP
                 chain->Error = DSP.HardwareUnavailable;
                 return 0;
             }
+            long compileStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             nint entry = CompileNativeHead(cpu, chain, bank, (int)offset);
             if (entry == 0 && arenaFull)
             {
@@ -392,6 +393,11 @@ namespace PX86.GCEmulator.DSP
                 chain->Error = 0;
                 cpu.LastError = string.Empty;
                 entry = CompileNativeHead(cpu, chain, bank, (int)offset);
+            }
+            if (entry != 0 && compileStart != 0)
+            {
+                SystemMetrics.DspRecompiles++;
+                SystemMetrics.DspCompileTicks += System.Diagnostics.Stopwatch.GetTimestamp() - compileStart;
             }
             return entry;
         }
@@ -412,6 +418,16 @@ namespace PX86.GCEmulator.DSP
         }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static int WriteHardware(ushort address, ushort value)
-            => owner!.tlb.TLB_Write_DSP(address, value);
+        {
+            DSP cpu = owner!;
+            int result = cpu.tlb.TLB_Write_DSP(address, value);
+            // Coefficient, accelerator-state and mailbox writes do not change
+            // the DSP halt or interrupt masks. A raw accelerator write can
+            // raise an exception; instruction DMA can invalidate this head.
+            // Only those effects require the following instruction to relink.
+            if (cpu.runState->PendingExceptions != 0 || cpu.nativeState->ActiveCodeInvalidated != 0)
+                cpu.nativeState->MemoryHardwareEvent = 1;
+            return result;
+        }
     }
 }

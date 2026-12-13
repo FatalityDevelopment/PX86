@@ -182,12 +182,6 @@ namespace PX86.PS1Emulator.HWController
                 //--------------------------------------------------------------- Gaussian interpolation / pitch
                 int fraction = (v->Position >> 4) & 255;
                 int n = v->Sample;
-                int pcm = (Gauss[255 - fraction] * v->Decoded[n] >> 15) +
-                    (Gauss[511 - fraction] * v->Decoded[n + 1] >> 15) +
-                    (Gauss[256 + fraction] * v->Decoded[n + 2] >> 15) +
-                    (Gauss[fraction] * v->Decoded[n + 3] >> 15);
-                if ((noise & mask) != 0)
-                    pcm = (short)noiseLevel;
                 int pitch = r[2];
                 if (i != 0 && (modulation & mask) != 0)
                     pitch = (((short)pitch * (previous + 0x8000)) >> 15) & 0xFFFF;
@@ -200,6 +194,13 @@ namespace PX86.PS1Emulator.HWController
                     previous = 0;
                     continue;
                 }
+
+                int pcm = (Gauss[255 - fraction] * v->Decoded[n] >> 15) +
+                    (Gauss[511 - fraction] * v->Decoded[n + 1] >> 15) +
+                    (Gauss[256 + fraction] * v->Decoded[n + 2] >> 15) +
+                    (Gauss[fraction] * v->Decoded[n + 3] >> 15);
+                if ((noise & mask) != 0)
+                    pcm = (short)noiseLevel;
 
                 //--------------------------------------------------------------- ADSR (ported SPU2 envelope rates)
                 int shiftRate = 0, step = 0, target = 0;

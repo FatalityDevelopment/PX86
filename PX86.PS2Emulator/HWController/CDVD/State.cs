@@ -16,6 +16,7 @@ namespace PX86.PS2Emulator.HWController
         private const uint MagicGateStateExtension = 0x3242474D; // MGB2
         private const uint Remote2StateExtension = 0x32544D52;   // RMT2
         private const uint ReadTimingStateExtension = 0x32544452; // RDT2
+        private const uint TrayStateExtension = 0x31595254; // TRY1
         private const int ReadTimingStateBytes = 4 + 4 + 1 + 1 + 4 + 4 + 4 + 4 + 1 + 8 + 1 + 4 + 1 + 8;
         // drive/mountedRoot/virtualSectorStreamPath/driveOpen/driveLength/
         // mountedDriveMode/virtualIsoReady/dvdLayer1Start are host-configuration (which disc
@@ -106,7 +107,7 @@ namespace PX86.PS2Emulator.HWController
                 (RAM.CDVD_REGS.Length * 4) +
                 protocolBufferSize +
                 6 +
-                ReadTimingStateBytes];
+                ReadTimingStateBytes + 12];
 
             int offset = 0;
 
@@ -237,11 +238,14 @@ namespace PX86.PS2Emulator.HWController
             WriteUInt32(data, ref offset, seekTargetSector);
             data[offset++] = (byte)(readEventPending ? 1 : 0);
             WriteUInt64(data, ref offset, readEventDueCount);
+            WriteUInt32(data, ref offset, TrayStateExtension);
+            WriteUInt64(data, ref offset, trayCloseCycles);
             return data;
         }
 
         public void LoadState(byte[] stateData)
         {
+            trayCloseCycles = 0;
             int offset = 0;
             bool singleNvm = stateData.Length >= 4 &&
                 System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(stateData) == SingleNvmStateHeader;
@@ -381,6 +385,8 @@ namespace PX86.PS2Emulator.HWController
                         seekTargetSector = ReadUInt32(stateData, ref offset);
                         readEventPending = stateData[offset++] != 0;
                         readEventDueCount = ReadUInt64(stateData, ref offset);
+                        if (stateData.Length - offset >= 12 && ReadUInt32(stateData, ref offset) == TrayStateExtension)
+                            trayCloseCycles = Math.Min(ReadUInt64(stateData, ref offset), EmulatedTiming.EeCyclesPerSecond / 2);
                         SaveNvramOverride();
                         return;
                     }

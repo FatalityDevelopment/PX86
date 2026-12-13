@@ -95,6 +95,117 @@ namespace PX86.PS2Emulator.HWController
             SoftResetForDiscChange();
         }
 
+        private ulong trayCloseCycles;
+
+        public bool SwapDisc(string path, bool eject)
+        {
+            if (!eject && driveOpen && string.Equals(drive, path, StringComparison.OrdinalIgnoreCase)) return true;
+            FileStream image = null;
+            int size = SECTOR_SIZE, dataOffset = 0;
+            long length;
+            try
+            {
+                image = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                length = image.Length;
+                byte[] pvd = new byte[6];
+                bool valid = false;
+                foreach (int offset in new[] { 16 * SECTOR_SIZE, 16 * 2352 + 16, 16 * 2352 + 24 })
+                {
+                    if (length < offset + pvd.Length) continue;
+                    image.Position = offset;
+                    image.ReadExactly(pvd);
+                    if (!pvd.AsSpan().SequenceEqual("\u0001CD001"u8)) continue;
+                    size = offset == 16 * SECTOR_SIZE ? SECTOR_SIZE : 2352;
+                    dataOffset = offset - 16 * size;
+                    valid = length % size == 0;
+                    if (valid) break;
+                }
+                if (!valid) { image.Dispose(); return false; }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                image?.Dispose();
+                return false;
+            }
+
+            // Prepare the new image before releasing the old stream. The existing
+            // mount-time metadata routines use these fields; retain the old media
+            // until all of them succeed. No command state changes during preparation.
+            FileStream oldStream = driveStream;
+            string oldDrive = drive;
+            long oldLength = driveLength;
+            int oldSize = rawSectorSize, oldOffset = rawSectorDataOffset;
+            bool oldOpen = driveOpen, oldVirtual = mountedDriveMode, oldIdValid = mountedDnasIdValid;
+            byte oldType = discType;
+            uint oldLayer = dvdLayer1Start;
+            VirtualFileExtent[] oldExtents = isoFileExtents.ToArray();
+            byte[] oldId = (byte[])mountedDnasId.Clone();
+            byte[] oldSector = (byte[])sectorBuffer.Clone();
+            drive = path;
+            driveStream = image;
+            driveLength = length;
+            rawSectorSize = size;
+            rawSectorDataOffset = dataOffset;
+            driveOpen = true;
+            mountedDriveMode = false;
+            discType = size == 2352 ? CDVD_DISC_PS2_CD : CDVD_DISC_PS2_DVD;
+            try
+            {
+                DetectDvdLayers();
+                BuildIsoFileExtentMap();
+                InitializeMountedDnasId();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                image.Dispose();
+                driveStream = oldStream;
+                drive = oldDrive;
+                driveLength = oldLength;
+                rawSectorSize = oldSize;
+                rawSectorDataOffset = oldOffset;
+                driveOpen = oldOpen;
+                mountedDriveMode = oldVirtual;
+                discType = oldType;
+                dvdLayer1Start = oldLayer;
+                mountedDnasIdValid = oldIdValid;
+                oldId.CopyTo(mountedDnasId, 0);
+                isoFileExtents.Clear();
+                isoFileExtents.AddRange(oldExtents);
+                oldSector.CopyTo(sectorBuffer, 0);
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "[CDVD] Swap failed: " + ex.Message);
+                return false;
+            }
+            oldStream?.Dispose();
+            ClearVirtualIso();
+            mountedRoot = null;
+            oldSector.CopyTo(sectorBuffer, 0);
+            if (eject)
+            {
+                ResetCommandState();
+                headSector = 0;
+                spinning = false;
+                readAheadPending = readSeekPending = false;
+                readAheadSectors = 0;
+                SetReady((byte)(READY_READY & ~READY_FLAG_READY));
+                SetStatus(CDVD_STATUS_TRAY_OPEN);
+                CDVD_REGS8[DISC_TYPE] = CDVD_DISC_NO_DISC;
+                trayCloseCycles = EmulatedTiming.EeCyclesPerSecond / 2;
+                RaiseInterrupt(0x08);
+            }
+            return true;
+        }
+
+        internal void AdvanceTray(uint eeCycles)
+        {
+            if (trayCloseCycles == 0) return;
+            if (trayCloseCycles > eeCycles) { trayCloseCycles -= eeCycles; return; }
+            trayCloseCycles = 0;
+            spinning = driveOpen;
+            SetReady(driveOpen ? READY_READY : (byte)(READY_READY & ~READY_FLAG_READY));
+            SetStatus(driveOpen ? CDVD_STATUS_PAUSE : CDVD_STATUS_STOP);
+            CDVD_REGS8[DISC_TYPE] = discType;
+        }
+
         public void SetIso(string path)
         {
             SetDisc(path);
@@ -368,7 +479,8 @@ namespace PX86.PS2Emulator.HWController
 
             string prefix = normalized.Substring(0, 4);
 
-            byte region = prefix switch { "SLUS" or "SCUS" => 0x30, "SLES" or "SCES" => 0x40, _ => throw new NotSupportedException($"DNAS region encoding not established for {prefix}.") };
+            if (prefix is not ("SLUS" or "SCUS" or "SLES" or "SCES")) return;
+            byte region = prefix is "SLUS" or "SCUS" ? (byte)0x30 : (byte)0x40;
 
             // Bytes 0 and 1 remain unchanged (randomized at mount time).
             mountedDnasId[2] = discVariant;

@@ -2,14 +2,73 @@ namespace PX86.PS1Emulator.GPU.Vulkan
 {
     internal static class VkShaders
     {
-        // One invocation owns one destination pixel. The storage words contain the
-        // native 15-bit RGB and mask bit; the extra bits are never guest-visible.
+        // One lane transfers a packed pair of native 16-bit pixels. The upload
+        // lane also updates the disjoint enhanced cells when scaling is enabled.
+        internal const string ImageTransfer = """
+#version 450
+layout(local_size_x=64) in;
+layout(std430, binding=0) buffer Vram { uint vram[]; };
+layout(std430, binding=1) readonly buffer Transfer { uint transfer[]; };
+layout(std430, binding=2) writeonly buffer Readback { uint readback[]; };
+layout(std430, binding=5) buffer ScaledVram { uint scaledVram[]; };
+struct Draw {
+    uint kind, flags, mode, window;
+    int left, top, width, height;
+    int x0, y0, x1, y1, x2, y2;
+    uint c0, c1, c2, uv0, uv1, uv2, clut, page;
+    uint source, destination, transferWidth, transferHeight;
+    uint displayFlags, count, start, unused;
+};
+layout(push_constant) uniform Command { Draw p; int scaleN; int scaleD; };
+ivec2 xy(uint c) { return ivec2(c&1023u,(c>>16)&511u); }
+ivec2 cell(ivec2 base, uint index) {
+    return (base+ivec2(index%p.transferWidth,index/p.transferWidth))&ivec2(1023,511);
+}
+uint address(ivec2 q) { return uint(q.x+q.y*1024); }
+ivec2 gridStart(ivec2 q) { return (q*scaleN+scaleD-1)/scaleD; }
+void uploadPixel(ivec2 q,uint value) {
+    uint a=address(q);
+    uint c=(value&65535u)|((p.mode&2048u)<<4);
+    bool checkMask=(p.mode&4096u)!=0u;
+    if(!checkMask || (vram[a]&32768u)==0u) vram[a]=c;
+    if(scaleN==scaleD) return;
+    ivec2 first=gridStart(q), last=gridStart(q+1);
+    int pitch=gridStart(ivec2(1024,512)).x;
+    for(int y=first.y;y<last.y;++y) {
+        for(int x=first.x;x<last.x;++x) {
+            uint sa=uint(y*pitch+x);
+            if(!checkMask || (scaledVram[sa]&32768u)==0u) scaledVram[sa]=c;
+        }
+    }
+}
+void main() {
+    uint word=gl_GlobalInvocationID.x;
+    uint index=word*2u;
+    if(p.kind==7u) {
+        uint total=p.transferWidth*p.transferHeight;
+        if(index>=total) return;
+        ivec2 base=xy(p.source);
+        uint lo=vram[address(cell(base,index))]&65535u;
+        uint hi=0u;
+        if(index+1u<total) hi=vram[address(cell(base,index+1u))]&65535u;
+        readback[word]=lo|(hi<<16);
+    } else {
+        if(index>=p.count) return;
+        uint value=transfer[word];
+        ivec2 base=xy(p.destination);
+        uploadPixel(cell(base,p.start+index),value);
+        if(index+1u<p.count) uploadPixel(cell(base,p.start+index+1u),value>>16);
+    }
+}
+""";
+
+        // One invocation owns one destination pixel. Storage words contain the
+        // native 15-bit RGB and mask bit; extra bits are never guest-visible.
         internal const string Raster = """
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(std430, binding=0) buffer Vram { uint vram[]; };
 layout(std430, binding=1) buffer Transfer { uint transfer[]; };
-layout(std430, binding=2) buffer Readback { uint readback[]; };
 layout(rgba8, binding=3) uniform image2D scanout;
 struct Draw {
     uint kind, flags, mode, window;
@@ -176,13 +235,6 @@ ivec2 polygonUV(ivec2 a, ivec2 b, ivec2 c, ivec2 q, int area) {
     else if (c.x<a.x || (b.x<=a.x && c.x<=b.x)) { anchor=c; t=t2; }
     ivec2 offset=q-anchor;
     uvec2 fixedUV=uvec2(t*4096+2048)+uvec2(dx)*uint(offset.x)+uvec2(dy)*uint(offset.y);
-    if (highPass) {
-        // Evaluate the same plane at the enhanced sample position. Indexed
-        // textures still fetch whole native texels.
-        vec2 f=vec2(dx)*subPixel.x+vec2(dy)*subPixel.y;
-        fixedUV+=uvec2(ivec2(floor(f)));
-        textureSub=vec2(fixedUV&4095u)/4096.0;
-    }
     return ivec2((fixedUV>>12)&255u);
 }
 void raster(ivec2 local) {
@@ -226,28 +278,11 @@ void raster(ivec2 local) {
             vram[address(dst)]=pack15(rgb(p.c0)>>3);
             break;
         }
-        case 4u: { // CPU -> VRAM packed halfwords, partial packet allowed
-            uint index=p.start+i;
-            if(i>=p.count) return;
-            uint word=transfer[i>>1];
-            writeTransfer(xy(p.destination)+ivec2(index%p.transferWidth,index/p.transferWidth),word>>((i&1u)*16u));
-            break;
-        }
         case 5u: { // Snapshot source region before overlapping copy
             transfer[i]=vram[address(xy(p.source)+local)];
             break;
         }
         case 6u: writeTransfer(xy(p.destination)+local,transfer[i]); break;
-        case 7u: { // VRAM -> CPU, pack two native pixels per readback word
-            uint index=i*2u, total=p.transferWidth*p.transferHeight;
-            if(index>=total) return;
-            ivec2 base=xy(p.source);
-            uint lo=vram[address(base+ivec2(index%p.transferWidth,index/p.transferWidth))]&65535u;
-            uint hi=0u;
-            if(index+1u<total) hi=vram[address(base+ivec2((index+1u)%p.transferWidth,(index+1u)/p.transferWidth))]&65535u;
-            readback[i]=lo|(hi<<16);
-            break;
-        }
         case 8u: { // Native scanout (15-bit or packed 24-bit)
             ivec2 pos=local;
             if((p.flags&512u)!=0u) {
@@ -297,14 +332,23 @@ void rasterHigh(ivec2 local) {
             ivec3 color=ivec3(vec3(rgb(p.c0))+vec3(rgb(p.c1)-rgb(p.c0))*w.y+vec3(rgb(p.c2)-rgb(p.c0))*w.z);
             ivec2 t=ivec2(0);
             if ((p.flags&1u)!=0u) {
+                // Evaluate the enhanced sample inside the actual triangle.
+                // The native fixed-point anchor/slope stepping can extrapolate
+                // outside its UV range at fractional edge samples. In particular
+                // a negative coordinate wraps to texel 255 in the texture page.
+                ivec2 t0=uv(p.uv0), t1=uv(p.uv1), t2=uv(p.uv2);
+                precise vec2 sourceUV=vec2(t0)+vec2(t1-t0)*w.y+vec2(t2-t0)*w.z;
+                sourceUV=clamp(sourceUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
                 if (((p.page>>7)&3u)>=2u) {
-                    // Direct-color enhanced render targets use the continuous
-                    // source lattice rather than quantizing to native texel centers.
-                    vec2 sourceUV=vec2(uv(p.uv0))+vec2(uv(p.uv1)-uv(p.uv0))*w.y+vec2(uv(p.uv2)-uv(p.uv0))*w.z;
-                    sourceUV=max(sourceUV,vec2(0));
+                    // Keep the continuous enhanced lattice for render-to-texture.
                     textureSub=fract(sourceUV);
                     t=ivec2(floor(sourceUV));
-                } else t=polygonUV(a,b,c,q,area);
+                } else {
+                    // Indexed textures contain native texels, not enhanced
+                    // color samples. Retain the native half-texel bias without
+                    // permitting a fractional boundary sample to wrap pages.
+                    t=ivec2(floor(sourceUV+0.5));
+                }
             }
             drawPixel(q,color,t,q.y-p.top,p.height);
         } else {
@@ -317,15 +361,22 @@ void rasterHigh(ivec2 local) {
     }
     if(p.kind==8u) {
         ivec2 pos=local;
-        ivec2 extent=gridStart(ivec2(p.width,p.height));
+        ivec2 gridExtent=gridStart(ivec2(p.width,p.height));
+        bool standard=p.transferWidth!=0u && p.transferHeight!=0u;
+        ivec2 outputExtent=standard?ivec2(p.transferWidth,p.transferHeight):gridExtent;
+        ivec2 extent=outputExtent;
         if((p.flags&512u)!=0u) {
-            int first=gridStart(ivec2(0,p.top)).y;
-            extent.y=gridStart(ivec2(0,p.top+int(p.count))).y-first;
+            int first=standard?(p.top*outputExtent.y+p.height-1)/p.height:gridStart(ivec2(0,p.top)).y;
+            int last=standard?((p.top+int(p.count))*outputExtent.y+p.height-1)/p.height:gridStart(ivec2(0,p.top+int(p.count))).y;
+            extent.y=last-first;
             pos.y+=first;
         }
         if(any(greaterThanEqual(local,extent))) return;
-        ivec2 cell=nativeCell(pos);
-        subPixel=cellFraction(pos);
+        // Map output pixels to the existing VRAM lattice. A narrow/short
+        // display crop cannot change allocations or guest VRAM addressing.
+        ivec2 g=standard?pos*gridExtent/outputExtent:pos;
+        ivec2 cell=nativeCell(g);
+        subPixel=cellFraction(g);
         imageStore(scanout,pos,vec4(vec3(scanoutColor(cell))/255.0,1.0));
         return;
     }
@@ -342,12 +393,6 @@ void rasterHigh(ivec2 local) {
             break;
         }
         case 3u: q=xy(p.destination)+local; if(fieldProtected(q.y,local.y,p.height)) return; break;
-        case 4u: {
-            if(i>=p.count) return;
-            uint index=p.start+i;
-            q=xy(p.destination)+ivec2(index%p.transferWidth,index/p.transferWidth);
-            break;
-        }
         case 5u: q=xy(p.source)+local; break;
         case 6u: q=xy(p.destination)+local; source=xy(p.source)+local; break;
         case 11u: break;
@@ -366,7 +411,6 @@ void rasterHigh(ivec2 local) {
                 break;
             }
             case 3u: scaledVram[highPixel]=pack15(rgb(p.c0)>>3); break;
-            case 4u: highWrite(highPixel,transfer[i>>1]>>((i&1u)*16u)); break;
             case 5u: scaledTransfer[highPixel]=scaledVram[highPixel]; break;
             case 6u: highWrite(highPixel,scaledTransfer[highAddress(source,subPixel)]); break;
             case 11u: scaledVram[highPixel]=vram[address(q)]; break;

@@ -105,6 +105,7 @@ namespace PX86.PS1Emulator.HWController
             textureDisableAllowed = reader.ReadBoolean();
             downloadPending = reader.ReadBoolean();
             downloadIssued = reader.ReadBoolean();
+            downloadSerial = 0; // Never restore a host Vulkan submission ticket.
             bool downloadCompleting = reader.ReadBoolean();
             reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(packet.AsSpan()));
             int size = reader.ReadInt32();
@@ -149,7 +150,6 @@ namespace PX86.PS1Emulator.HWController
                 downloadIndex = 0;
                 downloadPending = false;
             }
-            ResetScanout();
             TimerClockCount = 0;
             if (horizontal is < 0 or > 3413 || line is < 0 or > 314 || field is < 0 or > 1 ||
                 packetCount < 0 || packetCount > packet.Length || packetLength < 0 || packetLength > packet.Length ||

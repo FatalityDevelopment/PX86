@@ -1,0 +1,163 @@
+using System.IO;
+using PX86.NDSEmulator.SaveStates;
+using System.Numerics;
+
+namespace PX86.NDSEmulator.HWController
+{
+    public sealed partial class Geometry
+    {
+        internal void WriteState(BinaryWriter w)
+        {
+            w.Write(PolygonAttributes);
+            w.Write(TextureParameters);
+            w.Write(PaletteBase);
+            w.Write(Viewport);
+            w.Write(VertexColor);
+            w.Write(TextureCoordinates);
+            w.Write(DiffuseAmbient);
+            w.Write(SpecularEmission);
+            w.Write(PrimitiveMode);
+            w.Write(packed);
+            w.Write(irqMode);
+            w.Write(activeAttributes);
+            w.Write(swapControl);
+            w.Write(buildSwapControl);
+            w.Write(PrimitiveOpen);
+            w.Write(swapPending);
+            w.Write(matrixError);
+            w.Write(boxVisible);
+            w.Write(stripPreviousStored);
+            StateData.Write(w, LightVectors);
+            StateData.Write(w, LightColors);
+            StateData.Write(w, Shininess);
+            StateData.Write(w, positionResult);
+            StateData.Write(w, words);
+            StateData.Write(w, parameters);
+            StateData.Write(w, cpuWriteAddress);
+            StateData.Write(w, cpuWriteData);
+            StateData.Write(w, polygonRAM[0]);
+            StateData.Write(w, polygonRAM[1]);
+            StateData.Write(w, vectorResult);
+            StateData.Write(w, commands);
+            w.Write(head);
+            w.Write(count);
+            w.Write(parameterCount);
+            w.Write(remainingCycles);
+            w.Write(pendingTests);
+            w.Write(pendingStack);
+            w.Write(cpuWriteHead);
+            w.Write(cpuWriteCount);
+            w.Write(packedCount);
+            w.Write(packedParameters);
+            w.Write(matrixMode);
+            w.Write(projectionStackPointer);
+            w.Write(positionStackPointer);
+            w.Write(textureStackPointer);
+            w.Write(buildBank);
+            w.Write(polygonCount);
+            w.Write(vertexCount);
+            w.Write(primitiveCount);
+            w.Write(activeCommand);
+            w.Write(rawS);
+            w.Write(rawT);
+            w.Write(currentS);
+            w.Write(currentT);
+            w.Write(vertexX);
+            w.Write(vertexY);
+            w.Write(vertexZ);
+            StateData.Write(w, transformedLights);
+            StateData.Write(w, halfLights);
+            StateData.Write(w, projection);
+            StateData.Write(w, position);
+            StateData.Write(w, direction);
+            StateData.Write(w, texture);
+            StateData.Write(w, projectionStack);
+            StateData.Write(w, positionStack);
+            StateData.Write(w, directionStack);
+            StateData.Write(w, textureStack);
+            StateData.Write(w, clip);
+            StateData.Write(w, primitive);
+        }
+        internal void ReadState(BinaryReader r)
+        {
+            PolygonAttributes = r.ReadUInt32();
+            TextureParameters = r.ReadUInt32();
+            PaletteBase = r.ReadUInt32();
+            Viewport = r.ReadUInt32();
+            VertexColor = r.ReadUInt32();
+            TextureCoordinates = r.ReadUInt32();
+            DiffuseAmbient = r.ReadUInt32();
+            SpecularEmission = r.ReadUInt32();
+            PrimitiveMode = r.ReadUInt32();
+            packed = r.ReadUInt32();
+            irqMode = r.ReadUInt32();
+            activeAttributes = r.ReadUInt32();
+            swapControl = r.ReadUInt32();
+            buildSwapControl = r.ReadUInt32();
+            PrimitiveOpen = r.ReadBoolean();
+            swapPending = r.ReadBoolean();
+            matrixError = r.ReadBoolean();
+            boxVisible = r.ReadBoolean();
+            stripPreviousStored = r.ReadBoolean();
+            StateData.Read(r, LightVectors);
+            StateData.Read(r, LightColors);
+            StateData.Read(r, Shininess);
+            StateData.Read(r, positionResult);
+            StateData.Read(r, words);
+            StateData.Read(r, parameters);
+            StateData.Read(r, cpuWriteAddress);
+            StateData.Read(r, cpuWriteData);
+            StateData.Read(r, polygonRAM[0]);
+            StateData.Read(r, polygonRAM[1]);
+            StateData.Read(r, vectorResult);
+            StateData.Read(r, commands);
+            head = r.ReadInt32();
+            count = r.ReadInt32();
+            parameterCount = r.ReadInt32();
+            remainingCycles = r.ReadInt32();
+            pendingTests = r.ReadInt32();
+            pendingStack = r.ReadInt32();
+            cpuWriteHead = r.ReadInt32();
+            cpuWriteCount = r.ReadInt32();
+            packedCount = r.ReadInt32();
+            packedParameters = r.ReadInt32();
+            matrixMode = r.ReadInt32();
+            projectionStackPointer = r.ReadInt32();
+            positionStackPointer = r.ReadInt32();
+            textureStackPointer = r.ReadInt32();
+            buildBank = r.ReadInt32();
+            polygonCount = r.ReadInt32();
+            vertexCount = r.ReadInt32();
+            primitiveCount = r.ReadInt32();
+            activeCommand = r.ReadByte();
+            rawS = r.ReadInt16();
+            rawT = r.ReadInt16();
+            currentS = r.ReadInt16();
+            currentT = r.ReadInt16();
+            vertexX = r.ReadInt16();
+            vertexY = r.ReadInt16();
+            vertexZ = r.ReadInt16();
+            StateData.Read(r, transformedLights);
+            StateData.Read(r, halfLights);
+            StateData.Read(r, projection);
+            StateData.Read(r, position);
+            StateData.Read(r, direction);
+            StateData.Read(r, texture);
+            StateData.Read(r, projectionStack);
+            StateData.Read(r, positionStack);
+            StateData.Read(r, directionStack);
+            StateData.Read(r, textureStack);
+            StateData.Read(r, clip);
+            StateData.Read(r, primitive);
+            if ((uint)buildBank > 1 || (uint)polygonCount > MaxPolygons || (uint)vertexCount > MaxVertices || (uint)count > 256 || (uint)head > 255 || (uint)parameterCount > 32 || (uint)cpuWriteCount > 16 || (uint)cpuWriteHead > 15) throw new InvalidDataException("Invalid geometry state");
+            uint[] completed = polygonRAM[buildBank ^ 1];
+            if (completed[0] > MaxPolygons) throw new InvalidDataException("Invalid completed polygon count");
+            for (int i = 0; i < (int)completed[0]; i++)
+                if (completed[4 + TileCount * TileWords + i * PolygonWords] is < 3 or > 10)
+                    throw new InvalidDataException("Invalid completed polygon vertex count");
+            SortRenderList(completed);
+            RenderGeneration++;
+            ErrorContext = string.Empty;
+        }
+    }
+}

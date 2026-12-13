@@ -180,6 +180,7 @@ namespace PX86.PS2Emulator.HWController
 
             // The RTC counts the host-time crystal ticks the loop measures (cdvdRtcCycles).
             // iopRemainderCycles stays in the save-state layout; nothing reads it.
+            cdvd.AdvanceTray(eeCycles);
             cdvd.AdvanceRtcCrystalTicks(cdvdRtcCycles);
 
             Vif.InScheduler = outerScheduler;
@@ -188,6 +189,7 @@ namespace PX86.PS2Emulator.HWController
         public void EETick()
         {
             AdvanceEvents();
+            cdvd.AdvanceTray(1);
             cdvd.Advance(1);
 
             eeTimers.Tick();

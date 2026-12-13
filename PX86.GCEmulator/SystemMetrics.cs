@@ -22,6 +22,10 @@ namespace PX86.GCEmulator
         internal static volatile bool Enabled;
         internal static Phase Cpu, Dsp, Io, Gx, Vi, AiSi, Present, EfbReadback, XfbCopy;
         internal static ulong GekkoCycles, DspCycles;
+        // Completed native block builds in this reporting window. Decode
+        // misses and entry-label reuse are not native recompilations.
+        internal static ulong GekkoRecompiles, DspRecompiles;
+        internal static long GekkoCompileTicks, DspCompileTicks;
         internal static ulong DspAudioFrames, DspAudioNonzeroFrames;
         // Hardware operations initiated by guest instructions. These counters expose
         // the work hidden inside the inclusive Gekko RunX timing boundary.
@@ -62,6 +66,8 @@ namespace PX86.GCEmulator
             Interlocked.Exchange(ref SiHostKeyDowns, 0);
             Interlocked.Exchange(ref SiHostKeyUps, 0);
             GekkoCycles = DspCycles = DspAudioFrames = DspAudioNonzeroFrames = 0;
+            GekkoRecompiles = DspRecompiles = 0;
+            GekkoCompileTicks = DspCompileTicks = 0;
             GekkoMmioReads = GekkoMmioWrites = GekkoFifoBytes = 0;
             Array.Clear(RAM.GX_FIFO_NATIVE_COUNTS);
             GekkoEfbReads = GekkoEfbWrites = GekkoHardwarePending = 0;
@@ -107,6 +113,10 @@ namespace PX86.GCEmulator
         {
             double cpuRate = GekkoCycles / seconds / 1_000_000.0;
             double dspRate = DspCycles / seconds / 1_000_000.0;
+            ulong gekkoRecompiles = GekkoRecompiles, dspRecompiles = DspRecompiles;
+            long gekkoCompileTicks = GekkoCompileTicks, dspCompileTicks = DspCompileTicks;
+            GekkoRecompiles = DspRecompiles = 0;
+            GekkoCompileTicks = DspCompileTicks = 0;
             ulong dspAudioFrames = DspAudioFrames;
             ulong dspNonzero = DspAudioNonzeroFrames;
             int audioQueued = unchecked(GameConsole.Audio.NativeState->WriteFrame -
@@ -181,6 +191,8 @@ namespace PX86.GCEmulator
                 $"FPS {fps,6:0.0}",
                 $"FRAME  {frame}",
                 "",
+                $"RECOMP GEKKO {gekkoRecompiles:N0} / {gekkoCompileTicks * MsPerTick:0.0} ms  |  " +
+                    $"DSP {dspRecompiles:N0} / {dspCompileTicks * MsPerTick:0.0} ms (this window)",
                 $"GEKKO RUN     {cpuRate,7:0.00} / {cpuMax,7:0.00} MIPS",
                 $"  DSP {dspStatus,-7} {dspRate,7:0.00} / {dspMax,7:0.00} MIPS",
                 $"DSP audio DMA {((RAM.HW_REGS[HWController.DSPInterface.AUDIO_CONTROL] & 0x8000) != 0 ? "ON " : "OFF")} " +

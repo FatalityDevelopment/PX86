@@ -334,6 +334,8 @@ namespace PX86.PS2Emulator.HWController
             if (!trayOpen)
                 return 0x80;
 
+            trayCloseCycles = 0;
+            spinning = driveOpen;
             SetReady(driveOpen ? READY_READY : (byte)(READY_READY & unchecked((byte)~READY_FLAG_READY)));
             SetStatus(driveOpen ? CDVD_STATUS_PAUSE : CDVD_STATUS_STOP);
             CDVD_REGS8[DISC_TYPE] = discType;

@@ -356,7 +356,18 @@ namespace PX86
             }
         }
 
-        private static string? PickFile(string title, string filters, string? initialDirectory = null)
+        internal static string? PickDiscFile(IntPtr popup, Consoles console, string? initialDirectory)
+        {
+            string patterns = console switch
+            {
+                Consoles.PS1 => "*.cue;*.bin;*.iso;*.img",
+                Consoles.Xbox => "*.iso;*.xiso",
+                _ => "*.iso;*.bin;*.img"
+            };
+            return PickFile("Select Game Disc", "Game Disc Images (" + patterns + ")\0" + patterns + "\0\0", initialDirectory, popup);
+        }
+
+        private static string? PickFile(string title, string filters, string? initialDirectory = null, IntPtr ownerOverride = default)
         {
             // The overlay uses WS_EX_NOACTIVATE, so GetActiveWindow() is not
             // a reliable owner. A real owner makes the common dialog modal.
@@ -367,7 +378,7 @@ namespace PX86
             IntPtr path = IntPtr.Zero;
             IntPtr filter = IntPtr.Zero;
             IntPtr initialPath = IntPtr.Zero;
-            IntPtr overlay = fileDialogOverlay;
+            IntPtr overlay = ownerOverride != IntPtr.Zero ? IntPtr.Zero : fileDialogOverlay;
 
             try
             {
@@ -380,7 +391,7 @@ namespace PX86
                 OPENFILENAME dialog = new OPENFILENAME
                 {
                     lStructSize = (uint)Marshal.SizeOf<OPENFILENAME>(),
-                    hwndOwner = fileDialogOwner,
+                    hwndOwner = ownerOverride != IntPtr.Zero ? ownerOverride : fileDialogOwner,
                     lpstrFilter = filter,
                     lpstrInitialDir = initialPath,
                     nFilterIndex = 1,

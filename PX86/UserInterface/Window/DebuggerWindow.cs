@@ -192,7 +192,7 @@ namespace PX86
         }
         private static bool IsCpuRegisterRegion(string name) => name is
             "CPU Registers" or "EE Registers" or "IOP Registers" or "VU0 Registers" or "VU1 Registers" or
-            "S-CPU Registers" or "SMP Registers" or "GSU Registers";
+            "S-CPU Registers" or "SMP Registers" or "GSU Registers" or "R3000A Registers" or "GTE Registers";
 
         // Display priority only. The integer stored in memoryTabRegions always remains the
         // original backend index used by ReadMemory, WriteMemory and the breakpoint margin.
@@ -241,11 +241,13 @@ namespace PX86
                 List<int> tabs = new List<int>(regions.Length);
                 for (int i = 0; i < regions.Length; i++)
                     if (!IsCpuRegisterRegion(regions[i].Name)) tabs.Add(i);
-                tabs.Sort((a, b) =>
-                {
-                    int order = MemoryTabPriority(regions[a].Name).CompareTo(MemoryTabPriority(regions[b].Name));
-                    return order != 0 ? order : a.CompareTo(b);
-                });
+                // PS1 declares its memory regions in the intended display order.
+                if (GameConsole.ActiveType is not (Consoles.PS1 or Consoles.Xbox))
+                    tabs.Sort((a, b) =>
+                    {
+                        int order = MemoryTabPriority(regions[a].Name).CompareTo(MemoryTabPriority(regions[b].Name));
+                        return order != 0 ? order : a.CompareTo(b);
+                    });
                 memoryTabRegions = tabs.ToArray();
                 LayoutSubTabs(ActiveSubTabs());
                 if (memoryTabRegions.Length != 0)
@@ -258,7 +260,7 @@ namespace PX86
                     if (viewMode != 0 && viewMode != 1) memoryRowBytes = AlignedStep;
                     if (memoryOffset >= region.Length) memoryOffset = 0;
                     int count = AvailableRows + 1;
-                    int rowSize = viewMode == 0 ? 8 : viewMode == 1 ? memoryRowBytes : AlignedStep;
+                    int rowSize = viewMode == 0 ? (GameConsole.ActiveType == Consoles.Xbox && region.Processor == 0 ? 15 : 8) : viewMode == 1 ? memoryRowBytes : AlignedStep;
                     long available = (long)region.Length - memoryOffset;
                     // A VU microprogram consists of two independent 32-bit instruction words.
                     // Supply the half-pair prefix to the disassembler so its offset always
@@ -285,10 +287,10 @@ namespace PX86
                         string value;
                         if (viewMode == 0)
                         {
-                            string decoded = debugger.Disassemble(region.Processor, data, position, out int width);
-                            n = Math.Clamp(width, 1, Math.Min(8, data.Length - position));
+                            string decoded = debugger.Disassemble(region.Processor, data, position, address, out int width);
+                            n = Math.Clamp(width, 1, Math.Min(GameConsole.ActiveType == Consoles.Xbox && region.Processor == 0 ? 15 : 8, data.Length - position));
                             string raw = FormatAssemblyValue(data, position, n);
-                            value = address.ToString("X8") + "  " + raw.PadRight(18) + " " + decoded;
+                            value = address.ToString("X8") + "  " + raw.PadRight(GameConsole.ActiveType == Consoles.Xbox && region.Processor == 0 ? 30 : 18) + " " + decoded;
                             uint next = memoryOffset + (uint)(position - prefix + n);
                             if (next > instructionOffsets[^1]) instructionOffsets.Add(next);
                         }
@@ -388,7 +390,8 @@ namespace PX86
                             else if (parts.Length == 1 && parts[0].Contains('='))
                             {
                                 int eq = parts[0].IndexOf('=');
-                                AddRegister(parts[0][..eq], parts[0][(eq + 1)..], "PC");
+                                string key = parts[0][..eq];
+                                AddRegister(key, parts[0][(eq + 1)..], RegisterFamily(key));
                             }
                         }
                     }
@@ -410,6 +413,20 @@ namespace PX86
         {
             string key = name.ToLowerInvariant();
             if (key == "pc") return "PC";
+            if (GameConsole.ActiveType == Consoles.Xbox && processor == 0)
+            {
+                if (x86ia32.GetRegVal(key) >= 0) return "GPR";
+                if (key is "eip" or "eflags") return "Status";
+                if (key.StartsWith("xmm", StringComparison.Ordinal)) return "Vector";
+                if (key.StartsWith("st", StringComparison.Ordinal) || key is "fcw" or "fsw" or "ftw" or "mxcsr") return "FPU";
+            }
+            if (GameConsole.ActiveType == Consoles.PS1)
+            {
+                if (R3000A.GetIOPRegVal(key) >= 0 || key is "hi" or "lo") return "GPR / HI / LO";
+                if (key.StartsWith("cp0.", StringComparison.Ordinal)) return "COP0";
+                if (GTE.GetRegVal(key) >= 0) return "GTE Data (COP2)";
+                if (GTE.GetRegVal(key, true) >= 0) return "GTE Control (COP2)";
+            }
             if (GameConsole.ActiveType == Consoles.N64 && (processor == 0 || processor == 1))
             {
                 if (key is "zero" or "at" or "v0" or "v1" or "a0" or "a1" or "a2" or "a3" or
@@ -477,7 +494,7 @@ namespace PX86
                 int nameChars = 2, valueChars = 2;
                 foreach (int index in family.Indices)
                 {
-                    nameChars = Math.Max(nameChars, registers[index].Name.Length);
+                    nameChars = Math.Max(nameChars, RegisterLabel(registers[index].Name).Length);
                     valueChars = Math.Max(valueChars, registers[index].Value.Length);
                 }
                 int labelWidth = nameChars * monoWidth + 9;
@@ -689,6 +706,10 @@ namespace PX86
             return null;
         }
 
+        private static string RegisterLabel(string name) =>
+            GameConsole.ActiveType == Consoles.PS1 && name.StartsWith("cp0.", StringComparison.OrdinalIgnoreCase)
+                ? name[4..] : name;
+
         private void PaintRegisters(IntPtr dc)
         {
             PaintProcessorAssembly(dc);
@@ -708,7 +729,7 @@ namespace PX86
                 var item = registers[cell.Index];
                 if (selectedRegister == cell.Index)
                     Fill(dc, cell.ValueX - 2, y + 1, cell.ValueWidth, h - 2, selected);
-                DrawTextLine(dc, item.Name, cell.X, y, cell.ValueX - cell.X - 3, h - 1, ColorMuted, monoFont);
+                DrawTextLine(dc, RegisterLabel(item.Name), cell.X, y, cell.ValueX - cell.X - 3, h - 1, ColorMuted, monoFont);
                 DrawTextLine(dc, item.Value, cell.ValueX, y, cell.ValueWidth, h - 1, ColorText, monoFont);
             }
         }
@@ -782,6 +803,7 @@ namespace PX86
             processorAssemblyStep = GameConsole.ActiveType switch
             {
                 Consoles.PS2 or Consoles.GBA or Consoles.N64 or Consoles.PS1 => 4,
+                Consoles.Xbox when processor != 0 => 4,
                 _ => 1
             };
             if (processorAssemblyRegion != -2)
@@ -797,7 +819,8 @@ namespace PX86
 
             // Variable-length ISAs have no fixed instruction preceding the PC.
             // Decode forward from the real PC rather than guessing row boundaries.
-            bool variableLength = GameConsole.ActiveType is Consoles.SNES or Consoles.NES or Consoles.GameBoy or Consoles.GameBoyColor;
+            bool xboxCpu = GameConsole.ActiveType == Consoles.Xbox && processor == 0;
+            bool variableLength = xboxCpu || GameConsole.ActiveType is Consoles.SNES or Consoles.NES or Consoles.GameBoy or Consoles.GameBoyColor;
             if (processorAssemblyFollowPC)
             {
                 if (variableLength || pc < processorAssemblyAddress ||
@@ -809,7 +832,7 @@ namespace PX86
             bool vu = GameConsole.ActiveType == Consoles.PS2 && (processor == 1 || processor == 2);
             if (vu) processorAssemblyAddress &= ~7UL;
 
-            int fetch = Math.Min(4096, (AvailableRows + 2) * (variableLength ? 4 : 8));
+            int fetch = Math.Min(4096, (AvailableRows + 2) * (xboxCpu ? 15 : variableLength ? 4 : 8));
             byte[] data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch);
             if (data.Length == 0 && processorAssemblyFollowPC && processorAssemblyAddress != pc)
             {
@@ -825,11 +848,11 @@ namespace PX86
                     address &= 0xFFFFUL;
                 else if (GameConsole.ActiveType == Consoles.SNES)
                     address = (processorAssemblyAddress & ~0xFFFFUL) | (address & 0xFFFFUL);
-                string decoded = debugger.Disassemble(processor, data, pos, out int width);
-                int step = Math.Clamp(width, 1, Math.Min(8, data.Length - pos));
+                string decoded = debugger.Disassemble(processor, data, pos, (uint)address, out int width);
+                int step = Math.Clamp(width, 1, Math.Min(xboxCpu ? 15 : 8, data.Length - pos));
                 string raw = FormatAssemblyValue(data, pos, step);
                 nextAddresses.Add(address);
-                nextLines.Add(((uint)address).ToString("X8") + "  " + raw.PadRight(8) + " " + decoded);
+                nextLines.Add(((uint)address).ToString("X8") + "  " + raw.PadRight(xboxCpu ? 30 : 8) + " " + decoded);
                 pos += step;
             }
             processorAssemblyLines.Clear(); processorAssemblyLines.AddRange(nextLines);
@@ -939,7 +962,7 @@ namespace PX86
         private static string SubTabLabel(string name) => name switch
         {
             "EE Scratchpad" => "EE Scratch", "IOP Scratchpad" => "IOP Scratch",
-            "HW Registers" => "EE HW", "IOP HW Registers" => "IOP HW",
+            "HW Registers" => GameConsole.ActiveType == Consoles.PS2 ? "EE HW" : "HW Registers", "IOP HW Registers" => "IOP HW",
             "GS Registers" => "GS Reg", "CDVD Registers" => "CDVD",
             "SPU2 Registers" => "SPU2 Reg", "Config Registers" => "Config",
             "PS1 Expansion" => "PS1 Exp", "Expansion RAM" => "Expansion",

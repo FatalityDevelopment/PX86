@@ -1,5 +1,4 @@
 using System;
-using System.Buffers.Binary;
 using System.Text;
 using PX86.PINE;
 
@@ -30,7 +29,7 @@ namespace PX86.NDSEmulator.Debugger
                             break;
 
                         response = new byte[4 + count * 6];
-                        BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)count);
+                        fixed (byte* p = response) *(uint*)p = (uint)count;
                         int offset = 4;
                         for (int cpu = 0; cpu < Debugger.BreakPoints.Length; cpu++)
                         {
@@ -38,7 +37,7 @@ namespace PX86.NDSEmulator.Debugger
                                 continue;
                             foreach (var breakpoint in Debugger.BreakPoints[cpu])
                             {
-                                BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(offset), breakpoint.Key);
+                                fixed (byte* p = response) *(uint*)(p + offset) = breakpoint.Key;
                                 response[offset + 4] = breakpoint.Value.Type != 0 ? (byte)1 : (byte)0;
                                 // CodeDesigner replies number CPUs from 1; requests number them from 0.
                                 response[offset + 5] = (byte)(cpu + 1);
@@ -55,7 +54,8 @@ namespace PX86.NDSEmulator.Debugger
                     if (data.Length != 4 && data.Length != 5 && data.Length != 7)
                         break;
 
-                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    uint address;
+                    fixed (byte* p = data) address = *(uint*)p;
                     int cpuIndex = data.Length >= 5 ? data[4] : 0;
                     byte type = data.Length == 7 ? data[5] : (byte)0x01; // Pause.
                     byte flags = data.Length == 7 ? data[6] : (byte)0x08; // PINE callback.
@@ -70,7 +70,8 @@ namespace PX86.NDSEmulator.Debugger
                     if (data.Length != 4 && data.Length != 5)
                         break;
 
-                    uint address = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    uint address;
+                    fixed (byte* p = data) address = *(uint*)p;
                     int cpuIndex = data.Length == 5 ? data[4] : 0;
                     bool removed = Debugger.ClearBreakPoint(cpuIndex, address);
                     PINECallback?.Invoke(command, removed ? Commands.IPC_OK : Commands.IPC_FAIL, []);
@@ -104,7 +105,7 @@ namespace PX86.NDSEmulator.Debugger
                     string version = "PX86 " + typeof(GameConsole).Assembly.GetName().Version;
                     byte[] text = Encoding.UTF8.GetBytes(version);
                     byte[] response = new byte[4 + text.Length + 1];
-                    BinaryPrimitives.WriteUInt32LittleEndian(response, (uint)(text.Length + 1));
+                    fixed (byte* p = response) *(uint*)p = (uint)(text.Length + 1);
                     text.CopyTo(response, 4);
                     PINECallback?.Invoke(command, Commands.IPC_OK, response);
                     return;

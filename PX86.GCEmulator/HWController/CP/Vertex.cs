@@ -47,6 +47,13 @@ namespace PX86.GCEmulator.HWController
                         {
                             op.MaxIndex = index | 255u;
                             extended = true;
+                            // Once the whole encoded range is covered, no
+                            // later record can extend this attribute again.
+                            if (op.MaxIndex == (op.Mode == 2 ? 255u : 65535u))
+                            {
+                                layout.Indexed[k--] = layout.Indexed[--indexed];
+                                layout.IndexedCount = indexed;
+                            }
                         }
                     }
                 }
@@ -84,6 +91,11 @@ namespace PX86.GCEmulator.HWController
                         {
                             op.MaxIndex = index | 255u;
                             extended = true;
+                            if (op.MaxIndex == (op.Mode == 2 ? 255u : 65535u))
+                            {
+                                layout.Indexed[k--] = layout.Indexed[--indexed];
+                                layout.IndexedCount = indexed;
+                            }
                         }
                     }
                     // Layout decoding bounds stride by recordBytes. Source and

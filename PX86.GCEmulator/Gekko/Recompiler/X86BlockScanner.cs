@@ -7,6 +7,11 @@ namespace PX86.GCEmulator.Gekko
 {
     public static unsafe class X86BlockScanner
     {
+        // Short compiled calls are still worth retaining in their caller.
+        // Larger callees use their published head rather than duplicating
+        // their CFG and every instruction owner in each new caller.
+        private const int MaxInlineCompiledCallInstructions = 16;
+
         public sealed class Block
         {
             public uint Address { get; internal set; }
@@ -81,8 +86,9 @@ namespace PX86.GCEmulator.Gekko
 
             // Match EE branch discovery: forward branches may extend the CFG,
             // but an existing compiled target uses its native chain entry.
-            // Calls can still retain a callee; physical instruction owners
-            // invalidate every compiled head that includes its source words.
+            // Retain short compiled calls to avoid adding chain transitions
+            // around small bodies. Physical instruction owners still invalidate
+            // every compiled head that includes changed source words.
 
             Dictionary<uint, Instruction> retained = work.Retained;
             HashSet<uint> queued = work.Queued;
@@ -95,7 +101,7 @@ namespace PX86.GCEmulator.Gekko
             pending.Push(address);
             queued.Add(address);
 
-            void Queue(uint target, bool branchTarget = false)
+            void Queue(uint target, bool branchTarget = false, bool callTarget = false)
             {
                 if ((target & 3) != 0 || queued.Contains(target)) return;
                 if (branchTarget && target != address)
@@ -115,7 +121,8 @@ namespace PX86.GCEmulator.Gekko
                         {
                             ref Assembly.ICacheEntry head = ref cache[index];
                             if (head.cacheValid != 0 && head.isBlockHead != 0 && head.isBlockJit != 0 &&
-                                head.x86PC == target && head.x86DelegatePtr != 0) return;
+                                head.x86PC == target && head.x86DelegatePtr != 0 &&
+                                (!callTarget || head.x86Count > MaxInlineCompiledCallInstructions)) return;
                         }
                     }
                 }
@@ -198,7 +205,7 @@ namespace PX86.GCEmulator.Gekko
                     // Calls may retain a callee in either address direction.
                     // A backward non-call edge reuses a retained local target
                     // or chains to its head; it does not grow the CFG backwards.
-                    if (op.LK != 0 || target > pc) Queue(target, op.LK == 0);
+                    if (op.LK != 0 || target > pc) Queue(target, true, op.LK != 0);
                     continue;
                 }
                 if (opIndex == Assembly.OpIndexes.ASM_BC)

@@ -14,9 +14,10 @@ namespace PX86.PS1Emulator.Memory
             uint* mem32 = entry.mem32;
             uint reg = cop2 ? cpu.gte.ReadData(regIndex) : cpu.GPr[regIndex].u32;
 
-            if (IsolatedCacheMode)
+            if ((cpu.CPr[12] & 0x00010000u) != 0)
             {
-                // Isolated accesses select cache SRAM by address bits, not the bus mapping.
+                // BIOS cache-maintenance stores must not reach RAM or I/O.
+                // There is no physical cache backing to update.
                 switch (bits)
                 {
                     case 8:
@@ -43,12 +44,6 @@ namespace PX86.PS1Emulator.Memory
                     default:
                         return Processor.NotImplementedYet;
                 }
-
-                uint control = RAM.CACHE_CONTROL[0];
-                if ((control & 4u) != 0)
-                    RAM.ICACHE_TAG[(memAddr >> 4) & 255] = (reg & 15u) | (memAddr & 0xFFFFF000u);
-                else if ((control & 0x800u) != 0)
-                    IsolatedCacheEntry.mem32[(memAddr >> 2) & 1023] = reg;
 
                 return 0;
             }

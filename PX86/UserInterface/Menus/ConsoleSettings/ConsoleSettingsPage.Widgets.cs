@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout }
 
         private sealed class Row
         {
@@ -25,6 +25,7 @@ namespace PX86.Menus.ConsoleSettings
             public string Hint = string.Empty;
             public string[] Options = [];
             public string[] DisabledOptions = [];
+            public (bool Horizontal, bool Reversed)[] ScreenLayouts = [];
             public string[] GroupHeaders = [];
             public Func<string[]>? OptionsProvider;
             public (string Label, string Key)[] Bindings = [];
@@ -106,6 +107,14 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Choice, Key = key, Label = label, Options = options, DisabledOptions = disabledOptions ?? [], Height = StackChoices(options) ? 58 : 33, EnabledWhen = enabled, VisibleWhen = visible });
         }
 
+        protected void ScreenLayout(string key, string label, string initial, string[] options,
+            (bool Horizontal, bool Reversed)[] layouts)
+        {
+            Register(key, initial);
+            AddRow(new Row { Type = Kind.ScreenLayout, Key = key, Label = label,
+                Options = options, ScreenLayouts = layouts, Height = 245 });
+        }
+
         // Collapsed selector. Section headers are display-only; no value is written for them.
         protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null)
         {
@@ -171,7 +180,7 @@ namespace PX86.Menus.ConsoleSettings
         // Native PX86-rendered checked list; the keys are stable console IDs.
         protected void CheckList(string label, (string Label, string Key)[] items)
         {
-            foreach (var (_, key) in items) Register(key, "1");
+            foreach (var (_, key) in items) Register(key, "0");
             AddRow(new Row { Type = Kind.CheckList, Label = label, Bindings = items,
                 Height = 33 + items.Length * 28 });
         }
@@ -180,7 +189,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             Row? row = rows.Find(item => item.Type == Kind.CheckList && item.Label == label);
             if (row == null) return;
-            foreach (var (_, key) in items) Register(key, "1");
+            foreach (var (_, key) in items) Register(key, "0");
             row.Bindings = items;
             row.Height = 33 + items.Length * 28;
             Layout();
@@ -511,6 +520,9 @@ namespace PX86.Menus.ConsoleSettings
                             enabled ? SecondaryText : MutedText, true);
                     }
                     return;
+                case Kind.ScreenLayout:
+                    DrawScreenLayouts(canvas, row, y, enabled);
+                    return;
                 case Kind.ActionButtons:
                     DrawActionButtons(canvas, row, y, enabled);
                     return;
@@ -632,6 +644,45 @@ namespace PX86.Menus.ConsoleSettings
         {
             float width = (303f - (count - 1) * 8) / count;
             return new UIRect(InputX + index * (width + 8), y + 4, width, 25);
+        }
+
+        private static UIRect ScreenLayoutBounds(float y, int index) =>
+            new(51 + (index % 2) * 207, y + 29 + (index / 2) * 106, 199, 100);
+
+        private void DrawScreenLayouts(UIRenderContext canvas, Row row, float y, bool enabled)
+        {
+            canvas.DrawText(row.Label, new UIRect(51, y + 3, 403, 23), 11, false,
+                enabled ? SecondaryText : MutedText, true);
+
+            for (int i = 0; i < row.Options.Length; i++)
+            {
+                UIRect tile = ScreenLayoutBounds(y, i);
+                bool selected = Value(row.Key) == row.Options[i];
+                uint edge = selected && enabled ? Accent : Divider;
+                canvas.Fill(tile, selected ? Selected : Field, 5);
+                canvas.DrawLine(tile.X + 2, tile.Y + 2, tile.X + tile.Width - 2, tile.Y + 2, edge, 2);
+                canvas.DrawLine(tile.X + 2, tile.Y + tile.Height - 2, tile.X + tile.Width - 2, tile.Y + tile.Height - 2, edge, 2);
+                canvas.DrawLine(tile.X + 2, tile.Y + 2, tile.X + 2, tile.Y + tile.Height - 2, edge, 2);
+                canvas.DrawLine(tile.X + tile.Width - 2, tile.Y + 2, tile.X + tile.Width - 2, tile.Y + tile.Height - 2, edge, 2);
+
+                var (horizontal, reversed) = row.ScreenLayouts[i];
+                // Each screen keeps its native 4:3 proportions in every preview.
+                const float width = 44, height = 33, gap = 4;
+                float totalWidth = horizontal ? width * 2 + gap : width;
+                float totalHeight = horizontal ? height : height * 2 + gap;
+                float x = tile.X + (tile.Width - totalWidth) * 0.5f;
+                float top = tile.Y + (tile.Height - totalHeight) * 0.5f;
+                for (int screen = 0; screen < 2; screen++)
+                {
+                    UIRect monitor = new(x + (horizontal ? screen * (width + gap) : 0),
+                        top + (horizontal ? 0 : screen * (height + gap)), width, height);
+                    canvas.Fill(monitor, selected && enabled ? Accent : ButtonEdge, 3);
+                    UIRect display = new(monitor.X + 2, monitor.Y + 2, monitor.Width - 4, monitor.Height - 4);
+                    canvas.Fill(display, selected ? Selected : Field, 2);
+                    canvas.DrawText((reversed ? 2 - screen : screen + 1).ToString(), display, 15, true,
+                        enabled ? MainText : MutedText);
+                }
+            }
         }
 
         private static void DrawActionButtons(UIRenderContext canvas, Row row, float y, bool enabled)
@@ -938,6 +989,14 @@ namespace PX86.Menus.ConsoleSettings
                         if (px >= 381) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
                         else BeginEdit(row);
                         return true;
+                    case Kind.ScreenLayout:
+                        for (int option = 0; option < row.Options.Length; option++)
+                        {
+                            if (!Contains(ScreenLayoutBounds(rowY, option), px, py)) continue;
+                            Set(row.Key, row.Options[option]);
+                            break;
+                        }
+                        return true;
                     case Kind.Choice:
                         for (int option = 0; option < row.Options.Length; option++)
                         {
@@ -1210,6 +1269,10 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.HexOverride:
                     return Contains(new UIRect(InputX, rowY + 4, 215, 25), x, y)
                         || Contains(new UIRect(381, rowY + 4, 74, 25), x, y);
+                case Kind.ScreenLayout:
+                    for (int i = 0; i < row.Options.Length; i++)
+                        if (Contains(ScreenLayoutBounds(y: rowY, index: i), x, y)) return true;
+                    return false;
                 case Kind.Choice:
                     for (int i = 0; i < row.Options.Length; i++)
                         if (Array.IndexOf(row.DisabledOptions, row.Options[i]) < 0 && Contains(ChoiceBounds(row, rowY, i), x, y)) return true;

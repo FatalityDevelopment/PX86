@@ -326,7 +326,7 @@ namespace PX86.GCEmulator.Gekko
                 genericEdges = EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue);
                 laneEdges = new();
             }
-            else (genericEdges, laneEdges) = EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex);
+            else (genericEdges, laneEdges) = EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex, pc);
             // GQR selects a non-float type, the access is misaligned, crosses a
             // page/reservation line, misses the RAM map, or (inside an FP run)
             // loads a value needing host MXCSR semantics: the shared handler.

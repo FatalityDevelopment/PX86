@@ -203,10 +203,10 @@ namespace PX86.PS1Emulator.HWController
                 return 0;
             if (sync == 0 && (ch & 0x100u) != 0) return 0;
             if (fromRAM ? (!gpu.DMAWriteReady || (sync != 0 && direction != 1 && direction != 2))
-                        : (!gpu.DMAReadReady || (sync != 0 && direction != 3)))
+                        : (!gpu.DMAReadAvailable || (sync != 0 && direction != 3)))
                 return 0;
             while (budget != 0 && (RAM.HW_REGS[0xA8 >> 2] & 0x01000000u) != 0 &&
-                   (fromRAM ? gpu.DMAWriteReady : gpu.DMAReadReady))
+                   (fromRAM ? gpu.DMAWriteReady : gpu.DMAReadAvailable))
             {
                 uint previous = budget;
                 int result = sync == 2 ? DMA2(ref budget) : GPUBlock(ref budget);
@@ -436,7 +436,7 @@ namespace PX86.PS1Emulator.HWController
 
                             switch (chcr & 1)
                             {
-                                case 0 when !gpu.DMAReadReady:
+                                case 0 when !gpu.DMAReadAvailable:
                                 case 0 when sync != 0 && direction != 3:
                                 case 1 when !gpu.DMAWriteReady:
                                 case 1 when sync != 0 && direction != 1 && direction != 2:

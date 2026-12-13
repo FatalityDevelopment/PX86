@@ -703,6 +703,14 @@ namespace PX86.PS2Emulator.HWController
         private bool Path3ActivePacketInProgress =>
             paths[3].Regs != 0 && (!paths[3].ExpectingTag || !paths[3].Eop);
 
+        // PATH3 ended its DMA (D2_CHCR.STR clear; the DMAC clears it only after the ring
+        // retired) at a GIFtag boundary of a packet whose last tag had EOP=0 -- often a
+        // NLOOP=0 padding tag. The GIF leaves the path waiting for more data but does not
+        // keep APATH=3: software that polls GIF_STAT.APATH for 0 after such a list must see it.
+        private bool Path3TransferEndedBetweenTags =>
+            path3Queue.Count == 0 && paths[3].ExpectingTag && paths[3].Nloop == 0 &&
+            (RAM.HW_REGS[0xA000 >> 2] & 0x100u) == 0;
+
         private bool Path3MaskBlocksNow => path3MaskedByVif && !Path3ActivePacketInProgress;
 
         private bool Path3BlockedNow => stopped ||

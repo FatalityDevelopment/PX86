@@ -34,8 +34,6 @@ namespace PX86.PS1Emulator.CPU
         {
             *runState = default;
             Array.Clear(RAM.CPU_REGISTERS);
-            Array.Clear(RAM.ICACHE_DATA);
-            Array.Clear(RAM.ICACHE_TAG);
             PerformanceCounter = 0;
             Array.Clear(CPU_RAM_Cache);
             Array.Clear(CPU_ROM0_Cache);
@@ -60,8 +58,6 @@ namespace PX86.PS1Emulator.CPU
                 for (int i = first; i < end; i++)
                     InvalidateICacheWrite(i);
             }
-            // Equivalent to the native loader's FlushCache after writing the executable.
-            Array.Clear(RAM.ICACHE_TAG);
 
             // New execution context, not a return to the interrupted BIOS bootstrap.
             GPr[0].u32 = 0;
@@ -87,7 +83,6 @@ namespace PX86.PS1Emulator.CPU
             // Keep the initialized BIOS interrupt enable/mask state: this
             // handoff does not execute the BIOS EnterCriticalSection routine.
             CPr[12] &= ~0x00010002u;
-            tlb.IsolatedCacheMode = false;
             CPr[13] &= ~0xC000007Cu;
             Position = unchecked((int)exe.EntryPoint);
         }

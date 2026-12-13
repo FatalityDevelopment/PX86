@@ -832,9 +832,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // ---- Memory / resource helpers (few, large, long-lived allocations; VMA can
         // replace this if the allocation count ever grows) ----
 
-        public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required)
+        public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0)
         {
             InstanceApi.vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, out VkPhysicalDeviceMemoryProperties memProps);
+            // A type that also has the preferred flags first (HostCached for buffers the CPU
+            // reads), then any type with the required ones.
+            if (preferred != 0)
+                for (int i = 0; i < memProps.memoryTypeCount; i++)
+                    if ((typeBits & (1u << i)) != 0 &&
+                        (memProps.memoryTypes[i].propertyFlags & (required | preferred)) == (required | preferred))
+                        return (uint)i;
             for (int i = 0; i < memProps.memoryTypeCount; i++)
             {
                 if ((typeBits & (1u << i)) == 0)
@@ -846,6 +853,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
 
         public VkBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags memoryFlags, out VkDeviceMemory memory, out void* mapped)
+            => CreateBuffer(size, usage, memoryFlags, 0, out memory, out mapped);
+
+        public VkBuffer CreateBuffer(ulong size, VkBufferUsageFlags usage, VkMemoryPropertyFlags memoryFlags,
+            VkMemoryPropertyFlags preferredFlags, out VkDeviceMemory memory, out void* mapped)
         {
             var bufferInfo = new VkBufferCreateInfo
             {
@@ -858,7 +869,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             var allocInfo = new VkMemoryAllocateInfo
             {
                 allocationSize = req.size,
-                memoryTypeIndex = FindMemoryType(req.memoryTypeBits, memoryFlags),
+                memoryTypeIndex = FindMemoryType(req.memoryTypeBits, memoryFlags, preferredFlags),
             };
             CheckResult(Api.vkAllocateMemory(&allocInfo, out memory), "vkAllocateMemory(buffer)");
             CheckResult(Api.vkBindBufferMemory(buffer, memory, 0), "vkBindBufferMemory");

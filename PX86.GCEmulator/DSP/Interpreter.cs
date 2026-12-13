@@ -109,6 +109,9 @@ namespace PX86.GCEmulator.DSP
                     runState->DecodeMisses++;
                 }
 
+                // Instruction DMA can invalidate this cache entry during its
+                // execution. Retire the width fetched before the write.
+                int width = instruction.Width;
                 BranchTaken = false;
                 if (execution.ExtensionExec == null)
                 {
@@ -140,7 +143,7 @@ namespace PX86.GCEmulator.DSP
                 // The loop comparison uses the final fetched word, including the
                 // immediate of a two-word instruction. Stack tops are guest registers.
                 while (RAM.DSP_STACK_DEPTH[2] != 0 && RAM.DSP_STACK_DEPTH[3] != 0 &&
-                    R[15] != 0 && (ushort)(address + instruction.Width - 1) == R[14])
+                    R[15] != 0 && (ushort)(address + width - 1) == R[14])
                 {
                     if (RAM.DSP_STACK_DEPTH[0] == 0)
                     {
@@ -161,7 +164,7 @@ namespace PX86.GCEmulator.DSP
                     }
                 }
                 if (!BranchTaken)
-                    runState->GlobalIndex = unchecked((ushort)(runState->GlobalIndex + instruction.Width));
+                    runState->GlobalIndex = unchecked((ushort)(runState->GlobalIndex + width));
                 runState->Cycles++;
                 cyclesRan++;
             }

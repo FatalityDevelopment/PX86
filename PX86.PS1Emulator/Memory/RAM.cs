@@ -14,8 +14,7 @@ namespace PX86.PS1Emulator.Memory
         public static readonly uint[] HW_REGS = new uint[SIZE_HW_REGS / 4];
         public const int SIZE_SPU_RAM = 0x80000;
         public static readonly ushort[] SPU_RAM = new ushort[SIZE_SPU_RAM / 2];
-        public static readonly uint[] ICACHE_DATA = new uint[1024];
-        public static readonly uint[] ICACHE_TAG = new uint[256];
+        // Guest-visible BIU register only; instruction fetching does not use it.
         public static readonly uint[] CACHE_CONTROL = new uint[1];
     }
 }

@@ -10,7 +10,15 @@ namespace PX86.PS1Emulator
         public IConsoleDebugger DebuggerWindow => this;
         bool IConsoleDebugger.Paused => paused;
 
-        string[] IConsoleDebugger.Processors() => ["R3000A", "GTE"];
+        string[] IConsoleDebugger.Processors() => ["R3000A"];
+
+        private static readonly string[] DebugCop0Names =
+        [
+            "0", "1", "2", "BPC", "4", "BDA", "JUMPDEST", "DCIC",
+            "BadVAddr", "BDAM", "10", "BPCM", "Status", "Cause", "EPC", "PRId",
+            "16", "17", "18", "19", "20", "21", "22", "23",
+            "24", "25", "26", "27", "28", "29", "30", "31"
+        ];
 
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
@@ -20,10 +28,7 @@ namespace PX86.PS1Emulator
             ("ROM0", 0x1FC00000u, RAM.ROM0.Length * 4, 0),
             ("SPU RAM", 0x00000000u, RAM.SPU_RAM.Length * 2, 0),
             ("R3000A Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 4, 0),
-            ("GTE Registers", 0x00000000u, RAM.GTE_REGISTERS.Length * 4, 1),
-            ("Instruction Cache", 0x00000000u, RAM.ICACHE_DATA.Length * 4, 0),
-            ("Cache Tags", 0x00000000u, RAM.ICACHE_TAG.Length * 4, 0),
-            ("Cache Control", 0xFFFE0130u, RAM.CACHE_CONTROL.Length * 4, 0)
+            ("GTE Registers", 0x00000000u, RAM.GTE_REGISTERS.Length * 4, 0)
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) => processor == 0 && initialized ? (uint)cpu.Position : ulong.MaxValue;
@@ -62,9 +67,6 @@ namespace PX86.PS1Emulator
                 4 => RAM.SPU_RAM,
                 5 => RAM.CPU_REGISTERS,
                 6 => RAM.GTE_REGISTERS,
-                7 => RAM.ICACHE_DATA,
-                8 => RAM.ICACHE_TAG,
-                9 => RAM.CACHE_CONTROL,
                 _ => null
             };
             if (backing == null || (ulong)offset + (uint)length > (ulong)Buffer.ByteLength(backing))
@@ -84,8 +86,6 @@ namespace PX86.PS1Emulator
                 1 => RAM.SCRATCHPAD,
                 3 => RAM.ROM0,
                 4 => RAM.SPU_RAM,
-                7 => RAM.ICACHE_DATA,
-                8 => RAM.ICACHE_TAG,
                 _ => null
             };
             if (backing == null || (ulong)offset + (uint)data.Length > (ulong)Buffer.ByteLength(backing))
@@ -106,83 +106,69 @@ namespace PX86.PS1Emulator
 
         string IConsoleDebugger.ReadRegisters(int processor)
         {
-            if (!initialized)
+            if (!initialized || processor != 0)
                 return string.Empty;
             StringBuilder text = new();
-            switch (processor)
-            {
-                case 0:
-                    text.AppendLine($"pc={cpu.Position:X8}");
-                    text.AppendLine($"hi={cpu.HIloSA[0].u32:X8}");
-                    text.AppendLine($"lo={cpu.HIloSA[1].u32:X8}");
-                    for (int i = 0; i < 32; i++)
-                        text.AppendLine($"{R3000A.GetIOPRegStr(i)}={cpu.GPr[i].u32:X8}");
-                    for (int i = 0; i < 32; i++)
-                        text.AppendLine($"cp0.{R3000A.GetCOP0RegStr(i)}={cpu.CPr[i]:X8}");
-                    break;
-                case 1:
-                    for (int i = 0; i < 32; i++)
-                        text.AppendLine($"{GTEAsm.GetRegStr(i)}={gte.ReadData(i):X8}");
-                    for (int i = 0; i < 32; i++)
-                        text.AppendLine($"{GTEAsm.GetRegStr(i, true)}={gte.Control[i]:X8}");
-                    break;
-            }
+            text.AppendLine($"pc={cpu.Position:X8}");
+            for (int i = 0; i < 32; i++)
+                text.AppendLine($"{R3000A.GetIOPRegStr(i)}={cpu.GPr[i].u32:X8}");
+            text.AppendLine($"hi={cpu.HIloSA[0].u32:X8}");
+            text.AppendLine($"lo={cpu.HIloSA[1].u32:X8}");
+            for (int i = 0; i < 32; i++)
+                text.AppendLine($"cp0.{DebugCop0Names[i]}={cpu.CPr[i]:X8}");
+            for (int i = 0; i < 32; i++)
+                text.AppendLine($"{GTEAsm.GetRegStr(i)}={gte.ReadData(i):X8}");
+            for (int i = 0; i < 32; i++)
+                text.AppendLine($"{GTEAsm.GetRegStr(i, true)}={gte.Control[i]:X8}");
             return text.ToString();
         }
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!initialized || !paused || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
+            if (!initialized || !paused || processor != 0 || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();
-            switch (processor)
+            switch (name)
             {
-                case 0:
-                    switch (name)
-                    {
-                        case "pc":
-                            uint baseAddress = 0, offset = 0;
-                            uint[] backing = null!;
-                            if (cpu.tlb.TranslateAddress(number, ref baseAddress, ref offset, ref backing) < 0)
-                                return false;
-                            cpu.Position = (int)number;
-                            cpu.runState->isBranching = 0;
-                            return true;
-                        case "hi":
-                            cpu.HIloSA[0].u32 = number;
-                            return true;
-                        case "lo":
-                            cpu.HIloSA[1].u32 = number;
-                            return true;
-                    }
-                    for (int i = 0; i < 32; i++)
-                    {
-                        if (i != 0 && name.Equals(R3000A.GetIOPRegStr(i), StringComparison.OrdinalIgnoreCase))
-                        {
-                            cpu.GPr[i].u32 = number;
-                            return true;
-                        }
-                        if (name.Equals("cp0." + R3000A.GetCOP0RegStr(i), StringComparison.OrdinalIgnoreCase))
-                        {
-                            cpu.CPr[i] = number;
-                            return true;
-                        }
-                    }
-                    break;
-                case 1:
-                    int data = GTEAsm.GetRegVal(name);
-                    if (data >= 0)
-                    {
-                        gte.WriteData(data, number);
-                        return true;
-                    }
-                    int control = GTEAsm.GetRegVal(name, true);
-                    if (control >= 0)
-                    {
-                        gte.WriteControl(control, number);
-                        return true;
-                    }
-                    break;
+                case "pc":
+                    uint baseAddress = 0, offset = 0;
+                    uint[] backing = null!;
+                    if (cpu.tlb.TranslateAddress(number, ref baseAddress, ref offset, ref backing) < 0)
+                        return false;
+                    cpu.Position = (int)number;
+                    cpu.runState->isBranching = 0;
+                    return true;
+                case "hi":
+                    cpu.HIloSA[0].u32 = number;
+                    return true;
+                case "lo":
+                    cpu.HIloSA[1].u32 = number;
+                    return true;
+            }
+            for (int i = 0; i < 32; i++)
+            {
+                if (i != 0 && name.Equals(R3000A.GetIOPRegStr(i), StringComparison.OrdinalIgnoreCase))
+                {
+                    cpu.GPr[i].u32 = number;
+                    return true;
+                }
+                if (name.Equals("cp0." + DebugCop0Names[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    cpu.CPr[i] = number;
+                    return true;
+                }
+            }
+            int data = GTEAsm.GetRegVal(name);
+            if (data >= 0)
+            {
+                gte.WriteData(data, number);
+                return true;
+            }
+            int control = GTEAsm.GetRegVal(name, true);
+            if (control >= 0)
+            {
+                gte.WriteControl(control, number);
+                return true;
             }
             return false;
         }

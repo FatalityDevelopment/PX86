@@ -48,27 +48,6 @@ namespace PX86.PS1Emulator.CPU
                     continue;
                 }
                 uint raw32 = execRAM[runState->GlobalIndex];
-                uint pc = unchecked((uint)Position);
-                if (pc < 0xA0000000 && (RAM.CACHE_CONTROL[0] & 0x800) != 0)
-                {
-                    int line = (int)((pc >> 4) & 255);
-                    int word = (int)((pc >> 2) & 3);
-                    uint tag = pc & 0xFFFFF000;
-                    ref uint lineTag = ref RAM.ICACHE_TAG[line];
-                    if ((lineTag & 0xFFFFF000) != tag)
-                        lineTag = tag;
-                    if ((lineTag & (1u << word)) == 0)
-                    {
-                        int end = (RAM.CACHE_CONTROL[0] & 0x300) == 0 && word == 0 ? 2 : 4;
-                        for (int i = word; i < end && runState->GlobalIndex + i - word < execRAM.Length; i++)
-                        {
-                            RAM.ICACHE_DATA[line * 4 + i] = execRAM[runState->GlobalIndex + i - word];
-                            lineTag |= 1u << i;
-                        }
-                    }
-                    raw32 = RAM.ICACHE_DATA[line * 4 + word];
-                }
-                // Use the actual fetched word (including guest I-cache contents).
                 // A simultaneous GTE command executes before interrupt entry.
                 if (doJump == 0 && CheckInterrupts(raw32))
                 {

@@ -866,6 +866,7 @@ namespace PX86.PS2Emulator.GS
             }
 
             state.Reset();
+            SyncPcrtcShadow();
             vkScaleModeDirty = true;
             vkQueuedRenderLines = -1;
             vkQueuedRenderScale = -1f;
@@ -1140,13 +1141,14 @@ namespace PX86.PS2Emulator.GS
         {
             if (!pendingVulkanVblankPresent)
             {
-                pendingVulkanDisplay.Circuit1 = state.Display[0];
-                pendingVulkanDisplay.Circuit2 = state.Display[1];
-                pendingVulkanDisplay.Pmode = state.PMODE;
+                GSState pv = PcrtcView;
+                pendingVulkanDisplay.Circuit1 = pv.Display[0];
+                pendingVulkanDisplay.Circuit2 = pv.Display[1];
+                pendingVulkanDisplay.Pmode = pv.PMODE;
                 pendingVulkanDisplay.Smode2 = state.SMODE2;
-                pendingVulkanDisplay.Background = state.BGCOLOR;
-                pendingVulkanDisplay.Extbuf = state.EXTBUF;
-                pendingVulkanDisplay.Extwrite = state.EXTWRITE;
+                pendingVulkanDisplay.Background = pv.BGCOLOR;
+                pendingVulkanDisplay.Extbuf = pv.EXTBUF;
+                pendingVulkanDisplay.Extwrite = pv.EXTWRITE;
                 pendingVulkanVblankPresent = true;
             }
             // The GIF presents this frame itself when its drain reaches the vsync point; until
@@ -1274,13 +1276,14 @@ namespace PX86.PS2Emulator.GS
             {
                 if (!pendingVulkanVblankPresent)
                 {
-                    pendingVulkanDisplay.Circuit1 = state.Display[0];
-                    pendingVulkanDisplay.Circuit2 = state.Display[1];
-                    pendingVulkanDisplay.Pmode = state.PMODE;
+                    GSState pv = PcrtcView;
+                    pendingVulkanDisplay.Circuit1 = pv.Display[0];
+                    pendingVulkanDisplay.Circuit2 = pv.Display[1];
+                    pendingVulkanDisplay.Pmode = pv.PMODE;
                     pendingVulkanDisplay.Smode2 = state.SMODE2;
-                    pendingVulkanDisplay.Background = state.BGCOLOR;
-                    pendingVulkanDisplay.Extbuf = state.EXTBUF;
-                    pendingVulkanDisplay.Extwrite = state.EXTWRITE;
+                    pendingVulkanDisplay.Background = pv.BGCOLOR;
+                    pendingVulkanDisplay.Extbuf = pv.EXTBUF;
+                    pendingVulkanDisplay.Extwrite = pv.EXTWRITE;
                     pendingVulkanVblankPresent = true;
                 }
                 if (vkRenderer == null)
@@ -1715,8 +1718,80 @@ namespace PX86.PS2Emulator.GS
             // writes), the FINISH state and the GIF's SIGNAL stall. No queued record reads or
             // sets any of it, so their writes do not wait for the queue.
             uint off = GsRegAlignedOffset(addr);
-            if (off != GS_IMR && (off != GS_CSR || (value & CSR_RESET) != 0))
+            // A display buffer/mode write counts the guest frame at the next vblank (FPS).
+            if (off == 0x0000 || off == 0x0070 || off == 0x0090)
+                displayRegistersWritten = true;
+            // The PCRTC display registers (PMODE, DISPFBn, DISPLAYn, EXT*, BGCOLOR) are read
+            // only by the front end, in stream order, and by the vblank snapshot, which takes
+            // them from the emulation thread's copy (pcrtc). Their writes go in the queue: a
+            // flip used to wait here for the worker to finish the whole queued frame.
+            if (IsPcrtcDisplayRegister(off) && QueueFront)
+            {
+                WritePcrtcShadow(off, value);
+                QueueSimple(FrontRecord.PcrtcWrite, (int)off, value);
+                return;
+            }
+            // A video-timing register rewritten with the value it holds (SMODE2 every frame)
+            // changes nothing a queued record reads; the timing update itself is this thread's.
+            if (off != GS_IMR && (off != GS_CSR || (value & CSR_RESET) != 0) &&
+                !(off >= 0x0010 && off <= 0x0060 && TimingRegister(off) == value))
                 SyncFront();
+            ApplyPrivilegedWrite(off, value);
+            if (IsPcrtcDisplayRegister(off))
+                WritePcrtcShadow(off, value);
+        }
+
+        private ulong TimingRegister(uint off) => off switch
+        {
+            0x0010 => state.SMODE1,
+            0x0020 => state.SMODE2,
+            0x0030 => state.SRFSH,
+            0x0040 => state.SYNCH1,
+            0x0050 => state.SYNCH2,
+            0x0060 => state.SYNCV,
+            _ => ~0UL,
+        };
+
+        private static bool IsPcrtcDisplayRegister(uint off) =>
+            off == 0x0000 || (off >= 0x0070 && off <= 0x00E0);
+
+        // The emulation thread's copy of the PCRTC display registers (see Write64FromGifWorker).
+        private readonly GSState pcrtc = new GSState();
+
+        private void WritePcrtcShadow(uint off, ulong value)
+        {
+            switch (off)
+            {
+                case 0x0000: pcrtc.PMODE = value; break;
+                case 0x0070: pcrtc.SetDispFb(0, value); break;
+                case 0x0080: pcrtc.SetDisplay(0, value); break;
+                case 0x0090: pcrtc.SetDispFb(1, value); break;
+                case 0x00A0: pcrtc.SetDisplay(1, value); break;
+                case 0x00B0: pcrtc.EXTBUF = value; break;
+                case 0x00C0: pcrtc.EXTDATA = value; break;
+                case 0x00D0: pcrtc.EXTWRITE = value & 1UL; break;
+                case 0x00E0: pcrtc.BGCOLOR = value; break;
+            }
+        }
+
+        // After `state` changed under the emulation thread with the queue drained (reset, load).
+        private void SyncPcrtcShadow()
+        {
+            pcrtc.PMODE = state.PMODE;
+            pcrtc.Display[0] = state.Display[0];
+            pcrtc.Display[1] = state.Display[1];
+            pcrtc.EXTBUF = state.EXTBUF;
+            pcrtc.EXTDATA = state.EXTDATA;
+            pcrtc.EXTWRITE = state.EXTWRITE;
+            pcrtc.BGCOLOR = state.BGCOLOR;
+        }
+
+        // The display registers a vblank presents: the EE's latest writes. On the worker
+        // (a record, or the queue off) `state` is the stream-order copy.
+        private GSState PcrtcView => QueueFront ? pcrtc : state;
+
+        private void ApplyPrivilegedWrite(uint off, ulong value)
+        {
             switch (off)
             {
                 case 0x0000:
@@ -1725,7 +1800,7 @@ namespace PX86.PS2Emulator.GS
                         vkDrawTargetDirty = true;
                         vkPictureGeometryDirty = true;
                     }
-                    state.PMODE = value; displayRegistersWritten = true; MarkDisplaySelectionDirty(); return;
+                    state.PMODE = value; MarkDisplaySelectionDirty(); return;
                 case 0x0010:
                     NoteVulkanTimingProgramming(state.SMODE1, value);
                     state.SMODE1 = value; UpdateVideoMode(); return;
@@ -1744,12 +1819,12 @@ namespace PX86.PS2Emulator.GS
                 case 0x0060:
                     NoteVulkanTimingProgramming(state.SYNCV, value);
                     state.SYNCV = value; UpdateVideoMode(); return;
-                case 0x0070: WriteDisplayFramebuffer(0, value); displayRegistersWritten = true; vkDrawTargetDirty = true; return;
+                case 0x0070: WriteDisplayFramebuffer(0, value); vkDrawTargetDirty = true; return;
                 case 0x0080:
                     if (state.Display[0].DISPLAY != value)
                         vkPictureGeometryDirty = true;
                     state.SetDisplay(0, value); vkDrawTargetDirty = true; MarkDisplaySelectionDirty(); return;
-                case 0x0090: WriteDisplayFramebuffer(1, value); displayRegistersWritten = true; vkDrawTargetDirty = true; return;
+                case 0x0090: WriteDisplayFramebuffer(1, value); vkDrawTargetDirty = true; return;
                 case 0x00A0:
                     if (state.Display[1].DISPLAY != value)
                         vkPictureGeometryDirty = true;
@@ -1838,13 +1913,14 @@ namespace PX86.PS2Emulator.GS
             {
                 // MTGS::PostVsyncStart snapshots PCRTC registers into its VSync packet.
                 // Deferring host work must not let the next EE slice select its buffer.
-                pendingVulkanDisplay.Circuit1 = state.Display[0];
-                pendingVulkanDisplay.Circuit2 = state.Display[1];
-                pendingVulkanDisplay.Pmode = state.PMODE;
+                GSState pv = PcrtcView;
+                pendingVulkanDisplay.Circuit1 = pv.Display[0];
+                pendingVulkanDisplay.Circuit2 = pv.Display[1];
+                pendingVulkanDisplay.Pmode = pv.PMODE;
                 pendingVulkanDisplay.Smode2 = state.SMODE2;
-                pendingVulkanDisplay.Background = state.BGCOLOR;
-                pendingVulkanDisplay.Extbuf = state.EXTBUF;
-                pendingVulkanDisplay.Extwrite = state.EXTWRITE;
+                pendingVulkanDisplay.Background = pv.BGCOLOR;
+                pendingVulkanDisplay.Extbuf = pv.EXTBUF;
+                pendingVulkanDisplay.Extwrite = pv.EXTWRITE;
                 pendingVulkanVblankPresent = true;
                 // The frame is shown when the GIF reaches this point in its stream.
                 if (vkEnabled && !noRender)
@@ -3339,6 +3415,34 @@ namespace PX86.PS2Emulator.GS
 
             for (int w = 0; w < wordsWanted; w++)
             {
+                // Word-aligned run of a row at 32/16/8/4 bits: the image already holds these
+                // words packed exactly as the FIFO delivers them; copy them whole.
+                if (trxReadBitCount == 0 && trxReadActive && trxDownloadImage != null && bitsPerPixel != 24)
+                {
+                    uint rx = trxReadX & 0x7FFu, ry = trxReadY & 0x7FFu;
+                    ulong bit = ((ulong)ry * trxDownloadImageWidth + rx) * (uint)bitsPerPixel;
+                    uint rowPixels = Math.Min(xEnd - trxReadX, 2048u - rx);
+                    uint pixelsPerWord = 32u / (uint)bitsPerPixel;
+                    uint runWords = Math.Min((uint)(wordsWanted - w), rowPixels / pixelsPerWord);
+                    uint wi0 = (uint)(bit >> 5);
+                    if ((bit & 31ul) == 0 && runWords != 0 && wi0 + runWords <= trxDownloadWords)
+                    {
+                        Buffer.MemoryCopy(trxDownloadImage + wi0, dest + destWordIndex + w, (long)runWords * 4, (long)runWords * 4);
+                        w += (int)runWords - 1;
+                        trxReadX += runWords * pixelsPerWord;
+                        if (trxReadX >= xEnd)
+                        {
+                            trxReadX = trxSrcX;
+                            if (++trxReadY >= yEnd)
+                            {
+                                trxReadActive = false;
+                                trxDownloadImage = null;
+                                trxdir = 3;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 while (trxReadActive && trxReadBitCount < 32)
                 {
                     uint pixel;
@@ -5144,11 +5248,13 @@ namespace PX86.PS2Emulator.GS
                 double seconds = elapsedMilliseconds * 0.001;
                 // Prefer the display-register frame count; a game that never rewrites
                 // PMODE/DISPFB (single buffered) falls back to distinct presented output.
-                ulong internalDelta = internalFrameCount - fpsWindowStartInternalFrames;
+                // A loaded state brings its own counters; a window that went backwards counts none.
+                ulong internalDelta = internalFrameCount >= fpsWindowStartInternalFrames
+                    ? internalFrameCount - fpsWindowStartInternalFrames : 0;
                 fpsWindowStartInternalFrames = internalFrameCount;
                 currentGeneratedFps = (internalDelta != 0 ? internalDelta : generatedDelta) / seconds;
                 ulong currentVblanks = video.VBlankStartCount;
-                currentVblankRate = (currentVblanks - fpsWindowStartVblanks) / seconds;
+                currentVblankRate = (currentVblanks >= fpsWindowStartVblanks ? currentVblanks - fpsWindowStartVblanks : 0) / seconds;
                 fpsWindowStartVblanks = currentVblanks;
                 fpsWindowStartGeneratedFrames = generatedFrames;
                 fpsWindowStartMilliseconds = nowMilliseconds;
@@ -5467,6 +5573,7 @@ namespace PX86.PS2Emulator.GS
                 VulkanBeginIfNeeded();
             }
             LoadRuntimeState(stateData);
+            SyncPcrtcShadow();
         }
     }
 }

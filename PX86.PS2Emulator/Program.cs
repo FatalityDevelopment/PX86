@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -173,6 +173,7 @@ namespace PX86.PS2Emulator
             ], 0, 0, PX86.SidePanel.Alignment.Bottom);
             SidePanel.SetSaveStateConsole(ConsoleName);
             SidePanel.AddConsoleButtons(ConsoleName);
+            SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4, PX86.SidePanel.Alignment.Top, SidePanel.ShowDiscSwap);
         }
 
         // Apply the global setting immediately when System Settings is committed
@@ -515,6 +516,22 @@ namespace PX86.PS2Emulator
                 LoadSettings();
         }
 
+        private string mountedDiscPath = string.Empty;
+        public string? MountedDiscPath => initialized ? mountedDiscPath : null;
+        public bool LiveControlsPaused => paused;
+
+        public bool SwapDisc(string file, bool eject)
+        {
+            if (!initialized || string.IsNullOrWhiteSpace(file)) return false;
+            if (!hw.cdvd.SwapDisc(file, eject))
+            {
+                error = "Unable to mount PlayStation 2 disc: " + file;
+                return false;
+            }
+            mountedDiscPath = file;
+            return true;
+        }
+
         public bool LoadGame(string file)
         {
             if (!initialized || string.IsNullOrWhiteSpace(file))
@@ -523,11 +540,13 @@ namespace PX86.PS2Emulator
             hw.cdvd.SetIso(file);
             if (!hw.cdvd.HasDisc)
             {
+                mountedDiscPath = string.Empty;
                 error = "Failed to mount PlayStation 2 disc: " + file;
                 return false;
             }
 
             gameFile = file;
+            mountedDiscPath = file;
             gameTitle = string.IsNullOrWhiteSpace(CrossThreadCMD.UI_GAME_TITLE)
                 ? Path.GetFileNameWithoutExtension(file) : CrossThreadCMD.UI_GAME_TITLE;
             paused = false;
@@ -551,6 +570,7 @@ namespace PX86.PS2Emulator
             }
 
             gameFile = string.Empty;
+            mountedDiscPath = string.Empty;
             error = string.Empty;
             return true;
         }
@@ -780,6 +800,7 @@ namespace PX86.PS2Emulator
 
             pendingState = string.Empty;
             gameFile = file;
+            SidePanel.SetActiveGameFileName(gameFile);
             gameTitle = string.IsNullOrWhiteSpace(CrossThreadCMD.UI_GAME_TITLE)
                 ? Path.GetFileNameWithoutExtension(file) : CrossThreadCMD.UI_GAME_TITLE;
 
@@ -889,8 +910,14 @@ namespace PX86.PS2Emulator
 
             try
             {
-                if (fastBootEnabled) return FastStart(gameFile, fastBootMode);
-                else return Start();
+                if (fastBootEnabled) return FastStart(fastBootMode == 0 && mountedDiscPath.Length != 0 ? mountedDiscPath : gameFile, fastBootMode);
+                if (mountedDiscPath.Length != 0)
+                {
+                    gameFile = mountedDiscPath;
+                    gameTitle = Path.GetFileNameWithoutExtension(gameFile);
+                    SidePanel.SetActiveGameFileName(gameFile);
+                }
+                return Start();
             }
             finally
             {
@@ -949,6 +976,13 @@ namespace PX86.PS2Emulator
                         case CrossThreadCMD.CMD.Exit:
                             Stop();
                             return 0;
+                        case CrossThreadCMD.CMD.EjectSwapDisc:
+                        case CrossThreadCMD.CMD.HotSwapDisc:
+                        {
+                            bool success = SwapDisc(message, command == CrossThreadCMD.CMD.EjectSwapDisc);
+                            SidePanel.CompleteLiveOperation(success, success ? "" : ReadError());
+                            break;
+                        }
                         case CrossThreadCMD.CMD.SaveState:
                             if (SaveStates.SaveState.Save(message))
                             {
@@ -982,6 +1016,9 @@ namespace PX86.PS2Emulator
                         case CrossThreadCMD.CMD.LoadState:
                             if (!LoadStateKeepingHostSettings(message))
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "PS2 save-state load failed: " + message);
+                            // The state brings its own VBlank count: restart the limiter's
+                            // pacing from it, or a later count paces against the old one.
+                            throttleTarget = 0;
                             break;
                         case CrossThreadCMD.CMD.SendKeyboardInput:
                             UsbKeyboard.SendMessage(message);
@@ -1161,7 +1198,8 @@ namespace PX86.PS2Emulator
                     ulong vblanks = renderer.VBlankStartCount;
                     ulong rate = renderer.IsPalVideoMode ? 50UL : 60UL;
 
-                    if (throttleTarget == 0 || rate != throttleRate || vblanks < throttleVblanks)
+                    if (throttleTarget == 0 || rate != throttleRate || vblanks < throttleVblanks ||
+                        vblanks - throttleVblanks > rate)
                     {
                         throttleTarget = Stopwatch.GetTimestamp();
                         throttleVblanks = vblanks;

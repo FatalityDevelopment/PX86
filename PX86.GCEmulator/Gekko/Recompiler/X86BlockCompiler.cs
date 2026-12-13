@@ -308,6 +308,24 @@ namespace PX86.GCEmulator.Gekko
                         i += group - 1;
                         continue;
                     }
+                    // Reuse a paired arithmetic result's single bits for its
+                    // following store. Bound the compile-time lookahead and stop
+                    // before anything that can clobber XMM4 or transfer control.
+                    emitter.ForwardPairedStorePc = uint.MaxValue;
+                    if ((op.Raw32 >> 26) == 4 && op.Record == 0)
+                    {
+                        for (int next = i + 1; next <= last && next <= i + 8; next++)
+                        {
+                            ref readonly Assembly.ICacheEntry following = ref scan.Instructions[next];
+                            if (following.Index == Assembly.OpIndexes.ASM_PSQ_ST && following.W == 0 &&
+                                following.Rd == op.Rd && (emitter.GqrValues[following.GQR] & 7) == 0)
+                            {
+                                emitter.ForwardPairedStorePc = scan.Addresses[next];
+                                break;
+                            }
+                            if (!X64Emitter.WritesGprThroughCache(in following)) break;
+                        }
+                    }
                     if (!emitter.EmitChain(ref op, pc, inSection))
                     {
                         emitter.Truncate(before);

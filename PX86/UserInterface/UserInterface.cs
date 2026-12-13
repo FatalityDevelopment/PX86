@@ -89,6 +89,8 @@ namespace PX86
             SignalHost();
         }
 
+        internal (string Name, string File)[] DiscLibrary(Consoles type) => mainMenu.DiscLibrary(type);
+
         public bool IsDiscManuallyInserted(Consoles type) => mainMenu.IsDiscManuallyInserted(type);
 
         // Console projects supply their own identity, artwork references,

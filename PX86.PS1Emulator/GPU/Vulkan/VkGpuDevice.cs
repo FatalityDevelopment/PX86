@@ -43,11 +43,15 @@ namespace PX86.PS1Emulator.GPU.Vulkan
         private VkResult lastAcquireFailure = VkResult.Success;
         private int swapchainRequestedWidth, swapchainRequestedHeight;
 
-        // Per frame-in-flight resources.
-        private readonly VkCommandPool[] commandPools = new VkCommandPool[FramesInFlight];
-        private readonly VkCommandBuffer[] commandBuffers = new VkCommandBuffer[FramesInFlight];
+        // Separate guest and host recording slots. Host presentation cannot
+        // consume a guest slot, even while the swapchain is busy.
+        private readonly VkCommandPool[] commandPools = new VkCommandPool[FramesInFlight * 2];
+        private readonly VkCommandBuffer[] commandBuffers = new VkCommandBuffer[FramesInFlight * 2];
+        private readonly ulong[] slotSubmission = new ulong[FramesInFlight * 2];
+        private int nextGuestSlot, nextPresentationSlot;
 
-        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FramesInFlight];
+        private VkFence acquireFence;
+        private bool acquirePending;
         private VkSemaphore frameTimeline;
         private ulong submittedFrameCount;
         private int frameSlot;
@@ -61,7 +65,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
         public uint CurrentSwapchainIndex => acquiredImageIndex;
         internal VkImage[] SwapchainImages => swapchainImages;
         internal VkImageView[] SwapchainViews => swapchainViews;
-        public int CurrentFrameSlot => frameSlot;
+        public int CurrentPresentationSlot => frameSlot - FramesInFlight;
         public bool FrameOpen => frameOpen;
         public bool ImageAcquired => imageAcquired;
         public ulong SubmittedFrameCount => submittedFrameCount;
@@ -339,6 +343,13 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             if (Device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
                 return;
 
+            // Only explicit lifecycle shutdown may wait for an outstanding WSI
+            // acquisition. Normal guest rendering never waits on it.
+            if (acquirePending)
+            {
+                CheckResult(Api.vkWaitForFences(acquireFence, true, ulong.MaxValue), "vkWaitForFences(acquire release)");
+                acquirePending = false;
+            }
             DestroySwapchainViews();
             Api.vkDestroySwapchainKHR(swapchain);
             swapchain = VkSwapchainKHR.Null;
@@ -365,13 +376,13 @@ namespace PX86.PS1Emulator.GPU.Vulkan
 
         private void CreateFrameResources()
         {
-            for (int i = 0; i < FramesInFlight; i++)
+            for (int i = 0; i < commandPools.Length; i++)
             {
                 CheckResult(Api.vkCreateCommandPool(VkCommandPoolCreateFlags.Transient, QueueFamily, out commandPools[i]), "vkCreateCommandPool");
                 CheckResult(Api.vkAllocateCommandBuffer(commandPools[i], out commandBuffers[i]), "vkAllocateCommandBuffer");
-                CheckResult(Api.vkCreateSemaphore(out acquireSemaphores[i]), "vkCreateSemaphore(acquire)");
             }
 
+            CheckResult(Api.vkCreateFence(out acquireFence), "vkCreateFence(acquire)");
             var timelineType = new VkSemaphoreTypeCreateInfo
             {
                 semaphoreType = VkSemaphoreType.Timeline,
@@ -394,9 +405,8 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 $"[VULKAN] vkAcquireNextImageKHR: {result}; swapchain will retry.");
         }
 
-        // Opens this frame slot's command buffer for recording GPU work (draws, uploads).
-        // No swapchain interaction happens here — the image is acquired lazily at present
-        // time by AcquireSwapchainImage(), so GPU draws can record all frame long.
+        // Opens a command slot for guest work or a separate host presentation.
+        // No swapchain interaction takes place in guest command recording.
         // Title-bar breakdown of the GPU worker: time blocked on the GPU finishing an
         // older submission before its slot can be reused, and the submission count.
         internal static long FenceWaitTicks, FenceWaitCount;
@@ -409,16 +419,34 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             Interlocked.Increment(ref CmdBarrierCount);
         }
 
+        // A host presentation may only take an already available recording slot.
+        // Guest command recording retains the existing lifetime synchronization.
+        public bool PresentationSlotAvailable() => !frameOpen &&
+            (slotSubmission[FramesInFlight + nextPresentationSlot] == 0 ||
+                CompletedSubmissionCount() >= slotSubmission[FramesInFlight + nextPresentationSlot]);
+
+        public void BeginPresentationRecording()
+        {
+            // The GPU worker alone owns these indices. The caller has already
+            // verified retirement and successfully acquired an image.
+            frameSlot = FramesInFlight + nextPresentationSlot;
+            nextPresentationSlot = (nextPresentationSlot + 1) % FramesInFlight;
+            CheckResult(Api.vkResetCommandPool(commandPools[frameSlot], VkCommandPoolResetFlags.None), "vkResetCommandPool(present)");
+            recordingSerial++;
+            CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(present)");
+            frameOpen = true;
+        }
+
         public bool BeginRecording()
         {
             if (frameOpen)
                 return true;
 
-            frameSlot = (int)(submittedFrameCount % FramesInFlight);
-            
-            if (submittedFrameCount >= FramesInFlight)
+            frameSlot = nextGuestSlot;
+            nextGuestSlot = (nextGuestSlot + 1) % FramesInFlight;
+            ulong waitValue = slotSubmission[frameSlot];
+            if (waitValue != 0 && CompletedSubmissionCount() < waitValue)
             {
-                ulong waitValue = submittedFrameCount - (FramesInFlight - 1);
                 VkSemaphore timeline = frameTimeline;
                 var waitInfo = new VkSemaphoreWaitInfo
                 {
@@ -439,7 +467,6 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             CheckResult(Api.vkBeginCommandBuffer(commandBuffers[frameSlot], VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer");
             
             frameOpen = true;
-            imageAcquired = false;
             return true;
         }
 
@@ -448,13 +475,23 @@ namespace PX86.PS1Emulator.GPU.Vulkan
         // submitted without presenting.
         public bool AcquireSwapchainImage(int width, int height)
         {
-            if (!frameOpen)
-                return false;
             if (imageAcquired)
                 return true;
 
             if (width <= 0 || height <= 0)
                 return false;
+
+            if (acquirePending)
+            {
+                VkResult ready = Api.vkWaitForFences(acquireFence, true, 0);
+                if (ready == VkResult.Timeout) return false;
+                CheckResult(ready, "vkWaitForFences(acquire ready)");
+                acquirePending = false;
+                // Finish this acquired image even if it became suboptimal.
+                // A resize/recreation can follow on the next presentation.
+                imageAcquired = true;
+                return true;
+            }
 
             if (swapchain == VkSwapchainKHR.Null || swapchainDirty ||
                 width != swapchainRequestedWidth || height != swapchainRequestedHeight)
@@ -463,7 +500,19 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 CreateSwapchain(width, height);
             }
 
-            VkResult acquire = Api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphores[frameSlot], VkFence.Null, out acquiredImageIndex);
+            if (!PrimeSwapchainImage()) return false;
+            VkResult acquired = Api.vkWaitForFences(acquireFence, true, 0);
+            if (acquired == VkResult.Timeout) return false;
+            CheckResult(acquired, "vkWaitForFences(acquire ready)");
+            acquirePending = false;
+            imageAcquired = true;
+            return true;
+        }
+
+        private bool PrimeSwapchainImage()
+        {
+            CheckResult(Api.vkResetFences(acquireFence), "vkResetFences(acquire)");
+            VkResult acquire = Api.vkAcquireNextImageKHR(swapchain, 0, VkSemaphore.Null, acquireFence, out acquiredImageIndex);
             if (MustRecreateBeforeAcquireRetry(acquire))
             {
                 swapchainDirty = true;
@@ -479,13 +528,13 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 return false;
             }
 
-            // SUBOPTIMAL acquired an image and scheduled the semaphore signal.
-            // Consume both through submission/present before recreating the swapchain.
+            // SUBOPTIMAL acquired an image and scheduled the fence signal.
+            // Present it before recreating the swapchain.
             if (acquire == VkResult.SuboptimalKHR)
                 swapchainDirty = true;
 
             lastAcquireFailure = VkResult.Success;
-            imageAcquired = true;
+            acquirePending = true;
             return true;
         }
 
@@ -538,6 +587,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(mid-frame)");
 
             submittedFrameCount++;
+            slotSubmission[frameSlot] = submittedFrameCount;
             Interlocked.Increment(ref SubmitCount);
 
             var signal = new VkSemaphoreSubmitInfo
@@ -558,9 +608,8 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 "vkQueueSubmit2(mid-frame)");
         }
 
-        // Ends the command buffer and submits it, signaling the frame timeline. When a
-        // swapchain image was acquired this frame, the submit waits on the acquire
-        // semaphore, signals the per-image release semaphore, and presents.
+        // End the host-only presentation command buffer. Acquisition has already
+        // completed on the host; no WSI wait is attached to the GPU submission.
 
         public void EndFrameAndPresent()
         {
@@ -572,13 +621,9 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
             submittedFrameCount++;
+            slotSubmission[frameSlot] = submittedFrameCount;
             Interlocked.Increment(ref SubmitCount);
 
-            var waitAcquire = new VkSemaphoreSubmitInfo
-            {
-                semaphore = acquireSemaphores[frameSlot],
-                stageMask = VkPipelineStageFlags2.AllTransfer,
-            };
             var signals = stackalloc VkSemaphoreSubmitInfo[2];
             int signalCount = 0;
             if (imageAcquired)
@@ -598,8 +643,6 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
             var submit = new VkSubmitInfo2
             {
-                waitSemaphoreInfoCount = imageAcquired ? 1u : 0u,
-                pWaitSemaphoreInfos = &waitAcquire,
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
                 signalSemaphoreInfoCount = (uint)signalCount,
@@ -620,6 +663,9 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 else if (present != VkResult.Success)
                     CheckResult(present, "vkQueuePresentKHR");
                 imageAcquired = false;
+                // Request the next image without waiting. Its fence is checked
+                // later, independently of guest submissions and command slots.
+                if (!swapchainDirty) PrimeSwapchainImage();
             }
         }
 
@@ -754,12 +800,17 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             if (Device != VkDevice.Null)
             {
                 Api.vkDeviceWaitIdle();
-                for (int i = 0; i < FramesInFlight; i++)
+                for (int i = 0; i < commandPools.Length; i++)
                 {
                     if (commandPools[i] != VkCommandPool.Null) Api.vkDestroyCommandPool(commandPools[i]);
-                    if (acquireSemaphores[i] != VkSemaphore.Null) Api.vkDestroySemaphore(acquireSemaphores[i]);
                     commandPools[i] = VkCommandPool.Null;
-                    acquireSemaphores[i] = VkSemaphore.Null;
+                }
+                if (acquireFence != VkFence.Null)
+                {
+                    if (acquirePending) Api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                    Api.vkDestroyFence(acquireFence);
+                    acquireFence = VkFence.Null;
+                    acquirePending = false;
                 }
                 if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
                 DestroySwapchainViews();

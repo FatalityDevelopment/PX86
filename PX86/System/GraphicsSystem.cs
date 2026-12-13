@@ -32,7 +32,11 @@ namespace PX86
 
         public bool LinkPhysicalShift(Action<string, bool>? callback) => window.LinkPhysicalShift(callback);
 
-        public void LinkGameCursor(Func<int, int, bool>? callback) => window.OnGameCursor = callback;
+        public void LinkGameCursor(Func<int, int, bool>? callback, bool crosshair = false)
+        {
+            window.GameCursorCrosshair = crosshair;
+            window.OnGameCursor = callback;
+        }
 
         // The console owns the panel; this host only attaches its native window.
         public void SetSidePanel(SidePanel? panel) => window.SetSidePanel(panel);

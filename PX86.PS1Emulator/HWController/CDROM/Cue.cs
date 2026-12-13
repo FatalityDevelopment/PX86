@@ -5,7 +5,7 @@ namespace PX86.PS1Emulator.HWController
         private static byte Bcd(int value) => (byte)((value / 10 << 4) | value % 10);
         private static int FromBcd(byte value) => (value >> 4) * 10 + (value & 15);
 
-        private bool SetCue(string path)
+        private bool SetCue(string path, bool reset)
         {
             var opened = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
             try
@@ -34,7 +34,7 @@ namespace PX86.PS1Emulator.HWController
                 sectors = sheet.Sectors;
                 discRegion = region;
                 discType = first.Mode == "MODE2/2352" ? (byte)0x20 : (byte)0;
-                Reset();
+                if (reset) Reset();
                 return true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or OverflowException or InvalidDataException)

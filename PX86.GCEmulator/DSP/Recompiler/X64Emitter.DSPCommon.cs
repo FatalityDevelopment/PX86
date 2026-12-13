@@ -175,10 +175,8 @@ namespace PX86.GCEmulator.DSP
             Load32(8, 10, 28); AndImm(8, 0xFFFF); // ramType (int16)
             CmpImm(8, 1);
             int normal = Jcc(5);
-            // Only MMIO can introduce a new asynchronous DSP boundary event.
-            // The native instruction following a memory access checks this flag
-            // before entering the full interrupt/invalidation observer.
-            Store8Imm(3, JITx86_DSP.OffsetMemoryHardwareEvent, 1);
+            // The existing bus callback marks actual exception/code events.
+            // Ordinary device-register writes continue in this native head.
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, ushort, int>)&JITx86_DSP.WriteHardware);
             CallReg(0);

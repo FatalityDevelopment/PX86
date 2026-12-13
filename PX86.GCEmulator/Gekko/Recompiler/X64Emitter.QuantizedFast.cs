@@ -10,7 +10,7 @@ namespace PX86.GCEmulator.Gekko
         // the per-lane cvtss2sd/cvtsd2ss of the generic transfer). Returns the
         // edges that must take the generic transfer instead.
         private (List<int> Fails, List<int> LaneFails) EmitQuantizedFloatFast(ref Assembly.ICacheEntry op, bool store, bool indexed,
-            bool update, bool one, int gqr)
+            bool update, bool one, int gqr, uint pc)
         {
             List<int> fails = new(), laneFails = new();
             int fpr = 128 + op.Rd * 16;
@@ -18,7 +18,7 @@ namespace PX86.GCEmulator.Gekko
             {
                 // The stored singles, converted before the address (which
                 // needs EDX/R9/R10): XMM0 = ps1:ps0 (or ps0) single bits.
-                if (!one) EmitPairedSingleBits(fpr);                   // XMM2 = ps1:ps0 single bits
+                if (!one) EmitPairedSingleBits(fpr, pc);               // XMM2 = ps1:ps0 single bits
                 else
                 {
                     Bytes(0x48, 0x8b, 0x81); Dword(fpr);               // mov rax,[FPR.ps0]
@@ -72,9 +72,11 @@ namespace PX86.GCEmulator.Gekko
                     if (fpRunActive) EmitRunLaneCheck(laneFails);
                     Bytes(0x66, 0x0f, 0x6e, 0xc0);             // movd xmm0,eax
                     Bytes(0xf3, 0x0f, 0x5a, 0xc0);             // cvtss2sd xmm0,xmm0
-                    Bytes(0xf2, 0x0f, 0x11, 0x81); Dword(fpr); // movsd [FPR.ps0],xmm0
-                    Bytes(0x49, 0xb9); Qword(unchecked((long)0x3FF0000000000000ul));
-                    Bytes(0x4c, 0x89, 0x89); Dword(fpr + 8);   // ps1 = 1.0
+                    // A following paired operation reads the whole FPR. One
+                    // 128-bit store lets that load forward from this write;
+                    // separate ps0/ps1 stores stall the wider host load.
+                    Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
+                    Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr); // movupd [FPR],xmm0
                 }
             }
             else
@@ -95,8 +97,26 @@ namespace PX86.GCEmulator.Gekko
         // (EmitSingleFtzFromRax per lane), packed: XMM2 low qword = ps1:ps0
         // single bits. Integer SSE2 only (no MXCSR); XMM0/XMM1 clobbered,
         // no general-purpose register touched.
-        private void EmitPairedSingleBits(int fpr)
+        private void EmitPairedSingleBits(int fpr, uint pc)
         {
+            if (pairedStoreFpr == fpr && pairedStorePc == pc)
+            {
+                pairedStoreFpr = -1;
+                // Arithmetic already rounded both singles. PSQ_ST only
+                // flushes subnormal mantissas, preserving each lane's sign.
+                // Consume this forwarding fact once: a grouped fallback or
+                // any later store must use the architectural FPR backing.
+                Bytes(0x66, 0x0f, 0x6f, 0xd4); // xmm2 = retained single bits
+                Bytes(0x66, 0x0f, 0x6f, 0xcc);
+                Bytes(0x66, 0x0f, 0x72, 0xf1, 1);
+                Bytes(0x66, 0x0f, 0x72, 0xd1, 24); // single exponents
+                Bytes(0x66, 0x0f, 0xef, 0xc0);
+                Bytes(0x66, 0x0f, 0x76, 0xc8); // exponent == 0
+                Bytes(0x66, 0x0f, 0x72, 0xd1, 9); // subnormal mantissa mask
+                Bytes(0x66, 0x0f, 0xdf, 0xca);
+                Bytes(0x66, 0x0f, 0x6f, 0xd1);
+                return;
+            }
             Bytes(0xf3, 0x0f, 0x6f, 0x81); Dword(fpr);         // movdqu xmm0,[FPR]: x0,x1
             Bytes(0x66, 0x0f, 0x6f, 0xc8);                     // movdqa xmm1,xmm0
             Bytes(0x66, 0x0f, 0x73, 0xd1, 29);                 // psrlq xmm1,29
@@ -293,9 +313,9 @@ namespace PX86.GCEmulator.Gekko
                         : (signedType ? (byte)0xbe : (byte)0xb6), 0x04, 0x12); // movsx/movzx eax,[r10+rdx]
                     Bytes(0xf2, 0x0f, 0x2a, 0xc0);                   // cvtsi2sd xmm0,eax
                     if (scale != 0) { Bytes(0xf2, 0x0f, 0x59, 0x05); RipConstant(QuantScaleConstant(-scale)); } // mulsd
-                    Bytes(0xf2, 0x0f, 0x11, 0x81); Dword(fpr);       // movsd [FPR.ps0],xmm0
-                    Bytes(0x49, 0xb9); Qword(unchecked((long)0x3FF0000000000000ul));
-                    Bytes(0x4c, 0x89, 0x89); Dword(fpr + 8);         // ps1 = 1.0
+                    // Integer-typed W loads have the same complete-FPR result.
+                    Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
+                    Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);       // movupd [FPR],xmm0
                 }
             }
             else

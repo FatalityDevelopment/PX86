@@ -13,6 +13,7 @@ namespace PX86.PS2Emulator.HWController
     {
         public void Reset()
         {
+            trayCloseCycles = 0;
             Array.Clear(RAM.CDVD_REGS, 0, RAM.CDVD_REGS.Length);
             ResetCommandState();
             headSector = 0;
@@ -43,6 +44,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void SoftResetForDiscChange()
         {
+            trayCloseCycles = 0;
             ResetCommandState();
             InitializeDeviceRegisters();
         }

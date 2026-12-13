@@ -12,34 +12,20 @@ namespace PX86.PS1Emulator.Memory
             byte* mem8 = entry.mem8;
             ushort* mem16 = entry.mem16;
             uint* mem32 = entry.mem32;
-            uint tagWord = 0;
+            uint isolatedWord;
             uint value;
             int rt;
 
-            if (IsolatedCacheMode)
+            if ((cpu.CPr[12] & 0x00010000u) != 0)
             {
-                if (bits < 0)
-                    return Processor.NotImplementedYet;
-
-                pAddr = memAddr & 0xFFFu;
-                ramType = IsolatedCacheEntry.ramType;
-                mem8 = IsolatedCacheEntry.mem8;
-                mem16 = IsolatedCacheEntry.mem16;
-                mem32 = IsolatedCacheEntry.mem32;
-
-                if ((RAM.CACHE_CONTROL[0] & 4) != 0)
-                {
-                    uint tag = RAM.ICACHE_TAG[(memAddr >> 4) & 255];
-                    tagWord = (mem32[pAddr >> 2] & ~31u) | (tag & 15);
-
-                    if ((tag & 0xFFFFF000u) == (memAddr & 0xFFFFF000u))
-                        tagWord |= 16;
-
-                    pAddr &= 3u;
-                    mem8 = (byte*)&tagWord;
-                    mem16 = (ushort*)&tagWord;
-                    mem32 = &tagWord;
-                }
+                // No physical cache exists. Isolated reads must not reach RAM or I/O.
+                // An empty cache returns zero; the normal width/load-delay logic still applies.
+                isolatedWord = 0;
+                pAddr = memAddr & 3u;
+                ramType = RAM_TYPE_UNCACHED;
+                mem8 = (byte*)&isolatedWord;
+                mem16 = (ushort*)&isolatedWord;
+                mem32 = &isolatedWord;
             }
             else if (pAddr >= entry.size)
             {

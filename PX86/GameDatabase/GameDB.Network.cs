@@ -57,7 +57,7 @@ namespace PX86.GameDatabase
             {
                 Consoles.PS1 => "PS1", Consoles.PS2 => "PS2", Consoles.Xbox => "XBOX",
                 Consoles.GameCube => "GC", Consoles.GameBoy => "GB", Consoles.GameBoyColor => "GBC", Consoles.GBA => "GBA",
-                Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64",
+                Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64", Consoles.NDS => "NDS",
                 _ => string.Empty
             };
         }
@@ -327,6 +327,7 @@ namespace PX86.GameDatabase
                 "SNES" => (byte)Consoles.SNES,
                 "NES" => (byte)Consoles.NES,
                 "N64" => (byte)10,
+                "NDS" => (byte)Consoles.NDS,
                 _ => null
             };
         }

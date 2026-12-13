@@ -98,11 +98,12 @@ namespace PX86.PS1Emulator
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole(ConsoleName);
             SidePanel.AddConsoleButtons(ConsoleName);
-            SidePanel.AddStateButton("Analog",
+            SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4, PX86.SidePanel.Alignment.Top, SidePanel.ShowDiscSwap);
+            SidePanel.AddStateButton("ControllerPadState",
             [
-                new("Resources/SidePanel/PS1AnalogOff.png", "Analog: OFF", () => hw.sio.ToggleAnalog()),
-                new("Resources/SidePanel/PS1AnalogOn.png", "Analog: ON", () => hw.sio.ToggleAnalog())
-            ], 0, 2, PX86.SidePanel.Alignment.Center);
+                new("Resources/SidePanel/PS1AnalogOff.png", "Controller Pad State (Analog Off)", SidePanel.ShowControllerPadState),
+                new("Resources/SidePanel/PS1AnalogOn.png", "Controller Pad State (Analog On)", SidePanel.ShowControllerPadState)
+            ], 0, 3, PX86.SidePanel.Alignment.Center);
         }
 
         public void ApplyMetricsSettings()
@@ -121,6 +122,45 @@ namespace PX86.PS1Emulator
             SidePanel.SetButtonState("Metrics", visible ? 1 : 0);
         }
 
+        private string mountedDiscPath = string.Empty;
+        public string? MountedDiscPath => initialized ? mountedDiscPath : null;
+        public bool LiveControlsPaused => paused;
+
+        public bool SwapDisc(string file, bool eject)
+        {
+            if (!initialized || string.IsNullOrWhiteSpace(file)) return false;
+            if (!hw.cdrom.SwapDisc(file, eject))
+            {
+                ErrorMessageString = hw.cdrom.LastError;
+                return false;
+            }
+            mountedDiscPath = file;
+            return true;
+        }
+
+        public (bool Inserted, int Port) ControllerPadState => hw.sio.ControllerPadState;
+        public bool SetControllerPadState(bool inserted, int port)
+        {
+            if (!initialized || !hw.sio.SetControllerPadState(inserted, port)) return false;
+            analogIndicator = hw.sio.AnalogMode;
+            SidePanel.SetButtonState("ControllerPadState", analogIndicator ? 1 : 0);
+            return true;
+        }
+
+        public bool ControllerAnalogMode => initialized && hw.sio.AnalogMode;
+
+        public bool SetControllerAnalogMode(bool enabled)
+        {
+            if (!initialized || !hw.sio.SetAnalogMode(enabled))
+            {
+                ErrorMessageString = "Controller is disconnected or analog mode is locked by the game.";
+                return false;
+            }
+            analogIndicator = hw.sio.AnalogMode;
+            SidePanel.SetButtonState("ControllerPadState", analogIndicator ? 1 : 0);
+            return true;
+        }
+
         public bool LoadGame(string romFile)
         {
             if (!initialized || running)
@@ -134,6 +174,7 @@ namespace PX86.PS1Emulator
                 return false;
             }
             gameFile = romFile;
+            mountedDiscPath = romFile;
             pendingState = string.Empty;
             SidePanel.SetActiveGameFileName(gameFile);
             // Ejecting a temporary disc after a failed run must not discard its error.
@@ -248,7 +289,7 @@ namespace PX86.PS1Emulator
             GameConsole.Audio.Clear();
             hw.sio.LoadBindings();
             analogIndicator = hw.sio.AnalogMode;
-            SidePanel.SetButtonState("Analog", analogIndicator ? 1 : 0);
+            SidePanel.SetButtonState("ControllerPadState", analogIndicator ? 1 : 0);
             gs.LinkInput((key, lParam, ctrl) => hw.sio.Key(key, lParam, true),
                 (key, lParam) => hw.sio.Key(key, lParam, false), hw.sio.ClearInput, null);
             gs.LinkResize(renderer.Resize);
@@ -379,8 +420,13 @@ namespace PX86.PS1Emulator
         public int Restart()
         {
             Stop();
-            if (fastBootEnabled) return FastStart(gameFile, fastBootMode);
-            else return Start();
+            if (fastBootEnabled) return FastStart(fastBootMode == 0 && mountedDiscPath.Length != 0 ? mountedDiscPath : gameFile, fastBootMode);
+            if (mountedDiscPath.Length != 0)
+            {
+                gameFile = mountedDiscPath;
+                SidePanel.SetActiveGameFileName(gameFile);
+            }
+            return Start();
         }
 
         private int RunEmulator()
@@ -427,6 +473,25 @@ namespace PX86.PS1Emulator
                         case CrossThreadCMD.CMD.Restart:
                             return Restart();
 
+                        case CrossThreadCMD.CMD.EjectSwapDisc:
+                        case CrossThreadCMD.CMD.HotSwapDisc:
+                        {
+                            bool success = SwapDisc(message, command == CrossThreadCMD.CMD.EjectSwapDisc);
+                            SidePanel.CompleteLiveOperation(success, success ? "" : ReadError());
+                            break;
+                        }
+                        case CrossThreadCMD.CMD.ControllerAnalogMode:
+                        {
+                            bool success = (message is "0" or "1") && SetControllerAnalogMode(message == "1");
+                            SidePanel.CompleteLiveOperation(success, success ? "" : ReadError());
+                            break;
+                        }
+                        case CrossThreadCMD.CMD.ControllerPadState:
+                        {
+                            bool success = message.Length == 2 && SetControllerPadState(message[0] == '1', message[1] - '0');
+                            SidePanel.CompleteLiveOperation(success);
+                            break;
+                        }
                         case CrossThreadCMD.CMD.SaveState:
                             if (SaveStates.SaveState.Save(message, this, gameFile))
                             {
@@ -506,7 +571,7 @@ namespace PX86.PS1Emulator
                 if (analogIndicator != hw.sio.AnalogMode)
                 {
                     analogIndicator = hw.sio.AnalogMode;
-                    SidePanel.SetButtonState("Analog", analogIndicator ? 1 : 0);
+                    SidePanel.SetButtonState("ControllerPadState", analogIndicator ? 1 : 0);
                 }
 
                 phase = metrics ? Stopwatch.GetTimestamp() : 0;

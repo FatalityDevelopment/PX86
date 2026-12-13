@@ -569,14 +569,18 @@ namespace PX86.GCEmulator.Gekko
             Gekko.RuntimeState* state = (Gekko.RuntimeState*)statePointer;
             Gekko cpu = owner!;
             if (state->Error != 0) return 0;
-            // The scanner reads instruction words from RAM directly.
-            Memory.RAM.ResolveAllGpuWrites();
             if (!state->CodeValid)
             {
                 cpu.LastError = $"Gekko native compilation entered without a selected instruction page (-2) at 0x{state->PC:X8}.";
                 state->Error = Gekko.HardwareUnavailable;
                 return 0;
             }
+            // A new head needs only its instruction page made visible. Other
+            // pending EFB copies remain deferred to GX; compiling unrelated
+            // code must not force their readback during the CPU slice. The
+            // scanner translates every additional instruction page it visits.
+            if (state->CodeBackingIndex == 0)
+                Memory.RAM.ResolveGpuWrites(state->CodePhysicalPage << 12, 0x1000);
             uint headIndex = (state->PC - state->JitVirtualBase) >> 2;
             {
                 uint page = state->PC >> 12;
@@ -606,6 +610,7 @@ namespace PX86.GCEmulator.Gekko
             // phase never form part of a compiled block's identity.
             // The scan window is taken from the EE recompiler configuration.
             // It is independent of the runtime time-base/slice allowance.
+            long compileStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             int scanned = X86BlockScanner.Scan(cpu, state->PC, DefaultLinearScanLimit,
                 out X86BlockScanner.Block? scan, reuse: true);
             if (scanned != 0 || scan == null)
@@ -667,6 +672,11 @@ namespace PX86.GCEmulator.Gekko
             head->isBlockJit = 1;
             head->isBlockHead = 1;
             head->cacheValid = 1;
+            if (compileStart != 0)
+            {
+                SystemMetrics.GekkoRecompiles++;
+                SystemMetrics.GekkoCompileTicks += System.Diagnostics.Stopwatch.GetTimestamp() - compileStart;
+            }
             // The native head is authoritative. The dispatch/link CFG records
             // retirement for the executed path, not a 12-cycle allowance.
             return block.Entry;

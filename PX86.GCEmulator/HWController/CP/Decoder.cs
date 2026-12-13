@@ -9,139 +9,216 @@ namespace PX86.GCEmulator.HWController
         // bursts; completed bytes are never revisited when the next burst arrives.
         public static int Decode(byte* data, int length, out int consumed, bool displayList = false)
         {
-            consumed = 0;
-            while (consumed < length)
+            // Only this decoder consumes the current packet. Keep its fields
+            // and byte cursor local while processing a burst, then publish
+            // both at every return, including partial packets and errors.
+            // Calls into PE/GX do not consume or replace CP packet state.
+            PacketState packet = Packet;
+            int position = 0;
+            while (position < length)
             {
                 // BP commands are frequently streamed back-to-back. Decode
                 // complete 5-byte commands without entering the generic
                 // opcode/header/payload state machine twice for each write.
                 // Partial commands still go through the byte-accurate path.
-                if (Packet.Command == Command.Opcode && length - consumed >= 5 && data[consumed] == 0x61)
+                if (packet.Command == Command.Opcode && length - position >= 5 && data[position] == 0x61)
                 {
                     do
                     {
-                        uint raw = *(uint*)(data + consumed + 1);
+                        uint raw = *(uint*)(data + position + 1);
                         uint value = BinaryPrimitives.ReverseEndianness(raw);
-                        consumed += 5;
+                        position += 5;
                         int result = PE.WriteBP(value);
                         if (result < 0)
                         {
                             LastError = PE.LastError;
+                            Packet = packet;
+                            consumed = position;
                             return result;
                         }
-                        if (value >> 24 == 0x52) return 0;
+                        if (value >> 24 == 0x52)
+                        {
+                            Packet = packet;
+                            consumed = position;
+                            return 0;
+                        }
                     }
-                    while (length - consumed >= 5 && data[consumed] == 0x61);
+                    while (length - position >= 5 && data[position] == 0x61);
                     continue;
                 }
 
                 // XF sequences contain up to 16 contiguous 32-bit values.
                 // The command header has already established a validated XF
                 // range; consume entire words directly until a burst ends.
-                // A header or value split across bursts still uses Packet.
-                if (Packet.Command == Command.XFData && Packet.Bytes == 4 && length - consumed >= 4)
+                // A header or value split across bursts still uses packet.
+                if (packet.Command == Command.XFData && packet.Bytes == 4 && length - position >= 4)
                 {
-                    int words = Math.Min((int)Packet.Words, (length - consumed) / 4);
+                    int words = Math.Min((int)packet.Words, (length - position) / 4);
                     for (int i = 0; i < words; i++)
                     {
-                        uint raw = *(uint*)(data + consumed);
+                        uint raw = *(uint*)(data + position);
                         uint value = BinaryPrimitives.ReverseEndianness(raw);
-                        consumed += 4;
-                        if (RAM.GX_XF_REGS[Packet.Address] != value) XFRevision++;
-                        RAM.GX_XF_REGS[Packet.Address++] = value;
+                        position += 4;
+                        if (RAM.GX_XF_REGS[packet.Address] != value) XFRevision++;
+                        RAM.GX_XF_REGS[packet.Address++] = value;
                     }
-                    Packet.Words -= (uint)words;
-                    if (Packet.Words == 0) Packet = default;
+                    packet.Words -= (uint)words;
+                    if (packet.Words == 0) packet = default;
                     continue;
                 }
 
-                if (Packet.Command == Command.Opcode)
+                if (packet.Command == Command.Opcode)
                 {
-                    byte value = data[consumed++];
-                    Packet.Value = 0;
-                    Packet.Bytes = 4;
+                    byte value = data[position++];
+                    packet.Value = 0;
+                    packet.Bytes = 4;
                     switch (value)
                     {
                         case 0x00: case 0x44: case 0x48:
-                            Packet.Bytes = 0;
+                            packet.Bytes = 0;
                             continue;
                         case 0x08:
-                            Packet.Command = Command.CPAddress;
-                            Packet.Bytes = 1;
-                            continue;
+                            packet.Command = Command.CPAddress;
+                            packet.Bytes = 1;
+                            break;
                         case 0x10:
-                            Packet.Command = Command.XFHeader;
-                            continue;
+                            packet.Command = Command.XFHeader;
+                            break;
                         case 0x20: case 0x28: case 0x30: case 0x38:
-                            Packet.Command = Command.IndexedXF;
-                            Packet.Array = 12 + ((uint)(value - 0x20) >> 3);
-                            continue;
+                            packet.Command = Command.IndexedXF;
+                            packet.Array = 12 + ((uint)(value - 0x20) >> 3);
+                            break;
                         case 0x61:
-                            Packet.Command = Command.BPValue;
-                            continue;
+                            packet.Command = Command.BPValue;
+                            break;
                         case 0x40:
-                            Packet.Command = Command.ListAddress;
-                            continue;
+                            packet.Command = Command.ListAddress;
+                            break;
                         case >= 0x80 and <= 0xBF:
-                            Packet.Command = Command.VertexCount;
-                            Packet.Address = value;
-                            Packet.Bytes = 2;
-                            continue;
+                            packet.Command = Command.VertexCount;
+                            packet.Address = value;
+                            packet.Bytes = 2;
+                            break;
                         default:
-                            Packet.Bytes = 0;
+                            packet.Bytes = 0;
                             LastError = $"Unimplemented GX FIFO command 0x{value:X2}.";
+                            Packet = packet;
+                            consumed = position;
                             return Gekko.Gekko.HardwareUnavailable;
                     }
                 }
 
-                if (Packet.Command == Command.VertexData)
+                // Finish a header from this burst before consuming its payload.
+                // packet retains only an actually split header between calls.
+                if (packet.Command == Command.CPAddress && position < length)
                 {
-                    int slot = (int)(Packet.Address & 7);
+                    packet.Address = data[position++];
+                    packet.Command = Command.CPValue;
+                    packet.Bytes = 4;
+                    packet.Value = 0;
+                }
+                if (packet.Command == Command.VertexCount)
+                {
+                    if (packet.Bytes == 2 && length - position >= 2)
+                    {
+                        packet.Value = (uint)((data[position] << 8) | data[position + 1]);
+                        position += 2;
+                        packet.Bytes = 0;
+                    }
+                    else
+                    {
+                        int count = Math.Min((int)packet.Bytes, length - position);
+                        for (int i = 0; i < count; i++)
+                            packet.Value = (packet.Value << 8) | data[position++];
+                        packet.Bytes -= (uint)count;
+                        if (packet.Bytes != 0) break;
+                    }
+                    VertexCount = 0;
+                    if (packet.Value == 0)
+                    {
+                        packet = default;
+                        continue;
+                    }
+                    int slot = (int)(packet.Address & 7);
                     int result = vertexFormats[slot].Valid ? 0 : DecodeVertexFormat(slot, RAM.GX_CP_REGS);
-                    if (result < 0) return result;
+                    if (result < 0)
+                    {
+                        Packet = packet;
+                        consumed = position;
+                        return result;
+                    }
+                    packet.Command = Command.VertexData;
+                    packet.Words = packet.Value;
+                    packet.Value = 0;
+                    packet.Bytes = (uint)vertexFormats[slot].Bytes;
+                    packet.Array = packet.Bytes;
+                }
+
+                if (packet.Command == Command.VertexData)
+                {
+                    int slot = (int)(packet.Address & 7);
+                    int result = vertexFormats[slot].Valid ? 0 : DecodeVertexFormat(slot, RAM.GX_CP_REGS);
+                    if (result < 0)
+                    {
+                        Packet = packet;
+                        consumed = position;
+                        return result;
+                    }
                     int stride = vertexFormats[slot].Bytes;
                     // Decode full records directly from this FIFO/display-list
                     // burst; only a record split across bursts uses the partial
                     // GX_VERTEX_FIFO staging buffer. The guest byte ordering,
                     // sentinel, and draw/interrupt order are unchanged.
-                    if (Packet.Bytes == (uint)stride && length - consumed >= stride)
+                    if (packet.Bytes == (uint)stride && length - position >= stride)
                     {
-                        int records = Math.Min((int)Packet.Words, (length - consumed) / stride);
-                        result = LoadVertices(slot, data + consumed, records);
-                        if (result < 0) return result;
-                        consumed += records * stride;
-                        Packet.Words -= (uint)records;
+                        int records = Math.Min((int)packet.Words, (length - position) / stride);
+                        result = LoadVertices(slot, data + position, records);
+                        if (result < 0)
+                        {
+                            Packet = packet;
+                            consumed = position;
+                            return result;
+                        }
+                        position += records * stride;
+                        packet.Words -= (uint)records;
                     }
                     else
                     {
-                        int count = Math.Min((int)Packet.Bytes, length - consumed);
-                        int destination = stride - (int)Packet.Bytes;
+                        int count = Math.Min((int)packet.Bytes, length - position);
+                        int destination = stride - (int)packet.Bytes;
                         fixed (byte* fifo = RAM.GX_VERTEX_FIFO)
-                            Buffer.MemoryCopy(data + consumed, fifo + destination, count, count);
-                        consumed += count;
-                        Packet.Bytes -= (uint)count;
-                        if (Packet.Bytes != 0) break;
+                            Buffer.MemoryCopy(data + position, fifo + destination, count, count);
+                        position += count;
+                        packet.Bytes -= (uint)count;
+                        if (packet.Bytes != 0) break;
                         result = LoadVertex(slot);
-                        if (result < 0) return result;
-                        Packet.Words--;
+                        if (result < 0)
+                        {
+                            Packet = packet;
+                            consumed = position;
+                            return result;
+                        }
+                        packet.Words--;
                     }
-                    if (Packet.Words != 0)
+                    if (packet.Words != 0)
                     {
-                        Packet.Bytes = (uint)stride;
+                        packet.Bytes = (uint)stride;
                         continue;
                     }
                     if (HWController.gx == null)
                     {
                         LastError = "GX primitive requires the Vulkan renderer.";
+                        Packet = packet;
+                        consumed = position;
                         return Gekko.Gekko.HardwareUnavailable;
                     }
                     // A run of complete list primitives has one unchanged CP/XF/BP
                     // state and one RAM view. Append adjacent records before draw
                     // preparation; never cross a command, partial packet or burst.
-                    int drawEnd = consumed;
+                    int drawEnd = position;
                     uint firstDrawVertices = VertexCount;
-                    uint drawPrimitive = Packet.Address;
-                    uint primitiveSize = (Packet.Address & 0xF8) switch
+                    uint drawPrimitive = packet.Address;
+                    uint primitiveSize = (packet.Address & 0xF8) switch
                     {
                         0x80 or 0x88 => 4,
                         0x90 => 3,
@@ -150,26 +227,31 @@ namespace PX86.GCEmulator.HWController
                         0x98 or 0xA0 when VertexCount == 3 => 3,
                         _ => 0
                     };
-                    bool singleTriangle = (Packet.Address & 0xF8) is 0x98 or 0xA0;
+                    bool singleTriangle = (packet.Address & 0xF8) is 0x98 or 0xA0;
                     int mergedDraws = 0, mergedCalls = 0;
                     if (primitiveSize != 0 && VertexCount != 0)
                     {
-                        while (VertexCount % primitiveSize == 0 && length - consumed >= 3 &&
-                            data[consumed] == Packet.Address)
+                        while (VertexCount % primitiveSize == 0 && length - position >= 3 &&
+                            data[position] == packet.Address)
                         {
-                            int records = (data[consumed + 1] << 8) | data[consumed + 2];
+                            int records = (data[position + 1] << 8) | data[position + 2];
                             if (records == 0 || (singleTriangle && records != 3) ||
                                 records > RAM.GX_MAX_VERTICES - VertexCount ||
-                                records > (length - consumed - 3) / stride) break;
+                                records > (length - position - 3) / stride) break;
                             uint firstVertex = VertexCount;
-                            result = LoadVertices(slot, data + consumed + 3, records);
-                            if (result < 0) return result;
-                            consumed += 3 + records * stride;
+                            result = LoadVertices(slot, data + position + 3, records);
+                            if (result < 0)
+                            {
+                                Packet = packet;
+                                consumed = position;
+                                return result;
+                            }
+                            position += 3 + records * stride;
                             mergedCalls++;
                             if (VertexCount - firstVertex >= primitiveSize) mergedDraws++;
                         }
                         // Separate three-vertex strips/fans are independent triangles.
-                        if (mergedCalls != 0 && singleTriangle) drawPrimitive = 0x90u | (Packet.Address & 7);
+                        if (mergedCalls != 0 && singleTriangle) drawPrimitive = 0x90u | (packet.Address & 7);
                     }
                     long drawStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     result = HWController.gx.Draw(drawPrimitive, VertexCount);
@@ -185,65 +267,47 @@ namespace PX86.GCEmulator.HWController
                     }
                     if (result < 0)
                     {
-                        consumed = drawEnd;
+                        position = drawEnd;
                         VertexCount = firstDrawVertices;
                         LastError = HWController.gx.ErrorContext;
+                        Packet = packet;
+                        consumed = position;
                         return result;
                     }
                     VertexCount = 0;
-                    Packet = default;
+                    packet = default;
                     continue;
                 }
 
-                if (Packet.Bytes == 4 && length - consumed >= 4)
+                if (packet.Bytes == 4 && length - position >= 4)
                 {
                     // Decode the complete 32-bit FIFO payload as one native
                     // load. Partial packets still use the byte staging path.
-                    uint value = *(uint*)(data + consumed);
-                    Packet.Value = BinaryPrimitives.ReverseEndianness(value);
-                    consumed += 4;
-                    Packet.Bytes = 0;
+                    uint value = *(uint*)(data + position);
+                    packet.Value = BinaryPrimitives.ReverseEndianness(value);
+                    position += 4;
+                    packet.Bytes = 0;
                 }
                 else
                 {
-                    int count = Math.Min((int)Packet.Bytes, length - consumed);
+                    int count = Math.Min((int)packet.Bytes, length - position);
                     for (int i = 0; i < count; i++)
-                        Packet.Value = (Packet.Value << 8) | data[consumed++];
-                    Packet.Bytes -= (uint)count;
-                    if (Packet.Bytes != 0) break;
+                        packet.Value = (packet.Value << 8) | data[position++];
+                    packet.Bytes -= (uint)count;
+                    if (packet.Bytes != 0) break;
                 }
 
-                switch (Packet.Command)
+                switch (packet.Command)
                 {
-                    case Command.VertexCount:
-                    {
-                        VertexCount = 0;
-                        if (Packet.Value == 0) break;
-                        int slot = (int)(Packet.Address & 7);
-                        int result = vertexFormats[slot].Valid ? 0 : DecodeVertexFormat(slot, RAM.GX_CP_REGS);
-                        if (result < 0) return result;
-                        Packet.Command = Command.VertexData;
-                        Packet.Words = Packet.Value;
-                        Packet.Value = 0;
-                        Packet.Bytes = (uint)vertexFormats[slot].Bytes;
-                        Packet.Array = Packet.Bytes;
-                        continue;
-                    }
-                    case Command.CPAddress:
-                        Packet.Address = Packet.Value;
-                        Packet.Command = Command.CPValue;
-                        Packet.Bytes = 4;
-                        Packet.Value = 0;
-                        continue;
                     case Command.CPValue:
                     {
                         // CP register loads are latches, not change events. Rewriting an
                         // identical VCD/VAT/array value must not discard the decoded
                         // format or invalidate the GPU's immutable draw-state snapshot.
                         // Mask values before comparing: those are the actual CP latches.
-                        uint address = Packet.Address;
+                        uint address = packet.Address;
                         uint target = address;
-                        uint value = Packet.Value;
+                        uint value = packet.Value;
                         bool layoutChange = false;
                         bool vertexSourceChange = false;
                         switch (address & 0xF0)
@@ -286,56 +350,67 @@ namespace PX86.GCEmulator.HWController
                         break;
                     }
                     case Command.ListAddress:
-                        Packet.Address = Packet.Value & 0x03FFFFE0;
-                        Packet.Command = Command.ListSize;
-                        Packet.Bytes = 4;
-                        Packet.Value = 0;
+                        packet.Address = packet.Value & 0x03FFFFE0;
+                        packet.Command = Command.ListSize;
+                        packet.Bytes = 4;
+                        packet.Value = 0;
                         continue;
                     case Command.ListSize:
                         // Flipper has a single display-list source. Calls inside
                         // a list consume their operands without nesting the bus.
                         if (displayList) break;
-                        if ((ulong)Packet.Address + (Packet.Value & ~31u) > RAM.SIZE_MAIN_RAM)
+                        if ((ulong)packet.Address + (packet.Value & ~31u) > RAM.SIZE_MAIN_RAM)
                         {
                             LastError = "GX display list exceeds main RAM.";
+                            Packet = packet;
+                            consumed = position;
                             return Gekko.Gekko.HardwareUnavailable;
                         }
-                        ListAddress = Packet.Address;
-                        ListRemaining = Packet.Value & ~31u;
-                        Packet = default;
-                        if (ListRemaining != 0) return 0;
+                        ListAddress = packet.Address;
+                        ListRemaining = packet.Value & ~31u;
+                        packet = default;
+                        if (ListRemaining != 0)
+                        {
+                            Packet = packet;
+                            consumed = position;
+                            return 0;
+                        }
                         continue;
                     case Command.XFHeader:
-                        Packet.Address = Packet.Value & 0xFFFF;
-                        Packet.Words = ((Packet.Value >> 16) & 15) + 1;
-                        if (Packet.Address + Packet.Words > RAM.GX_XF_REGS.Length)
+                        packet.Address = packet.Value & 0xFFFF;
+                        packet.Words = ((packet.Value >> 16) & 15) + 1;
+                        if (packet.Address + packet.Words > RAM.GX_XF_REGS.Length)
                         {
-                            LastError = $"GX XF load exceeds its register backing: 0x{Packet.Address:X4}, {Packet.Words} words.";
+                            LastError = $"GX XF load exceeds its register backing: 0x{packet.Address:X4}, {packet.Words} words.";
+                            Packet = packet;
+                            consumed = position;
                             return Gekko.Gekko.HardwareUnavailable;
                         }
-                        Packet.Command = Command.XFData;
-                        Packet.Bytes = 4;
-                        Packet.Value = 0;
+                        packet.Command = Command.XFData;
+                        packet.Bytes = 4;
+                        packet.Value = 0;
                         continue;
                     case Command.XFData:
-                        if (RAM.GX_XF_REGS[Packet.Address] != Packet.Value) XFRevision++;
-                        RAM.GX_XF_REGS[Packet.Address++] = Packet.Value;
-                        if (--Packet.Words != 0)
+                        if (RAM.GX_XF_REGS[packet.Address] != packet.Value) XFRevision++;
+                        RAM.GX_XF_REGS[packet.Address++] = packet.Value;
+                        if (--packet.Words != 0)
                         {
-                            Packet.Bytes = 4;
-                            Packet.Value = 0;
+                            packet.Bytes = 4;
+                            packet.Value = 0;
                             continue;
                         }
                         break;
                     case Command.IndexedXF:
                     {
-                        uint target = Packet.Value & 0xFFF;
-                        uint count = ((Packet.Value >> 12) & 15) + 1;
-                        ulong address = (RAM.GX_CP_REGS[0xA0 + Packet.Array] & 0x03FFFFFFu) +
-                            (ulong)(Packet.Value >> 16) * (RAM.GX_CP_REGS[0xB0 + Packet.Array] & 255);
+                        uint target = packet.Value & 0xFFF;
+                        uint count = ((packet.Value >> 12) & 15) + 1;
+                        ulong address = (RAM.GX_CP_REGS[0xA0 + packet.Array] & 0x03FFFFFFu) +
+                            (ulong)(packet.Value >> 16) * (RAM.GX_CP_REGS[0xB0 + packet.Array] & 255);
                         if (target + count > 0x1000 || address + count * 4 > RAM.SIZE_MAIN_RAM)
                         {
                             LastError = "GX indexed XF load exceeds its source or destination backing.";
+                            Packet = packet;
+                            consumed = position;
                             return Gekko.Gekko.HardwareUnavailable;
                         }
                         RAM.ResolveGpuWrites((uint)address, count * 4);
@@ -369,20 +444,29 @@ namespace PX86.GCEmulator.HWController
                     }
                     case Command.BPValue:
                     {
-                        bool refreshSource = Packet.Value >> 24 == 0x52;
-                        int result = PE.WriteBP(Packet.Value);
+                        bool refreshSource = packet.Value >> 24 == 0x52;
+                        int result = PE.WriteBP(packet.Value);
                         if (result < 0)
                         {
                             LastError = PE.LastError;
+                            Packet = packet;
+                            consumed = position;
                             return result;
                         }
-                        Packet = default;
-                        if (refreshSource) return 0;
+                        packet = default;
+                        if (refreshSource)
+                        {
+                            Packet = packet;
+                            consumed = position;
+                            return 0;
+                        }
                         continue;
                     }
                 }
-                Packet = default;
+                packet = default;
             }
+            Packet = packet;
+            consumed = position;
             return 0;
         }
     }

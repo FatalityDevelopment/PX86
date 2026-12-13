@@ -3050,6 +3050,7 @@ namespace PX86.PS2Emulator.VU.VU1
             }
             for (int k = 0; k < immPos.Count; k++)
                 *(long*)(image + immPos[k]) = (long)(image + immDest[k]);
+            { string tpd = Environment.GetEnvironmentVariable("PX86_TP_VUDUMP"); if (tpd != null) { string fn = System.IO.Path.Combine(tpd, $"v2_{firstRoot * 8:X4}_{(long)image:X}"); System.IO.File.WriteAllBytes(fn + ".bin", new ReadOnlySpan<byte>((void*)image, x.Position).ToArray()); var lsb = new System.Text.StringBuilder(); lsb.AppendLine($"base {(long)image:X}"); for (int i = 0; i < PairCount; i++) { if (!inProgram[i]) continue; for (int kind = 0; kind < 3; kind++) { int at = codePos[kind * PairCount + i]; if (at >= 0) lsb.AppendLine($"{kind} {i * 8:X4} {at}"); } } lsb.AppendLine($"stubs {stubsPos}"); System.IO.File.WriteAllText(fn + ".txt", lsb.ToString()); } } // TEMPPROBE
 
 
             // What the cache publishes: only the pairs this image was compiled to be

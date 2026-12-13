@@ -80,6 +80,16 @@ namespace PX86.Menus
         // Entries own their artwork bytes and are never reloaded on navigation.
         private GameLibrary[] allGameLibraries = [];
 
+        internal (string Name, string File)[] DiscLibrary(Consoles type)
+        {
+            for (int i = 0; i < allGameLibraries.Length && i < consoles.Length; i++)
+                if (consoles[i].ConsoleType == (byte)type)
+                    return (allGameLibraries[i].Games ?? []).Where(game => game.MediaType == 0 &&
+                        !string.IsNullOrWhiteSpace(game.FilePath)).OrderBy(game => game.Name, StringComparer.OrdinalIgnoreCase)
+                        .Select(game => (game.Name, game.FilePath)).ToArray();
+            return [];
+        }
+
         public (string Title, long DatabaseId, bool HasArtwork, string ArtworkKey) GetGamePresence(string filePath, byte consoleType, bool resolveArtworkKey = false)
         {
             for (int i = 0; i < allGameLibraries.Length && i < consoles.Length; i++)
@@ -2590,9 +2600,18 @@ namespace PX86.Menus
                 bool active = group.Key == activeType;
                 string mountedDisc = InsertedDisc(group.Key);
                 bool discInserted = mountedDisc.Length != 0;
-                bool hasTrayControls = false;
+                bool hasTrayControls = false, hasROMBoot = false;
                 foreach (var item in group.Value)
+                {
                     if (item.Action.Command == "insert_game") hasTrayControls = true;
+                    if ((item.Action.MediaMask & 4) != 0 && (item.Action.Command is "fast_boot" or "full_boot")) hasROMBoot = true;
+                }
+
+                // Keep the standard disc menu visible when the library has no selection.
+                // Media requirements still determine whether an action is enabled.
+                bool showDiscDefaults = hasTrayControls && currentGame == null;
+                // The NDS boot menu remains visible even when no cartridge is selected.
+                bool showROMDefaults = hasROMBoot && currentGame == null;
 
                 // Build a row layout from registered actions, not console identity.
                 // Insert/Eject and Swap share one row when both are registered.
@@ -2603,10 +2622,12 @@ namespace PX86.Menus
                     ConsoleMenuAction action = item.Action;
                     bool separator = action.Command.Length == 0;
                     bool mediaMatches = selected && (action.MediaMask & (1 << mediaType)) != 0;
-                    bool discBoot = action.Command == "fast_boot" || action.Command == "full_boot";
+                    bool discBoot = (action.MediaMask & 1) != 0 && (action.Command is "fast_boot" or "full_boot");
                     bool visible = separator || action.MediaMask == 0 || mediaMatches ||
                         action.Command == "insert_game" || action.Command == "swap_game" ||
-                        (discBoot && discInserted);
+                        (discBoot && discInserted) ||
+                        (showDiscDefaults && (discBoot || action.Command == "quick_play")) ||
+                        (showROMDefaults && (action.Command is "fast_boot" or "full_boot" or "quick_play"));
                     if (!visible || action.Command == "swap_game") continue;
                     visibleRows++;
                     visibleHeight += separator ? (hasTrayControls ? 4 : 9) : (hasTrayControls ? 24 : 25);
@@ -2631,9 +2652,11 @@ namespace PX86.Menus
                     bool selectedDisc = selected && mediaType == 0;
                     bool discControl = action.Command == "insert_game";
                     bool swapControl = action.Command == "swap_game";
-                    bool discBoot = action.Command == "fast_boot" || action.Command == "full_boot";
+                    bool discBoot = (action.MediaMask & 1) != 0 && (action.Command is "fast_boot" or "full_boot");
                     bool visible = separator || mediaMatches || discControl || swapControl ||
-                        (discBoot && discInserted);
+                        (discBoot && discInserted) ||
+                        (showDiscDefaults && (discBoot || action.Command == "quick_play")) ||
+                        (showROMDefaults && (action.Command is "fast_boot" or "full_boot" or "quick_play"));
                     bool shown = active && libraryVisible && visible;
                     item.Button.Visible = shown && !separator;
                     item.Button.Enabled = shown && !separator && available && consoleAvailable &&
@@ -3242,6 +3265,14 @@ namespace PX86.Menus
             string mountedDisc = InsertedDisc(type);
             bool discInserted = mountedDisc.Length != 0;
             bool selectedDisc = game != null && game.Value.MediaType == 0;
+
+            // ROM/cartridge boot actions use the registered media mask, without a disc tray.
+            if ((action.MediaMask & 1) == 0 && (action.Command is "fast_boot" or "full_boot"))
+            {
+                if (game != null && (action.MediaMask & (1 << game.Value.MediaType)) != 0)
+                    SendRunnerMessage(action.Command, game.Value.FilePath, game.Value.Name);
+                return;
+            }
 
             switch (action.Command)
             {

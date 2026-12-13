@@ -1,0 +1,150 @@
+namespace PX86.XBOXEmulator.CPU
+{
+    internal sealed unsafe partial class X64Emitter
+    {
+        // Direct block links. A static exit to a target outside this block's
+        // graph jumps through a 24-byte cell {entry, head, TLB entry} kept in
+        // the block's cold data. The cell is valid while head->x86DelegatePtr
+        // == entry, which fails as soon as the target is unpublished,
+        // recompiled or its head is reused for another linear PC, and (with
+        // paging, for a target off the block head's page) while the target
+        // page's TLB entry is unchanged. Otherwise ChainResolve repeats the
+        // dispatcher lookup and refills the cell. A target on the head's page
+        // is covered by the translation validated when this block was entered.
+        internal uint HeadPC;
+        private uint currentPC, currentNext;
+        private readonly List<uint> linkCells = new();
+        private readonly List<(int At, int Cell, int Offset)> cellReferences = new();
+        private readonly List<(int Branch, uint PC, int Cell)> coldLinks = new();
+        // Call sites whose continuation is a section of this block.
+        internal nint HeadSlot, BlockEntry;
+        private readonly List<(uint ReturnPC, int Section)> returnSites = new();
+        private readonly List<(int At, int Site)> returnReferences = new();
+
+        // CALL: push the continuation descriptor (or NullReturn). Host flags
+        // must already be saved or dead.
+        private void PushReturn(uint next)
+        {
+            Emit(0x45, 0x8B, 0x94, 0x24); U32(CPU.ReturnIndexOffset); // MOV R10D,[R12+index]
+            Emit(0x41, 0xFF, 0xC2); Emit(0x41, 0x83, 0xE2, CPU.ReturnMask); // INC/AND R10D
+            Emit(0x45, 0x89, 0x94, 0x24); U32(CPU.ReturnIndexOffset);
+            int section = tailBlock || HeadSlot == 0 ? -1 : CFGTarget(next);
+            if (section >= 0)
+            {
+                Emit(0x4C, 0x8D, 0x0D); returnReferences.Add((Position, returnSites.Count)); U32(0); // LEA R9,[RIP+descriptor]
+                returnSites.Add((next, section));
+            }
+            else { Emit(0x4D, 0x8D, 0x8C, 0x24); U32(CPU.NullReturnOffset); } // LEA R9,[R12+NullReturn]
+            Emit(0x4F, 0x89, 0x8C, 0xD4); U32(CPU.ReturnStackOffset); // MOV [R12+R10*8+stack],R9
+        }
+
+        // RET (R15D = popped target, flags saved, quota charged): enter the
+        // caller's continuation directly when the predicted descriptor
+        // matches the target and its block is still published.
+        private void PredictedReturn()
+        {
+            Patch(Jcc(0xE), service![CPU.BudgetEnd]); // quota: end the slice at this RET
+            Emit(0x45, 0x8B, 0x94, 0x24); U32(CPU.ReturnIndexOffset); // MOV R10D,[R12+index]
+            Emit(0x4F, 0x8B, 0x8C, 0xD4); U32(CPU.ReturnStackOffset); // MOV R9,[R12+R10*8+stack]
+            Emit(0x41, 0xFF, 0xCA); Emit(0x41, 0x83, 0xE2, CPU.ReturnMask); // DEC/AND R10D
+            Emit(0x45, 0x89, 0x94, 0x24); U32(CPU.ReturnIndexOffset);
+            Emit(0x45, 0x3B, 0x39); int wrongTarget = Jcc(5); // CMP R15D,[R9]
+            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
+            Emit(0x4D, 0x8B, 0x52, 0x28); // MOV R10,[R10+x86DelegatePtr]
+            Emit(0x4D, 0x3B, 0x51, 0x18); int unpublished = Jcc(5); // CMP R10,[R9+24] (entry)
+            Emit(0x4D, 0x63, 0x51, 0x08); // MOVSXD R10,[R9+8]
+            Emit(0x4F, 0x8D, 0x54, 0x11, 0x0C); // LEA R10,[R9+R10+12]
+            Emit(0x41, 0xFF, 0xE2); // JMP R10
+            Patch(wrongTarget, Position); Patch(unpublished, Position);
+            TargetLookup();
+        }
+
+        // Interior entry of a shared section: what the dispatcher does for a
+        // nonzero EntryPrefix, as a published entry of its own.
+        internal void EmitPrefixStub(int prefix, int target)
+        {
+            GroupI(0, 14, (uint)prefix); // ADD R14D,prefix
+            Emit(0x49, 0x81, 0x6C, 0x24, 96); U32((uint)prefix); // SUB QWORD [R12+96],prefix
+            RestoreFlags();
+            Jump(target);
+        }
+
+        // Dynamic target in R15D (flags packed, quota charged and checked):
+        // enter it through the dispatcher's target cache, else dispatch.
+        private void TargetLookup()
+        {
+            Emit(0x45, 0x69, 0xD7); U32(CPU.TargetHash); // IMUL R10D,R15D,hash
+            Emit(0x41, 0xC1, 0xEA, 20); Emit(0x41, 0xC1, 0xE2, 5); // SHR R10D,20; SHL R10D,5
+            Emit(0x4F, 0x8D, 0x8C, 0x14); U32(CPU.TargetCacheOffset); // LEA R9,[R12+R10+cache]
+            Emit(0x45, 0x3B, 0x39); Patch(Jcc(5), dispatcher); // CMP R15D,[R9]
+            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
+            Emit(0x4D, 0x8B, 0x52, 0x28); // MOV R10,[R10+x86DelegatePtr]
+            Emit(0x4D, 0x3B, 0x51, 0x08); Patch(Jcc(5), dispatcher); // CMP R10,[R9+8] (entry)
+            Mov(10, 15); ShiftI(10, 5, 12);
+            Emit(0x47, 0x8B, 0x94, 0x94); U32(CPU.TLBOffset); // MOV R10D,[R12+R10*4+TLB]
+            Emit(0x45, 0x3B, 0x51, 0x04); Patch(Jcc(5), dispatcher); // CMP R10D,[R9+4]
+            Emit(0x41, 0xFF, 0x61, 0x08); // JMP [R9+8]
+        }
+
+        private bool SamePage(uint target) => !cpu!.Paging ||
+            (target >> 12) == (HeadPC >> 12) && (currentPC >> 12) == (HeadPC >> 12);
+
+        private void CellReference(int cell, int offset)
+        {
+            cellReferences.Add((Position, cell, offset)); U32(0);
+        }
+
+        private void LinkedJump(uint target)
+        {
+            int cell = linkCells.Count;
+            linkCells.Add(target);
+            Emit(0x4C, 0x8B, 0x0D); CellReference(cell, 0); // MOV R9,[RIP+cell.entry]
+            Emit(0x4C, 0x8B, 0x15); CellReference(cell, 8); // MOV R10,[RIP+cell.head]
+            Emit(0x4D, 0x3B, 0x4A, 0x28); // CMP R9,[R10+x86DelegatePtr]
+            coldLinks.Add((Jcc(5), target, cell));
+            if (!SamePage(target))
+            {
+                Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)(CPU.TLBOffset + (target >> 12) * 4)); // MOV R10D,[R12+TLB+page*4]
+                Emit(0x44, 0x3B, 0x15); CellReference(cell, 16); // CMP R10D,[RIP+cell.tlb]
+                coldLinks.Add((Jcc(5), target, cell));
+            }
+            Emit(0x41, 0xFF, 0xE1); // JMP R9
+        }
+
+        private void EmitColdLink((int Branch, uint PC, int Cell) link)
+        {
+            Patch(link.Branch, Position);
+            MovI(15, link.PC);
+            Emit(0x4C, 0x8D, 0x15); CellReference(link.Cell, 0); // LEA R10,[RIP+cell]
+            Jump(service![CPU.ChainResolve]);
+        }
+
+        // Data after every hot and cold section of the block.
+        private void EmitLinkCells()
+        {
+            if (linkCells.Count == 0 && returnSites.Count == 0) return;
+            while ((Position & 7) != 0) Emit(0xCC);
+            for (int i = 0; i < returnSites.Count; i++)
+            {
+                int descriptor = Position;
+                foreach (var (at, site) in returnReferences)
+                    if (site == i) Patch(at, descriptor, relax: false);
+                U32(returnSites[i].ReturnPC); U32(0);
+                int continuation = Position; U32(0); U32(0);
+                Patch(continuation, CFGSectionAddress(returnSites[i].Section), relax: false);
+                for (int b = 0; b < 8; b++) Emit((byte)((ulong)HeadSlot >> (b * 8)));
+                for (int b = 0; b < 8; b++) Emit((byte)((ulong)BlockEntry >> (b * 8)));
+            }
+            int first = Position;
+            ulong nullHead = (ulong)(nint)cpu!.runState + 14808 - 40;
+            for (int i = 0; i < linkCells.Count; i++)
+            {
+                Emit(1, 0, 0, 0, 0, 0, 0, 0);
+                for (int b = 0; b < 8; b++) Emit((byte)(nullHead >> (b * 8)));
+                Emit(0, 0, 0, 0, 0, 0, 0, 0);
+            }
+            foreach (var (at, cell, offset) in cellReferences)
+                Patch(at, first + cell * 24 + offset, relax: false);
+        }
+    }
+}

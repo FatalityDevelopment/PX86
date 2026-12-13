@@ -97,6 +97,11 @@ namespace PX86.GCEmulator.Memory
             SetAliasFlags(readAliases, table, physicalPage, true);
             SetAliasFlags(writeAliases, writeTable, physicalPage, true);
             if (readAliasOverflow[physicalPage] || writeAliasOverflow[physicalPage]) InvalidateDataTranslations();
+            // A deferred GPU write is already a code dependency. Unpublish
+            // owners now so a linked block or label cannot bypass the fetch
+            // that resolves its pending instruction page.
+            if (CodePageMap != null && CodePageMap[physicalPage] != 0)
+                Gekko.JITx86_Gekko.InvalidateCodeWrite(0, physicalPage << 12, 0x1000);
         }
 
         internal void UnmarkGpuPendingPage(uint physicalPage)
@@ -140,12 +145,12 @@ namespace PX86.GCEmulator.Memory
         }
 
         // A software access that reaches a page awaiting a deferred GX copy
-        // writes that copy into RAM first.
+        // resolves that page's dependency, leaving unrelated copies deferred.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private static void ResolveGpuPage(uint physical)
         {
             if (RAM.GpuPendingCopies != 0 && physical < RAM.SIZE_MAIN_RAM && RAM.GpuPendingPages[physical >> 12] != 0)
-                RAM.ResolveAllGpuWrites();
+                RAM.ResolveGpuWrites(physical & ~0xFFFu, 0x1000);
         }
 
         private void RecordWriteAlias(uint physicalPage, uint page)

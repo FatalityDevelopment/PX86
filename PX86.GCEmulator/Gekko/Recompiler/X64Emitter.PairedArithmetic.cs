@@ -104,8 +104,10 @@ namespace PX86.GCEmulator.Gekko
             if (op.Index is not Assembly.OpIndexes.ASM_PS_SEL)
                 StashFprf(4);
             EmitFpEnabledExceptionInRun(pc, retiredBefore);
-            EmitXmmFpr(4, op.Rd);
-            EmitXmmFpr(5, op.Rd, 8);
+            // Both results are ready: publish one complete FPR for the next
+            // paired operation instead of two stores it cannot forward from.
+            Bytes(0x66, 0x0f, 0x14, 0xe5); // unpcklpd xmm4,xmm5
+            Bytes(0x66, 0x0f, 0x11, 0xa1); Dword(128 + op.Rd * 16); // movupd [FPR],xmm4
             if (op.Record != 0)
             {
                 EndFpRun();
@@ -113,6 +115,13 @@ namespace PX86.GCEmulator.Gekko
             }
             return true;
         }
+
+        // Compile-time forwarding to a later PSQ_ST in this CFG section.
+        // XMM4 retains the rounded singles; architectural FPR writes still
+        // go through to the bank. Only integer register operations may intervene.
+        internal uint ForwardPairedStorePc = uint.MaxValue;
+        private int pairedStoreFpr = -1;
+        private uint pairedStorePc;
 
         // Both lanes in one packed operation: identical per-lane IEEE results,
         // rounding and MXCSR flags as the scalar passes. Packed FMA uses the
@@ -172,6 +181,12 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x66, 0x0f, opcode, 0xc1);                            // op xmm0,xmm1
             }
             Bytes(0x66, 0x0f, 0x5a, 0xc0);                              // cvtpd2ps xmm0,xmm0
+            if (ForwardPairedStorePc != uint.MaxValue && op.Record == 0 && !JITx86_Gekko.FpTrapChecks)
+            {
+                Bytes(0x66, 0x0f, 0x6f, 0xe0); // retain the rounded singles in XMM4
+                pairedStoreFpr = 128 + op.Rd * 16;
+                pairedStorePc = ForwardPairedStorePc;
+            }
             Bytes(0x0f, 0x5a, 0xc0);                                    // cvtps2pd xmm0,xmm0
             StashFprf(0);
             EmitFpEnabledExceptionInRun(pc, retiredBefore);

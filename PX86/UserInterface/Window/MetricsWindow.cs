@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 
 namespace PX86
@@ -6,6 +6,7 @@ namespace PX86
     // Universal read-only text display; never calculates console-specific metrics.
     internal sealed class MetricsWindow
     {
+        private const int DefaultWidth = 480;
         private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
         private const uint WS_CHILD = 0x40000000;
         private const uint WS_VISIBLE = 0x10000000;
@@ -63,7 +64,7 @@ namespace PX86
             RegisterClass(ref wc);
 
             hwnd = CreateWindowEx(WS_EX_TOOLWINDOW, wc.lpszClassName, "System Metrics",
-                WS_OVERLAPPEDWINDOW, 0, 0, 440, 420, owner, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                WS_OVERLAPPEDWINDOW, 0, 0, DefaultWidth, 420, owner, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero)
                 return;
             int darkTitleBar = 1;
@@ -72,7 +73,7 @@ namespace PX86
 
             edit = CreateWindowEx(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_VSCROLL |
                 ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-                0, 0, 440, 420, hwnd, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                0, 0, DefaultWidth, 420, hwnd, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
 
             // Request the dark Windows visual style for the EDIT control's scrollbar.
             // The custom WM_CTLCOLORSTATIC handler continues to own text colors.
@@ -155,7 +156,7 @@ namespace PX86
                 height = mainFrame.bottom - mainFrame.top;
             }
 
-            int visibleWidth = 440;
+            int visibleWidth = DefaultWidth;
             int leftInset = 0;
             int rightInset = 0;
             if (GetWindowRect(hwnd, out RECT debugOuter))

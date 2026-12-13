@@ -4,10 +4,18 @@ namespace PX86.NDSEmulator
 {
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            // Placeholder backend is not ready; show the console as disabled.
-            ui.RegisterConsole(Consoles.NDS, "Nintendo DS", "Console-12.png", null, [], "", false);
+            GameConsole.RegisterBackend(Consoles.NDS, new Program(graphics));
+            ui?.RegisterConsole(Consoles.NDS, "Nintendo DS", "Console-12.png", new PX86.Menus.ConsoleSettings.NintendoDS(),
+            [
+                new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 4),
+                new ConsoleMenuAction("Play (Full Boot)", "full_boot", 4),
+                new ConsoleMenuAction("────────", ""),
+                new ConsoleMenuAction("Quick Play", "quick_play", 4),
+                new ConsoleMenuAction("────────", ""),
+                new ConsoleMenuAction("Boot BIOS", "boot_bios")
+            ], "Console-Default-NDS.png");
         }
     }
 }

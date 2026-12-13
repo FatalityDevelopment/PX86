@@ -112,7 +112,7 @@ namespace PX86.PS1Emulator.CPU
 
         private bool PollingReadsAreSafe(int start, int end)
         {
-            if (tlb.IsolatedCacheMode || runState->LoadReg != 0)
+            if ((CPr[12] & 0x00010000u) != 0 || runState->LoadReg != 0)
                 return false;
             for (int i = start; i <= end; i++)
             {

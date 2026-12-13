@@ -314,6 +314,7 @@ namespace PX86
                 if (primed && available > windowHigh)
                     windowHigh = available;
 
+                int playbackStart = read;
                 int end = offset + sampleCount;
                 for (int i = offset; i + 1 < end; i += 2)
                 {
@@ -369,6 +370,7 @@ namespace PX86
                 if ((sampleCount & 1) != 0)
                     buffer[end - 1] = 0;
 
+                owner.NativeState->ConsumedStereoFrames += unchecked((uint)(read - playbackStart));
                 Volatile.Write(ref owner.NativeState->ReadFrame, read);
 
                 if (primed)

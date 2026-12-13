@@ -590,11 +590,6 @@ namespace PX86.PS1Emulator.CPU
             uint next = (cpu.CPr[reg] & ~mask) | (value & mask);
             cpu.CPr[reg] = next;
 
-            if (reg == 12) // SR / Status
-            {
-                cpu.tlb.IsolatedCacheMode = (cpu.CPr[12] & (1u << 16)) != 0;
-            }
-
             return 0;
         }
 

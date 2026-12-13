@@ -44,6 +44,7 @@ namespace PX86.GCEmulator.Gekko
         }
         public void BeginCfgSection()
         {
+            pairedStoreFpr = -1;
             constantGprs = 0;
             fpSectionEnabled = false;
             pairedSectionEnabled = false;
@@ -262,19 +263,24 @@ namespace PX86.GCEmulator.Gekko
 
         private void EmitFpPostResult(int target, bool single, bool paired)
         {
-            EmitXmmFpr(0, target);
-            if (single && pseSectionChecked)
+            if (single && pseSectionChecked && JITx86_Gekko.PseAssumed)
             {
-                if (JITx86_Gekko.PseAssumed) EmitXmmFpr(0, target, 8);
+                // PSE duplicates this single result. One full-width store
+                // also lets a following paired load forward from the write.
+                Bytes(0x66, 0x0f, 0x14, 0xc0); // unpcklpd xmm0,xmm0
+                Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + target * 16); // movupd [FPR],xmm0
             }
-            else if (single)
+            else
             {
-                // Scalar single operations duplicate the result into ps1 only
-                // when HID2.PSE is enabled.
-                Bytes(0xf7, 0x81); Dword((160 + 920) * 4); Dword(0x20000000);
-                int noPair = Near(0x84);
-                EmitXmmFpr(0, target, 8);
-                Patch(noPair, length);
+                EmitXmmFpr(0, target);
+                if (single && !pseSectionChecked)
+                {
+                    // Without a section guard, preserve the runtime PSE test.
+                    Bytes(0xf7, 0x81); Dword((160 + 920) * 4); Dword(0x20000000);
+                    int noPair = Near(0x84);
+                    EmitXmmFpr(0, target, 8);
+                    Patch(noPair, length);
+                }
             }
         }
 

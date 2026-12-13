@@ -8,7 +8,7 @@ namespace PX86.PS1Emulator.SaveStates
 {
     public static unsafe class SaveState
     {
-        private const int FormatVersion = 8;
+        private const int FormatVersion = 10;
 
         public static bool Save(string path, Program console, string gameFile)
         {
@@ -28,6 +28,7 @@ namespace PX86.PS1Emulator.SaveStates
                     writer.Write(Path.GetFileName(gameFile));
                     writer.Write(new FileInfo(gameFile).Length);
                     writer.Write(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan())));
+                    writer.Write(Path.GetFileName(console.MountedDiscPath ?? string.Empty));
 
                     //------------------------------- Processor and memory
                     writer.Write(new ReadOnlySpan<byte>(console.cpu.runState, sizeof(Processor.RuntimeState)));
@@ -37,8 +38,6 @@ namespace PX86.PS1Emulator.SaveStates
                     writer.Write(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
                     writer.Write(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
                     writer.Write(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.ICACHE_DATA.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.ICACHE_TAG.AsSpan()));
                     writer.Write(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
 
                     //------------------------------- Hardware
@@ -108,6 +107,11 @@ namespace PX86.PS1Emulator.SaveStates
                     reader.ReadInt64() != new FileInfo(gameFile).Length ||
                     !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan()))))
                     return false;
+                if (version >= 10 && !reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
+                {
+                    console.ErrorMessageString = "Insert the disc used by this save state before loading.";
+                    return false;
+                }
 
                 Processor cpu = console.cpu;
                 Processor.RuntimeState state = default;
@@ -134,8 +138,15 @@ namespace PX86.PS1Emulator.SaveStates
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.ICACHE_DATA.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.ICACHE_TAG.AsSpan()));
+                // Versions 1–8 stored 4 KiB of physical instruction-cache data
+                // followed by 1 KiB of tags. Discard both without restoring them.
+                if (version < 9)
+                {
+                    const int legacyCacheBytes = 0x1400;
+                    if (payload.Length - payload.Position < legacyCacheBytes)
+                        return false;
+                    payload.Position += legacyCacheBytes;
+                }
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
 
                 //------------------------------- Hardware

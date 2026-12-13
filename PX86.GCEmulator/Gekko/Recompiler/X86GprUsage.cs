@@ -3,8 +3,8 @@ using Assembly = PX86.Gekko;
 namespace PX86.GCEmulator.Gekko
 {
     // GPR effects of decoded PowerPC instructions for the block's cached GPR
-    // (X64Emitter.CachedGpr). Writes are conservative: an instruction not
-    // classified here may write every GPR. Reads only rank the candidates.
+    // (X64Emitter.CachedGpr), memory groups and constant propagation. An
+    // unclassified instruction may write every GPR. Reads rank candidates.
     public static unsafe partial class JITx86_Gekko
     {
         internal static uint GprWrites(in Assembly.ICacheEntry op)
@@ -31,13 +31,62 @@ namespace PX86.GCEmulator.Gekko
                 case 37: case 39: case 45:                                    // update stores
                 case 49: case 51: case 53: case 55:                           // FP update forms
                 case 57: case 61:                                             // psq_lu psq_stu
-                case 4:                                                       // paired (X-form update loads/stores)
                     return 1u << op.Ra;
                 case 46:                                                      // lmw rD..r31
                     return uint.MaxValue << op.Rd;
+                case 4:
+                    // Paired arithmetic names FPRs, not GPRs. Only the
+                    // indexed update memory forms change their address GPR.
+                    if (op.Index is Assembly.OpIndexes.ASM_PSQ_LUX or Assembly.OpIndexes.ASM_PSQ_STUX)
+                        return 1u << op.Ra;
+                    if (op.Index is Assembly.OpIndexes.ASM_PSQ_LX or Assembly.OpIndexes.ASM_PSQ_STX or
+                        Assembly.OpIndexes.ASM_DCBZ_L or >= Assembly.OpIndexes.ASM_PS_ABS and <= Assembly.OpIndexes.ASM_PS_SUM1)
+                        return 0;
+                    return uint.MaxValue;
                 case 31:
-                    if (op.Index is Assembly.OpIndexes.ASM_LSWI or Assembly.OpIndexes.ASM_LSWX) return uint.MaxValue;
-                    return (1u << op.Rd) | (1u << op.Ra);
+                    switch (op.Index)
+                    {
+                        case Assembly.OpIndexes.ASM_ADD: case Assembly.OpIndexes.ASM_ADDC: case Assembly.OpIndexes.ASM_ADDE:
+                        case Assembly.OpIndexes.ASM_ADDME: case Assembly.OpIndexes.ASM_ADDZE:
+                        case Assembly.OpIndexes.ASM_DIVW: case Assembly.OpIndexes.ASM_DIVWU:
+                        case Assembly.OpIndexes.ASM_MULHW: case Assembly.OpIndexes.ASM_MULHWU: case Assembly.OpIndexes.ASM_MULLW:
+                        case Assembly.OpIndexes.ASM_NEG: case Assembly.OpIndexes.ASM_SUBF: case Assembly.OpIndexes.ASM_SUBFC:
+                        case Assembly.OpIndexes.ASM_SUBFE: case Assembly.OpIndexes.ASM_SUBFME: case Assembly.OpIndexes.ASM_SUBFZE:
+                        case Assembly.OpIndexes.ASM_ECIWX: case Assembly.OpIndexes.ASM_LBZX: case Assembly.OpIndexes.ASM_LHAX:
+                        case Assembly.OpIndexes.ASM_LHBRX: case Assembly.OpIndexes.ASM_LHZX: case Assembly.OpIndexes.ASM_LWARX:
+                        case Assembly.OpIndexes.ASM_LWBRX: case Assembly.OpIndexes.ASM_LWZX:
+                        case Assembly.OpIndexes.ASM_MFCR: case Assembly.OpIndexes.ASM_MFMSR: case Assembly.OpIndexes.ASM_MFSPR:
+                        case Assembly.OpIndexes.ASM_MFSR: case Assembly.OpIndexes.ASM_MFSRIN: case Assembly.OpIndexes.ASM_MFTB:
+                            return 1u << op.Rd;
+                        case Assembly.OpIndexes.ASM_AND: case Assembly.OpIndexes.ASM_ANDC: case Assembly.OpIndexes.ASM_CNTLZW:
+                        case Assembly.OpIndexes.ASM_EQV: case Assembly.OpIndexes.ASM_EXTSB: case Assembly.OpIndexes.ASM_EXTSH:
+                        case Assembly.OpIndexes.ASM_NAND: case Assembly.OpIndexes.ASM_NOR: case Assembly.OpIndexes.ASM_OR:
+                        case Assembly.OpIndexes.ASM_ORC: case Assembly.OpIndexes.ASM_SLW: case Assembly.OpIndexes.ASM_SRAW:
+                        case Assembly.OpIndexes.ASM_SRAWI: case Assembly.OpIndexes.ASM_SRW: case Assembly.OpIndexes.ASM_XOR:
+                        case Assembly.OpIndexes.ASM_STBUX: case Assembly.OpIndexes.ASM_STHUX: case Assembly.OpIndexes.ASM_STWUX:
+                        case Assembly.OpIndexes.ASM_LFDUX: case Assembly.OpIndexes.ASM_LFSUX:
+                        case Assembly.OpIndexes.ASM_STFDUX: case Assembly.OpIndexes.ASM_STFSUX:
+                            return 1u << op.Ra;
+                        case Assembly.OpIndexes.ASM_LBZUX: case Assembly.OpIndexes.ASM_LHAUX:
+                        case Assembly.OpIndexes.ASM_LHZUX: case Assembly.OpIndexes.ASM_LWZUX:
+                            return (1u << op.Rd) | (1u << op.Ra);
+                        case Assembly.OpIndexes.ASM_CMP: case Assembly.OpIndexes.ASM_CMPL:
+                        case Assembly.OpIndexes.ASM_DCBF: case Assembly.OpIndexes.ASM_DCBI: case Assembly.OpIndexes.ASM_DCBST:
+                        case Assembly.OpIndexes.ASM_DCBT: case Assembly.OpIndexes.ASM_DCBTST: case Assembly.OpIndexes.ASM_DCBZ:
+                        case Assembly.OpIndexes.ASM_ECOWX: case Assembly.OpIndexes.ASM_EIEIO: case Assembly.OpIndexes.ASM_ICBI:
+                        case Assembly.OpIndexes.ASM_LFDX: case Assembly.OpIndexes.ASM_LFSX:
+                        case Assembly.OpIndexes.ASM_MCRXR: case Assembly.OpIndexes.ASM_MTCRF: case Assembly.OpIndexes.ASM_MTMSR:
+                        case Assembly.OpIndexes.ASM_MTSPR: case Assembly.OpIndexes.ASM_MTSR: case Assembly.OpIndexes.ASM_MTSRIN:
+                        case Assembly.OpIndexes.ASM_STBX: case Assembly.OpIndexes.ASM_STFDX: case Assembly.OpIndexes.ASM_STFIWX:
+                        case Assembly.OpIndexes.ASM_STFSX: case Assembly.OpIndexes.ASM_STHBRX: case Assembly.OpIndexes.ASM_STHX:
+                        case Assembly.OpIndexes.ASM_STSWI: case Assembly.OpIndexes.ASM_STSWX: case Assembly.OpIndexes.ASM_STWBRX:
+                        case Assembly.OpIndexes.ASM_STWCX_: case Assembly.OpIndexes.ASM_STWX:
+                        case Assembly.OpIndexes.ASM_SYNC: case Assembly.OpIndexes.ASM_TLBIE: case Assembly.OpIndexes.ASM_TLBSYNC:
+                        case Assembly.OpIndexes.ASM_TW:
+                            return 0;
+                        default: // String loads can wrap through every GPR.
+                            return uint.MaxValue;
+                    }
                 default:
                     return uint.MaxValue;
             }

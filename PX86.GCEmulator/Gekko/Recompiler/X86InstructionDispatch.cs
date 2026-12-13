@@ -88,20 +88,10 @@ namespace PX86.GCEmulator.Gekko
                         value = System.Numerics.BitOperations.RotateLeft(constantValues[op.Rd], op.SH) & RotateMask(op.MB, op.ME);
                         break;
                     default:
-                        // Ordinary D-form memory changes only its decoded
-                        // destination and, for update forms, its base register.
-                        // Other integer operations conservatively discard facts.
-                        if (primaryOpcode is >= 32 and <= 45)
-                        {
-                            if (primaryOpcode is 32 or 33 or 34 or 35 or 40 or 41 or 42 or 43)
-                                constantGprs &= ~(1u << op.Rd);
-                            if ((primaryOpcode & 1) != 0) constantGprs &= ~(1u << op.Ra);
-                        }
-                        else if (primaryOpcode is >= 48 and <= 55)
-                        {
-                            if ((primaryOpcode & 1) != 0) constantGprs &= ~(1u << op.Ra);
-                        }
-                        else if (primaryOpcode is not (10 or 11 or 16 or 18 or 59 or 63)) constantGprs = 0;
+                        // Keep known addresses through operations on other
+                        // registers. The same decoded write mask governs the
+                        // cached GPR and memory-group lifetime.
+                        constantGprs &= ~JITx86_Gekko.GprWrites(in op);
                         break;
                 }
                 if (destination >= 0)

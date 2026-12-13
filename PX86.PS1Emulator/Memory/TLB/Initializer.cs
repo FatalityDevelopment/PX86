@@ -40,16 +40,6 @@ namespace PX86.PS1Emulator.Memory
         }
         private void Initialize_CPU_Table()
         {
-            unsafe
-            {
-                GCHandle handle = GCHandle.Alloc(RAM.ICACHE_DATA, GCHandleType.Pinned);
-                pins.Add(handle);
-                IsolatedCacheEntry.vBase = 0;
-                IsolatedCacheEntry.size = (uint)RAM.ICACHE_DATA.Length * 4;
-                IsolatedCacheEntry.ramType = RAM_TYPE_UNCACHED;
-                IsolatedCacheEntry.mem32 = (uint*)handle.AddrOfPinnedObject();
-            }
-
             for (uint mirror = 0; mirror < 0x00800000; mirror += RAM.SIZE_RAM)
             {
                 MapRegion(mirror, RAM.SIZE_RAM, RAM.MainRAM, RAM_TYPE_CACHED);

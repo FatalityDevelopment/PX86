@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 using System.Buffers;
 using System.Threading;
@@ -103,7 +103,12 @@ namespace PX86
 
         private void ToggleSettingsOverlay()
         {
-            if (settingsOpen) { HideSettingsOverlay(); return; }
+            if (livePending) return;
+            if (settingsOpen) {
+                bool same = liveOverlay == 0;
+                HideSettingsOverlay();
+                if (same) return;
+            }
             if (settingsWindow == IntPtr.Zero || settingsUI == null) return;
             if (statePanelOpen) CloseStatePopup();
             HideVolumePopup();
@@ -122,7 +127,8 @@ namespace PX86
         private void HideSettingsOverlay(bool applied = false)
         {
             if (!settingsOpen) return;
-            if (!applied) settingsUI?.CancelInGameSettings();
+            if (liveOverlay == 0 && !applied) settingsUI?.CancelInGameSettings();
+            liveOverlay = 0;
             settingsOpen = false;
             settingsHovered = -1;
             settingsPressed = -1;
@@ -135,6 +141,8 @@ namespace PX86
         private void SyncSettingsOverlay()
         {
             if (!visible && settingsOpen) HideSettingsOverlay();
+            if (livePending || (settingsOpen && liveOverlay == 2)) SyncLiveOverlay();
+            if (!visible) { livePending = liveAnalogPending = false; liveResult = null; }
             if (settingsOpen) DockSettingsOverlay();
         }
 
@@ -223,7 +231,7 @@ namespace PX86
                     UIRasterCache.BeginArtworkFrame();
                     try
                     {
-                        UIVulkanCanvas commands = settingsUI.BuildInGameSettingsFrame(width, height, settingsTab, settingsHovered, settingsPressed);
+                        UIVulkanCanvas commands = liveOverlay == 0 ? settingsUI.BuildInGameSettingsFrame(width, height, settingsTab, settingsHovered, settingsPressed) : BuildLiveOverlay(width, height);
                         DrawSettingsCommands(graphics, commands);
                     }
                     finally
@@ -309,6 +317,8 @@ namespace PX86
 
         private IntPtr SettingsWindowProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam)
         {
+            if (settingsOpen && liveOverlay != 0 && LiveOverlayInput(message, wParam, lParam))
+                return IntPtr.Zero;
             switch (message)
             {
                 case WM_CLOSE_SETTINGS:

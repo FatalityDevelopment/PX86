@@ -9,5 +9,6 @@
   <Project Path="PX86.PS1Emulator/PX86.PS1Emulator.csproj" Id="dcac948a-0821-4b3d-a870-1362a0134ccb" />
   <Project Path="PX86.PS2Emulator/PX86.PS2Emulator.csproj" />
   <Project Path="PX86.SNESEmulator/PX86.SNESEmulator.csproj" Id="8afd2078-7754-4297-905a-48c29e540e4b" />
+  <Project Path="PX86.XBOXEmulator/PX86.XBOXEmulator.csproj" Id="b309f087-f272-4cd4-8472-71d0d40d587c" />
   <Project Path="PX86/PX86.csproj" />
 </Solution>

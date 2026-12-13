@@ -12,7 +12,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         const string usage = """
-            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|snes|ps2|n64>]
+            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps2|n64|gc|xbox>]
                  [-game <path>] [-state <path>] [-pine-port <1-65535>]
 
             -noui       Keep all PX86 windows hidden; skip the launcher UI.
@@ -88,10 +88,12 @@ internal static class Program
                     "gbc" or "gameboycolor" => Consoles.GameBoyColor,
                     "gba" or "gameboyadvance" => Consoles.GBA,
                     "nes" or "nintendo" => Consoles.NES,
+                    "nds" or "nintendods" or "nintendo ds" => Consoles.NDS,
                     "snes" or "supernintendo" => Consoles.SNES,
                     "ps2" or "playstation2" => Consoles.PS2,
                     "n64" or "nintendo64" => Consoles.N64,
                     "gc" or "gamecube" => Consoles.GameCube,
+                    "xbox" => Consoles.Xbox,
                     _ => throw new ArgumentException("Unsupported console: " + consoleName)
                 };
             }
@@ -227,8 +229,35 @@ internal static class Program
                     }
                 }
 
+                // Live swaps can occur while Start() owns this thread. Reconcile the
+                // mounted-media record before handling the next host command.
+                if (console.MountedDiscPath is string mounted &&
+                    (!mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? previous) || previous != mounted))
+                {
+                    if (mounted.Length == 0) mountedDiscs.Remove(GameConsole.ActiveType);
+                    else mountedDiscs[GameConsole.ActiveType] = mounted;
+                    ui?.SetInsertedDisc(GameConsole.ActiveType, mounted);
+                }
                 switch (command)
                 {
+                    case "eject_swap_disc":
+                    case "hot_swap_disc":
+                        succeeded = console.SwapDisc(file, command == "eject_swap_disc");
+                        if (succeeded)
+                        {
+                            mountedDiscs[GameConsole.ActiveType] = file;
+                            ui?.SetInsertedDisc(GameConsole.ActiveType, file);
+                        }
+                        console.SidePanel.CompleteLiveOperation(succeeded, succeeded ? "" : console.ReadError());
+                        break;
+                    case "controller_analog_mode":
+                        succeeded = (file is "0" or "1") && console.SetControllerAnalogMode(file == "1");
+                        console.SidePanel.CompleteLiveOperation(succeeded, succeeded ? "" : console.ReadError());
+                        break;
+                    case "controller_pad_state":
+                        succeeded = file.Length == 2 && console.SetControllerPadState(file[0] == '1', file[1] - '0');
+                        console.SidePanel.CompleteLiveOperation(succeeded, succeeded ? "" : console.ReadError());
+                        break;
                     case "insert_game":
                         succeeded = MountDisc(console, ui, mountedDiscs, file);
                         if (succeeded) ui?.SetActiveGameFileName(file);
@@ -502,6 +531,12 @@ internal static class Program
     private static void EjectTemporaryDisc(IConsoleBackend console, UserInterface? ui,
         Dictionary<Consoles, string> mounts)
     {
+        if (console.MountedDiscPath is string mounted)
+        {
+            if (mounted.Length == 0) mounts.Remove(GameConsole.ActiveType);
+            else mounts[GameConsole.ActiveType] = mounted;
+            ui?.SetInsertedDisc(GameConsole.ActiveType, mounted);
+        }
         if (ui?.IsDiscManuallyInserted(GameConsole.ActiveType) == true) return;
         if (mounts.TryGetValue(GameConsole.ActiveType, out string? disc) && !string.IsNullOrEmpty(disc) &&
             EjectDisc(console, ui, mounts))
@@ -561,6 +596,8 @@ internal static class Program
             RegisterConsoleProject("PX86.GBCEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.GBA)
             RegisterConsoleProject("PX86.GBAEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.NDS)
+            RegisterConsoleProject("PX86.NDSEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.NES)
             RegisterConsoleProject("PX86.NESEmulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.SNES)
@@ -573,6 +610,8 @@ internal static class Program
             RegisterConsoleProject("PX86.PS1Emulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.PS2)
             RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.Xbox)
+            RegisterConsoleProject("PX86.XBOXEmulator.dll", graphics, ui);
     }
 
     private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface? ui)

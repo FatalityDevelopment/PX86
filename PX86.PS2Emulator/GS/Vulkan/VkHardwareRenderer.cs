@@ -2619,8 +2619,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             api.vkUpdateDescriptorSets(vramWrite);
 
             // GS local->host stream: binding 0 = VRAM, binding 1 = host-visible stream buffer.
+            // The CPU reads it: cached memory where the device has it (uncached reads made
+            // each local->host transfer's per-pixel unpack crawl).
             downloadBuffer = device.CreateBuffer(DownloadCapacityBytes, VkBufferUsageFlags.StorageBuffer,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, VkMemoryPropertyFlags.HostCached,
                 out downloadMemory, out downloadMapped);
             vramWrite.dstSet = downloadDescriptorSet;
             vramWrite.dstBinding = 0;
@@ -8723,7 +8725,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             ResolveTargetsOverlapping(0, (uint)VramSizeBytes);
             var api = device.Api;
             VkBuffer readback = device.CreateBuffer(VramSizeBytes + ClutSizeBytes, VkBufferUsageFlags.TransferDst,
-                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
+                VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, VkMemoryPropertyFlags.HostCached,
                 out VkDeviceMemory memory, out void* mapped);
             try
             {
@@ -9171,6 +9173,63 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private uint hazardOverlapSerial;
         private ulong hazardOverlapKey;
 
+        // ---- Sprite write grid for the indexed-shuffle hazard test ----
+        // 8x2 cells over the first 2048x2048 bound-target pixels; a cell holding the
+        // current epoch is covered by a sprite of the batch. Spans are in bound-target
+        // 12.4; a sprite covers [(min + 15) >> 4, (max + 15) >> 4) on each axis.
+        private const int HazardGridPixels = 2048;
+        private const int HazardCellsPerRow = HazardGridPixels / 8;
+        private const int HazardMaxMarkedCells = 4096;
+        private readonly ushort[] hazardCells = new ushort[HazardCellsPerRow * (HazardGridPixels / 2)];
+        private readonly int[] hazardBigSpans = new int[MaxBatchPrimitives];
+        private ushort hazardCellEpoch;
+        private uint hazardCellSerial = uint.MaxValue;
+        private int hazardCellsBuilt, hazardBigCount;
+
+        private bool HazardSpanTouches(int i, long tx0, long ty0)
+        {
+            ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[i];
+            int sx0 = (Math.Min(span.RawX0, span.RawX1) + 15) >> 4;
+            int sx1 = (Math.Max(span.RawX0, span.RawX1) + 15) >> 4;
+            int sy0 = (Math.Min(span.RawY0, span.RawY1) + 15) >> 4;
+            int sy1 = (Math.Max(span.RawY0, span.RawY1) + 15) >> 4;
+            return tx0 < sx1 && tx0 + 8 > sx0 && ty0 < sy1 && ty0 + 2 > sy0;
+        }
+
+        private void BuildHazardCells()
+        {
+            if (hazardCellSerial != batchSerial)
+            {
+                hazardCellSerial = batchSerial;
+                hazardCellsBuilt = 0;
+                hazardBigCount = 0;
+                if (++hazardCellEpoch == 0)
+                {
+                    Array.Clear(hazardCells);
+                    hazardCellEpoch = 1;
+                }
+            }
+            ushort epoch = hazardCellEpoch;
+            for (; hazardCellsBuilt < batchPrimitiveCount; hazardCellsBuilt++)
+            {
+                ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[hazardCellsBuilt];
+                int sx0 = Math.Max(0, (Math.Min(span.RawX0, span.RawX1) + 15) >> 4);
+                int sx1 = Math.Min(HazardGridPixels, (Math.Max(span.RawX0, span.RawX1) + 15) >> 4);
+                int sy0 = Math.Max(0, (Math.Min(span.RawY0, span.RawY1) + 15) >> 4);
+                int sy1 = Math.Min(HazardGridPixels, (Math.Max(span.RawY0, span.RawY1) + 15) >> 4);
+                if (sx1 <= sx0 || sy1 <= sy0)
+                    continue;
+                int cx0 = sx0 >> 3, cx1 = (sx1 - 1) >> 3, cy0 = sy0 >> 1, cy1 = (sy1 - 1) >> 1;
+                if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > HazardMaxMarkedCells)
+                {
+                    hazardBigSpans[hazardBigCount++] = hazardCellsBuilt;
+                    continue;
+                }
+                for (int cy = cy0; cy <= cy1; cy++)
+                    hazardCells.AsSpan(cy * HazardCellsPerRow + cx0, cx1 - cx0 + 1).Fill(epoch);
+            }
+        }
+
         private void FlushTextureReadAfterWriteHazardIfNeeded(int spriteU0 = int.MinValue, int spriteU1 = 0,
             int spriteV0 = 0, int spriteV1 = 0)
         {
@@ -9261,12 +9320,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     bool exactSpans = cachedTrackPrimitiveSpans && currentCfg.PrimClass == 3u &&
                         batchPrimitiveCount < batchPrimitiveSpans.Length && batchPrimitiveCount <= 512;
                     // The frame columns (bound-target pixels, 8x2) the sampled texels live in
-                    // that fall inside the batch's box; then one pass over the batch's sprites,
-                    // each rejected against the columns' union box before any column test.
+                    // that fall inside the batch's box.
                     long* colX = stackalloc long[64];
                     long* colY = stackalloc long[64];
                     int columns = 0;
-                    long ux0 = long.MaxValue, uy0 = long.MaxValue, ux1 = long.MinValue, uy1 = long.MinValue;
                     for (int cv = firstCv; cv <= lastCv; cv++)
                     {
                         for (int cu = firstCu; cu <= lastCu; cu++)
@@ -9293,35 +9350,41 @@ namespace PX86.PS2Emulator.GS.Vulkan
                                 colX[columns] = tx0;
                                 colY[columns] = ty0;
                                 columns++;
-                                if (tx0 < ux0) ux0 = tx0;
-                                if (ty0 < uy0) uy0 = ty0;
-                                if (tx0 + 8 > ux1) ux1 = tx0 + 8;
-                                if (ty0 + 2 > uy1) uy1 = ty0 + 2;
                             }
                         }
                     }
                     if (columns == 0)
                         return;
-                    // Spans are in bound-target 12.4; a sprite covers [(min + 15) >> 4,
-                    // (max + 15) >> 4) on each axis.
-                    for (int i = 0; i < batchPrimitiveCount; i++)
+                    // The columns are whole 8x2 cells of the bound target. The batch's
+                    // sprites mark the cells they cover in a grid built as the batch grows,
+                    // so each new sprite tests its columns against the grid instead of
+                    // every earlier sprite (a 512-sprite shuffle batch was quadratic).
+                    BuildHazardCells();
+                    for (int c = 0; c < columns; c++)
                     {
-                        ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[i];
-                        int sx0 = (Math.Min(span.RawX0, span.RawX1) + 15) >> 4;
-                        int sx1 = (Math.Max(span.RawX0, span.RawX1) + 15) >> 4;
-                        int sy0 = (Math.Min(span.RawY0, span.RawY1) + 15) >> 4;
-                        int sy1 = (Math.Max(span.RawY0, span.RawY1) + 15) >> 4;
-                        if (ux0 >= sx1 || ux1 <= sx0 || uy0 >= sy1 || uy1 <= sy0)
-                            continue;
-                        for (int c = 0; c < columns; c++)
+                        long tx0 = colX[c], ty0 = colY[c];
+                        if ((tx0 & 7) == 0 && (ty0 & 1) == 0 && (ulong)tx0 < HazardGridPixels && (ulong)ty0 < HazardGridPixels)
                         {
-                            long tx0 = colX[c], ty0 = colY[c];
-                            if (tx0 < sx1 && tx0 + 8 > sx0 && ty0 < sy1 && ty0 + 2 > sy0)
+                            if (hazardCells[(int)(ty0 >> 1) * HazardCellsPerRow + (int)(tx0 >> 3)] == hazardCellEpoch)
                             {
                                 Flush();
                                 return;
                             }
+                            // Sprites too large to mark are tested one by one.
+                            for (int b = 0; b < hazardBigCount; b++)
+                                if (HazardSpanTouches(hazardBigSpans[b], tx0, ty0))
+                                {
+                                    Flush();
+                                    return;
+                                }
+                            continue;
                         }
+                        for (int i = 0; i < batchPrimitiveCount; i++)
+                            if (HazardSpanTouches(i, tx0, ty0))
+                            {
+                                Flush();
+                                return;
+                            }
                     }
                     return;
                 }
@@ -11099,9 +11162,30 @@ namespace PX86.PS2Emulator.GS.Vulkan
             VkColorTarget best = null;
             int bestScore = int.MaxValue;
             uint bestArea = uint.MaxValue;
+            int bestOrder = int.MaxValue;
+            int order = -1;
+            overlayPendingScratch.Clear();
 
-            foreach (VkColorTarget t in surfaces.ColorTargets)
+            // A view can only qualify by holding the texture's first page: the page index
+            // lists those views, in the order the whole set enumerates them (it is built by
+            // enumerating it). Every color target was walked for every indexed draw.
+            uint firstTexPage = basePage + firstPageY * texPagesPerRow + firstPageX;
+            overlayCandidateScratch.Clear();
+            if (firstTexPage < 512u)
             {
+                EnsureSurfacePageIndex();
+                overlayCandidateScratch.AddRange(colorTargetPageUsers[firstTexPage]);
+            }
+            else
+            {
+                foreach (VkColorTarget t in surfaces.ColorTargets)
+                    overlayCandidateScratch.Add(t);
+            }
+
+            for (int ci = 0; ci < overlayCandidateScratch.Count; ci++)
+            {
+                VkColorTarget t = overlayCandidateScratch[ci];
+                order++;
                 // Byte reinterpretation requires the physical CT32 storage layout.
                 // A target currently being drawn or with unresolved aliases cannot
                 // supply a stable image view for this read.
@@ -11150,11 +11234,95 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     if (!IndexedPagesMayHoldGpu(t, basePage, texPagesPerRow, firstPageX, lastPageX,
                             firstPageY, lastPageY, spill, targetFirstPage, targetPitchPages))
                         continue;
-                    UpdateTargetIfDirty(t);
-                    if (t.AliasPending || t.Dirty.Count != 0 || !t.Initialized)
-                        continue;
+                    // Imported below only if it can still win: an import into a view that
+                    // loses to a current one is a render pass bought for nothing. A pass
+                    // drawing one page at a time through views whose bases step by a page
+                    // imported every page into every overlapping view.
+                    overlayPendingScratch.Add((t, order));
+                    continue;
                 }
 
+                if (OverlayCandidateUsable(t, texBase, tbw, psm, x0, y0, x1, y1, basePage, texPagesPerRow,
+                        firstPageX, lastPageX, firstPageY, lastPageY, spill, targetFirstPage, targetPitchPages, targetPages))
+                    ConsiderOverlayCandidate(t, order, texBase, texPagesPerRow, targetPitchPages,
+                        ref best, ref bestScore, ref bestArea, ref bestOrder);
+            }
+
+            // The pending views in the order the ranking prefers them: each is imported
+            // and checked only while it could still beat the best current view.
+            for (int i = 0; i < overlayPendingScratch.Count; i++)
+            {
+                int pick = -1;
+                int pickScore = 0; uint pickArea = 0; int pickOrder = 0;
+                for (int j = 0; j < overlayPendingScratch.Count; j++)
+                {
+                    (VkColorTarget c, int cOrder) = overlayPendingScratch[j];
+                    if (c == null)
+                        continue;
+                    // An import does not draw: DrawnSinceResolve keeps its value.
+                    int cScore = OverlayScore(c, texBase, texPagesPerRow, Math.Max(64u, c.Fbw) / 64u);
+                    uint cArea = (uint)c.Width * (uint)c.Height;
+                    if (pick < 0 || OverlayRanksBefore(cScore, cArea, cOrder, pickScore, pickArea, pickOrder))
+                    {
+                        pick = j; pickScore = cScore; pickArea = cArea; pickOrder = cOrder;
+                    }
+                }
+                if (pick < 0 ||
+                    (best != null && !OverlayRanksBefore(pickScore, pickArea, pickOrder, bestScore, bestArea, bestOrder)))
+                    break;
+                VkColorTarget t = overlayPendingScratch[pick].Target;
+                overlayPendingScratch[pick] = (null, 0);
+                UpdateTargetIfDirty(t);
+                if (t.AliasPending || t.Dirty.Count != 0 || !t.Initialized)
+                    continue;
+                uint pitchPages = Math.Max(64u, t.Fbw) / 64u;
+                uint rows = (uint)Math.Max(0, t.Height / 32);
+                if (OverlayCandidateUsable(t, texBase, tbw, psm, x0, y0, x1, y1, basePage, texPagesPerRow,
+                        firstPageX, lastPageX, firstPageY, lastPageY, spill, t.BaseBytes >> 13, pitchPages, pitchPages * rows))
+                    ConsiderOverlayCandidate(t, pickOrder, texBase, texPagesPerRow, pitchPages,
+                        ref best, ref bestScore, ref bestArea, ref bestOrder);
+            }
+            overlayPendingScratch.Clear();
+            return best;
+        }
+
+        private readonly List<(VkColorTarget Target, int Order)> overlayPendingScratch = new();
+        private readonly List<VkColorTarget> overlayCandidateScratch = new(64);
+
+        private static int OverlayScore(VkColorTarget t, uint texBase, uint texPagesPerRow, uint targetPitchPages) =>
+            (t.BaseBytes == texBase ? 0 : 8) +
+            (targetPitchPages == texPagesPerRow ? 0 : 4) +
+            (t.DrawnSinceResolve ? 0 : 1);
+
+        // The overlay ranking: a lower score, then a smaller image, then the view
+        // enumerated first.
+        private static bool OverlayRanksBefore(int score, uint area, int order, int otherScore, uint otherArea, int otherOrder) =>
+            score < otherScore || (score == otherScore && (area < otherArea || (area == otherArea && order < otherOrder)));
+
+        // Multiple GS views can cover the same physical pages. Prefer the exact starting
+        // page and matching page-row stride, not whichever older view happened to be
+        // enumerated first. Native-VRAM imports do not make an otherwise stale view newer
+        // than an active GPU draw.
+        private static void ConsiderOverlayCandidate(VkColorTarget t, int order, uint texBase, uint texPagesPerRow,
+            uint targetPitchPages, ref VkColorTarget best, ref int bestScore, ref uint bestArea, ref int bestOrder)
+        {
+            int score = OverlayScore(t, texBase, texPagesPerRow, targetPitchPages);
+            uint area = (uint)t.Width * (uint)t.Height;
+            if (best == null || OverlayRanksBefore(score, area, order, bestScore, bestArea, bestOrder))
+            {
+                best = t;
+                bestScore = score;
+                bestArea = area;
+                bestOrder = order;
+            }
+        }
+
+        private bool OverlayCandidateUsable(VkColorTarget t, uint texBase, uint tbw, uint psm,
+            int x0, int y0, int x1, int y1, uint basePage, uint texPagesPerRow,
+            uint firstPageX, uint lastPageX, uint firstPageY, uint lastPageY, uint spill,
+            uint targetFirstPage, uint targetPitchPages, uint targetPages)
+        {
+            {
                 bool valid = true;
                 for (uint py = firstPageY; py <= lastPageY && valid; py++)
                 {
@@ -11191,25 +11359,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // scratch framebuffer's pages) are the decoded texture: reading them
                 // through the overlay only changes how they are filtered, and texture
                 // pools rotating through such pages then flicker between the two paths.
-                if (!valid || !IndexedRectHasGpuBlocks(t, texBase, tbw, psm, x0, y0, x1, y1))
-                    continue;
-
-                // Multiple GS views can cover the same physical pages. Prefer the
-                // exact starting page and matching page-row stride, not whichever
-                // older view happened to be enumerated first. Native-VRAM imports
-                // do not make an otherwise stale view newer than an active GPU draw.
-                int score = (t.BaseBytes == texBase ? 0 : 8) +
-                    (targetPitchPages == texPagesPerRow ? 0 : 4) +
-                    (t.DrawnSinceResolve ? 0 : 1);
-                uint area = (uint)t.Width * (uint)t.Height;
-                if (score < bestScore || (score == bestScore && area < bestArea))
-                {
-                    best = t;
-                    bestScore = score;
-                    bestArea = area;
-                }
+                return valid && IndexedRectHasGpuBlocks(t, texBase, tbw, psm, x0, y0, x1, y1);
             }
-            return best;
         }
 
 
@@ -13257,7 +13408,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (yb == yt)
             {
                 // Flat: no edge crosses a row centre.
-                for (int py = top; py < bottom; py++)
+                for (int flatRow = top; flatRow < bottom; flatRow++)
                 {
                     Unsafe.Add(ref spanStartRef, rows) = 0;
                     Unsafe.Add(ref spanEndRef, rows) = 0;
@@ -13282,7 +13433,56 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // significant bits (py below 2^12, sampleOffset a float-derived constant whose last
             // bit is 2^-21), so every sum is exact and equals the direct product's value.
             double yc = ((long)top << 4) + sampleOffset;
-            for (int py = top; py < bottom; py++, yc += 16.0)
+            int py = top;
+            if (Avx.IsSupported && bottom - top >= 4)
+            {
+                // Rows above the long edge's top: empty, as below.
+                for (; py < bottom && !(yt <= yc); py++, yc += 16.0)
+                {
+                    Unsafe.Add(ref spanStartRef, rows) = 0;
+                    Unsafe.Add(ref spanEndRef, rows) = 0;
+                    rows++;
+                }
+                // Four rows a step while all four lie inside [yt, yb]: lane k is row py + k,
+                // each lane the same operations, in the same order, as the two-lane row below
+                // (long edge, short edge, min/max, offset, scale, widen, ceil/floor, clamps),
+                // so every span is bit-identical to it.
+                Vector256<double> rowStep = Vector256.Create(0.0, 16.0, 32.0, 48.0);
+                Vector256<double> ym4 = Vector256.Create((double)ym);
+                Vector256<double> longX = Vector256.Create((double)xt), longY = Vector256.Create((double)yt);
+                Vector256<double> longK = Vector256.Create(longSlope);
+                Vector256<double> upX = Vector256.Create((double)xt), upY = Vector256.Create((double)yt);
+                Vector256<double> upK = Vector256.Create(upperSlope);
+                Vector256<double> lowX = Vector256.Create((double)xm), lowY = Vector256.Create((double)ym);
+                Vector256<double> lowK = Vector256.Create(lowerSlope);
+                Vector256<double> sample4 = Vector256.Create(sampleOffset);
+                Vector256<double> perPixel4 = Vector256.Create(1.0 / 16.0);
+                Vector256<double> widenLow = Vector256.Create(-1e-9), widenHigh = Vector256.Create(1e-9);
+                Vector128<int> one = Vector128.Create(1), widthV = Vector128.Create(width);
+                for (; py + 4 <= bottom && yc + 48.0 <= yb; py += 4, yc += 64.0)
+                {
+                    Vector256<double> y = Vector256.Create(yc) + rowStep;
+                    // upper = (yc <= ym && hasUpper) || !hasLower, per lane.
+                    Vector256<double> upper = !hasLower ? Vector256<double>.AllBitsSet
+                        : !hasUpper ? Vector256<double>.Zero
+                        : Avx.CompareLessThanOrEqual(y, ym4);
+                    Vector256<double> shortX = Avx.BlendVariable(lowX, upX, upper);
+                    Vector256<double> shortY = Avx.BlendVariable(lowY, upY, upper);
+                    Vector256<double> shortK = Avx.BlendVariable(lowK, upK, upper);
+                    Vector256<double> xl = longX + longK * (y - longY);
+                    Vector256<double> xs = shortX + shortK * (y - shortY);
+                    Vector256<double> lo = (Avx.Min(xl, xs) - sample4) * perPixel4 + widenLow;
+                    Vector256<double> hi = (Avx.Max(xl, xs) - sample4) * perPixel4 + widenHigh;
+                    Vector128<int> starts = Avx.ConvertToVector128Int32WithTruncation(Avx.Ceiling(lo));
+                    Vector128<int> ends = Avx.ConvertToVector128Int32WithTruncation(Avx.Floor(hi)) + one;
+                    starts = Sse41.Max(starts, Vector128<int>.Zero);
+                    ends = Sse41.Max(Sse41.Min(ends, widthV), starts);
+                    starts.StoreUnsafe(ref spanStartRef, (nuint)rows);
+                    ends.StoreUnsafe(ref spanEndRef, (nuint)rows);
+                    rows += 4;
+                }
+            }
+            for (; py < bottom; py++, yc += 16.0)
             {
                 int start = 0, end = 0;
                 if (yt <= yc && yc <= yb)
@@ -13743,21 +13943,22 @@ namespace PX86.PS2Emulator.GS.Vulkan
             BeginPackSpans(n);
             if (primClass == 2u)
                 PrecomputePackSpans(n, Math.Min(width, WaveCoverageSize), Math.Min(height, WaveCoverageSize));
-            int remaining = n, placed = 0, waves = 0;
+            // The primitives still to place are packRemaining[head, head + remaining).
+            int remaining = n, placed = 0, waves = 0, head = 0;
             while (remaining > 0)
             {
                 NextFeedbackWave();
                 int deferred = 0, waveStart = placed;
-                for (int k = 0; k < remaining; k++)
+                int end = head + remaining, k = head;
+                for (; k < end; k++)
                 {
-                    int s = packRemaining[k];
+                    // Past the lookahead the rest wait, in order, untested (nothing after
+                    // them joins this wave). They stay where they are: walking and copying
+                    // every one of them each wave made a batch of mutually overlapping
+                    // primitives quadratic in its size.
                     if (deferred > PackLookahead)
-                    {
-                        // Stop looking ahead: the rest wait, in order, unmarked (nothing
-                        // after them joins this wave).
-                        packDeferred[deferred++] = s;
-                        continue;
-                    }
+                        break;
+                    int s = packRemaining[k];
                     ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[s];
                     // The wave's coverage also holds every primitive deferred so far in this
                     // pass: a primitive joins only clear of both -- of the wave, and of each
@@ -13786,8 +13987,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     return 0;
                 }
                 packWaveEnds[waves++] = placed;
-                Array.Copy(packDeferred, packRemaining, deferred);
-                remaining = deferred;
+                // The deferred ones (in order) go just ahead of the untested rest; the slots
+                // they fill held this wave's tested primitives (k - head >= deferred).
+                head = k - deferred;
+                Array.Copy(packDeferred, 0, packRemaining, head, deferred);
+                remaining = end - head;
             }
             waveSpanCacheFirst = -1;
             // Nothing moved: the in-order waves are the same draws.
@@ -16751,9 +16955,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint pagesPerRow = Math.Max(64u, dest.Fbw) / 64u;
             uint pageIndex = (uint)(y / 32) * pagesPerRow + (uint)(x / 64);
             uint pageBase = (dest.BaseBytes + pageIndex * 8192u) & 0x3FFFFFu;
+            // A source with writes still to import elsewhere is current in this page when
+            // none of them reaches it (a strip view drawn one page at a time through
+            // overlapping views); its own page then holds what GS memory holds.
             if (ReferenceEquals(source, dest) || !source.Initialized ||
-                source.Psm != GSPsm.PSMCT32 || source.AliasPending ||
-                source.Dirty.Count != 0 || !source.HasValid ||
+                source.Psm != GSPsm.PSMCT32 || source.AliasWhole ||
+                (source.AliasPending && source.Dirty.Count == 0) || !source.HasValid ||
                 source.PhysWidth != VkSurfaceCache.Phys(source.Width) ||
                 source.PhysHeight != VkSurfaceCache.Phys(source.Height) ||
                 !TryTranslateSurfaceBase(source.BaseBytes, source.Fbw, source.Psm,
@@ -16765,7 +16972,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 sourceX < source.ValidX0 || sourceY < source.ValidY0 ||
                 sourceX + 64 > source.ValidX1 || sourceY + 32 > source.ValidY1 ||
                 source.MissingValidChannels(sourceX, sourceY,
-                    sourceX + 64, sourceY + 32, rect.GpuChannels) != 0)
+                    sourceX + 64, sourceY + 32, rect.GpuChannels) != 0 ||
+                DirtyRectsReach(source, sourceX, sourceY, sourceX + 64, sourceY + 32))
                 return false;
 
             // The part of the page the rect covers (all of it for an aligned rect).
@@ -16862,6 +17070,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 Channels = channels, Mode = (byte)(mode + 1)
             });
             return true;
+        }
+
+        private static bool DirtyRectsReach(VkColorTarget t, int x0, int y0, int x1, int y1)
+        {
+            List<DirtyRect> dirty = t.Dirty;
+            for (int i = 0; i < dirty.Count; i++)
+            {
+                DirtyRect d = dirty[i];
+                if (d.X0 < x1 && d.X1 > x0 && d.Y0 < y1 && d.Y1 > y0)
+                    return true;
+            }
+            return false;
         }
 
         private void ImportGpuPageCopies(VkColorTarget dest)

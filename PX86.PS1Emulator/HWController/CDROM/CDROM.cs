@@ -34,7 +34,31 @@ namespace PX86.PS1Emulator.HWController
         private bool commandPending, reading, motor, locationPending, sectorReady;
         private long commandCycles, sectorCycles, completionCycles, responseDelay;
         public string LastError = string.Empty;
+        private long lidOpenCycles;
+        private bool shellOpened, lidInterruptPending;
         public bool HasDisc => disc != null;
+        private bool MediaReady => HasDisc && lidOpenCycles == 0;
+
+        public bool SwapDisc(string path, bool eject)
+        {
+            if (path.Length == 0 || !SetDisc(path, false)) return false;
+            LastError = string.Empty;
+            if (!eject) return true;
+            // Opening the shell aborts active media work, not the CD controller's
+            // interrupt mask, mode, volume or register index.
+            commandPending = reading = playing = motor = locationPending = sectorReady = false;
+            commandCycles = sectorCycles = completionCycles = responseDelay = 0;
+            completion = 0;
+            completionFailed = false;
+            scanStep = 0;
+            parameterCount = dataRead = dataEnd = sectorStart = sectorEnd = 0;
+            lastSector = -1;
+            location = nextSector = 0;
+            ResetXA();
+            shellOpened = lidInterruptPending = true;
+            lidOpenCycles = HWController.Clock / 2;
+            return true;
+        }
         public bool DataReady => dataRead < dataEnd;
 
         internal string DebugState => $"CDROM CMD={command:X2} pending={commandPending} completion={completion:X2} " +
@@ -42,7 +66,7 @@ namespace PX86.PS1Emulator.HWController
             $"LBA={lastSector} next={nextSector} target={location} sectorReady={sectorReady} " +
             $"FIFO={dataRead}/{dataEnd} response={responseRead}/{responseCount}";
 
-        public bool SetDisc(string path)
+        public bool SetDisc(string path, bool reset = true)
         {
             if (path.Length == 0)
             {
@@ -50,7 +74,7 @@ namespace PX86.PS1Emulator.HWController
                 Reset();
                 return true;
             }
-            if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase)) return SetCue(path);
+            if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase)) return SetCue(path, reset);
             FileStream? file = null;
             try
             {
@@ -97,7 +121,7 @@ namespace PX86.PS1Emulator.HWController
                 discType = type;
                 sectorSize = size;
                 sectors = (int)(file.Length / size);
-                Reset();
+                if (reset) Reset();
                 return true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -110,6 +134,8 @@ namespace PX86.PS1Emulator.HWController
 
         public void Reset()
         {
+            lidOpenCycles = 0;
+            shellOpened = lidInterruptPending = false;
             parameterCount = responseRead = responseCount = dataRead = dataEnd = sectorStart = sectorEnd = 0;
             index = interruptEnable = interruptFlag = location = nextSector = 0;
             lastSector = -1;
@@ -132,7 +158,7 @@ namespace PX86.PS1Emulator.HWController
             Reset();
             interruptEnable = 0x1F;
             mode = 0x20;
-            motor = HasDisc;
+            motor = MediaReady;
             RAM.HW_REGS[0x70 >> 2] &= ~4u;
             RAM.HW_REGS[0x74 >> 2] |= 4u;
         }
@@ -281,6 +307,22 @@ namespace PX86.PS1Emulator.HWController
 
         public int Advance(long cycles)
         {
+            if (lidOpenCycles > 0)
+            {
+                lidOpenCycles = Math.Max(0, lidOpenCycles - cycles);
+                if (lidOpenCycles == 0) motor = disc != null;
+            }
+            if (lidInterruptPending && interruptFlag == 0)
+            {
+                lidInterruptPending = false;
+                responseRead = 0;
+                responseCount = 2;
+                response[0] = 0x11;
+                response[1] = 0x08;
+                interruptFlag = 5;
+                if ((interruptFlag & interruptEnable) != 0) RAM.HW_REGS[0x70 >> 2] |= 4;
+                return 0;
+            }
             if (commandPending)
                 commandCycles -= cycles;
             if (reading)
@@ -295,7 +337,7 @@ namespace PX86.PS1Emulator.HWController
                 if (responseDelay > 0)
                     return 0;
             }
-            byte status = (byte)((motor ? 2 : 0) | (disc == null ? 0x10 : 0) | (playing ? 0x80 : reading ? 0x20 : 0));
+            byte status = (byte)((motor ? 2 : 0) | (!MediaReady || shellOpened ? 0x10 : 0) | (playing ? 0x80 : reading ? 0x20 : 0));
             int irq = 0;
             if (!(commandPending && commandCycles <= 0) && !(completion != 0 && completionCycles <= 0) && !(reading && sectorCycles <= 0))
                 return 0;
@@ -316,6 +358,7 @@ namespace PX86.PS1Emulator.HWController
                 else switch (command)
                 {
                     case 0x01:
+                        if (MediaReady) shellOpened = false;
                         break; // Getstat
                     case 0x02: // Setloc (BCD MSF)
                         if (parameterCount != 3 || (parameters[0] & 15) > 9 || (parameters[1] & 15) > 9 || (parameters[2] & 15) > 9 || parameters[1] >= 0x60 || parameters[2] >= 0x75)
@@ -331,7 +374,7 @@ namespace PX86.PS1Emulator.HWController
                     case 0x03: // Play CD-DA, optional BCD track number
                     {
                         int number = parameterCount == 0 ? 0 : FromBcd(parameters[0]);
-                        if (disc == null || parameterCount > 1 || (parameterCount == 1 && ((parameters[0] & 15) > 9 || number > (cue?.Tracks.Count ?? 1))))
+                        if (!MediaReady || parameterCount > 1 || (parameterCount == 1 && ((parameters[0] & 15) > 9 || number > (cue?.Tracks.Count ?? 1))))
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -371,7 +414,7 @@ namespace PX86.PS1Emulator.HWController
                         break;
                     case 0x06:
                     case 0x1B: // ReadN / ReadS, data track only
-                        if (disc == null || (locationPending && (location < 0 || location >= sectors)))
+                        if (!MediaReady || (locationPending && (location < 0 || location >= sectors)))
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -398,7 +441,7 @@ namespace PX86.PS1Emulator.HWController
                         response[0] = 0x22;
                         break;
                     case 0x07:
-                        motor = disc != null;
+                        motor = MediaReady;
                         completion = 0x07;
                         completionCycles = 1000; // Controller response turnaround; spin-up timing is not modeled.
                         break;
@@ -419,10 +462,10 @@ namespace PX86.PS1Emulator.HWController
                         dataRead = dataEnd = 0;
                         mode = 0x20;
                         ResetXA();
-                        motor = disc != null;
+                        motor = MediaReady;
                         locationPending = false;
                         sectorCycles = 0;
-                        response[0] = (byte)((motor ? 2 : 0) | (disc == null ? 0x10 : 0));
+                        response[0] = (byte)((motor ? 2 : 0) | (!MediaReady || shellOpened ? 0x10 : 0));
                         completion = 0x0A;
                         completionCycles = 1000; // Controller response turnaround.
                         break;
@@ -472,7 +515,7 @@ namespace PX86.PS1Emulator.HWController
 
                     case 0x11: // GetlocP: relative and absolute track position
                     {
-                        if (disc == null)
+                        if (!MediaReady)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -497,7 +540,7 @@ namespace PX86.PS1Emulator.HWController
                     }
 
                     case 0x13: // GetTN: single data track
-                        if (disc == null)
+                        if (!MediaReady)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -508,7 +551,7 @@ namespace PX86.PS1Emulator.HWController
                         response[responseCount++] = Bcd(cue?.Tracks.Count ?? 1);
                         break;
                     case 0x14: // GetTD: track 1 or leadout
-                        if (disc == null || parameterCount != 1 || (parameters[0] & 15) > 9 || FromBcd(parameters[0]) > (cue?.Tracks.Count ?? 1))
+                        if (!MediaReady || parameterCount != 1 || (parameters[0] & 15) > 9 || FromBcd(parameters[0]) > (cue?.Tracks.Count ?? 1))
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -521,7 +564,7 @@ namespace PX86.PS1Emulator.HWController
                         response[responseCount++] = (byte)((seconds / 10 << 4) | seconds % 10);
                         break;
                     case 0x12: // SetSession (BIN/CUE describes a single session)
-                        if (parameterCount != 1 || parameters[0] == 0 || disc == null || reading)
+                        if (parameterCount != 1 || parameters[0] == 0 || !MediaReady || reading)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -534,7 +577,7 @@ namespace PX86.PS1Emulator.HWController
                         break;
                     case 0x15:
                     case 0x16:
-                        if (disc == null || location < 0 || location >= sectors)
+                        if (!MediaReady || location < 0 || location >= sectors)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -600,14 +643,14 @@ namespace PX86.PS1Emulator.HWController
                         scanStep = 0;
                         mode = 0x20;
                         filterFile = filterChannel = completion = 0;
-                        motor = disc != null;
+                        motor = MediaReady;
                         muted = false;
                         completionFailed = false;
                         completionCycles = sectorCycles = 0;
                         ResetXA();
                         break;
                     case 0x1D: // GetQ (lead-in TOC)
-                        if (parameterCount != 2 || disc == null || !motor)
+                        if (parameterCount != 2 || !MediaReady || !motor)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -620,7 +663,7 @@ namespace PX86.PS1Emulator.HWController
                         completionCycles = 1000;
                         break;
                     case 0x1E: // ReadTOC
-                        if (parameterCount != 0 || disc == null)
+                        if (parameterCount != 0 || !MediaReady)
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -671,6 +714,12 @@ namespace PX86.PS1Emulator.HWController
                 {
                     ReadLeadInQ();
                 }
+                else if (completion == 0x1A && !MediaReady)
+                {
+                    irq = 5;
+                    response[0] = (byte)(status | 1);
+                    response[responseCount++] = 0x08;
+                }
                 else if (completion == 0x1A)
                 {
                     Array.Clear(response, 0, 8);
@@ -692,8 +741,8 @@ namespace PX86.PS1Emulator.HWController
 
                         default:
                             irq = 5;
-                            response[0] = disc == null ? (byte)8 : (byte)0x0A;
-                            response[1] = disc == null ? (byte)0x40 : (byte)0x80;
+                            response[0] = !MediaReady ? (byte)8 : (byte)0x0A;
+                            response[1] = !MediaReady ? (byte)0x40 : (byte)0x80;
                             break;
                     }
                 }

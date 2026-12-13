@@ -1,4 +1,4 @@
-﻿using PX86.Menus.ConsoleSettings;
+using PX86.Menus.ConsoleSettings;
 
 namespace PX86
 {
@@ -22,6 +22,7 @@ namespace PX86
         ];
         private ConsoleSettingsPage? overlayConsolePage;
         private readonly UIVulkanCanvas settingsOverlayCanvas = new(640, 448) { NeutralColors = true };
+        internal UIVulkanCanvas SettingsOverlayCanvas => settingsOverlayCanvas;
 
         // The controls below are the same instances used by the main-menu pages.
         // Their settings data lives independently of whichever window draws them.

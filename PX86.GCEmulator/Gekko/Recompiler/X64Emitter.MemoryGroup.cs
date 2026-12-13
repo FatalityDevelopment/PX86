@@ -273,7 +273,7 @@ namespace PX86.GCEmulator.Gekko
             {
                 if (width == 8)
                 {
-                    EmitPairedSingleBits(128 + op.Rd * 16);                  // XMM2 = ps1:ps0 bits
+                    EmitPairedSingleBits(128 + op.Rd * 16, pc);              // XMM2 = ps1:ps0 bits
                     Bytes(0x66, 0x41, 0x0f, 0xd6);                            // movq [r10(+rdx)+d],xmm2
                     if (slotMode)
                     {
@@ -603,9 +603,15 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x66, 0x0f, 0x6e, 0xc0);                                // movd xmm0,eax
             Bytes(0xf3, 0x0f, 0x5a, 0xc0);                                // cvtss2sd xmm0,xmm0
             int storeAt = length;
-            Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr);
             bool pse = JITx86_Gekko.PseAssumed;
-            if (pse) { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr + 8); }
+            // Publish replicated lanes together, so a following paired load
+            // can forward from one store rather than two partial writes.
+            if (pse)
+            {
+                Bytes(0x66, 0x0f, 0x14, 0xc0);                           // unpcklpd xmm0,xmm0
+                Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);               // movupd [FPR],xmm0
+            }
+            else { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr); }
             int resumeAt = length;
             void NanOrInfinity()
             {
@@ -665,9 +671,9 @@ namespace PX86.GCEmulator.Gekko
                 if (fpRunActive) EmitRunLaneCheck(laneFails);
                 Bytes(0x66, 0x0f, 0x6e, 0xc0);                           // movd xmm0,eax
                 Bytes(0xf3, 0x0f, 0x5a, 0xc0);                           // cvtss2sd xmm0,xmm0
-                Bytes(0xf2, 0x0f, 0x11, 0x81); Dword(fpr);               // movsd [FPR.ps0],xmm0
-                Bytes(0x49, 0xbb); Qword(unchecked((long)0x3FF0000000000000ul)); // mov r11,1.0
-                Bytes(0x4c, 0x89, 0x99); Dword(fpr + 8);                 // mov [FPR.ps1],r11
+                // Keep the complete FPR in one store for paired consumers.
+                Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
+                Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);               // movupd [FPR],xmm0
             }
             if (laneFails.Count == 0) return;
             int resumeAt = length;

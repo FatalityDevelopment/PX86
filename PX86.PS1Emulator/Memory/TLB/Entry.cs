@@ -33,9 +33,7 @@ namespace PX86.PS1Emulator.Memory
             public GCHandle handle;   // keeps the array pinned
         }
 
-        public bool IsolatedCacheMode;
         public HWController.HWController hw = null!;
-        public MapEntry IsolatedCacheEntry;
         public MapEntry[] table;
         public MapEntry2[] tableHandles;
     }

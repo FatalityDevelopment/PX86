@@ -68,8 +68,59 @@ namespace PX86.PS1Emulator.HWController
         }
 
         private readonly Pad[] pads = [new() { connected = true }, new()];
+        private volatile int controller1Port = 1;
+        public (bool Inserted, int Port) ControllerPadState => (pads[0].connected, controller1Port);
+
+        public bool SetControllerPadState(bool inserted, int port)
+        {
+            if (port is not (1 or 2)) return false;
+            if (controller1Port == port && pads[0].connected == inserted) return true;
+            lock (inputSync)
+            {
+                // Interrupt only a controller transaction, never a memory-card transfer.
+                int selectedPort = (int)((RAM.HW_REGS[0x48 >> 2] >> 29) & 1) + 1;
+                if (!cardSelected && position > 0 && (selectedPort == controller1Port || selectedPort == port))
+                {
+                    position = -1;
+                    ackCycles = 0;
+                    ackPending = false;
+                    RAM.HW_REGS[0x44 >> 2] &= ~0x80u;
+                }
+                Pad pad = pads[0];
+                pad.buttons = pad.digitalButtons = 0xFFFF;
+                pad.sticks = 0x80808080;
+                pad.heldControls = 0;
+                pad.digitalToggleHeld = false;
+                pad.padCommand = 0;
+                pad.responseLength = 0;
+                pad.analogMode = pad.configMode = pad.analogLocked = false;
+                pad.padWatchdog = 0;
+                pad.seenAnalogSequence = Volatile.Read(ref pad.analogSequence);
+                Array.Fill(pad.motorMap, (byte)0xFF);
+                ClearInput();
+                controller1Port = port;
+                pad.connected = inserted;
+            }
+            return true;
+        }
+
         public bool AnalogMode => pads[0].analogMode;
-        public void ToggleAnalog() => Interlocked.Increment(ref pads[0].analogSequence);
+        // Called only by the console owner (running or paused). The keybind
+        // still publishes its existing edge-triggered analog sequence.
+        public bool SetAnalogMode(bool enabled)
+        {
+            Pad pad = pads[0];
+            if (!pad.connected || (pad.analogLocked && pad.analogMode != enabled)) return false;
+            // An explicit checkbox selection supersedes previously queued key edges.
+            pad.seenAnalogSequence = Volatile.Read(ref pad.analogSequence);
+            if (pad.analogMode != enabled)
+            {
+                pad.analogMode = enabled;
+                pad.configMode = false;
+                Array.Fill(pad.motorMap, (byte)0xFF);
+            }
+            return true;
+        }
         private readonly object inputSync = new();
         private readonly bool[] pressed = new bool[256];
 
@@ -87,6 +138,11 @@ namespace PX86.PS1Emulator.HWController
             "Backspace", "Enter", "Up", "Right", "Down", "Left",
             "Q", "O", "E", "U", "I", "L", "K", "J", "F", "H",
             "W", "S", "A", "D", "Num5", "Num2", "Num1", "Num3", "Shift", "Shift", "VKDC"
+        ];
+        private static readonly string[] DigitalDefaults =
+        [
+            "Backspace", "Enter", "W", "D", "S", "A",
+            "Q", "O", "E", "U", "I", "L", "K", "J"
         ];
         private static readonly ushort[] Buttons =
         [
@@ -107,6 +163,9 @@ namespace PX86.PS1Emulator.HWController
             cardSelected = false;
             foreach (MemoryCard card in cards)
                 card.Reset();
+            controller1Port = 1;
+            pads[0].connected = true;
+            pads[1].connected = false;
             foreach (Pad pad in pads)
             {
                 pad.padCommand = 0;
@@ -133,7 +192,9 @@ namespace PX86.PS1Emulator.HWController
                 {
                     Pad pad = pads[port];
                     string prefix = port == 0 ? string.Empty : "p2_";
-                    pad.connected = port == 0 || (stored.TryGetValue("controller2_enabled", out string? enabled) && enabled == "1");
+                    // Controller 1 insertion is session state; retain any separately configured pad 2.
+                    if (port == 1)
+                        pad.connected = stored.TryGetValue("controller2_enabled", out string? enabled) && enabled == "1";
                     pad.buttons = pad.digitalButtons = 0xFFFF;
                     pad.sticks = 0x80808080;
                     pad.heldControls = 0;
@@ -144,7 +205,7 @@ namespace PX86.PS1Emulator.HWController
                         string text = stored.TryGetValue(prefix + Names[i], out string? value) ? value : port == 0 ? Defaults[i] : string.Empty;
                         pad.bindings[i] = ParseBinding(text);
                         if (i < pad.digitalBindings.Length)
-                            pad.digitalBindings[i] = ParseBinding(stored.TryGetValue(prefix + "key_off_" + Names[i][4..], out string? off) ? off : port == 0 ? Defaults[i] : string.Empty);
+                            pad.digitalBindings[i] = ParseBinding(stored.TryGetValue(prefix + "key_off_" + Names[i][4..], out string? off) ? off : port == 0 ? DigitalDefaults[i] : string.Empty);
                     }
 
                     pad.digitalToggle = ParseBinding(stored.TryGetValue(prefix + "key_off_analog", out string? offToggle) ? offToggle : port == 0 ? Defaults[26] : string.Empty);
@@ -472,15 +533,17 @@ namespace PX86.PS1Emulator.HWController
                 bool acknowledge = false;
 
                 // SIO0 selects the controller or memory card on the chosen physical port.
+                int physicalPort = (int)((control >> 13) & 1) + 1;
+                int padIndex = pads[0].connected && physicalPort == controller1Port ? 0 : physicalPort == 2 ? 1 : -1;
                 if (port == 0 && (control & 2) != 0 && (cardSelected || (position == 0 && transmit[0] == 0x81)))
                 {
                     cardSelected = true;
                     position = -1;
                     response = cards[(control >> 13) & 1].Transfer(transmit[0], out acknowledge);
                 }
-                else if (port == 0 && (control & 2) != 0 && pads[(control >> 13) & 1].connected)
+                else if (port == 0 && (control & 2) != 0 && padIndex >= 0 && pads[padIndex].connected)
                 {
-                    Pad pad = pads[(control >> 13) & 1];
+                    Pad pad = pads[padIndex];
                     byte input = transmit[0];
                     switch (position)
                     {

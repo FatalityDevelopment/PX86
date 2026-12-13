@@ -108,7 +108,7 @@ namespace PX86.GameDatabase
             };
         }
 
-        private static GameInfo? ResolveXboxISO(string path)
+        public static GameInfo? ResolveXboxISO(string path)
         {
             // Original Xbox XDVDFS disc descriptor at sector 32, either in a
             // partition-only XISO or an image containing the video partition.

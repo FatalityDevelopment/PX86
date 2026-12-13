@@ -123,7 +123,6 @@ namespace PX86.PS1Emulator.CPU
 
             CPr[12] = 0x00400000; // BEV
             CPr[15] = 0x00000002; // PRId
-            tlb.IsolatedCacheMode = false;
             runState->isInterrupted = false;
             runState->systemHault = false;
         }
