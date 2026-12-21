@@ -526,6 +526,49 @@ namespace PX86.PS2Emulator.EE
 
         public void Ret() => U8(0xC3);
 
+        // CET shadow stack. RDSSPQ r64 (F3 REX.W 0F 1E /1) reads the shadow-stack pointer and
+        // INCSSPQ r64 (F3 REX.W 0F AE /5) pops the low byte of r64 entries off it. Where shadow
+        // stacks are not enabled both are no-ops: RDSSP leaves its register as it was.
+        public void Rdsspq(X64Reg r) { U8(0xF3); U8((byte)(0x48 | ((int)r >> 3))); U8(0x0F); U8(0x1E); U8((byte)(0xC8 | ((int)r & 7))); }
+        public void Incsspq(X64Reg r) { U8(0xF3); U8((byte)(0x48 | ((int)r >> 3))); U8(0x0F); U8(0xAE); U8((byte)(0xE8 | ((int)r & 7))); }
+
+        // A frame entered by CALL that can be left from below its own level (native frames
+        // discarded by resetting RSP, return addresses dropped) leaves their entries on the
+        // shadow stack, and its RET then returns past a mismatched entry: with shadow stacks
+        // on, that is a control-protection fault the kernel resolves on every such return.
+        // Saves the shadow-stack pointer at entry (0 where they are off); clobbers RAX.
+        public void EmitSaveShadowStack(X64Reg baseReg, int disp)
+        {
+            Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
+            Rdsspq(X64Reg.RAX);
+            MovMem64(baseReg, disp, X64Reg.RAX);
+        }
+
+        // Before the frame's RET: pops whatever was left above the entry's shadow-stack
+        // pointer, so the RET matches. Clobbers RCX and RDX.
+        public void EmitRestoreShadowStack(X64Reg baseReg, int disp)
+        {
+            Xor32RegReg(X64Reg.RCX, X64Reg.RCX);
+            Rdsspq(X64Reg.RCX);
+            Test64RegReg(X64Reg.RCX, X64Reg.RCX);
+            int off = JzRel32Placeholder();
+            Mov64(X64Reg.RDX, baseReg, disp);
+            Sub64RegReg(X64Reg.RDX, X64Reg.RCX);
+            int balanced = JbeRel32Placeholder();
+            Shr64Imm(X64Reg.RDX, 3);
+            int loop = Position;
+            MovReg32Imm32(X64Reg.RCX, 255);
+            Cmp64RegReg(X64Reg.RDX, X64Reg.RCX);
+            int full = JaeRel32Placeholder();
+            MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            PatchRel32(full, Position);
+            Incsspq(X64Reg.RCX);
+            Sub64RegReg(X64Reg.RDX, X64Reg.RCX);
+            PatchRel32(JnzRel32Placeholder(), loop);
+            PatchRel32(off, Position);
+            PatchRel32(balanced, Position);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void CallReg(X64Reg target)
         {
@@ -1707,6 +1750,13 @@ namespace PX86.PS2Emulator.EE
             ModRmRegReg(Low3(right), left);
         }
 
+        public void Test32RegReg(X64Reg left, X64Reg right)
+        {
+            Rex(false, right, left);
+            U8(0x85);
+            ModRmRegReg(Low3(right), left);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void MovReg32Reg32(X64Reg dst, X64Reg src)
         {
@@ -2199,33 +2249,43 @@ namespace PX86.PS2Emulator.EE
         public void VpmaxsdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(2, 1, 0x3D, dst, src1, b, disp);
         public void VpcmpgtdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0x66, dst, src1, b, disp);
         public void Vcvttps2dq(byte dst, byte src) => VexRRR(1, 2, 0x5B, dst, 0, src);
+        public void Vpor(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xEB, dst, src1, src2);
+        public void Vpabsd(byte dst, byte src) => VexRRR(2, 1, 0x1E, dst, 0, src);
+        // VPSRAD dst, src, imm8 (VEX.128.66.0F 72 /4 ib: the destination is VEX.vvvv).
+        public void Vpsrad(byte dst, byte src, byte imm)
+        {
+            VexPrefix(1, 1, 4, dst, (src & 8) != 0);
+            U8(0x72);
+            U8((byte)(0xC0 | (4 << 3) | (src & 7)));
+            U8(imm);
+        }
 
         // The FMAC adder alignment (see VU1_JITx86.AlignAddends) in VEX forms: no register
-        // copies, one compare per addend instead of a constant load and a compare. Per
-        // lane d = max(e_other - e_self, 0); the addend keeps ~(d > 23 << 23) & cvttps2dq(-2^d)
-        // -- bit for bit the SSE sequence's (d >= 24 << 23) zeroing and keep mask, as d is
-        // a multiple of 1 << 23. Constants at constBase: +eOff 0x7F800000, +negOff -1.0f,
-        // +zeroOff 0, +c23Off 23 << 23 (each four lanes).
+        // copies, one mask for both addends. Per lane the addend with the smaller exponent
+        // shifts by d = |e_a - e_b| and keeps ~(d > 23 << 23) & cvttps2dq(-2^d); the other
+        // keeps everything -- bit for bit the SSE sequence's (d >= 24 << 23) zeroing and keep
+        // mask per addend (d = max(e_other - e_self, 0) there), as d is a multiple of 1 << 23
+        // and the mask for d = 0 is all ones. Constants at constBase: +eOff 0x7F800000,
+        // +negOff -1.0f, +zeroOff 0, +c23Off 23 << 23 (each four lanes).
         public void AlignAddendsAvx(byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
             int eOff, int negOff, int zeroOff, int c23Off)
         {
             VpandMem(t1, a, constBase, eOff);
             VpandMem(t2, b, constBase, eOff);
-            Vpsubd(t3, t1, t2);                       // b's shift: e_a - e_b
-            Vpsubd(t2, t2, t1);                       // a's shift: e_b - e_a
-            VpmaxsdMem(t2, t2, constBase, zeroOff);
-            VpmaxsdMem(t3, t3, constBase, zeroOff);
+            Vpsubd(t3, t1, t2);                       // e_a - e_b
+            Vpabsd(t2, t3);                           // the smaller addend's shift
             VpcmpgtdMem(t1, t2, constBase, c23Off);
             VpadddMem(t2, t2, constBase, negOff);
             Vcvttps2dq(t2, t2);
-            Vpandn(t2, t1, t2);
-            Vpand(a, a, t2);
-            VpcmpgtdMem(t1, t3, constBase, c23Off);
-            VpadddMem(t3, t3, constBase, negOff);
-            Vcvttps2dq(t3, t3);
-            Vpandn(t3, t1, t3);
+            Vpandn(t2, t1, t2);                       // its keep mask
+            VpcmpgtdMem(t1, t3, constBase, zeroOff);  // e_a > e_b: a keeps everything
+            Vpsrad(t3, t3, 31);                       // e_a < e_b: b keeps everything
+            Vpor(t1, t1, t2);
+            Vpand(a, a, t1);
+            Vpor(t3, t3, t2);
             Vpand(b, b, t3);
         }
+
 
         // PREFETCHW [base + disp]: the line into this core's cache for writing. A hint: no
         // architectural effect and no fault. Windows 10/11 x64 requires it of the CPU.

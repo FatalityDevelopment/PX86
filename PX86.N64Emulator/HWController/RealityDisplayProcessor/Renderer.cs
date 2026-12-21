@@ -7,6 +7,7 @@ namespace PX86.N64Emulator.HWController
     // thread; Resize only records the window thread's notification.
     public sealed unsafe partial class RDPVulkan : IDisposable
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         private readonly GraphicsSystem graphics;
         private readonly VI vi;
         private readonly DPC dpc;
@@ -179,14 +180,16 @@ namespace PX86.N64Emulator.HWController
 
         public string ErrorContext = string.Empty;
         public ulong PresentedFrames;
-        // Counts completed RDP drawing batches that modify the VI scanout buffer.
+        internal ulong FullSyncs { get; private set; }
+        private ScanoutPacer pacer;
+        // Counts decoded RDP drawing batches targeting the VI scanout buffer.
         // A batch can contain many triangles; the emulator counts at most one
         // new displayed frame per VI retrace, not one frame per draw command.
         public ulong ScanoutWrites;
 
         public (int Width, int Height) GetOutputResolution()
         {
-            uint stepX = vi.Registers[VI.XScale] & 4095u;
+            uint stepX = scanoutStepX;
             uint stepY = scanoutStepY;
             int sourceWidth = (int)Math.Max(1, (long)scanoutWidth * (stepX == 0 ? 1024 : stepX) / 1024);
             int sourceHeight = (int)Math.Max(1, (long)scanoutHeight * (stepY == 0 ? 1024 : stepY) / 1024);
@@ -239,9 +242,11 @@ namespace PX86.N64Emulator.HWController
             // persistent Vulkan images before starting a different cartridge.
             scanoutWidth = 320;
             scanoutHeight = 240;
-            scanoutStepY = 1024;
+            scanoutStepX = scanoutStepY = 1024;
+            pacer = default;
             lastFieldStart = 0;
             coverageInitialized = false;
+            syncPending = false;
             ScanoutWrites = 0;
             SetRenderSize(renderSize);
             return ReconfigureRenderSize();
@@ -265,6 +270,7 @@ namespace PX86.N64Emulator.HWController
             graphics.LinkResize(Resize);
             active = true;
             PresentedFrames = 0;
+            FullSyncs = 0;
             return 0;
         }
 
@@ -336,6 +342,8 @@ namespace PX86.N64Emulator.HWController
                     return -2;
                 if (SubmitRDP(!asyncRdp || SyncMaximumCycles == 0) < 0)
                     return -2;
+                FullSyncs++;
+                pacer.FullSync(vi.Frames + vi.Registers[VI.Current] / (double)((vi.Registers[VI.VSync] & 1023) + 1));
                 if (!asyncRdp || SyncMaximumCycles == 0 || lastFence == VkFence.Null || lastSubmittedSlot < 0 || !submittedSlots[lastSubmittedSlot])
                     mi.Pending |= MI.DP;
                 else
@@ -446,6 +454,17 @@ namespace PX86.N64Emulator.HWController
                 mi.Pending |= MI.DP;
             }
             return 0;
+        }
+
+        // A live load replaces shared RDRAM. Retire queued writes before the CPU
+        // restores it, and never deliver the old timeline's DP interrupt afterwards.
+        internal bool PrepareStateRestore()
+        {
+            if (lastFence != VkFence.Null && api.vkWaitForFences(lastFence, true, ulong.MaxValue) != VkResult.Success)
+                return false;
+            syncPending = false;
+            pacer = default;
+            return true;
         }
 
         private void InitializeRdpGpuTimestamps()
@@ -571,7 +590,7 @@ namespace PX86.N64Emulator.HWController
                     commandBufferInfoCount = 1, pCommandBufferInfos = &commands,
                     signalSemaphoreInfoCount = signal == null ? 0u : 1u, pSignalSemaphoreInfos = signal
                 };
-                result = api.vkQueueSubmit2(queue, submit, frameFence);
+                result = gameplayCapture.Submit(api, queue, submit, frameFence);
             }
             if (result != VkResult.Success)
             {
@@ -606,6 +625,14 @@ namespace PX86.N64Emulator.HWController
             return 0;
         }
 
+        // A missing swapchain image can skip host output, but must still flush
+        // this retrace's draws with the same guest inputs and writeback rules.
+        private int FlushWithoutPresent()
+        {
+            pacer = default;
+            return dpc.OperationCount == 0 ? 0 : SubmitRDP(!asyncRdp);
+        }
+
         // Video scanout uses the latest RDP output in queue order: operations
         // not yet submitted are recorded ahead of the VI pass.
         public int Present()
@@ -627,21 +654,21 @@ namespace PX86.N64Emulator.HWController
                 }
                 int resized = CreateSwapchain();
                 if (resized != 0)
-                    return resized < 0 ? -2 : 0;
+                    return resized < 0 ? -2 : FlushWithoutPresent();
             }
 
             // DIAG: PX86_N64_NOPRESENT=1 skips VI scanout and presentation (RDP batches still
             // run), to measure emulation speed beyond the display's refresh rate.
             if (DiagNoPresent)
-                return dpc.OperationCount != 0 && SubmitRDP(!asyncRdp) < 0 ? -2 : 0;
+                return FlushWithoutPresent();
             VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphore, VkFence.Null, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
                 Interlocked.Increment(ref surfaceRevision);
-                return 0;
+                return FlushWithoutPresent();
             }
             if (acquired is VkResult.NotReady or VkResult.Timeout)
-                return 0;
+                return FlushWithoutPresent();
             if (acquired is not (VkResult.Success or VkResult.SuboptimalKHR))
             {
                 ErrorContext = $"N64 Vulkan image acquisition failed: {acquired}.";
@@ -656,8 +683,15 @@ namespace PX86.N64Emulator.HWController
             // scanout, those operations can overwrite guest CPU-visible RDRAM.
             bool containsRdp = dpc.OperationCount != 0;
             RecordRDP();
-            RecordVI();
+            bool previous = pacer.PresentPrevious(vi.Frames, vi.Registers[VI.Origin] & 0x00fffff8u,
+                ScanoutWrites, (vi.Registers[VI.Control] & 0x40) == 0);
+            // RecordVI orders its write after prior transfer reads. This lets
+            // the same image hold one early scanout without a copy or CPU wait.
+            if (!previous)
+                RecordVI();
             RecordPresentation(imageIndex);
+            if (previous)
+                RecordVI();
 
             var wait = new VkSemaphoreSubmitInfo
             {
@@ -731,6 +765,7 @@ namespace PX86.N64Emulator.HWController
                     if (acquireSemaphores[i] != VkSemaphore.Null) api.vkDestroySemaphore(acquireSemaphores[i]);
                     if (commandPools[i] != VkCommandPool.Null) api.vkDestroyCommandPool(commandPools[i]);
                 }
+                gameplayCapture.Dispose();
                 api.vkDestroyDevice();
                 device = VkDevice.Null;
             }

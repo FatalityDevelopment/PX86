@@ -5,7 +5,7 @@ using IOPProcessor = PX86.PS2Emulator.IOP.IOP;
 
 namespace PX86.PS2Emulator.Debugger
 {
-    // Hardware debugger operations. No PINE protocol or socket logic belongs here.
+    // Hardware debugger operations. Keep remote transport details outside the core.
     public static unsafe class Debugger
     {
         internal static readonly object BreakPointLock = new();
@@ -13,25 +13,17 @@ namespace PX86.PS2Emulator.Debugger
         internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
         private static readonly GCHandle HlePin = GCHandle.Alloc(RAM.HLE_RAM, GCHandleType.Pinned);
-        private static readonly GCHandle ExpansionPin = GCHandle.Alloc(RAM.EE_EXPANSION_RAM, GCHandleType.Pinned);
-        private static readonly GCHandle EePin = GCHandle.Alloc(RAM.EE, GCHandleType.Pinned);
-        private static readonly GCHandle ScratchpadPin = GCHandle.Alloc(RAM.EE_SCRATCHPAD, GCHandleType.Pinned);
         private static readonly GCHandle HwPin = GCHandle.Alloc(RAM.HW_REGS, GCHandleType.Pinned);
         private static readonly GCHandle GsPin = GCHandle.Alloc(RAM.GS_REGS, GCHandleType.Pinned);
-        private static readonly GCHandle Rom0Pin = GCHandle.Alloc(RAM.ROM0, GCHandleType.Pinned);
         private static readonly GCHandle Rom1Pin = GCHandle.Alloc(RAM.ROM1, GCHandleType.Pinned);
         private static readonly GCHandle Rom2Pin = GCHandle.Alloc(RAM.ROM2, GCHandleType.Pinned);
         private static readonly GCHandle EromPin = GCHandle.Alloc(RAM.EROM, GCHandleType.Pinned);
-        private static readonly GCHandle IopPin = GCHandle.Alloc(RAM.IOP, GCHandleType.Pinned);
-        private static readonly GCHandle Ps1ExpansionPin = GCHandle.Alloc(RAM.PS1_EXPANSION, GCHandleType.Pinned);
         private static readonly GCHandle IopHwPin = GCHandle.Alloc(RAM.IOP_HW_REGS, GCHandleType.Pinned);
         private static readonly GCHandle CdvdPin = GCHandle.Alloc(RAM.CDVD_REGS, GCHandleType.Pinned);
         private static readonly GCHandle Vu0CodePin = GCHandle.Alloc(RAM.VU0_CODE, GCHandleType.Pinned);
         private static readonly GCHandle Vu0DataPin = GCHandle.Alloc(RAM.VU0_DATA, GCHandleType.Pinned);
         private static readonly GCHandle Vu1CodePin = GCHandle.Alloc(RAM.VU1_CODE, GCHandleType.Pinned);
         private static readonly GCHandle Vu1DataPin = GCHandle.Alloc(RAM.VU1_DATA, GCHandleType.Pinned);
-        private static readonly GCHandle Kseg3Pin = GCHandle.Alloc(RAM.KSEG3, GCHandleType.Pinned);
-        private static readonly GCHandle SpecialWindowPin = GCHandle.Alloc(RAM._0BC1, GCHandleType.Pinned);
 
         public static byte[] Read(uint vAddr, byte length)
         {
@@ -97,6 +89,10 @@ namespace PX86.PS2Emulator.Debugger
             if (eeRam && ee == null || iopRam && iop == null)
                 return false;
 
+            // A stopped PS2 has no memory of its own in the unified block.
+            if ((nuint)destination - (nuint)UnifiedMemory.Base < UnifiedMemory.Size && EEProcessor.instance?.CachesLive != true)
+                return false;
+
             for (int i = 0; i < length; i++)
                 destination[i] = data[i];
 
@@ -131,16 +127,16 @@ namespace PX86.PS2Emulator.Debugger
                 vAddr -= 0x30000000u;
 
             if (vAddr < RAM.SIZE_EE)
-                return (byte*)EePin.AddrOfPinnedObject() + vAddr;
+                return (byte*)RAM.EE + vAddr;
 
             if (vAddr >= 0x05390000u && vAddr - 0x05390000u < RAM.SIZE_HLE_RAM)
                 return (byte*)HlePin.AddrOfPinnedObject() + (vAddr - 0x05390000u);
 
             if (vAddr >= 0x05400000u && vAddr - 0x05400000u < RAM.SIZE_EE_EXPANSION_RAM)
-                return (byte*)ExpansionPin.AddrOfPinnedObject() + (vAddr - 0x05400000u);
+                return (byte*)RAM.EE_EXPANSION_RAM + (vAddr - 0x05400000u);
 
             if (vAddr >= 0x70000000u && vAddr - 0x70000000u < RAM.SIZE_EE_SCRATCHPAD)
-                return (byte*)ScratchpadPin.AddrOfPinnedObject() + (vAddr - 0x70000000u);
+                return (byte*)RAM.EE_SCRATCHPAD + (vAddr - 0x70000000u);
 
             if (vAddr >= 0x10000000u && vAddr - 0x10000000u < RAM.SIZE_HW_REGS)
                 return (byte*)HwPin.AddrOfPinnedObject() + (vAddr - 0x10000000u);
@@ -149,7 +145,7 @@ namespace PX86.PS2Emulator.Debugger
                 return (byte*)GsPin.AddrOfPinnedObject() + (vAddr - 0x12000000u);
 
             if (vAddr >= 0x1FC00000u && vAddr - 0x1FC00000u < RAM.SIZE_ROM0)
-                return (byte*)Rom0Pin.AddrOfPinnedObject() + (vAddr - 0x1FC00000u);
+                return (byte*)RAM.ROM0 + (vAddr - 0x1FC00000u);
 
             if (vAddr >= 0x1E000000u && vAddr - 0x1E000000u < RAM.SIZE_ROM1)
                 return (byte*)Rom1Pin.AddrOfPinnedObject() + (vAddr - 0x1E000000u);
@@ -161,10 +157,10 @@ namespace PX86.PS2Emulator.Debugger
                 return (byte*)EromPin.AddrOfPinnedObject() + (vAddr - 0x1A000000u);
 
             if (vAddr >= 0x1C000000u && vAddr - 0x1C000000u < RAM.SIZE_IOP)
-                return (byte*)IopPin.AddrOfPinnedObject() + (vAddr - 0x1C000000u);
+                return (byte*)RAM.IOP + (vAddr - 0x1C000000u);
 
             if (vAddr >= 0x1F000000u && vAddr - 0x1F000000u < RAM.SIZE_PS1_EXPANSION)
-                return (byte*)Ps1ExpansionPin.AddrOfPinnedObject() + (vAddr - 0x1F000000u);
+                return (byte*)RAM.PS1_EXPANSION + (vAddr - 0x1F000000u);
 
             if (vAddr >= 0x1F801000u && vAddr - 0x1F801000u < RAM.SIZE_IOP_HW_REGS)
                 return (byte*)IopHwPin.AddrOfPinnedObject() + (vAddr - 0x1F801000u);
@@ -185,10 +181,10 @@ namespace PX86.PS2Emulator.Debugger
                 return (byte*)Vu1DataPin.AddrOfPinnedObject() + (vAddr - 0x1100C000u);
 
             if (vAddr >= 0xFFFE0000u && vAddr - 0xFFFE0000u < RAM.SIZE_KSEG3)
-                return (byte*)Kseg3Pin.AddrOfPinnedObject() + (vAddr - 0xFFFE0000u);
+                return (byte*)RAM.KSEG3 + (vAddr - 0xFFFE0000u);
 
             if (vAddr >= 0x0BC10000u && vAddr - 0x0BC10000u < RAM.SIZE_0BC1)
-                return (byte*)SpecialWindowPin.AddrOfPinnedObject() + (vAddr - 0x0BC10000u);
+                return (byte*)RAM._0BC1 + (vAddr - 0x0BC10000u);
 
             return null;
         }
@@ -214,7 +210,7 @@ namespace PX86.PS2Emulator.Debugger
                     if (iop == null)
                         return false;
 
-                    // PINE may supply the EE-visible IOP RAM window instead of an IOP PC.
+                    // Callers may supply the EE-visible IOP RAM window instead of an IOP PC.
                     uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
                         ? vAddr & 0x1FFFFFFFu : vAddr;
                     uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP

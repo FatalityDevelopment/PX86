@@ -44,16 +44,24 @@ namespace PX86.NESEmulator.HWController
 
         public readonly Keyboard keyboard;
         public Controller() { keyboard = new Keyboard(this); }
-        public void SetButtons(int port, byte value) { buttons[port] = value; if (strobe) shift[port] = value; }
+
+        // Host pads in the two controller ports (Controllers input mode); the keyboard drives them otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.Nintendo.Console, PX86.Menus.ConsoleSettings.Nintendo.Pad);
+        // Pad bits for each layout control, in Nintendo.Pad order.
+        private static readonly uint[] PadBits = [A, B, Select, Start, Up, Down, Left, Right];
+        private byte Live(int port) => Pads.Active ? (byte)Pads.Buttons(port, PadBits) : buttons[port];
+
+        public void SetButtons(int port, byte value) { buttons[port] = value; if (strobe && !Pads.Active) shift[port] = value; }
         public void Reset() { Array.Clear(buttons); Array.Clear(shift); strobe = false; ReleaseZapper(); }
         public void Write(byte value)
         {
             bool next = (value & 1) != 0;
-            if (next || strobe) { shift[0] = buttons[0]; shift[1] = buttons[1]; }
+            if (next || strobe) { Pads.Poll(); shift[0] = Live(0); shift[1] = Live(1); }
             strobe = next;
         }
         public byte Read(int port)
         {
+            if (strobe && Pads.Active) { Pads.Poll(); shift[port] = Live(port); }
             byte result = (byte)(shift[port] & 1);
             if (!strobe) shift[port] = (byte)((shift[port] >> 1) | 0x80);
             result |= 0x40;

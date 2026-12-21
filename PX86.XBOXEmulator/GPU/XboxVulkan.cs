@@ -43,10 +43,6 @@ namespace PX86.XBOXEmulator.GPU
         }
         internal void ResetMetrics()
         {
-            Interlocked.Exchange(ref scanoutBlack, 0); Interlocked.Exchange(ref scanoutLit, 0);
-            Interlocked.Exchange(ref scanoutSkipped, 0); Interlocked.Exchange(ref scanoutDisabled, 0);
-            Interlocked.Exchange(ref scanoutResidentSamples, 0);
-            Interlocked.Exchange(ref lastBlackAddress, 0); Interlocked.Exchange(ref lastLitAddress, 0);
             priorScopes = Interlocked.Read(ref renderingScopes);
             priorColorImports = Interlocked.Read(ref colorImports);
             priorColorResolves = Interlocked.Read(ref colorResolves);
@@ -89,12 +85,7 @@ namespace PX86.XBOXEmulator.GPU
             string barriers = "";
             for (int i = 0; i < largest.Length && largest[i] != 0; i++)
                 barriers += $" {methods[i]:X4}:{largest[i] * (1000.0 / Stopwatch.Frequency):0.0}ms";
-            long black = Interlocked.Exchange(ref scanoutBlack, 0), lit = Interlocked.Exchange(ref scanoutLit, 0);
-            long skipped = Interlocked.Exchange(ref scanoutSkipped, 0), disabled = Interlocked.Exchange(ref scanoutDisabled, 0);
-            long resident = Interlocked.Exchange(ref scanoutResidentSamples, 0);
-            return $"Scanout samples lit {lit} black {black} skipped {skipped} disabled {disabled} resident {resident}\n" +
-                $"  last lit {Interlocked.Read(ref lastLitAddress):X8} black {Interlocked.Read(ref lastBlackAddress):X8}\n" +
-                $"NV2A draws {draws,8:0.0} /s  batches {batches,6:0.0} /s\n" +
+            return $"NV2A draws {draws,8:0.0} /s  batches {batches,6:0.0} /s\n" +
                 $"Vulkan wait {wait,7:0.0} ms  publish {publish,7:0.0} ms\n" +
                 $"  slot reuse {reuse,7:0.0} ms  guest barrier {guest,7:0.0} ms\n" +
                 $"  barrier methods{barriers}\n" +
@@ -120,26 +111,8 @@ namespace PX86.XBOXEmulator.GPU
             slotTimeline[slot] = 0;
             if (scanoutCountPending[slot])
             {
-                if (scanoutResident[slot])
-                {
-                    Interlocked.Increment(ref scanoutResidentSamples);
-                    if (scanoutResidentChanged[slot]) Interlocked.Increment(ref presentedFrames);
-                }
-                else
-                {
-                    uint flags = ((uint*)scanoutFlagsMapped)[slot];
-                    if ((flags & 1) != 0) Interlocked.Increment(ref presentedFrames);
-                    if ((flags & 2) != 0)
-                    {
-                        Interlocked.Increment(ref scanoutLit);
-                        Interlocked.Exchange(ref lastLitAddress, scanoutAddresses[slot]);
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref scanoutBlack);
-                        Interlocked.Exchange(ref lastBlackAddress, scanoutAddresses[slot]);
-                    }
-                }
+                bool changed = scanoutResident[slot] ? scanoutResidentChanged[slot] : (((uint*)scanoutFlagsMapped)[slot] & 1) != 0;
+                if (changed) Interlocked.Increment(ref presentedFrames);
             }
             scanoutCountPending[slot] = false;
         }
@@ -168,10 +141,6 @@ namespace PX86.XBOXEmulator.GPU
         private readonly bool[] scanoutCountPending = new bool[FrameCount];
         private readonly bool[] scanoutResident = new bool[FrameCount], scanoutResidentChanged = new bool[FrameCount];
         private bool recordedResidentChanged;
-        private long scanoutResidentSamples;
-        private readonly uint[] scanoutAddresses = new uint[FrameCount];
-        private long scanoutBlack, scanoutLit, scanoutSkipped, scanoutDisabled;
-        private long lastBlackAddress, lastLitAddress;
         private bool repaint; // renderer-owned, swapchain has no valid guest image
         public string ErrorContext = string.Empty;
 
@@ -265,8 +234,10 @@ namespace PX86.XBOXEmulator.GPU
             }
             // Batches end at VBlank, at capacity, at a guest observation of
             // GPU results, or when a notify waits on submission: each boundary
-            // is a guest-time point and costs an attachment resolve.
-            if (status >= 0 && (gpu.ReleasesPending || gpu.GraphNotifySubmissionPending)) status = HandOff();
+            // is a guest-time point. Releases pending when the decoder runs dry
+            // close a fence segment of the open batch instead (same completion
+            // model, no batch boundary); see NV2A.CloseReleaseSegment.
+            if (status >= 0 && (gpu.ReleasesPending || gpu.GraphNotifySubmissionPending) && !gpu.CloseReleaseSegment()) status = HandOff();
             if (start != 0) Interlocked.Add(ref fifoTicks, Stopwatch.GetTimestamp() - start);
             if (status < 0 && gpu.FIFOError.Length != 0) ErrorContext = gpu.FIFOError;
             return status < 0 ? status : 0;
@@ -313,7 +284,13 @@ namespace PX86.XBOXEmulator.GPU
             if (Volatile.Read(ref queued[slot]) != 0) { DroppedFrames++; return DecodeFIFO(); }
             status = gpu.GetCompletedScanout(out NV2A.Scanout next);
             if (status < 0) { ErrorContext = "Xbox NV2A scanout configuration is unsupported or outside RAM."; return status; }
-            if (status != 0) { Interlocked.Increment(ref scanoutDisabled); return DecodeFIFO(); }
+            if (status != 0) return DecodeFIFO();
+            // Fast boot: nothing is shown until the title scans out its own frame buffer.
+            if (heldScanout is uint held)
+            {
+                if (next.Address == held) return DecodeFIFO();
+                heldScanout = null;
+            }
             // The field copy is ordered behind every packet decoded so far and
             // ahead of every later one; decoding itself is never held for it.
             status = HandOff();
@@ -325,6 +302,9 @@ namespace PX86.XBOXEmulator.GPU
             signal.Set();
             return DecodeFIFO();
         }
+        // Host presentation only; guest scanout and timing are unaffected.
+        private uint? heldScanout;
+        internal void HoldScanout(uint? address) => heldScanout = address;
         internal int SuspendForState() => Synchronize(4);
         internal void StateRestored()
         {
@@ -382,13 +362,15 @@ namespace PX86.XBOXEmulator.GPU
                 { ErrorContext = "Xbox NV2A: Vulkan loader initialization failed."; Volatile.Write(ref result, -2); return; }
                 if (CreateInstance() < 0 || CreateDevice() < 0 || CreateFrames() < 0)
                 { Volatile.Write(ref result, -2); return; }
-                ConsoleOutput.PrintLine(ConsoleColor.Green, "[XBOX] Initializing NV2A Vulkan shaders and pipelines...");
-                long initializationStart = Stopwatch.GetTimestamp();
                 if (InitializeKelvinPipelineCache(out string cachePath, out byte[] initialCache) < 0 ||
-                    CreateSurfaceTransfers() < 0 || CreateKelvinDrawShaders() < 0 || CreateKelvinPipelines() < 0)
+                    CreateSurfaceTransfers() < 0 || CreateKelvinDrawShaders() < 0 || CreateKelvinPipelines() < 0 ||
+                    CreateMaskedClearPipelines() < 0)
                 { Volatile.Write(ref result, -2); return; }
                 SaveKelvinPipelineCache(cachePath, initialCache);
-                ConsoleOutput.PrintLine(ConsoleColor.Green, $"[XBOX] NV2A Vulkan initialization complete ({Stopwatch.GetElapsedTime(initializationStart).TotalSeconds:0.00}s).");
+                // Every pipeline exists and none is created later: the driver's copy of the
+                // cache has nothing left to serve.
+                api.vkDestroyPipelineCache(kelvinPipelineCache);
+                kelvinPipelineCache = VkPipelineCache.Null;
                 ready.Set();
                 while (running)
                 {
@@ -550,10 +532,8 @@ namespace PX86.XBOXEmulator.GPU
                     // Force the next native capture to establish its own baseline.
                     scanoutCompared = scanoutCountPending[slot] && !scanoutResident[slot];
                     lastComparedScanout = frame;
-                    scanoutAddresses[slot] = frame.Address;
                 }
             }
-            if (status == 1 && frame.Width != 0) Interlocked.Increment(ref scanoutSkipped);
             if (status >= 0 && frame.Height > 0)
             {
                 int scaleStatus = UpdateRenderScale(frame.Height);

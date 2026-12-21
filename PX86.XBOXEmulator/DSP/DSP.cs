@@ -193,6 +193,25 @@ namespace PX86.XBOXEmulator.DSP
             }
         }
 
+        // Words [address, address+count) of X (data or mix buffer) or Y when they
+        // all lie in one plain memory range: Read/Write there have no side
+        // effects beyond the 24-bit store. Null for P, peripherals or a split.
+        internal uint* DataSpan(int space, uint address, uint count)
+        {
+            if (count == 0 || address > 0xFFFFFF || count > 0x1000000 - address) return null;
+            switch (space)
+            {
+                case 0:
+                    if (address + count <= (uint)x.Length) return xp + address;
+                    if (address >= 0x1400 && address - 0x1400 + count <= (uint)mixLength) return mp + (address - 0x1400);
+                    return null;
+                case 1:
+                    return address + count <= (uint)y.Length ? yp + address : null;
+                default:
+                    return null;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Write(int space, uint address, uint value)
         {
@@ -240,6 +259,7 @@ namespace PX86.XBOXEmulator.DSP
                     if (pp[address] != value)
                     {
                         pp[address] = value;
+                        if (nativeContext != null) nativeContext->ProgramVersion++;
                         InvalidateNative(address);
                         cache[address].Valid = false;
                         if (address != 0)

@@ -10,6 +10,7 @@ namespace PX86
     {
         private const int SectorBytes = 2048;
         private readonly FileStream? stream;
+        private readonly CHDImage? chd;
         private readonly object sync = new();
         private readonly string? directory;
         private readonly int physicalSectorBytes;
@@ -22,7 +23,7 @@ namespace PX86
         public long Length => directory != null ? virtualLength : mediaLength;
         public uint SectorCount => checked((uint)(Length / SectorBytes));
 
-        public ISO(string path)
+        public ISO(string path, bool allowCHD = false)
         {
             if (string.IsNullOrWhiteSpace(path))
                 throw new ArgumentException("ISO image path is required.", nameof(path));
@@ -41,6 +42,34 @@ namespace PX86
                     Valid = true,
                     Name = string.Empty
                 };
+                return;
+            }
+
+            if (System.IO.Path.GetExtension(PathName).Equals(".chd", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!allowCHD) throw new InvalidDataException("CHD is not supported by this console.");
+                var image = new CHDImage();
+                if (image.Open(PathName, false) < 0)
+                {
+                    image.Dispose();
+                    throw new InvalidDataException(image.Error);
+                }
+                chd = image;
+                var track = image.Tracks[0];
+                mediaLength = (long)(track.FileEnd - track.Start) * SectorBytes;
+                byte[] descriptor = new byte[SectorBytes];
+                if (track.Audio || !TryReadSector(16, descriptor) || descriptor[0] != 1 ||
+                    !descriptor.AsSpan(1, 5).SequenceEqual("CD001"u8) || descriptor[6] != 1)
+                {
+                    image.Dispose();
+                    throw new InvalidDataException("No ISO-9660 primary volume descriptor in CHD data track.");
+                }
+                root = ParseRecord(descriptor, 156);
+                if (!root.Valid || !root.Directory)
+                {
+                    image.Dispose();
+                    throw new InvalidDataException("ISO root directory is invalid.");
+                }
                 return;
             }
 
@@ -126,6 +155,7 @@ namespace PX86
                 if (disposed)
                     return;
                 disposed = true;
+                chd?.Dispose();
                 stream?.Dispose();
                 ClearVirtualIso();
             }

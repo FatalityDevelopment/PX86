@@ -16,7 +16,15 @@ namespace PX86.XBOXEmulator.CPU
             internal int Count;
             internal uint CrossPagePC;
             internal int CrossPageLength;
+            internal bool SameContent(SharedCFG other) =>
+                Count == other.Count && CrossPagePC == other.CrossPagePC && CrossPageLength == other.CrossPageLength &&
+                Bytes.AsSpan().SequenceEqual(other.Bytes) && Values.AsSpan().SequenceEqual(other.Values) &&
+                Context.AsSpan().SequenceEqual(other.Context);
         }
+        // Retained versions per section key. A recompile of unchanged bytes
+        // replaces its equal version; code that keeps changing keeps only the
+        // newest few, so the compiler-miss lookup stays bounded.
+        private const int SectionVersions = 8;
         private readonly record struct SectionKey(uint PC, uint Physical, uint Mode, uint FP);
         private readonly record struct SharedSection(SharedCFG Graph, nint Entry, Assembly.ICacheEntry Instruction, int Prefix);
         private static readonly Dictionary<SectionKey, List<SharedSection>> sharedSections = new();
@@ -26,7 +34,7 @@ namespace PX86.XBOXEmulator.CPU
         // in the executable arena. Republish only when the complete original
         // instruction bytes and emission context match again. No lookup or
         // validation is added to the published native execution path.
-        private static bool FindCFGSection(uint pc, uint physical, out SharedSection section)
+        private static bool FindCFGSection(uint pc, uint physical, out SharedSection section, bool executing = false)
         {
             section = default;
             uint mode = cpu.CR0 & 0x80000001u;
@@ -60,9 +68,14 @@ namespace PX86.XBOXEmulator.CPU
                     if (!matches) continue;
                     if (cached.CrossPageLength != 0)
                     {
+                        // The executing head fetches its whole instruction, as
+                        // the compiler would: a flushed TLB entry for the second
+                        // page is refilled. Off-path discovery reads the TLB only.
                         int faultCode = state->PageFaultCode;
-                        int available = cpu.memory.Fetch(cached.CrossPagePC, crossingBytes, crossingPhysical, false);
+                        string lastError = cpu.LastError;
+                        int available = cpu.memory.Fetch(cached.CrossPagePC, crossingBytes, crossingPhysical, executing);
                         state->PageFaultCode = faultCode;
+                        cpu.LastError = lastError;
                         if (available < cached.CrossPageLength) continue;
                         for (int j = 0; j < cached.CrossPageLength; j++)
                             if (crossingPhysical[j] != cached.Bytes[j] || crossingBytes[j] != cached.Values[j])
@@ -71,7 +84,7 @@ namespace PX86.XBOXEmulator.CPU
                     }
                     // A live primary still owns all its instruction bytes.
                     // Otherwise validate every byte before republishing.
-                    if (((Assembly.ICacheEntry*)cached.Head)->x86DelegatePtr != cached.PrimaryEntry)
+                    if (((JitHead*)cached.Head)->x86DelegatePtr != cached.PrimaryEntry)
                     {
                         for (int j = 0; j < cached.Bytes.Length; j++)
                         {
@@ -92,7 +105,8 @@ namespace PX86.XBOXEmulator.CPU
         private static bool ReuseCFGSection(uint pc, uint physical, out nint entry)
         {
             entry = 0;
-            if (!FindCFGSection(pc, physical, out SharedSection section)) return false;
+            // The pools are refilled only by a full code-cache reset (Compile).
+            if (JitPoolsLow() || !FindCFGSection(pc, physical, out SharedSection section, executing: true)) return false;
             SharedCFG graph = section.Graph;
             // An interior instruction entry gets its own small stub that
             // refunds the section's static prefix and restores live flags,
@@ -101,16 +115,16 @@ namespace PX86.XBOXEmulator.CPU
             nint published = section.Entry;
             int prefix = section.Prefix;
             if (prefix != 0 && EmitPrefixStub(prefix, section.Entry, out nint stub)) { published = stub; prefix = 0; }
-            Assembly.ICacheEntry* head = AllocateICache(physical);
+            JitHead* head = AllocateHead(physical);
             Unpublish(head);
-            Assembly.ICacheEntry op = section.Instruction;
-            Buffer.MemoryCopy(&op, head, 40, 40);
+            head->Generation++;
             foreach (uint address in graph.Bytes)
-                AddOwner(AllocateICache(address), (nint)head, published);
+                AddOwner(CodeEntry(address), head);
             head->virtualPC = pc;
             head->x86Count = graph.Count;
             head->EntryPrefix = prefix;
             head->cacheValid = head->isBlockHead = head->isBlockJit = 1;
+            if (head->x86DelegatePtr != 0 && head->x86DelegatePtr != published) AdvanceLinkGeneration();
             head->x86DelegatePtr = published;
             BlockDependency dep = graph.Dependency;
             dep.Entry = published;
@@ -134,7 +148,7 @@ namespace PX86.XBOXEmulator.CPU
             return true;
         }
 
-        private static void RememberCFGSections(Assembly.ICacheEntry* head, uint pc, X64Emitter emitter)
+        private static void RememberCFGSections(JitHead* head, uint pc, X64Emitter emitter)
         {
             // Scanner emits a single instruction when its bytes cross a page.
             // Retain that entry with its full byte-to-physical mapping; ordinary
@@ -182,6 +196,9 @@ namespace PX86.XBOXEmulator.CPU
                         dep.FP ? (cpu.CR0 & 14) | (cpu.CR4 & 0x200) : uint.MaxValue);
                     if (!sharedSections.TryGetValue(key, out var versions))
                         sharedSections.Add(key, versions = new());
+                    for (int v = versions.Count - 1; v >= 0; v--)
+                        if (versions[v].Graph == graph || versions[v].Graph.SameContent(graph)) versions.RemoveAt(v);
+                    if (versions.Count >= SectionVersions) versions.RemoveAt(0);
                     versions.Add(new(graph, arena + emitter.CFGSectionAddress(i), decoded[i].Instruction, emitter.CFGPrefix(i)));
                 }
         }
@@ -242,13 +259,13 @@ namespace PX86.XBOXEmulator.CPU
             if (result < 0)
                 return result;
             int count = retainedCount;
-            Assembly.ICacheEntry* recoveryHead = null;
+            JitHead* recoveryHead = null;
             nint* pair = null;
             bool newPair = false;
             int offset = used;
             if (tail)
             {
-                recoveryHead = AllocateICache(decoded[0].Physical);
+                recoveryHead = AllocateHead(decoded[0].Physical);
                 ulong key = recoveryHead->RecoveryKey;
                 newPair = (uint)(key >> 32) != state->RecoveryGeneration || (uint)key == 0;
                 if (!newPair)
@@ -281,7 +298,7 @@ namespace PX86.XBOXEmulator.CPU
                 if (length > TailSize)
                     return Error("Xbox native tail exceeds its executable allocation.");
             }
-            if (!tail && length > CodeLimit - used)
+            if (!tail && (length > CodeLimit - used || JitPoolsLow()))
             {
                 ArenaResets++;
                 Invalidate();
@@ -293,10 +310,7 @@ namespace PX86.XBOXEmulator.CPU
                     return Error("Xbox native block exceeds its executable allocation.");
                 SelectCache(pc, sourceBytes[0]);
                 for (int i = 0; i < count; i++)
-                {
-                    Assembly.ICacheEntry op = decoded[i].Instruction;
-                    Buffer.MemoryCopy(&op, AllocateICache(decoded[i].Physical), 40, 40);
-                }
+                    MarkCode(decoded[i].Physical);
             }
             if (!Publish(emitter, offset))
                 return Error("Xbox native block publication failed.");
@@ -347,16 +361,19 @@ namespace PX86.XBOXEmulator.CPU
                 LargestSection = Math.Max(LargestSection, sectionLength);
                 NativeBytes += (ulong)emitter.Length;
                 GuestBytes += (ulong)byteCount;
-                Assembly.ICacheEntry* head = PhysicalICache(sourceBytes[0]);
+                JitHead* head = AllocateHead(sourceBytes[0]);
                 Unpublish(head);
-                RegisterBlockOwners(head, entry, byteCount);
+                head->Generation++;
+                RegisterBlockOwners(head, byteCount);
                 head->virtualPC = pc;
                 head->x86Count = count;
                 head->EntryPrefix = 0;
                 head->cacheValid = head->isBlockHead = head->isBlockJit = 1;
+                if (head->x86DelegatePtr != 0 && head->x86DelegatePtr != entry) AdvanceLinkGeneration();
                 head->x86DelegatePtr = entry;
                 RegisterDependencies(head, entry, pc, emitter);
-                RememberCFGSections(head, pc, emitter);
+                // A hook exit block is never a reusable CFG section.
+                if (!hookHead) RememberCFGSections(head, pc, emitter);
                 used += length;
             }
             return 0;
@@ -369,9 +386,14 @@ namespace PX86.XBOXEmulator.CPU
             emitter.ConfigureCFG(instructionPC, sectionStarts, retainedCount, tail, flagsLiveIn);
             emitter.HeadPC = pc;
             emitter.IdleLoops = split ? null : FindIdleLoops(tail);
+            if (!split)
+            {
+                emitter.CallIdleLoops = FindCallIdleLoops(tail, out HashSet<uint>? callHeads, out HashSet<uint>? callExits);
+                emitter.CallIdleHeads = callHeads; emitter.CallIdleExits = callExits;
+            }
             if (!tail)
             {
-                emitter.HeadSlot = (nint)PhysicalICache(sourceBytes[0]);
+                emitter.HeadSlot = (nint)AllocateHead(sourceBytes[0]);
                 emitter.BlockEntry = arena + offset;
             }
             int head = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
@@ -383,6 +405,46 @@ namespace PX86.XBOXEmulator.CPU
             emitter.PatchCFG();
             emitter.CompactBranches();
             return emitter;
+        }
+
+        private static readonly int[] groupRole = new int[DefaultLinearScanLimit], groupMin = new int[DefaultLinearScanLimit], groupMax = new int[DefaultLinearScanLimit];
+        private static readonly bool[] groupWrite = new bool[DefaultLinearScanLimit];
+        // Memory groups of one section (X64Emitter.GroupRole): runs of
+        // candidates on the same base register, ended by an instruction that
+        // writes it, spanning at most 1 KiB of displacements.
+        private static void PlanMemoryGroups(X64Emitter emitter, int start, int stop)
+        {
+            Array.Clear(groupRole, start, stop - start);
+            for (int i = start; i < stop;)
+            {
+                if (!emitter.GroupCandidate(decoded[i].Instruction, out int baseRegister, out int displacement, out int size, out int written))
+                { i++; continue; }
+                int last = i, low = displacement, high = displacement + size;
+                bool write = decoded[i].Instruction.WritesMemory != 0;
+                while (written != baseRegister)
+                {
+                    // Register-only instructions that keep the base may lie between members.
+                    int next = last + 1;
+                    while (next < stop && X64Emitter.GroupTransparent(decoded[next].Instruction, out int between) && between != baseRegister) next++;
+                    if (next >= stop ||
+                        !emitter.GroupCandidate(decoded[next].Instruction, out int nextBase, out int nextDisplacement, out int nextSize, out int nextWritten) ||
+                        nextBase != baseRegister ||
+                        Math.Max(high, nextDisplacement + nextSize) - Math.Min(low, nextDisplacement) > 1024) break;
+                    for (int k = last + 1; k < next; k++) groupRole[k] = 3;
+                    last = next;
+                    groupRole[last] = 2;
+                    low = Math.Min(low, nextDisplacement); high = Math.Max(high, nextDisplacement + nextSize);
+                    write |= decoded[last].Instruction.WritesMemory != 0;
+                    written = nextWritten;
+                }
+                if (last > i)
+                {
+                    groupRole[i] = 1;
+                    for (int k = i; k <= last; k++) groupWrite[k] = write;
+                    groupMin[i] = low - displacement; groupMax[i] = high - displacement;
+                }
+                i = last + 1;
+            }
         }
 
         private static void EmitSections(X64Emitter emitter, int start, int end, bool tail, bool split)
@@ -407,14 +469,27 @@ namespace PX86.XBOXEmulator.CPU
                     emitter.PollLoads = PollingLoads(body, true);
                     if (emitter.PollLoads != null) { emitter.PollTarget = instructionPC[start]; emitter.PollCount = body.Length; }
                 }
+                if (hookHead && !tail && instructionPC[start] == hookPC)
+                {
+                    emitter.HookExit(hookPC);
+                    start = stop;
+                    continue;
+                }
+                if (!tail && !split) PlanMemoryGroups(emitter, start, stop);
+                else Array.Clear(groupRole, start, stop - start);
                 for (int i = start; i < stop; i++)
                 {
-                    if (i != start) emitter.MarkCFGInstruction(i, i - start);
+                    // A group member reuses state from the previous instruction:
+                    // never an interior entry.
+                    if (i != start && groupRole[i] is not (2 or 3)) emitter.MarkCFGInstruction(i, i - start);
+                    emitter.GroupRole = groupRole[i] is 1 or 2 ? groupRole[i] : 0; emitter.GroupWrite = groupWrite[i];
+                    if (groupRole[i] == 1) { emitter.GroupRelMin = groupMin[i]; emitter.GroupRelMax = groupMax[i]; }
                     emitter.FlagsLiveIn = flagsLiveIn[i] != 0;
                     emitter.HasSectionSuccessor = i + 1 < stop;
                     emitter.InlineConditionalFallthrough = i + 1 < stop && ConditionalBranch(decoded[i].Instruction);
                     // Retirement prefixes belong to this native entry, never to the sorted CFG.
                     emitter.Instruction(decoded[i].Instruction, instructionPC[i], i - start);
+                    emitter.GroupRole = 0;
                 }
                 Assembly.ICacheEntry last = decoded[stop - 1].Instruction;
                 if (!X64Emitter.Terminal(last))

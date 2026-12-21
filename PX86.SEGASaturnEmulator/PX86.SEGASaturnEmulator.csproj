@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Optimize>true</Optimize>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>PX86.SEGASaturnEmulator</RootNamespace>
+    <AssemblyName>PX86.SEGASaturnEmulator</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PX86/PX86.csproj" />
+  </ItemGroup>
+  <Target Name="DeployConsoleBackend" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

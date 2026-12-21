@@ -4,7 +4,7 @@ using Processor = PX86.PS1Emulator.CPU.CPU;
 
 namespace PX86.PS1Emulator.HWController
 {
-    public sealed partial class HWController
+    public sealed unsafe partial class HWController
     {
         public readonly Processor cpu;
         public readonly Timers timers;
@@ -33,9 +33,9 @@ namespace PX86.PS1Emulator.HWController
         public void Reset()
         {
             LastError = string.Empty;
-            Array.Clear(RAM.HW_REGS);
-            Array.Clear(RAM.CACHE_CONTROL);
-            Array.Clear(RAM.SCRATCHPAD);
+            new Span<uint>(RAM.HW_REGS, (int)(RAM.SIZE_HW_REGS / 4)).Clear();
+            new Span<uint>(RAM.CACHE_CONTROL, (RAM.SIZE_CACHE_CONTROL / 4)).Clear();
+            new Span<uint>(RAM.SCRATCHPAD, (int)(RAM.SIZE_SCRATCHPAD / 4)).Clear();
             RAM.HW_REGS[0] = 0x1F000000;
             RAM.HW_REGS[1] = 0x1F802000;
             gpu.Reset();

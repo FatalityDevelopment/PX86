@@ -1,7 +1,7 @@
 namespace PX86.GBASPEmulator.Debugger
 {
     // The backend is a placeholder. Version and host audio commands are handled
-    // by its IPINE adapter; hardware commands must wait for the console core.
+    // by its remote adapter; hardware commands must wait for the console core.
     // TODO: Link the implemented CPU/bus/renderer/input owners when available.
     // Define register/CPU selectors, loaded-game metadata and completion callbacks
     // before adding memory, execution control, save states or debugger services.

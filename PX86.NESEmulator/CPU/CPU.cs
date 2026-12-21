@@ -33,7 +33,6 @@ namespace PX86.NESEmulator.CPU
 
         public void Dispose()
         {
-            if (decodeCache != null) NativeMemory.Free(decodeCache);
             if (runState != null) NativeMemory.Free(runState);
             decodeCache = null;
             runState = null;
@@ -47,7 +46,7 @@ namespace PX86.NESEmulator.CPU
         public void Init()
         {
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
-            decodeCache = (M6502.ICacheEntry*)NativeMemory.AllocZeroed((nuint)(0x800 + 0x2000), (nuint)sizeof(M6502.ICacheEntry));
+            decodeCache = (M6502.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
             InitializeExecTable();
             // Use the authoritative assembly decoder once to cache instruction widths.
             byte[] probe = new byte[3];

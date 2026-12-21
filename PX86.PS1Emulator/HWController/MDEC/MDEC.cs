@@ -25,6 +25,8 @@ namespace PX86.PS1Emulator.HWController
         {
             Array.Clear(quant);
             Array.Clear(scale);
+            Array.Clear(intermediate);
+            qScale = 0;
             WriteControl(0x80000000);
         }
 

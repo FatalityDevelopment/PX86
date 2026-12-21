@@ -20,8 +20,12 @@ namespace PX86.N64Emulator
             writer.Write(State->DividerInput);
             writer.Write(State->DividerResult);
             writer.Write(State->DividerHigh != 0);
-            writer.Write(State->ScalarStage0);
-            writer.Write(State->ScalarStage1);
+            writer.Write(State->Stages.S0);
+            writer.Write(State->Stages.S1);
+            writer.Write(State->Stages.V0);
+            writer.Write(State->Stages.V1);
+            writer.Write(State->Stages.V2);
+            writer.Write(singleIssue);
         }
 
         internal void ReadState(BinaryReader reader, int version)
@@ -40,8 +44,12 @@ namespace PX86.N64Emulator
             State->DividerInput = reader.ReadInt32();
             State->DividerResult = reader.ReadInt32();
             State->DividerHigh = reader.ReadBoolean() ? (byte)1 : (byte)0;
-            State->ScalarStage0 = version >= 22 ? reader.ReadUInt32() : 0;
-            State->ScalarStage1 = version >= 22 ? reader.ReadUInt32() : 0;
+            State->Stages.S0 = version >= 22 ? reader.ReadUInt32() : 0;
+            State->Stages.S1 = version >= 22 ? reader.ReadUInt32() : 0;
+            State->Stages.V0 = version >= 24 ? reader.ReadUInt32() : 0;
+            State->Stages.V1 = version >= 24 ? reader.ReadUInt32() : 0;
+            State->Stages.V2 = version >= 24 ? reader.ReadUInt32() : 0;
+            singleIssue = version >= 24 ? reader.ReadBoolean() : State->IsBranching != 0;
             System.Runtime.InteropServices.NativeMemory.Clear(instructionCache, 1024 * (nuint)sizeof(PX86.RSP.ICacheEntry));
             JITx86_RSP.ResetJitMetadata();
             FaultPC = FaultInstruction = 0;

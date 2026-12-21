@@ -260,7 +260,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // in-range at the very top of the backing array.
             uint addr = (cpu.GPr[ic.Rs].u32_1 + (uint)ic.MacroOffset16) & ~0xFu;
 
-            uint[] backing;
+            uint* backing;
             uint index;
 
             if ((addr & 0xF0000000u) == 0x70000000u)
@@ -351,7 +351,7 @@ namespace PX86.PS2Emulator.VU.VU0
             // in-range at the very top of the backing array.
             uint addr = (cpu.GPr[ic.Rs].u32_1 + (uint)ic.MacroOffset16) & ~0xFu;
 
-            uint[] backing;
+            uint* backing;
             uint index;
 
             if ((addr & 0xF0000000u) == 0x70000000u)

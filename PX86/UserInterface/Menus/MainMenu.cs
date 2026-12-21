@@ -10,7 +10,7 @@ using PX86.GameDatabase;
 namespace PX86.Menus
 {
     /// <summary>The host-only console carousel and persistent game-library menu.</summary>
-    public sealed class MainMenu : UIPage
+    public sealed partial class MainMenu : UIPage
     {
         // UI-only placeholders. No cheat file format or game-library storage is assumed.
         private struct CheatRow
@@ -31,16 +31,20 @@ namespace PX86.Menus
         private const uint Divider = 0x00483B32;
         private const int ConsoleStripBottom = 88;
         private const int ListTop = 125;
-        private const int ListRowHeight = 48;
-        private const int VisibleListRows = 6;
+        private const int LibraryHeight = 288;
+        private int visibleListRows = 6;
+        private int ListRowHeight => LibraryHeight / visibleListRows;
         private const int ListScrollbarX = 463;
         private const int DetailedScrollbarX = 453;
         private static readonly UIRect SelectAllBounds = new(13, 114, 53, 14);
-        private static readonly UIRect SortButtonBounds = new(218, 97, 65, 27);
-        private static readonly UIRect SortMenuBounds = new(207, 127, 198, 192);
-        private static readonly UIRect ListViewBounds = new(291, 96, 27, 28);
-        private static readonly UIRect DetailedViewBounds = new(322, 96, 27, 28);
-        private static readonly string[] SortOptions =
+        private static readonly UIRect BatchRefreshBounds = new(68, 114, 14, 11);
+        private static readonly UIRect SearchBounds = new(141, 96, 131, 19);
+        private static readonly UIRect SearchClearBounds = new(253, 96, 19, 19);
+        private static readonly UIRect SortButtonBounds = new(277, 96, 48, 19);
+        private static readonly UIRect SortMenuBounds = new(257, 117, 198, 192);
+        private static readonly UIRect ListViewBounds = new(330, 96, 20, 19);
+        private static readonly UIRect DetailedViewBounds = new(354, 96, 20, 19);
+        internal static readonly string[] SortOptions =
         [
             "Name: A-Z", "Name: Z-A", "Most Played", "Least Played", "Longest Played", "Shortest Played"
         ];
@@ -76,8 +80,8 @@ namespace PX86.Menus
         private readonly ConsoleLibrary consoleLibrary = new();
         private readonly MenuFog fog = new();
         private GameLibrary gameLibrary = new();
-        // One permanently resident game library per registered console.
-        // Entries own their artwork bytes and are never reloaded on navigation.
+        // Keep searchable metadata for all consoles; saved covers are read
+        // and decoded on demand, independent of library navigation.
         private GameLibrary[] allGameLibraries = [];
 
         internal (string Name, string File)[] DiscLibrary(Consoles type)
@@ -98,13 +102,14 @@ namespace PX86.Menus
                 foreach (GameEntry game in allGameLibraries[i].Games)
                     if (string.Equals(game.FilePath, filePath, StringComparison.OrdinalIgnoreCase))
                     {
-                        // Hash the original encoded cover already resident in the library.
-                        // The server stores the identical SHA-256; no GDB format change.
-                        bool hasArtwork = (game.Artwork?.Length ?? 0) > 0 || game.ArtworkLength > 0;
+                        // Hash original encoded bytes, never the decoded thumbnail.
+                        bool hasArtwork = game.ArtworkLength > 0;
                         // GB can intentionally use a GBC cover via the existing
                         // compatibility resolver; retain that legacy route.
-                        string artworkKey = resolveArtworkKey && consoleType != (byte)Consoles.GameBoy && game.Artwork is { Length: > 0 }
-                            ? "art:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(game.Artwork))
+                        byte[] encoded = resolveArtworkKey && consoleType != (byte)Consoles.GameBoy && hasArtwork
+                            ? game.Artwork : [];
+                        string artworkKey = encoded.Length > 0
+                            ? "art:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(encoded))
                             : string.Empty;
                         return (game.Name, game.DatabaseId, hasArtwork, artworkKey);
                     }
@@ -116,7 +121,6 @@ namespace PX86.Menus
 
         private Task<List<GameInfo>>? importingGame;
         private Task<List<GameInfo>>? refreshingArtwork;
-        private string refreshingArtworkPath = string.Empty;
         private byte refreshingArtworkConsole;
         private int hoveredArtwork = -1;
         private readonly Queue<GameInfo> pendingImports = new();
@@ -136,6 +140,7 @@ namespace PX86.Menus
         private string gameLibraryPath = string.Empty;
         private readonly UIButton consoleSettingsButton;
         private readonly UIButton applicationSettingsButton;
+        private readonly UIButton exitButton;
         private readonly UIButton gameSettingsButton;
         private readonly UIButton addButton;
         private readonly UIButton deleteButton;
@@ -166,6 +171,11 @@ namespace PX86.Menus
         private int pendingGameSelection = -1;
         private string? pendingGamePath;
         private bool detailedView;
+        private string searchText = string.Empty;
+        private bool searchFocused;
+        private int searchCaret;
+        private bool searchSelectAll;
+        private int selectedUnresolvedArtwork;
         private int sortOrder;
         private bool sortMenuOpen;
         private int sortHover = -1;
@@ -195,7 +205,7 @@ namespace PX86.Menus
         private readonly List<CheatRow> savedCheats = new();
         private readonly List<CheatRow> workingCheats = new();
         private int cheatConsole = -1;
-        private int cheatGame = -1;
+        private string cheatGamePath = string.Empty;
         private string editedCheatName = string.Empty;
         private int selectedCheat = -1;
         private int patchListOffset;
@@ -248,6 +258,7 @@ namespace PX86.Menus
         // Intentional integration points only: the menu never changes emulator state.
         public Action<string>? SystemSettingsRequested;
         public Action? ApplicationSettingsRequested;
+        public Action? ExitRequested;
         public Action<string, string?>? ActiveGameTitleRequested;
 
         public MainMenu() : base("MainMenu", "Library")
@@ -257,6 +268,7 @@ namespace PX86.Menus
 
             consoleSettingsButton = new UIButton("Console Settings", new UIRect(471, 120, 158, 25), OpenSystemSettings) { MenuStyle = true };
             applicationSettingsButton = new UIButton("Settings", new UIRect(538, 3, 95, 27), () => ApplicationSettingsRequested?.Invoke()) { MenuStyle = true };
+            exitButton = new UIButton("Exit", new UIRect(7, 3, 48, 27), () => ExitRequested?.Invoke()) { MenuStyle = true };
             gameSettingsButton = new UIButton("Game Settings", new UIRect(471, 147, 158, 25), () => OpenGameSettings()) { MenuStyle = true };
             addButton = new UIButton("Add", new UIRect(471, 183, 158, 25), AddGame) { MenuStyle = true };
             deleteButton = new UIButton("Delete", new UIRect(471, 210, 158, 25), DeleteGame) { MenuStyle = true };
@@ -267,6 +279,7 @@ namespace PX86.Menus
             editPatchesButton = new UIButton("Edit", new UIRect(446, 297, 68, 31), OpenPatchEditor) { MenuStyle = true };
             Add(consoleSettingsButton);
             Add(applicationSettingsButton);
+            Add(exitButton);
             Add(gameSettingsButton);
             Add(addButton);
             Add(deleteButton);
@@ -295,6 +308,8 @@ namespace PX86.Menus
         public override void OnShow()
         {
             detailedView = PX86.Settings.GetU8("game_library_view_mode") != 0;
+            int savedRows = PX86.Settings.GetU8("game_library_visible_rows");
+            visibleListRows = savedRows >= 3 && savedRows <= 10 ? savedRows : 6;
             int savedSort = PX86.Settings.GetU8("game_library_sort_order");
             sortOrder = savedSort < SortOptions.Length ? savedSort : 0;
             if (allGameLibraries.Length == 0) LoadConsoleLibrary();
@@ -303,6 +318,8 @@ namespace PX86.Menus
 
         public override void OnHide()
         {
+            searchFocused = false;
+            searchSelectAll = false;
             draggingConsole = false;
             draggingGame = false;
             draggingListScrollbar = false;
@@ -316,6 +333,7 @@ namespace PX86.Menus
             workingCheats.Clear();
             selectedCheat = -1;
             settingsTransition = 0;
+            editedArtwork = [];
             editField = 0;
             UpdateButtons();
             UIRasterCache.ClearArtwork();
@@ -340,8 +358,11 @@ namespace PX86.Menus
             if (!ConsoleAvailable() || selectedGame < 0 || selectedGame >= games.Length) return;
 
             byte type = consoles[selectedConsole].ConsoleType;
-            PX86.Settings.SetValue($"last_selected_game_index_{type}", (uint)selectedGame);
-            PX86.Settings.SetValue($"last_selected_game_path_{type}", games[selectedGame].FilePath ?? string.Empty);
+            PX86.Settings.SetValues(new Dictionary<string, string>
+            {
+                [$"last_selected_game_index_{type}"] = ((uint)selectedGame).ToString(),
+                [$"last_selected_game_path_{type}"] = games[selectedGame].FilePath ?? string.Empty
+            });
         }
 
         private void RestoreSelectedGame(bool finished = false)
@@ -362,7 +383,7 @@ namespace PX86.Menus
             selectedGame = index;
             displayedGame = index;
             detailedScrollTarget = index;
-            gameOffset = Math.Clamp(index - VisibleListRows / 2, 0, Math.Max(0, games.Length - VisibleListRows));
+            gameOffset = Math.Clamp(index - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
             pendingGameSelection = -1;
             pendingGamePath = null;
             UpdateButtons();
@@ -403,6 +424,7 @@ namespace PX86.Menus
                 UpdateButtons();
             }
 
+            SaveRestedSelection(deltaSeconds);
             string mounted = ConsoleAvailable() ? InsertedDisc((Consoles)consoles[selectedConsole].ConsoleType) : string.Empty;
             if (!string.Equals(mounted, lastDiscPath, StringComparison.OrdinalIgnoreCase))
             {
@@ -424,7 +446,10 @@ namespace PX86.Menus
                 : Math.Max(0, settingsTransition - transitionStep);
 
             if (previousTransition != settingsTransition && (settingsTransition == 0 || settingsTransition == 1))
+            {
+                if (settingsTransition == 0 && !editingGameSettings) editedArtwork = [];
                 UpdateButtons();
+            }
 
             if (savingLibrary?.IsCompleted == true)
             {
@@ -441,56 +466,54 @@ namespace PX86.Menus
             {
                 Task<List<GameInfo>> completed = refreshingArtwork;
                 refreshingArtwork = null;
-                if (completed.IsCompletedSuccessfully && completed.Result.Count == 1 &&
-                    completed.Result[0].Artwork.Length > 0)
+                int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == refreshingArtworkConsole);
+                int updated = 0;
+                if (completed.IsCompletedSuccessfully && consoleIndex >= 0)
                 {
-                    GameInfo resolved = completed.Result[0];
-                    int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == refreshingArtworkConsole);
-                    if (consoleIndex >= 0)
+                    GameLibrary library = allGameLibraries[consoleIndex];
+                    Dictionary<string, int> indices = new(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < library.Games.Length; i++)
+                        indices.TryAdd(library.Games[i].FilePath ?? string.Empty, i);
+                    foreach (GameInfo resolved in completed.Result)
                     {
-                        GameLibrary library = allGameLibraries[consoleIndex];
-                        int index = Array.FindIndex(library.Games, entry =>
-                            string.Equals(entry.FilePath, refreshingArtworkPath, StringComparison.OrdinalIgnoreCase));
-                        if (index >= 0)
-                        {
-                            GameEntry entry = library.Games[index];
-                            if ((entry.Artwork?.Length ?? 0) == 0 && entry.ArtworkLength == 0)
-                            {
-                                entry.Artwork = resolved.Artwork;
-                                entry.ArtworkLength = resolved.Artwork.Length;
-                                if (resolved.DatabaseId > 0) entry.DatabaseId = resolved.DatabaseId;
-                                library.Games[index] = entry;
+                        if (resolved.Artwork.Length == 0) continue;
+                        if (!indices.TryGetValue(resolved.FilePath, out int index) || !NeedsArtworkRefresh(library.Games[index])) continue;
 
-                                // Use the existing Games.gdb save path. The library owns
-                                // the original title, play history, and per-game settings.
-                                if (consoleIndex == selectedConsole && savingLibrary == null)
-                                {
-                                    games = library.Games;
-                                    SaveGameLibrary("Artwork refreshed.", "Artwork updated, but saving the library failed.");
-                                }
-                                else
-                                {
-                                    GameLibrary snapshot = new(consoles[consoleIndex].ConsoleType);
-                                    snapshot.Games = (GameEntry[])library.Games.Clone();
-                                    string path = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", consoles[consoleIndex].Name, "Games.gdb");
-                                    savingLibraryPath = path;
-                                    saveSuccess = "Artwork refreshed.";
-                                    saveFailure = "Artwork updated, but saving the library failed.";
-                                    Task<bool>? previousSave = savingLibrary;
-                                    savingLibrary = previousSave == null
-                                        ? Task.Run(() => snapshot.Save(path))
-                                        : previousSave.ContinueWith(_ => snapshot.Save(path), TaskScheduler.Default);
-                                    UpdateButtons();
-                                }
-                            }
+                        GameEntry entry = library.Games[index];
+                        entry.Artwork = resolved.Artwork;
+                        if (resolved.DatabaseId > 0) entry.DatabaseId = resolved.DatabaseId;
+                        library.Games[index] = entry;
+                        updated++;
+                    }
+                    if (updated > 0)
+                    {
+                        string success = $"Artwork refreshed: {updated}/{completed.Result.Count}.";
+                        string failure = "Artwork updated, but saving the library failed.";
+                        if (consoleIndex == selectedConsole)
+                        {
+                            // Artwork changes neither title nor sort order.
+                            games = searchText.Length == 0 ? library.Games : library.Games.Where(MatchesSearch).ToArray();
+                            SaveGameLibrary(success, failure);
+                        }
+                        else
+                        {
+                            GameLibrary snapshot = new(consoles[consoleIndex].ConsoleType);
+                            snapshot.Games = (GameEntry[])library.Games.Clone();
+                            string path = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", consoles[consoleIndex].Name, "Games.gdb");
+                            savingLibraryPath = path;
+                            saveSuccess = success;
+                            saveFailure = failure;
+                            Task<bool>? previousSave = savingLibrary;
+                            savingLibrary = previousSave == null
+                                ? Task.Run(() => snapshot.Save(path))
+                                : previousSave.ContinueWith(_ => snapshot.Save(path), TaskScheduler.Default);
                         }
                     }
                 }
-                else
-                {
-                    status = completed.IsCompletedSuccessfully ? "No artwork found in GameDB." : "GameDB artwork refresh failed.";
-                }
+                if (updated == 0)
+                    status = completed.IsCompletedSuccessfully ? "No artwork received from GameDB." : "GameDB artwork refresh failed.";
                 hoveredArtwork = -1;
+                UpdateButtons();
             }
 
             if (importingGame?.IsCompleted == true)
@@ -625,14 +648,18 @@ namespace PX86.Menus
                 // to its right, below the heading rather than beside LIBRARY.
                 DrawLibraryCheckbox(canvas, 16, 120, canCheck && checkedGamePaths.Count == games.Length, canCheck);
                 canvas.DrawText("Select All", new UIRect(25, 115, 40, 13), 8, false, MutedText);
+                if (selectedUnresolvedArtwork > 0)
+                    DrawRefreshIcon(canvas, BatchRefreshBounds, 3.8f, 1.2f, 2.5f,
+                        CanRefreshArtwork() ? MainText : MutedText);
             }
             canvas.DrawText("LIBRARY", new UIRect(detailedView ? 24 : 38, 93, 100, 22), 17, true, MainText, true);
+            DrawSearch(canvas);
             DrawSortButton(canvas);
             DrawViewToggle(canvas);
             string countText = checkedGamePaths.Count > 0
                 ? $"{checkedGamePaths.Count} SELECTED" : games.Length == 1 ? "1 GAME" : $"{games.Length} GAMES";
-            canvas.DrawText(countText, new UIRect(356, 100, 101, 19), 9, false, SecondaryText);
-            if (importingGame != null) DrawSpinner(canvas, 441, 110, 7);
+            canvas.DrawText(countText, new UIRect(378, 96, 79, 19), 8, false, SecondaryText);
+            if (importingGame != null || refreshingArtwork != null) DrawSpinner(canvas, 450, 120, 4);
             canvas.DrawLine(463, 112, 463, 389, Divider);
             // Small divider separates the global Settings and library-management controls.
             canvas.DrawLine(490, 177, 614, 177, Divider);
@@ -658,8 +685,8 @@ namespace PX86.Menus
             }
             else if (games.Length == 0)
             {
-                canvas.DrawText("NO GAMES ADDED", new UIRect(45, 232, 385, 34), 20, true, MainText);
-                canvas.DrawText("Select Add to build your library.",
+                canvas.DrawText(searchText.Length == 0 ? "NO GAMES ADDED" : "NO MATCHING GAMES", new UIRect(45, 232, 385, 34), 20, true, MainText);
+                canvas.DrawText(searchText.Length == 0 ? "Select Add to build your library." : "Change or clear your search.",
                     new UIRect(42, 272, 392, 24), 13, false, SecondaryText);
             }
             else if (detailedView)
@@ -669,9 +696,9 @@ namespace PX86.Menus
             }
             else
             {
-                for (int row = 0; row < VisibleListRows && gameOffset + row < games.Length; row++)
+                for (int row = 0; row < visibleListRows && gameOffset + row < games.Length; row++)
                     DrawGameRow(canvas, games[gameOffset + row], gameOffset + row, ListTop + row * ListRowHeight,
-                        row < VisibleListRows - 1 && gameOffset + row + 1 < games.Length);
+                        row < visibleListRows - 1 && gameOffset + row + 1 < games.Length);
 
                 DrawListScrollbar(canvas);
             }
@@ -1010,29 +1037,54 @@ namespace PX86.Menus
             canvas.DrawText(caption, new UIRect(bounds.X + 12, bounds.Y, bounds.Width - 24, bounds.Height), 14, false, enabled ? MainText : MutedText, true);
         }
 
+        private void DrawSearch(UIRenderContext canvas)
+        {
+            canvas.Tint(SearchBounds, Panel, 135);
+            canvas.DrawLine(SearchBounds.X, SearchBounds.Y + SearchBounds.Height,
+                SearchBounds.X + SearchBounds.Width, SearchBounds.Y + SearchBounds.Height, searchFocused ? Accent : Divider);
+            string text = searchText.Length == 0 && !searchFocused ? "Search..." : searchText;
+            if (searchFocused) text = searchText.Insert(Math.Clamp(searchCaret, 0, searchText.Length), "│");
+            UIRect textBounds = new(SearchBounds.X + 4, SearchBounds.Y, SearchBounds.Width - 25, SearchBounds.Height);
+            if (searchFocused && searchSelectAll) canvas.Tint(textBounds, Accent, 55);
+            int clip = canvas.PushClip(textBounds);
+            // Keep the insertion point visible in a narrow toolbar field.
+            if (searchFocused && text.Length > 21)
+            {
+                int start = Math.Clamp(searchCaret - 16, 0, text.Length - 21);
+                text = text.Substring(start, Math.Min(21, text.Length - start));
+            }
+            canvas.DrawText(text, textBounds, 10, false, searchText.Length == 0 && !searchFocused ? MutedText : MainText, true);
+            canvas.PopClip(clip);
+            if (searchText.Length != 0)
+            {
+                canvas.DrawLine(259, 102, 266, 109, SecondaryText, 1.4f);
+                canvas.DrawLine(266, 102, 259, 109, SecondaryText, 1.4f);
+            }
+        }
+
         private void DrawViewToggle(UIRenderContext canvas)
         {
             uint listInk = detailedView ? MutedText : Accent;
             uint detailInk = detailedView ? Accent : MutedText;
             for (int i = 0; i < 3; i++)
-                canvas.DrawLine(298, 105 + i * 4, 310, 105 + i * 4, listInk, 2);
-            canvas.DrawLine(297, 120, 311, 120, listInk);
-            canvas.DrawLine(330, 105, 341, 105, detailInk, 2);
-            canvas.DrawLine(330, 105, 330, 113, detailInk, 2);
-            canvas.DrawLine(341, 105, 341, 113, detailInk, 2);
-            canvas.DrawLine(330, 113, 341, 113, detailInk, 2);
-            canvas.DrawLine(329, 120, 342, 120, detailInk);
+                canvas.DrawLine(334, 100 + i * 4, 346, 100 + i * 4, listInk, 1.5f);
+            canvas.DrawLine(334, 112, 346, 112, listInk);
+            canvas.DrawLine(358, 100, 370, 100, detailInk, 1.5f);
+            canvas.DrawLine(358, 100, 358, 108, detailInk, 1.5f);
+            canvas.DrawLine(370, 100, 370, 108, detailInk, 1.5f);
+            canvas.DrawLine(358, 108, 370, 108, detailInk, 1.5f);
+            canvas.DrawLine(358, 112, 370, 112, detailInk);
         }
 
         private void DrawSortButton(UIRenderContext canvas)
         {
-            bool enabled = ConsoleAvailable() && importingGame == null && savingLibrary == null && games.Length > 0;
+            bool enabled = ConsoleAvailable() && importingGame == null && savingLibrary == null && gameLibrary.Games.Length > 0;
             canvas.Tint(SortButtonBounds, Panel, sortMenuOpen ? (byte)135 : (byte)65);
-            canvas.DrawText("SORT", new UIRect(225, 100, 39, 21), 11, sortMenuOpen, enabled ? (sortMenuOpen ? Accent : SecondaryText) : MutedText);
+            canvas.DrawText("SORT", new UIRect(279, 96, 32, 19), 10, sortMenuOpen, enabled ? (sortMenuOpen ? Accent : SecondaryText) : MutedText);
             uint ink = enabled ? Accent : MutedText;
-            canvas.DrawLine(267, 107, 271, 112, ink);
-            canvas.DrawLine(271, 112, 275, 107, ink);
-            if (sortMenuOpen) canvas.DrawLine(219, 123, 282, 123, Accent, 2);
+            canvas.DrawLine(313, 103, 317, 108, ink);
+            canvas.DrawLine(317, 108, 321, 103, ink);
+            if (sortMenuOpen) canvas.DrawLine(278, 115, 324, 115, Accent, 2);
         }
 
         private void DrawSortMenu(UIRenderContext canvas)
@@ -1042,20 +1094,43 @@ namespace PX86.Menus
             canvas.DrawLine(SortMenuBounds.X + 1, SortMenuBounds.Y, SortMenuBounds.X + SortMenuBounds.Width - 1, SortMenuBounds.Y, Accent);
             for (int i = 0; i < SortOptions.Length; i++)
             {
-                UIRect row = new(SortMenuBounds.X + 7, SortMenuBounds.Y + 8 + i * 29, SortMenuBounds.Width - 14, 29);
+                UIRect row = SortRowBounds(i);
                 if (i == sortHover) canvas.Tint(row, Accent, 57);
                 if (i == sortOrder) canvas.Fill(new UIRect(row.X + 2, row.Y + 6, 3, 17), Accent, 1);
                 canvas.DrawText(SortOptions[i], new UIRect(row.X + 14, row.Y + 3, row.Width - 19, 22), 12, i == sortOrder, i == sortOrder ? MainText : SecondaryText);
             }
         }
 
+        private bool MatchesSearch(GameEntry game) =>
+            (game.Name ?? string.Empty).Contains(searchText, StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileNameWithoutExtension((game.FilePath ?? string.Empty).AsSpan()).Contains(searchText.AsSpan(), StringComparison.OrdinalIgnoreCase);
+
         private void SortLibraryEntries()
         {
-            if (gameLibrary.Games == null || gameLibrary.Games.Length == 0) return;
             int mode = sortOrder < 2 ? 0 : sortOrder < 4 ? 1 : 2;
             bool ascending = sortOrder == 0 || sortOrder == 3 || sortOrder == 5;
             gameLibrary.Sort(mode, ascending);
-            games = gameLibrary.Games;
+            GameEntry[] entries = gameLibrary.Games ?? [];
+            games = searchText.Length == 0 ? entries : entries.Where(MatchesSearch).ToArray();
+            if (checkedGamePaths.Count > 0) checkedGamePaths.IntersectWith(games.Select(entry => entry.FilePath));
+        }
+
+        private void SetSearchText(string text)
+        {
+            if (string.Equals(searchText, text, StringComparison.Ordinal)) return;
+            string? selectedPath = CurrentGame()?.FilePath;
+            searchText = text;
+            GameEntry[] entries = ConsoleAvailable() ? gameLibrary.Games ?? [] : [];
+            games = searchText.Length == 0 ? entries : entries.Where(MatchesSearch).ToArray();
+            checkedGamePaths.Clear();
+            SelectionChanged();
+            selectedGame = Array.FindIndex(games, entry => string.Equals(entry.FilePath, selectedPath, StringComparison.OrdinalIgnoreCase));
+            if (selectedGame < 0) selectedGame = 0;
+            displayedGame = detailedScrollTarget = selectedGame;
+            gameOffset = Math.Clamp(selectedGame - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
+            carouselSelectionPendingSave = false;
+            hoveredArtwork = -1;
+            UpdateButtons();
         }
 
         private void SelectSort(int order)
@@ -1078,11 +1153,11 @@ namespace PX86.Menus
 
         private void DrawListScrollbar(UIRenderContext canvas)
         {
-            if (games.Length <= VisibleListRows) return;
+            if (games.Length <= visibleListRows) return;
 
-            int trackHeight = VisibleListRows * ListRowHeight;
-            int thumbHeight = Math.Max(22, trackHeight * VisibleListRows / games.Length);
-            int scrollRange = games.Length - VisibleListRows;
+            int trackHeight = visibleListRows * ListRowHeight;
+            int thumbHeight = Math.Max(22, trackHeight * visibleListRows / games.Length);
+            int scrollRange = games.Length - visibleListRows;
             float thumbTop = ListTop + (trackHeight - thumbHeight) * gameOffset / (float)scrollRange;
 
             // The library/action divider doubles as the clickable scroll track.
@@ -1095,7 +1170,7 @@ namespace PX86.Menus
         {
             if (games.Length <= 1) return;
 
-            const int trackHeight = VisibleListRows * ListRowHeight;
+            const int trackHeight = LibraryHeight;
             int thumbHeight = Math.Max(24, trackHeight / games.Length);
             float thumbTop = ListTop + (trackHeight - thumbHeight) * (float)(displayedGame / (games.Length - 1));
             canvas.DrawLine(DetailedScrollbarX, ListTop, DetailedScrollbarX, ListTop + trackHeight, Divider, 3);
@@ -1107,7 +1182,7 @@ namespace PX86.Menus
         {
             if (games.Length <= 1) return;
 
-            const int trackHeight = VisibleListRows * ListRowHeight;
+            const int trackHeight = LibraryHeight;
             int thumbHeight = Math.Max(24, trackHeight / games.Length);
             float thumbTop = canvas.ToVirtualY(y) - ListTop - detailedScrollbarGrabOffset;
             double position = Math.Clamp(thumbTop / (trackHeight - thumbHeight), 0, 1);
@@ -1118,11 +1193,11 @@ namespace PX86.Menus
 
         private void ScrollListTo(UIRenderContext canvas, int y)
         {
-            int scrollRange = games.Length - VisibleListRows;
+            int scrollRange = games.Length - visibleListRows;
             if (scrollRange <= 0) return;
 
-            int trackHeight = VisibleListRows * ListRowHeight;
-            int thumbHeight = Math.Max(22, trackHeight * VisibleListRows / games.Length);
+            int trackHeight = visibleListRows * ListRowHeight;
+            int thumbHeight = Math.Max(22, trackHeight * visibleListRows / games.Length);
             float thumbStart = canvas.ToVirtualY(y) - ListTop - scrollbarGrabOffset;
             gameOffset = Math.Clamp((int)Math.Round(thumbStart * scrollRange / (trackHeight - thumbHeight)), 0, scrollRange);
         }
@@ -1194,7 +1269,17 @@ namespace PX86.Menus
         {
             if (artwork != null && artwork.Length > 0 && canvas.DrawArtwork(key, artwork, bounds, alpha))
                 return true;
+            return DrawFallbackArtwork(canvas, mediaType, bounds, alpha);
+        }
 
+        private bool DrawLibraryArtwork(UIRenderContext canvas, GameEntry game, UIRect bounds, float alpha = 1.0f)
+        {
+            if (game.Cover != null && canvas.DrawLibraryArtwork(game.Cover, bounds, alpha)) return true;
+            return DrawFallbackArtwork(canvas, game.MediaType, bounds, alpha);
+        }
+
+        private bool DrawFallbackArtwork(UIRenderContext canvas, byte mediaType, UIRect bounds, float alpha)
+        {
             if (mediaType == 1 && DefaultExecutableArtwork.Length > 0)
                 return canvas.DrawArtwork("default-executable", DefaultExecutableArtwork, bounds, alpha);
 
@@ -1231,6 +1316,11 @@ namespace PX86.Menus
                 // The short gap below the icon keeps the console one visual unit.
                 if (index == selectedConsole)
                     canvas.Glow(new UIRect(cx - 80, 0, 160, 80), console.BackColor, (float)Math.Max(0, 1 - distance / 2.5) * (console.Enabled ? 1.0f : 0.45f));
+                // The highlighted console's own glow brightens; another one lights up in its color.
+                float lit = HighlightOf(ConsoleTarget, index, index == selectedConsole);
+                if (lit > 0)
+                    canvas.Glow(index == selectedConsole ? new UIRect(cx - 95, -8, 190, 96) : new UIRect(cx - 68, 2, 136, 72),
+                        console.BackColor, lit * (index == selectedConsole ? 1.0f : 0.9f));
                 UIRect artwork = new(cx - w / 2, 4 + (43 - h) / 2, w, h);
                 if (console.Artwork == null || console.Artwork.Length == 0 ||
                     !canvas.DrawArtwork($"console:{index}", console.Artwork, artwork, alpha))
@@ -1256,7 +1346,7 @@ namespace PX86.Menus
         }
 
         private static bool NeedsArtworkRefresh(GameEntry game) =>
-            game.MediaType != 1 && (game.Artwork?.Length ?? 0) == 0 && game.ArtworkLength == 0;
+            game.MediaType != 1 && game.ArtworkLength == 0;
 
         private UIRect DetailedArtworkRect(int index)
         {
@@ -1272,7 +1362,10 @@ namespace PX86.Menus
         private UIRect ArtworkRefreshBounds(int index)
         {
             if (!detailedView)
-                return new UIRect(60, ListTop + (index - gameOffset) * ListRowHeight + 24, 18, 18);
+            {
+                int size = Math.Min(18, ListRowHeight - 6);
+                return new UIRect(80 - size - 2, ListTop + (index - gameOffset + 1) * ListRowHeight - size - 3, size, size);
+            }
 
             UIRect artwork = DetailedArtworkRect(index);
             return new UIRect(artwork.X + artwork.Width - 33, artwork.Y + artwork.Height - 33, 26, 26);
@@ -1284,49 +1377,62 @@ namespace PX86.Menus
                 index < 0 || index >= games.Length || !NeedsArtworkRefresh(games[index])) return;
 
             UIRect bounds = ArtworkRefreshBounds(index);
-            canvas.Fill(bounds, SelectedPanel, (int)(bounds.Width / 2));
+            DrawRefreshIcon(canvas, bounds, detailedView ? 7.5f : 5.2f,
+                detailedView ? 1.8f : 1.5f, detailedView ? 4.4f : 3.2f, MainText);
+        }
 
+        private static void DrawRefreshIcon(UIRenderContext canvas, UIRect bounds, float radius, float thickness, float headSize, uint ink)
+        {
+            canvas.Fill(bounds, SelectedPanel, (int)(bounds.Width / 2));
             float cx = bounds.X + bounds.Width / 2;
             float cy = bounds.Y + bounds.Height / 2;
-            float radius = detailedView ? 7.5f : 5.2f;
             float start = -2.4f;
             float end = 2.65f;
-            float thickness = detailedView ? 1.8f : 1.5f;
             const int segments = 15;
             for (int segment = 0; segment < segments; segment++)
             {
                 float a = start + (end - start) * segment / segments;
                 float b = start + (end - start) * (segment + 1) / segments;
                 canvas.DrawLine(cx + MathF.Cos(a) * radius, cy + MathF.Sin(a) * radius,
-                    cx + MathF.Cos(b) * radius, cy + MathF.Sin(b) * radius, MainText, thickness);
+                    cx + MathF.Cos(b) * radius, cy + MathF.Sin(b) * radius, ink, thickness);
             }
 
             float tipX = cx + MathF.Cos(end) * radius;
             float tipY = cy + MathF.Sin(end) * radius;
-            float headSize = detailedView ? 4.4f : 3.2f;
             float tangentX = -MathF.Sin(end);
             float tangentY = MathF.Cos(end);
             float normalX = MathF.Cos(end);
             float normalY = MathF.Sin(end);
             canvas.DrawLine(tipX, tipY,
                 tipX - tangentX * headSize + normalX * headSize * 0.55f,
-                tipY - tangentY * headSize + normalY * headSize * 0.55f, MainText, thickness);
+                tipY - tangentY * headSize + normalY * headSize * 0.55f, ink, thickness);
             canvas.DrawLine(tipX, tipY,
                 tipX - tangentX * headSize - normalX * headSize * 0.55f,
-                tipY - tangentY * headSize - normalY * headSize * 0.55f, MainText, thickness);
+                tipY - tangentY * headSize - normalY * headSize * 0.55f, ink, thickness);
         }
+
+        private bool CanRefreshArtwork() => ConsoleAvailable() && refreshingArtwork == null &&
+            importingGame == null && savingLibrary == null && pendingImports.Count == 0 && !importActive;
 
         private void BeginArtworkRefresh(int index)
         {
-            if (refreshingArtwork != null || importingGame != null || savingLibrary != null ||
-                !ConsoleAvailable() || index < 0 || index >= games.Length || !NeedsArtworkRefresh(games[index])) return;
-
-            GameEntry entry = games[index];
-            refreshingArtworkPath = entry.FilePath;
+            if (!CanRefreshArtwork()) return;
+            GameEntry[] entries;
+            if (index >= 0)
+            {
+                if (index >= games.Length || !NeedsArtworkRefresh(games[index])) return;
+                entries = [games[index]];
+            }
+            else
+            {
+                entries = games.Where(entry => checkedGamePaths.Contains(entry.FilePath) && NeedsArtworkRefresh(entry)).ToArray();
+            }
+            if (entries.Length == 0) return;
             refreshingArtworkConsole = consoles[selectedConsole].ConsoleType;
-            refreshingArtwork = GameDB.ResolveLibraryArtworkAsync([entry], refreshingArtworkConsole);
+            refreshingArtwork = GameDB.ResolveLibraryArtworkAsync(entries, refreshingArtworkConsole);
             hoveredArtwork = -1;
-            status = "Checking GameDB for artwork...";
+            status = $"Checking GameDB for artwork ({entries.Length})...";
+            UpdateButtons();
         }
 
         private int ArtworkAtPointer(UIRenderContext canvas, int x, int y)
@@ -1337,11 +1443,11 @@ namespace PX86.Menus
 
             if (!detailedView)
             {
-                for (int row = 0; row < VisibleListRows && gameOffset + row < games.Length; row++)
+                for (int row = 0; row < visibleListRows && gameOffset + row < games.Length; row++)
                 {
                     int index = gameOffset + row;
                     if (NeedsArtworkRefresh(games[index]) &&
-                        canvas.HitTest(new UIRect(38, ListTop + row * ListRowHeight + 2, 42, 44), x, y))
+                        canvas.HitTest(new UIRect(38, ListTop + row * ListRowHeight + 2, 42, ListRowHeight - 4), x, y))
                         return index;
                 }
                 return -1;
@@ -1365,24 +1471,39 @@ namespace PX86.Menus
         private void DrawGameRow(UIRenderContext canvas, GameEntry game, int index, int top, bool dividerBelow)
         {
             bool selected = index == selectedGame;
-            if (selected) canvas.Tint(new UIRect(25, top + 1, 426, ListRowHeight - 2), Accent, 49);
-            if (dividerBelow) canvas.DrawLine(27, top + ListRowHeight - 1, 445, top + ListRowHeight - 1, selected ? SelectedPanel : Divider);
-            if (selected) canvas.Fill(new UIRect(25, top + 3, 3, ListRowHeight - 6), Accent, 1);
-            DrawLibraryCheckbox(canvas, 16, top + 21.5f, checkedGamePaths.Contains(game.FilePath));
-            if (!DrawGameArtwork(canvas, ArtworkKey(index), game.Artwork, game.MediaType, new UIRect(38, top + 2, 42, 44), gameIndex: index))
+            int height = ListRowHeight;
+            if (selected) canvas.Tint(new UIRect(25, top + 1, 426, height - 2), Accent, 49);
+            if (dividerBelow) canvas.DrawLine(27, top + height - 1, 445, top + height - 1, selected ? SelectedPanel : Divider);
+            if (selected) canvas.Fill(new UIRect(25, top + 3, 3, height - 6), Accent, 1);
+            DrawLibraryCheckbox(canvas, 16, top + height / 2.0f - 2.5f, checkedGamePaths.Contains(game.FilePath));
+            UIRect artwork = new(38, top + 2, 42, height - 4);
+            if (!DrawLibraryArtwork(canvas, game, artwork))
             {
-                canvas.DrawText("GAME", new UIRect(38, top + 8, 42, 17), 11, true, Accent);
-                canvas.DrawText("ART", new UIRect(38, top + 24, 42, 15), 10, false, SecondaryText);
+                if (height >= 43)
+                {
+                    canvas.DrawText("GAME", new UIRect(38, top + height / 2 - 16, 42, 17), 11, true, Accent);
+                    canvas.DrawText("ART", new UIRect(38, top + height / 2, 42, 15), 10, false, SecondaryText);
+                }
+                else canvas.DrawText("NO ART", artwork, 9, false, SecondaryText);
             }
-            canvas.DrawText(game.Name, new UIRect(90, top + 1, 347, 17), 13, true,
-                selected ? MainText : SecondaryText, true);
-            canvas.DrawText("Media Type: " + MediaTypeName(game.MediaType), new UIRect(90, top + 17, 347, 14), 10,
-                false, SecondaryText, true);
+
             string count = game.TimesPlayed == 1 ? "1 time played" : $"{game.TimesPlayed:N0} times played";
-            canvas.DrawText($"{count}     •     {FormatPlayTime(game)} played",
-                new UIRect(90, top + 31, 347, 13), 10, false, MutedText, true);
+            if (height >= 43)
+            {
+                float line = height / 3.0f;
+                canvas.DrawText(game.Name, new UIRect(90, top + 1, 347, line), 13, true, selected ? MainText : SecondaryText, true);
+                canvas.DrawText("Media Type: " + MediaTypeName(game.MediaType), new UIRect(90, top + line, 347, line), 10, false, SecondaryText, true);
+                canvas.DrawText($"{count}     •     {FormatPlayTime(game)} played", new UIRect(90, top + line * 2, 347, line - 1), 10, false, MutedText, true);
+            }
+            else
+            {
+                float line = height / 2.0f;
+                canvas.DrawText(game.Name, new UIRect(90, top + 1, 347, line), 11, true, selected ? MainText : SecondaryText, true);
+                canvas.DrawText($"{MediaTypeName(game.MediaType)}  •  {count}  •  {FormatPlayTime(game)} played",
+                    new UIRect(90, top + line, 347, line - 1), 9, false, MutedText, true);
+            }
             DrawArtworkRefresh(canvas, index);
-            if (IsInsertedDisc(game)) DrawInsertedDisc(canvas, 431, top + 23);
+            if (IsInsertedDisc(game)) DrawInsertedDisc(canvas, 431, top + height / 2.0f);
         }
 
         private void DrawDetailedView(UIRenderContext canvas, GameEntry[] games)
@@ -1419,7 +1540,7 @@ namespace PX86.Menus
                 float top = relative < 0 ? 166.0f - extension : 364.0f + extension - height;
                 UIRect artworkRect = new(40 + (174 - width) / 2, top, width, height);
                 GameEntry game = games[index];
-                if (!DrawGameArtwork(canvas, ArtworkKey(index), game.Artwork, game.MediaType, artworkRect, opacity, index))
+                if (!DrawLibraryArtwork(canvas, game, artworkRect, opacity))
                     canvas.DrawText("NO ARTWORK", artworkRect, Math.Max(10, (int)(13 * scale)), false, Mix(Panel, SecondaryText, opacity));
                 DrawArtworkRefresh(canvas, index);
             }
@@ -1436,7 +1557,8 @@ namespace PX86.Menus
             GameEntry focused = games[selectedGame];
             canvas.DrawParagraph(focused.Name, new UIRect(226, 150, 207, 105), 17, MainText, true);
             canvas.DrawText("Media Type: " + MediaTypeName(focused.MediaType), new UIRect(226, 264, 207, 20), 13, false, SecondaryText, true);
-            canvas.DrawLine(226, 304, 432, 304, Divider);
+            // The covers stay untouched; the rule under the title shows that they are highlighted.
+            canvas.DrawLine(226, 304, 432, 304, Mix(Divider, Accent, HighlightOf(GameTarget, SelectedPart, true)));
             canvas.DrawText(focused.TimesPlayed == 1 ? "Played 1 time" : $"Played {focused.TimesPlayed:N0} times",
                 new UIRect(226, 318, 205, 19), 12, false, MainText, true);
             canvas.DrawText($"Total time: {FormatPlayTime(focused)}",
@@ -1467,9 +1589,9 @@ namespace PX86.Menus
         internal void PrepareTracking(string file)
         {
             if (string.IsNullOrWhiteSpace(file) || !ConsoleAvailable()) return;
-            int gameIndex = Array.FindIndex(games, game => string.Equals(game.FilePath, file, StringComparison.OrdinalIgnoreCase));
+            int gameIndex = Array.FindIndex(gameLibrary.Games, game => string.Equals(game.FilePath, file, StringComparison.OrdinalIgnoreCase));
             if (gameIndex < 0) return;
-            pendingPlayPath = games[gameIndex].FilePath;
+            pendingPlayPath = gameLibrary.Games[gameIndex].FilePath;
             pendingPlayConsoleType = consoles[selectedConsole].ConsoleType;
         }
 
@@ -1483,14 +1605,20 @@ namespace PX86.Menus
                 playSessionActive = true;
                 return;
             }
-            int index = Array.FindIndex(games, game => string.Equals(game.FilePath, pendingPlayPath, StringComparison.OrdinalIgnoreCase));
             int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == pendingPlayConsoleType);
-            if (index < 0 || consoleIndex < 0) return;
+            if (consoleIndex < 0) return;
+            GameLibrary library = allGameLibraries[consoleIndex];
+            int index = Array.FindIndex(library.Games, game => string.Equals(game.FilePath, pendingPlayPath, StringComparison.OrdinalIgnoreCase));
+            if (index < 0) return;
 
-            GameEntry game = games[index];
+            GameEntry game = library.Games[index];
             game.TimesPlayed++;
-            games[index] = game;
-            gameLibrary.Games[index] = game;
+            library.Games[index] = game;
+            if (consoleIndex == selectedConsole && searchText.Length != 0)
+            {
+                int visibleIndex = Array.FindIndex(games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));
+                if (visibleIndex >= 0) games[visibleIndex] = game;
+            }
 
             ConsoleLibrary.ConsoleEntry console = consoles[consoleIndex];
             console.TimesPlayed++;
@@ -1514,14 +1642,20 @@ namespace PX86.Menus
             if (elapsed <= 0) return;
             playSessionTicks = ticks;
 
-            int index = Array.FindIndex(games, game => string.Equals(game.FilePath, playSessionPath, StringComparison.OrdinalIgnoreCase));
             int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == playSessionConsoleType);
-            if (index < 0 || consoleIndex < 0) return;
+            if (consoleIndex < 0) return;
+            GameLibrary library = allGameLibraries[consoleIndex];
+            int index = Array.FindIndex(library.Games, game => string.Equals(game.FilePath, playSessionPath, StringComparison.OrdinalIgnoreCase));
+            if (index < 0) return;
 
-            GameEntry game = games[index];
+            GameEntry game = library.Games[index];
             game.HoursPlayed += (ulong)elapsed;
-            games[index] = game;
-            gameLibrary.Games[index] = game;
+            library.Games[index] = game;
+            if (consoleIndex == selectedConsole && searchText.Length != 0)
+            {
+                int visibleIndex = Array.FindIndex(games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));
+                if (visibleIndex >= 0) games[visibleIndex] = game;
+            }
 
             ConsoleLibrary.ConsoleEntry consoleEntry = consoles[consoleIndex];
             consoleEntry.HoursPlayed += (ulong)elapsed;
@@ -1548,11 +1682,14 @@ namespace PX86.Menus
         {
             // Only the played game's fixed-size statistics changed. Do not
             // clone the full library or resave its embedded artwork.
-            int gameIndex = Array.FindIndex(games, game => string.Equals(game.FilePath, playSessionPath, StringComparison.OrdinalIgnoreCase));
+            int consoleIndex = Array.FindIndex(consoles, console => console.ConsoleType == playSessionConsoleType);
+            if (consoleIndex < 0) return;
+            GameLibrary library = allGameLibraries[consoleIndex];
+            int gameIndex = Array.FindIndex(library.Games, game => string.Equals(game.FilePath, playSessionPath, StringComparison.OrdinalIgnoreCase));
             if (gameIndex < 0) return;
-            GameLibrary gameSnapshot = new(playSessionConsoleType) { Games = [games[gameIndex]] };
+            GameLibrary gameSnapshot = new(playSessionConsoleType) { Games = [library.Games[gameIndex]] };
             ConsoleLibrary consoleSnapshot = new() { Consoles = (ConsoleLibrary.ConsoleEntry[])consoles.Clone() };
-            string path = gameLibraryPath;
+            string path = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", consoles[consoleIndex].Name, "Games.gdb");
             Task previous = statsSaving ?? Task.CompletedTask;
             statsSaving = Task.Run(async () =>
             {
@@ -1594,8 +1731,7 @@ namespace PX86.Menus
             consoleLibrary.Load();
             consoles = consoleLibrary.Consoles ?? [];
             allGameLibraries = new GameLibrary[consoles.Length];
-            // Keep every console's encoded GDB artwork resident. Decode only
-            // artwork actually drawn by the UI; never rasterize entire libraries.
+            // Read metadata and artwork locations, not encoded cover payloads.
             for (int i = 0; i < consoles.Length; i++)
             {
                 ConsoleLibrary.ConsoleEntry console = consoles[i];
@@ -1636,6 +1772,10 @@ namespace PX86.Menus
 
         private void LoadGameLibrary()
         {
+            searchText = string.Empty;
+            searchCaret = 0;
+            searchFocused = false;
+            searchSelectAll = false;
             hoveredArtwork = -1;
             draggingGame = false;
             draggingDetailedScrollbar = false;
@@ -1660,9 +1800,10 @@ namespace PX86.Menus
             }
 
             byte selectedType = consoles[selectedConsole].ConsoleType;
-            uint savedIndex = PX86.Settings.GetU32($"last_selected_game_index_{selectedType}");
+            string?[] savedSelection = PX86.Settings.GetValues([$"last_selected_game_index_{selectedType}", $"last_selected_game_path_{selectedType}"]);
+            uint.TryParse(savedSelection[0], out uint savedIndex);
             pendingGameSelection = savedIndex > (uint)int.MaxValue ? int.MaxValue : (int)savedIndex;
-            pendingGamePath = PX86.Settings.GetString($"last_selected_game_path_{selectedType}");
+            pendingGamePath = savedSelection[1];
             gameLibraryPath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", consoles[selectedConsole].Name, "Games.gdb");
             gameLibrary = allGameLibraries[selectedConsole];
             games = gameLibrary.Games ?? [];
@@ -1685,7 +1826,7 @@ namespace PX86.Menus
             selectedGame = focused;
             pendingDeleteIndex = -1;
             carouselSelectionPendingSave = true;
-            UpdateButtons();
+            UpdateButtons(refreshCheckedArtwork: false);
         }
 
         private void ScrollGames(int steps)
@@ -1698,7 +1839,7 @@ namespace PX86.Menus
             }
             else
             {
-                gameOffset = Math.Clamp(gameOffset + steps, 0, Math.Max(0, games.Length - VisibleListRows));
+                gameOffset = Math.Clamp(gameOffset + steps, 0, Math.Max(0, games.Length - visibleListRows));
             }
         }
 
@@ -1880,6 +2021,24 @@ namespace PX86.Menus
                 return true;
             }
 
+            if (ConsoleAvailable() && canvas.HitTest(SearchBounds, x, y))
+            {
+                searchFocused = true;
+                searchSelectAll = false;
+                if (searchText.Length != 0 && canvas.HitTest(SearchClearBounds, x, y))
+                    SetSearchText(string.Empty);
+                searchCaret = searchText.Length;
+                return true;
+            }
+            searchFocused = false;
+            searchSelectAll = false;
+
+            if (!detailedView && selectedUnresolvedArtwork > 0 && canvas.HitTest(BatchRefreshBounds, x, y))
+            {
+                BeginArtworkRefresh(-1);
+                return true;
+            }
+
             int artworkIndex = ArtworkAtPointer(canvas, x, y);
             if (artworkIndex >= 0 && canvas.HitTest(ArtworkRefreshBounds(artworkIndex), x, y))
             {
@@ -1889,7 +2048,7 @@ namespace PX86.Menus
 
             if (canvas.HitTest(SortButtonBounds, x, y))
             {
-                if (ConsoleAvailable() && importingGame == null && savingLibrary == null && games.Length > 0)
+                if (ConsoleAvailable() && importingGame == null && savingLibrary == null && gameLibrary.Games.Length > 0)
                     sortMenuOpen = true;
                 return true;
             }
@@ -1939,9 +2098,9 @@ namespace PX86.Menus
                 return true;
             }
             if (detailedView && games.Length > 1 &&
-                canvas.HitTest(new UIRect(DetailedScrollbarX - 9, ListTop, 18, VisibleListRows * ListRowHeight), x, y))
+                canvas.HitTest(new UIRect(DetailedScrollbarX - 9, ListTop, 18, LibraryHeight), x, y))
             {
-                int trackHeight = VisibleListRows * ListRowHeight;
+                const int trackHeight = LibraryHeight;
                 int thumbHeight = Math.Max(24, trackHeight / games.Length);
                 float thumbTop = ListTop + (trackHeight - thumbHeight) * (float)(displayedGame / (games.Length - 1));
                 float pointerY = canvas.ToVirtualY(y);
@@ -1951,12 +2110,12 @@ namespace PX86.Menus
                 ScrollDetailedTo(canvas, y);
                 return true;
             }
-            if (!detailedView && games.Length > VisibleListRows &&
-                canvas.HitTest(new UIRect(ListScrollbarX - 9, ListTop, 18, VisibleListRows * ListRowHeight), x, y))
+            if (!detailedView && games.Length > visibleListRows &&
+                canvas.HitTest(new UIRect(ListScrollbarX - 9, ListTop, 18, visibleListRows * ListRowHeight), x, y))
             {
-                int trackHeight = VisibleListRows * ListRowHeight;
-                int thumbHeight = Math.Max(22, trackHeight * VisibleListRows / games.Length);
-                float thumbTop = ListTop + (trackHeight - thumbHeight) * gameOffset / (float)(games.Length - VisibleListRows);
+                int trackHeight = visibleListRows * ListRowHeight;
+                int thumbHeight = Math.Max(22, trackHeight * visibleListRows / games.Length);
+                float thumbTop = ListTop + (trackHeight - thumbHeight) * gameOffset / (float)(games.Length - visibleListRows);
                 float pointerY = canvas.ToVirtualY(y);
                 scrollbarGrabOffset = pointerY >= thumbTop && pointerY < thumbTop + thumbHeight
                     ? pointerY - thumbTop : thumbHeight / 2.0f;
@@ -1988,12 +2147,12 @@ namespace PX86.Menus
                 }
                 return false;
             }
-            for (int row = 0; row < VisibleListRows && row + gameOffset < games.Length; row++)
+            for (int row = 0; row < visibleListRows && row + gameOffset < games.Length; row++)
             {
                 if (canvas.HitTest(new UIRect(12, ListTop + row * ListRowHeight, 439, ListRowHeight), x, y))
                 {
                     int index = gameOffset + row;
-                    if (canvas.HitTest(new UIRect(12, ListTop + row * ListRowHeight + 15, 12, 18), x, y))
+                    if (canvas.HitTest(new UIRect(12, ListTop + row * ListRowHeight + ListRowHeight / 2.0f - 9, 12, 18), x, y))
                     {
                         if (savingLibrary == null && importingGame == null)
                             ToggleGameCheck(index);
@@ -2226,7 +2385,9 @@ namespace PX86.Menus
                 return canvas.HitTest(DeleteYesBounds, x, y) || canvas.HitTest(DeleteNoBounds, x, y);
 
             if (sortMenuOpen) return canvas.HitTest(SortMenuBounds, x, y) || canvas.HitTest(SortButtonBounds, x, y);
-            if (canvas.HitTest(SortButtonBounds, x, y)) return ConsoleAvailable() && importingGame == null && savingLibrary == null && games.Length > 0;
+            if (ConsoleAvailable() && canvas.HitTest(SearchBounds, x, y)) return true;
+            if (!detailedView && selectedUnresolvedArtwork > 0 && CanRefreshArtwork() && canvas.HitTest(BatchRefreshBounds, x, y)) return true;
+            if (canvas.HitTest(SortButtonBounds, x, y)) return ConsoleAvailable() && importingGame == null && savingLibrary == null && gameLibrary.Games.Length > 0;
 
             if (consoles.Length > 1 && canvas.HitTest(new UIRect(0, 0, 640, ConsoleStripBottom), x, y)) return true;
             if (canvas.HitTest(ListViewBounds, x, y)) return true;
@@ -2243,14 +2404,14 @@ namespace PX86.Menus
                 bool drag = canvas.HitTest(DetailedArtworkBounds, x, y) ||
                     canvas.HitTest(DetailedDragMargin, x, y);
                 bool scrollbar = games.Length > 1 &&
-                    canvas.HitTest(new UIRect(DetailedScrollbarX - 9, ListTop, 18, VisibleListRows * ListRowHeight), x, y);
+                    canvas.HitTest(new UIRect(DetailedScrollbarX - 9, ListTop, 18, LibraryHeight), x, y);
                 return previous || next || drag || scrollbar;
             }
 
-            if (games.Length > VisibleListRows &&
-                canvas.HitTest(new UIRect(ListScrollbarX - 9, ListTop, 18, VisibleListRows * ListRowHeight), x, y)) return true;
+            if (games.Length > visibleListRows &&
+                canvas.HitTest(new UIRect(ListScrollbarX - 9, ListTop, 18, visibleListRows * ListRowHeight), x, y)) return true;
 
-            for (int row = 0; row < VisibleListRows && row + gameOffset < games.Length; row++)
+            for (int row = 0; row < visibleListRows && row + gameOffset < games.Length; row++)
                 if (canvas.HitTest(new UIRect(12, ListTop + row * ListRowHeight, 439, ListRowHeight), x, y)) return true;
 
             return false;
@@ -2282,7 +2443,7 @@ namespace PX86.Menus
                 ShiftConsole(-steps);
                 return true;
             }
-            if (canvas.HitTest(new UIRect(20, ListTop, 447, VisibleListRows * ListRowHeight), x, y))
+            if (canvas.HitTest(new UIRect(20, ListTop, 447, detailedView ? LibraryHeight : visibleListRows * ListRowHeight), x, y))
             {
                 ScrollGames(-steps);
                 return true;
@@ -2290,10 +2451,10 @@ namespace PX86.Menus
             return false;
         }
 
-        public override bool CapturesHostKeyboard() => discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || editingGameSettings ||
+        public override bool CapturesHostKeyboard() => searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || editingGameSettings ||
             quickSlotsOpen || (settingsTransition > 0 && settingsTransition < 1);
 
-        public override bool OnHostKeyUp(int key) => discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || quickSlotsOpen;
+        public override bool OnHostKeyUp(int key) => searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || quickSlotsOpen;
 
         public override bool OnHostKeyDown(int key, bool controlDown)
         {
@@ -2328,7 +2489,59 @@ namespace PX86.Menus
                 return true;
             }
             if (settingsTransition > 0 && settingsTransition < 1) return true;
-            if (!editingGameSettings) return false;
+            if (!editingGameSettings)
+            {
+                if (!searchFocused) return false;
+                if (importingGame != null) return true;
+                if (controlDown && key == 0x41)
+                {
+                    searchSelectAll = true;
+                    return true;
+                }
+                if (controlDown && key == 0x56)
+                {
+                    string? clipboard = PX86.UserInterface.ReadClipboardText();
+                    if (!string.IsNullOrEmpty(clipboard)) InsertSearchText(new string(clipboard.Where(c => !char.IsControl(c)).ToArray()));
+                    return true;
+                }
+                switch (key)
+                {
+                    case 0x1B:
+                    case 0x0D:
+                        searchFocused = searchSelectAll = false;
+                        break;
+                    case 0x08:
+                    case 0x2E:
+                        if (searchSelectAll)
+                        {
+                            searchCaret = 0;
+                            searchSelectAll = false;
+                            SetSearchText(string.Empty);
+                        }
+                        else if (key == 0x08 && searchCaret > 0)
+                            SetSearchText(searchText.Remove(--searchCaret, 1));
+                        else if (key == 0x2E && searchCaret < searchText.Length)
+                            SetSearchText(searchText.Remove(searchCaret, 1));
+                        break;
+                    case 0x25:
+                        searchCaret = searchSelectAll ? 0 : Math.Max(0, searchCaret - 1);
+                        searchSelectAll = false;
+                        break;
+                    case 0x27:
+                        searchCaret = searchSelectAll ? searchText.Length : Math.Min(searchText.Length, searchCaret + 1);
+                        searchSelectAll = false;
+                        break;
+                    case 0x24:
+                        searchCaret = 0;
+                        searchSelectAll = false;
+                        break;
+                    case 0x23:
+                        searchCaret = searchText.Length;
+                        searchSelectAll = false;
+                        break;
+                }
+                return true;
+            }
 
             if (key == 0x1B) // Escape
             {
@@ -2413,8 +2626,9 @@ namespace PX86.Menus
                     editCaret = value.Length;
                     break;
 
-                case 0x0D: // Enter finishes a cheat name.
+                case 0x0D: // Enter finishes the edit.
                     if (editField == 3) CommitCheatName();
+                    else editField = 0;
                     break;
             }
 
@@ -2427,12 +2641,35 @@ namespace PX86.Menus
         {
             if (quickSlotsOpen || pendingDeleteIndex >= 0 || discConfirmation != DiscConfirmation.None) return true;
             if (settingsTransition > 0 && settingsTransition < 1) return true;
-            if (!editingGameSettings) return false;
+            if (!editingGameSettings)
+            {
+                if (!searchFocused) return false;
+                if (importingGame != null) return true;
+                if (!char.IsControl(character)) InsertSearchText(character.ToString());
+                return true;
+            }
             if (editField == 0 || char.IsControl(character)) return true;
 
             string value = editField == 1 ? editedGameTitle : editedCheatName;
             if (editSelectAll || value.Length < (editField == 1 ? 256 : 96)) InsertEditedText(character.ToString());
             return true;
+        }
+
+        private void InsertSearchText(string text)
+        {
+            int available = 256 - (searchSelectAll ? 0 : searchText.Length);
+            if (available <= 0 || text.Length == 0) return;
+            text = text[..Math.Min(text.Length, available)];
+            if (searchSelectAll)
+            {
+                searchCaret = text.Length;
+                searchSelectAll = false;
+                SetSearchText(text);
+                return;
+            }
+            string updated = searchText.Insert(searchCaret, text);
+            searchCaret += text.Length;
+            SetSearchText(updated);
         }
 
         private void InsertEditedText(string text)
@@ -2468,12 +2705,12 @@ namespace PX86.Menus
             }
 
             quickSlots = GameConsole.ActiveConsole.GetSaveStateSlots(game.Value.FilePath);
-            quickSlot = GameConsole.ActiveConsole.GetSelectedSaveStateSlot(game.Value.FilePath);
             if (quickSlots.Length == 0)
             {
                 quickSlot = -1;
                 return;
             }
+            quickSlot = GameConsole.ActiveConsole.GetSelectedSaveStateSlot(game.Value.FilePath);
             if (!Array.Exists(quickSlots, entry => entry.Slot == quickSlot))
             {
                 quickSlot = quickSlots[0].Slot;
@@ -2517,6 +2754,9 @@ namespace PX86.Menus
 
         public override bool OnOverlayPointerDown(UIRenderContext canvas, int x, int y)
         {
+            // This runs before regular UI buttons, which bypass OnPointerDown.
+            if (!canvas.HitTest(SearchBounds, x, y))
+                searchFocused = searchSelectAll = false;
             if (discConfirmation != DiscConfirmation.None)
             {
                 if (canvas.HitTest(DiscYesBounds, x, y)) CompleteDiscConfirmation(1);
@@ -2559,9 +2799,16 @@ namespace PX86.Menus
                  canvas.HitTest(DiscCancelBounds, x, y)) ||
                 quickSlotsOpen && canvas.HitTest(QuickSlotDropdownBounds(), x, y);
 
-        private void UpdateButtons()
+        private void UpdateButtons(bool refreshCheckedArtwork = true)
         {
-            bool available = !discSequenceActive && discConfirmation == DiscConfirmation.None && pendingDeleteIndex < 0 && savingLibrary == null && importingGame == null;
+            if (refreshCheckedArtwork)
+            {
+                selectedUnresolvedArtwork = 0;
+                if (checkedGamePaths.Count > 0)
+                    foreach (GameEntry game in games)
+                        if (checkedGamePaths.Contains(game.FilePath) && NeedsArtworkRefresh(game)) selectedUnresolvedArtwork++;
+            }
+            bool available = !discSequenceActive && discConfirmation == DiscConfirmation.None && pendingDeleteIndex < 0 && savingLibrary == null && importingGame == null && refreshingArtwork == null;
             bool consoleAvailable = ConsoleAvailable();
             GameEntry? currentGame = CurrentGame();
             bool selected = available && consoleAvailable && currentGame != null;
@@ -2585,6 +2832,7 @@ namespace PX86.Menus
             bool settingsVisible = editingGameSettings && settingsTransition == 1;
             consoleSettingsButton.Visible = libraryVisible;
             applicationSettingsButton.Visible = libraryVisible && pendingDeleteIndex < 0;
+            exitButton.Visible = applicationSettingsButton.Visible;
             applicationSettingsButton.Enabled = true;
             gameSettingsButton.Visible = libraryVisible;
             addButton.Visible = libraryVisible;
@@ -2722,12 +2970,13 @@ namespace PX86.Menus
         private void AddGame()
         {
             if (!CanImportGames()) return;
+            searchFocused = false;
             string[] paths = PX86.UserInterface.PickLibraryFiles(consoles[selectedConsole]);
             BeginGameImport(paths);
         }
 
         private bool CanImportGames() => ConsoleAvailable() && savingLibrary == null &&
-            importingGame == null && pendingImports.Count == 0;
+            importingGame == null && refreshingArtwork == null && pendingImports.Count == 0;
 
         private void BeginGameImport(string[] paths)
         {
@@ -2755,6 +3004,7 @@ namespace PX86.Menus
             int added = 0;
             string lastPath = string.Empty;
             byte currentConsole = consoles[selectedConsole].ConsoleType;
+            GameLibrary.ImportBatch? batch = null;
 
             while (pendingImports.Count > 0)
             {
@@ -2784,24 +3034,8 @@ namespace PX86.Menus
                 pendingImports.Dequeue();
                 Volatile.Write(ref importPercent, 95 + Math.Min(4, importedGameCount / 25));
                 Volatile.Write(ref importStage, $"Adding to library ({importedGameCount} added, {pendingImports.Count} remaining)");
-                if (gameLibrary.ContainsFilePath(game.FilePath))
-                {
-                    // A previously unresolved game should receive its verified metadata
-                    // when the user imports it again. Keep play history and settings intact.
-                    if (gameLibrary.UpdateResolvedGame(game))
-                    {
-                        added++;
-                        importedGameCount++;
-                        if (game.Artwork.Length > 0) importedArtworkCount++;
-                        lastPath = game.FilePath;
-                    }
-                    else skippedGameCount++;
-                    continue;
-                }
-
-                int previousCount = gameLibrary.Games?.Length ?? 0;
-                gameLibrary.AddGame(game.MediaType, game.Title, game.FilePath, game.Artwork, game.DatabaseId);
-                if ((gameLibrary.Games?.Length ?? 0) > previousCount)
+                batch ??= new GameLibrary.ImportBatch(gameLibrary.Games ?? []);
+                if (batch.AddOrUpdate(game))
                 {
                     added++;
                     importedGameCount++;
@@ -2813,12 +3047,13 @@ namespace PX86.Menus
 
             if (added > 0)
             {
+                batch!.Commit(gameLibrary);
                 games = gameLibrary.Games ?? [];
                 SortLibraryEntries();
                 SelectionChanged();
                 selectedGame = Array.FindIndex(games, entry => string.Equals(entry.FilePath, lastPath, StringComparison.OrdinalIgnoreCase));
                 if (selectedGame < 0) selectedGame = 0;
-                gameOffset = Math.Clamp(selectedGame - VisibleListRows / 2, 0, Math.Max(0, games.Length - VisibleListRows));
+                gameOffset = Math.Clamp(selectedGame - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
                 displayedGame = selectedGame;
                 detailedScrollTarget = selectedGame;
                 SaveMenuSettings();
@@ -2892,12 +3127,12 @@ namespace PX86.Menus
             if (pendingDeleteIndex < 0 || pendingDeletePaths.Length == 0) return;
 
             HashSet<string> removing = new(pendingDeletePaths, StringComparer.OrdinalIgnoreCase);
-            List<GameEntry> kept = new(games.Length - pendingDeletePaths.Length);
-            foreach (GameEntry game in games)
+            List<GameEntry> kept = new(gameLibrary.Games.Length - pendingDeletePaths.Length);
+            foreach (GameEntry game in gameLibrary.Games)
                 if (!removing.Contains(game.FilePath))
                     kept.Add(game);
 
-            int deleted = games.Length - kept.Count;
+            int deleted = gameLibrary.Games.Length - kept.Count;
             if (deleted == 0)
             {
                 CancelDelete();
@@ -2905,13 +3140,13 @@ namespace PX86.Menus
             }
 
             gameLibrary.Games = kept.ToArray();
-            games = gameLibrary.Games;
+            SortLibraryEntries();
             checkedGamePaths.Clear();
             SelectionChanged();
             selectedGame = Math.Clamp(selectedGame, 0, Math.Max(0, games.Length - 1));
             displayedGame = selectedGame;
             detailedScrollTarget = selectedGame;
-            gameOffset = Math.Clamp(gameOffset, 0, Math.Max(0, games.Length - VisibleListRows));
+            gameOffset = Math.Clamp(gameOffset, 0, Math.Max(0, games.Length - visibleListRows));
             pendingDeleteIndex = -1;
             pendingDeletePaths = [];
             deleteHover = 0;
@@ -2932,7 +3167,7 @@ namespace PX86.Menus
             // Serialize a fixed snapshot off the UI thread. The user cannot
             // mutate this library again until that write has completed.
             GameLibrary snapshot = new(consoles[selectedConsole].ConsoleType);
-            snapshot.Games = (GameEntry[])games.Clone();
+            snapshot.Games = (GameEntry[])gameLibrary.Games.Clone();
             string path = gameLibraryPath;
 
             saveSuccess = success;
@@ -2987,7 +3222,7 @@ namespace PX86.Menus
                 if (matches != 1) return false;
                 consoleIndex = matchingConsole;
             }
-            if (selectedConsole != consoleIndex || games.Length == 0)
+            if (selectedConsole != consoleIndex || games.Length == 0 || searchText.Length != 0)
             {
                 selectedConsole = consoleIndex;
                 targetConsole = consoleIndex;
@@ -3002,7 +3237,7 @@ namespace PX86.Menus
             if (selectedGame < 0) return false;
             displayedGame = selectedGame;
             detailedScrollTarget = selectedGame;
-            gameOffset = Math.Clamp(selectedGame - VisibleListRows / 2, 0, Math.Max(0, games.Length - VisibleListRows));
+            gameOffset = Math.Clamp(selectedGame - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
             OpenGameSettings(overlay: true);
             if (!editingGameSettings) return false;
             settingsTransition = 1;
@@ -3056,6 +3291,7 @@ namespace PX86.Menus
         internal void ResetOverlayGameSettings()
         {
             settingsTransition = 0;
+            if (!editingGameSettings) editedArtwork = [];
             UpdateButtons();
         }
 
@@ -3063,6 +3299,7 @@ namespace PX86.Menus
         {
             if (editingGameSettings) CancelGameSettings();
             settingsTransition = 0;
+            editedArtwork = [];
             UpdateButtons();
         }
 
@@ -3077,11 +3314,11 @@ namespace PX86.Menus
             editedSettings = game.Value.Settings;
             if (string.IsNullOrWhiteSpace(editedSettings.ExpansionPack)) editedSettings.ExpansionEnabled = false;
             editedPatches = editedSettings.Patches ?? string.Empty;
-            if (cheatConsole != selectedConsole || cheatGame != selectedGame)
+            if (cheatConsole != selectedConsole || !string.Equals(cheatGamePath, game.Value.FilePath, StringComparison.OrdinalIgnoreCase))
             {
                 savedCheats.Clear();
                 cheatConsole = selectedConsole;
-                cheatGame = selectedGame;
+                cheatGamePath = game.Value.FilePath;
             }
             editingGameSettings = true;
             gameSettingsBackHover = false;
@@ -3194,11 +3431,11 @@ namespace PX86.Menus
             if (artworkChanged)
             {
                 game.Artwork = editedArtwork;
-                game.ArtworkLength = editedArtwork.Length;
             }
             game.Settings = editedSettings;
             games[selectedGame] = game;
-            gameLibrary.Games[selectedGame] = game;
+            int libraryIndex = Array.FindIndex(gameLibrary.Games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));
+            if (libraryIndex >= 0) gameLibrary.Games[libraryIndex] = game;
 
             editingGameSettings = false;
             editingPatches = false;
@@ -3208,7 +3445,7 @@ namespace PX86.Menus
             if (selectedGame < 0) selectedGame = 0;
             displayedGame = selectedGame;
             detailedScrollTarget = selectedGame;
-            gameOffset = Math.Clamp(selectedGame - VisibleListRows / 2, 0, Math.Max(0, games.Length - VisibleListRows));
+            gameOffset = Math.Clamp(selectedGame - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
             SaveSelectedGame();
             SaveGameLibrary("Game settings saved.", "Game settings updated, but saving failed.");
             UpdateButtons();

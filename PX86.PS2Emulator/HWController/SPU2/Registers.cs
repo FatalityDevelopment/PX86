@@ -9,14 +9,15 @@ namespace PX86.PS2Emulator.HWController
 {
     internal unsafe partial class SPU2
     {
+        // The register interface runs as native code (SPU2x86RegRead.cs).
         public static ushort ReadStatic(uint rmem)
         {
-            return instance.Read(rmem);
+            return (ushort)RegReadX86(rmem);
         }
 
         public static void WriteStatic(uint rmem, ushort value)
         {
-            instance.Write(rmem, value);
+            RegWriteX86(rmem, value);
         }
 
         public ushort Read(uint memAddr)

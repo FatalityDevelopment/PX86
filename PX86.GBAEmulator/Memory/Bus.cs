@@ -55,19 +55,11 @@ namespace PX86.GBAEmulator.Memory
             UpdateWaitStates();
         }
 
-        private void Map(uint first, uint length, byte[]? bytes, byte type)
+        private void Map(uint first, uint length, byte* pointer, int size, byte type)
         {
-            byte* pointer = null;
-            if (bytes != null)
-            {
-                GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-                pins.Add(pin);
-                pointer = (byte*)pin.AddrOfPinnedObject();
-            }
-
             for (uint offset = 0; offset < length; offset += 0x1000)
             {
-                int physical = bytes == null ? 0 : (int)(offset % (uint)bytes.Length);
+                int physical = pointer == null ? 0 : (int)(offset % (uint)size);
                 if (type == VideoRAM)
                 {
                     physical = (int)(offset & 0x1ffff);
@@ -91,18 +83,20 @@ namespace PX86.GBAEmulator.Memory
             pins.Clear();
             Array.Clear(table);
 
-            Map(0, 0x4000, RAM.BIOS, Bios);
-            Map(0x02000000, 0x1000000, RAM.EWRAM, WorkRAM);
-            Map(0x03000000, 0x1000000, RAM.IWRAM, InternalRAM);
-            Map(0x04000000, 0x1000, null, Hardware);
-            Map(0x05000000, 0x1000000, RAM.Palette, PaletteRAM);
-            Map(0x06000000, 0x1000000, RAM.VRAM, VideoRAM);
-            Map(0x07000000, 0x1000000, RAM.OAM, ObjectRAM);
+            GCHandle bios = GCHandle.Alloc(RAM.BIOS, GCHandleType.Pinned);
+            pins.Add(bios);
+            Map(0, 0x4000, (byte*)bios.AddrOfPinnedObject(), RAM.BIOS.Length, Bios);
+            Map(0x02000000, 0x1000000, RAM.EWRAM, RAM.SIZE_EWRAM, WorkRAM);
+            Map(0x03000000, 0x1000000, RAM.IWRAM, RAM.SIZE_IWRAM, InternalRAM);
+            Map(0x04000000, 0x1000, null, 0, Hardware);
+            Map(0x05000000, 0x1000000, RAM.Palette, RAM.SIZE_Palette, PaletteRAM);
+            Map(0x06000000, 0x1000000, RAM.VRAM, RAM.SIZE_VRAM, VideoRAM);
+            Map(0x07000000, 0x1000000, RAM.OAM, RAM.SIZE_OAM, ObjectRAM);
 
             for (uint first = 0x08000000; first < 0x0e000000; first += 0x2000000)
-                Map(first, 0x2000000, null, ROM);
+                Map(first, 0x2000000, null, 0, ROM);
 
-            Map(0x0e000000, 0x2000000, null, SaveRAM);
+            Map(0x0e000000, 0x2000000, null, 0, SaveRAM);
         }
 
         public int LoadBIOS(string path)
@@ -129,11 +123,11 @@ namespace PX86.GBAEmulator.Memory
 
         public void Reset()
         {
-            Array.Clear(RAM.EWRAM);
-            Array.Clear(RAM.IWRAM);
-            Array.Clear(RAM.Palette);
-            Array.Clear(RAM.VRAM);
-            Array.Clear(RAM.OAM);
+            new Span<byte>(RAM.EWRAM, RAM.SIZE_EWRAM).Clear();
+            new Span<byte>(RAM.IWRAM, RAM.SIZE_IWRAM).Clear();
+            new Span<byte>(RAM.Palette, RAM.SIZE_Palette).Clear();
+            new Span<byte>(RAM.VRAM, RAM.SIZE_VRAM).Clear();
+            new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
             Array.Clear(Registers);
 
             clock = 0;

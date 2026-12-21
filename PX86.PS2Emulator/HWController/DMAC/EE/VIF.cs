@@ -87,7 +87,7 @@ namespace PX86.PS2Emulator.HWController
 
 
             DmaRequest request = activeRequests[channel];
-            if (request != null)
+            if (!request.IsNull)
             {
                 request.Madr = storedMadr;
                 request.Qwc = qwcReg;
@@ -149,7 +149,7 @@ namespace PX86.PS2Emulator.HWController
 
             uint baseOffset = channel == 0 ? DMA0_BASE : DMA1_BASE;
             DmaRequest request = activeRequests[channel];
-            bool resumingChain = request != null && request.VifChainResume && !request.VifChainMfifoResume;
+            bool resumingChain = !request.IsNull && request.VifChainResume && !request.VifChainMfifoResume;
 
             uint tagAddr = resumingChain
                 ? request.VifChainTagAddr
@@ -176,12 +176,12 @@ namespace PX86.PS2Emulator.HWController
 
             if (qwc != 0)
             {
-                bool resumedPayload = request != null && !request.VifChainMfifoResume && request.VifChainPayloadResume;
+                bool resumedPayload = !request.IsNull && !request.VifChainMfifoResume && request.VifChainPayloadResume;
                 bool initialDrained = TransferVifSourceChainQwords(channel, madr, qwc, chcr, out uint initialPostMadr, out uint initialRemainingQwc);
                 bool initialTerminal = resumingChain ? request!.VifChainDone : InitialSourceChainPayloadEndsDma(chcr);
                 if (!initialDrained)
                 {
-                    if (request != null)
+                    if (!request.IsNull)
                         request.VifChainDone = initialTerminal;
                     return PauseVifChain(channel, baseOffset, chcr, initialPostMadr, tagAddr, initialRemainingQwc, resumeChain: true, mfifo: false, skipTte: false, payloadResume: true);
                 }
@@ -206,7 +206,7 @@ namespace PX86.PS2Emulator.HWController
                     // DMA's completion (a stall inside that payload, e.g. an I-bit NOP), its
                     // resume must complete the channel, not walk the END tag and send the
                     // payload again -- that re-raised the stall's interrupt forever.
-                    if (request != null)
+                    if (!request.IsNull)
                     {
                         request.VifChainResume = true;
                         request.VifChainMfifoResume = false;
@@ -255,7 +255,7 @@ namespace PX86.PS2Emulator.HWController
                 RAM.HW_REGS[(baseOffset + QWC) >> 2] = tagQwc;
                 LatchSourceChainTag(channel, baseOffset, tag0);
 
-                bool skipTte = request != null && request.VifChainSkipTte && request.VifChainTagAddr == tagAddr;
+                bool skipTte = !request.IsNull && request.VifChainSkipTte && request.VifChainTagAddr == tagAddr;
                 if (skipTte)
                 {
                     request.VifChainSkipTte = false;
@@ -365,7 +365,7 @@ namespace PX86.PS2Emulator.HWController
 
                 if (!payloadDrained)
                 {
-                    if (request != null)
+                    if (!request.IsNull)
                         request.VifChainDone = done;
                     return PauseVifChain(channel, baseOffset, chcr, postMadr, tagAddr, remainingQwc, resumeChain: true, mfifo: false, skipTte: false, payloadResume: true);
                 }
@@ -382,7 +382,7 @@ namespace PX86.PS2Emulator.HWController
                     // DMA's completion (a stall inside that payload, e.g. an I-bit NOP), its
                     // resume must complete the channel, not walk the END tag and send the
                     // payload again -- that re-raised the stall's interrupt forever.
-                    if (request != null)
+                    if (!request.IsNull)
                     {
                         request.VifChainResume = true;
                         request.VifChainMfifoResume = false;
@@ -421,7 +421,7 @@ namespace PX86.PS2Emulator.HWController
                 bool scratch = IsSprDmaAddress(addr) || (addr >= 0x10000000u && addr < 0x10004000u);
                 uint byteOffset;
                 uint chunkQwords;
-                uint[] target;
+                uint* target;
                 if (scratch)
                 {
                     byteOffset = addr & DmaScratchMask;
@@ -438,15 +438,14 @@ namespace PX86.PS2Emulator.HWController
                 {
                     byteOffset = 0;
                     chunkQwords = Math.Min(remainingQwords, Math.Min((uint)dmaDiscardBuffer.Length >> 2, (0x10000000u - addr) >> 4));
-                    target = dmaDiscardBuffer;
+                    target = (uint*)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(dmaDiscardBuffer, 0);
                 }
                 else
                 {
                     throw new DmaBusErrorException();
                 }
 
-                fixed (uint* downloadTarget = target)
-                            gs?.ReadImageDownloadQwords(downloadTarget, (int)(byteOffset >> 2), (int)chunkQwords);
+                gs?.ReadImageDownloadQwords(target, (int)(byteOffset >> 2), (int)chunkQwords);
 
                 remainingQwords -= chunkQwords;
                 addr = IncrementDmaAddress(addr, chunkQwords << 4);
@@ -460,12 +459,12 @@ namespace PX86.PS2Emulator.HWController
         {
             uint baseOffset = DMA1_BASE;
             DmaRequest request = activeRequests[1];
-            bool resumingChain = request != null && request.VifChainResume && request.VifChainMfifoResume;
+            bool resumingChain = !request.IsNull && request.VifChainResume && request.VifChainMfifoResume;
 
             uint tagAddr = resumingChain
                 ? request.VifChainTagAddr
                 : tadr;
-            if (!resumingChain && qwc != 0 && request != null)
+            if (!resumingChain && qwc != 0 && !request.IsNull)
             {
                 request.Madr = madr;
                 request.Qwc = qwc;
@@ -518,7 +517,7 @@ namespace PX86.PS2Emulator.HWController
                 }
             }
 
-            if (request != null && request.VifChainDone)
+            if (!request.IsNull && request.VifChainDone)
             {
                 uint producer = RAM.HW_REGS[(DMA8_BASE + MADR) >> 2] & DmaMainQwordMask;
                 if (producer == WrapMfifoAddress(tagAddr))
@@ -546,12 +545,12 @@ namespace PX86.PS2Emulator.HWController
                 if (availQwc == 0)
                 {
                     FireMfifoEmpty();
-                    if (request != null && request.VifChainDone)
+                    if (!request.IsNull && request.VifChainDone)
                         return true;
 
                     RAM.HW_REGS[(baseOffset + TADR) >> 2] = tagAddr;
                     RAM.HW_REGS[(baseOffset + QWC) >> 2] = 0;
-                    if (request != null)
+                    if (!request.IsNull)
                     {
                         request.VifChainResume = true;
                         request.VifChainMfifoResume = true;
@@ -580,7 +579,7 @@ namespace PX86.PS2Emulator.HWController
                 RAM.HW_REGS[(baseOffset + TADR) >> 2] = tagAddr;
                 ulong tagLo = ((ulong)tag1 << 32) | tag0;
 
-                bool skipTte = request != null && request.VifChainSkipTte && request.VifChainTagAddr == tagAddr;
+                bool skipTte = !request.IsNull && request.VifChainSkipTte && request.VifChainTagAddr == tagAddr;
                 if (skipTte)
                     request.VifChainSkipTte = false;
                 else if ((chcr & 0x40u) != 0)
@@ -695,7 +694,7 @@ namespace PX86.PS2Emulator.HWController
                 if (irq && ((chcr & 0x80u) != 0))
                     done = true;
 
-                if (request != null)
+                if (!request.IsNull)
                     request.VifChainDone = done;
 
                 // Only print when the SAME tag genuinely fails to make forward
@@ -709,7 +708,7 @@ namespace PX86.PS2Emulator.HWController
                     // REFE/REF/REFS (id 0/3/4) point at plain RAM, not the MFIFO
                     // ring -- their undelivered remainder must resume through
                     // TransferVifQwords directly, never ring-wrapped.
-                    if (request != null)
+                    if (!request.IsNull)
                         request.VifChainPlainPayloadResume = id is 0 or 3 or 4;
                     // Reaching here already means !payloadDrained -- a resume is
                     // always needed regardless of `done` (REFE sets done=true
@@ -964,7 +963,7 @@ namespace PX86.PS2Emulator.HWController
             // all.  The all-at-once correctness model only requires that the whole
             // stream becomes GIF-visible before DMA completion; it does not require a
             // second host-side memcpy.  For contiguous main RAM / scratchpad ranges,
-            // build PATH3 queue entries directly from the uint[] backing store and
+            // build PATH3 queue entries directly from the uint* backing store and
             // update GIF STAT/FQC once for the whole burst.  Wrapped ranges still use
             // the reusable qword buffer fallback.
             if (!IsSprDmaAddress(addr) && addr < DmaMainSize)

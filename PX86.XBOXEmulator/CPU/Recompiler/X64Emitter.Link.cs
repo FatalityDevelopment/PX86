@@ -3,10 +3,11 @@ namespace PX86.XBOXEmulator.CPU
     internal sealed unsafe partial class X64Emitter
     {
         // Direct block links. A static exit to a target outside this block's
-        // graph jumps through a 24-byte cell {entry, head, TLB entry} kept in
-        // the block's cold data. The cell is valid while head->x86DelegatePtr
-        // == entry, which fails as soon as the target is unpublished,
-        // recompiled or its head is reused for another linear PC, and (with
+        // graph jumps through a 24-byte cell {entry, head, TLB entry,
+        // generation} kept in the block's cold data. The cell is valid while
+        // its generation equals the link generation, which advances as soon
+        // as any published entry is withdrawn or replaced (unpublished,
+        // recompiled, its head reused for another linear PC), and (with
         // paging, for a target off the block head's page) while the target
         // page's TLB entry is unchanged. Otherwise ChainResolve repeats the
         // dispatcher lookup and refills the cell. A target on the head's page
@@ -15,7 +16,9 @@ namespace PX86.XBOXEmulator.CPU
         private uint currentPC, currentNext;
         private readonly List<uint> linkCells = new();
         private readonly List<(int At, int Cell, int Offset)> cellReferences = new();
-        private readonly List<(int Branch, uint PC, int Cell)> coldLinks = new();
+        // Revalidate >= 0: a generation miss at the link starting there; the
+        // cell's own target is checked before a full resolve.
+        private readonly List<(int Branch, uint PC, int Cell, int Revalidate)> coldLinks = new();
         // Call sites whose continuation is a section of this block.
         internal nint HeadSlot, BlockEntry;
         private readonly List<(uint ReturnPC, int Section)> returnSites = new();
@@ -49,12 +52,22 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x41, 0xFF, 0xCA); Emit(0x41, 0x83, 0xE2, CPU.ReturnMask); // DEC/AND R10D
             Emit(0x45, 0x89, 0x94, 0x24); U32(CPU.ReturnIndexOffset);
             Emit(0x45, 0x3B, 0x39); int wrongTarget = Jcc(5); // CMP R15D,[R9]
-            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
-            Emit(0x4D, 0x8B, 0x52, 0x28); // MOV R10,[R10+x86DelegatePtr]
-            Emit(0x4D, 0x3B, 0x51, 0x18); int unpublished = Jcc(5); // CMP R10,[R9+24] (entry)
+            // Descriptor generation current: no published entry was withdrawn
+            // since the caller block was last seen published.
+            Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+            Emit(0x45, 0x3B, 0x51, 0x04); int stale = Jcc(5); // CMP R10D,[R9+4]
+            int enter = Position;
             Emit(0x4D, 0x63, 0x51, 0x08); // MOVSXD R10,[R9+8]
             Emit(0x4F, 0x8D, 0x54, 0x11, 0x0C); // LEA R10,[R9+R10+12]
             Emit(0x41, 0xFF, 0xE2); // JMP R10
+            // Stale generation: the full check, then remember the generation.
+            Patch(stale, Position);
+            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
+            Emit(0x4D, 0x8B, 0x52, JitHead.DelegateOffset); // MOV R10,[R10+x86DelegatePtr]
+            Emit(0x4D, 0x3B, 0x51, 0x18); int unpublished = Jcc(5); // CMP R10,[R9+24] (entry)
+            Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+            Emit(0x45, 0x89, 0x51, 0x04); // MOV [R9+4],R10D
+            Jump(enter);
             Patch(wrongTarget, Position); Patch(unpublished, Position);
             TargetLookup();
         }
@@ -77,13 +90,21 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x41, 0xC1, 0xEA, 20); Emit(0x41, 0xC1, 0xE2, 5); // SHR R10D,20; SHL R10D,5
             Emit(0x4F, 0x8D, 0x8C, 0x14); U32(CPU.TargetCacheOffset); // LEA R9,[R12+R10+cache]
             Emit(0x45, 0x3B, 0x39); Patch(Jcc(5), dispatcher); // CMP R15D,[R9]
-            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
-            Emit(0x4D, 0x8B, 0x52, 0x28); // MOV R10,[R10+x86DelegatePtr]
-            Emit(0x4D, 0x3B, 0x51, 0x08); Patch(Jcc(5), dispatcher); // CMP R10,[R9+8] (entry)
+            Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+            Emit(0x45, 0x3B, 0x51, 0x18); int stale = Jcc(5); // CMP R10D,[R9+24]: filled since the last withdrawal
+            int checkTLB = Position;
             Mov(10, 15); ShiftI(10, 5, 12);
             Emit(0x47, 0x8B, 0x94, 0x94); U32(CPU.TLBOffset); // MOV R10D,[R12+R10*4+TLB]
             Emit(0x45, 0x3B, 0x51, 0x04); Patch(Jcc(5), dispatcher); // CMP R10D,[R9+4]
             Emit(0x41, 0xFF, 0x61, 0x08); // JMP [R9+8]
+            // Stale generation: the entry's own check, then remember the generation.
+            Patch(stale, Position);
+            Emit(0x4D, 0x8B, 0x51, 0x10); // MOV R10,[R9+16] (head)
+            Emit(0x4D, 0x8B, 0x52, JitHead.DelegateOffset); // MOV R10,[R10+x86DelegatePtr]
+            Emit(0x4D, 0x3B, 0x51, 0x08); Patch(Jcc(5), dispatcher); // CMP R10,[R9+8] (entry)
+            Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+            Emit(0x45, 0x89, 0x51, 0x18); // MOV [R9+24],R10D
+            Jump(checkTLB);
         }
 
         private bool SamePage(uint target) => !cpu!.Paging ||
@@ -98,22 +119,36 @@ namespace PX86.XBOXEmulator.CPU
         {
             int cell = linkCells.Count;
             linkCells.Add(target);
+            int start = Position;
             Emit(0x4C, 0x8B, 0x0D); CellReference(cell, 0); // MOV R9,[RIP+cell.entry]
-            Emit(0x4C, 0x8B, 0x15); CellReference(cell, 8); // MOV R10,[RIP+cell.head]
-            Emit(0x4D, 0x3B, 0x4A, 0x28); // CMP R9,[R10+x86DelegatePtr]
-            coldLinks.Add((Jcc(5), target, cell));
+            Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+            Emit(0x44, 0x3B, 0x15); CellReference(cell, 20); // CMP R10D,[RIP+cell.generation]
+            coldLinks.Add((Jcc(5), target, cell, start));
             if (!SamePage(target))
             {
                 Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)(CPU.TLBOffset + (target >> 12) * 4)); // MOV R10D,[R12+TLB+page*4]
                 Emit(0x44, 0x3B, 0x15); CellReference(cell, 16); // CMP R10D,[RIP+cell.tlb]
-                coldLinks.Add((Jcc(5), target, cell));
+                coldLinks.Add((Jcc(5), target, cell, -1));
             }
             Emit(0x41, 0xFF, 0xE1); // JMP R9
         }
 
-        private void EmitColdLink((int Branch, uint PC, int Cell) link)
+        private void EmitColdLink((int Branch, uint PC, int Cell, int Revalidate) link)
         {
             Patch(link.Branch, Position);
+            if (link.Revalidate >= 0)
+            {
+                // Another entry was withdrawn since this cell was filled: if its
+                // own target is still the published entry, only the generation
+                // is stale. Refresh it and take the link (TLB check included).
+                Emit(0x4C, 0x8B, 0x0D); CellReference(link.Cell, 0); // MOV R9,[RIP+cell.entry]
+                Emit(0x4C, 0x8B, 0x15); CellReference(link.Cell, 8); // MOV R10,[RIP+cell.head]
+                Emit(0x4D, 0x3B, 0x4A, JitHead.DelegateOffset); int stale = Jcc(5); // CMP R9,[R10+x86DelegatePtr]
+                Emit(0x45, 0x8B, 0x94, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R10D,[R12+linkGeneration]
+                Emit(0x44, 0x89, 0x15); CellReference(link.Cell, 20); // MOV [RIP+cell.generation],R10D
+                Jump(link.Revalidate);
+                Patch(stale, Position);
+            }
             MovI(15, link.PC);
             Emit(0x4C, 0x8D, 0x15); CellReference(link.Cell, 0); // LEA R10,[RIP+cell]
             Jump(service![CPU.ChainResolve]);
@@ -129,19 +164,19 @@ namespace PX86.XBOXEmulator.CPU
                 int descriptor = Position;
                 foreach (var (at, site) in returnReferences)
                     if (site == i) Patch(at, descriptor, relax: false);
-                U32(returnSites[i].ReturnPC); U32(0);
+                U32(returnSites[i].ReturnPC); U32(uint.MaxValue); // generation: checked on first use
                 int continuation = Position; U32(0); U32(0);
                 Patch(continuation, CFGSectionAddress(returnSites[i].Section), relax: false);
                 for (int b = 0; b < 8; b++) Emit((byte)((ulong)HeadSlot >> (b * 8)));
                 for (int b = 0; b < 8; b++) Emit((byte)((ulong)BlockEntry >> (b * 8)));
             }
             int first = Position;
-            ulong nullHead = (ulong)(nint)cpu!.runState + 14808 - 40;
+            ulong nullHead = (ulong)(nint)cpu!.runState + CPU.NullHeadOffset;
             for (int i = 0; i < linkCells.Count; i++)
             {
                 Emit(1, 0, 0, 0, 0, 0, 0, 0);
                 for (int b = 0; b < 8; b++) Emit((byte)(nullHead >> (b * 8)));
-                Emit(0, 0, 0, 0, 0, 0, 0, 0);
+                Emit(0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF); // TLB entry, generation (never current: unresolved)
             }
             foreach (var (at, cell, offset) in cellReferences)
                 Patch(at, first + cell * 24 + offset, relax: false);

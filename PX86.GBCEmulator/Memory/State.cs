@@ -2,7 +2,7 @@ using System.IO;
 
 namespace PX86.GBCEmulator.Memory
 {
-    public sealed partial class Bus 
+    public sealed unsafe partial class Bus 
     {
         public byte[] DumpState()
         {
@@ -22,11 +22,11 @@ namespace PX86.GBCEmulator.Memory
             writer.Write(serialOutgoing);
             writer.Write(Registers);
             writer.Write(ram.CPU_REGISTERS);
-            writer.Write(ram.WRAM);
-            writer.Write(ram.VRAM);
-            writer.Write(ram.OAM);
-            writer.Write(ram.HRAM);
-            writer.Write(ram.Palette);
+            writer.Write(new ReadOnlySpan<byte>(ram.WRAM, RAM.SIZE_WRAM));
+            writer.Write(new ReadOnlySpan<byte>(ram.VRAM, RAM.SIZE_VRAM));
+            writer.Write(new ReadOnlySpan<byte>(ram.OAM, RAM.SIZE_OAM));
+            writer.Write(new ReadOnlySpan<byte>(ram.HRAM, RAM.SIZE_HRAM));
+            writer.Write(new ReadOnlySpan<byte>(ram.Palette, RAM.SIZE_Palette));
             writer.Write(SpeedSwitchCycles);
             writer.Write(SpeedSwitchPPUMode);
             return stream.ToArray();
@@ -58,11 +58,11 @@ namespace PX86.GBCEmulator.Memory
             serialExternalRemaining = 0;
             reader.BaseStream.ReadExactly(Registers);
             reader.BaseStream.ReadExactly(ram.CPU_REGISTERS);
-            reader.BaseStream.ReadExactly(ram.WRAM);
-            reader.BaseStream.ReadExactly(ram.VRAM);
-            reader.BaseStream.ReadExactly(ram.OAM);
-            reader.BaseStream.ReadExactly(ram.HRAM);
-            reader.BaseStream.ReadExactly(ram.Palette);
+            reader.BaseStream.ReadExactly(new Span<byte>(ram.WRAM, RAM.SIZE_WRAM));
+            reader.BaseStream.ReadExactly(new Span<byte>(ram.VRAM, RAM.SIZE_VRAM));
+            reader.BaseStream.ReadExactly(new Span<byte>(ram.OAM, RAM.SIZE_OAM));
+            reader.BaseStream.ReadExactly(new Span<byte>(ram.HRAM, RAM.SIZE_HRAM));
+            reader.BaseStream.ReadExactly(new Span<byte>(ram.Palette, RAM.SIZE_Palette));
             SpeedSwitchCycles = stream.Position < stream.Length ? reader.ReadInt32() : 0;
             SpeedSwitchPPUMode = stream.Position < stream.Length ? reader.ReadInt32() : 0;
         }

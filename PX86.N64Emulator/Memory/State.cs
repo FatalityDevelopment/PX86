@@ -10,8 +10,8 @@ namespace PX86.N64Emulator.Memory
         {
             writer.Write(rspCyclesPending);
             writer.Write(MemoryMarshal.AsBytes(RAM.RDRAM));
-            writer.Write(MemoryMarshal.AsBytes(RAM.SP_DMEM.AsSpan()));
-            writer.Write(MemoryMarshal.AsBytes(RAM.SP_IMEM.AsSpan()));
+            writer.Write(new Span<byte>(RAM.SPDMEMPtr, (int)RAM.SPMemorySize));
+            writer.Write(new Span<byte>(RAM.SPIMEMPtr, (int)RAM.SPMemorySize));
             writer.Write(mi.Mode);
             writer.Write(mi.Pending);
             writer.Write(mi.Mask);
@@ -31,8 +31,8 @@ namespace PX86.N64Emulator.Memory
         {
             rspCyclesPending = reader.ReadInt64();
             reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(RAM.RDRAM));
-            reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(RAM.SP_DMEM.AsSpan()));
-            reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(RAM.SP_IMEM.AsSpan()));
+            reader.BaseStream.ReadExactly(new Span<byte>(RAM.SPDMEMPtr, (int)RAM.SPMemorySize));
+            reader.BaseStream.ReadExactly(new Span<byte>(RAM.SPIMEMPtr, (int)RAM.SPMemorySize));
             mi.Mode = reader.ReadUInt32();
             mi.Pending = reader.ReadUInt32();
             mi.Mask = reader.ReadUInt32();

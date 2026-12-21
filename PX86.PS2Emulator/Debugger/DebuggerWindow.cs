@@ -18,39 +18,39 @@ namespace PX86.PS2Emulator
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
             ("HLE RAM", 0x05390000u, RAM.HLE_RAM.Length * 4, 0),
-            ("Expansion RAM", 0x05400000u, RAM.EE_EXPANSION_RAM.Length * 4, 0),
-            ("EE RAM", 0x00000000u, RAM.EE.Length * 4, 0),
-            ("EE Scratchpad", 0x70000000u, RAM.EE_SCRATCHPAD.Length * 4, 0),
+            ("Expansion RAM", 0x05400000u, (int)RAM.SIZE_EE_EXPANSION_RAM, 0),
+            ("EE RAM", 0x00000000u, (int)RAM.SIZE_EE, 0),
+            ("EE Scratchpad", 0x70000000u, (int)RAM.SIZE_EE_SCRATCHPAD, 0),
             ("HW Registers", 0x10000000u, RAM.HW_REGS.Length * 4, 0),
             ("GS Registers", 0x12000000u, RAM.GS_REGS.Length * 4, 0),
-            ("ROM0", 0x1FC00000u, RAM.ROM0.Length * 4, 0),
+            ("ROM0", 0x1FC00000u, (int)RAM.SIZE_ROM0, 0),
             ("ROM1", 0x1E000000u, RAM.ROM1.Length * 4, 0),
             ("ROM2", 0x1E400000u, RAM.ROM2.Length * 4, 0),
             ("EROM", 0x1A000000u, RAM.EROM.Length * 4, 0),
             ("NVM", 0x00000000u, RAM.NVM.Length * 4, 0),
-            ("IOP RAM", 0x1C000000u, RAM.IOP.Length * 4, 3),
-            ("PS1 Expansion", 0x1F000000u, RAM.PS1_EXPANSION.Length * 4, 3),
+            ("IOP RAM", 0x1C000000u, (int)RAM.SIZE_IOP, 3),
+            ("PS1 Expansion", 0x1F000000u, (int)RAM.SIZE_PS1_EXPANSION, 3),
             ("IOP HW Registers", 0x1F800000u, RAM.IOP_HW_REGS.Length * 4, 3),
             ("CDVD Registers", 0x1F402000u, RAM.CDVD_REGS.Length * 4, 3),
             ("VU0 Code", 0x11000000u, RAM.VU0_CODE.Length * 4, 1),
             ("VU0 Data", 0x11004000u, RAM.VU0_DATA.Length * 4, 1),
             ("VU1 Code", 0x11008000u, RAM.VU1_CODE.Length * 4, 2),
             ("VU1 Data", 0x1100C000u, RAM.VU1_DATA.Length * 4, 2),
-            ("KSEG3", 0xC0000000u, RAM.KSEG3.Length * 4, 0),
-            ("0BC1", 0x0BC10000u, RAM._0BC1.Length * 4, 0),
+            ("KSEG3", 0xC0000000u, (int)RAM.SIZE_KSEG3, 0),
+            ("0BC1", 0x0BC10000u, (int)RAM.SIZE_0BC1, 0),
             ("EE Registers", 0x00000000u, RAM.CPU_REGISTERS_EE.Length * 4, 0),
             ("IOP Registers", 0x00000000u, RAM.CPU_REGISTERS_IOP.Length * 4, 3),
             ("VU0 Registers", 0x00000000u, RAM.CPU_REGISTERS_VU0.Length * 4, 1),
             ("VU1 Registers", 0x00000000u, RAM.CPU_REGISTERS_VU1.Length * 4, 2),
-            ("IOP Scratchpad", 0x1F800000u, RAM.IOP_SCRATCHPAD.Length * 4, 3),
+            ("IOP Scratchpad", 0x1F800000u, (int)RAM.SIZE_IOP_SCRATCHPAD, 3),
             ("SPU2 Registers", 0x1F900000u, RAM.SPU2_REGS.Length * 4, 3),
-            ("SPU2 RAM", 0x00000000u, RAM.SPU2_RAM.Length * 4, 3),
+            ("SPU2 RAM", 0x00000000u, (int)RAM.SIZE_SPU2_RAM, 3),
             ("Config Registers", 0x1F801000u, RAM.CONFIG_REGS.Length * 4, 3),
-            ("GS Local", 0x00000000u, RAM.GS_LOCAL.Length * 4, 0),
+            ("GS Local", 0x00000000u, (int)RAM.SIZE_GS_LOCAL, 0),
             ("IOP SIF", 0x1D000000u, RAM.IOP_SIF.Length * 4, 3),
-            ("IOP KSEG3", 0xFFFE0000u, RAM.IOP_KSEG3.Length * 4, 3),
-            ("IOP ISC", 0x00000000u, RAM.IOP_ISC.Length * 4, 3),
-            ("DEV9", 0x1E000000u, RAM.DEV9.Length * 4, 3),
+            ("IOP KSEG3", 0xFFFE0000u, (int)RAM.SIZE_IOP_KSEG3, 3),
+            ("IOP ISC", 0x00000000u, (int)RAM.SIZE_IOP_ISC, 3),
+            ("DEV9", 0x1E000000u, (int)RAM.SIZE_DEV9, 3),
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) => processor switch
@@ -83,15 +83,15 @@ namespace PX86.PS2Emulator
                 {
                     uint current = (uint)ee.Position;
                     if (ee.execRAM != null && (addr >> 12) == (current >> 12) && addr >= ee.runState->BaseAddress &&
-                        (addr - ee.runState->BaseAddress) / 4 < (uint)ee.execRAM.Length &&
+                        (addr - ee.runState->BaseAddress) / 4 < (uint)RAM.Words(ee.execRAM) &&
                         (addr & 0xF0000000u) == (current & 0xF0000000u))
                         value = ee.execRAM[(addr - ee.runState->BaseAddress) >> 2];
                     else
                     {
                         uint mappedBase = 0, offset = 0;
-                        uint[] backing = null!;
+                        uint* backing = null;
                         if (ee.tlb.TranslateAddress(addr, ref mappedBase, ref offset, ref backing) != 0 ||
-                            backing == null || (offset >> 2) >= backing.Length) break;
+                            backing == null || (offset >> 2) >= RAM.Words(backing)) break;
                         value = backing[offset >> 2];
                     }
                 }
@@ -99,15 +99,15 @@ namespace PX86.PS2Emulator
                 {
                     uint current = (uint)iop.Position;
                     if (iop.execRAM != null && (addr >> 12) == (current >> 12) && addr >= iop.runState->BaseAddress &&
-                        (addr - iop.runState->BaseAddress) / 4 < (uint)iop.execRAM.Length &&
+                        (addr - iop.runState->BaseAddress) / 4 < (uint)RAM.Words(iop.execRAM) &&
                         (addr & 0xF0000000u) == (current & 0xF0000000u))
                         value = iop.execRAM[(addr - iop.runState->BaseAddress) >> 2];
                     else
                     {
                         uint mappedBase = 0, offset = 0;
-                        uint[] backing = null!;
+                        uint* backing = null;
                         if (iop.tlb.TranslateAddress(addr, ref mappedBase, ref offset, ref backing) != 0 ||
-                            backing == null || (offset >> 2) >= backing.Length) break;
+                            backing == null || (offset >> 2) >= RAM.Words(backing)) break;
                         value = backing[offset >> 2];
                     }
                 }
@@ -132,16 +132,16 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.HLE_RAM, (int)offset, data, 0, length);
                     return data;
                 case 1:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.EE_EXPANSION_RAM.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.EE_EXPANSION_RAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_EE_EXPANSION_RAM) return [];
+                    RAM.Bytes(RAM.EE_EXPANSION_RAM, RAM.SIZE_EE_EXPANSION_RAM).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 2:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.EE.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.EE, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_EE) return [];
+                    RAM.Bytes(RAM.EE, RAM.SIZE_EE).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 3:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.EE_SCRATCHPAD.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.EE_SCRATCHPAD, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_EE_SCRATCHPAD) return [];
+                    RAM.Bytes(RAM.EE_SCRATCHPAD, RAM.SIZE_EE_SCRATCHPAD).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 4:
                     if ((ulong)offset + (uint)length > (ulong)RAM.HW_REGS.Length * 4) return [];
@@ -152,8 +152,8 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.GS_REGS, (int)offset, data, 0, length);
                     return data;
                 case 6:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.ROM0.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.ROM0, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_ROM0) return [];
+                    RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 7:
                     if ((ulong)offset + (uint)length > (ulong)RAM.ROM1.Length * 4) return [];
@@ -172,12 +172,12 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.NVM, (int)offset, data, 0, length);
                     return data;
                 case 11:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.IOP.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.IOP, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_IOP) return [];
+                    RAM.Bytes(RAM.IOP, RAM.SIZE_IOP).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 12:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.PS1_EXPANSION.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.PS1_EXPANSION, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_PS1_EXPANSION) return [];
+                    RAM.Bytes(RAM.PS1_EXPANSION, RAM.SIZE_PS1_EXPANSION).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 13:
                     if ((ulong)offset + (uint)length > (ulong)RAM.IOP_HW_REGS.Length * 4) return [];
@@ -204,12 +204,12 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.VU1_DATA, (int)offset, data, 0, length);
                     return data;
                 case 19:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.KSEG3.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.KSEG3, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_KSEG3) return [];
+                    RAM.Bytes(RAM.KSEG3, RAM.SIZE_KSEG3).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 20:
-                    if ((ulong)offset + (uint)length > (ulong)RAM._0BC1.Length * 4) return [];
-                    Buffer.BlockCopy(RAM._0BC1, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_0BC1) return [];
+                    RAM.Bytes(RAM._0BC1, RAM.SIZE_0BC1).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 21:
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS_EE.Length * 4) return [];
@@ -228,40 +228,40 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.CPU_REGISTERS_VU1, (int)offset, data, 0, length);
                     return data;
                 case 25:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.IOP_SCRATCHPAD.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.IOP_SCRATCHPAD, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_IOP_SCRATCHPAD) return [];
+                    RAM.Bytes(RAM.IOP_SCRATCHPAD, RAM.SIZE_IOP_SCRATCHPAD).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 26:
                     if ((ulong)offset + (uint)length > (ulong)RAM.SPU2_REGS.Length * 4) return [];
                     Buffer.BlockCopy(RAM.SPU2_REGS, (int)offset, data, 0, length);
                     return data;
                 case 27:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.SPU2_RAM.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.SPU2_RAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_SPU2_RAM) return [];
+                    RAM.Bytes(RAM.SPU2_RAM, RAM.SIZE_SPU2_RAM).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 28:
                     if ((ulong)offset + (uint)length > (ulong)RAM.CONFIG_REGS.Length * 4) return [];
                     Buffer.BlockCopy(RAM.CONFIG_REGS, (int)offset, data, 0, length);
                     return data;
                 case 29:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.GS_LOCAL.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.GS_LOCAL, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_GS_LOCAL) return [];
+                    RAM.Bytes(RAM.GS_LOCAL, RAM.SIZE_GS_LOCAL).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 30:
                     if ((ulong)offset + (uint)length > (ulong)RAM.IOP_SIF.Length * 4) return [];
                     Buffer.BlockCopy(RAM.IOP_SIF, (int)offset, data, 0, length);
                     return data;
                 case 31:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.IOP_KSEG3.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.IOP_KSEG3, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_IOP_KSEG3) return [];
+                    RAM.Bytes(RAM.IOP_KSEG3, RAM.SIZE_IOP_KSEG3).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 32:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.IOP_ISC.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.IOP_ISC, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_IOP_ISC) return [];
+                    RAM.Bytes(RAM.IOP_ISC, RAM.SIZE_IOP_ISC).Slice((int)offset, length).CopyTo(data);
                     return data;
                 case 33:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.DEV9.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.DEV9, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > RAM.SIZE_DEV9) return [];
+                    RAM.Bytes(RAM.DEV9, RAM.SIZE_DEV9).Slice((int)offset, length).CopyTo(data);
                     return data;
                 default: return [];
             }
@@ -317,15 +317,15 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.HLE_RAM, (int)offset, data.Length);
                     return true;
                 case 1:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.EE_EXPANSION_RAM.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.EE_EXPANSION_RAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_EE_EXPANSION_RAM) return false;
+                    data.CopyTo(RAM.Bytes(RAM.EE_EXPANSION_RAM, RAM.SIZE_EE_EXPANSION_RAM)[(int)offset..]);
                     return true;
                 case 2:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.EE.Length * 4) return false;
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_EE) return false;
                     return WriteDebuggerMainRam(0u + offset, data);
                 case 3:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.EE_SCRATCHPAD.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.EE_SCRATCHPAD, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_EE_SCRATCHPAD) return false;
+                    data.CopyTo(RAM.Bytes(RAM.EE_SCRATCHPAD, RAM.SIZE_EE_SCRATCHPAD)[(int)offset..]);
                     return true;
                 case 4:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.HW_REGS.Length * 4) return false;
@@ -336,8 +336,8 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.GS_REGS, (int)offset, data.Length);
                     return true;
                 case 6:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.ROM0.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.ROM0, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_ROM0) return false;
+                    data.CopyTo(RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0)[(int)offset..]);
                     return true;
                 case 7:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.ROM1.Length * 4) return false;
@@ -356,11 +356,11 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.NVM, (int)offset, data.Length);
                     return true;
                 case 11:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP.Length * 4) return false;
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_IOP) return false;
                     return WriteDebuggerMainRam(0x1C000000u + offset, data);
                 case 12:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.PS1_EXPANSION.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.PS1_EXPANSION, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_PS1_EXPANSION) return false;
+                    data.CopyTo(RAM.Bytes(RAM.PS1_EXPANSION, RAM.SIZE_PS1_EXPANSION)[(int)offset..]);
                     return true;
                 case 13:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP_HW_REGS.Length * 4) return false;
@@ -387,12 +387,12 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.VU1_DATA, (int)offset, data.Length);
                     return true;
                 case 19:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.KSEG3.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.KSEG3, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_KSEG3) return false;
+                    data.CopyTo(RAM.Bytes(RAM.KSEG3, RAM.SIZE_KSEG3)[(int)offset..]);
                     return true;
                 case 20:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM._0BC1.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM._0BC1, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_0BC1) return false;
+                    data.CopyTo(RAM.Bytes(RAM._0BC1, RAM.SIZE_0BC1)[(int)offset..]);
                     return true;
                 case 21:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS_EE.Length * 4) return false;
@@ -411,40 +411,40 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.CPU_REGISTERS_VU1, (int)offset, data.Length);
                     return true;
                 case 25:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP_SCRATCHPAD.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.IOP_SCRATCHPAD, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_IOP_SCRATCHPAD) return false;
+                    data.CopyTo(RAM.Bytes(RAM.IOP_SCRATCHPAD, RAM.SIZE_IOP_SCRATCHPAD)[(int)offset..]);
                     return true;
                 case 26:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.SPU2_REGS.Length * 4) return false;
                     Buffer.BlockCopy(data, 0, RAM.SPU2_REGS, (int)offset, data.Length);
                     return true;
                 case 27:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SPU2_RAM.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.SPU2_RAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_SPU2_RAM) return false;
+                    data.CopyTo(RAM.Bytes(RAM.SPU2_RAM, RAM.SIZE_SPU2_RAM)[(int)offset..]);
                     return true;
                 case 28:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CONFIG_REGS.Length * 4) return false;
                     Buffer.BlockCopy(data, 0, RAM.CONFIG_REGS, (int)offset, data.Length);
                     return true;
                 case 29:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.GS_LOCAL.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.GS_LOCAL, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_GS_LOCAL) return false;
+                    data.CopyTo(RAM.Bytes(RAM.GS_LOCAL, RAM.SIZE_GS_LOCAL)[(int)offset..]);
                     return true;
                 case 30:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP_SIF.Length * 4) return false;
                     Buffer.BlockCopy(data, 0, RAM.IOP_SIF, (int)offset, data.Length);
                     return true;
                 case 31:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP_KSEG3.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.IOP_KSEG3, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_IOP_KSEG3) return false;
+                    data.CopyTo(RAM.Bytes(RAM.IOP_KSEG3, RAM.SIZE_IOP_KSEG3)[(int)offset..]);
                     return true;
                 case 32:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.IOP_ISC.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.IOP_ISC, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_IOP_ISC) return false;
+                    data.CopyTo(RAM.Bytes(RAM.IOP_ISC, RAM.SIZE_IOP_ISC)[(int)offset..]);
                     return true;
                 case 33:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.DEV9.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.DEV9, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > RAM.SIZE_DEV9) return false;
+                    data.CopyTo(RAM.Bytes(RAM.DEV9, RAM.SIZE_DEV9)[(int)offset..]);
                     return true;
                 default: return false;
             }
@@ -488,9 +488,9 @@ namespace PX86.PS2Emulator
                 {
                     if ((pc & 3) != 0) return false;
                     uint baseAddress = 0, offset = 0;
-                    uint[] backing = null!;
+                    uint* backing = null;
                     uint* memory = null;
-                    if (ee.tlb.TranslateAddress(pc, ref baseAddress, ref offset, ref backing, ref memory) != 0 || backing == null || offset / 4 >= backing.Length) return false;
+                    if (ee.tlb.TranslateAddress(pc, ref baseAddress, ref offset, ref backing, ref memory) != 0 || backing == null || offset / 4 >= RAM.Words(backing)) return false;
                     ee.Position = (int)pc;
                     ee.runState->isBranching = 0;
                     return true;
@@ -527,9 +527,9 @@ namespace PX86.PS2Emulator
                 {
                     if ((number & 3) != 0) return false;
                     uint baseAddress = 0, offset = 0;
-                    uint[] backing = null!;
+                    uint* backing = null;
                     uint* memory = null;
-                    if (iop.tlb.TranslateAddress(number, ref baseAddress, ref offset, ref backing, ref memory) != 0 || backing == null || offset / 4 >= backing.Length) return false;
+                    if (iop.tlb.TranslateAddress(number, ref baseAddress, ref offset, ref backing, ref memory) != 0 || backing == null || offset / 4 >= RAM.Words(backing)) return false;
                     iop.Position = (int)number;
                     iop.runState->isBranching = 0;
                     return true;

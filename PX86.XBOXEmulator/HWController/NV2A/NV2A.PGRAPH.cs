@@ -5,6 +5,8 @@ namespace PX86.XBOXEmulator.HWController
         // PGRAPH MMIO, context cache and indexed internal register storage.
         // The backing state is distinct from PFIFO and PRAMIN.
         private readonly uint[] graphContext = new uint[0x2000 / 4];
+        // Subchannel whose object context is in graphContext 0x14C-0x15C (-1: recopy).
+        private int contextSubchannel = -1;
         private readonly uint[] graphTileRDI = new uint[0xB0 / 4];
         private readonly uint[] graphConstants = new uint[192 * 4];
         private readonly uint[] graphProgram = new uint[136 * 4];
@@ -29,7 +31,7 @@ namespace PX86.XBOXEmulator.HWController
 
         private void ResetPGRAPH()
         {
-            Array.Clear(graphContext); Array.Clear(graphTileRDI);
+            Array.Clear(graphContext); Array.Clear(graphTileRDI); contextSubchannel = -1;
             Array.Clear(graphConstants); Array.Clear(graphProgram); Array.Clear(graphRDI3D);
             graphRDIE0 = graphRDIDF = 0;
             graphFIFO = graphTable = graphPointer = graphPending = graphEnable = 0;
@@ -112,6 +114,7 @@ namespace PX86.XBOXEmulator.HWController
             const uint constantOffset = 0x231C;
             if (address > 0xFFFFC) return -2;
             uint user = (command & 1) != 0 ? pramin[address / 4] : graphContext[0x148 / 4];
+            contextSubchannel = -1;
             if ((user & 1) != 0 && (ulong)address + constantOffset + (uint)graphConstants.Length * 4 > 0x100000) return -2;
             if ((command & 1) != 0)
             {
@@ -216,6 +219,7 @@ namespace PX86.XBOXEmulator.HWController
                     default:
                         if (!GraphRegister(offset)) return -2;
                         graphContext[offset / 4] = (graphContext[offset / 4] & ~mask) | value;
+                        contextSubchannel = -1;
                         break;
                 }
                 ScheduleFIFO();
@@ -304,12 +308,16 @@ namespace PX86.XBOXEmulator.HWController
                 case 0x100:
                     if (data == 0) return 0;
                     // NO_OPERATION with nonzero data is a software-method trap,
-                    // not WAIT_FOR_IDLE. Accept all preceding work before raising
-                    // the IRQ, but do not wait for the host GPU timeline to retire.
+                    // not WAIT_FOR_IDLE. The preceding work is accepted in command
+                    // order (the open batch executes before anything decoded later,
+                    // and every guest observation of GPU results or of memory the
+                    // GPU still reads is guarded), so a small open batch raises the
+                    // IRQ now and keeps accumulating; a large one is handed off
+                    // first so the host GPU does not fall far behind the sources it reads.
                     graphContext[0x108 / 4] = 1;
                     graphTrapData = data;
                     graphNotifyWait = true;
-                    if (surfaceTransferCount != 0) Volatile.Write(ref graphNotifySubmissionPending, true);
+                    if (surfaceTransferCount != 0 && !KeepBatchOpen) Volatile.Write(ref graphNotifySubmissionPending, true);
                     else PublishGraphMethodTrap();
                     return 0;
                 // WAIT_FOR_IDLE orders later PGRAPH work after earlier work,

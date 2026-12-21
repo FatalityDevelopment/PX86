@@ -24,7 +24,7 @@ namespace PX86.N64Emulator
         internal const long Granularity = 32;
 
         // The machine whose CPU slice is running on this thread; null outside a slice
-        // (and while the RCP itself runs), so other threads (PINE, the debugger) and
+        // (and while the RCP itself runs), so other threads (gRPC, the debugger) and
         // nested accesses never synchronize.
         [ThreadStatic] internal static Program? Owner;
 

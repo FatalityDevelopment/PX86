@@ -50,7 +50,7 @@ namespace PX86.GCEmulator.DSP
             deferredAddressSlots = indexedAddressSlots = zeroExtensionSlots = 0;
             deferExtensionAddresses = WrapKnown && !packedExtensionWrites &&
                 (WritesAllAccumulatorFlags(ref op) || op.Index is O.ASM_NOP or O.ASM_NX or
-                    O.ASM_CLR or O.ASM_CLRP or O.ASM_MUL or O.ASM_MULAXH or O.ASM_MULC or O.ASM_MULX or
+                    O.ASM_CLRP or O.ASM_MUL or O.ASM_MULAXH or O.ASM_MULC or O.ASM_MULX or
                     O.ASM_MADD or O.ASM_MADDC or O.ASM_MADDX or O.ASM_MSUB or O.ASM_MSUBC or O.ASM_MSUBX);
             // Both LD buses can name AR3. Those two writes use the same old
             // address, so retain staging instead of stepping it twice.

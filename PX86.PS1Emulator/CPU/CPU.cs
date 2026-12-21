@@ -35,10 +35,8 @@ namespace PX86.PS1Emulator.CPU
             *runState = default;
             Array.Clear(RAM.CPU_REGISTERS);
             PerformanceCounter = 0;
-            Array.Clear(CPU_RAM_Cache);
-            Array.Clear(CPU_ROM0_Cache);
-            Array.Clear(CPU_RAM_XCache);
-            Array.Clear(CPU_ROM0_XCache);
+            new Span<R3000A.ICacheEntry>(CPU_RAM_Cache, MemoryLayout.ICACHE_ENTRIES).Clear();
+            new Span<XCacheEntry>(CPU_RAM_XCache, MemoryLayout.ICACHE_ENTRIES).Clear();
             InitICache();
             FlushRegisters();
             Position = unchecked((int)0xBFC00000u);
@@ -46,7 +44,7 @@ namespace PX86.PS1Emulator.CPU
 
         public void ExecPS1(EXE exe)
         {
-            exe.Load(RAM.MainRAM);
+            exe.Load((byte*)RAM.MainRAM);
             int first = (int)((exe.LoadAddress & 0x1FFFFFFF) >> 2);
             int end = first + (int)(exe.LoadSize >> 2);
             for (int i = first; i < end; i++)

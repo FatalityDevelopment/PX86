@@ -86,7 +86,7 @@ namespace PX86.XBOXEmulator.HWController
             // the challenge exchange. With logical-DVD compatibility active the
             // kernel already classifies it as the Xbox game disc; report the
             // drive state to match, since titles whose certificate allows DVD
-            // media only (XAPI 4928+, e.g. DOA Xtreme Beach Volleyball) read
+            // media only (XAPI 4928+) read
             // this page and return to the dashboard when it is unauthenticated.
             buffer[offset + 4] = dvdSecurity == null && ram.LogicalDVDActive ? (byte)1 : dvdAuth;
             buffer[offset + 5] = dvdSecurity == null ? (byte)0xD1 : dvdSecurity[0];

@@ -63,6 +63,8 @@ namespace PX86.XBOXEmulator.CPU
             while (true)
             {
                 ulong before = runState->TotalCycles;
+                // Fast entries of pages GPU tracking marked since the chain last ran.
+                JITx86_x86ia32.FlushFastClears();
                 int ran = RunX86Chain(budget - cycles);
                 if (ran >= 0) return cycles + ran;
                 int spent = (int)(runState->TotalCycles - before);
@@ -114,7 +116,8 @@ namespace PX86.XBOXEmulator.CPU
             JITx86_x86ia32.Invalidate();
             nint mainRAM = runState->MainRAM, ramCache = runState->RAMCache,
                 romCache = runState->ROMCache, flash = runState->FlashBacking,
-                map = runState->TLB, code = runState->CodePages, recovery = runState->RecoveryBase;
+                map = runState->TLB, code = runState->CodePages, recovery = runState->RecoveryBase,
+                heads = runState->JitHeads, owners = runState->JitOwners;
             *runState = default;
             NativeMemory.Clear((byte*)runState + FastReadOffset, (nuint)(FastLogOffset - FastReadOffset));
             JITx86_x86ia32.ClearReturnStack(runState);
@@ -130,6 +133,8 @@ namespace PX86.XBOXEmulator.CPU
             runState->TLB = map;
             runState->CodePages = code;
             runState->RecoveryBase = recovery;
+            runState->JitHeads = heads;
+            runState->JitOwners = owners;
             memory.Reset();
             ResetSystem(firmware);
             EFLAGS = 2; LastError = string.Empty;
@@ -140,6 +145,7 @@ namespace PX86.XBOXEmulator.CPU
             runState->NativeFirmware = firmware ? 1 : 0;
             runState->NativeROMReady = firmware && HasROM ? 1 : 0;
             JITx86_x86ia32.ResetCodeWriteHistory();
+            JITx86_x86ia32.ClearHookState();
             JITx86_x86ia32.ResetCompileMetrics();
             HWController.HWController.instance?.pic.Bind(runState);
         }

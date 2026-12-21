@@ -135,7 +135,12 @@ namespace PX86.NDSEmulator.HWController
         {
             uint[] source = polygonRAM[buildBank ^ 1];
             int words = 4 + TileCount * TileWords + (int)source[0] * PolygonWords;
-            fixed (uint* data = source) Buffer.MemoryCopy(data, destination, RenderWords * 4L, words * 4L);
+            // Header words 2-3 belong to the PPU (render-start texture banks).
+            fixed (uint* data = source)
+            {
+                Buffer.MemoryCopy(data, destination, 8, 8);
+                Buffer.MemoryCopy(data + 4, destination + 4, (RenderWords - 4) * 4L, (words - 4) * 4L);
+            }
         }
         private ClipPosition TransformPosition(int x, int y, int z) => new(
             TransformComponent(x, y, z, 0), TransformComponent(x, y, z, 1), TransformComponent(x, y, z, 2), TransformComponent(x, y, z, 3));
@@ -254,7 +259,7 @@ namespace PX86.NDSEmulator.HWController
         }
         private static void SetOverflow()
         {
-            fixed (byte* r = RAM.ARM9_HW_REGS) *(ushort*)(r + 0x60) |= 0x2000;
+            *(ushort*)(RAM.ARM9_HW_REGS + 0x60) |= 0x2000;
         }
         private void BoxTest()
         {

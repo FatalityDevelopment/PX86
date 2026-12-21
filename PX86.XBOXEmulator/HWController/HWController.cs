@@ -29,6 +29,8 @@ namespace PX86.XBOXEmulator.HWController
             lpc = new LPC(pic);
             smbus = new SMBus(pic, lpc);
             gpu = new NV2A(ram, pci, pic, smbus);
+            lpc.FieldCount = () => gpu.VBlankStartCount;
+            Memory.TLB.DeviceWrite = ObserveDeviceWrite;
             pit = new PIT(pic);
             rtc = new RTC(pic);
             ide = new IDE(pic, ram, cpu, pci, smbus.smc);
@@ -44,7 +46,7 @@ namespace PX86.XBOXEmulator.HWController
             ide.Close();
             apu.gp.DisposeNative();
             apu.ep.DisposeNative();
-            if (ReferenceEquals(instance, this)) instance = null!;
+            if (ReferenceEquals(instance, this)) { instance = null!; Memory.TLB.DeviceWrite = null; }
         }
         public const int ResetRequested = 1, PowerCycleRequested = 2, PowerOffRequested = 3, BootFailed = -96;
         public void Reset(bool cold = true) { LastError = string.Empty; pic.Reset(); pci.Reset(); lpc.Reset(); pit.Reset(); rtc.Reset(); smbus.Revision = pci.Revision; smbus.Reset(cold); gpu.Reset(); ide.Reset(cold); apu.Reset(); ac97.Reset(); usb0.Reset(pci.Revision); usb1.Reset(pci.Revision); nic.Reset(); }

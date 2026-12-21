@@ -57,7 +57,7 @@ namespace PX86.XBOXEmulator
             if (region == 0 && (ulong)offset + (uint)length <= RAM.SIZE_RAM)
                 return cpu.memory.ram.MainRAM.Slice((int)offset, length).ToArray();
             if (region == 1 && cpu.memory.ram.ROMReady && (ulong)offset + (uint)length <= RAM.FLASH_SIZE)
-                return cpu.memory.ram.Flash.AsSpan((int)offset, length).ToArray();
+                return RAM.Flash.Slice((int)offset, length).ToArray();
             if (region == 8) return hw.gpu.ReadDebugPRAMIN(offset, length);
             if (region is < 2 or > 7) return [];
             DSPProcessor dsp = region < 5 ? hw.apu.gp : hw.apu.ep;
@@ -148,7 +148,7 @@ namespace PX86.XBOXEmulator
             }
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints() => [];
+        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints() => initialized ? cpu.Breakpoints() : [];
 
         string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, out int width) =>
             DisassembleDebug(processor, data, offset, (uint)Math.Max(0, offset), out width);

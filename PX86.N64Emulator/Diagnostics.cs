@@ -25,6 +25,9 @@ namespace PX86.N64Emulator
         // The metrics overlay, logged each window to dumps/n64_metrics.txt (the last 120
         // windows), so a slow scene can be read after the fact. Only while the overlay is on.
         private static readonly System.Collections.Generic.Queue<string> metricWindows = new();
+        private static readonly object logLock = new();
+        private static string[]? pendingWindows;
+        private static bool writingMetrics;
         // Exits from compiled VR4300 code per metrics window (emulation thread only).
         private static long lastCompileTicks;
         internal static long CountTlbInvalidate, TlbInvalidateTicks, CountTlbOp, CountTlbRefresh, TlbRefreshTicks;
@@ -101,9 +104,40 @@ namespace PX86.N64Emulator
             metricWindows.Enqueue("==== " + DateTime.Now.ToString("HH:mm:ss") + Environment.NewLine + text);
             if (metricWindows.Count > 120)
                 metricWindows.Dequeue();
-            string root = System.IO.Path.GetFullPath("dumps");
-            System.IO.Directory.CreateDirectory(root);
-            System.IO.File.WriteAllText(System.IO.Path.Combine(root, "n64_metrics.txt"), string.Join(Environment.NewLine, metricWindows));
+            // Each snapshot contains the whole rolling log. Keep only the newest
+            // pending one if a file write stalls. No renderer state leaves this thread.
+            lock (logLock)
+            {
+                pendingWindows = metricWindows.ToArray();
+                if (writingMetrics) return;
+                writingMetrics = ThreadPool.QueueUserWorkItem(static _ => WriteMetrics());
+            }
+        }
+
+        private static void WriteMetrics()
+        {
+            while (true)
+            {
+                string[] windows;
+                lock (logLock)
+                {
+                    if (pendingWindows == null)
+                    {
+                        writingMetrics = false;
+                        return;
+                    }
+                    windows = pendingWindows;
+                    pendingWindows = null;
+                }
+                try
+                {
+                    string root = Path.GetFullPath("dumps");
+                    Directory.CreateDirectory(root);
+                    File.WriteAllText(Path.Combine(root, "n64_metrics.txt"), string.Join(Environment.NewLine, windows));
+                }
+                catch (IOException) { } // Diagnostics must not interrupt gameplay.
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         private static Thread? watchdog;

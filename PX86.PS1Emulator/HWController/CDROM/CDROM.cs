@@ -3,9 +3,10 @@ using Processor = PX86.PS1Emulator.CPU.CPU;
 
 namespace PX86.PS1Emulator.HWController
 {
-    public sealed partial class CDROM : IDisposable
+    public sealed unsafe partial class CDROM : IDisposable
     {
         private FileStream? disc;
+        private CHDImage? chd;
         private CueSheet? cue;
         private readonly Dictionary<string, FileStream> trackFiles = new(StringComparer.OrdinalIgnoreCase);
         private int sectorSize;
@@ -36,7 +37,7 @@ namespace PX86.PS1Emulator.HWController
         public string LastError = string.Empty;
         private long lidOpenCycles;
         private bool shellOpened, lidInterruptPending;
-        public bool HasDisc => disc != null;
+        public bool HasDisc => disc != null || chd != null;
         private bool MediaReady => HasDisc && lidOpenCycles == 0;
 
         public bool SwapDisc(string path, bool eject)
@@ -75,6 +76,7 @@ namespace PX86.PS1Emulator.HWController
                 return true;
             }
             if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase)) return SetCue(path, reset);
+            if (Path.GetExtension(path).Equals(".chd", StringComparison.OrdinalIgnoreCase)) return SetCHD(path, reset);
             FileStream? file = null;
             try
             {
@@ -151,6 +153,10 @@ namespace PX86.PS1Emulator.HWController
             LastError = string.Empty;
             ResetXA();
             Array.Clear(incomingSector);
+            Array.Clear(sector);
+            Array.Clear(dataFIFO);
+            Array.Clear(parameters);
+            Array.Clear(response);
         }
 
         public void Init()
@@ -165,6 +171,8 @@ namespace PX86.PS1Emulator.HWController
 
         public void Dispose()
         {
+            chd?.Dispose();
+            chd = null;
             disc?.Dispose();
             foreach (var file in trackFiles.Values) file.Dispose();
             trackFiles.Clear();
@@ -310,7 +318,7 @@ namespace PX86.PS1Emulator.HWController
             if (lidOpenCycles > 0)
             {
                 lidOpenCycles = Math.Max(0, lidOpenCycles - cycles);
-                if (lidOpenCycles == 0) motor = disc != null;
+                if (lidOpenCycles == 0) motor = HasDisc;
             }
             if (lidInterruptPending && interruptFlag == 0)
             {
@@ -502,7 +510,7 @@ namespace PX86.PS1Emulator.HWController
                         response[responseCount++] = filterChannel;
                         break;
                     case 0x10: // GetlocL: header and subheader of the last sector
-                        if (lastSector < 0 || sectorSize != 2352 || playing || cue?.TrackAt(lastSector).Audio == true)
+                        if (lastSector < 0 || sectorSize != 2352 || playing || (chd != null ? chd.IsAudio(lastSector) : cue?.TrackAt(lastSector).Audio == true))
                         {
                             irq = 5;
                             response[0] |= 1;
@@ -764,7 +772,8 @@ namespace PX86.PS1Emulator.HWController
                 {
                     try
                     {
-                        ReadDiscSector(nextSector);
+                        int result = ReadDiscSector(nextSector);
+                        if (result < 0) return result;
                     }
                     catch (IOException e)
                     {
@@ -786,7 +795,7 @@ namespace PX86.PS1Emulator.HWController
 
                     // XA sectors are consumed by the CD decoder, not by the CPU/DMA FIFO.
                     // A skipped or decoded sector must not overwrite pending host data.
-                    bool audioTrack = cue?.TrackAt(lastSector).Audio == true;
+                    bool audioTrack = chd != null ? chd.IsAudio(lastSector) : cue?.TrackAt(lastSector).Audio == true;
                     if (playing || audioTrack)
                     {
                         if (playing || (mode & 1) != 0)

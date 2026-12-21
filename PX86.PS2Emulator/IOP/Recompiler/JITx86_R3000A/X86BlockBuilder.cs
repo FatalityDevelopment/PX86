@@ -152,8 +152,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             public static X86BuildResult Build(
                 IOP iop,
-                ICacheEntry[] cache,
-                XCacheEntry[] xcache,
+                IopDecodedOps cache,
                 X86BlockShape shape,
                 X64RegPlan plan,
                 X86InstructionSet instructionSet)
@@ -166,7 +165,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 result.TerminalBounceIndex = -1;
                 result.CodeLength = 0;
                 result.WindowsUnwindInfoLength = 0;
-                if (iop == null || cache == null || xcache == null || shape == null ||
+                if (iop == null || cache == null || shape == null ||
                     shape.OrderedIndices == null || shape.OrderedIndices.Length == 0)
                     return result;
 
@@ -176,13 +175,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 X64Emitter x = _emitter ??= new X64Emitter();
                 x.Reset();
 
-                ICacheEntry* nativeCache = ResolveNativeCachePtr(iop, cache);
+                JitICacheEntry* nativeCache = cache.Jit;
                 if (nativeCache == null)
                     return result;
 
                 int startIndex = indices[0];
                 p.ICacheBasePtr = (long)nativeCache;
-                p.ICacheCount = cache.Length;
+                p.ICacheCount = cache.Count;
                 p.ClearAllConstGpr();
                 p.HotAluGpr = 0;
                 p.AllowHotAluReuse = true;
@@ -212,7 +211,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 for (int n = 0; n < indices.Length; n++)
                 {
                     int idx = indices[n];
-                    if ((uint)idx >= (uint)cache.Length)
+                    if ((uint)idx >= (uint)cache.Count)
                         continue;
 
                     if (shape.IsInlineBranch(idx) || shape.IsElidedAlwaysTakenBranch(idx))
@@ -239,7 +238,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 for (int pos = 0; pos < indices.Length; pos++)
                 {
                     int index = indices[pos];
-                    if ((uint)index >= (uint)cache.Length)
+                    if ((uint)index >= (uint)cache.Count)
                     {
                         result.TerminalBounceIndex = index;
                         return result;
@@ -485,7 +484,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 X64Emitter x,
                 X64RegPlan p,
                 X86InstructionSet set,
-                ICacheEntry[] cache,
+                IopDecodedOps cache,
                 X86BlockShape shape,
                 ArrayIndexSet retained,
                 ArrayIndexSet consumedDelays,
@@ -574,7 +573,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 X64Emitter x,
                 X64RegPlan p,
                 X86InstructionSet set,
-                ICacheEntry[] cache,
+                IopDecodedOps cache,
                 X86BlockShape shape,
                 ArrayIndexSet retained,
                 ArrayIndexSet consumedDelays,
@@ -706,7 +705,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 X64Emitter x,
                 X64RegPlan p,
                 X86InstructionSet set,
-                ICacheEntry[] cache,
+                IopDecodedOps cache,
                 X86BlockShape shape,
                 ArrayIndexSet retained,
                 ArrayIndexSet consumedDelays,
@@ -719,7 +718,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     return false;
 
                 int jumpIndex = delayIndex - 1;
-                if ((uint)jumpIndex >= (uint)cache.Length)
+                if ((uint)jumpIndex >= (uint)cache.Count)
                     return false;
 
                 x.Mov32(p.T1, p.IsBranchingBase, RunStateBaseAddress);
@@ -757,7 +756,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 X64Emitter x,
                 X64RegPlan p,
                 X86InstructionSet set,
-                ICacheEntry[] cache,
+                IopDecodedOps cache,
                 int pos,
                 int jumpIndex,
                 ref ICacheEntry op)
@@ -847,7 +846,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // *loads*. Any potential MMIO, write invalidation, misalignment, changing
             // base, branch entry or mapping fault uses the existing per-access check.
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static int CountDirectRamLoadRun(IOP iop, ICacheEntry[] cache,
+            private static int CountDirectRamLoadRun(IOP iop, IopDecodedOps cache,
                 int[] indices, int pos, ArrayIndexSet jumpTargets, X86BlockShape shape, X64RegPlan p)
             {
                 int firstIndex = indices[pos];
@@ -861,7 +860,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     int index = indices[k];
                     if (index != firstIndex + count || (count != 0 && jumpTargets.Contains(index)))
                         break;
-                    if ((uint)index >= (uint)cache.Length)
+                    if ((uint)index >= (uint)cache.Count)
                         break;
                     // These positions carry extra block-builder semantics even
                     // when the guest instruction itself is an ordinary load.
@@ -901,7 +900,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void ConfigureMemoryReuse(ICacheEntry[] cache, int[] indices, X64RegPlan p)
+            private static void ConfigureMemoryReuse(IopDecodedOps cache, int[] indices, X64RegPlan p)
             {
                 Array.Clear(p.MemoryBaseUses, 0, p.MemoryBaseUses.Length);
                 p.MemoryResolveCacheMask = 0;
@@ -910,7 +909,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 for (int i = 0; i < indices.Length; i++)
                 {
                     int index = indices[i];
-                    if ((uint)index >= (uint)cache.Length) continue;
+                    if ((uint)index >= (uint)cache.Count) continue;
                     ref ICacheEntry op = ref cache[index];
                     if (!IsMemoryOp(op.Index)) continue;
                     if (op.Rs != 0) p.MemoryBaseUses[op.Rs & 31]++;

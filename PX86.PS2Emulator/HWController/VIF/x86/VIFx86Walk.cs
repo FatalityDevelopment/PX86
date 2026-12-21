@@ -50,19 +50,139 @@ namespace PX86.PS2Emulator.HWController
         private const int C_ResumedPayload = 0xE0, C_InitialTerminal = 0xE4;
         private const int T_Addr = 0x80, T_Qwc = 0x84, T_Next = 0x88, T_Remaining = 0x8C, T_Chunk = 0x90;
         private const int P_Madr = 0x94, P_Tag = 0x98, P_Qwc = 0x9C, P_Skip = 0xA0, P_PayloadResume = 0xA4, P_Plain = 0xA8;
-        private const int D_Madr = 0xB0, D_Qwc = 0xB4, D_Scratch = 0xB8, D_ByteOffset = 0xBC, D_StartSlot = 0xC0, D_Drained = 0xC4;
+        private const int D_Madr = 0xB0, D_Qwc = 0xB4, D_Scratch = 0xB8, D_ByteOffset = 0xBC, D_StartSlot = 0xC0, D_Drained = 0xC4, D_Initial = 0xC8;
+        private const int D_DirectSrc = 0xE8, D_Total = 0xF0, D_Accepted = 0xF4;
         private const int TW_W0 = 0xD0, TW_W1 = 0xD4, TW_Processed = 0xD8, TW_Drained = 0xDC;
         // DmaTransfer's own frame below the walk's (it is entered by CALL).
         private const int TransferFrame = 0x38;
 
-        private const int HwD1Chcr = 0x9000, HwD1Madr = 0x9010, HwD1Qwc = 0x9020, HwD1Tadr = 0x9030, HwD1Asr0 = 0x9040;
+        // The channel's registers: D1 (VIF1) unless a unit-0 build is in progress (BuildWalk).
+        private static int HwD1Chcr = 0x9000, HwD1Madr = 0x9010, HwD1Qwc = 0x9020, HwD1Tadr = 0x9030, HwD1Asr0 = 0x9040;
+        private static void WalkChannelRegs(int id)
+        {
+            int b = id == 0 ? 0x8000 : 0x9000;
+            HwD1Chcr = b; HwD1Madr = b + 0x10; HwD1Qwc = b + 0x20; HwD1Tadr = b + 0x30; HwD1Asr0 = b + 0x40;
+        }
         private const int HwD8Madr = 0xD010, HwRbsr = 0xE040, HwRbor = 0xE050;
         private const int DeferredWordsOffset = 0x13000, DeferredSlotsOffset = 0x17000;
 
         private static int Rq(string f) => (int)Marshal.OffsetOf<Dmac.DmaRequestNative>(f);
 
+        // AppendDeferredPointer(RCX source, EDX slot, R8D count) for the unit at stateBase (RBX):
+        // the live retained words moved to the front (EnsureDeferredCapacity), then the words
+        // copied behind them with their qword slots. Past the fixed capacity: the managed
+        // append, which reports it. Volatile registers; RSP 16-aligned at the site.
+        private static void EmitAppendDeferred(X64Emitter x, long stateBase, int id = 1)
+        {
+            int read = Off(nameof(VifRuntimeState.DeferredInputRead));
+            int count = Off(nameof(VifRuntimeState.DeferredInputCount));
+            long words = stateBase + DeferredWordsOffset, slots = stateBase + DeferredSlotsOffset;
+            x.SubRspImm32(64);
+            x.MovMem64(X64Reg.RSP, 40, RCX);
+            x.MovMem32(X64Reg.RSP, 48, RDX);
+            x.MovMem32(X64Reg.RSP, 52, R8);
+            var done = new List<int>();
+            x.Mov32(RAX, RBX, count);
+            x.Sub32(RAX, RBX, read);                                       // live
+            x.MovMem32(X64Reg.RSP, 56, RAX);
+            x.Lea32BaseIndexDisp(R9, RAX, R8, 0);
+            x.Cmp32Imm(R9, 4096);
+            int fits = x.JbeRel32Placeholder();
+            x.Mov64(RCX, X64Reg.RSP, 40);
+            x.Mov32(RDX, X64Reg.RSP, 48);
+            x.Mov32(R8, X64Reg.RSP, 52);
+            x.MovReg64Imm64(RAX, id == 0 ? Vif.NativeVif0RetainEntry : (id == 0 ? Vif.NativeVif0RetainEntry : Vif.NativeVif1RetainEntry));   // overflow: reported there
+            x.CallReg(RAX);
+            done.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(fits, x.Position);
+            x.CmpMem32Imm8(RBX, read, 0);
+            int compacted = x.JzRel32Placeholder();
+            x.Test32RegReg(RAX, RAX);
+            int nothingLive = x.JzRel32Placeholder();
+            foreach (bool slotArray in new[] { false, true })
+            {
+                x.Mov32(RDX, RBX, read);
+                x.Mov32(RAX, X64Reg.RSP, 56);
+                if (!slotArray) { x.Shl32Imm(RDX, 2); x.Shl32Imm(RAX, 2); }
+                x.MovMem64(X64Reg.RSP, 32, RAX);
+                x.MovReg64Imm64(RCX, slotArray ? slots : words);
+                x.MovReg64Reg64(R8, RCX);
+                x.Xor32RegReg(R9, R9);
+                x.MovReg64Imm64(RAX, X86.NativeHelpers.MoveRoutine);
+                x.CallReg(RAX);
+            }
+            x.PatchRel32(nothingLive, x.Position);
+            x.MovMem32Imm32(RBX, read, 0);
+            x.Mov32(RAX, X64Reg.RSP, 56);
+            x.MovMem32(RBX, count, RAX);
+            x.PatchRel32(compacted, x.Position);
+            // The words behind the live ones.
+            x.Mov32(R9, RBX, count);
+            x.Shl32Imm(R9, 2);
+            x.Mov32(RAX, X64Reg.RSP, 52);
+            x.Shl32Imm(RAX, 2);
+            x.MovMem64(X64Reg.RSP, 32, RAX);
+            x.Mov64(RCX, X64Reg.RSP, 40);
+            x.Xor32RegReg(RDX, RDX);
+            x.MovReg64Imm64(R8, words);
+            x.MovReg64Imm64(RAX, X86.NativeHelpers.CopyRoutine);
+            x.CallReg(RAX);
+            // Their slots: the source's qword pattern from its first word's slot.
+            x.Mov32(RCX, RBX, count);
+            x.MovReg64Imm64(RDX, slots);
+            x.Add64RegReg(RDX, RCX);
+            x.Mov32(R8, X64Reg.RSP, 48);
+            x.Mov32(R9, X64Reg.RSP, 52);
+            x.Test32RegReg(R9, R9);
+            int none = x.JzRel32Placeholder();
+            int top = x.Position;
+            x.MovReg32Reg32(RAX, R8);
+            x.And32Imm(RAX, 3);
+            x.MovMem8FromReg8(RDX, 0, RAX);
+            x.Add64Imm(RDX, 1);
+            x.Add32Imm(R8, 1);
+            x.Sub32Imm(R9, 1);
+            x.PatchRel32(x.JnzRel32Placeholder(), top);
+            x.PatchRel32(none, x.Position);
+            x.Mov32(RAX, X64Reg.RSP, 52);
+            x.Add32(RAX, RBX, count);
+            x.MovMem32(RBX, count, RAX);
+            foreach (int j in done) x.PatchRel32(j, x.Position);
+            x.AddRspImm32(64);
+        }
+
         // chain: the same walk for a source chain (RunVifDma's tag loop), not the MFIFO drain.
-        internal static nint BuildWalk(VifRuntimeState* state, nint parser, nint openUnpack, bool chain)
+        // SyncVu0ToEe, emitted: VU0 running behind the EE catches up through smartV2's sync
+        // (the managed DmaVif0 / DmaVifTagWords unit 0 do it before each transfer). Needs an
+        // aligned stack; clobbers the volatile registers.
+        private static void EmitVu0Sync(X64Emitter x)
+        {
+            long vu0 = (long)VuSyncContext.Vu0Run;
+            int running = (int)Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.RuntimeState>(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.Running));
+            int count = (int)Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.RuntimeState>(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.Count));
+            x.MovReg64Imm64(RDX, vu0);
+            x.CmpMem32Imm8(RDX, running, 0);
+            int synced = x.JeRel32Placeholder();
+            x.MovReg64Imm64(RAX, (long)Vif.EeCountAddress);
+            x.Mov32(RAX, RAX, 0);
+            x.Sub32(RAX, RDX, count);
+            int synced2 = x.JleRel32Placeholder();
+            x.MovReg64Imm64(RAX, (long)VuSyncContext.Vu0SmartV2SyncCell);
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.PatchRel32(synced, x.Position);
+            x.PatchRel32(synced2, x.Position);
+        }
+
+        // id 0: VIF0's source-chain walk (chain only) and its normal-mode transfer.
+        internal static nint BuildWalk(VifRuntimeState* state, nint parser, nint openUnpack, bool chain, int id = 1)
+        {
+            WalkChannelRegs(id);
+            try { return BuildWalkCore(state, parser, openUnpack, chain, id); }
+            finally { WalkChannelRegs(1); }
+        }
+
+        private static nint BuildWalkCore(VifRuntimeState* state, nint parser, nint openUnpack, bool chain, int id)
         {
             X64Emitter x = new X64Emitter();
             long hwBase = NativeHwRegsBase;
@@ -70,8 +190,8 @@ namespace PX86.PS2Emulator.HWController
             long sched = (long)Vif.SchedulerNative;
             long eeRam = (long)X86.NativeHelpers.EeRamPtr;
             long scratchpad = (long)X86.NativeHelpers.EeScratchpadPtr;
-            long vu1Run = (long)VuSyncContext.Vu1Run;
-            long commit = unitCommit[1];
+            long vu1Run = id == 0 ? (long)VuSyncContext.Vu0Run : (long)VuSyncContext.Vu1Run;   // the unit's VU (Running at 0)
+            long commit = unitCommit[id];
             long stateBase = (long)state;
 
             int sQueueProcessing = Off(nameof(VifRuntimeState.QueueProcessing));
@@ -157,9 +277,14 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(done, x.Position);
                 x.PatchRel32(done2, x.Position);
             }
+            // D_STAT.MEIS and the DMAC's interrupt test.
             void FireMfifoEmpty()
             {
-                Managed(Dmac.NativeFireMfifoEmptyEntry);
+                x.MovReg64Imm64(R11, NativeHwRegsBase);
+                x.MovReg32Imm32(RAX, 1 << 14);
+                x.Or32MemReg(R11, 0xE010, RAX);
+                x.MovReg64Imm64(RAX, DmacNative.CheckInterruptEntry);
+                x.CallReg(RAX);
             }
             // EAX = 1 when any of the unit's stall flags is set.
             void AnyStall(X64Reg r)
@@ -202,33 +327,6 @@ namespace PX86.PS2Emulator.HWController
                 VpsAfter(countRetained: true);
                 Commit();
                 toDrainedFalse.Add(x.JmpRel32Placeholder());
-            }
-            // CheckQueueCore(completeDma: false) over retained input, when it returns false from
-            // its prologue: a launch's one-boundary yield, or a latched command with VU1 still
-            // running. Falls through with that done (the pass returned false); jumps to
-            // `other` before anything but the prologue's own writes when neither holds.
-            void RetainedBlocked(List<int> other)
-            {
-                x.MovReg64Imm64(RAX, vu1Run);
-                x.Mov32(RAX, RAX, VuRunningOffset);
-                x.MovMem32(RBX, St.VuExecuting, RAX);
-                x.MovMem32Imm32(RBX, St.DeferredResumeScheduled, 0);
-                x.CmpMem32Imm8(RBX, St.MicroLaunchJustStarted, 0);
-                int noLaunch = x.JzRel32Placeholder();
-                x.MovMem32Imm32(RBX, St.MicroLaunchJustStarted, 0);
-                x.MovMem32Imm32(RBX, St.DeferredWaitForVu, 0);
-                VpsAfter(countRetained: true);
-                Commit();
-                int blocked = x.JmpRel32Placeholder();
-                x.PatchRel32(noLaunch, x.Position);
-                x.CmpMem32Imm8(RBX, St.WaitingExecCommandValid, 0);
-                other.Add(x.JzRel32Placeholder());
-                x.CmpMem32Imm8(RBX, St.VuExecuting, 0);
-                other.Add(x.JzRel32Placeholder());
-                x.MovMem32Imm32(RBX, St.DeferredWaitForVu, 1);
-                x.MovMem32Imm32(RBX, St.Vps, (int)VpsWait);
-                Commit();
-                x.PatchRel32(blocked, x.Position);
             }
             // Jumps to `target` when the parser left a synchronised command latched or a launch.
             void IfSynchronized(List<int> target)
@@ -293,12 +391,15 @@ namespace PX86.PS2Emulator.HWController
                 int done = x.JmpRel32Placeholder();
                 x.PatchRel32(have, x.Position);
                 x.MovReg64Imm64(R10, dmacNative);
-                x.Mov64(RCX, R10, 0x68);
+                x.Mov64(RCX, R10, 0x60 + 8 * id);
                 x.Add64RegReg(RCX, RAX);
-                x.MovMem64(R10, 0x68, RCX);                                  // qwordsToDeviceCount[1]
+                x.MovMem64(R10, 0x60 + 8 * id, RCX);                         // qwordsToDeviceCount[channel]
                 x.Mov32(RCX, RBP, T_Addr);
-                x.MovMem32(R10, 0x58, RCX);                                  // LastVif1TransferMadr
-                x.MovMem32(R10, 0x5C, RAX);                                  // LastVif1TransferQwc
+                if (id == 1)
+                {
+                    x.MovMem32(R10, 0x58, RCX);                              // LastVif1TransferMadr
+                    x.MovMem32(R10, 0x5C, RAX);                              // LastVif1TransferQwc
+                }
                 x.MovMem32(RBP, D_Madr, RCX);
                 x.MovMem32(RBP, D_Qwc, RAX);
                 calls.Add(x.CallRel32Placeholder());
@@ -437,6 +538,38 @@ namespace PX86.PS2Emulator.HWController
             // TIE. Tags not in main RAM, REFS (its stall-drain test is the DMAC's), a CALL with
             // both ASRs full and a payload reaching the bus-error region go back to
             // VifSourceChainTagLoop unwalked.
+            // ================= RunVifDma's normal mode =================
+            // The whole payload to VIF in one transfer (DmaVif, not TransferVifQwords: no
+            // device count), MADR/QWC on by min(QWC, accepted), and drained = complete.
+            void EmitNormalBody()
+            {
+                x.Mov32(RAX, R14, HwD1Qwc);
+                x.Cmp32Imm(RAX, 0);
+                toComplete.Add(x.JzRel32Placeholder());                      // QWC 0: already sent
+                x.Mov32(RCX, R14, HwD1Madr);
+                x.MovMem32(RBP, T_Addr, RCX);
+                x.MovMem32(RBP, T_Qwc, RAX);
+                x.MovMem32(RBP, D_Madr, RCX);
+                x.MovMem32(RBP, D_Qwc, RAX);
+                calls.Add(x.CallRel32Placeholder());
+                x.MovMem32(RBP, W_Drained, RAX);
+                x.Mov32(RDX, RBX, sLastAccepted);
+                x.Mov32(RAX, RBP, T_Qwc);
+                x.Cmp32RegReg(RDX, RAX);
+                x.Cmova32RegReg(RDX, RAX);                                   // accepted
+                x.Sub32RegReg(RAX, RDX);
+                x.MovMem32(R14, HwD1Qwc, RAX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)), RAX);
+                x.Shl32Imm(RDX, 4);
+                x.Mov32(RCX, RBP, T_Addr);
+                Increment(RCX, RDX);
+                x.MovMem32(R14, HwD1Madr, RCX);
+                x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.Madr)), RCX);
+                x.CmpMem32Imm8(RBP, W_Drained, 0);
+                toComplete.Add(x.JnzRel32Placeholder());
+                toRan.Add(x.JmpRel32Placeholder());
+            }
+
             void EmitChainBody()
             {
                 x.Mov32(RAX, R14, HwD1Chcr);
@@ -638,7 +771,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Mov32(RAX, RBP, W_Chcr);
                 x.Test32Imm(RAX, 0x40);
                 int cNoTte = x.JzRel32Placeholder();
-                EmitTagWords(x, state, parser, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, RetainedBlocked, stateBase, dmacNative, eeRam, vu1Run);
+                EmitTagWords(x, id, state, parser, openUnpack, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, stateBase, dmacNative, eeRam, vu1Run);
                 x.CmpMem32Imm8(RBP, TW_Drained, 0);
                 int cTagWordsTaken = x.JnzRel32Placeholder();
                 PauseFrom(-1, HwD1Madr, -1, skip: 0, payloadResume: 0, plain: 0, skipFromAccepted: 1);
@@ -808,7 +941,9 @@ namespace PX86.PS2Emulator.HWController
                 x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainTagAddr)), RCX);
                 x.CmpMem32Imm8(RBP, W_Drained, -1);
                 toRan.Add(x.JnzRel32Placeholder());
-                Managed(Dmac.NativeScheduleVif1AtomicResumeEntry);
+                x.MovReg32Imm32(RCX, id);
+                x.MovReg64Imm64(RAX, DmacNative.ScheduleAtomicResumeEntry);
+                x.CallReg(RAX);
                 toRan.Add(x.JmpRel32Placeholder());
             }
             // SourceChainTagEndsDma(tag, chcr) -> EAX: REFE/END, or TIE with the tag's IRQ.
@@ -834,12 +969,24 @@ namespace PX86.PS2Emulator.HWController
             // completes the channel instead of walking the tag again.
             void ChainTerminalFlags()
             {
+                RememberChainEnd();
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainResume)), 1);
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainMfifoResume)), 0);
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainDone)), 1);
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPayloadResume)), 0);
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainPlainPayloadResume)), 0);
                 x.MovMem32Imm32(R15, Rq(nameof(Dmac.DmaRequestNative.Qwc)), 0);
+            }
+            // RememberSourceChainEnd(channel, CHCR, TADR). Clobbers RAX, R11.
+            void RememberChainEnd()
+            {
+                long dmacState = (long)Dmac.S;
+                x.MovReg64Imm64(R11, dmacState);
+                x.MovMem8Imm8(R11, (int)Marshal.OffsetOf<Dmac.DmacState>(nameof(Dmac.DmacState.TerminalResumeRetired)) + id, 1);
+                x.Mov32(RAX, R14, HwD1Chcr);
+                x.MovMem32(R11, (int)Marshal.OffsetOf<Dmac.DmacState>(nameof(Dmac.DmacState.TerminalResumeChcr)) + 4 * id, RAX);
+                x.Mov32(RAX, R14, HwD1Tadr);
+                x.MovMem32(R11, (int)Marshal.OffsetOf<Dmac.DmacState>(nameof(Dmac.DmacState.TerminalResumeTadr)) + 4 * id, RAX);
             }
 
             // ---------------- entry ----------------
@@ -850,24 +997,53 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(RBX, stateBase);
             x.MovReg64Imm64(R14, hwBase);
             x.MovReg64Imm64(R10, dmacNative);
-            x.Mov64(R15, R10, 8);                                            // Active[1]
+            x.Mov64(R15, R10, 8 * id);                                       // Active[channel]
 
             // RunVifDma's route: DIR = 1, the MFIFO drain channel, chain mode.
             x.Mov32(RAX, R14, HwD1Chcr);
-            x.Test32Imm(RAX, 1);
-            toDecline.Add(x.JzRel32Placeholder());
-            x.CmpMem32Imm8(R10, 0x50, 1);
-            toDecline.Add(chain ? x.JzRel32Placeholder() : x.JnzRel32Placeholder());
+            if (id == 1)
+            {
+                x.Test32Imm(RAX, 1);
+                toDecline.Add(x.JzRel32Placeholder());
+            }
+            if (id == 1)
+            {
+                x.CmpMem32Imm8(R10, 0x50, 1);
+                toDecline.Add(chain ? x.JzRel32Placeholder() : x.JnzRel32Placeholder());
+            }
             x.MovReg32Reg32(RCX, RAX);
             x.Shr32Imm(RCX, 2);
             x.And32Imm(RCX, 3);
-            x.Cmp32Imm(RCX, 1);
-            toDecline.Add(x.JnzRel32Placeholder());
-            x.CmpMem32Imm8(R10, 0xB0 + 4, 0);                               // PendingCount[1]
+            if (chain)
+            {
+                // RunVifDma's chain, or its normal mode (the transfer and MADR/QWC).
+                x.Cmp32Imm(RCX, 1);
+                int modeOk = x.JbeRel32Placeholder();
+                toDecline.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(modeOk, x.Position);
+            }
+            else
+            {
+                x.Cmp32Imm(RCX, 1);
+                toDecline.Add(x.JnzRel32Placeholder());
+            }
+            x.CmpMem32Imm8(R10, 0xB0 + 4 * id, 0);                          // PendingCount[channel]
             toDecline.Add(x.JnzRel32Placeholder());
             x.MovReg64Imm64(R11, sched);
-            x.CmpMem32Imm8(R11, 12, 0);                                      // VU1 on its thread
-            toDecline.Add(x.JnzRel32Placeholder());
+            if (id == 1)
+            {
+                x.CmpMem32Imm8(R11, 12, 0);                                  // VU1 on its thread
+                toDecline.Add(x.JnzRel32Placeholder());
+            }
+            else
+            {
+                // VIF0: VU0 brought level by smartV2's sync before each transfer.
+                x.CmpMem32Imm8(R11, 24, 3);                                  // vu0Mode
+                toDecline.Add(x.JnzRel32Placeholder());
+                x.MovReg64Imm64(RAX, (long)VuSyncContext.Vu0SmartV2SyncCell);
+                x.CmpMem64Imm8(RAX, 0, 0);
+                toDecline.Add(x.JeRel32Placeholder());
+            }
             if (chain)
             {
                 // The payload this walk would send first -- a resume's remainder, or a fresh
@@ -948,7 +1124,14 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32Imm32(R13, 20, 1);
 
             if (chain)
+            {
+                x.Mov32(RAX, R14, HwD1Chcr);
+                x.Test32Imm(RAX, 0x0C);
+                int chainMode = x.JnzRel32Placeholder();
+                EmitNormalBody();
+                x.PatchRel32(chainMode, x.Position);
                 EmitChainBody();
+            }
             else
             {
             // ---- RunVif1MfifoDma(MADR, QWC, CHCR, TADR) ----
@@ -1166,7 +1349,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RAX, RBP, W_Chcr);
             x.Test32Imm(RAX, 0x40);
             int noTte = x.JzRel32Placeholder();
-            EmitTagWords(x, state, parser, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, RetainedBlocked, stateBase, dmacNative, eeRam, vu1Run);
+            EmitTagWords(x, id, state, parser, openUnpack, Commit, Managed, AnyStall, VpsAfter, SynchronizedStop, stateBase, dmacNative, eeRam, vu1Run);
             x.CmpMem32Imm8(RBP, TW_Drained, 0);
             int tagWordsTaken = x.JnzRel32Placeholder();
             PauseFrom(-1, HwD1Madr, -1, skip: 0, payloadResume: 0, plain: 1, skipFromAccepted: 1);
@@ -1317,7 +1500,15 @@ namespace PX86.PS2Emulator.HWController
             int noPayloadStall = x.JzRel32Placeholder();
             PauseFrom(W_PostMadr, 0, -1, skip: 0, payloadResume: 0, plain: 0);
             x.PatchRel32(noPayloadStall, x.Position);
+            x.PatchRel32(x.JmpRel32Placeholder(), tagLoop);
+            // The chain's last tag delivered: a tag that ends the DMA is remembered.
             x.PatchRel32(nextTagWalk, x.Position);
+            x.Mov32(RCX, RBP, W_Tag0);
+            x.Mov32(RDX, RBP, W_Chcr);
+            ChainTagEnds(RCX, RDX);
+            x.Test32RegReg(RAX, RAX);
+            x.PatchRel32(x.JzRel32Placeholder(), tagLoop);
+            RememberChainEnd();
             x.PatchRel32(x.JmpRel32Placeholder(), tagLoop);
 
             // The walk limit: pause on the next tag and let the DMAC resume it.
@@ -1390,7 +1581,9 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(R15, Rq(nameof(Dmac.DmaRequestNative.VifChainTagAddr)), RCX);
             x.CmpMem32Imm8(RBP, W_Drained, -1);
             toRan.Add(x.JnzRel32Placeholder());
-            Managed(Dmac.NativeScheduleVif1AtomicResumeEntry);
+            x.MovReg32Imm32(RCX, id);
+            x.MovReg64Imm64(RAX, DmacNative.ScheduleAtomicResumeEntry);
+            x.CallReg(RAX);
             toRan.Add(x.JmpRel32Placeholder());
             }
 
@@ -1432,6 +1625,8 @@ namespace PX86.PS2Emulator.HWController
             int transferEntry = x.Position;
             foreach (int c in calls) x.PatchRel32(c, transferEntry);
             x.Add64Imm(X64Reg.RSP, -TransferFrame);
+            if (id == 0)
+                EmitVu0Sync(x);
             var dtRet = new List<int>();
             var dtManaged = new List<int>();
             // Refused while CheckQueue's processing runs.
@@ -1451,21 +1646,64 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg32Imm32(RAX, 1);
             dtRet.Add(x.JmpRel32Placeholder());
             x.PatchRel32(someQwords, x.Position);
+            // DmaTransfer's start.
+            x.MovMem32Imm32(RBX, sSourcePause, 0);
+            x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
+            x.MovMem32Imm32(RBX, sLastAccepted, 0);
             // Retained input in front of this transfer, behind a VU1 that has not stopped:
             // DmaTransfer's retained-input drain returns at once, nothing accepted.
+            x.MovMem32Imm32(RBP, D_Initial, 0);
             x.Mov32(RAX, RBX, St.DeferredInputRead);
             x.Cmp32(RAX, RBX, St.DeferredInputCount);
             int noRetained = x.JgeRel32Placeholder();
+            // The retained words drain first (while (retained) CheckQueueCore(false)); the
+            // transfer then takes the direct path, so it must be one the direct path takes.
+            x.Mov32(RAX, RBP, D_Qwc);
+            x.Shl32Imm(RAX, 4);
+            x.Mov32(RCX, RBP, D_Madr);
+            Align(RCX);
+            x.Test32Imm(RCX, unchecked((int)0x80000000u));
+            int rdSpr = x.JnzRel32Placeholder();
+            x.MovReg32Reg32(RDX, RCX);
+            x.Sub32Imm(RDX, 0x10000000);
+            x.Cmp32Imm(RDX, 0x4000);
+            int rdSpr2 = x.JbRel32Placeholder();
+            x.Cmp32Imm(RCX, 0x01FFFFFF);
+            dtManaged.Add(x.JaRel32Placeholder());
+            x.Add32RegReg(RAX, RCX);
+            x.Cmp32Imm(RAX, 0x02000000);
+            dtManaged.Add(x.JaRel32Placeholder());
+            int rdOk = x.JmpRel32Placeholder();
+            x.PatchRel32(rdSpr, x.Position);
+            x.PatchRel32(rdSpr2, x.Position);
+            x.And32Imm(RCX, 0x3FFF);
+            x.Add32RegReg(RAX, RCX);
+            x.Cmp32Imm(RAX, 0x4000);
+            dtManaged.Add(x.JaRel32Placeholder());
+            x.PatchRel32(rdOk, x.Position);
             x.MovMem32Imm32(RBX, sSourcePause, 0);
             x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
             x.MovMem32Imm32(RBX, sLastAccepted, 0);
             x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 1);
-            RetainedBlocked(dtManaged);
+            int dtDrain = x.Position;
+            x.MovReg64Imm64(RAX, (long)(QueuePassCell + id));
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.Cmp32Imm(RAX, 2);
+            dtManaged.Add(x.JeRel32Placeholder());
+            x.Test32RegReg(RAX, RAX);
+            int dtStopped = x.JzRel32Placeholder();
+            x.Mov32(RAX, RBX, St.DeferredInputRead);
+            x.Cmp32(RAX, RBX, St.DeferredInputCount);
+            x.PatchRel32(x.JlRel32Placeholder(), dtDrain);
+            int retainedDrained = x.JmpRel32Placeholder();                   // to the direct path
+            x.PatchRel32(dtStopped, x.Position);
             x.MovMem32Imm32(RBX, sLastAccepted, 0);
             x.MovMem32Imm32(RBX, sSourcePause, 1);
             x.Xor32RegReg(RAX, RAX);
             dtRet.Add(x.JmpRel32Placeholder());
             x.PatchRel32(noRetained, x.Position);
+            int openDirectOnPath;
             // ---- the payload of an open DIRECT (DmaTransfer's mid-DIRECT branch) ----
             // A tag's TTE words open the DIRECT and this transfer is its payload. Where the whole
             // transfer is DIRECT payload the GIF takes at once -- PATH2 enabled, idle or PATH2's,
@@ -1493,31 +1731,9 @@ namespace PX86.PS2Emulator.HWController
                 x.Or32(RAX, RBX, St.StalledInterrupt);
                 x.Cmp32Imm(RAX, 0);
                 dtManaged.Add(x.JnzRel32Placeholder());
+                // The whole transfer in range and within the direct path's bound: the rest
+                // continues on it, so nothing after a send is managed.
                 x.Mov32(RCX, RBP, D_Qwc);
-                x.Cmp32(RCX, RBX, sDirectQwc);
-                dtManaged.Add(x.JaRel32Placeholder());                       // the transfer goes past the DIRECT
-                x.Cmp32Imm(RCX, 16);
-                dtManaged.Add(x.JaRel32Placeholder());                       // past the GIF's window
-                x.MovReg64Imm64(R11, (long)GIFx86.CurrentState);
-                x.Mov64(R11, R11, 0);
-                x.Test64RegReg(R11, R11);
-                dtManaged.Add(x.JzRel32Placeholder());
-                x.Mov32(RAX, R11, gifDisabled);
-                x.Test32Imm(RAX, 1 << 2);
-                dtManaged.Add(x.JnzRel32Placeholder());
-                x.Mov32(RAX, R11, gifRun);
-                x.Cmp32Imm(RAX, 0);
-                int gifOwnerOk = x.JzRel32Placeholder();
-                x.Cmp32Imm(RAX, 2);
-                dtManaged.Add(x.JnzRel32Placeholder());
-                x.PatchRel32(gifOwnerOk, x.Position);
-                x.CmpMem32Imm8(R11, gifPath2, 0);
-                dtManaged.Add(x.JnzRel32Placeholder());
-                x.MovReg64Imm64(R10, (long)GIFx86.Path2PublishCell);
-                x.Mov64(R10, R10, 0);
-                x.Test64RegReg(R10, R10);
-                dtManaged.Add(x.JzRel32Placeholder());
-                // TrySendDirectDmaBlockToGif's source: main RAM or the scratchpad, in range.
                 x.Mov32(RDX, RBP, D_Madr);
                 Align(RDX);
                 x.MovReg32Reg32(R9, RCX);
@@ -1546,17 +1762,37 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Imm64(RAX, scratchpad);
                 x.PatchRel32(directBacked, x.Position);
                 x.Add64RegReg(RDX, RAX);                                     // the words
+                x.MovMem64(RBP, D_DirectSrc, RDX);
+                // TrySendDirectDmaBlockToGif: min(the transfer, the DIRECT, the GIF's credit).
+                x.Mov32(RCX, RBX, sDirectHl);
+                x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 8));        // Path2Admission
+                x.Mov64(RAX, RAX, 0);
+                x.CallReg(RAX);
+                x.Mov32(RDX, RBP, D_Qwc);
+                x.Cmp32(RDX, RBX, sDirectQwc);
+                int c1 = x.JbeRel32Placeholder();
+                x.Mov32(RDX, RBX, sDirectQwc);
+                x.PatchRel32(c1, x.Position);
+                x.Cmp32RegReg(RDX, RAX);
+                int c2 = x.JbeRel32Placeholder();
+                x.MovReg32Reg32(RDX, RAX);
+                x.PatchRel32(c2, x.Position);
+                x.Test32RegReg(RDX, RDX);
+                int nothingSent = x.JzRel32Placeholder();
+                x.Mov64(RCX, RBP, D_DirectSrc);
                 x.Mov32(R8, RBX, sDirectHl);
                 x.MovReg64Imm64(R11, sched);
                 x.MovMem32Imm32(R11, 20, 0);
-                x.CallReg(R10);
+                x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 7));        // Path2Write
+                x.Mov64(RAX, RAX, 0);
+                x.CallReg(RAX);
                 x.MovReg64Imm64(R11, sched);
                 x.MovMem32Imm32(R11, 20, 1);
-                x.Cmp32Imm(RAX, 0);
-                dtManaged.Add(x.JzRel32Placeholder());                       // declined, nothing touched
-                // Sent: the branch's bookkeeping, then its whole-transfer tail.
-                x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
-                x.Mov32(RCX, RBP, D_Qwc);
+                x.Test32RegReg(RAX, RAX);
+                int nothingSent2 = x.JleRel32Placeholder();
+                // Sent: the branch's bookkeeping.
+                x.MovReg32Reg32(RCX, RAX);
+                x.MovMem32(RBP, D_Initial, RCX);
                 x.Mov64(RAX, RBX, sDirectQwords);
                 x.Add64RegReg(RAX, RCX);
                 x.MovMem64(RBX, sDirectQwords, RAX);
@@ -1573,6 +1809,18 @@ namespace PX86.PS2Emulator.HWController
                 x.MovMem32Imm32(RBX, St.PendingDirect, 0);
                 x.MovMem32Imm32(RBX, sDirectHl, 0);
                 x.PatchRel32(directOpen, x.Position);
+                // The rest of the transfer, if any, on the direct path from its new MADR.
+                x.Mov32(RAX, RBP, D_Qwc);
+                x.Sub32RegReg(RAX, RCX);
+                x.MovMem32(RBP, D_Qwc, RAX);
+                x.Shl32Imm(RCX, 4);
+                x.Mov32(RDX, RBP, D_Madr);
+                x.Add32RegReg(RDX, RCX);
+                Align(RDX);
+                x.MovMem32(RBP, D_Madr, RDX);
+                x.Cmp32Imm(RAX, 0);
+                int restOnPath = x.JnzRel32Placeholder();
+                x.Mov32(RCX, RBP, D_Initial);
                 x.MovMem32(RBX, sLastAccepted, RCX);
                 x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 0);
                 x.MovMem32Imm32(RBX, sSourcePause, 0);
@@ -1587,12 +1835,63 @@ namespace PX86.PS2Emulator.HWController
                 Commit();
                 x.MovReg32Imm32(RAX, 1);
                 dtRet.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(restOnPath, x.Position);
+                x.PatchRel32(nothingSent, x.Position);
+                x.PatchRel32(nothingSent2, x.Position);
+                x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
+                openDirectOnPath = x.JmpRel32Placeholder();
                 x.PatchRel32(noOpenDirect, x.Position);
             }
             // The direct path's conditions, before any write (TryProcessContiguousDmaDirect;
-            // an open DIRECT, retained input and the synchronised states go to managed code).
-            x.Mov32(RAX, RBX, St.PendingDirect);
-            x.Or32(RAX, RBX, St.WaitingExecCommandValid);
+            // the synchronised states go to managed code). An open DIRECT reaches here only
+            // after retained input drained; the direct loop carries it on.
+            x.PatchRel32(retainedDrained, x.Position);
+            x.PatchRel32(openDirectOnPath, x.Position);
+            // The transfer in chunks the retained buffer holds (it is empty here, so 1024
+            // qwords each: DmaTransfer's delivery loop, one pass for a transfer that fits).
+            // The whole transfer is contiguous and in range, or it is managed DmaTransfer's
+            // before anything is accepted; every chunk then is.
+            {
+                x.Mov32(RAX, RBP, D_Qwc);
+                x.Shl32Imm(RAX, 4);
+                x.Mov32(RCX, RBP, D_Madr);
+                Align(RCX);
+                x.Test32Imm(RCX, unchecked((int)0x80000000u));
+                int wSpr = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(RDX, RCX);
+                x.Sub32Imm(RDX, 0x10000000);
+                x.Cmp32Imm(RDX, 0x4000);
+                int wSpr2 = x.JbRel32Placeholder();
+                x.Cmp32Imm(RCX, 0x01FFFFFF);
+                dtManaged.Add(x.JaRel32Placeholder());
+                x.Add32RegReg(RAX, RCX);
+                x.Cmp32Imm(RAX, 0x02000000);
+                dtManaged.Add(x.JaRel32Placeholder());
+                int wOk = x.JmpRel32Placeholder();
+                x.PatchRel32(wSpr, x.Position);
+                x.PatchRel32(wSpr2, x.Position);
+                x.And32Imm(RCX, 0x3FFF);
+                x.Add32RegReg(RAX, RCX);
+                x.Cmp32Imm(RAX, 0x4000);
+                dtManaged.Add(x.JaRel32Placeholder());
+                x.PatchRel32(wOk, x.Position);
+            }
+            x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 1);
+            x.Mov32(RAX, RBP, D_Qwc);
+            x.MovMem32(RBP, D_Total, RAX);
+            x.MovMem32Imm32(RBP, D_Accepted, 0);
+            int chunkTop = x.Position;
+            x.Mov32(RAX, RBP, D_Total);
+            x.Sub32(RAX, RBP, D_Accepted);
+            x.Cmp32Imm(RAX, 1024);
+            int chunkFits = x.JbeRel32Placeholder();
+            x.MovReg32Imm32(RAX, 1024);
+            x.PatchRel32(chunkFits, x.Position);
+            x.MovMem32(RBP, D_Qwc, RAX);
+            // TryProcessContiguousDmaDirect's conditions; else the chunk is retained and
+            // drained (AppendDeferredDma + CheckQueueCore(completeDma: false)).
+            var dtBuffered = new List<int>();
+            x.Mov32(RAX, RBX, St.WaitingExecCommandValid);
             x.Or32(RAX, RBX, St.MicroLaunchJustStarted);
             x.Or32(RAX, RBX, St.DeferredWaitForVu);
             x.Or32(RAX, RBX, sGifWait);
@@ -1600,10 +1899,7 @@ namespace PX86.PS2Emulator.HWController
             x.Or32(RAX, RBX, St.StalledForceBreak);
             x.Or32(RAX, RBX, St.StalledInterrupt);
             x.Cmp32Imm(RAX, 0);
-            dtManaged.Add(x.JnzRel32Placeholder());
-            x.Mov32(RAX, RBP, D_Qwc);
-            x.Cmp32Imm(RAX, 1024);
-            dtManaged.Add(x.JaRel32Placeholder());
+            dtBuffered.Add(x.JnzRel32Placeholder());
             x.Mov32(RCX, RBP, D_Madr);
             Align(RCX);
             // scratch: the SPR bit, or 0x10000000..0x10004000
@@ -1638,11 +1934,7 @@ namespace PX86.PS2Emulator.HWController
             x.Shr32Imm(RCX, 2);
             x.And32Imm(RCX, 3);
             x.MovMem32(RBP, D_StartSlot, RCX);
-            // ---- accepted onto the direct path ----
-            x.MovMem32Imm32(RBX, sSourcePause, 0);
-            x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
-            x.MovMem32Imm32(RBX, sLastAccepted, 0);
-            x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 1);
+            // ---- accepted onto the direct path (TryProcessContiguousDmaDirect, per chunk) ----
             x.MovReg64Imm64(RAX, vu1Run);
             x.Mov32(RAX, RAX, VuRunningOffset);
             x.MovMem32(RBX, St.VuExecuting, RAX);
@@ -1659,30 +1951,185 @@ namespace PX86.PS2Emulator.HWController
             int dlLoop = x.Position;
             x.Cmp32RegReg(RDI, R12);
             int dlEnd = x.JgeRel32Placeholder();
+            // A stall: the rest of the transfer is retained, VPS WAIT, DirectLoop returns false.
+            var dlStalled = new List<int>();
             AnyStall(RAX);
-            x.Or32(RAX, RBX, St.PendingDirect);
             x.Cmp32Imm(RAX, 0);
-            dlContinue.Add(x.JnzRel32Placeholder());
+            dlStalled.Add(x.JnzRel32Placeholder());
+            // An open DIRECT on a qword boundary: DirectLoop's ShouldPauseDirectForGif, then the
+            // qwords the GIF admits straight to PATH2 (WritePath2Fifo128BulkFromWords).
+            var dlDirectPause = new List<int>();
+            {
+                int sDirectWords = Off(nameof(VifRuntimeState.DirectWordCount));
+                int sDirectQwc = Off(nameof(VifRuntimeState.PendingDirectQwc));
+                int sDirectHl = Off(nameof(VifRuntimeState.PendingDirectHl));
+                int sDirectQwords = Off(nameof(VifRuntimeState.DirectQwordCount));
+                int sDirectGifWait = Off(nameof(VifRuntimeState.DirectGifWait));
+                x.CmpMem32Imm8(RBX, St.PendingDirect, 0);
+                int notDirect = x.JzRel32Placeholder();
+                var dlStage = new List<int>();
+                x.CmpMem32Imm8(RBX, sDirectWords, 0);
+                dlStage.Add(x.JnzRel32Placeholder());                        // a qword half staged
+                x.Mov32(RCX, RBX, sDirectHl);
+                x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 8));        // Path2Admission
+                x.Mov64(RAX, RAX, 0);
+                x.CallReg(RAX);
+                x.Test32RegReg(RAX, RAX);
+                dlDirectPause.Add(x.JzRel32Placeholder());
+                x.CmpMem32Imm8(RBX, sDirectGifWait, 0);
+                int noWait = x.JzRel32Placeholder();
+                x.MovMem32Imm32(RBX, sDirectGifWait, 0);
+                x.MovMem32Imm32(RBX, sGifWait, 0);
+                x.PatchRel32(noWait, x.Position);
+                // send = min(qwords here, the DIRECT's, the GIF's credit)
+                x.Mov32(RDX, RBX, sDirectQwc);
+                x.Test32RegReg(RDX, RDX);
+                dlContinue.Add(x.JzRel32Placeholder());
+                x.MovReg32Reg32(RCX, R12);
+                x.Sub32RegReg(RCX, RDI);
+                x.Shr32Imm(RCX, 2);
+                x.Cmp32RegReg(RDX, RCX);
+                int k1 = x.JbeRel32Placeholder();
+                x.MovReg32Reg32(RDX, RCX);
+                x.PatchRel32(k1, x.Position);
+                x.Cmp32RegReg(RDX, RAX);
+                int k2 = x.JbeRel32Placeholder();
+                x.MovReg32Reg32(RDX, RAX);
+                x.PatchRel32(k2, x.Position);
+                x.Test32RegReg(RDX, RDX);
+                dlStage.Add(x.JzRel32Placeholder());                         // under a qword left: per word
+                x.Lea64BaseIndexScale4(RCX, RSI, RDI);
+                x.Mov32(R8, RBX, sDirectHl);
+                x.MovReg64Imm64(R11, sched);
+                x.MovMem32Imm32(R11, 20, 0);
+                x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 7));        // Path2Write
+                x.Mov64(RAX, RAX, 0);
+                x.CallReg(RAX);
+                x.MovReg64Imm64(R11, sched);
+                x.MovMem32Imm32(R11, 20, 1);
+                x.Test32RegReg(RAX, RAX);
+                x.PatchRel32(x.JleRel32Placeholder(), dlLoop);               // nothing taken: again
+                x.Mov64(RCX, RBX, sDirectQwords);
+                x.Add64RegReg(RCX, RAX);
+                x.MovMem64(RBX, sDirectQwords, RCX);
+                x.Mov32(RCX, RBX, sDirectQwc);
+                x.Sub32RegReg(RCX, RAX);
+                x.MovMem32(RBX, sDirectQwc, RCX);
+                x.Shl32Imm(RAX, 2);
+                x.Add32RegReg(RDI, RAX);
+                x.Mov32(RAX, RBP, D_StartSlot);
+                x.Add32RegReg(RAX, RDI);
+                x.Sub32Imm(RAX, 1);
+                x.And32Imm(RAX, 3);
+                x.MovMem32(RBX, St.ActiveWordInQword, RAX);
+                x.Add32Imm(RAX, 1);
+                x.And32Imm(RAX, 3);
+                x.MovMem32(RBX, St.StreamWordOffset, RAX);
+                x.MovReg32Reg32(RAX, RCX);
+                x.Cmp32Imm(RAX, 0xFF);
+                int numOk = x.JbeRel32Placeholder();
+                x.MovReg32Imm32(RAX, 0xFF);
+                x.PatchRel32(numOk, x.Position);
+                x.MovMem32(RBX, St.Num, RAX);
+                x.Test32RegReg(RCX, RCX);
+                x.PatchRel32(x.JnzRel32Placeholder(), dlLoop);
+                x.MovMem32Imm32(RBX, St.PendingDirect, 0);
+                x.MovMem32Imm32(RBX, sDirectHl, 0);
+                x.PatchRel32(x.JmpRel32Placeholder(), dlLoop);
+                // ProcessWord -> ProcessDirectWord: the staging qword, word by word; the word
+                // that completes it sends it to the PATH2 ring (WritePath2Fifo128).
+                foreach (int j in dlStage) x.PatchRel32(j, x.Position);
+                x.CmpMem32Imm8(RBX, St.WaitingExecCommandValid, 0);
+                dlContinue.Add(x.JnzRel32Placeholder());
+                void SlotFromIndex()
+                {
+                    x.Mov32(RAX, RBP, D_StartSlot);
+                    x.Add32RegReg(RAX, RDI);
+                    x.Sub32Imm(RAX, 1);
+                    x.And32Imm(RAX, 3);
+                    x.MovMem32(RBX, St.ActiveWordInQword, RAX);
+                    x.Add32Imm(RAX, 1);
+                    x.And32Imm(RAX, 3);
+                    x.MovMem32(RBX, St.StreamWordOffset, RAX);
+                }
+                x.Mov32(R9, RBX, sDirectWords);
+                x.Cmp32Imm(R9, 3);
+                int stFourth = x.JgeRel32Placeholder();
+                int stLoop = x.Position;
+                x.Mov32BaseIndexScale4Disp32(RDX, RSI, RDI, 0);
+                x.MovMem32BaseIndexScale4Disp32(RBX, R9, St.DirectWords, RDX);
+                x.Add32Imm(R9, 1);
+                x.Add32Imm(RDI, 1);
+                x.Cmp32Imm(R9, 3);
+                int stFull = x.JgeRel32Placeholder();
+                x.Cmp32RegReg(RDI, R12);
+                x.PatchRel32(x.JlRel32Placeholder(), stLoop);
+                x.PatchRel32(stFull, x.Position);
+                x.MovMem32(RBX, sDirectWords, R9);
+                SlotFromIndex();
+                x.PatchRel32(x.JmpRel32Placeholder(), dlLoop);
+                x.PatchRel32(stFourth, x.Position);
+                x.Mov32BaseIndexScale4Disp32(RDX, RSI, RDI, 0);
+                x.MovMem32(RBX, St.DirectWords + 12, RDX);
+                x.Lea64(RCX, RBX, St.DirectWords);
+                x.MovReg32Imm32(RDX, 1);
+                x.Mov32(R8, RBX, sDirectHl);
+                x.Or32Imm(R8, 2);                                            // ring only
+                x.MovReg64Imm64(R11, sched);
+                x.MovMem32Imm32(R11, 20, 0);
+                x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 7));        // Path2Write
+                x.Mov64(RAX, RAX, 0);
+                x.CallReg(RAX);
+                x.MovReg64Imm64(R11, sched);
+                x.MovMem32Imm32(R11, 20, 1);
+                x.Test32RegReg(RAX, RAX);
+                dlContinue.Add(x.JleRel32Placeholder());                     // the ring full: managed
+                x.Add32Imm(RDI, 1);
+                SlotFromIndex();
+                x.MovMem32Imm32(RBX, sDirectWords, 0);
+                x.Mov64(RCX, RBX, sDirectQwords);
+                x.Add64Imm(RCX, 1);
+                x.MovMem64(RBX, sDirectQwords, RCX);
+                x.Mov32(RCX, RBX, sDirectQwc);
+                x.Test32RegReg(RCX, RCX);
+                int stZero = x.JzRel32Placeholder();
+                x.Sub32Imm(RCX, 1);
+                x.MovMem32(RBX, sDirectQwc, RCX);
+                x.PatchRel32(stZero, x.Position);
+                x.MovReg32Reg32(RAX, RCX);
+                x.Cmp32Imm(RAX, 0xFF);
+                int stNum = x.JbeRel32Placeholder();
+                x.MovReg32Imm32(RAX, 0xFF);
+                x.PatchRel32(stNum, x.Position);
+                x.MovMem32(RBX, St.Num, RAX);
+                x.Test32RegReg(RCX, RCX);
+                x.PatchRel32(x.JnzRel32Placeholder(), dlLoop);
+                x.MovMem32Imm32(RBX, St.PendingDirect, 0);
+                x.MovMem32Imm32(RBX, sDirectHl, 0);
+                x.PatchRel32(x.JmpRel32Placeholder(), dlLoop);
+                x.PatchRel32(notDirect, x.Position);
+            }
             x.CmpMem32Imm8(RBX, sPendingUnpack, 0);
             int notOpen = x.JzRel32Placeholder();
             // An open UNPACK whose whole payload is here: the parser's open-UNPACK entry.
-            x.CmpMem32Imm8(RBX, St.UnpackPayloadOffset, 0);
-            dlContinue.Add(x.JnzRel32Placeholder());
-            x.Mov32(RAX, RBX, St.UnpackWordsRemaining);
+            var dlStagedUnpack = new List<int>();
+            x.Mov32(RAX, RBX, mpgOff(nameof(VifRuntimeState.UnpackWordsRemaining)));
             x.Cmp32Imm(RAX, 0);
             dlContinue.Add(x.JzRel32Placeholder());
             x.Cmp32(RAX, RBX, St.PendingCommandWords);
             dlContinue.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(RBX, St.UnpackPayloadOffset, 0);
+            dlStagedUnpack.Add(x.JnzRel32Placeholder());
             x.MovReg32Reg32(RDX, RAX);
             x.Shl64Imm(RDX, 2);
             x.Mov32(RCX, RBX, St.UnpackPayloadBytes);
             x.Movsxd32To64(RCX, RCX);
             x.Cmp64RegReg(RDX, RCX);
-            dlContinue.Add(x.JgRel32Placeholder());
+            dlStagedUnpack.Add(x.JgRel32Placeholder());
             x.MovReg32Reg32(RDX, RDI);
             x.Add32RegReg(RDX, RAX);
             x.Cmp32RegReg(RDX, R12);
-            dlContinue.Add(x.JgRel32Placeholder());
+            dlStagedUnpack.Add(x.JgRel32Placeholder());
             x.CmpMem32Imm8(RBX, St.PendingInterruptStall, 0);
             dlContinue.Add(x.JnzRel32Placeholder());
             x.Lea64(RCX, RSI, -4);
@@ -1702,8 +2149,202 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg32Reg32(RDI, RAX);
             IfSynchronized(dlRetain);
             dlLoopBack.Add(x.JmpRel32Placeholder());
+            // An UNPACK payload that runs past this transfer, or was staged before: what is
+            // here staged in one copy a word short of the end (DirectLoop's staging branch);
+            // the completing word decodes the payload from the staging buffer.
+            foreach (int j in dlStagedUnpack) x.PatchRel32(j, x.Position);
+            {
+                x.Mov32(RAX, RBX, St.UnpackWordsRemaining);
+                x.Cmp32Imm(RAX, 1);
+                int lastWord = x.JeRel32Placeholder();
+                x.MovReg32Reg32(RCX, R12);
+                x.Sub32RegReg(RCX, RDI);
+                x.MovReg32Reg32(RDX, RAX);
+                x.Sub32Imm(RDX, 1);
+                x.Cmp32RegReg(RCX, RDX);
+                x.Cmova32RegReg(RCX, RDX);                                   // take
+                x.Mov32(RDX, RBX, St.UnpackPayloadBytes);
+                x.Sub32(RDX, RBX, St.UnpackPayloadOffset);
+                x.Sar32Imm(RDX, 2);                                          // room
+                x.Xor32RegReg(R8, R8);
+                x.Test32RegReg(RDX, RDX);
+                int noRoom = x.JleRel32Placeholder();
+                x.MovReg32Reg32(R8, RDX);
+                x.Cmp32RegReg(R8, RCX);
+                x.Cmova32RegReg(R8, RCX);                                    // staged
+                x.Lea64BaseIndexScale4(R10, RSI, RDI);
+                x.Lea64(R11, RBX, St.UnpackPayload);
+                x.Mov32(RAX, RBX, St.UnpackPayloadOffset);
+                x.Add64RegReg(R11, RAX);
+                x.MovReg32Reg32(RDX, R8);
+                int stageCopy = x.Position;
+                x.Mov32(R9, R10, 0);
+                x.MovMem32(R11, 0, R9);
+                x.Add64Imm(R10, 4);
+                x.Add64Imm(R11, 4);
+                x.Sub32Imm(RDX, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), stageCopy);
+                x.PatchRel32(noRoom, x.Position);
+                x.Shl32Imm(R8, 2);
+                x.Add32(R8, RBX, St.UnpackPayloadOffset);
+                x.MovMem32(RBX, St.UnpackPayloadOffset, R8);
+                x.Mov32(RAX, RBX, St.UnpackWordsRemaining);
+                x.Sub32RegReg(RAX, RCX);
+                x.MovMem32(RBX, St.UnpackWordsRemaining, RAX);
+                x.Mov32(RAX, RBX, St.PendingCommandWords);
+                x.Sub32RegReg(RAX, RCX);
+                x.MovMem32(RBX, St.PendingCommandWords, RAX);
+                x.Mov32(RAX, RBX, St.PayloadIndex);
+                x.Add32RegReg(RAX, RCX);
+                x.MovMem32(RBX, St.PayloadIndex, RAX);
+                x.Add32RegReg(RDI, RCX);
+                x.Mov32(RAX, RBP, D_StartSlot);
+                x.Add32RegReg(RAX, RDI);
+                x.Sub32Imm(RAX, 1);
+                x.And32Imm(RAX, 3);
+                x.MovMem32(RBX, St.ActiveWordInQword, RAX);
+                x.Add32Imm(RAX, 1);
+                x.And32Imm(RAX, 3);
+                x.MovMem32(RBX, St.StreamWordOffset, RAX);
+                EmitUnpackNum(x);
+                dlLoopBack.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(lastWord, x.Position);
+                x.CmpMem32Imm8(RBX, St.PendingInterruptStall, 0);
+                dlContinue.Add(x.JnzRel32Placeholder());
+                x.Mov32BaseIndexScale4Disp32(RDX, RSI, RDI, 0);
+                x.Mov32(R9, RBP, D_StartSlot);
+                x.Add32RegReg(R9, RDI);
+                x.And32Imm(R9, 3);
+                EmitStagedUnpackComplete(x, openUnpack, dlContinue);
+                x.Add32Imm(RDI, 1);
+                dlLoopBack.Add(x.JmpRel32Placeholder());
+            }
             x.PatchRel32(notOpen, x.Position);
-            // Any other open command (payload words, STROW, MPG) is the managed parser's.
+            // An open MPG (the unit's VU on smartV2): DrainMpgPayload and the last word's ProcessWord --
+            // the words that are here stored (WriteVuCodeWords), and when they finish it,
+            // ProcessPayloadWord's completion: the upload compared with smartV2's view of
+            // micro memory -- unchanged, the upload batch ends; changed, or an EE upload in
+            // flight, the managed completion -- and the command closed.
+            int mpgOff(string f) => (int)System.Runtime.InteropServices.Marshal.OffsetOf<VifRuntimeState>(f);
+            x.CmpMem32Imm8(RBX, mpgOff(nameof(VifRuntimeState.PendingMpg)), 0);
+            int notMpg = x.JzRel32Placeholder();
+            x.CmpMem32Imm8(RBX, mpgOff(nameof(VifRuntimeState.PendingCommandCode)), 0x4A);
+            dlContinue.Add(x.JnzRel32Placeholder());
+            x.Mov32(RAX, RBX, mpgOff(nameof(VifRuntimeState.MpgWordsRemaining)));
+            x.Test32RegReg(RAX, RAX);
+            dlContinue.Add(x.JzRel32Placeholder());
+            x.Cmp32(RAX, RBX, St.PendingCommandWords);
+            dlContinue.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(RBX, St.WaitingExecCommandValid, 0);
+            dlContinue.Add(x.JnzRel32Placeholder());
+            x.MovReg64Imm64(R11, sched);
+            if (id == 0)
+            {
+                x.CmpMem32Imm8(R11, 24, 3);                                  // VU0 smartV2
+                dlContinue.Add(x.JnzRel32Placeholder());
+            }
+            else
+            {
+                x.CmpMem32Imm8(R11, 8, 3);                                   // smartV2
+                dlContinue.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(R11, 12, 0);                                  // VU1 thread
+                dlContinue.Add(x.JnzRel32Placeholder());
+            }
+            x.MovReg32Reg32(R10, R12);
+            x.Sub32RegReg(R10, RDI);
+            x.Cmp32RegReg(R10, RAX);
+            x.Cmova32RegReg(R10, RAX);                                       // the words taken
+            x.Lea64BaseIndexScale4(R8, RSI, RDI);
+            x.Mov32(R11, RBX, mpgOff(nameof(VifRuntimeState.MpgWordIndex)));
+            if (id == 0)
+                EmitMpgWordRunVu0(x);
+            else
+                EmitMpgWordRun(x);
+            x.MovMem32(RBX, mpgOff(nameof(VifRuntimeState.MpgWordIndex)), R11);
+            x.Mov32(RAX, RBX, mpgOff(nameof(VifRuntimeState.MpgWordsRemaining)));
+            x.MovReg32Reg32(R10, R12);
+            x.Sub32RegReg(R10, RDI);
+            x.Cmp32RegReg(R10, RAX);
+            x.Cmova32RegReg(R10, RAX);
+            x.Sub32RegReg(RAX, R10);
+            x.MovMem32(RBX, mpgOff(nameof(VifRuntimeState.MpgWordsRemaining)), RAX);
+            x.Mov32(RCX, RBX, St.PendingCommandWords);
+            x.Sub32RegReg(RCX, R10);
+            x.MovMem32(RBX, St.PendingCommandWords, RCX);
+            x.Mov32(RCX, RBX, mpgOff(nameof(VifRuntimeState.PayloadIndex)));
+            x.Add32RegReg(RCX, R10);
+            x.MovMem32(RBX, mpgOff(nameof(VifRuntimeState.PayloadIndex)), RCX);
+            x.Add32RegReg(RDI, R10);
+            x.Mov32(RDX, RBP, D_StartSlot);
+            x.Add32RegReg(RDX, RDI);
+            x.Sub32Imm(RDX, 1);
+            x.And32Imm(RDX, 3);
+            x.MovMem32(RBX, mpgOff(nameof(VifRuntimeState.ActiveWordInQword)), RDX);
+            x.Add32Imm(RDX, 1);
+            x.And32Imm(RDX, 3);
+            x.MovMem32(RBX, mpgOff(nameof(VifRuntimeState.StreamWordOffset)), RDX);
+            x.Test32RegReg(RAX, RAX);
+            int mpgDone = x.JzRel32Placeholder();
+            x.Add32Imm(RAX, 1);
+            x.Shr32Imm(RAX, 1);
+            x.MovMem32(RBX, St.Num, RAX);                                   // UpdatePayloadNum
+            dlLoopBack.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(mpgDone, x.Position);
+            x.MovMem32Imm32(RBX, St.Num, 0);
+            var mpgManagedCompletion = new List<int>();
+            x.MovReg64Imm64(R11, sched);
+            x.CmpMem32Imm8(R11, 16, 0);                                      // EE upload in flight
+            mpgManagedCompletion.Add(x.JgeRel32Placeholder());
+            x.Mov32(R8, RBX, mpgOff(nameof(VifRuntimeState.PendingImmediate)));
+            x.And32Imm(R8, id == 0 ? 0x1FF : 0x7FF);                         // the first pair
+            x.Mov32(R9, RBX, mpgOff(nameof(VifRuntimeState.PendingNum)));
+            x.MovReg32Imm32(RAX, 256);
+            x.Test32RegReg(R9, R9);
+            x.Cmove32RegReg(R9, RAX);                                        // pairs
+            var mpgChanged = id == 1 ? new List<int>() : mpgManagedCompletion;
+            EmitMpgRangeMatches(x, mpgChanged, id);
+            x.MovReg64Imm64(RAX, id == 0 ? (long)VuSyncContext.Vu0BatchRegion : (long)VuSyncContext.BatchRegion);
+            x.MovMem32Imm32(RAX, 0, -1);                                     // the upload batch ends
+            int mpgCompleted = x.JmpRel32Placeholder();
+            int mpgCatalogDone = -1;
+            if (id == 1)
+            {
+                // Changed: the catalog's completion (SmartV2Native's CompleteUpload).
+                foreach (int j in mpgChanged) x.PatchRel32(j, x.Position);
+                x.Mov32(RCX, RBX, mpgOff(nameof(VifRuntimeState.PendingImmediate)));
+                x.Shl32Imm(RCX, 1);
+                x.And32Imm(RCX, 0xFFF);
+                x.Mov32(RDX, RBX, mpgOff(nameof(VifRuntimeState.PendingNum)));
+                x.MovReg32Imm32(RAX, 256);
+                x.Test32RegReg(RDX, RDX);
+                x.Cmove32RegReg(RDX, RAX);
+                x.Shl32Imm(RDX, 1);
+                x.MovReg64Imm64(RAX, VuSyncContext.Vu1CatalogComplete);
+                x.CallReg(RAX);
+                mpgCatalogDone = x.JmpRel32Placeholder();
+            }
+            foreach (int j in mpgManagedCompletion) x.PatchRel32(j, x.Position);
+            x.Mov32(RCX, RBX, mpgOff(nameof(VifRuntimeState.PendingImmediate)));
+            x.Shl32Imm(RCX, 1);
+            x.And32Imm(RCX, id == 0 ? 0x3FF : 0xFFF);
+            x.Mov32(RDX, RBX, mpgOff(nameof(VifRuntimeState.PendingNum)));
+            x.MovReg32Imm32(RAX, 256);
+            x.Test32RegReg(RDX, RDX);
+            x.Cmove32RegReg(RDX, RAX);
+            x.Shl32Imm(RDX, 1);
+            Managed((id == 0 ? Vif.NativeVif0MpgCompleteEntry : Vif.NativeVif1MpgCompleteEntry));
+            x.PatchRel32(mpgCompleted, x.Position);
+            if (mpgCatalogDone >= 0) x.PatchRel32(mpgCatalogDone, x.Position);
+            x.MovMem32Imm32(RBX, St.PendingCommandWords, 0);
+            x.MovMem32Imm32(RBX, mpgOff(nameof(VifRuntimeState.PayloadIndex)), 0);
+            x.MovMem32Imm32(RBX, mpgOff(nameof(VifRuntimeState.PendingMpg)), 0);
+            x.MovMem32Imm32(RBX, mpgOff(nameof(VifRuntimeState.MpgWordsRemaining)), 0);
+            x.MovMem32Imm32(RBX, sPendingUnpack, 0);
+            x.MovMem32Imm32(RBX, mpgOff(nameof(VifRuntimeState.UnpackWordsRemaining)), 0);
+            x.MovMem32Imm32(RBX, St.Vps, 0);                                 // STAT_VPS_IDLE
+            dlLoopBack.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(notMpg, x.Position);
+            // Any other open command (payload words, STROW) is the managed parser's.
             x.CmpMem32Imm8(RBX, St.PendingCommandWords, 0);
             dlContinue.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(RBX, St.PendingInterruptStall, 0);
@@ -1729,7 +2370,7 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg32Reg32(R8, R12);
             x.Sub32RegReg(R8, RDI);
             x.Sub32Imm(R8, 1);
-            Managed(Vif.NativeVif1ProcessWordEntry);
+            Managed((id == 0 ? Vif.NativeVif0ProcessWordEntry : Vif.NativeVif1ProcessWordEntry));
             x.Add32Imm(RDI, 1);
             IfSynchronized(dlRetain);
             dlLoopBack.Add(x.JmpRel32Placeholder());
@@ -1743,7 +2384,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(R9, RBP, D_StartSlot);
             x.MovMem32(X64Reg.RSP, 0x20, R12);
             x.MovMem32(X64Reg.RSP, 0x28, RDI);
-            Managed(Vif.NativeVif1ContinueDirectTransferEntry);
+            Managed((id == 0 ? Vif.NativeVif0ContinueDirectTransferEntry : Vif.NativeVif1ContinueDirectTransferEntry));
             dtRet.Add(x.JmpRel32Placeholder());
 
             // RetainAfterSynchronizedCommand: the rest of the transfer into the retained input.
@@ -1760,7 +2401,7 @@ namespace PX86.PS2Emulator.HWController
             x.Add32RegReg(RDX, RDI);
             x.MovReg32Reg32(R8, R12);
             x.Sub32RegReg(R8, RDI);
-            Managed(Vif.NativeVif1RetainEntry);
+            EmitAppendDeferred(x, stateBase, id);
             int retained = x.JmpRel32Placeholder();
             x.PatchRel32(retainNative, x.Position);
             x.MovMem32Imm32(RBX, St.DeferredInputRead, 0);
@@ -1809,6 +2450,35 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(nothingLeft, x.Position);
             SynchronizedStop(dlDrainedFalse);
 
+            // ShouldPauseDirectForGif: the GIF admits nothing -- VIF1 waits on it (VGW), its DMA
+            // held, VPS WAIT, committed; DirectLoop retains the rest and returns false.
+            foreach (int j in dlDirectPause) x.PatchRel32(j, x.Position);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DirectGifWait)), 1);
+            x.MovMem32Imm32(RBX, sGifWait, 1);
+            x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 1);
+            x.MovMem32Imm32(RBX, sSourcePause, 1);
+            x.MovMem32Imm32(RBX, St.Vps, 1);
+            Commit();
+            x.Lea64BaseIndexScale4(RCX, RSI, RDI);
+            x.Mov32(RDX, RBP, D_StartSlot);
+            x.Add32RegReg(RDX, RDI);
+            x.MovReg32Reg32(R8, R12);
+            x.Sub32RegReg(R8, RDI);
+            EmitAppendDeferred(x, stateBase, id);
+            dlDrainedFalse.Add(x.JmpRel32Placeholder());
+
+            // DirectLoop's stall: AppendDeferredPointer(the rest), VPS WAIT, Commit, false.
+            foreach (int j in dlStalled) x.PatchRel32(j, x.Position);
+            x.Lea64BaseIndexScale4(RCX, RSI, RDI);
+            x.Mov32(RDX, RBP, D_StartSlot);
+            x.Add32RegReg(RDX, RDI);
+            x.MovReg32Reg32(R8, R12);
+            x.Sub32RegReg(R8, RDI);
+            EmitAppendDeferred(x, stateBase, id);
+            x.MovMem32Imm32(RBX, St.Vps, 1);
+            Commit();
+            dlDrainedFalse.Add(x.JmpRel32Placeholder());
+
             // The loop ran to the end of the transfer.
             x.PatchRel32(dlEnd, x.Position);
             x.MovMem32Imm32(RBX, St.DeferredWaitForVu, 0);
@@ -1819,8 +2489,7 @@ namespace PX86.PS2Emulator.HWController
             x.Or32(RAX, RBX, St.WaitingExecCommandValid);
             x.Cmp32Imm(RAX, 0);
             int noLatch2 = x.JnzRel32Placeholder();
-            x.Xor32RegReg(RCX, RCX);
-            Managed(Vif.NativeVif1LatchPendingInterruptEntry);
+            EmitLatchInterrupt(x, id);                                    // LatchPendingInterrupt
             x.PatchRel32(noLatch, x.Position);
             x.PatchRel32(noLatch2, x.Position);
             VpsAfter(countRetained: false);
@@ -1830,10 +2499,59 @@ namespace PX86.PS2Emulator.HWController
             foreach (int j in dlDrainedFalse) x.PatchRel32(j, x.Position);
             x.MovMem32Imm32(RBP, D_Drained, 0);
             x.PatchRel32(dlTail, x.Position);
-            // DmaTransfer's tail: the whole transfer accepted.
+            int chunkDone = x.JmpRel32Placeholder();
+            // The chunk retained, then drained.
+            foreach (int j in dtBuffered) x.PatchRel32(j, x.Position);
+            x.Mov32(RCX, RBP, D_Madr);
+            Align(RCX);
+            x.Test32Imm(RCX, unchecked((int)0x80000000u));
+            int bSpr = x.JnzRel32Placeholder();
+            x.MovReg32Reg32(RDX, RCX);
+            x.Sub32Imm(RDX, 0x10000000);
+            x.Cmp32Imm(RDX, 0x4000);
+            int bSpr2 = x.JbRel32Placeholder();
+            x.MovReg64Imm64(RAX, eeRam);
+            int bBacked = x.JmpRel32Placeholder();
+            x.PatchRel32(bSpr, x.Position);
+            x.PatchRel32(bSpr2, x.Position);
+            x.And32Imm(RCX, 0x3FFF);
+            x.MovReg64Imm64(RAX, scratchpad);
+            x.PatchRel32(bBacked, x.Position);
+            x.Add64RegReg(RCX, RAX);
+            x.Xor32RegReg(RDX, RDX);                                         // a qword boundary
+            x.Mov32(R8, RBP, D_Qwc);
+            x.Shl32Imm(R8, 2);
+            EmitAppendDeferred(x, stateBase, id);
+            x.MovReg64Imm64(RAX, (long)(QueuePassCell + id));
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.Cmp32Imm(RAX, 2);
+            int passDone = x.JnzRel32Placeholder();
+            Managed((id == 0 ? Vif.NativeVif0QueuePassEntry : Vif.NativeVif1QueuePassEntry));
+            x.PatchRel32(passDone, x.Position);
+            x.MovMem32(RBP, D_Drained, RAX);
+            // The chunk accepted: the next one while this one drained.
+            x.PatchRel32(chunkDone, x.Position);
             x.Mov32(RAX, RBP, D_Qwc);
+            x.Add32(RAX, RBP, D_Accepted);
+            x.MovMem32(RBP, D_Accepted, RAX);
+            x.Mov32(RCX, RBP, D_Qwc);
+            x.Shl32Imm(RCX, 4);
+            x.Add32(RCX, RBP, D_Madr);
+            Align(RCX);
+            x.MovMem32(RBP, D_Madr, RCX);
+            x.CmpMem32Imm8(RBP, D_Drained, 0);
+            int lastChunk = x.JzRel32Placeholder();
+            x.Cmp32(RAX, RBP, D_Total);
+            x.PatchRel32(x.JbRel32Placeholder(), chunkTop);
+            x.PatchRel32(lastChunk, x.Position);
+            // DmaTransfer's tail (with what went to PATH2 first).
+            x.Mov32(RAX, RBP, D_Accepted);
+            x.Add32(RAX, RBP, D_Initial);
             x.MovMem32(RBX, sLastAccepted, RAX);
             var notComplete = new List<int>();
+            x.Mov32(RAX, RBP, D_Accepted);
+            x.Cmp32(RAX, RBP, D_Total); notComplete.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(RBP, D_Drained, 0); notComplete.Add(x.JzRel32Placeholder());
             x.Mov32(RAX, RBX, St.WaitingExecCommandValid);
             x.Or32(RAX, RBX, St.DeferredWaitForVu);
@@ -1853,7 +2571,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RCX, RBP, D_Madr);
             x.Mov32(RDX, RBP, D_Qwc);
             x.Mov32(R8, RBP, W_Chcr);
-            Managed(Vif.NativeVif1DmaTransferEntry);
+            Managed((id == 0 ? Vif.NativeVif0DmaTransferEntry : Vif.NativeVif1DmaTransferEntry));
             foreach (int j in dtRet) x.PatchRel32(j, x.Position);
             x.Add64Imm(X64Reg.RSP, TransferFrame);
             x.Ret();
@@ -1882,9 +2600,9 @@ namespace PX86.PS2Emulator.HWController
 
         // TransferVifTagWords -> VifUnit.DmaTransferWords: the tag's upper two words, with
         // the CheckQueueCore(completeDma: false, maxWords: 2) pass over them. TW_Drained.
-        private static void EmitTagWords(X64Emitter x, VifRuntimeState* state, nint parser,
+        private static void EmitTagWords(X64Emitter x, int id, VifRuntimeState* state, nint parser, nint openUnpack,
             Action commit, Action<nint> managed, Action<X64Reg> anyStall,
-            Action<bool> vpsAfter, Action<List<int>> synchronizedStop, Action<List<int>> retainedBlocked,
+            Action<bool> vpsAfter, Action<List<int>> synchronizedStop,
             long stateBase, long dmacNative, long eeRam, long vu1Run)
         {
             int sQueueProcessing = Off(nameof(VifRuntimeState.QueueProcessing));
@@ -1896,6 +2614,8 @@ namespace PX86.PS2Emulator.HWController
             var tail = new List<int>();
             var drainedFalse = new List<int>();
 
+            if (id == 0)
+                EmitVu0Sync(x);
             x.Mov32(RCX, RBP, W_TagAddr);
             x.MovReg64Imm64(R8, eeRam);
             x.Mov32BaseIndexDisp(RAX, R8, RCX, 8);
@@ -1904,8 +2624,11 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(RBP, TW_W1, RAX);
             x.MovReg64Imm64(R10, dmacNative);
             x.Add32Imm(RCX, 8);
-            x.MovMem32(R10, 0x58, RCX);                                      // LastVif1TransferMadr
-            x.MovMem32Imm32(R10, 0x5C, 1);
+            if (id == 1)
+            {
+                x.MovMem32(R10, 0x58, RCX);                                  // LastVif1TransferMadr
+                x.MovMem32Imm32(R10, 0x5C, 1);
+            }
             x.CmpMem32Imm8(RBX, sQueueProcessing, 0);
             int notRefused = x.JzRel32Placeholder();
             x.MovMem32Imm32(RBX, sTagWordsAccepted, 0);
@@ -1925,18 +2648,31 @@ namespace PX86.PS2Emulator.HWController
             int noRetained = x.JgeRel32Placeholder();
             x.MovMem32Imm32(RBX, sLatchedThisInput, 0);
             x.MovMem32Imm32(RBX, sTagWordsAccepted, 0);
-            retainedBlocked(wholeManagedList);
+            // while (retained) if (!CheckQueueCore(completeDma: false)) the tag waits.
+            int twDrain = x.Position;
+            x.MovReg64Imm64(RAX, (long)(QueuePassCell + id));
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.Cmp32Imm(RAX, 2);
+            wholeManagedList.Add(x.JeRel32Placeholder());
+            x.Test32RegReg(RAX, RAX);
+            int twStopped = x.JzRel32Placeholder();
+            x.Mov32(RAX, RBX, St.DeferredInputRead);
+            x.Cmp32(RAX, RBX, St.DeferredInputCount);
+            x.PatchRel32(x.JlRel32Placeholder(), twDrain);
+            int twDrained = x.JmpRel32Placeholder();
+            x.PatchRel32(twStopped, x.Position);
             x.MovMem32Imm32(RBX, St.DmaCompletionPendingFlag, 1);
             x.MovMem32Imm32(RBX, sSourcePause, 1);
             x.MovMem32Imm32(RBP, TW_Drained, 0);
             done.Add(x.JmpRel32Placeholder());
             x.PatchRel32(noRetained, x.Position);
+            x.PatchRel32(twDrained, x.Position);
             anyStall(RAX);
             x.Or32(RAX, RBX, St.MicroLaunchJustStarted);
             x.Or32(RAX, RBX, St.WaitingExecCommandValid);
             x.Or32(RAX, RBX, St.QueuedVuCount);
             x.Or32(RAX, RBX, St.PendingInterruptStall);
-            x.Or32(RAX, RBX, St.PendingDirect);
             x.Or32(RAX, RBX, St.PendingCommandWords);
             x.Cmp32Imm(RAX, 0);
             int wholeManaged2 = x.JnzRel32Placeholder();
@@ -1968,13 +2704,27 @@ namespace PX86.PS2Emulator.HWController
             int loopEnd = x.JgeRel32Placeholder();
             x.CmpMem32Imm8(RBP, TW_Processed, 2);
             int loopEnd2 = x.JgeRel32Placeholder();
-            // An open command, a stall or a pending interrupt: the rest of the pass in managed.
+            // A stall: the rest of the pass in managed.
+            var continueManaged = new List<int>();
             anyStall(RAX);
-            x.Or32(RAX, RBX, St.PendingInterruptStall);
-            x.Or32(RAX, RBX, St.PendingDirect);
+            x.Cmp32Imm(RAX, 0);
+            continueManaged.Add(x.JnzRel32Placeholder());
+            // An open DIRECT: its words, as CheckQueueCore's loop takes them.
+            EmitRetainedDirect(x, commit, (long)Vif.SchedulerNative, () =>
+            {
+                x.Mov32(RAX, RBX, St.DeferredInputRead);
+                x.MovMem32(RBP, TW_Processed, RAX);
+            }, loop, continueManaged, drainedFalse);
+            EmitRetainedUnpack(x, openUnpack, unitDrainUnpack[id], () =>
+            {
+                x.Mov32(RAX, RBX, St.DeferredInputRead);
+                x.MovMem32(RBP, TW_Processed, RAX);
+            }, loop, continueManaged);
+            // An open command or a pending interrupt: the rest of the pass in managed.
+            x.Mov32(RAX, RBX, St.PendingInterruptStall);
             x.Or32(RAX, RBX, St.PendingCommandWords);
             x.Cmp32Imm(RAX, 0);
-            int continueManaged = x.JnzRel32Placeholder();
+            continueManaged.Add(x.JnzRel32Placeholder());
             x.Mov32(RAX, RBX, St.DeferredInputRead);
             x.MovReg64Imm64(RCX, stateBase + DeferredWordsOffset);
             x.Lea64BaseIndexScale4(RCX, RCX, RAX);
@@ -2017,7 +2767,7 @@ namespace PX86.PS2Emulator.HWController
             x.Add32Imm(RAX, 1);
             x.MovMem32(RBX, St.DeferredInputRead, RAX);
             x.MovReg32Imm32(R8, -1);
-            managed(Vif.NativeVif1ProcessWordEntry);
+            managed((id == 0 ? Vif.NativeVif0ProcessWordEntry : Vif.NativeVif1ProcessWordEntry));
             x.Mov32(RAX, RBP, TW_Processed);
             x.Add32Imm(RAX, 1);
             x.MovMem32(RBP, TW_Processed, RAX);
@@ -2031,10 +2781,10 @@ namespace PX86.PS2Emulator.HWController
             foreach (int j in stopped) x.PatchRel32(j, x.Position);
             synchronizedStop(drainedFalse);
 
-            x.PatchRel32(continueManaged, x.Position);
+            foreach (int j in continueManaged) x.PatchRel32(j, x.Position);
             x.MovReg32Imm32(RCX, 2);
             x.Sub32(RCX, RBP, TW_Processed);
-            managed(Vif.NativeVif1ContinueTransferWordsEntry);
+            managed((id == 0 ? Vif.NativeVif0ContinueTransferWordsEntry : Vif.NativeVif1ContinueTransferWordsEntry));
             x.MovMem32(RBP, TW_Drained, RAX);
             done.Add(x.JmpRel32Placeholder());
 
@@ -2043,7 +2793,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RCX, RBP, TW_W0);
             x.Mov32(RDX, RBP, TW_W1);
             x.Mov32(R8, RBP, W_TagAddr);
-            managed(Vif.NativeVif1DmaTransferWordsEntry);
+            managed((id == 0 ? Vif.NativeVif0DmaTransferWordsEntry : Vif.NativeVif1DmaTransferWordsEntry));
             x.MovMem32(RBP, TW_Drained, RAX);
             done.Add(x.JmpRel32Placeholder());
 
@@ -2064,8 +2814,7 @@ namespace PX86.PS2Emulator.HWController
             x.Or32(RAX, RBX, St.WaitingExecCommandValid);
             x.Cmp32Imm(RAX, 0);
             int noLatch2 = x.JnzRel32Placeholder();
-            x.Xor32RegReg(RCX, RCX);
-            managed(Vif.NativeVif1LatchPendingInterruptEntry);
+            EmitLatchInterrupt(x, id);                                    // LatchPendingInterrupt
             x.PatchRel32(noLatch, x.Position);
             x.PatchRel32(noLatch2, x.Position);
             vpsAfter(false);

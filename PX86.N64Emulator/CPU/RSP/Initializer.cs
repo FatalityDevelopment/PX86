@@ -14,6 +14,7 @@ namespace PX86.N64Emulator
             System.Runtime.InteropServices.NativeMemory.Clear(instructionCache, 1024 * (nuint)sizeof(RSPAssembly.ICacheEntry));
             JITx86_RSP.ResetJitMetadata();
             executed = sliceLimit = faultCode = 0;
+            singleIssue = false;
             State->IsBranching = 0;
             State->BranchTarget = 0;
             FaultPC = FaultInstruction = 0;

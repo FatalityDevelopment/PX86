@@ -10,13 +10,15 @@ namespace PX86.XBOXEmulator.GPU
         private VkDeviceMemory kelvinDrawMemory;
         private bool directKelvinDrawData;
         private VkShaderModule kelvinVertexShader;
-        // Pixel shader variants (KelvinFragment.glsl), full / decoded and
-        // attachment images only (no software texture sampler) pairs:
-        // 0-1 export depth (DOT_ZW, polygon offset), 2-3 no export (the host GPU
-        // tests depth before shading), 4-5 depth declared unchanged, for draws
-        // that may discard (an early test with discard and no export gave wrong
-        // depth on DOA's water with the AMD driver; the conservative form is exact).
-        private const uint KelvinVariants = 6;
+        // Pixel shader variants (KelvinFragment.glsl). 0 is the full shader with
+        // the software texture sampler and depth export, correct for every draw.
+        // The others sample decoded and attachment images only: 1 exports depth
+        // (DOT_ZW, polygon offset), 2 has no export (depth is tested before
+        // shading), 3 declares depth unchanged, for draws that may discard.
+        private const uint KelvinVariants = 4;
+        // Concurrent startup pipeline builds: each holds a lot of memory, and past this
+        // many the longest single build sets the time.
+        private const int KelvinPipelineBuilders = 16;
         private readonly VkShaderModule[] kelvinFragmentShaders = new VkShaderModule[KelvinVariants];
         private const int KelvinVariantShift = 26;
         private VkImage kelvinColorImage;
@@ -30,6 +32,7 @@ namespace PX86.XBOXEmulator.GPU
         private VkFormat kelvinZ24Format = VkFormat.Undefined;
         private VkFormat DepthFormat(uint format) => format == 1 ? VkFormat.D16Unorm : kelvinZ24Format;
         private static VkImageAspectFlags DepthAspect(uint format) => format == 1 ? VkImageAspectFlags.Depth : VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil;
+        private const uint DisplayWidth = 640, DisplayHeight = 480;
         private uint kelvinWidth, kelvinHeight;
         private readonly ulong[] kelvinQueryResults = new ulong[NV2A.SurfaceTransferCapacity];
         // Native topology classes and attachment formats. Every static output-state
@@ -166,7 +169,11 @@ namespace PX86.XBOXEmulator.GPU
                 // Only attachment growth requires retiring all existing GPU
                 // references; normal draws keep sharing these ordered images.
                 if (submittedFrames != 0 && WaitSurfaceGPU(submittedFrames) < 0) return -2;
-                w = Math.Max(w, kelvinWidth); h = Math.Max(h, kelvinHeight);
+                // Growth recreates every scaled image and drops their contents.
+                // Start at the standard display size: a title that draws a
+                // smaller offscreen scene first must not stall at its display.
+                w = Math.Max(Math.Max(w, kelvinWidth), DisplayWidth);
+                h = Math.Max(Math.Max(h, kelvinHeight), DisplayHeight);
                 ReleaseKelvinAttachments();
                 uint sw = Scaled(w), sh = Scaled(h);
                 uint limit = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice).limits.maxImageDimension2D;
@@ -298,6 +305,11 @@ namespace PX86.XBOXEmulator.GPU
                         for (uint dst = 0; dst < 16; dst++)
                             outputKeys.Add(KelvinOutputKey(8 | op | (src << 4) | (dst << 8), mask));
             }
+            // Pipelines that differ only in output state share their compiled
+            // shaders. The first one of every shader/attachment combination is
+            // built first, so the others find them in the pipeline cache.
+            var distinct = new List<(uint Key, VkPrimitiveTopology Topology, uint Depth, uint Output, uint Variant)>();
+            var shared = new List<(uint Key, VkPrimitiveTopology Topology, uint Depth, uint Output, uint Variant)>();
             uint classes = unrestrictedTopology ? 1u : 3u;
             for (uint topologyClass = 0; topologyClass < classes; topologyClass++)
             {
@@ -306,25 +318,50 @@ namespace PX86.XBOXEmulator.GPU
                 for (uint depthFormat = 0; depthFormat < 3; depthFormat++)
                 {
                     uint baseKey = (depthFormat << 21) | (topologyClass << 23);
+                    // Variant 0 (the full shader: software sampler, decoded and
+                    // attachment images, exact depth export) is correct for every
+                    // draw; the others only make common draws cheaper. Logic-op
+                    // outputs and point/line topology classes are rare, so they get
+                    // variant 0 alone and draws there fall back to it. This keeps
+                    // the number of full-shader compilations small on any driver.
+                    bool common = topologyClass == classes - 1;
+                    bool first = true;
                     foreach (uint key in outputKeys)
                     {
-                        for (uint variant = 0; variant < KelvinVariants; variant++)
-                        {
-                            if (CreateKelvinPipeline(topology, depthFormat, key, kelvinFragmentShaders[variant], kelvinPipelineCache, out VkPipeline pipeline) < 0) return -2;
-                            kelvinPipelines.Add(key | baseKey | (variant << KelvinVariantShift), pipeline);
-                        }
+                        uint variants = common && (key & 0x1F000) == 0 ? KelvinVariants : 1; // logic enable/op bits
+                        for (uint variant = 0; variant < variants; variant++)
+                            (first ? distinct : shared).Add((key | baseKey | (variant << KelvinVariantShift), topology, depthFormat, key, variant));
+                        first = false;
                     }
                     // A null dynamic-rendering color attachment requires an
                     // undefined pipeline color format (VUID 08910). Preserve
                     // the complete Kelvin shader for depth, discard and queries.
-                    for (uint variant = 0; variant < KelvinVariants; variant++)
-                    {
-                        if (CreateKelvinPipeline(topology, depthFormat, NoColorAttachment, kelvinFragmentShaders[variant], kelvinPipelineCache, out VkPipeline noColor) < 0) return -2;
-                        kelvinPipelines.Add(baseKey | NoColorAttachment | (variant << KelvinVariantShift), noColor);
-                    }
+                    for (uint variant = 0; variant < (common ? KelvinVariants : 1); variant++)
+                        distinct.Add((baseKey | NoColorAttachment | (variant << KelvinVariantShift), topology, depthFormat, NoColorAttachment, variant));
                 }
             }
-            ConsoleOutput.PrintLine(ConsoleColor.Green, $"[XBOX] NV2A precreated {kelvinPipelines.Count} graphics pipelines.");
+            // The driver compiles a fragment shader once per variant, with or without a color
+            // attachment; pipelines that share one wait for it. One of each goes first, so the
+            // builders start on different shaders instead of all waiting for the same one.
+            var seen = new HashSet<(uint Variant, bool Color)>();
+            distinct = [.. distinct.OrderBy(recipe => seen.Add((recipe.Variant, recipe.Output != NoColorAttachment)) ? 0 : 1)];
+            // Startup only: the driver compiles on every core (pipeline creation
+            // and the pipeline cache are thread safe). The draw path never builds one.
+            foreach (var recipes in new[] { distinct, shared })
+            {
+                var built = new VkPipeline[recipes.Count];
+                int failed = 0;
+                ShaderBuild.Run(recipes.Count, KelvinPipelineBuilders, recipes == distinct ? 90 : 4, i =>
+                {
+                    var recipe = recipes[i];
+                    if (CreateKelvinPipeline(recipe.Topology, recipe.Depth, recipe.Output, kelvinFragmentShaders[recipe.Variant],
+                        kelvinPipelineCache, out built[i]) < 0) Interlocked.Exchange(ref failed, 1);
+                });
+                // Every created pipeline is owned by the table, also after a failure.
+                for (int i = 0; i < built.Length; i++)
+                    if (built[i] != VkPipeline.Null) kelvinPipelines.Add(recipes[i].Key, built[i]);
+                if (failed != 0) return -2;
+            }
             return 0;
         }
 
@@ -799,8 +836,13 @@ namespace PX86.XBOXEmulator.GPU
         {
             if (clear.Operation != 0 || !retainedColorValid || retainedColorScanoutOnly ||
                 retainedColor.Value is not (4 or 5 or 8) || clear.Alpha != (0x100u | retainedColor.Value) ||
-                clear.Mask != uint.MaxValue || clear.Width == 0 || clear.Height == 0)
+                clear.Mask == 0 || clear.Width == 0 || clear.Height == 0)
                 return false;
+            // A clear of some channels (whole bytes of A8R8G8B8) stays in the scaled image
+            // too; resolving it through guest memory would bring the attachment back at
+            // native resolution. X8R8G8B8 keeps its imported alpha of one.
+            int components = clear.Mask == uint.MaxValue ? 15 : retainedColor.Value == 8 ? ClearComponents(clear.Mask) : -1;
+            if (components <= 0) return false;
             NV2A.Surface target = retainedColor.Destination, rect = clear.Destination;
             if (rect.Address != target.Address || rect.Pitch != target.Pitch || rect.Bytes != target.Bytes ||
                 rect.LogWidth != target.LogWidth || rect.LogHeight != target.LogHeight || rect.X < target.X || rect.Y < target.Y)
@@ -817,6 +859,15 @@ namespace PX86.XBOXEmulator.GPU
             InvalidateEnhancedDepthWrites(in bounds);
             uint left = ScaledBoundary(x, retainedColor.Width), right = ScaledBoundary(x + clear.Width, retainedColor.Width);
             uint top = ScaledBoundary(y, retainedColor.Height), bottom = ScaledBoundary(y + clear.Height, retainedColor.Height);
+            if (components != 15)
+            {
+                EndKelvinRendering();
+                RecordMaskedClear(components, clear.Value, left, top, right, bottom);
+                retainedColorMask |= clear.Mask;
+                colorDirty.Add(x, y, clear.Width, clear.Height);
+                MarkResidentColor();
+                return true;
+            }
             bool opened = !kelvinRendering || !renderingColor || renderingTransfer.Width != retainedColor.Width ||
                 renderingTransfer.Height != retainedColor.Height;
             if (opened)
@@ -1176,7 +1227,7 @@ namespace PX86.XBOXEmulator.GPU
             // and stencil tests/writes disabled. No shader variants or guesses
             // about fragment depth/discard behavior are involved.
             // A texture this batch writes is decoded at its use, outside rendering.
-            if (kelvinRendering && OrderedDecodePending(start)) EndKelvinRendering();
+            if (kelvinRendering && OrderedDecodePending(start, colorMask != 0)) EndKelvinRendering();
             bool sameExtent = kelvinRendering && transfer.Width == renderingTransfer.Width &&
                 transfer.Height == renderingTransfer.Height;
             bool keepDepthScope = sameExtent && transfer.Alpha == 0 && keepUnusedDepth &&
@@ -1204,7 +1255,7 @@ namespace PX86.XBOXEmulator.GPU
                 EndKelvinRendering();
                 if (!reuseColor && !keepUnusedColor) FlushKelvinColor();
                 if (!reuseDepth && !keepUnusedDepth) FlushKelvinDepth();
-                RecordOrderedDecodes(start); // after every resolve this draw observes
+                RecordOrderedDecodes(start, useColor); // after every resolve this draw observes
                 if (colorMask != 0 && !reuseColor) WatchColor(in transfer);
                 if (transfer.Alpha != 0 && !reuseDepth) WatchDepth(in transfer);
                 if (colorMask != 0 && !reuseColor && !clearColorAttachment)
@@ -1295,8 +1346,11 @@ namespace PX86.XBOXEmulator.GPU
             KelvinRasterPush rasterPush = new KelvinRasterPush { Transfer = rasterTransfer };
             CaptureDecodedTextures(&rasterPush, start);
             if (Enhanced) CaptureEnhancedTextures(&rasterPush, start, useColor);
+            DropStaleDecodes(&rasterPush, start);
             // The cheapest pixel shader variant that covers this draw.
-            pipeline = kelvinPipelines[pipelineKey | (KelvinShaderVariant(start, &rasterPush) << KelvinVariantShift)];
+            // (Rare key classes only have the full variant 0, looked up above.)
+            if (kelvinPipelines.TryGetValue(pipelineKey | (KelvinShaderVariant(start, &rasterPush) << KelvinVariantShift), out VkPipeline variantPipeline))
+                pipeline = variantPipeline;
             if (kelvinBoundPipeline != pipeline)
             {
                 // All Kelvin pipelines share the same descriptor set and layout.
@@ -1455,14 +1509,14 @@ namespace PX86.XBOXEmulator.GPU
                 if (software || mode is 0 or 4 or 5 or 10 or 17 || (words[registers + 0x19CC / 4 + stage] & 0x40000000) == 0) continue;
                 uint index = push->Index[stage];
                 bool attachment = Enhanced && (index & 255) != 0 && mode is not (3 or 11 or 12 or 14);
-                software = !attachment && (index >> 8) == 0;
+                software = !attachment && ((index >> 8) & 255) == 0;
             }
+            if (software) return 0;
             // Depth is exported only where the shader changes it: a DOT_ZW stage
             // (replaced depth) or polygon offset (draw word 147).
             bool depthExport = words[start + 147] != 0;
             for (int stage = 0; stage < 4 && !depthExport; stage++) depthExport = ((stages >> (stage * 5)) & 31) == 10;
-            uint pair = software ? 0u : 1u;
-            if (depthExport) return pair;
+            if (depthExport) return 1;
             // Discard sources: alpha test, texture kill, clip-plane stages, stipple.
             bool discard = (words[registers + 0x194C / 4] & 0x1000) != 0 ||
                 (words[start] >= 5 && (words[registers + 0x1990 / 4] & 16) != 0);
@@ -1471,7 +1525,7 @@ namespace PX86.XBOXEmulator.GPU
                 uint mode = (stages >> (stage * 5)) & 31;
                 discard = mode == 5 || (mode != 0 && (words[registers + 0x19CC / 4 + stage] & 0x40000004) == 0x40000004);
             }
-            return pair + (discard ? 4u : 2u);
+            return discard ? 3u : 2u;
         }
 
         private int CompleteKelvinQueries(SurfaceSlot slot)
@@ -1495,6 +1549,7 @@ namespace PX86.XBOXEmulator.GPU
             foreach (VkPipeline pipeline in kelvinPipelines.Values)
                 if (pipeline != VkPipeline.Null) api.vkDestroyPipeline(pipeline);
             kelvinPipelines.Clear();
+            ReleaseMaskedClearPipelines();
             if (kelvinPipelineCache != VkPipelineCache.Null) api.vkDestroyPipelineCache(kelvinPipelineCache);
             kelvinPipelineCache = VkPipelineCache.Null;
 

@@ -33,18 +33,15 @@ namespace PX86.PS2Emulator.IOP
         private readonly byte[] _jitIsParked = new byte[1];
         private readonly byte[] _jitIsInterrupted = new byte[1];
         private readonly byte[] _jitSystemHault = new byte[1];
-        private GCHandle _gprPin, _hiloPin, _cprPin, _branchPin, _parkPin, _interruptPin, _systemHaultPin, _memMapTablePin, _iCacheRamPtr, _iCacheRomPtr;
+        private GCHandle _gprPin, _hiloPin, _cprPin, _branchPin, _parkPin, _interruptPin, _systemHaultPin, _memMapTablePin;
         public Register32* GPrPtr;
         public Register32* HIloSAPtr;
         public uint* CPrPtr;
         public TLB.MapEntry* tlbMapTablePtr;
-        public ICacheEntry* ICacheRAMPtr;
-        public ICacheEntry* ICacheROM0Ptr;
-        public ICacheEntry* ICachePtr;
 
         public bool isReadOrWrite;
-        public uint[] newRAM;
-        public uint[] execRAM;
+        public uint* newRAM;
+        public uint* execRAM;
         public uint* execMem;
 
         public int irqAcc = 0;
@@ -105,17 +102,11 @@ namespace PX86.PS2Emulator.IOP
 
                 if (execRAM == RAM.IOP)
                 {
-                    ICache = IOP_RAM_Cache;
-                    XCache = IOP_RAM_XCache;
-                    if (ICacheRAMPtr != null)
-                        ICachePtr = ICacheRAMPtr;
+                    SelectCaches(RAM.IOP);
                 }
                 else if (execRAM == RAM.ROM0)
                 {
-                    ICache = IOP_ROM0_Cache;
-                    XCache = IOP_ROM0_XCache;
-                    if (ICacheROM0Ptr != null)
-                        ICachePtr = ICacheROM0Ptr;
+                    SelectCaches(RAM.ROM0);
                 }
 
                 runState->GlobalAddress = (int)(gi | runState->BaseAddress);

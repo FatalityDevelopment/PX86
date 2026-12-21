@@ -18,11 +18,11 @@ namespace PX86.SNESEmulator
 
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
-            ("WRAM", 0x7E0000u, RAM.WRAM.Length * 1, 0),
-            ("ARAM", 0x0000u, RAM.ARAM.Length * 1, 1),
-            ("VRAM", 0x0000u, RAM.VRAM.Length * 1, 0),
-            ("CGRAM", 0x0000u, RAM.CGRAM.Length * 1, 0),
-            ("OAM", 0x0000u, RAM.OAM.Length * 1, 0),
+            ("WRAM", 0x7E0000u, RAM.SIZE_WRAM, 0),
+            ("ARAM", 0x0000u, RAM.SIZE_ARAM, 1),
+            ("VRAM", 0x0000u, RAM.SIZE_VRAM, 0),
+            ("CGRAM", 0x0000u, RAM.SIZE_CGRAM, 0),
+            ("OAM", 0x0000u, RAM.SIZE_OAM, 0),
             ("S-CPU Registers", 0x00000000u, RAM.CPU_REGISTERS_SCPU.Length * 1, 0),
             ("SMP Registers", 0x00000000u, RAM.CPU_REGISTERS_SMP.Length * 1, 1),
             ("GSU Registers", 0x00000000u, RAM.CPU_REGISTERS_GSU.Length * 1, 2),
@@ -107,24 +107,24 @@ namespace PX86.SNESEmulator
             switch (region)
             {
                 case 0:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.WRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.WRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_WRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.WRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 1:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.ARAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.ARAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_ARAM) return [];
+                    new ReadOnlySpan<byte>(RAM.ARAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 2:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.VRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.VRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_VRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.VRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 3:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.CGRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.CGRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_CGRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.CGRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 4:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.OAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.OAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_OAM) return [];
+                    new ReadOnlySpan<byte>(RAM.OAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 5:
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS_SCPU.Length * 1) return [];
@@ -169,24 +169,24 @@ namespace PX86.SNESEmulator
             switch (region)
             {
                 case 0:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.WRAM.Length) return false;
-                    Buffer.BlockCopy(data, 0, RAM.WRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_WRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.WRAM + (int)offset, data.Length));
                     return true;
                 case 1:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.ARAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.ARAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_ARAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.ARAM + (int)offset, data.Length));
                     return true;
                 case 2:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.VRAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.VRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_VRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.VRAM + (int)offset, data.Length));
                     return true;
                 case 3:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.CGRAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.CGRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_CGRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.CGRAM + (int)offset, data.Length));
                     return true;
                 case 4:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.OAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.OAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_OAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.OAM + (int)offset, data.Length));
                     return true;
                 case 5:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS_SCPU.Length * 1) return false;

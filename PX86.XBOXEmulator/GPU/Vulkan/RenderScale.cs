@@ -32,9 +32,13 @@ namespace PX86.XBOXEmulator.GPU
             internal bool Valid, ScanoutOnly;
             internal ulong Revision;
         }
-        // Additional GPU-local targets for double/triple buffering and an
-        // offscreen target. Allocation follows attachment growth, not draws.
-        private readonly EnhancedColor[] enhancedColors = new EnhancedColor[3];
+        // Scaled color images: the bound attachment and the retained targets. A
+        // frame commonly keeps two or three display buffers, an offscreen scene and
+        // a chain of post-processing targets live; a target evicted between its
+        // draws and its use comes back from guest memory at native size.
+        // Allocation follows attachment growth, not draws.
+        private const int ColorImages = 8;
+        private readonly EnhancedColor[] enhancedColors = new EnhancedColor[ColorImages - 1];
         private readonly NV2A.Scanout[] recentScanouts = new NV2A.Scanout[3];
         
         private ulong colorRevisionCounter, retainedColorRevision;
@@ -267,6 +271,27 @@ namespace PX86.XBOXEmulator.GPU
                 if (enhancedColors[i].Valid && enhancedColors[i].Revision > revision &&
                     ColorRectangle(in enhancedColors[i].Transfer, in source, w, h, out uint sx, out uint sy))
                 { result = i; revision = enhancedColors[i].Revision; x = sx; y = sy; }
+            return result;
+        }
+        // A texture that starts at a target but extends past its right or bottom
+        // edge (a 512x512 swizzled texture rendered through a 512x384 clip). The
+        // target serves the texels it covers; the rest exist only in guest memory.
+        private static bool CoversTextureStart(in NV2A.SurfaceTransfer target, in NV2A.Surface source, uint w, uint h)
+        {
+            NV2A.Surface t = target.Destination;
+            if (target.Value is not (3 or 4 or 5 or 8) || t.Bytes != source.Bytes || t.Bytes is not (2 or 4) || t.Pitch != source.Pitch ||
+                t.Address != source.Address || t.X != 0 || t.Y != 0 || target.Width > w || target.Height > h) return false;
+            return t.Pitch != 0 || (t.LogWidth == source.LogWidth && t.LogHeight == source.LogHeight);
+        }
+        private int FindPartialColor(in NV2A.Surface source, uint w, uint h)
+        {
+            int result = -2; ulong revision = 0;
+            if (retainedColorValid && CoversTextureStart(in retainedColor, in source, w, h))
+            { result = -1; revision = retainedColorRevision; }
+            for (int i = 0; i < enhancedColors.Length; i++)
+                if (enhancedColors[i].Valid && enhancedColors[i].Revision > revision &&
+                    CoversTextureStart(in enhancedColors[i].Transfer, in source, w, h))
+                { result = i; revision = enhancedColors[i].Revision; }
             return result;
         }
 

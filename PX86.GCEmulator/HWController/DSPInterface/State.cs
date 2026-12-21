@@ -16,7 +16,7 @@ namespace PX86.GCEmulator.HWController
         public static byte[] DumpState()
         {
             byte[] data = new byte[SavedStateSize];
-            MemoryMarshal.AsBytes(RAM.ARAM.AsSpan()).CopyTo(data);
+            new Span<byte>(RAM.ARAM, (int)RAM.SIZE_ARAM).CopyTo(data);
             MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(MAIL_TO_DSP, 0x40 / 4)).CopyTo(data.AsSpan((int)RAM.SIZE_ARAM));
             MemoryMarshal.AsBytes(RAM.DSP_HW_REGS.AsSpan()).CopyTo(data.AsSpan((int)RAM.SIZE_ARAM + 0x40));
             Span<byte> transfer = data.AsSpan(ARAMStateOffset);
@@ -68,7 +68,7 @@ namespace PX86.GCEmulator.HWController
                 ((audioAddress | audioSource) & ~0x03FFFFE0u) != 0 || audioBlocks > 0x7FFF || audioControl > 0xFFFF ||
                 ((audioControl & 0x8000) == 0 && (audioCycles != 0 || audioStart != 0)))
                 throw new InvalidDataException("Invalid DSP audio DMA state.");
-            data.AsSpan(0, (int)RAM.SIZE_ARAM).CopyTo(MemoryMarshal.AsBytes(RAM.ARAM.AsSpan()));
+            data.AsSpan(0, (int)RAM.SIZE_ARAM).CopyTo(new Span<byte>(RAM.ARAM, (int)RAM.SIZE_ARAM));
             data.AsSpan((int)RAM.SIZE_ARAM, 0x40).CopyTo(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(MAIL_TO_DSP, 0x40 / 4)));
             data.AsSpan((int)RAM.SIZE_ARAM + 0x40, 0x200).CopyTo(MemoryMarshal.AsBytes(RAM.DSP_HW_REGS.AsSpan()));
             ARAMRemainingCycles = remaining;

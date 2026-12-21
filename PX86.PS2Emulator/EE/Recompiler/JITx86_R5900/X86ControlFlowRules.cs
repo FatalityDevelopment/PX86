@@ -30,12 +30,14 @@ namespace PX86.PS2Emulator.EE
         // up-branch would re-enter its taken edge natively and close a loop that never
         // visits the dispatcher, so every forward edge checks the instruction it lands on.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool IsUpBranchInstruction(R5900.ICacheEntry[] cache, int target)
+        private static bool IsUpBranchInstruction(DecodedOps cache, int target)
         {
-            if (cache == null || (uint)target >= (uint)cache.Length)
+            if (cache == null || (uint)target >= (uint)cache.Count)
+                return false;
+            if (!cache.IsCached(target))
                 return false;
             ref R5900.ICacheEntry landing = ref cache[target];
-            return landing.cacheValid && IsConditionalBranch(ref landing) && landing.bTarget <= target;
+            return IsConditionalBranch(ref landing) && landing.bTarget <= target;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -75,17 +77,13 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool IsExistingCompiledBlockHeadTarget(R5900.ICacheEntry[] cache, int target, int currentStart)
+        private static bool IsExistingCompiledBlockHeadTarget(DecodedOps cache, int target, int currentStart)
         {
-            if (cache == null || (uint)target >= (uint)cache.Length || target == currentStart)
+            if (cache == null || (uint)target >= (uint)cache.Count || target == currentStart)
                 return false;
 
-            if (_xcache == null || (uint)target >= (uint)_xcache.Length)
-                return false;
-
-            return cache[target].cacheValid &&
-                   cache[target].isBlockHead &&
-                   cache[target].isBlockJit;
+            ref JitICacheEntry head = ref cache.Jit[target];
+            return head.cacheValid && head.isBlockHead && head.isBlockJit;
         }
     }
 }

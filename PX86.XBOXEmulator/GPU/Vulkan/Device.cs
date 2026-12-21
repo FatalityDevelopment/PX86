@@ -187,7 +187,7 @@ namespace PX86.XBOXEmulator.GPU
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions,
             };
-            VkResult createDevice = instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device);
+            VkResult createDevice = gameplayCapture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device);
             if (createDevice != VkResult.Success)
             {
                 ErrorContext = $"vkCreateDevice failed: {createDevice}.";

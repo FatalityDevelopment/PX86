@@ -2,7 +2,7 @@ using PX86.GBCEmulator.HWController;
 
 namespace PX86.GBCEmulator.Memory
 {
-    public sealed partial class Bus : IDisposable
+    public sealed unsafe partial class Bus : IDisposable
     {
         public readonly RAM ram = new();
         public readonly byte[] Registers = new byte[0x80];
@@ -44,11 +44,11 @@ namespace PX86.GBCEmulator.Memory
 
         public void Reset(bool useBIOS = false)
         {
-            Array.Clear(ram.WRAM);
-            Array.Clear(ram.VRAM);
-            Array.Clear(ram.OAM);
-            Array.Clear(ram.HRAM);
-            Array.Fill(ram.Palette, (byte)0xFF);
+            new Span<byte>(ram.WRAM, RAM.SIZE_WRAM).Clear();
+            new Span<byte>(ram.VRAM, RAM.SIZE_VRAM).Clear();
+            new Span<byte>(ram.OAM, RAM.SIZE_OAM).Clear();
+            new Span<byte>(ram.HRAM, RAM.SIZE_HRAM).Clear();
+            new Span<byte>(ram.Palette, RAM.SIZE_Palette).Fill(0xFF);
             Array.Clear(Registers);
             ColorMode = ColorHardware && (cartridge.ColorSupported || useBIOS);
             DoubleSpeed = false;

@@ -39,8 +39,11 @@ namespace PX86
             DeleteObject(pen);
         }
 
-        public bool CaptureScreenshot()
+        public bool CaptureScreenshot() => CaptureScreenshot(out _);
+
+        internal bool CaptureScreenshot(out string savedPath)
         {
+            savedPath = string.Empty;
             if (owner == IntPtr.Zero || !GetClientRect(owner, out RECT client))
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: game window is unavailable.");
@@ -90,11 +93,15 @@ namespace PX86
                 {
                     try
                     {
-                        string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", volumeConsole, "Screenshots");
+                        // System Settings > Gameplay > Screenshots; relative paths are under the application.
+                        string folder = Settings.GetString("gameplay_screenshot_folder") ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(folder)) folder = "Screenshots";
+                        string directory = Path.GetFullPath(Path.IsPathRooted(folder) ? folder : Path.Combine(AppContext.BaseDirectory, folder));
                         Directory.CreateDirectory(directory);
-                        string path = Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png");
+                        string path = Path.Combine(directory, volumeConsole + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png");
                         Guid encoder = new Guid("557CF406-1A04-11D3-9A73-0000F81EF32E");
                         saved = GdipSaveImageToFile(image, path, ref encoder, IntPtr.Zero) == 0;
+                        if (saved) savedPath = path;
                         if (saved)
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "Screenshot saved: " + path);
                         else
@@ -103,6 +110,10 @@ namespace PX86
                     catch (IOException ex)
                     {
                         ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot failed: " + ex.Message);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Screenshot folder is invalid: " + ex.Message);
                     }
                     catch (UnauthorizedAccessException ex)
                     {

@@ -23,12 +23,15 @@ namespace PX86.XBOXEmulator.Memory
         // Only the standalone hardware harness allocates ordinary RAM.
         internal void InitHeadless()
         {
+            UnifiedMemory.Require(MemoryLayout.TOTAL);
+            UnifiedMemory.Allocate();
+            UnifiedMemory.Clear(MemoryLayout.TOTAL);
             headlessBacking = GC.AllocateArray<byte>(SIZE_RAM, pinned: true);
             fixed (byte* address = headlessBacking) backing = (nint)address;
         }
         // One contiguous read-only physical window, mirrored flash plus the
         // MCPX overlay. The guest never receives a host address.
-        internal readonly byte[] Flash = new byte[FLASH_SIZE];
+        internal static Span<byte> Flash => new(UnifiedMemory.Base + MemoryLayout.FLASH, FLASH_SIZE);
         private byte[] bios = [], mcpx = [];
         // Completion is published on the console thread, after the device has
         // finished writing UMA. Invalidate exactly those instruction byte ranges
@@ -44,12 +47,12 @@ namespace PX86.XBOXEmulator.Memory
             RestoreLogicalDVD();
             IdentifyLogicalDVDFirmware(flash);
             bios = (byte[])flash.Clone(); mcpx = (byte[])boot.Clone();
-            for (int i = 0; i < Flash.Length; i += bios.Length) bios.CopyTo(Flash, i);
-            mcpx.CopyTo(Flash, Flash.Length - 512);
+            for (int i = 0; i < FLASH_SIZE; i += bios.Length) bios.CopyTo(Flash[i..]);
+            mcpx.CopyTo(Flash[^512..]);
             ROMReady = true;
             return 0;
         }
-        internal void RestoreOverlay() { if (ROMReady) mcpx.CopyTo(Flash, Flash.Length - 512); }
-        internal void HideOverlay() { if (ROMReady) Array.Copy(bios, bios.Length - 512, Flash, Flash.Length - 512, 512); }
+        internal void RestoreOverlay() { if (ROMReady) mcpx.CopyTo(Flash[^512..]); }
+        internal void HideOverlay() { if (ROMReady) bios.AsSpan(bios.Length - 512).CopyTo(Flash[^512..]); }
     }
 }

@@ -98,6 +98,27 @@ namespace PX86
         // independent UI thread without synchronously waiting for drawing.
         public virtual bool CapturesHostKeyboard() => false;
 
+        // ---- Highlight and keyboard/controller navigation (see UINavigator) ----
+
+        // The page's selectable regions, in drawing order. Buttons are added by the host.
+        internal virtual void CollectTargets(List<UITarget> targets) { }
+        // Popups report a higher layer; each layer keeps its own focus.
+        internal virtual int NavigationLayer => 0;
+        // A popup owns the input: the buttons beneath it are not selectable.
+        internal virtual bool NavigationModal => false;
+        internal virtual (object Owner, int Part)? DefaultFocus => null;
+        internal virtual (object Owner, int Part)? TakeFocusRequest() => null;
+        internal virtual void OnNavigationFocus(object owner, int part) { }
+        // Return true when the page handled the command itself.
+        internal virtual bool OnNavigate(UITarget focus, NavigationCommand command) => false;
+        internal virtual void OnNavigateBack(object? owner) { }
+        // What is highlighted this frame, for targets the page lights up itself.
+        internal ((object Owner, int Part) Id, float Strength, bool Focused)? Highlight;
+        // A text field is being edited: the keyboard types instead of navigating.
+        internal virtual bool HasTextFocus => false;
+        // The next key or pad press is being recorded.
+        internal virtual bool HasInputCapture => false;
+
         // Page-specific visuals live in their own menu file, not the UI manager.
         public virtual void Draw(UIRenderContext canvas)
         {

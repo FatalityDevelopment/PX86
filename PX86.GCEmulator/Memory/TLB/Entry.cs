@@ -27,8 +27,8 @@ namespace PX86.GCEmulator.Memory
 
         public struct MapEntry2
         {
-            public uint[] backing32;
-            public GCHandle handle;
+            public uint* backing32;
+            public uint words;
         }
 
         public readonly MapEntry[] physicalTable = new MapEntry[1 << 20];
@@ -327,8 +327,9 @@ namespace PX86.GCEmulator.Memory
             instructionTable[page].flags = 0;
         }
 
-        // One pin per backing, shared by its physical pages and effective aliases.
+        // One entry per backing, shared by its physical pages and effective aliases.
         public readonly MapEntry2[] tableHandles = new MapEntry2[5];
+        private GCHandle hardwareRegistersPin;
 
         // DSP page indices and bases are in 16-bit words, not Gekko bytes.
         // Instruction and data buses have independent maps of 256-word pages.

@@ -2,7 +2,7 @@ using PX86.NESEmulator.HWController;
 
 namespace PX86.NESEmulator.Memory
 {
-    public sealed partial class Bus
+    public sealed unsafe partial class Bus
     {
         public readonly RAM ram = new();
         public readonly Cartridge cartridge;
@@ -24,10 +24,10 @@ namespace PX86.NESEmulator.Memory
 
         public void Reset()
         {
-            Array.Clear(ram.WRAM);
-            Array.Clear(ram.VRAM);
-            Array.Fill(ram.OAM, (byte)0xFF);
-            Array.Clear(ram.Palette);
+            new Span<byte>(ram.WRAM, RAM.SIZE_WRAM).Clear();
+            new Span<byte>(ram.VRAM, RAM.SIZE_VRAM).Clear();
+            new Span<byte>(ram.OAM, RAM.SIZE_OAM).Fill(0xFF);
+            new Span<byte>(ram.Palette, RAM.SIZE_Palette).Clear();
             Cycles = 0;
             DMAStallCycles = 0;
             oamDMAPage = -1;

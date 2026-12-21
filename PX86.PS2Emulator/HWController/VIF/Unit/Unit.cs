@@ -57,14 +57,14 @@ namespace PX86.PS2Emulator.HWController
             private delegate* unmanaged[SuppressGCTransition]<int, int> drainDirectWordsX86;
             // The native command parser (VIFx86Parser): source, start slot, total words,
             // word index -> the word index it stopped at.
-            private delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> parseCommandsX86;
+            private delegate* unmanaged<uint*, int, int, int, byte*, int> parseCommandsX86;
 
             // The same parser entered with an UNPACK already open (VIFx86Parser ParseOpenUnpack):
             // its whole payload starts at the word index given.
-            private delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> parseOpenUnpackX86;
+            private delegate* unmanaged<uint*, int, int, int, byte*, int> parseOpenUnpackX86;
 
-            internal void PublishNativeParser(delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> parser,
-                delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> openUnpack)
+            internal void PublishNativeParser(delegate* unmanaged<uint*, int, int, int, byte*, int> parser,
+                delegate* unmanaged<uint*, int, int, int, byte*, int> openUnpack)
             {
                 parseCommandsX86 = parser;
                 parseOpenUnpackX86 = openUnpack;

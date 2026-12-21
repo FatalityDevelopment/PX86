@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using PX86;
 using System.Threading;
 
@@ -6,7 +6,7 @@ namespace PX86.GBASPEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; } = new Debugger.Grpc();
 
         public static Program? instance;
 
@@ -70,7 +70,7 @@ namespace PX86.GBASPEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface ui)
         {
-            GameConsole.RegisterBackend(Consoles.GBA, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.GBA, () => new Program(graphics));
             ui.RegisterConsole(Consoles.GBA, "GameBoy Advance SP", null, null,
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),

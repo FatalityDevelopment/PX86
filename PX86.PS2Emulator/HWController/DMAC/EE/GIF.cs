@@ -15,8 +15,8 @@ namespace PX86.PS2Emulator.HWController
         // guest must not observe DMA completion while that ring still contains
         // more traffic than the physical GIF could have accepted. Keep the source
         // chain atomic; only defer the completion notification until retirement.
-        private bool gifDmaAwaitingPath3Retirement;
-        private bool gifDmaFinishAfterRetirement;
+        private bool gifDmaAwaitingPath3Retirement { get => S->GifDmaAwaitingPath3Retirement != 0; set => S->GifDmaAwaitingPath3Retirement = (byte)(value ? 1 : 0); }
+        private bool gifDmaFinishAfterRetirement { get => S->GifDmaFinishAfterRetirement != 0; set => S->GifDmaFinishAfterRetirement = (byte)(value ? 1 : 0); }
 
         private bool FinishGifDmaAtRetirement(bool finishGs)
         {

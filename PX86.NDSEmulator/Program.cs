@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System.Diagnostics;
 using System.Security.Cryptography;
@@ -15,7 +15,7 @@ namespace PX86.NDSEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; } = new Debugger.Grpc();
 
         public static Program? instance;
 
@@ -55,18 +55,24 @@ namespace PX86.NDSEmulator
         {
             limit = fpsLimit;
             GameConsole.Audio.SetConsoleVolume(ConsoleName);
-            if (renderer != null)
-            {
-                renderer.SetOrientation(Settings.GetString("screen_orientation", ConsoleName));
-                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
-                renderer.SetGraphicsMode(Settings.GetString("graphics_mode", ConsoleName));
-                renderer.SetOutputSize(Settings.GetString("output_size", ConsoleName));
-            }
+            if (renderer != null) ApplyRendererSettings();
+        }
+
+        private void ApplyRendererSettings()
+        {
+            renderer.SetOrientation(Settings.GetString("screen_orientation", ConsoleName));
+            renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+            renderer.SetGraphicsMode(Settings.GetString("graphics_mode", ConsoleName));
+            renderer.SetOutputSize(Settings.GetString("output_size", ConsoleName));
         }
 
         public void Init()
         {
-            if (arm9 != null) return;
+            if (arm9 != null)
+            {
+                InitRenderer();
+                return;
+            }
             ErrorMessageString = string.Empty;
 
             string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName);
@@ -82,11 +88,11 @@ namespace PX86.NDSEmulator
                 return;
             }
 
-            Array.Clear(RAM.MainRAM);
-            Array.Clear(RAM.SharedWRAM);
-            Array.Clear(RAM.ARM7_WRAM);
-            Array.Clear(RAM.ARM9_HW_REGS);
-            Array.Clear(RAM.ARM7_HW_REGS);
+            new Span<byte>(RAM.MainRAM, RAM.SIZE_MAIN_RAM).Clear();
+            new Span<byte>(RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM).Clear();
+            new Span<byte>(RAM.ARM7_WRAM, RAM.SIZE_ARM7_WRAM).Clear();
+            new Span<byte>(RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS).Clear();
+            new Span<byte>(RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS).Clear();
             arm9 = new ARM9Processor();
             arm7 = new ARM7Processor();
             arm9.Init();
@@ -96,6 +102,24 @@ namespace PX86.NDSEmulator
             SidePanel = new SidePanel("Nintendo DS Panel", "NDS");
             SetupSidePanel();
             limit = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
+            InitRenderer();
+        }
+
+        // Once per process; a launch only comes back here after the renderer failed.
+        private int InitRenderer()
+        {
+            if (renderer != null) return 0;
+            ErrorMessageString = string.Empty;
+            renderer = new PPUVulkan(gs, hw.ppu);
+            ApplyRendererSettings();
+            int result = ShaderBuild.Of("NDS", 3, renderer.Init);
+            if (result < 0)
+            {
+                ErrorMessageString = "Nintendo DS Vulkan initialization: " + renderer.ErrorContext;
+                renderer.Dispose();
+                renderer = null!;
+            }
+            return result;
         }
 
         private void SetupSidePanel()
@@ -274,6 +298,7 @@ namespace PX86.NDSEmulator
 
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 string? bios9 = Settings.GetString("bios9_file", ConsoleName);
                 string? bios7 = Settings.GetString("bios7_file", ConsoleName);
                 string? firmwareFile = Settings.GetString("firmware_file", ConsoleName);
@@ -296,8 +321,8 @@ namespace PX86.NDSEmulator
                         ErrorMessageString = "Nintendo DS requires 256 or 512 KiB DS/DS Lite firmware.";
                         return -2;
                     }
-                    bios9Stream.ReadExactly(RAM.ARM9_BIOS);
-                    bios7Stream.ReadExactly(RAM.ARM7_BIOS);
+                    bios9Stream.ReadExactly(new Span<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS));
+                    bios7Stream.ReadExactly(new Span<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS));
                     hw.firmware.Load(firmwareStream);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -322,22 +347,20 @@ namespace PX86.NDSEmulator
                     }
                 }
 
-                Array.Clear(RAM.VRAM);
-                Array.Clear(RAM.Palette);
-                Array.Clear(RAM.OAM);
-                Array.Clear(RAM.MainRAM);
-                Array.Clear(RAM.SharedWRAM);
-                Array.Clear(RAM.ARM7_WRAM);
-                Array.Clear(RAM.ITCM);
-                Array.Clear(RAM.DTCM);
-                Array.Clear(RAM.ARM9_HW_REGS);
-                Array.Clear(RAM.ARM7_HW_REGS);
+                new Span<byte>(RAM.VRAM, RAM.SIZE_VRAM).Clear();
+                new Span<byte>(RAM.Palette, RAM.SIZE_PALETTE).Clear();
+                new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
+                new Span<byte>(RAM.MainRAM, RAM.SIZE_MAIN_RAM).Clear();
+                new Span<byte>(RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM).Clear();
+                new Span<byte>(RAM.ARM7_WRAM, RAM.SIZE_ARM7_WRAM).Clear();
+                new Span<byte>(RAM.ITCM, RAM.SIZE_ITCM).Clear();
+                new Span<byte>(RAM.DTCM, RAM.SIZE_DTCM).Clear();
+                new Span<byte>(RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS).Clear();
+                new Span<byte>(RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS).Clear();
                 // Active-low idle input state.
-                fixed (byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS)
-                {
-                    *(ushort*)(r9 + 0x130) = *(ushort*)(r7 + 0x130) = 0x03FF;
-                    *(ushort*)(r7 + 0x136) = 0x007F;
-                }
+                byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS;
+                *(ushort*)(r9 + 0x130) = *(ushort*)(r7 + 0x130) = 0x03FF;
+                *(ushort*)(r7 + 0x136) = 0x007F;
                 arm9.Reset();
                 arm7.Reset();
                 hw.Reset();
@@ -374,17 +397,9 @@ namespace PX86.NDSEmulator
             }
             if (renderer == null)
             {
-                renderer = new PPUVulkan(gs, hw.ppu);
+                int graphicsResult = InitRenderer();
+                if (graphicsResult < 0) return graphicsResult;
                 renderer.Reset(coldStart);
-                ApplyLiveSettings(limit);
-                int graphicsResult = renderer.Init();
-                if (graphicsResult < 0)
-                {
-                    ErrorMessageString = "Nintendo DS Vulkan initialization: " + renderer.ErrorContext;
-                    renderer.Dispose();
-                    renderer = null!;
-                    return graphicsResult;
-                }
             }
             ApplyLiveSettings(limit);
             if (renderer.Activate() < 0)
@@ -404,7 +419,8 @@ namespace PX86.NDSEmulator
             gs.LinkResize(renderer.Resize);
             gs.LinkInput(hw.controller.keyboard.KeyDown, hw.controller.keyboard.KeyUp, InputLost, MouseInput);
             PPUVulkan cursorRenderer = renderer;
-            gs.LinkGameCursor((x, y) => running && cursorRenderer.MapPointer(x, y, out _, out _), crosshair: true);
+            gs.LinkGameCursor((x, y) => running && cursorRenderer.MapPointer(x, y, out _, out _), stylus: true,
+                gameArea: (x, y) => running && cursorRenderer.IsOverScreens(x, y));
             paused = false;
             running = true;
             gs.SetCaptionRates(string.Empty);
@@ -412,6 +428,7 @@ namespace PX86.NDSEmulator
             SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
             int result = RunEmulator();
             running = false;
+            gs.LinkGameCursor(null);
             if (result < 0 || result == (int)CrossThreadCMD.CMD.Restart)
             {
                 Stop();
@@ -537,8 +554,7 @@ namespace PX86.NDSEmulator
                     if (arm9.tlb.LastAccessWidth != 0 && arm9.tlb.LastAccessAddress is >= 0x04000400 and <= 0x040005C8)
                         ErrorMessageString += "; " + hw.ppu.geometry.ErrorContext;
                     ErrorMessageString += $"; CPSR={(*arm9.CPSR):X8} R12={arm9.GPr[12].u32:X8} SP={arm9.GPr[13].u32:X8} LR={arm9.GPr[14].u32:X8}";
-                    fixed (byte* regs = RAM.ARM9_HW_REGS)
-                        ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(regs + 0x304):X4} DISPCNT_A={*(uint*)regs:X8} DISPCNT_B={*(uint*)(regs + 0x1000):X8} VCOUNT={*(ushort*)(regs + 6)} VBlanks={hw.ppu.Frames}";
+                    ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(RAM.ARM9_HW_REGS + 0x304):X4} DISPCNT_A={*(uint*)RAM.ARM9_HW_REGS:X8} DISPCNT_B={*(uint*)(RAM.ARM9_HW_REGS + 0x1000):X8} VCOUNT={*(ushort*)(RAM.ARM9_HW_REGS + 6)} VBlanks={hw.ppu.Frames}";
                     return (int)result;
                 }
                 if (measure) { long t = Stopwatch.GetTimestamp(); ticks9 += t - stamp; stamp = t; }
@@ -552,8 +568,7 @@ namespace PX86.NDSEmulator
                     if (arm7.tlb.LastAccessWidth != 0 && (arm7.tlb.LastAccessAddress is >= 0x040001A0 and <= 0x040001BB or 0x04100010))
                         ErrorMessageString += "; " + hw.cartridge.ErrorContext;
                     ErrorMessageString += $"; CPSR={(*arm7.CPSR):X8} R12={arm7.GPr[12].u32:X8} SP={arm7.GPr[13].u32:X8} LR={arm7.GPr[14].u32:X8}";
-                    fixed (byte* regs = RAM.ARM9_HW_REGS)
-                        ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(regs + 0x304):X4} DISPCNT_A={*(uint*)regs:X8} DISPCNT_B={*(uint*)(regs + 0x1000):X8} VCOUNT={*(ushort*)(regs + 6)} VBlanks={hw.ppu.Frames}";
+                    ErrorMessageString += $"; ARM9={arm9.Position:X8} ARM7={arm7.Position:X8} POWCNT1={*(ushort*)(RAM.ARM9_HW_REGS + 0x304):X4} DISPCNT_A={*(uint*)RAM.ARM9_HW_REGS:X8} DISPCNT_B={*(uint*)(RAM.ARM9_HW_REGS + 0x1000):X8} VCOUNT={*(ushort*)(RAM.ARM9_HW_REGS + 6)} VBlanks={hw.ppu.Frames}";
                     return (int)result;
                 }
                 if (measure) { long t = Stopwatch.GetTimestamp(); ticks7 += t - stamp; stamp = t; }

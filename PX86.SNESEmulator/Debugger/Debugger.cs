@@ -160,9 +160,9 @@ namespace PX86.SNESEmulator.Debugger
             else
                 return [];
 
-            if (offset + length > RAM.WRAM.Length)
+            if (offset + length > RAM.SIZE_WRAM)
                 return [];
-            return RAM.WRAM.AsSpan((int)offset, length).ToArray();
+            return new ReadOnlySpan<byte>(RAM.WRAM + (int)offset, length).ToArray();
         }
 
         public static bool Write(uint address, byte[] data, byte length)
@@ -179,10 +179,10 @@ namespace PX86.SNESEmulator.Debugger
             else
                 return false;
 
-            if (offset + length > RAM.WRAM.Length)
+            if (offset + length > RAM.SIZE_WRAM)
                 return false;
             // S-CPU instruction reuse already checks the current opcode/operands.
-            data.CopyTo(RAM.WRAM, (int)offset);
+            data.CopyTo(new Span<byte>(RAM.WRAM + (int)offset, length));
             return true;
         }
 

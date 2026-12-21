@@ -165,6 +165,7 @@ namespace PX86.N64Emulator.HWController
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = upscaledPipelineLayout };
                 result = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out upscaledPipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (result != VkResult.Success)
                 {

@@ -18,6 +18,20 @@ namespace PX86
         public readonly List<Track> Tracks = new();
         public int Sectors { get; private set; }
 
+        public static CueSheet FromCHD(CHDImage image)
+        {
+            var sheet = new CueSheet { Sectors = image.Sectors };
+            foreach (var t in image.Tracks)
+                sheet.Tracks.Add(new Track
+                {
+                    Number = t.Number, First = t.First, Start = t.Start,
+                    FileStart = t.FileStart, FileEnd = t.FileEnd, End = t.End,
+                    Mode = t.Audio ? "AUDIO" :
+                        t.Mode1 ? "MODE1/2352" : "MODE2/2352"
+                });
+            return sheet;
+        }
+
         public static CueSheet Open(string path)
         {
             var cue = new CueSheet();

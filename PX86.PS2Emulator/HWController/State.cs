@@ -7,12 +7,20 @@ using PX86.PS2Emulator.Memory;
 
 namespace PX86.PS2Emulator.HWController
 {
-    public partial class HWController
+    public unsafe partial class HWController
     {
-        private static readonly uint[][] StateMemory =
+        private const int StateMemoryCount = 9;
+        private static Span<byte> StateMemory(int index) => index switch
         {
-            RAM.HW_REGS, RAM.IOP_HW_REGS, RAM.GS_REGS, RAM.CONFIG_REGS,
-            RAM.KSEG3, RAM._0BC1, RAM.PS1_EXPANSION, RAM.IOP_SIF, RAM.DEV9
+            0 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()),
+            1 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.IOP_HW_REGS.AsSpan()),
+            2 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.GS_REGS.AsSpan()),
+            3 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.CONFIG_REGS.AsSpan()),
+            4 => RAM.Bytes(RAM.KSEG3, RAM.SIZE_KSEG3),
+            5 => RAM.Bytes(RAM._0BC1, RAM.SIZE_0BC1),
+            6 => RAM.Bytes(RAM.PS1_EXPANSION, RAM.SIZE_PS1_EXPANSION),
+            7 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.IOP_SIF.AsSpan()),
+            _ => RAM.Bytes(RAM.DEV9, RAM.SIZE_DEV9)
         };
 
         public byte[] DumpState()
@@ -25,8 +33,8 @@ namespace PX86.PS2Emulator.HWController
             using var writer = new BinaryWriter(stream);
             writer.Write(iopRemainderCycles);
             CycleClock.WriteState(writer);
-            foreach (uint[] memory in StateMemory)
-                writer.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(memory.AsSpan()));
+            for (int i = 0; i < StateMemoryCount; i++)
+                writer.Write(StateMemory(i));
             writer.Write(sio != null);
             sio?.WriteState(writer);
             writer.Write(dram != null);
@@ -46,8 +54,8 @@ namespace PX86.PS2Emulator.HWController
             using var reader = new BinaryReader(stream);
             iopRemainderCycles = reader.ReadUInt32();
             CycleClock.ReadState(reader);
-            foreach (uint[] memory in StateMemory)
-                stream.ReadExactly(System.Runtime.InteropServices.MemoryMarshal.AsBytes(memory.AsSpan()));
+            for (int i = 0; i < StateMemoryCount; i++)
+                stream.ReadExactly(StateMemory(i));
             if (reader.ReadBoolean()) sio.ReadState(reader);
             if (reader.ReadBoolean()) dram.ReadState(reader);
             events.LoadState(this, reader.ReadBytes(reader.ReadInt32()));
@@ -98,9 +106,13 @@ namespace PX86.PS2Emulator.HWController
 
         internal byte[] DumpState(HWController owner)
         {
+            int count = PendingCount;
             int size = 20;
             for (int i = 0; i < count; i++)
-                size += GetSerializedEventSize(owner, in heap[i]);
+            {
+                Event pending = GetPending(i);
+                size += GetSerializedEventSize(owner, in pending);
+            }
 
             byte[] data = new byte[size];
             int offset = 0;
@@ -110,7 +122,10 @@ namespace PX86.PS2Emulator.HWController
             WriteInt32(data, ref offset, count);
 
             for (int i = 0; i < count; i++)
-                WriteEvent(owner, data, ref offset, in heap[i]);
+            {
+                Event pending = GetPending(i);
+                WriteEvent(owner, data, ref offset, in pending);
+            }
 
             return data;
         }
@@ -125,16 +140,15 @@ namespace PX86.PS2Emulator.HWController
             if (savedCount < 0)
                 throw new InvalidOperationException("Invalid hardware event count in save state.");
 
-            Array.Clear(heap, 0, count);
-            count = 0;
+            Clear();
             Tick = savedTick;
             nextSequence = savedNextSequence;
 
-            while (heap.Length < savedCount)
-                Array.Resize(ref heap, heap.Length << 1);
-
             for (int i = 0; i < savedCount; i++)
-                Push(ReadEvent(owner, stateData, ref offset));
+            {
+                Event loaded = ReadEvent(owner, stateData, ref offset);
+                Insert(in loaded);
+            }
         }
 
         private int GetSerializedEventSize(HWController owner, in Event item)

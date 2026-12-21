@@ -175,6 +175,7 @@ namespace PX86.XBOXEmulator.GPU
                 var stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = module, pName = entry };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = surfacePipelineLayout };
                 result = api.vkCreateComputePipeline(kelvinPipelineCache, pipeline, out surfacePipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (result != VkResult.Success) { ErrorContext = $"Xbox NV2A surface compute pipeline: {result}."; return -2; }
             }
@@ -189,6 +190,7 @@ namespace PX86.XBOXEmulator.GPU
                 var stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = module, pName = entry };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = surfacePipelineLayout };
                 result = api.vkCreateComputePipeline(kelvinPipelineCache, pipeline, out scanoutComparePipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (result != VkResult.Success) { ErrorContext = $"Xbox NV2A scanout compare pipeline: {result}."; return -2; }
             }
@@ -545,10 +547,19 @@ namespace PX86.XBOXEmulator.GPU
             }
             EndKelvinRendering();
             ResolveReports(slot);
-            // Color is published with its batch (scanout and the CPU read it).
             // Depth stays retained; every GPU consumer flushes it first and
-            // guest observation queues an explicit flush (operation 5).
-            FlushKelvinColor(keep: true);
+            // guest observation queues an explicit flush (operation 5). Color
+            // is the same, except for a scanout that reads guest RAM: publish it
+            // with its batch unless the resident scanout path shows it directly.
+            if (!RetainedColorScanoutResident()) FlushKelvinColor(keep: true);
+            // Render targets the guest reads are this batch's results: resolve them now.
+            if (batch.ObservedWrites.Count != 0)
+            {
+                if (retainedColorMask != 0 && ObservedBy(batch, SurfaceBounds(in retainedColor.Destination, retainedColor.Width, retainedColor.Height)))
+                    FlushKelvinColor(keep: true);
+                if (retainedDepthValid && ObservedBy(batch, SurfaceBounds(in retainedDepth.Source, retainedDepth.Width, retainedDepth.Height)))
+                    FlushKelvinDepth(keep: true);
+            }
             if (slot.ReportCount != 0)
             {
                 SurfaceBarrier(VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite,
@@ -720,6 +731,21 @@ namespace PX86.XBOXEmulator.GPU
             return 0;
         }
 
+        // The retained color can be scanned out from its attachment (a blit to
+        // the swapchain image) in the shape of the current scanout.
+        private bool RetainedColorScanoutResident() =>
+            kelvinColorBlitSupported && retainedColorValid && !retainedColorScanoutOnly && frame.Width != 0 &&
+            retainedColor.Width == (uint)frame.Width && retainedColor.Height == (uint)frame.Height &&
+            retainedColor.Destination.Pitch == (uint)frame.Pitch && retainedColor.Destination.Bytes == (uint)frame.BytesPerPixel &&
+            retainedColor.Destination.X == 0 && retainedColor.Destination.Y == 0;
+
+        private static bool ObservedBy(NV2A.DecodedBatch batch, SurfaceInterval bounds)
+        {
+            foreach (var (start, end) in batch.ObservedWrites)
+                if (start < bounds.End && bounds.Start < end) return true;
+            return false;
+        }
+
         private int WaitOldestBatch()
         {
             NV2A.DecodedBatch? batch = gpu.OldestBatch;
@@ -769,9 +795,21 @@ namespace PX86.XBOXEmulator.GPU
         // Guest access to a pending page (chain exit before the instruction).
         // Release pages only become watched; GPU-written pages synchronize
         // through their writer; a store to a GPU source synchronizes through
-        // its newest reader. The instruction then reruns.
-        private int ObserveGpuResult(uint address)
+        // its newest reader. The instruction then reruns. The guards are
+        // line-precise: an access that touches no pending-result line (on a
+        // page that also holds one) is a store to a GPU-source line, which
+        // waits only for that source's reader, never for every batch.
+        private int ObserveGpuResult(uint address, int width)
         {
+            if (width > 0 && gpu.GpuResultSequence(address) != 0 &&
+                !PX86.XBOXEmulator.CPU.JITx86_x86ia32.GpuLinesMarked(false, address, width))
+            {
+                ulong reader = gpu.GpuSourceSequence(address);
+                if (reader == 0 || !PX86.XBOXEmulator.CPU.JITx86_x86ia32.GpuLinesMarked(true, address, width)) return 0;
+                int settled = SynchronizeGPU(reader);
+                if (settled >= 0) gpu.SettleGpuSource(address);
+                return settled;
+            }
             if (gpu.GpuResultSequence(address) == 0)
             {
                 ulong source = gpu.GpuSourceSequence(address);
@@ -780,12 +818,18 @@ namespace PX86.XBOXEmulator.GPU
                 if (synced >= 0) gpu.SettleGpuSource(address);
                 return synced;
             }
+            // A report whose batch completed in guest time: the host GPU must
+            // deliver it now.
+            if (gpu.DueReport(address) is ulong report and not 0) return SynchronizeGPU(report);
             if (gpu.ReleasePageInOpenBatch(address))
             {
+                if (gpu.ObserveOpenRelease(address)) return 0;
                 int status = HandOff();
                 if (status < 0) return status;
             }
             if (gpu.ObserveRelease(address)) return 0;
+            // A render target read: later writes of it become batch results.
+            if (gpu.GpuResultSequence(address) == ulong.MaxValue) gpu.ObserveSurfacePage(address);
             return SynchronizeGPU(gpu.GpuResultSequence(address));
         }
 

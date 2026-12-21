@@ -1,0 +1,25 @@
+// Existing PX86 controls without an equivalent in consoledbg.v1.
+syntax = "proto3";
+package px86.v1;
+
+service Emulator {
+  rpc AudioState(Empty) returns (Muted);
+  rpc SetAudioMuted(Muted) returns (Muted);
+  rpc SetLimiter(Limiter) returns (Empty);
+  rpc Fps(Empty) returns (FrameRate);
+  rpc PadState(Port) returns (Pad);
+  rpc ClearBreakpoints(Processor) returns (Empty);
+  rpc DiscInfo(Empty) returns (Disc);
+  rpc DecodeEthernet(Ethernet) returns (Description);
+}
+
+message Empty {}
+message Muted { bool muted = 1; }
+message Limiter { bool enabled = 1; }
+message FrameRate { double fps = 1; }
+message Port { string port = 1; }
+message Pad { bool connected = 1; map<string, double> controls = 2; }
+message Processor { string cpu = 1; }
+message Disc { string version = 1; string executable_id = 2; }
+message Ethernet { bytes frame = 1; }
+message Description { string text = 1; }

@@ -7,6 +7,63 @@ namespace PX86
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int key);
 
+        private const int BorderlessIdleMs = 3000;
+        private long lastInputTime;
+        private POINT lastPointer;
+        internal bool IsBorderlessIdle => borderless && visible && !expanded && !settingsOpen;
+        // Opened by the Show/Hide shortcut: stays open until the shortcut (or a collapse) closes it.
+        private bool shortcutOpen;
+
+        // The Show/Hide shortcut. Returns false while no panel is shown, so the key reaches the game.
+        internal bool ToggleFromShortcut()
+        {
+            if (hwnd == IntPtr.Zero || !visible) return false;
+            // A windowed panel without auto-hide (or locked) is always open.
+            if (!borderless && (!autoHide || Pinned)) return true;
+            if (expanded)
+            {
+                SetExpanded(false);
+                return true;
+            }
+            SetExpanded(true);
+            shortcutOpen = true;
+            return true;
+        }
+
+        // gameArea is set while the game uses the mouse: it hit-tests the rendered game image.
+        internal void ObserveInput(IntPtr target, uint message, IntPtr lParam, Func<int, int, bool>? gameArea)
+        {
+            if (!visible || !borderless || target == IntPtr.Zero) return;
+            bool gameUsesMouse = gameArea != null;
+            bool mouse = message >= WM_MOUSEMOVE && message <= 0x020E;
+            bool panelKey = message >= 0x0100 && message <= 0x0109 && target != owner;
+            if (!mouse && !panelKey) return;
+            if (target != owner && target != hwnd && target != volumeWindow && target != statePopupHwnd &&
+                target != linkPopup && target != settingsWindow) return;
+
+            if (message == WM_MOUSEMOVE)
+            {
+                // Windows also sends mouse moves when showing or hiding the
+                // window under a stationary pointer. Don't reopen on those.
+                if (!GetCursorPos(out POINT pointer) || (lastPointer.x == pointer.x && lastPointer.y == pointer.y)) return;
+                lastPointer = pointer;
+                // Aiming or drawing over the game image must neither reveal the
+                // toolbar nor extend its timeout after leaving it. Motion over the
+                // margins around the image, or along the docking edge, reveals it.
+                if (gameUsesMouse && target == owner)
+                {
+                    int x = (short)(lParam.ToInt64() & 0xFFFF);
+                    int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+                    if (!GetClientRect(owner, out RECT client)) return;
+                    if (x != (dockRight ? client.right - 1 : client.left) && gameArea!(x, y)) return;
+                }
+                if (gameUsesMouse && !expanded && target != owner) return;
+                SetExpanded(true);
+            }
+            else if (gameUsesMouse && target == owner) return;
+            lastInputTime = Environment.TickCount64;
+        }
+
         private IntPtr WindowProc(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam)
         {
             if (Window.ModalInputBlocked && (message == WM_MOUSEACTIVATE ||
@@ -20,7 +77,7 @@ namespace PX86
                     return (IntPtr)3; // MA_NOACTIVATE: preserve game keyboard focus.
 
                 case WM_MOUSEMOVE:
-                    if (!expanded && autoHide && visible)
+                    if (!borderless && !expanded && autoHide && visible)
                     {
                         SetExpanded(true);
                     }
@@ -46,7 +103,7 @@ namespace PX86
                     }
 
                     // The title is the lock: click it to toggle auto-collapse.
-                    if (IsTitleHit(x, y))
+                    if (!borderless && IsTitleHit(x, y))
                     {
                         Locked = !Locked;
                         displayedLocked = Locked;
@@ -175,14 +232,15 @@ namespace PX86
             }
 
             // Locked is a public field; update its window state on the UI thread.
-            if (Locked && !expanded)
+            if (borderless && !expanded) return;
+            if (Pinned && !expanded)
             {
                 SetExpanded(true);
             }
 
-            if (displayedLocked != Locked)
+            if (displayedLocked != Pinned)
             {
-                displayedLocked = Locked;
+                displayedLocked = Pinned;
                 InvalidateTitle();
             }
 
@@ -223,7 +281,25 @@ namespace PX86
                 else if (++stateOutsideTicks >= 2) CloseStatePopup();
             }
 
-            if (inside || keepExpanded || Locked)
+            if (borderless)
+            {
+                // Merely hovering does not keep the overlay open. Give active
+                // edits, drags and modal dialogs time to finish.
+                long now = Environment.TickCount64;
+                if (keepExpanded || shortcutOpen || stateDialogOpen || volumeDragging || linkEditing != 0 ||
+                    Window.ModalInputBlocked || (inside && (GetAsyncKeyState(0x01) & 0x8000) != 0))
+                    lastInputTime = now;
+                else if (now - lastInputTime >= BorderlessIdleMs)
+                    SetExpanded(false);
+                if (!inside && expanded)
+                {
+                    HideTooltip();
+                    UpdateHover(-1, -1);
+                }
+                return;
+            }
+
+            if (inside || keepExpanded || shortcutOpen || Pinned)
             {
                 outsideTicks = 0;
 

@@ -1,3 +1,5 @@
+using PX86.Input;
+
 namespace PX86.Menus.ConsoleSettings
 {
     // The shared settings core owns layout, scrolling, input and persistence.
@@ -13,7 +15,7 @@ namespace PX86.Menus.ConsoleSettings
         ilink_id_override_enabled = 0
         expansion_packs_enabled = 0
         bios_expansion_pack_file = 
-        input_mode = Keyboard
+        input_mode = Keyboard (1-Player Only)
         key_l1 = E
         key_l2 = Q
         key_l3 = F
@@ -79,6 +81,34 @@ namespace PX86.Menus.ConsoleSettings
         """;
 
         private bool customizeKeys;
+
+        // Two controller ports, each with an analog controller.
+        public static readonly ControllerLayout Pad = new("DualShock", 2,
+            new PadControl("Cross", "cross", "Buttons", "A", true),
+            new PadControl("Circle", "circle", "Buttons", "B", true),
+            new PadControl("Square", "square", "Buttons", "X", true),
+            new PadControl("Triangle", "triangle", "Buttons", "Y", true),
+            new PadControl("L1", "l1", "Buttons", "LB", true),
+            new PadControl("R1", "r1", "Buttons", "RB", true),
+            new PadControl("L2", "l2", "Buttons", "LT", true),
+            new PadControl("R2", "r2", "Buttons", "RT", true),
+            new PadControl("Select", "select", "Buttons", "Back"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("L3", "l3", "Buttons", "LS Click"),
+            new PadControl("R3", "r3", "Buttons", "RS Click"),
+            new PadControl("Analog", "analog", "Buttons", ""),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up", true),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down", true),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left", true),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right", true),
+            new PadControl("Up", "left_stick_up", "Left Stick", "LS Up", true),
+            new PadControl("Down", "left_stick_down", "Left Stick", "LS Down", true),
+            new PadControl("Left", "left_stick_left", "Left Stick", "LS Left", true),
+            new PadControl("Right", "left_stick_right", "Left Stick", "LS Right", true),
+            new PadControl("Up", "right_stick_up", "Right Stick", "RS Up", true),
+            new PadControl("Down", "right_stick_down", "Right Stick", "RS Down", true),
+            new PadControl("Left", "right_stick_left", "Right Stick", "RS Left", true),
+            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true));
 
         private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
 
@@ -154,8 +184,8 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("bios_expansion_pack_file","BIOS Expansion Pack",fileNameOnly: true,enabled: () => IsOn("expansion_packs_enabled"),expansionPack: true,defaultFolder: "Expansion");
 
             Section("Controller");
-            Choice("input_mode","Input Mode","Keyboard",["Keyboard", "Controller"]);
-            Button("Keybindings","Customize",() => customizeKeys = !customizeKeys,() => Is("input_mode","Keyboard"),() => customizeKeys ? "Close" : "Customize");
+            InputMode(Pad);
+            Button("Keybindings","Customize",() => customizeKeys = !customizeKeys,captionWhen: () => customizeKeys ? "Close" : "Customize",visible: () => KeyboardMode);
 
             Heading("Controller Layout",ShowKeys);
             PositionedBindings(ShowKeys,240,("L2", "key_l2", shoulderLeft, 5),("R2", "key_r2", shoulderRight, 5),("L1", "key_l1", shoulderLeft, 43),("R1", "key_r1", shoulderRight, 43),("Select", "key_select", selectLeft, 47),("Start", "key_start", selectRight, 47),("Up", "key_dpad_up", dpadCenterKey, 86),("Triangle", "key_triangle", faceCenterKey, 86),("Analog", "key_analog", centerKey, 86),("Left", "key_dpad_left", dpadCenterKey - crossSpacing, 125),("Right", "key_dpad_right", dpadCenterKey + crossSpacing, 125),("Square", "key_square", faceCenterKey - crossSpacing, 125),("Circle", "key_circle", faceCenterKey + crossSpacing, 125),("Down", "key_dpad_down", dpadCenterKey, 164),("Cross", "key_cross", faceCenterKey, 164),("L3", "key_l3", stickLeft, 190),("R3", "key_r3", stickRight, 190));
@@ -167,7 +197,7 @@ namespace PX86.Menus.ConsoleSettings
             const int stickSide = crossSpacing;
             PositionedBindings(ShowKeys,128,("Up", "key_left_stick_up", leftStickCenter, 2),("Up", "key_right_stick_up", rightStickCenter, 2),("Left", "key_left_stick_left", leftStickCenter - stickSide, 41),("Right", "key_left_stick_right", leftStickCenter + stickSide, 41),("Left", "key_right_stick_left", rightStickCenter - stickSide, 41),("Right", "key_right_stick_right", rightStickCenter + stickSide, 41),("Down", "key_left_stick_down", leftStickCenter, 80),("Down", "key_right_stick_down", rightStickCenter, 80));
             DualStickPartials("key_left_stick_partial","left_stick_partial_level","key_right_stick_partial","right_stick_partial_level",ShowKeys);
-
+            ControllerPortRows();
             Section("Graphics");
             Toggle("fps_limiter_enabled","FPS Limiter",true);
             Dropdown("render_size","Render Size","Native (No Scaling)",RenderSizes,RenderSizeGroups);
@@ -228,7 +258,7 @@ namespace PX86.Menus.ConsoleSettings
             Choice("gif_execution","Execution Mode","Native",["Native", "Managed"]);
         }
 
-        private bool ShowKeys() => customizeKeys && Is("input_mode","Keyboard");
+        private bool ShowKeys() => customizeKeys && KeyboardMode;
 
         public override void OnSelected()
         {

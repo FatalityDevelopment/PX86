@@ -4,12 +4,12 @@ namespace PX86.GCEmulator.GX
 {
     public sealed unsafe partial class GCVulkan
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         private int CreateSwapchain()
         {
             instanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
             // The VI field is converted from YUYV in compute and blitted into the window.
-            // Swapchain images are transfer destinations only; no render pass or
-            // transfer reads are performed on them.
+            // Rendering needs only TransferDst. PX86 adds TransferSrc for capture when supported.
             VkImageUsageFlags required = VkImageUsageFlags.TransferDst;
             if ((caps.supportedUsageFlags & required) != required)
             {
@@ -90,7 +90,7 @@ namespace PX86.GCEmulator.GX
                 imageColorSpace = chosen.colorSpace,
                 imageExtent = extent,
                 imageArrayLayers = 1,
-                imageUsage = required,
+                imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -265,7 +265,7 @@ namespace PX86.GCEmulator.GX
                 signalSemaphoreInfoCount = 2,
                 pSignalSemaphoreInfos = signals,
             };
-            VkResult submitCommands = api.vkQueueSubmit2(queue, submit, VkFence.Null);
+            VkResult submitCommands = gameplayCapture.Submit(api, queue, submit, VkFence.Null);
             if (submitCommands != VkResult.Success)
             {
                 ErrorContext = $"vkQueueSubmit2 for GameCube frame failed: {submitCommands}.";
@@ -337,6 +337,7 @@ namespace PX86.GCEmulator.GX
                 if (timeline != VkSemaphore.Null)
                     api.vkDestroySemaphore(timeline);
 
+                gameplayCapture.Dispose();
                 api.vkDestroyDevice();
                 device = VkDevice.Null;
             }

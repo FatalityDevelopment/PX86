@@ -85,7 +85,7 @@ namespace PX86.GCEmulator.Gekko
         // The native store footer reads the first entry of the written page
         // to skip pages that have never contained compiled instructions.
         private static readonly nint[] instructionBanks = new nint[5];
-        // Native view addressed by RDI in the chain: the five bank pointers at
+        // Native view of the instruction caches: the five bank pointers at
         // +0, then one byte per 4 KiB *physical* page at +CodePageMapOffset,
         // set when compiled code first references the page (the dense mirror
         // of ICacheEntry.pageMayHoldCode). Stores test this byte only; the
@@ -192,7 +192,7 @@ namespace PX86.GCEmulator.Gekko
                 nint cache = instructionBanks[bank];
                 if (cache == 0) continue;
                 uint word = scan.SourceIndices[i];
-                uint words = (uint)cpu.tlb.tableHandles[bank].backing32.Length;
+                uint words = cpu.tlb.tableHandles[bank].words;
                 if (word >= words) continue;
                 Assembly.ICacheEntry* child = (Assembly.ICacheEntry*)cache + word;
                 // A stale head may still be a child of other valid compiled
@@ -221,7 +221,7 @@ namespace PX86.GCEmulator.Gekko
             nint cache = instructionBanks[backing];
             if (cache == 0) return;
             Gekko cpu = owner!;
-            uint words = (uint)cpu.tlb.tableHandles[backing].backing32.Length;
+            uint words = cpu.tlb.tableHandles[backing].words;
             if ((offset >> 2) >= words) return;
             ulong finalByte = (ulong)offset + bytes - 1;
             uint first = offset >> 2;

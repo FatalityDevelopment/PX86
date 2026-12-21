@@ -34,7 +34,7 @@ namespace PX86.PS2Emulator.EE
             runState->GlobalAddress = unchecked((int)0xBFC00000);
             runState->GlobalIndex = 0;
             runState->isBranching = 0;
-            runState->GlobalMaxIndex = RAM.EE.Length - 1;
+            runState->GlobalMaxIndex = (int)(RAM.SIZE_EE / 4) - 1;
             runState->PollingMode = false;
             runState->pendingInterrupt = false;
             runState->isInterrupted = false;
@@ -45,7 +45,8 @@ namespace PX86.PS2Emulator.EE
 
             execRAM = RAM.EE;
 
-            InitCache();
+            // The launch clears the caches; until then they are not this CPU's.
+            SelectCaches(RAM.ROM0);
 
             InitJITx86Pointers();
             JITx86.InitializeEE(this);
@@ -54,26 +55,20 @@ namespace PX86.PS2Emulator.EE
         {
             Position = unchecked((int)0xBFC00000);
 
-            // Reset runs with the CPU stopped. Retain the cache storage and its pins.
-            Array.Clear(EE_ROM0_Cache);
-            Array.Clear(EE_ROM0_XCache);
-
-            Array.Clear(EE_RAM_Cache);
-            Array.Clear(EE_RAM_XCache);
-
-            Array.Clear(EE_EXPANSION_Cache);
-            Array.Clear(EE_EXPANSION_XCache);
+            // Reset runs with the CPU stopped, after the launch cleared the caches.
             // Return the old owner lists and compiled blocks to their existing pools.
             JITx86.ReleaseResetState();
 
-            InitCache();
+            // A cleared entry is an undecoded one the recompiler may compile.
+            SelectCaches(RAM.ROM0);
+            CachesLive = true;
 
             FlushRegisters();
 
             runState->GlobalAddress = unchecked((int)0xBFC00000);
             runState->GlobalIndex = 0;
             runState->isBranching = 0;
-            runState->GlobalMaxIndex = RAM.EE.Length - 1;
+            runState->GlobalMaxIndex = (int)(RAM.SIZE_EE / 4) - 1;
             runState->PollingMode = false;
             runState->pendingInterrupt = false;
             runState->isInterrupted = false;
@@ -133,16 +128,9 @@ namespace PX86.PS2Emulator.EE
 
             // Everything below stays EXACTLY as your JIT expects
             _memMapPtr = GCHandle.Alloc(tlb.table, GCHandleType.Pinned);
-            _iCacheRamPtr = GCHandle.Alloc(EE_RAM_Cache, GCHandleType.Pinned);
-            _iCacheRomPtr = GCHandle.Alloc(EE_ROM0_Cache, GCHandleType.Pinned);
-            _iCacheExpansionPtr = GCHandle.Alloc(EE_EXPANSION_Cache, GCHandleType.Pinned);
 
             tlbMapTablePtr = (TLB.MapEntry*)_memMapPtr.AddrOfPinnedObject();
-            ICacheRAMPtr = (R5900.ICacheEntry*)_iCacheRamPtr.AddrOfPinnedObject();
-            ICacheROM0Ptr = (R5900.ICacheEntry*)_iCacheRomPtr.AddrOfPinnedObject();
-            ICacheExpansionPtr = (R5900.ICacheEntry*)_iCacheExpansionPtr.AddrOfPinnedObject();
-
-            ICachePtr = ICacheROM0Ptr;
+            SelectCaches(RAM.ROM0);
 
             x86CtxPtr = (JITx86.EEJitContext*)NativeMemory.AlignedAlloc(
                 (nuint)sizeof(JITx86.EEJitContext), 16);

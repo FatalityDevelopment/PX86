@@ -17,23 +17,16 @@ namespace PX86.GBAEmulator.CPU
             // Ordinary branches into BIOS are dispatched by the instructions that write PC.
             if (!UseBIOS && initialAddress < 0x4000)
             {
-                if (noBios.IRQActive && (initialAddress == 0x1C || initialAddress == 0x18))
+                if (!noBios.TryExecuteRedirect(initialAddress, out int redirectResult))
                 {
-                    noBios.FinishIRQ();
+                    LastError = $"GBA BIOS HLE: unmapped firmware entry 0x{initialAddress:X8}.";
+                    activeRunStopAddress = previousStopAddress;
+                    return HardwareUnavailable;
                 }
-                else
+                if (redirectResult < 0)
                 {
-                    if (!noBios.TryExecuteRedirect(initialAddress, out int redirectResult))
-                    {
-                        LastError = $"GBA BIOS HLE: unmapped firmware entry 0x{initialAddress:X8}.";
-                        activeRunStopAddress = previousStopAddress;
-                        return HardwareUnavailable;
-                    }
-                    if (redirectResult < 0)
-                    {
-                        activeRunStopAddress = previousStopAddress;
-                        return redirectResult;
-                    }
+                    activeRunStopAddress = previousStopAddress;
+                    return redirectResult;
                 }
                 runState->GlobalIndex = RAMIndex(runState->Address);
                 bus.Advance(this);
@@ -56,7 +49,7 @@ namespace PX86.GBAEmulator.CPU
                 return 1;
             }
 
-            if (!UseBIOS && noBios.WaitMask != 0 && !noBios.IRQActive && !noBios.WaitCompleted())
+            if (!UseBIOS && runState->Address == noBios.WaitAddress && !noBios.WaitCompleted())
             {
                 if (bus.cpuio.IRQ && (*CPSR & I) == 0)
                 {
@@ -99,10 +92,14 @@ namespace PX86.GBAEmulator.CPU
                     runState->Count += bus.AccessCycles(runState->Address, (*CPSR & T) != 0 ? 16 : 32, false);
                     runState->Count += bus.AccessCycles(runState->Address, (*CPSR & T) != 0 ? 16 : 32, true);
                 }
-                else if (noBios.EnterIRQ() < 0)
+                else
                 {
-                    activeRunStopAddress = previousStopAddress;
-                    return HardwareUnavailable;
+                    int irq = noBios.EnterIRQ();
+                    if (irq < 0)
+                    {
+                        activeRunStopAddress = previousStopAddress;
+                        return irq;
+                    }
                 }
 
                 uint exceptionAddress = runState->Address;
@@ -245,11 +242,7 @@ namespace PX86.GBAEmulator.CPU
             // Ordinary branches into BIOS are dispatched by the instructions that write PC.
             if (!UseBIOS && initialAddress < 0x4000)
             {
-                if (noBios.IRQActive && (initialAddress == 0x1C || initialAddress == 0x18))
-                {
-                    noBios.FinishIRQ();
-                }
-                else if (initialAddress != stopAddress)
+                if (initialAddress != stopAddress)
                 {
                     if (!noBios.TryExecuteRedirect(initialAddress, out int redirectResult))
                     {
@@ -283,7 +276,7 @@ namespace PX86.GBAEmulator.CPU
                     return runState->Count - start;
                 }
 
-                if (!UseBIOS && noBios.WaitMask != 0 && !noBios.IRQActive && !noBios.WaitCompleted())
+                if (!UseBIOS && runState->Address == noBios.WaitAddress && !noBios.WaitCompleted())
                 {
                     if (bus.cpuio.IRQ && (*CPSR & I) == 0)
                     {
@@ -324,10 +317,14 @@ namespace PX86.GBAEmulator.CPU
                         runState->Count += bus.AccessCycles(runState->Address, (*CPSR & T) != 0 ? 16 : 32, false);
                         runState->Count += bus.AccessCycles(runState->Address, (*CPSR & T) != 0 ? 16 : 32, true);
                     }
-                    else if (noBios.EnterIRQ() < 0)
+                    else
                     {
-                        activeRunStopAddress = previousStopAddress;
-                        return HardwareUnavailable;
+                        int irq = noBios.EnterIRQ();
+                        if (irq < 0)
+                        {
+                            activeRunStopAddress = previousStopAddress;
+                            return irq;
+                        }
                     }
 
                     uint exceptionAddress = runState->Address;

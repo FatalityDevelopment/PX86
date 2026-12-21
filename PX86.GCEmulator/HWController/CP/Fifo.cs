@@ -56,7 +56,7 @@ namespace PX86.GCEmulator.HWController
             fixed (byte* gather = RAM.GX_WRITE_GATHER)
             {
                 BinaryPrimitives.ReverseEndianness(new ReadOnlySpan<uint>(gather, 8),
-                    RAM.MAIN_RAM.AsSpan(word, 8));
+                    new Span<uint>(RAM.MAIN_RAM + word, 8));
             }
             RAM.MarkGXMainRamWrite(address, 32);
             if (HWController.Gekko.runState->ReservationValid &&
@@ -164,7 +164,7 @@ namespace PX86.GCEmulator.HWController
                     int word = (int)(ListAddress >> 2);
                     int length = (int)Math.Min(ListRemaining, 1024u);
                     RAM.ResolveGpuWrites(ListAddress, (uint)length);
-                    BinaryPrimitives.ReverseEndianness(RAM.MAIN_RAM.AsSpan(word, length / 4),
+                    BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + word, length / 4),
                         new Span<uint>(list, length / 4));
                     int position = 0;
                     while (position < length)
@@ -187,7 +187,7 @@ namespace PX86.GCEmulator.HWController
                         if (refresh < length)
                         {
                             RAM.ResolveGpuWrites(ListAddress + (uint)refresh, (uint)(length - refresh));
-                            BinaryPrimitives.ReverseEndianness(RAM.MAIN_RAM.AsSpan(word + refresh / 4, (length - refresh) / 4),
+                            BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + word + refresh / 4, (length - refresh) / 4),
                                 new Span<uint>(list + refresh, (length - refresh) / 4));
                         }
                     }
@@ -226,7 +226,7 @@ namespace PX86.GCEmulator.HWController
                         bytes = Math.Min(bytes, breakpoint - address);
                     int length = (int)bytes;
                     RAM.ResolveGpuWrites(address, bytes);
-                    BinaryPrimitives.ReverseEndianness(RAM.MAIN_RAM.AsSpan((int)(address >> 2), length / 4),
+                    BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + (int)(address >> 2), length / 4),
                         new Span<uint>(list, length / 4));
                     int batchResult = Decode(list, length, out int batchConsumed);
                     // Decode stops at a list call or EFB copy. Only the current

@@ -45,7 +45,7 @@ namespace PX86
             icache->RegList = word & 0xFFFFu;
             icache->AddressOffset = word & 0xFFFFFFu;
             icache->Flags2 = word & 0x0FFFFFFFu;
-            icache->Reserved = 0;
+            icache->iIndex = 0;
             return 4;
         }
 

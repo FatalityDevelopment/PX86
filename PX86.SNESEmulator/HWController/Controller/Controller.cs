@@ -29,6 +29,12 @@ namespace PX86.SNESEmulator.HWController
             keyboard = new Keyboard(this);
         }
 
+        // Host pads in the two controller ports (Controllers input mode); the keyboard drives port 1 otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.SuperNintendo.Console, PX86.Menus.ConsoleSettings.SuperNintendo.Pad);
+        // Pad bits for each layout control, in SuperNintendo.Pad order.
+        private static readonly uint[] PadBits = [A, B, X, Y, L, R, Select, Start, Up, Down, Left, Right];
+        private ushort Live(int port) => Pads.Active ? (ushort)Pads.Buttons(port, PadBits) : Buttons[port];
+
         public void Reset()
         {
             Array.Clear(Buttons);
@@ -106,8 +112,9 @@ namespace PX86.SNESEmulator.HWController
 
         private void Latch()
         {
-            latched[0] = Buttons[0];
-            latched[1] = Buttons[1];
+            Pads.Poll();
+            latched[0] = Live(0);
+            latched[1] = Live(1);
             position[0] = 0;
             position[1] = 0;
         }
@@ -115,7 +122,7 @@ namespace PX86.SNESEmulator.HWController
         private byte ReadPort(int port)
         {
             if (strobe)
-                return (byte)(Buttons[port] & 1);
+                return (byte)(Live(port) & 1);
 
             int bit = position[port];
             if (bit < 16)

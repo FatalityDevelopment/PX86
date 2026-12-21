@@ -12,9 +12,10 @@
             layout(location=7) in vec4 backPrimary;
             layout(location=8) in vec4 backSecondary;
             layout(location=0) out vec4 color;
-            layout(set=1,binding=0) uniform sampler2D enhancedColor[4];
-            // Textures decoded for this batch (all levels, cube faces as layers).
-            layout(set=2,binding=0) uniform sampler2DArray decodedTexture[64];
+            layout(set=1,binding=0) uniform sampler2D enhancedColor[8];
+            // Textures decoded for this batch (all levels, cube faces as layers);
+            // the size is DecodedEntries (KelvinDecode.cs).
+            layout(set=2,binding=0) uniform sampler2DArray decodedTexture[160];
             // Combiner register file. Selectors come from the draw's state and are
             // the same for every pixel, so a uniform switch picks a plain register:
             // no indexed array (indexed VGPRs / scratch on the host GPU). Combiners
@@ -75,19 +76,48 @@
                 if(type==0x33u||type==0x36u) return vec4(float(word&65535u),float(word>>16u),0.0,1.0);
                 return argb(word);
             }
-            // A border-addressed decoded texture (base level): the software
+            // Projective division and interpolants can yield NaN, infinity,
+            // or values outside the signed integer texel domain. Float-to-int
+            // conversion is undefined there. Reduce only out-of-domain values;
+            // ordinary coordinates retain their original precision and phase.
+            float boundedTexelCoordinate(float p,int size,uint mode) {
+                const float limit=1073741824.0;
+                if(abs(p)<limit) return p;
+                if(isnan(p)) return 0.0;
+                if(mode==1u||mode==2u) {
+                    if(isinf(p)) return 0.0;
+                    uint period=uint(mode==1u?size:2*size);
+                    // At this magnitude every finite float is an integer.
+                    // Reduce its exact significand and exponent; float mod
+                    // loses the remainder for very large non-power-of-two sizes.
+                    uint bits=floatBitsToUint(abs(p));
+                    uint shift=((bits>>23u)&255u)-150u;
+                    uint r=((bits&0x7fffffu)|0x800000u)%period;
+                    // The largest finite float requires at most 13 iterations.
+                    // period <= 131070, so the intermediate fits in uint.
+                    [[dont_unroll]] for(uint i=0u;i<13u&&shift!=0u;i++) {
+                        uint n=min(shift,8u);
+                        r=(r<<n)%period;
+                        shift-=n;
+                    }
+                    if(p<0.0&&r!=0u) r=period-r;
+                    return float(r);
+                }
+                return p<0.0?-limit:limit;
+            }
+            // One level of a border-addressed decoded texture: the software
             // sampler's taps, wrap and border rules, on decoded texels.
-            vec4 decodedTap(uint index,uint stage,ivec2 c,ivec2 size,uint mode,uint face) {
+            vec4 decodedTap(uint index,uint stage,ivec2 c,ivec2 size,uint mode,uint level) {
                 int x=coord(c.x,size.x,mode&7u), y=coord(c.y,size.y,(mode>>8u)&7u);
                 if(x<0||y<0) return borderTexel(d(284u+stage*16u+4u),reg(0x180Cu+stage*4u));
-                return texelFetch(decodedTexture[index],ivec3(x,y,int(face)),0);
+                return texelFetch(decodedTexture[index],ivec3(x,y,0),int(level));
             }
-            vec4 decodedBorder(uint index,uint stage,vec2 p,uint face,bool linear,uint mode) {
-                ivec2 size=ivec2(d(284u+stage*16u+1u),d(284u+stage*16u+2u));
-                if(!linear) return decodedTap(index,stage,ivec2(floor(p)),size,mode,face);
+            vec4 decodedBorder(uint index,uint stage,vec2 p,ivec2 size,uint level,bool linear,uint mode) {
+                p=vec2(boundedTexelCoordinate(p.x,size.x,mode&7u),boundedTexelCoordinate(p.y,size.y,(mode>>8u)&7u));
+                if(!linear) return decodedTap(index,stage,ivec2(floor(p)),size,mode,level);
                 p-=0.5; ivec2 b=ivec2(floor(p)); vec2 f=fract(p);
-                return mix(mix(decodedTap(index,stage,b,size,mode,face),decodedTap(index,stage,b+ivec2(1,0),size,mode,face),f.x),
-                    mix(decodedTap(index,stage,b+ivec2(0,1),size,mode,face),decodedTap(index,stage,b+ivec2(1),size,mode,face),f.x),f.y);
+                return mix(mix(decodedTap(index,stage,b,size,mode,level),decodedTap(index,stage,b+ivec2(1,0),size,mode,level),f.x),
+                    mix(decodedTap(index,stage,b+ivec2(0,1),size,mode,level),decodedTap(index,stage,b+ivec2(1),size,mode,level),f.x),f.y);
             }
             // Face order is +X,-X,+Y,-Y,+Z,-Z. Project by the major axis.
             vec3 cubeCoordinate(vec3 v) {
@@ -123,40 +153,11 @@
                 }
                 return texelPrepared(t,p+t.origin);
             }
-            // Projective division and interpolants can yield NaN, infinity,
-            // or values outside the signed integer texel domain. Float-to-int
-            // conversion is undefined there. Reduce only out-of-domain values;
-            // ordinary coordinates retain their original precision and phase.
-            float boundedTexelCoordinate(float p,int size,uint mode) {
-                const float limit=1073741824.0;
-                if(abs(p)<limit) return p;
-                if(isnan(p)) return 0.0;
-                if(mode==1u||mode==2u) {
-                    if(isinf(p)) return 0.0;
-                    uint period=uint(mode==1u?size:2*size);
-                    // At this magnitude every finite float is an integer.
-                    // Reduce its exact significand and exponent; float mod
-                    // loses the remainder for very large non-power-of-two sizes.
-                    uint bits=floatBitsToUint(abs(p));
-                    uint shift=((bits>>23u)&255u)-150u;
-                    uint r=((bits&0x7fffffu)|0x800000u)%period;
-                    // The largest finite float requires at most 13 iterations.
-                    // period <= 131070, so the intermediate fits in uint.
-                    for(uint i=0u;i<13u&&shift!=0u;i++) {
-                        uint n=min(shift,8u);
-                        r=(r<<n)%period;
-                        shift-=n;
-                    }
-                    if(p<0.0&&r!=0u) r=period-r;
-                    return float(r);
-                }
-                return p<0.0?-limit:limit;
-            }
             vec4 texturePlane(TextureLevelState t,vec2 p,int z,bool linear) {
                 if(linear) p-=0.5;
                 ivec2 base=ivec2(floor(p)); vec2 f=fract(p);
                 vec4 taps[4];
-                for(uint tap=0u;tap<(linear?4u:1u);++tap) {
+                [[dont_unroll]] for(uint tap=0u;tap<(linear?4u:1u);++tap) {
                     ivec2 offset=ivec2(int(tap&1u),int(tap>>1u));
                     taps[tap]=samplePoint(t,ivec3(base+offset,z));
                 }
@@ -173,39 +174,69 @@
                 float z=volume?(linear?p.z-0.5:p.z):0.0;
                 int base=int(floor(z));
                 vec4 planes[2];
-                for(uint plane=0u;plane<(volume&&linear?2u:1u);++plane)
+                [[dont_unroll]] for(uint plane=0u;plane<(volume&&linear?2u:1u);++plane)
                     planes[plane]=texturePlane(t,p.xy,base+int(plane),linear);
                 if(!volume||!linear) return planes[0];
                 return mix(planes[0],planes[1],fract(z));
             }
-            vec4 enhancedFetch(uint slot,ivec2 p) {
-                // Constant descriptor indices; no descriptor indexing feature needed.
-                if(slot==1u) return texelFetch(enhancedColor[0],p,0);
-                if(slot==2u) return texelFetch(enhancedColor[1],p,0);
-                if(slot==3u) return texelFetch(enhancedColor[2],p,0);
-                return texelFetch(enhancedColor[3],p,0);
-            }
-            vec4 enhancedPoint(uint stage,ivec2 p,ivec2 size,ivec2 origin,uint slot) {
-                uint mode=reg(0x19BCu+stage*4u);
-                p=ivec2(coord(p.x,size.x,mode&7u),coord(p.y,size.y,(mode>>8u)&7u));
-                vec4 c=enhancedFetch(slot&15u,p+origin);
-                if((slot>>4u)==1u) c.a=0.0;
-                else if((slot>>4u)==2u) c.a=1.0;
-                else if((slot>>4u)==3u) { c.rgb=round(clamp(c.rgb,0.0,1.0)*vec3(31,63,31))/vec3(31,63,31); c.a=1.0; }
+            // An attachment texel; p is already wrapped and offset to the target.
+            vec4 enhancedPoint(ivec2 p,uint slot) {
+                vec4 c=texelFetch(enhancedColor[(slot&15u)-1u],p,0);
+                uint alpha=slot>>4u;
+                if(alpha==3u) c.rgb=round(clamp(c.rgb,0.0,1.0)*vec3(31,63,31))/vec3(31,63,31);
+                if(alpha!=0u) c.a=alpha==1u?0.0:1.0;
                 return c;
+            }
+            // The guest texels of an attachment-served texture (RGB565 or 32-bit
+            // color, one level, no border color), at native size.
+            vec4 guestColorPoint(uint stage,ivec2 p,ivec2 size,uint mode) {
+                uint e=284u+stage*16u,type=d(e+4u),pitch=d(e+3u),bytes=d(e+7u);
+                p=ivec2(coord(p.x,size.x,mode&7u),coord(p.y,size.y,(mode>>8u)&7u));
+                uint at=pitch!=0u?uint(p.y)*pitch+uint(p.x)*bytes:
+                    morton(uint(p.x),uint(p.y),uint(findMSB(size.x)),uint(findMSB(size.y)))*bytes;
+                uint word=textureRead(d(e)+at,bytes);
+                if(bytes==2u) return vec4(rgb565(word),1.0);
+                vec4 c=argb(word);
+                if(type==0x07u||type==0x1Eu) c.a=1.0;
+                return c;
+            }
+            vec4 guestColor(uint stage,vec2 p,bool linear,uint mode) {
+                ivec2 size=ivec2(d(284u+stage*16u+1u),d(284u+stage*16u+2u));
+                p=vec2(boundedTexelCoordinate(p.x,size.x,mode&7u),boundedTexelCoordinate(p.y,size.y,(mode>>8u)&7u));
+                if(linear) p-=0.5;
+                ivec2 base=ivec2(floor(p)); vec2 f=linear?fract(p):vec2(0.0);
+                vec4 result=vec4(0.0);
+                [[dont_unroll]] for(uint tap=0u;tap<(linear?4u:1u);++tap) {
+                    ivec2 offset=ivec2(int(tap&1u),int(tap>>1u));
+                    vec2 w=mix(1.0-f,f,vec2(offset));
+                    result+=w.x*w.y*guestColorPoint(stage,base+offset,size,mode);
+                }
+                return result;
             }
             vec4 enhancedTexture(uint stage,vec2 p,bool linear) {
                 uint e=284u+stage*16u,slot=pc.enhancedIndex[stage]&255u;
                 uint extentBits=pc.enhancedExtent[stage],start=pc.enhancedOrigin[stage];
                 ivec2 size=ivec2(extentBits&65535u,extentBits>>16u),origin=ivec2(start&65535u,start>>16u);
+                vec2 guestPosition=p;
                 p*=vec2(size)/vec2(d(e+1u),d(e+2u));
                 uint mode=reg(0x19BCu+stage*4u);
                 p=vec2(boundedTexelCoordinate(p.x,size.x,mode&7u),
                     boundedTexelCoordinate(p.y,size.y,(mode>>8u)&7u));
-                if(!linear) return enhancedPoint(stage,ivec2(floor(p)),size,origin,slot);
-                p-=0.5; ivec2 base=ivec2(floor(p)); vec2 f=fract(p);
-                return mix(mix(enhancedPoint(stage,base,size,origin,slot),enhancedPoint(stage,base+ivec2(1,0),size,origin,slot),f.x),
-                    mix(enhancedPoint(stage,base+ivec2(0,1),size,origin,slot),enhancedPoint(stage,base+ivec2(1),size,origin,slot),f.x),f.y);
+                if(linear) p-=0.5;
+                ivec2 a=ivec2(floor(p)),b=a+(linear?1:0); vec2 f=fract(p);
+                // Wrap each column and row once; the taps combine them.
+                a=ivec2(coord(a.x,size.x,mode&7u),coord(a.y,size.y,(mode>>8u)&7u));
+                b=ivec2(coord(b.x,size.x,mode&7u),coord(b.y,size.y,(mode>>8u)&7u));
+                if((pc.enhancedIndex[stage]&0x10000u)!=0u) {
+                    // The attachment covers texels [0,origin) of the texture. A
+                    // sample whose taps all lie there uses it; any other one is
+                    // filtered from guest memory, where every texel is current.
+                    if(any(greaterThanEqual(max(a,b),origin))) return guestColor(stage,guestPosition,linear,mode);
+                } else { a+=origin; b+=origin; }
+                vec4 c=enhancedPoint(a,slot);
+                if(!linear) return c;
+                return mix(mix(c,enhancedPoint(ivec2(b.x,a.y),slot),f.x),
+                    mix(enhancedPoint(ivec2(a.x,b.y),slot),enhancedPoint(b,slot),f.x),f.y);
             }
             vec4 textureSample(uint stage,vec3 uv,bool cubeMode) {
                 uint e=284u+stage*16u,filterWord=reg(0x19F4u+stage*4u),control=reg(0x19CCu+stage*4u);
@@ -245,8 +276,15 @@
                 uint decoded=(pc.enhancedIndex[stage]>>8u)&255u;
                 if(decoded!=0u) {
                     uint addressMode=reg(0x19BCu+stage*4u);
-                    if(!mipmapped&&d(e+11u)==0u&&((addressMode&7u)==4u||((addressMode>>8u)&7u)==4u))
-                        return decodedBorder(decoded-1u,stage,p.xy,face,linear,addressMode);
+                    if(d(e+11u)==0u&&((addressMode&7u)==4u||((addressMode>>8u)&7u)==4u)) {
+                        ivec2 full=ivec2(d(e+1u),d(e+2u));
+                        vec4 borders[2];
+                        [[dont_unroll]] for(uint i=0u;i<count;++i) {
+                            ivec2 size=max(ivec2(1),full>>int(level+i));
+                            borders[i]=decodedBorder(decoded-1u,stage,mipmapped?uv.xy*vec2(size):p.xy,size,level+i,linear,addressMode);
+                        }
+                        return count==1u?borders[0]:mix(borders[0],borders[1],fract(lod));
+                    }
                     vec2 st=rect?uv.xy/vec2(d(e+1u),d(e+2u)):uv.xy;
                     return textureLod(decodedTexture[decoded-1u],vec3(st,float(face)),lod);
                 }
@@ -254,7 +292,7 @@
                 return vec4(0); // never selected for a draw with a software-sampled stage
 #else
                 vec4 samples[2];
-                for(uint i=0u;i<count;++i) {
+                [[dont_unroll]] for(uint i=0u;i<count;++i) {
                     uint at=level+i;
                     vec3 scale=vec3(max(1u,d(e+1u)>>at),max(1u,d(e+2u)>>at),max(1u,d(e+10u)>>at));
                     samples[i]=textureLevel(stage,at,face,mipmapped?uv*scale:p,linear);
@@ -315,11 +353,26 @@
                 if(op==6u) v*=0.5;
                 return clamp(v,-1,1);
             }
+            // An input that reads a zero register (0, 6, 7) unmapped or signed-identity.
+            bool zeroInput(uint field) {
+                uint r=field&15u,mapping=field>>5u;
+                return (r==0u||r==6u||r==7u)&&(mapping==0u||mapping==6u);
+            }
+            // A product is formed only if a destination or the sum uses it, and
+            // is zero without selecting inputs if one factor is a zero input
+            // (every combiner input is finite, so the product is +-0).
             void combine(uint inputWord,uint outputWord,bool alpha,bool mux, out vec4 ab,out vec4 cd,out vec4 sum) {
-                vec4 a=inputValue(inputWord>>24u,alpha),b=inputValue((inputWord>>16u)&255u,alpha),
-                    c=inputValue((inputWord>>8u)&255u,alpha),d0=inputValue(inputWord&255u,alpha);
-                ab=!alpha&&(outputWord&8192u)!=0u?vec4(dot(a.rgb,b.rgb)):a*b;
-                cd=!alpha&&(outputWord&4096u)!=0u?vec4(dot(c.rgb,d0.rgb)):c*d0;
+                uint abDest=(outputWord>>4u)&15u,cdDest=outputWord&15u,sumDest=(outputWord>>8u)&15u;
+                uint fa=inputWord>>24u,fb=(inputWord>>16u)&255u,fc=(inputWord>>8u)&255u,fd=inputWord&255u;
+                ab=vec4(0); cd=vec4(0);
+                if((abDest!=0u||sumDest!=0u)&&!zeroInput(fa)&&!zeroInput(fb)) {
+                    vec4 a=inputValue(fa,alpha),b=inputValue(fb,alpha);
+                    ab=!alpha&&(outputWord&8192u)!=0u?vec4(dot(a.rgb,b.rgb)):a*b;
+                }
+                if((cdDest!=0u||sumDest!=0u)&&!zeroInput(fc)&&!zeroInput(fd)) {
+                    vec4 c=inputValue(fc,alpha),d0=inputValue(fd,alpha);
+                    cd=!alpha&&(outputWord&4096u)!=0u?vec4(dot(c.rgb,d0.rgb)):c*d0;
+                }
                 sum=(outputWord&16384u)!=0u?(mux?cd:ab):ab+cd;
                 ab=scaleOutput(ab,outputWord); cd=scaleOutput(cd,outputWord); sum=scaleOutput(sum,outputWord);
             }
@@ -377,7 +430,10 @@
                 }
 #endif
                 float dots[4]=float[4](0.0,0.0,0.0,0.0);
-                for(uint stage=0u;stage<4u;stage++) {
+                // Rolled: unrolling copies the whole sampler four times and the
+                // combiner eight times, which costs the host driver seconds per
+                // pipeline and gives no measurable speed.
+                [[dont_unroll]] for(uint stage=0u;stage<4u;stage++) {
                     uint mode=(stages>>(stage*5u))&31u;
                     vec4 uv=texCoord[stage];
                     W(8u+stage,vec4(R(8u+stage).rgb,1.0));
@@ -446,7 +502,7 @@
                 }
                 uint control=reg(0x1940u),count=min(control&255u,8u);
                 r12.a=(stages&31u)==0u?1.0:r8.a;
-                for(uint i=0u;i<count;i++) {
+                [[dont_unroll]] for(uint i=0u;i<count;i++) {
                     r1=argb(reg(0x1880u+((control&0xF000u)!=0u?i:0u)*4u));
                     r2=argb(reg(0x18A0u+((control&0xFFFF0000u)!=0u?i:0u)*4u));
                     bool mux=(control&0xF00u)!=0u?r12.a>=0.5:(uint(round(clamp(r12.a,0,1)*255.0))&1u)!=0u;
@@ -461,10 +517,17 @@
                 if((cw0|cw1)==0u) color=clamp(r12,0,1);
                 else {
                     r1=argb(reg(0x19ACu)); r2=argb(reg(0x19B0u));
-                    vec4 e=inputValue(cw1>>24u,false),f=inputValue((cw1>>16u)&255u,false);
-                    r15=e*f;
-                    r14=((cw1&64u)!=0u?1.0-r5:r5)+((cw1&32u)!=0u?1.0-r12:r12);
-                    if((cw1&128u)!=0u) r14=clamp(r14,0,1);
+                    // E*F (15) and V1+R0 (14) exist only for the final inputs
+                    // A-D and G; E and F themselves see them still zero.
+                    uint used=(1u<<((cw0>>24u)&15u))|(1u<<((cw0>>16u)&15u))|(1u<<((cw0>>8u)&15u))|(1u<<(cw0&15u))|(1u<<((cw1>>8u)&15u));
+                    if((used&0x8000u)!=0u) {
+                        vec4 e=inputValue(cw1>>24u,false),f=inputValue((cw1>>16u)&255u,false);
+                        r15=e*f;
+                    }
+                    if((used&0x4000u)!=0u) {
+                        r14=((cw1&64u)!=0u?1.0-r5:r5)+((cw1&32u)!=0u?1.0-r12:r12);
+                        if((cw1&128u)!=0u) r14=clamp(r14,0,1);
+                    }
                     vec4 a=inputValue(cw0>>24u,false),b=inputValue((cw0>>16u)&255u,false),
                         c=inputValue((cw0>>8u)&255u,false),d0=inputValue(cw0&255u,false);
                     color=clamp(vec4((a*b+(1.0-a)*c+d0).rgb,inputValue((cw1>>8u)&255u,true).a),0,1);

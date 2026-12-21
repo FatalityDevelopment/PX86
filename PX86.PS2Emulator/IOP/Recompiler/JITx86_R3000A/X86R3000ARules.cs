@@ -7,7 +7,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 {
     public static unsafe partial class JITx86_R3000A
     {
-        // cacheValid is the freshness authority. canJIT is native eligibility only.
+        // cacheValid is the freshness authority. cantJIT is native eligibility only.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static bool CanJitDecoded(X86InstructionSet instructionSet, ref ICacheEntry op, int cacheIndex, int cacheLength)
         {
@@ -178,22 +178,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void MarkBounce(ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkBounce(IopDecodedOps cache, int index)
         {
-            MarkNotCompiled(cache, xcache, index);
+            MarkNotCompiled(cache, index);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void MarkBounceWithDelaySlot(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkBounceWithDelaySlot(IOP iop, IopDecodedOps cache, int index)
         {
-            MarkBounce(cache, xcache, index);
-            if ((uint)(index + 1) >= (uint)cache.Length)
+            MarkBounce(cache, index);
+            if ((uint)(index + 1) >= (uint)cache.Count)
                 return;
 
-            if ((uint)index < (uint)cache.Length && IsControlFlowWithDelaySlot(ref cache[index]))
+            if ((uint)index < (uint)cache.Count && IsControlFlowWithDelaySlot(ref cache[index]))
             {
-                EnsureDecoded(iop, cache, xcache, index + 1);
-                MarkBounce(cache, xcache, index + 1);
+                EnsureDecoded(iop, cache, index + 1);
+                MarkBounce(cache, index + 1);
             }
         }
     }

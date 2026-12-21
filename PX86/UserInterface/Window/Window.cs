@@ -12,6 +12,8 @@ namespace PX86
         // A native modal loop must never dispatch input to the emulator or any
         // of the independently owned PX86 overlay windows.
         internal static int ModalDialogDepth;
+        // The exit confirmation while it is open, so a controller can answer it.
+        internal static IntPtr ExitDialog;
         internal static bool ModalInputBlocked => Volatile.Read(ref ModalDialogDepth) != 0;
 
         private volatile bool enabled;
@@ -29,6 +31,11 @@ namespace PX86
         private readonly ManualResetEventSlim closed = new(false);
         private readonly ManualResetEventSlim created = new(false);
         public void WaitForClose() => closed.Wait();
+
+        internal void RequestClose()
+        {
+            if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        }
 
         // The emulator releases its GPU surface before the native window is destroyed.
         // The close request must never block the Win32 message thread.
@@ -52,7 +59,8 @@ namespace PX86
         public Action OnFocusLost;
         public Action<IntPtr, uint, IntPtr, IntPtr> OnMouseMessage;
         public volatile Func<int, int, bool> OnGameCursor;
-        internal bool GameCursorCrosshair;
+        public volatile Func<int, int, bool> OnGameArea;
+        internal bool GameCursorStylus;
         public Action OnBeforeProcessExit;
         public Action OnCloseRequested;
 
@@ -63,8 +71,19 @@ namespace PX86
         private readonly int width;
         private readonly int height;
         private readonly bool hidden;
+        private readonly bool startBorderless;
+        private bool borderless;
+        private RECT windowedBounds;
+        private bool windowedMaximized;
+        private int[] fullScreenKeys = [VK_F11];
+        private int[] sidePanelKeys = [VK_F12];
+        private int[] screenshotKeys = [VK_F9];
+        private int[] recordKeys = [VK_F10], streamKeys = [VK_F8];
+        private int consumedToggleKey;
         private WndProcDelegate wndProcThunk;
         private IntPtr gameReticleCursor;
+        private IntPtr stylusCursor;
+        private bool idleCursor;
         private IntPtr arrowCursor;
         private IntPtr crosshairCursor;
         private IntPtr windowIconLarge;
@@ -80,17 +99,19 @@ namespace PX86
         private WindowCaption captionRates;
         private WindowCaption captionPlaying;
 
-        public Window(bool enabled, int width = 1024, int height = 768, bool hidden = false)
+        public Window(bool enabled, int width = 1024, int height = 768, bool hidden = false, bool borderless = false)
         {
             Enabled = enabled;
             this.width = width;
             this.height = height;
             this.hidden = hidden;
+            startBorderless = borderless && !hidden;
             if (!enabled)
                 return;
 
+            if (!hidden) LoadFullScreenShortcut();
             Settings.MetricsSettingsUpdated += OnMetricsSettingsUpdated;
-            PX86.PINE.PINE.DebuggerChanged += OnDebuggerChanged;
+            PX86.Grpc.GrpcServer.DebuggerChanged += OnDebuggerChanged;
             running = true;
             thread = new Thread(WindowThread);
             thread.IsBackground = true;
@@ -103,15 +124,143 @@ namespace PX86
 
         private const uint WM_FINISH_SHUTDOWN = 0x8008;
         private const uint WM_RESIZE_CLIENT = 0x8009;
-        private int requestedClientWidth;
-        private int requestedClientHeight;
+        private const uint WM_ENTER_BORDERLESS = 0x800B;
 
-        public void SetClientSize(int clientWidth, int clientHeight)
+        public void SetClientSize(int clientWidth, int clientHeight) => SetDisplayMode(clientWidth, clientHeight, false);
+
+        internal void SetDisplayMode(int clientWidth, int clientHeight, bool fullScreen)
         {
             if (clientWidth < 320 || clientHeight < 200 || hwnd == IntPtr.Zero) return;
-            Volatile.Write(ref requestedClientWidth, clientWidth);
-            Volatile.Write(ref requestedClientHeight, clientHeight);
-            PostMessage(hwnd, WM_RESIZE_CLIENT, IntPtr.Zero, IntPtr.Zero);
+            if (!hidden) LoadFullScreenShortcut();
+            PostMessage(hwnd, fullScreen && !hidden ? WM_ENTER_BORDERLESS : WM_RESIZE_CLIENT,
+                (IntPtr)clientWidth, (IntPtr)clientHeight);
+        }
+
+        private void LoadFullScreenShortcut()
+        {
+            fullScreenKeys = LoadShortcut("ui_fullscreen_key", VK_F11);
+            sidePanelKeys = LoadShortcut("sidepanel_toggle_key", VK_F12);
+            screenshotKeys = LoadShortcut("gameplay_screenshot_key", VK_F9);
+            recordKeys = LoadShortcut("gameplay_record_key", VK_F10);
+            streamKeys = LoadShortcut("gameplay_stream_key", VK_F8);
+        }
+
+        private static int[] LoadShortcut(string setting, int fallback)
+        {
+            string? binding = Settings.GetString(setting);
+            int[] keys = binding?.Split('+').Select(Input.HostKeyboard.Parse).ToArray() ?? [];
+            return keys.Length == 0 || keys.Contains(0) ? [fallback] : keys;
+        }
+
+        private static readonly int[] ShortcutModifiers = [VK_SHIFT, VK_CONTROL, VK_MENU];
+
+        // The final key triggers a shortcut after its chord prefixes. A modifier
+        // that is not part of the chord must be up, so Ctrl+F9 is not F9.
+        private static bool ShortcutPressed(int key, int[] keys)
+        {
+            if (key != keys[^1]) return false;
+            for (int i = 0; i < keys.Length - 1; i++)
+                if ((GetKeyState(keys[i]) & 0x8000) == 0) return false;
+            foreach (int modifier in ShortcutModifiers)
+                if (Array.IndexOf(keys, modifier) < 0 && !ModifierInChord(modifier, keys) && (GetKeyState(modifier) & 0x8000) != 0)
+                    return false;
+            return true;
+        }
+
+        // Left/right modifier keys stand for the generic one.
+        private static bool ModifierInChord(int modifier, int[] keys) => modifier switch
+        {
+            VK_SHIFT => Array.IndexOf(keys, 0xA0) >= 0 || Array.IndexOf(keys, 0xA1) >= 0,
+            VK_CONTROL => Array.IndexOf(keys, 0xA2) >= 0 || Array.IndexOf(keys, 0xA3) >= 0,
+            _ => Array.IndexOf(keys, 0xA4) >= 0 || Array.IndexOf(keys, 0xA5) >= 0,
+        };
+
+        private bool HandleHostShortcut(int key, IntPtr keyData)
+        {
+            if (hidden) return false;
+            // Auto-repeat of a consumed shortcut key stays consumed.
+            if ((keyData.ToInt64() & (1L << 30)) != 0) return key == consumedToggleKey;
+            if (ShortcutPressed(key, fullScreenKeys)) return ToggleFullScreen(key);
+            if (ShortcutPressed(key, sidePanelKeys) && sidePanel?.ToggleFromShortcut() == true)
+            {
+                consumedToggleKey = key;
+                return true;
+            }
+            if (sidePanel != null && GameConsole.ActiveConsole?.SidePanel == sidePanel &&
+                (ShortcutPressed(key, recordKeys) || ShortcutPressed(key, streamKeys)))
+            {
+                consumedToggleKey = key;
+                sidePanel.ToggleCapture(!ShortcutPressed(key, recordKeys));
+                return true;
+            }
+            if (ShortcutPressed(key, screenshotKeys) && sidePanel != null && GameConsole.ActiveConsole?.SidePanel == sidePanel)
+            {
+                consumedToggleKey = key;
+                sidePanel.CaptureScreenshot();
+                return true;
+            }
+            return false;
+        }
+
+        private bool ToggleFullScreen(int key)
+        {
+            consumedToggleKey = key;
+            bool wasBorderless = borderless;
+            if (borderless)
+            {
+                ApplyWindowBounds(windowedBounds);
+                if (!borderless && windowedMaximized) ShowWindow(hwnd, 3); // SW_MAXIMIZE
+            }
+            else FitBorderlessWindow();
+            if (borderless != wasBorderless) userInterface?.DisplayModeToggled(borderless);
+            return true;
+        }
+
+        // Keep the renderer's HWND and the desktop display mode intact. Use the
+        // whole monitor, including its taskbar area, in virtual-screen coordinates.
+        private void FitBorderlessWindow()
+        {
+            MONITORINFO monitor = new() { size = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref monitor)) return;
+            if (!borderless)
+            {
+                windowedMaximized = IsZoomed(hwnd);
+                if (windowedMaximized) ShowWindow(hwnd, 9); // SW_RESTORE
+                if (!GetWindowRect(hwnd, out windowedBounds)) return;
+                uint style = GetWindowLong(hwnd, GWL_STYLE);
+                if (SetWindowLong(hwnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP) == 0) return;
+                borderless = true;
+                sidePanel?.SetBorderless(true);
+            }
+            RECT bounds = monitor.monitor;
+            SetWindowPos(hwnd, IntPtr.Zero, bounds.left, bounds.top, bounds.right - bounds.left,
+                bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+
+        private void ApplyWindowSize(int clientWidth, int clientHeight)
+        {
+            RECT size = new() { right = clientWidth, bottom = clientHeight };
+            if (AdjustWindowRectEx(ref size, WS_OVERLAPPEDWINDOW, false, 0)) ApplyWindowBounds(size);
+        }
+
+        private void ApplyWindowBounds(RECT size)
+        {
+            uint flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (borderless)
+            {
+                uint style = GetWindowLong(hwnd, GWL_STYLE);
+                if (SetWindowLong(hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW) == 0) return;
+                borderless = false;
+                flags |= SWP_FRAMECHANGED;
+            }
+            else
+            {
+                if (!hidden) ShowWindow(hwnd, 9); // SW_RESTORE
+                flags |= SWP_NOMOVE;
+            }
+            SetWindowPos(hwnd, IntPtr.Zero, windowedBounds.left, windowedBounds.top,
+                size.right - size.left, size.bottom - size.top, flags);
+            sidePanel?.SetBorderless(false);
         }
 
         private const uint WM_TOGGLE_DEBUGGER = 0x8010;
@@ -134,6 +283,7 @@ namespace PX86
         }
         private string pendingTitle;
         private string pendingRates;
+        private string displayedRates = string.Empty;
         private string pendingPlaying;
         private string pendingMetrics;
         private volatile bool metricsRequestedVisible;
@@ -236,6 +386,7 @@ namespace PX86
             OnFocusLost = null;
             OnMouseMessage = null;
             OnGameCursor = null;
+            OnGameArea = null;
             SetCaptionPlaying(string.Empty);
             SetCaptionRates(string.Empty);
             SetMetrics(string.Empty);
@@ -307,7 +458,7 @@ namespace PX86
                 if (sidePanel != null)
                 {
                     sidePanel.DebuggerToggle = () => PostMessage(hwnd, WM_TOGGLE_DEBUGGER, IntPtr.Zero, IntPtr.Zero);
-                    sidePanel.Attach(hwnd, NotifySidePanel);
+                    sidePanel.Attach(hwnd, NotifySidePanel, borderless);
                     sidePanel.SetButtonState("Debugger", 0);
                 }
             }
@@ -389,6 +540,19 @@ namespace PX86
             thread.Start();
         }
 
+        private static IntPtr CreateGameCursor(string name, byte hotX, byte hotY)
+        {
+            using Stream? png = typeof(Window).Assembly.GetManifestResourceStream($"PX86.Resources.Cursors.{name}.png");
+            if (png == null) return IntPtr.Zero;
+            // An RT_CURSOR resource starts with two little-endian hotspot
+            // coordinates, followed by the original PNG including its alpha.
+            byte[] resource = new byte[4 + png.Length];
+            resource[0] = hotX;
+            resource[2] = hotY;
+            png.ReadExactly(resource.AsSpan(4));
+            return CreateIconFromResourceEx(resource, (uint)resource.Length, false, 0x00030000, 0, 0, 0);
+        }
+
         private void WindowThread()
         {
             wndProcThunk = WndProc;
@@ -410,7 +574,7 @@ namespace PX86
             int outerHeight = rect.bottom - rect.top;
 
             hwnd = CreateWindowEx(0, wc.lpszClassName, "PX86 - Powered by Fatality",
-                WS_OVERLAPPEDWINDOW | (hidden ? 0u : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
+                WS_OVERLAPPEDWINDOW | (hidden || startBorderless ? 0u : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
                 outerWidth, outerHeight, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero)
             {
@@ -445,6 +609,13 @@ namespace PX86
 
             if (!hidden)
             {
+                gameReticleCursor = CreateGameCursor("TargetReticle", 16, 16);
+                stylusCursor = CreateGameCursor("Stylus", 3, 28);
+                if (startBorderless)
+                {
+                    FitBorderlessWindow();
+                    ShowWindow(hwnd, 5); // SW_SHOW
+                }
                 captionRates = new WindowCaption(hwnd);
                 captionPlaying = new WindowCaption(hwnd, centered: true, rightOverlay: captionRates);
                 bool captionActive = GetForegroundWindow() == hwnd;
@@ -461,8 +632,13 @@ namespace PX86
 
             while (running && GetMessage(out MSG msg, IntPtr.Zero, 0, 0))
             {
+                // The toolbar, its popups and the game share this message pump.
+                if (borderless && !ModalInputBlocked)
+                    sidePanel?.ObserveInput(msg.hwnd, msg.message, msg.lParam, OnGameCursor != null ? OnGameArea : null);
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
+                if (running && (borderless || idleCursor))
+                    SyncIdleCursor(msg.message);
 
                 // Keep the host-side splash advancing even if frequent Vulkan
                 // window messages defer low-priority WM_TIMER delivery.
@@ -480,7 +656,7 @@ namespace PX86
             metricsWindow?.Dispose();
             metricsWindow = null;
             Settings.MetricsSettingsUpdated -= OnMetricsSettingsUpdated;
-            PX86.PINE.PINE.DebuggerChanged -= OnDebuggerChanged;
+            PX86.Grpc.GrpcServer.DebuggerChanged -= OnDebuggerChanged;
             sidePanel?.Detach();
             sidePanel = null;
             userInterface?.Detach();
@@ -498,6 +674,18 @@ namespace PX86
                 windowIconLarge = IntPtr.Zero;
             }
         }
+
+        private void SyncIdleCursor(uint message)
+        {
+            bool idle = borderless && sidePanel?.IsBorderlessIdle == true;
+            // A stationary pointer gets no WM_SETCURSOR when the toolbar times
+            // out. A console can also enable or disable aiming without a move.
+            if (idle == idleCursor && !(idle && message == WM_TIMER && OnGameCursor != null)) return;
+            idleCursor = idle;
+            if (!ModalInputBlocked && GetCursorPos(out POINT point) && WindowFromPoint(point) == hwnd)
+                SendMessage(hwnd, WM_SETCURSOR, hwnd, (IntPtr)HTCLIENT);
+        }
+
         private unsafe IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
             if (ModalInputBlocked && (msg == WM_CLOSE ||
@@ -506,16 +694,14 @@ namespace PX86
 
             switch (msg)
             {
+                case WM_DISPLAYCHANGE:
+                    if (borderless) FitBorderlessWindow();
+                    break;
+                case WM_ENTER_BORDERLESS:
+                    FitBorderlessWindow();
+                    return IntPtr.Zero;
                 case WM_RESIZE_CLIENT:
-                    int clientWidth = Volatile.Read(ref requestedClientWidth);
-                    int clientHeight = Volatile.Read(ref requestedClientHeight);
-                    RECT sizeRect = new RECT { left = 0, top = 0, right = clientWidth, bottom = clientHeight };
-                    if (AdjustWindowRectEx(ref sizeRect, WS_OVERLAPPEDWINDOW, false, 0))
-                    {
-                        if (!hidden) ShowWindow(hWnd, 9); // SW_RESTORE: keep hidden launch surfaces hidden.
-                        SetWindowPos(hWnd, IntPtr.Zero, 0, 0, sizeRect.right - sizeRect.left, sizeRect.bottom - sizeRect.top,
-                            SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
-                    }
+                    ApplyWindowSize((int)wParam, (int)lParam);
                     return IntPtr.Zero;
 
                 case WM_HIDE_DEBUGGER:
@@ -531,6 +717,8 @@ namespace PX86
                     return IntPtr.Zero;
                 case WM_UPDATE_TOOLBAR:
                     RefreshSidePanel();
+                    captionRates?.SetText(GameConsole.Recorder.Indicator + displayedRates);
+                    captionPlaying?.Reposition();
                     return IntPtr.Zero;
                 case WM_UPDATE_USER_INTERFACE:
                     RefreshUserInterface();
@@ -543,7 +731,8 @@ namespace PX86
                     return IntPtr.Zero;
                 case WM_UPDATE_RATES:
                     Volatile.Write(ref ratesMessagePending, 0);
-                    captionRates?.SetText(Interlocked.Exchange(ref pendingRates, null));
+                    displayedRates = Interlocked.Exchange(ref pendingRates, null) ?? string.Empty;
+                    captionRates?.SetText(GameConsole.Recorder.Indicator + displayedRates);
                     captionPlaying?.Reposition();
                     return IntPtr.Zero;
                 case WM_UPDATE_PLAYING:
@@ -582,9 +771,15 @@ namespace PX86
                 // Console-specific key mapping belongs to the selected renderer.
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN:
-                    if (userInterface?.HandleHostKeyDown((int)(wParam.ToInt64() & 0xFFFF), (GetKeyState(VK_CONTROL) & 0x8000) != 0) == true)
+                    int key = (int)(wParam.ToInt64() & 0xFFFF);
+                    // Borderless windows have no caption close button.
+                    if (borderless && msg == WM_SYSKEYDOWN && key == VK_F4 && (lParam.ToInt64() & (1L << 29)) != 0)
+                        return DefWindowProc(hWnd, msg, wParam, lParam);
+                    bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    if (userInterface?.HandleHostKeyDown(key, controlDown,
+                        (lParam.ToInt64() & (1L << 30)) != 0, (lParam.ToInt64() & (1L << 29)) != 0) == true || HandleHostShortcut(key, lParam))
                         return IntPtr.Zero;
-                    OnKeyDown?.Invoke((int)(wParam.ToInt64() & 0xFFFF), lParam, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+                    OnKeyDown?.Invoke(key, lParam, controlDown);
                     return IntPtr.Zero;
 
                 case WM_CHAR:
@@ -594,11 +789,17 @@ namespace PX86
 
                 case WM_KEYUP:
                 case WM_SYSKEYUP:
+                    if ((int)wParam == consumedToggleKey)
+                    {
+                        consumedToggleKey = 0;
+                        return IntPtr.Zero;
+                    }
                     if (userInterface?.HandleHostKeyUp((int)(wParam.ToInt64() & 0xFFFF)) == true) return IntPtr.Zero;
                     OnKeyUp?.Invoke((int)(wParam.ToInt64() & 0xFFFF), lParam);
                     return IntPtr.Zero;
 
                 case 0x0008: // WM_KILLFOCUS
+                    consumedToggleKey = 0;
                     OnFocusLost?.Invoke();
                     return IntPtr.Zero;
 
@@ -610,29 +811,20 @@ namespace PX86
                         return (IntPtr)1;
                     return DefWindowProc(hWnd, msg, wParam, lParam);
 
-                case 0x0020: // WM_SETCURSOR
+                case WM_SETCURSOR:
                     if (userInterface?.HandleHostPointer(msg, wParam, lParam) == true)
                         return (IntPtr)1;
-                    if ((lParam.ToInt64() & 0xFFFF) == 1) // HTCLIENT
+                    if ((lParam.ToInt64() & 0xFFFF) == HTCLIENT)
                     {
                         var gameCursor = OnGameCursor;
                         if (gameCursor != null && GetCursorPos(out POINT aim) &&
                             ScreenToClient(hWnd, ref aim) && gameCursor(aim.x, aim.y))
                         {
-                            if (GameCursorCrosshair)
-                            {
-                                SetCursor(crosshairCursor);
-                                return (IntPtr)1;
-                            }
-                            if (gameReticleCursor == IntPtr.Zero)
-                            {
-                                string cursorPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Resources", "Cursors", "AimReticle.cur");
-                                gameReticleCursor = LoadImage(IntPtr.Zero, cursorPath, 2, 0, 0, 0x10);
-                            }
-                            SetCursor(gameReticleCursor != IntPtr.Zero ? gameReticleCursor : crosshairCursor);
+                            IntPtr cursor = GameCursorStylus ? stylusCursor : gameReticleCursor;
+                            SetCursor(cursor != IntPtr.Zero ? cursor : crosshairCursor);
                         }
                         else
-                            SetCursor(arrowCursor);
+                            SetCursor(idleCursor && !ModalInputBlocked ? IntPtr.Zero : arrowCursor);
                         return (IntPtr)1;
                     }
                     break;
@@ -703,6 +895,11 @@ namespace PX86
                     return IntPtr.Zero;
 
                 case WM_DESTROY:
+                    if (stylusCursor != IntPtr.Zero)
+                    {
+                        DestroyCursor(stylusCursor);
+                        stylusCursor = IntPtr.Zero;
+                    }
                     if (gameReticleCursor != IntPtr.Zero)
                     {
                         DestroyCursor(gameReticleCursor);
@@ -756,6 +953,7 @@ namespace PX86
                     int x = parentRect.left + ((parentRect.right - parentRect.left) - (dialogRect.right - dialogRect.left)) / 2;
                     int y = parentRect.top + ((parentRect.bottom - parentRect.top) - (dialogRect.bottom - dialogRect.top)) / 2;
                     SetWindowPos(dialog, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (ExitDialog == IntPtr.Zero && dialog != owner) ExitDialog = dialog;
                 }
                 return CallNextHookEx(hook, code, dialog, data);
             };
@@ -765,6 +963,7 @@ namespace PX86
             try { return MessageBox(owner, "Are you sure you wish to close?", "PX86", MB_YESNO | MB_ICONQUESTION); }
             finally
             {
+                ExitDialog = IntPtr.Zero;
                 Interlocked.Decrement(ref ModalDialogDepth);
                 if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
                 GC.KeepAlive(centerDialog);
@@ -815,16 +1014,23 @@ namespace PX86
         private const int VK_F5 = 0x74;
         private const int VK_F6 = 0x75;
         private const int VK_F7 = 0x76;
-        private const int VK_F8 = 0x77;
-        private const int VK_F9 = 0x78;
-        private const int VK_F10 = 0x79;
-        private const int VK_F11 = 0x7A;
-        private const int VK_F12 = 0x7B;
+        internal const int VK_F8 = 0x77;
+        internal const int VK_F9 = 0x78;
+        internal const int VK_F10 = 0x79;
+        internal const int VK_F11 = 0x7A;
+        internal const int VK_F12 = 0x7B;
         private const int VK_SNAPSHOT = 0x2C;
         private const int VK_OEM_3 = 0xC0;
 
         private const int CW_USEDEFAULT = unchecked((int)0x80000000);
         private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
+        private const uint WS_POPUP = 0x80000000;
+        private const int GWL_STYLE = -16;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const uint WM_DISPLAYCHANGE = 0x007E;
+        private const uint WM_SETCURSOR = 0x0020;
+        private const uint WM_TIMER = 0x0113;
+        private const int HTCLIENT = 1;
         private const uint WS_VISIBLE = 0x10000000;
         private const uint WM_PAINT = 0x000F;
         private const uint WM_ERASEBKGND = 0x0014;
@@ -841,6 +1047,7 @@ namespace PX86
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOZORDER = 0x0004;
         private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
         private const uint WM_DESTROY = 0x0002;
         private const uint WM_SETICON = 0x0080;
         private const uint SHGFI_ICON = 0x00000100;
@@ -851,6 +1058,14 @@ namespace PX86
         private struct RECT
         {
             public int left, top, right, bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int size;
+            public RECT monitor, work;
+            public uint flags;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -951,13 +1166,15 @@ namespace PX86
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out POINT point);
         [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")]
         private static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
         [DllImport("user32.dll")]
         private static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr name);
         [DllImport("user32.dll")]
         private static extern IntPtr SetCursor(IntPtr cursor);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr LoadImage(IntPtr instance, string fileName, uint type, int width, int height, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr CreateIconFromResourceEx(byte[] resource, uint size, bool icon, uint version, int width, int height, uint flags);
         [DllImport("user32.dll")]
         private static extern bool DestroyCursor(IntPtr cursor);
 
@@ -1002,6 +1219,16 @@ namespace PX86
         private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int command);
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern uint GetWindowLong(IntPtr hWnd, int index);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+        private static extern uint SetWindowLong(IntPtr hWnd, int index, uint value);
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")]

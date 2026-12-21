@@ -4,7 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Threading;
 using PX86;
-using PineServer = PX86.PINE.PINE;
+using GrpcServer = PX86.Grpc.GrpcServer;
 
 internal static class Program
 {
@@ -12,31 +12,31 @@ internal static class Program
     private static int Main(string[] args)
     {
         const string usage = """
-            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps2|n64|gc|xbox>]
-                 [-game <path>] [-state <path>] [-pine-port <1-65535>]
+            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
+                 [-game <path>] [-state <path>] [-grpc-port <1-65535>]
 
             -noui       Keep all PX86 windows hidden; skip the launcher UI.
             -console    Load and initialize only this console.
             -game       Load a game and start through the console's normal Start().
             -state      Queue this state file for loading when the game starts.
-            -pine-port  Enable PINE on this loopback port for this process.
+            -grpc-port  Enable gRPC on this loopback port for this process.
             -help       Show usage without initializing the application.
 
-            Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE, PX86_PINE_PORT.
+            Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE, PX86_GRPC_PORT.
             Command-line values override environment values. PX86_NO_UI accepts 0/1 or false/true.
             Game requires a console; state requires a game. Paths may be relative to the working directory.
-            With -noui alone, no console or graphics window is initialized; PINE waits for a client.
-            PINE is enabled in -noui mode, using the configured port (28011 by default).
+            With -noui alone, no console or graphics window is initialized; gRPC waits for a client.
+            gRPC is enabled in -noui mode, using the configured port (28011 by default).
             """;
 
         string noUIValue = Environment.GetEnvironmentVariable("PX86_NO_UI") ?? "0";
         string consoleName = Environment.GetEnvironmentVariable("PX86_CONSOLE") ?? string.Empty;
         string gameFile = Environment.GetEnvironmentVariable("PX86_GAME") ?? string.Empty;
         string stateFile = Environment.GetEnvironmentVariable("PX86_STATE") ?? string.Empty;
-        string portValue = Environment.GetEnvironmentVariable("PX86_PINE_PORT") ?? string.Empty;
+        string portValue = Environment.GetEnvironmentVariable("PX86_GRPC_PORT") ?? string.Empty;
         bool noUI;
         Consoles? selectedConsole = null;
-        int? pinePort = null;
+        int? grpcPort = null;
 
         try
         {
@@ -57,7 +57,7 @@ internal static class Program
                     case "-console": case "--console":
                     case "-game": case "--game":
                     case "-state": case "--state":
-                    case "-pine-port": case "--pine-port":
+                    case "-grpc-port": case "--grpc-port":
                         if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
                             throw new ArgumentException("Missing value for " + args[i] + ".");
                         string value = args[++i];
@@ -94,14 +94,17 @@ internal static class Program
                     "n64" or "nintendo64" => Consoles.N64,
                     "gc" or "gamecube" => Consoles.GameCube,
                     "xbox" => Consoles.Xbox,
+                    "genesis" or "sega genesis" => Consoles.Sega,
+                    "saturn" or "sega saturn" => Consoles.Saturn,
+                    "dreamcast" or "sega dreamcast" => Consoles.Dreamcast,
                     _ => throw new ArgumentException("Unsupported console: " + consoleName)
                 };
             }
             if (!string.IsNullOrWhiteSpace(portValue))
             {
                 if (!int.TryParse(portValue, out int parsedPort) || parsedPort < 1 || parsedPort > 65535)
-                    throw new ArgumentException("PINE port must be between 1 and 65535.");
-                pinePort = parsedPort;
+                    throw new ArgumentException("gRPC port must be between 1 and 65535.");
+                grpcPort = parsedPort;
             }
             if (gameFile.Length != 0)
             {
@@ -187,11 +190,13 @@ internal static class Program
             if (gameFile.Length != 0)
                 CrossThreadCMD.SendUI("play_rom", gameFile, Path.GetFileNameWithoutExtension(gameFile));
 
-            PineServer.Init(noUI || pinePort.HasValue ? true : null, pinePort);
-            if ((noUI || pinePort.HasValue) && !PineServer.IsRunning)
-                throw new InvalidOperationException("The requested PINE listener could not start.");
+            // Consoles initialized at startup wait for their first launch.
+            UnifiedMemory.Release();
+            GrpcServer.Init(noUI || grpcPort.HasValue ? true : null, grpcPort);
+            if ((noUI || grpcPort.HasValue) && !GrpcServer.IsRunning)
+                throw new InvalidOperationException("The requested gRPC listener could not start.");
 
-            // UI and PINE requests share this owner-thread mailbox.
+            // UI and gRPC requests share this owner-thread mailbox.
             while (Volatile.Read(ref exitRequested) == 0 && (window == null || window.Enabled))
             {
                 if (!CrossThreadCMD.UI_MSG_READY)
@@ -220,12 +225,32 @@ internal static class Program
                     "play_rom" or "quick_play" or "launch_file" or "boot_file" or "boot_bios" or
                     "resume" or "restart")
                 {
+                    if (command is not ("insert_game" or "eject_game") &&
+                        GameConsole.ShutDownPrevious(GameConsole.ActiveType))
+                    {
+                        // What the window still held of it.
+                        gs.SetSidePanel(null);
+                        gs.ClearConsoleCallbacks();
+                        gs.LinkResize(null);
+                        GameConsole.ReleaseMemory(shutDown: true);
+                    }
+                    UnifiedMemory.Commit();
+                    bool initialized = GameConsole.IsInitialized(GameConsole.ActiveType);
                     if (!GameConsole.EnsureInitialized(GameConsole.ActiveType))
                     {
                         succeeded = false;
                         if (command is "insert_game" or "eject_game") CrossThreadCMD.Ack(false);
                         if (noUI) return 1;
                         continue;
+                    }
+
+                    // A disc left in the tray of a console that was shut down meanwhile.
+                    if (!initialized && command is not ("insert_game" or "eject_game") &&
+                        mountedDiscs.TryGetValue(GameConsole.ActiveType, out string? tray) && tray.Length != 0 &&
+                        !MountDisc(console, ui, mountedDiscs, tray))
+                    {
+                        mountedDiscs.Remove(GameConsole.ActiveType);
+                        ui?.SetInsertedDisc(GameConsole.ActiveType, string.Empty);
                     }
                 }
 
@@ -403,11 +428,16 @@ internal static class Program
                         }
                         break;
 
+                    case "save_paused":
+                    case "load_paused":
+                        CrossThreadCMD.TransferState(console, file, command == "save_paused");
+                        break;
                     case "resume":
                         // Resume uses the running session; it never changes menu visibility or binding.
                         console.SidePanel.SetButtonState("Playback", 1);
                         ui?.StartTracking();
                         int result = console.Start();
+                        Interlocked.Increment(ref CrossThreadCMD.ResumeCompletions);
                         ui?.StopTracking();
                         if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
                         GameConsole.Audio.Stop();
@@ -462,6 +492,7 @@ internal static class Program
                         discord?.StopGamePresence();
                         console.SidePanel.Hide();
                         ui?.Show("MainMenu");
+                        GameConsole.ReleaseMemory();
                         break;
 
                     default:
@@ -484,7 +515,7 @@ internal static class Program
         finally
         {
             Console.CancelKeyPress -= cancel;
-            PineServer.Stop();
+            GrpcServer.Stop();
             discord?.StopDiscordPresence();
             try
             {
@@ -558,6 +589,9 @@ internal static class Program
             Consoles.GameCube => "GC", Consoles.GameBoy => "GB", Consoles.GameBoyColor => "GBC",
             Consoles.GBA => "GBA", Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64",
             Consoles.NDS => "NDS",
+            Consoles.Sega => "GENESIS",
+            Consoles.Dreamcast => "DREAMCAST",
+            Consoles.Saturn => "SATURN",
             _ => string.Empty
         };
         if (platform.Length > 0 && discord != null && ui != null)
@@ -612,6 +646,12 @@ internal static class Program
             RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
         if (!selected.HasValue || selected == Consoles.Xbox)
             RegisterConsoleProject("PX86.XBOXEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.Sega)
+            RegisterConsoleProject("PX86.SEGAGenesisEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.Saturn)
+            RegisterConsoleProject("PX86.SEGASaturnEmulator.dll", graphics, ui);
+        if (!selected.HasValue || selected == Consoles.Dreamcast)
+            RegisterConsoleProject("PX86.SEGADreamcastEmulator.dll", graphics, ui);
     }
 
     private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface? ui)

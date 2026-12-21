@@ -15,16 +15,16 @@ namespace PX86.PS2Emulator.HWController
         {
             var sb = new StringBuilder(640);
             sb.Append("IOP DMAC");
-            for (int channel = 0; channel < activeRequests.Length; channel++)
+            for (int channel = 0; channel < Channels; channel++)
             {
-                DmaRequest request = activeRequests[channel];
-                if (request == null && pending[channel].Count == 0)
+                DmaRequest request = Active(channel);
+                if (request.IsNull && PendingCount(channel) == 0)
                     continue;
 
                 sb.Append(" | ch").Append(channel);
-                if (request == null)
+                if (request.IsNull)
                 {
-                    sb.Append(" idle pending=").Append(pending[channel].Count);
+                    sb.Append(" idle pending=").Append(PendingCount(channel));
                     continue;
                 }
 
@@ -35,7 +35,7 @@ namespace PX86.PS2Emulator.HWController
                   .Append(" MADR=0x").Append(request.Madr.ToString("X8"))
                   .Append(" BCR=0x").Append(request.Bcr.ToString("X8"))
                   .Append(" CHCR=0x").Append(request.Chcr.ToString("X8"))
-                  .Append(" pending=").Append(pending[channel].Count);
+                  .Append(" pending=").Append(PendingCount(channel));
             }
             return sb.ToString();
         }

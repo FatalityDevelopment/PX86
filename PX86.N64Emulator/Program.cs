@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System.Diagnostics;
 using PX86;
@@ -9,7 +9,7 @@ namespace PX86.N64Emulator
 {
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -36,8 +36,13 @@ namespace PX86.N64Emulator
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
 
+        bool IConsoleBackend.TransferState(string path, bool save) => save
+            ? SaveStates.SaveState.Save(path, cpu, bus, renderer, rspCyclesPending)
+            : SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending);
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -103,7 +108,7 @@ namespace PX86.N64Emulator
             renderer.SetRenderSize(RenderSizeSetting());
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
-            int result = renderer.Init();
+            int result = ShaderBuild.Of("N64", 17, renderer.Init);
             if (result < 0)
                 ErrorMessageString = "N64 Vulkan initialization failed: " + renderer.ErrorContext;
         }
@@ -232,6 +237,7 @@ namespace PX86.N64Emulator
 
             if (!paused)
             {
+                UnifiedMemory.Clear(MemoryLayout.TOTAL);
                 RAM.InstalledRDRAMSize = Settings.GetString("expansion_pak_enabled", "Nintendo 64") == "0"
                     ? 0x400000u : RAM.RDRAMSize;
                 bus.pif.ControllerPakEnabled = Settings.GetString("controller_1_pak", "Nintendo 64") == "Controller Pak";
@@ -357,6 +363,8 @@ namespace PX86.N64Emulator
             ulong frameCount = 0;
             ulong rateFrames = 0;
             ulong rateVBlanks = lastVBlank;
+            ulong ratePresents = renderer.PresentedFrames;
+            ulong rateFullSyncs = renderer.FullSyncs;
             ulong scanoutWrites = renderer.ScanoutWrites;
             uint scanoutOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
             long frameTime = Stopwatch.GetTimestamp();
@@ -385,7 +393,7 @@ namespace PX86.N64Emulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(path, cpu, bus, renderer, rspCyclesPending))
+                        if (CrossThreadCMD.TransferState(this, path, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "N64 state saved: " + path);
@@ -398,13 +406,15 @@ namespace PX86.N64Emulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        bool loaded = SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending);
+                        bool loaded = CrossThreadCMD.TransferState(this, path, false);
                         if (loaded)
                         {
                             lastVBlank = vi.Frames;
                             frameCount = 0;
                             rateFrames = 0;
                             rateVBlanks = lastVBlank;
+                            ratePresents = renderer.PresentedFrames;
+                            rateFullSyncs = renderer.FullSyncs;
                             scanoutWrites = renderer.ScanoutWrites;
                             scanoutOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                             frameTime = Stopwatch.GetTimestamp();
@@ -450,6 +460,7 @@ namespace PX86.N64Emulator
                 // RSP needs no tiny slices; its slice only bounds the latency of an RSP
                 // interrupt the CPU does not poll for. PI DMA keeps its short slices.
                 int cpuBudget = pi.Busy ? 32 : (rspState->Status & 1u) == 0 ? RspActiveCycleLimit : CPUCycleLimit;
+                cpuBudget = vi.LimitCpuSlice(cpuBudget, videoRemainder);
                 bool piBusyAtStart = pi.Busy;
                 sliceSynced = 0;
                 nestedRcpTicks = 0;
@@ -561,6 +572,7 @@ namespace PX86.N64Emulator
 
                 lastVBlank = vi.Frames;
                 RdpImageLog.FrameBoundary(); // DIAG
+                // Count new guest output independently of repeated or skipped host presents.
                 uint currentOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                 ulong currentWrites = renderer.ScanoutWrites;
                 if (currentOrigin != scanoutOrigin || currentWrites != scanoutWrites)
@@ -586,12 +598,16 @@ namespace PX86.N64Emulator
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     if (SystemMetrics.Enabled)
                     {
-                        string metricsText = SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS);
+                        double presents = (renderer.PresentedFrames - ratePresents) / seconds;
+                        double fullSyncs = (renderer.FullSyncs - rateFullSyncs) / seconds;
+                        string metricsText = SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS, presents, fullSyncs);
                         gs.SetMetrics(metricsText);
                         Diagnostics.LogMetrics(metricsText); // DIAG
                     }
                     rateFrames = frameCount;
                     rateVBlanks = vi.Frames;
+                    ratePresents = renderer.PresentedFrames;
+                    rateFullSyncs = renderer.FullSyncs;
                     rateTime = rateNow;
                 }
 
@@ -669,6 +685,9 @@ namespace PX86.N64Emulator
                 cpu.Dispose();
             if (bus != null)
                 bus.Dispose();
+            // Statics that would keep the whole machine in memory until the next one replaces them.
+            SystemMetrics.cpu = null!;
+            JITx86_VR4300._cpu = null!;
             renderer = null!;
             cpu = null!;
             bus = null!;

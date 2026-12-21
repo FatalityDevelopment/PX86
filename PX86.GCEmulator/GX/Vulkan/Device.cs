@@ -116,16 +116,47 @@ namespace PX86.GCEmulator.GX
                 pNext = &features12, features = new VkPhysicalDeviceFeatures
                 {
                     logicOp = supported.logicOp,
+                    dualSrcBlend = supported.dualSrcBlend,
                     multiDrawIndirect = supported.multiDrawIndirect && supported.drawIndirectFirstInstance,
                     drawIndirectFirstInstance = supported.multiDrawIndirect && supported.drawIndirectFirstInstance
                 }
             };
             logicOperations = supported.logicOp;
+            // The blender's source alpha is the TEV alpha even when the PE
+            // constant alpha replaces the alpha written to the EFB.
+            dualSourceBlend = supported.dualSrcBlend;
             // Indirect draws carry each draw's state slot in firstInstance.
             multiDrawIndirect = supported.multiDrawIndirect && supported.drawIndirectFirstInstance;
             var selectedLimits = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice).limits;
             indirectRunLimit = (int)Math.Max(1u, Math.Min((uint)IndirectCapacity, selectedLimits.maxDrawIndirectCount));
-            using var extensions = new VkStringArray(new List<string> { "VK_KHR_swapchain" });
+            var names = new List<string> { "VK_KHR_swapchain" };
+            instanceApi.vkEnumerateDeviceExtensionProperties(physicalDevice, out uint extensionCount);
+            var deviceExtensions = new VkExtensionProperties[extensionCount];
+            instanceApi.vkEnumerateDeviceExtensionProperties(physicalDevice, deviceExtensions);
+            var blendFeatures = new VkPhysicalDeviceExtendedDynamicState3FeaturesEXT();
+            dynamicBlend = false;
+            foreach (VkExtensionProperties extension in deviceExtensions)
+            {
+                if (VkStringInterop.ConvertToManaged(extension.extensionName) != "VK_EXT_extended_dynamic_state3") continue;
+
+                // As in GS, use dynamic blend state only when all three
+                // attachment controls are available on this adapter.
+                var probe = new VkPhysicalDeviceExtendedDynamicState3FeaturesEXT();
+                var available = new VkPhysicalDeviceFeatures2 { pNext = &probe };
+                instanceApi.vkGetPhysicalDeviceFeatures2(physicalDevice, &available);
+                dynamicBlend = probe.extendedDynamicState3ColorBlendEnable &&
+                    probe.extendedDynamicState3ColorBlendEquation && probe.extendedDynamicState3ColorWriteMask;
+                if (dynamicBlend)
+                {
+                    names.Add("VK_EXT_extended_dynamic_state3");
+                    blendFeatures.extendedDynamicState3ColorBlendEnable = true;
+                    blendFeatures.extendedDynamicState3ColorBlendEquation = true;
+                    blendFeatures.extendedDynamicState3ColorWriteMask = true;
+                    features13.pNext = &blendFeatures;
+                }
+                break;
+            }
+            using var extensions = new VkStringArray(names);
             var deviceInfo = new VkDeviceCreateInfo
             {
                 pNext = &features,
@@ -134,7 +165,7 @@ namespace PX86.GCEmulator.GX
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions,
             };
-            VkResult createDevice = instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device);
+            VkResult createDevice = gameplayCapture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device);
             if (createDevice != VkResult.Success)
             {
                 ErrorContext = $"vkCreateDevice failed: {createDevice}.";

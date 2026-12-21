@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using PX86.XBOXEmulator.Memory;
 
 namespace PX86.XBOXEmulator.CPU
@@ -25,9 +25,9 @@ namespace PX86.XBOXEmulator.CPU
         internal static void ClearReturnStack(CPU.RuntimeState* s)
         {
             byte* null_ = (byte*)s + CPU.NullReturnOffset;
-            *(uint*)null_ = uint.MaxValue;
+            *(uint*)null_ = uint.MaxValue; *(uint*)(null_ + 4) = uint.MaxValue;
             *(int*)(null_ + 8) = 0;
-            *(ulong*)(null_ + 16) = (ulong)(nint)s + 14808 - 40;
+            *(ulong*)(null_ + 16) = (ulong)(nint)s + CPU.NullHeadOffset;
             *(ulong*)(null_ + 24) = 1;
             for (int i = 0; i <= CPU.ReturnMask; i++) s->ReturnStack[i] = (ulong)(nint)null_;
             s->ReturnIndex = 0;
@@ -41,7 +41,8 @@ namespace PX86.XBOXEmulator.CPU
             for (int i = 0; i < CPU.TargetCacheEntries; i++, entry += 32)
             {
                 *(uint*)entry = uint.MaxValue; *(uint*)(entry + 4) = 0;
-                *(ulong*)(entry + 8) = 1; *(ulong*)(entry + 16) = (ulong)(nint)s + 14808 - 40;
+                *(ulong*)(entry + 8) = 1; *(ulong*)(entry + 16) = (ulong)(nint)s + CPU.NullHeadOffset;
+                *(uint*)(entry + 24) = uint.MaxValue; // generation: never current
             }
         }
 
@@ -107,8 +108,61 @@ namespace PX86.XBOXEmulator.CPU
             }
         }
 
+        // Console thread: GPU result/source tracking marks pages during decode,
+        // between CPU slices. Their fast entries are dropped in one fill-log
+        // pass before the guest CPU runs again (CPU.RunSlice), not one pass per
+        // tracked range. The page flags are set at once, so no fill re-adds them.
+        private static readonly ulong[] pendingClearBoth = new ulong[RAM.SIZE_RAM >> 18], pendingClearWrite = new ulong[RAM.SIZE_RAM >> 18];
+        private static bool fastClearsPending;
+        private static void QueueFastClear(uint first, uint pages, bool both)
+        {
+            ulong[] map = both ? pendingClearBoth : pendingClearWrite;
+            for (uint page = first; page < first + pages && page < RAM.SIZE_RAM >> 12; page++) map[page >> 6] |= 1UL << (int)(page & 63);
+            fastClearsPending = true;
+        }
+        internal static void FlushFastClears()
+        {
+            if (!fastClearsPending || state == null) return;
+            fastClearsPending = false;
+            ulong ram = (ulong)state->MainRAM;
+            ulong* read = FastRead, write = FastWrite;
+            uint* log = FastLog;
+            // The same pass compacts the log (as CompactFastLog): one record per
+            // page that still has an entry, so later passes stay short.
+            lock (fastLogGate)
+            {
+                uint count = Math.Min(Volatile.Read(ref state->FastLogCount), (uint)CPU.FastLogCapacity), kept = 0;
+                for (uint i = 0; i < count; i++)
+                {
+                    uint page = log[i];
+                    ulong frame = (ulong)page << 12;
+                    ulong w = Volatile.Read(ref write[page]);
+                    if (w != 0)
+                    {
+                        ulong physical = (w + frame - ram) >> 12;
+                        if (physical < RAM.SIZE_RAM >> 12 && ((pendingClearBoth[physical >> 6] | pendingClearWrite[physical >> 6]) >> (int)(physical & 63) & 1) != 0)
+                        { Volatile.Write(ref write[page], 0); w = 0; }
+                    }
+                    ulong r = read[page];
+                    if (r != 0)
+                    {
+                        ulong physical = (r + frame - ram) >> 12;
+                        if (physical < RAM.SIZE_RAM >> 12 && (pendingClearBoth[physical >> 6] >> (int)(physical & 63) & 1) != 0) { read[page] = 0; r = 0; }
+                    }
+                    ref ulong seen = ref fastLogSeen[page >> 6];
+                    ulong bit = 1UL << (int)(page & 63);
+                    if ((r | w) == 0 || (seen & bit) != 0) continue;
+                    seen |= bit;
+                    log[kept++] = page;
+                }
+                for (uint i = 0; i < kept; i++) fastLogSeen[log[i] >> 6] = 0;
+                state->FastLogCount = kept;
+            }
+            Array.Clear(pendingClearBoth); Array.Clear(pendingClearWrite);
+        }
+
         // Page flag bit 3: a GPU result is pending in these physical RAM pages.
-        // One fill-log pass covers the whole range, only if a page is new.
+        // Fast entries of new pages are dropped before the CPU runs (FlushFastClears).
         internal static void SetGpuResultPages(uint first, uint pages)
         {
             if (codePages == null) return;
@@ -119,7 +173,7 @@ namespace PX86.XBOXEmulator.CPU
                 OrPageFlags(page, 8);
                 fresh = true;
             }
-            if (fresh) FastClearPhysical(first, pages);
+            if (fresh) QueueFastClear(first, pages, both: true);
         }
         internal static void ClearGpuResultPage(uint page)
         {
@@ -141,6 +195,17 @@ namespace PX86.XBOXEmulator.CPU
                 lines[line >> 3] |= (byte)(1 << (int)(line & 7));
             }
         }
+        // Any GPU result (or source) line marked within [address, address+width).
+        internal static bool GpuLinesMarked(bool source, uint address, int width)
+        {
+            if (state == null) return true;
+            byte* lines = (byte*)state + (source ? CPU.GpuSourceLinesOffset : CPU.GpuResultLinesOffset);
+            uint start = address & RAM.RAM_MASK;
+            uint last = (uint)Math.Min(((ulong)start + (uint)Math.Max(width, 1) - 1) >> 6, (ulong)RAM.SIZE_RAM / 64 - 1);
+            for (uint line = start >> 6; line <= last; line++)
+                if ((lines[line >> 3] & (1 << (int)(line & 7))) != 0) return true;
+            return false;
+        }
         internal static void ClearGpuPageLines(bool source, uint page)
         {
             if (state == null) return;
@@ -159,7 +224,7 @@ namespace PX86.XBOXEmulator.CPU
                 OrPageFlags(page, 0x10);
                 fresh = true;
             }
-            if (fresh) FastClearWritePhysical(first, pages);
+            if (fresh) QueueFastClear(first, pages, both: false);
         }
         internal static void ClearGpuSourcePage(uint page)
         {

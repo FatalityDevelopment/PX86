@@ -126,26 +126,27 @@ namespace PX86.N64Emulator.HWController
 
                 byte command = data[ROMSize + (commandPosition ^ 3)];
                 bool answered = false;
-                if (channel == 0)
+                if (channel < 4 && controller.PortConnected(channel))
                 {
-                    // Controller present on port 1; accessory status reflects the selected Pak.
+                    // A controller is present on this port; the Controller Pak is on port 1.
+                    bool pak = channel == 0 && ControllerPakEnabled;
                     if ((command == 0x00 || command == 0xff) && replyLength >= 3)
                     {
                         data[ROMSize + (replyPosition ^ 3)] = 0x05;
                         data[ROMSize + ((replyPosition + 1) ^ 3)] = 0x00;
-                        data[ROMSize + ((replyPosition + 2) ^ 3)] = ControllerPakEnabled ? (byte)0x01 : (byte)0x02;
+                        data[ROMSize + ((replyPosition + 2) ^ 3)] = pak ? (byte)0x01 : (byte)0x02;
                         answered = true;
                     }
                     else if (command == 0x01 && replyLength >= 4)
                     {
-                        int state = controller.State;
+                        int state = controller.PortState(channel);
                         data[ROMSize + (replyPosition ^ 3)] = (byte)(state >> 8);
                         data[ROMSize + ((replyPosition + 1) ^ 3)] = (byte)state;
                         data[ROMSize + ((replyPosition + 2) ^ 3)] = (byte)(state >> 16);
                         data[ROMSize + ((replyPosition + 3) ^ 3)] = (byte)(state >> 24);
                         answered = true;
                     }
-                    else if (ControllerPakEnabled && (command == 0x02 || command == 0x03) &&
+                    else if (pak && (command == 0x02 || command == 0x03) &&
                              sendLength >= (command == 0x02 ? 3 : 35) &&
                              replyLength >= (command == 0x02 ? 33 : 1))
                     {

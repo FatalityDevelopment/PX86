@@ -34,10 +34,28 @@ namespace PX86.GBEmulator.HWController
             return (byte)(0xC0 | bus.Registers[0] | result);
         }
 
+        // Host pad in the controller port (Controllers input mode); the keyboard drives it otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.GameBoy.Console, PX86.Menus.ConsoleSettings.GameBoy.Pad);
+        // Button bits for each layout control, in GameBoy.Pad order.
+        private static readonly uint[] PadBits = [A, B, Select, Start, Up, Down, Left, Right];
+
         public void SetButtons(int port, ushort value)
+        {
+            if (!Pads.Active) ApplyButtons(value);
+        }
+
+        private void ApplyButtons(int value)
         {
             int old = Interlocked.Exchange(ref buttons, value);
             if ((value & ~old) != 0) WakeRequested = true;
+        }
+
+        // Read the host pad once per frame, before the frame's joypad edge check.
+        public void SyncPads()
+        {
+            if (!Pads.Active) return;
+            Pads.Poll();
+            ApplyButtons((int)Pads.Buttons(0, PadBits));
         }
 
         public void CheckEdge()

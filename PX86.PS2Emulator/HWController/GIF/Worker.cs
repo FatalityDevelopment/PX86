@@ -64,7 +64,7 @@ namespace PX86.PS2Emulator.HWController
         private int workerThreadId;
         private long workerEnqueuedSequence;
         private long workerCompletedSequence;
-        private int pendingPresentCommand;
+        private ref int pendingPresentCommand => ref runState->PendingPresentCommand;
         private volatile bool workerStarted;
         private bool path3StalledSnapshot { get => Volatile.Read(ref runState->Path3StalledSnapshot) != 0; set => Volatile.Write(ref runState->Path3StalledSnapshot, value ? 1 : 0); }
         private volatile bool workerSleeping;
@@ -521,7 +521,7 @@ namespace PX86.PS2Emulator.HWController
                     }
                     break;
                 case WorkerCommandType.Reset:
-                    Reset();
+                    Reset(command.Flag);
                     break;
             }
         }

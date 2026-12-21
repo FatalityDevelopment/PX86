@@ -13,23 +13,12 @@ namespace PX86.PS2Emulator.HWController
     {
         public static void CompleteDMA(int channel)
         {
-            Dmac d = instance;
-            if (d == null)
-                return;
-
-            if (d.activeRequests[channel]?.HandlerExecuting == true)
-                return;
-
-            if ((channel == 0 || channel == 1) &&
-                d.activeRequests[channel] != null &&
-                d.activeRequests[channel].VifChainResume)
-            {
-                d.TryResumeVifChainFromCompletion(channel);
-                return;
-            }
-
-            FinishDMA(channel);
+            if (instance != null)
+                DmacNative.Complete(channel);
         }
+
+        // CompleteDMA's VIF chain resume (the VIF's, reached from the native DMAC).
+        internal void ResumeVifChainFromNative(int channel) => TryResumeVifChainFromCompletion(channel);
 
         private bool TryResumeVifChainFromCompletion(int channel)
         {
@@ -40,7 +29,7 @@ namespace PX86.PS2Emulator.HWController
                 return false;
 
             DmaRequest request = activeRequests[channel];
-            if (request == null || !request.VifChainResume || request.HandlerExecuting)
+            if (request.IsNull || !request.VifChainResume || request.HandlerExecuting)
                 return false;
 
             uint baseOffset = GetChannelBase(channel);
@@ -112,11 +101,11 @@ namespace PX86.PS2Emulator.HWController
         }
 
         private const int IpuFromDrainDelay = (int)IPU_FROM_RETRY_DELAY_TICKS;     // parked-channel fallback re-poll
-        private static bool ipu3ResumeScheduled;
-        private static bool ipu4ResumeScheduled;
-        private static bool ipuPumpActive;
-        private static bool ipuPumpWant3;
-        private static bool ipuPumpWant4;
+        private static bool ipu3ResumeScheduled { get => S->Ipu3ResumeScheduled != 0; set => S->Ipu3ResumeScheduled = (byte)(value ? 1 : 0); }
+        private static bool ipu4ResumeScheduled { get => S->Ipu4ResumeScheduled != 0; set => S->Ipu4ResumeScheduled = (byte)(value ? 1 : 0); }
+        private static bool ipuPumpActive { get => S->IpuPumpActive != 0; set => S->IpuPumpActive = (byte)(value ? 1 : 0); }
+        private static bool ipuPumpWant3 { get => S->IpuPumpWant3 != 0; set => S->IpuPumpWant3 = (byte)(value ? 1 : 0); }
+        private static bool ipuPumpWant4 { get => S->IpuPumpWant4 != 0; set => S->IpuPumpWant4 = (byte)(value ? 1 : 0); }
 
         // Run the IPU channels until neither has anything left to do right now. Re-entrant
         // requests (a FIFO edge fired from inside a handler, a handler that moved data and
@@ -125,45 +114,24 @@ namespace PX86.PS2Emulator.HWController
         // (ResumeChannel also refuses while HandlerExecuting). The loop ends when a pass
         // raises no new want: every want is raised by real movement (a push, a drain to
         // low-water, MADR/QWC/TADR advance), so a channel that cannot move stops the loop.
+        // The IPU channels' pump, edge wakes and fallback re-polls are the native DMAC's
+        // (DMACx86Ipu): one state, whichever side asks.
         private static void PumpIpu()
         {
-            Dmac d = instance;
-            if (d == null || ipuPumpActive)
-                return;
-
-            ipuPumpActive = true;
-            while (ipuPumpWant3 || ipuPumpWant4)
-            {
-                if (ipuPumpWant3)
-                {
-                    ipuPumpWant3 = false;
-                    d.ResumeChannel(3);
-                }
-                if (ipuPumpWant4)
-                {
-                    ipuPumpWant4 = false;
-                    d.ResumeChannel(4);
-                }
-            }
-            ipuPumpActive = false;
+            if (instance != null)
+                ((delegate* unmanaged<void>)DmacNative.PumpIpuEntry)();
         }
 
-        // Wake a parked IPU channel (called from the IPU FIFO edge hooks). Safe to call at any
-        // time: no-ops when the channel has no active request.
         public static void KickIpuFrom()
         {
-            // Edge wake for a parked atomic fromIPU DMA. Drain everything currently
-            // available; device FIFO availability, not the EE bandwidth pump, limits progress.
-            ipuPumpWant3 = true;
-            PumpIpu();
+            if (instance != null)
+                ((delegate* unmanaged<void>)DmacNative.KickIpuFromEntry)();
         }
 
         public static void KickIpuTo()
         {
-            // Edge wake for a parked atomic toIPU DMA. Feed everything the IPU FIFO can
-            // currently accept in this one channel run.
-            ipuPumpWant4 = true;
-            PumpIpu();
+            if (instance != null)
+                ((delegate* unmanaged<void>)DmacNative.KickIpuToEntry)();
         }
 
 
@@ -177,7 +145,7 @@ namespace PX86.PS2Emulator.HWController
             if ((chcr & CHCR_START) == 0)
                 return false;
 
-            return d.activeRequests[3] != null && RAM.HW_REGS[(DMA3_BASE + QWC) >> 2] != 0;
+            return !d.activeRequests[3].IsNull && RAM.HW_REGS[(DMA3_BASE + QWC) >> 2] != 0;
         }
 
         public static bool HasActiveIpuToDma()
@@ -190,7 +158,7 @@ namespace PX86.PS2Emulator.HWController
             if ((chcr & CHCR_START) == 0)
                 return false;
 
-            return d.activeRequests[4] != null;
+            return !d.activeRequests[4].IsNull;
         }
 
         public static bool HasIpuInputProducer()
@@ -208,129 +176,34 @@ namespace PX86.PS2Emulator.HWController
             // channel registers can still contain a non-zero chain pointer even though the
             // DMAC has no live request.  Counting those stale registers made IPU BDEC/IDEC
             // wait forever at init for bytes that no DMA could ever deliver.
-            return d.activeRequests[4] != null || d.pending[4].Count != 0;
+            return !d.activeRequests[4].IsNull || d.pending[4].Count != 0;
         }
 
         // Fallback re-poll for a PARKED channel, always through the event heap (>= 1 tick):
         // in-line progress is the pump's job, this only guards against a missed edge.
         public static void ScheduleIpuToResume(int delay)
         {
-            if (instance == null || ipu4ResumeScheduled)
-                return;
-
-            ipu4ResumeScheduled = true;
-            uint effective = (uint)(delay > (int)IPU_TO_RETRY_DELAY_TICKS ? delay : (int)IPU_TO_RETRY_DELAY_TICKS);
-            if (effective == 0)
-                effective = 1;
-            instance.hw.ScheduleEvent(effective, ResumeIpuToCallback);
+            if (instance != null)
+                ((delegate* unmanaged<int, void>)DmacNative.ScheduleIpuToEntry)(delay);
         }
 
         public static void ScheduleIpuFromResume(int delay)
         {
-            if (instance == null || ipu3ResumeScheduled)
-                return;
-
-            ipu3ResumeScheduled = true;
-            uint effective = (uint)(delay > (int)IPU_FROM_RETRY_DELAY_TICKS ? delay : (int)IPU_FROM_RETRY_DELAY_TICKS);
-            if (effective == 0)
-                effective = 1;
-            instance.hw.ScheduleEvent(effective, ResumeIpuFromCallback);
+            if (instance != null)
+                ((delegate* unmanaged<int, void>)DmacNative.ScheduleIpuFromEntry)(delay);
         }
 
 
-        private void MarkRequestComplete(int channel, int delayTicks)
-        {
-            if ((uint)channel >= activeRequests.Length)
-                return;
+        private void MarkRequestComplete(int channel, int delayTicks) => DmacNative.MarkComplete(channel, delayTicks);
 
-            DmaRequest request = activeRequests[channel];
-            if (request == null || request.CompletionScheduled)
-                return;
+        // A completion event (sequence << 4 | channel): the native DMAC's event kind; this is
+        // its name in save states.
+        private void CompleteScheduledEvent(ulong packed) => DmacNative.CompleteEvent(packed);
 
-            request.CompletionScheduled = true;
-            if (delayTicks <= 0)
-            {
-                CompleteScheduledChannel(channel, request.Sequence);
-                return;
-            }
-
-            hw.ScheduleEvent((uint)delayTicks, CompleteScheduledEvent, (request.Sequence << 4) | (uint)channel);
-        }
-
-        private void CompleteScheduledEvent(ulong packed)
-        {
-            int channel = (int)(packed & 0xFu);
-            ulong requestSequence = packed >> 4;
-            CompleteScheduledChannel(channel, requestSequence);
-        }
-
-        private void CompleteScheduledChannel(int channel, ulong requestSequence)
-        {
-            if ((uint)channel >= activeRequests.Length)
-                return;
-
-            DmaRequest request = activeRequests[channel];
-            if (request == null || request.Sequence != requestSequence)
-                return;
-
-
-            CompleteActiveRequest(request);
-
-            // STR clear and IRQ state are visible before the next request starts.
-            StartNextRequestAfterCompletion(channel);
-        }
-
-        private void CompleteActiveRequest(DmaRequest request)
-        {
-            if (request == null)
-                return;
-
-            CompleteChannel(request.Channel);
-
-            dmaActive[request.Channel] = false;
-
-            //ConsoleOutput.PrintLine(ConsoleColor.DarkGreen, $"EE DMA{request.Channel} complete seq={request.Sequence} pending={pending[request.Channel].Count}");
-
-            activeRequests[request.Channel] = null;
-            activePumpMask &= ~(1u << request.Channel);
-            atomicResumeScheduled[request.Channel] = false;
-            dmaByteCredit[request.Channel] = 0;
-            ReturnRequest(request);
-        }
-
-        private void CompleteChannel(int channel)
-        {
-            uint baseOffset = GetChannelBase(channel);
-
-            RAM.HW_REGS[(baseOffset + CHCR) >> 2] &= ~CHCR_START;
-
-            RAM.HW_REGS[(baseOffset + QWC) >> 2] = 0;
-
-            uint bit = 1u << channel;
-            RAM.HW_REGS[0xE010 >> 2] |= bit;
-
-            CheckInterrupt();
-        }
         public static void CheckInterrupt()
         {
-            TestCPCond0();
-
-            uint dstat = RAM.HW_REGS[0xE010 >> 2];
-
-            uint pending = dstat & 0x3FFu;
-            uint mask = (dstat >> 16) & 0x3FFu;
-
-            bool chirq = (pending & mask) != 0;
-
-            bool sis = (dstat & DMAC_STAT_SIS) != 0 && (dstat & DMAC_STAT_SIM) != 0;
-            bool meis = (dstat & DMAC_STAT_MEIS) != 0 && (dstat & DMAC_STAT_MEIM) != 0;
-
-            bool busError = (dstat & 0x8000u) != 0;
-            bool active = (chirq || sis || meis || busError) && instance != null && !instance.DmaGloballyDisabled;
-
-            // DMAC owns D_STAT/D_MASK evaluation only.  INTC owns the EE CPU
-            // interrupt line and the event-test wake flag for all producers.
-            Intc.SetDmacInterruptLine(active);
+            if (DmacNative.CheckInterrupt != null)
+                DmacNative.CheckInterrupt();
         }
         private static uint GetChannelBase(int channel)
         {
@@ -412,11 +285,11 @@ namespace PX86.PS2Emulator.HWController
             for (int channel = 0; channel < activeRequests.Length; channel++)
             {
                 DmaRequest request = activeRequests[channel];
-                if (request == null && pending[channel].Count == 0)
+                if (request.IsNull && pending[channel].Count == 0)
                     continue;
 
                 sb.Append(" | ch").Append(channel);
-                if (request == null)
+                if (request.IsNull)
                 {
                     sb.Append(" idle pending=").Append(pending[channel].Count);
                     continue;

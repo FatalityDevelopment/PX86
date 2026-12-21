@@ -302,6 +302,7 @@ namespace PX86.GCEmulator.GX
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = gpuPipelineLayout };
                 VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out gpuPipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(shader);
                 if (build != VkResult.Success)
                 {

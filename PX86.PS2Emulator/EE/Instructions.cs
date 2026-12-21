@@ -2453,7 +2453,7 @@ namespace PX86.PS2Emulator.EE
                 uint a = addr + (uint)i;
                 uint translatedBase = 0;
                 uint gi = 0;
-                uint[] ram = null;
+                uint* ram = null;
 
                 cpu.tlb.TranslateAddress(a, ref translatedBase, ref gi, ref ram);
 

@@ -107,7 +107,7 @@ namespace PX86.GCEmulator
             initialized = true;
             renderer = new GX.GCVulkan(graphics);
             HWController.HWController.gx = renderer;
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("GAMECUBE", 10, renderer.Init) < 0)
             {
                 error = "GameCube Vulkan initialization failed: " + renderer.ErrorContext;
                 renderer.Dispose();
@@ -313,6 +313,7 @@ namespace PX86.GCEmulator
             }
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 try
                 {
                     // ROMs are selected through the existing console settings API.
@@ -330,14 +331,14 @@ namespace PX86.GCEmulator
                         throw new InvalidDataException("Expected a 2 MiB IPL, 8 KiB DSP instruction ROM and 4 KiB DSP coefficient ROM.");
                     if (!directBoot && ipl.Length == 0)
                         throw new InvalidDataException("Select a GameCube IPL ROM in console settings to use Full Boot or Boot BIOS.");
-                    Array.Clear(RAM.IPL);
+                    new Span<uint>(RAM.IPL, (int)RAM.SIZE_IPL / 4).Clear();
                     Array.Clear(RAM.DSP_IROM);
                     Array.Clear(RAM.DSP_DROM);
                     for (int i = 0; i < ipl.Length / 4; i++)
                         RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
                     // Save states identify the IPL by its dump as loaded.
                     RAM.IPLStateHash = System.Security.Cryptography.SHA256.HashData(
-                        System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.IPL.AsSpan()));
+                        new Span<byte>(RAM.IPL, (int)RAM.SIZE_IPL));
                     if (ipl.Length != 0)
                     {
                         // IPL dumps are stored scrambled from 0x100; the console
@@ -362,7 +363,7 @@ namespace PX86.GCEmulator
                         RAM.ResolveAllGpuWrites();
                         gekko.Reset();
                         HWController.HWController.Reset();
-                        Array.Clear(RAM.MAIN_RAM);
+                        new Span<uint>(RAM.MAIN_RAM, (int)RAM.SIZE_MAIN_RAM / 4).Clear();
                     }
                     renderer.Reset();
                     if (pendingState.Length != 0)
@@ -745,6 +746,9 @@ namespace PX86.GCEmulator
             HWController.DI.Dispose();
             dsp.Dispose();
             gekko.Dispose();
+            // Statics that would keep the whole machine in memory until the next one replaces them.
+            HWController.HWController.Gekko = null!;
+            HWController.HWController.Dsp = null!;
             initialized = false;
         }
     }
@@ -753,7 +757,7 @@ namespace PX86.GCEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.GameCube, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.GameCube, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GameCube, "GameCube", "Console-03.png",
                 new PX86.Menus.ConsoleSettings.GameCube(),
             [

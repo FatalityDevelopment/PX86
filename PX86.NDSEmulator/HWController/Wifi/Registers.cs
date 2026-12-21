@@ -32,7 +32,7 @@ namespace PX86.NDSEmulator.HWController
             uint region = address & 0x7000;
             if (region == 0x4000 || region == 0x5000)
             {
-                fixed (byte* ram = RAM.WifiRAM) return *(ushort*)(ram + (address & 0x1FFE));
+                return *(ushort*)(RAM.WifiRAM + (address & 0x1FFE));
             }
             if (region == 0x2000 || region == 0x3000) return 0xFFFF;
             uint port = address & 0xFFE;
@@ -43,7 +43,7 @@ namespace PX86.NDSEmulator.HWController
                     return random;
                 case 0x60:
                     ushort word;
-                    fixed (byte* ram = RAM.WifiRAM) word = *(ushort*)(ram + (registers[0x58 / 2] & 0x1FFE));
+                    word = *(ushort*)(RAM.WifiRAM + (registers[0x58 / 2] & 0x1FFE));
                     if (region == 0)
                     {
                         int next = (registers[0x58 / 2] + 2) & 0x1FFE;
@@ -63,7 +63,7 @@ namespace PX86.NDSEmulator.HWController
                     if (WritableMask(port) != 0 || ReadOnly(port)) return registers[port >> 1];
                     if (!lite) return 0xFFFF;
                     if (port == 0x188 || port >= 0x2D8 && port <= 0x2E6) return 0;
-                    fixed (byte* ram = RAM.WifiRAM) return *(ushort*)(ram + (registers[0x58 / 2] & 0x1FFE));
+                    return *(ushort*)(RAM.WifiRAM + (registers[0x58 / 2] & 0x1FFE));
             }
         }
 
@@ -72,7 +72,7 @@ namespace PX86.NDSEmulator.HWController
             uint region = address & 0x7000;
             if (region == 0x4000 || region == 0x5000)
             {
-                fixed (byte* ram = RAM.WifiRAM) *(ushort*)(ram + (address & 0x1FFE)) = value;
+                *(ushort*)(RAM.WifiRAM + (address & 0x1FFE)) = value;
                 return 0;
             }
             if (region == 0x2000 || region == 0x3000) return 0;
@@ -110,7 +110,7 @@ namespace PX86.NDSEmulator.HWController
                     return 0;
                 case 0x70:
                     int addressInRam = registers[0x68 / 2] & 0x1FFE;
-                    fixed (byte* ram = RAM.WifiRAM) *(ushort*)(ram + addressInRam) = value;
+                    *(ushort*)(RAM.WifiRAM + addressInRam) = value;
                     int next = (addressInRam + 2) & 0x1FFE;
                     if (next == (registers[0x74 / 2] & 0x1FFE)) next = (next + registers[0x76 / 2] * 2) & 0x1FFE;
                     registers[0x68 / 2] = (ushort)next;

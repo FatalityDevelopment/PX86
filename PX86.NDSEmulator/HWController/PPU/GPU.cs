@@ -64,7 +64,7 @@ namespace PX86.NDSEmulator.HWController
             var info = new VkBufferCreateInfo
             {
                 size = GPUInputBytes,
-                usage = VkBufferUsageFlags.StorageBuffer,
+                usage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferSrc,
                 sharingMode = VkSharingMode.Exclusive
             };
             VkResult createBuffer = api.vkCreateBuffer(in info, out gpuStateBuffers[slot]);
@@ -213,6 +213,8 @@ namespace PX86.NDSEmulator.HWController
                 if (CreateGPUBuffer(i) < 0)
                     return -2;
             }
+            if (CreateCaptureReadback() < 0)
+                return -2;
 
             var bindings = stackalloc VkDescriptorSetLayoutBinding[2];
             bindings[0] = new VkDescriptorSetLayoutBinding
@@ -277,26 +279,25 @@ namespace PX86.NDSEmulator.HWController
                 }
             }
 
-            int result = GPUShader.CompilePPU(out byte[] bytecode, out string context);
-            if (result < 0)
+            // Three large shaders, each on a core of its own.
+            var built = new VkPipeline[3];
+            int failed = 0;
+            ShaderBuild.Run(built.Length, built.Length, 3, i =>
             {
-                ErrorContext = context;
-                return result;
-            }
+                byte[] bytecode;
+                string context;
+                int compiled = i == 0 ? GPUShader.CompilePPU(out bytecode, out context)
+                    : i == 1 ? GPUShader.CompileCapture(out bytecode, out context)
+                    : GPUShader.CompileLayers(out bytecode, out context);
+                if (compiled < 0) ErrorContext = context;
+                if (compiled < 0 || CreatePPUPipeline(bytecode, out built[i]) < 0) Interlocked.Exchange(ref failed, 1);
+            });
+            gpuPipeline = built[0];
+            capturePipeline = built[1];
+            layerPipeline = built[2];
+            if (failed != 0) return -2;
 
-            result = CreatePPUPipeline(bytecode, out gpuPipeline);
-            if (result < 0) return result;
-            result = GPUShader.CompileCapture(out bytecode, out context);
-            if (result < 0) { ErrorContext = context; return result; }
-            result = CreatePPUPipeline(bytecode, out capturePipeline);
-            if (result < 0) return result;
-
-            result = GPUShader.CompileLayers(out bytecode, out context);
-            if (result < 0) { ErrorContext = context; return result; }
-            result = CreatePPUPipeline(bytecode, out layerPipeline);
-            if (result < 0) return result;
-
-            result = CreateGPUImage();
+            int result = CreateGPUImage();
             if (result < 0)
                 return result;
             return ConfigureFilterTargets(Volatile.Read(ref graphicsMode));
@@ -467,6 +468,7 @@ namespace PX86.NDSEmulator.HWController
                         images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, blitFilter);
             }
 
+            if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.None, VkAccessFlags2.None);
@@ -537,6 +539,7 @@ namespace PX86.NDSEmulator.HWController
                 api.vkDestroyDescriptorSetLayout(gpuSetLayout);
 
             ReleaseGPUImage();
+            ReleaseCaptureReadback();
 
             for (int i = 0; i < FrameCount; i++)
             {

@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 
 namespace PX86
 {
@@ -63,6 +64,9 @@ namespace PX86
         private readonly bool[] atlasPacked = new bool[4096];
         private readonly int[] atlasOrder = new int[4096];
         private int atlasLastUsedRows = 1;
+        private WeakReference<int[]>? atlasStorage;
+        private Dictionary<UIBitmap, (int X, int Y, int Width, int Height, int Revision)> previousPlacements = new();
+        private Dictionary<UIBitmap, (int X, int Y, int Width, int Height, int Revision)> currentPlacements = new();
         private (int Left, int Top, int Right, int Bottom) currentClip;
 
         public readonly List<UIDrawCommand> Commands = new(4096);
@@ -178,9 +182,17 @@ namespace PX86
 
         // Only used by Vulkan. All bitmap rasterization is cached or comes
         // from a page's own dynamic pixel source. GPU blending remains ordered.
-        public void PackAtlas(int[] pixels, out int usedRows, bool reusePixels = false)
+        public void PackAtlas(int[] pixels, long[] rowRevisions, long revision, out int usedRows, bool reusePixels = false)
         {
             if (pixels.Length != AtlasWidth * AtlasHeight) throw new ArgumentException("Unexpected UI atlas size.");
+            if (atlasStorage == null || !atlasStorage.TryGetTarget(out int[]? storage) || !ReferenceEquals(storage, pixels))
+            {
+                // A replacement renderer owns different backing pixels.
+                atlasStorage = new WeakReference<int[]>(pixels);
+                previousPlacements.Clear();
+                currentPlacements.Clear();
+                reusePixels = false;
+            }
             (float X, float Y, float W, float H)[] slots = atlasSlots;
             bool[] packed = atlasPacked;
             int count = Math.Min(Textures.Count, atlasSlots.Length);
@@ -191,6 +203,7 @@ namespace PX86
                 return;
             }
             Array.Clear(packed);
+            currentPlacements.Clear();
             // Pack tallest images first. Mixing tiny labels with 320-pixel
             // covers in command order wastes shelf height and silently drops
             // covers, even though the atlas has enough total free pixels.
@@ -220,8 +233,13 @@ namespace PX86
                 }
                 if (y + texture.Height + 1 > AtlasHeight)
                     continue;
-                if (!reusePixels)
+                var placement = (x, y, texture.Width, texture.Height, texture.Revision);
+                currentPlacements[texture] = placement;
+                if (texture.Mutable || !previousPlacements.TryGetValue(texture, out var previous) || previous != placement)
                 {
+                    // Only newly placed or modified pixels (including their
+                    // transparent filtering border) need to be copied/uploaded.
+                    for (int row = y - 1; row <= y + texture.Height; row++) rowRevisions[row] = revision;
                     Array.Clear(pixels, (y - 1) * AtlasWidth + x - 1, texture.Width + 2);
                     Array.Clear(pixels, (y + texture.Height) * AtlasWidth + x - 1, texture.Width + 2);
                     for (int row = 0; row < texture.Height; row++)
@@ -244,8 +262,10 @@ namespace PX86
                 rowHeight = Math.Max(rowHeight, texture.Height);
             }
 
-            usedRows = Math.Max(1, y + rowHeight + 1);
+            usedRows = Math.Clamp(y + rowHeight + 1, 1, AtlasHeight);
             atlasLastUsedRows = usedRows;
+            (previousPlacements, currentPlacements) = (currentPlacements, previousPlacements);
+            currentPlacements.Clear();
             RemapAtlasCommands(slots, packed);
         }
 
@@ -277,48 +297,153 @@ namespace PX86
 
     internal static class UIRasterCache
     {
-        private static readonly Dictionary<string, UIBitmap> textCache = new();
-        // Shared GDI text workspace: only cropped glyph masks enter the cache.
-        // Reusing this buffer avoids allocating a temporary full text rectangle
-        // for every different game title encountered while scrolling.
+        // All cached bitmaps are immutable. Eviction never recycles a pixel
+        // array still referenced by a canvas or a Vulkan atlas.
+        private sealed class BitmapCache<TKey> where TKey : notnull
+        {
+            private readonly Dictionary<TKey, LinkedListNode<(TKey Key, UIBitmap? Bitmap)>> items;
+            private readonly LinkedList<(TKey Key, UIBitmap? Bitmap)> recent = new();
+            private readonly int maxCount, maxBytes;
+            private long bytes;
+
+            internal BitmapCache(int maxCount, int maxBytes, IEqualityComparer<TKey>? comparer = null)
+            {
+                this.maxCount = maxCount;
+                this.maxBytes = maxBytes;
+                items = new(comparer);
+            }
+
+            internal bool Find(TKey key, out UIBitmap? bitmap)
+            {
+                if (!items.TryGetValue(key, out var node))
+                {
+                    bitmap = null;
+                    return false;
+                }
+                recent.Remove(node);
+                recent.AddFirst(node);
+                bitmap = node.Value.Bitmap;
+                return true;
+            }
+
+            internal void Add(TKey key, UIBitmap? bitmap)
+            {
+                if (items.TryGetValue(key, out var old)) Remove(old);
+                var node = recent.AddFirst((key, bitmap));
+                items.Add(key, node);
+                bytes += (bitmap?.Pixels.LongLength ?? 0) * sizeof(int);
+                while ((items.Count > maxCount || bytes > maxBytes) && items.Count > 1)
+                    Remove(recent.Last!);
+            }
+
+            private void Remove(LinkedListNode<(TKey Key, UIBitmap? Bitmap)> node)
+            {
+                items.Remove(node.Value.Key);
+                recent.Remove(node);
+                bytes -= (node.Value.Bitmap?.Pixels.LongLength ?? 0) * sizeof(int);
+            }
+
+            internal void Clear()
+            {
+                items.Clear();
+                recent.Clear();
+                bytes = 0;
+            }
+        }
+
+        private static readonly BitmapCache<(string Value, int Width, int Height, int FontHeight, bool Bold, bool Left, bool Right, bool Multiline)> textCache = new(512, 8 * 1024 * 1024);
         private static int[] textPixels = new int[2048 * 128];
-        private static readonly Dictionary<string, UIBitmap> pathCache = new(StringComparer.OrdinalIgnoreCase);
-        // Every GDB stays in RAM in its original encoded form. Only artwork
-        // used by the current/previous UI frame has a decoded CPU bitmap.
-        // Pixel arrays are reused after the Vulkan atlas has consumed the frame.
-        private static Dictionary<byte[], UIBitmap> visibleArtwork = new(ReferenceEqualityComparer.Instance);
-        private static Dictionary<byte[], UIBitmap> frameArtwork = new(ReferenceEqualityComparer.Instance);
-        private static readonly Stack<int[]> spareArtworkPixels = new();
+        private static readonly BitmapCache<string> pathCache = new(64, 16 * 1024 * 1024, StringComparer.OrdinalIgnoreCase);
+        private static readonly ConditionalWeakTable<byte[], UIBitmap> staticArtwork = new();
+        private static readonly BitmapCache<GameLibrary.ArtworkData> coverCache = new(96, 20 * 1024 * 1024);
+        private static readonly int[] staticArtworkWorkspace = new int[320 * 320];
+        private static readonly object coverLock = new();
+        private static readonly LinkedList<GameLibrary.ArtworkData> coverQueue = new();
+        private static readonly Dictionary<GameLibrary.ArtworkData, LinkedListNode<GameLibrary.ArtworkData>> queuedCovers = new();
+        private static GameLibrary.ArtworkData? decodingCover;
+        private static bool coverWorkerRunning;
+        private static int coverEpoch;
         private static readonly ConditionalWeakTable<int[], UIBitmap> pixelCache = new();
         private static readonly ConditionalWeakTable<int[], UIBitmap> immutablePixelCache = new();
 
-        public static void BeginArtworkFrame()
-        {
-            frameArtwork.Clear();
-        }
-
-        public static void EndArtworkFrame()
-        {
-            // Bitmaps that are no longer visible may now relinquish their
-            // buffers. Preserve objects used in both consecutive frames so
-            // the renderer can reuse its unchanged Vulkan atlas.
-            foreach (KeyValuePair<byte[], UIBitmap> item in visibleArtwork)
-                if (!frameArtwork.ContainsKey(item.Key))
-                    spareArtworkPixels.Push(item.Value.Pixels);
-
-            visibleArtwork.Clear();
-            (visibleArtwork, frameArtwork) = (frameArtwork, visibleArtwork);
-        }
-
         public static void ClearArtwork()
         {
-            foreach (UIBitmap bitmap in visibleArtwork.Values)
-                spareArtworkPixels.Push(bitmap.Pixels);
-            foreach (KeyValuePair<byte[], UIBitmap> item in frameArtwork)
-                if (!visibleArtwork.ContainsKey(item.Key))
-                    spareArtworkPixels.Push(item.Value.Pixels);
-            visibleArtwork.Clear();
-            frameArtwork.Clear();
+            lock (staticArtwork) staticArtwork.Clear();
+            lock (coverLock)
+            {
+                coverEpoch++;
+                coverCache.Clear();
+                coverQueue.Clear();
+                queuedCovers.Clear();
+            }
+        }
+
+        // Decode visible covers on one bounded worker. Rapid scrolling moves
+        // recent requests to the front and discards obsolete queued work.
+        public static UIBitmap? Artwork(GameLibrary.ArtworkData artwork)
+        {
+            lock (coverLock)
+            {
+                if (coverCache.Find(artwork, out UIBitmap? cached)) return cached;
+                if (ReferenceEquals(decodingCover, artwork)) return null;
+                if (queuedCovers.TryGetValue(artwork, out var existing))
+                {
+                    coverQueue.Remove(existing);
+                    coverQueue.AddFirst(existing);
+                    return null;
+                }
+                if (coverQueue.Count >= 24)
+                {
+                    queuedCovers.Remove(coverQueue.Last!.Value);
+                    coverQueue.RemoveLast();
+                }
+                queuedCovers.Add(artwork, coverQueue.AddFirst(artwork));
+                if (!coverWorkerRunning)
+                {
+                    coverWorkerRunning = true;
+                    _ = Task.Run(DecodeCovers);
+                }
+                return null;
+            }
+        }
+
+        private static void DecodeCovers()
+        {
+            int[] workspace = new int[320 * 320];
+            while (true)
+            {
+                GameLibrary.ArtworkData artwork;
+                int epoch;
+                lock (coverLock)
+                {
+                    if (coverQueue.Count == 0)
+                    {
+                        coverWorkerRunning = false;
+                        return;
+                    }
+                    artwork = coverQueue.First!.Value;
+                    coverQueue.RemoveFirst();
+                    queuedCovers.Remove(artwork);
+                    decodingCover = artwork;
+                    epoch = coverEpoch;
+                }
+                UIBitmap? bitmap = null;
+                try { bitmap = DecodeArtwork(artwork.Read(), workspace); }
+                catch (Exception error) when (error is System.IO.IOException or ArgumentException or System.Runtime.InteropServices.ExternalException) { }
+                lock (coverLock)
+                {
+                    if (epoch == coverEpoch) coverCache.Add(artwork, bitmap);
+                    decodingCover = null;
+                }
+            }
+        }
+
+        private static UIBitmap? DecodeArtwork(byte[] artwork, int[] workspace)
+        {
+            if (!UIImages.DecodeArtworkInto(artwork, artwork.Length, workspace, out int width, out int height)) return null;
+            int[] pixels = new int[width * height];
+            Array.Copy(workspace, pixels, pixels.Length);
+            return new UIBitmap(pixels, width, height);
         }
 
         public static UIBitmap Pixels(int[] pixels, int width, int height, bool opaque = false, bool immutable = false)
@@ -336,9 +461,8 @@ namespace PX86
                 if (string.IsNullOrEmpty(value) || width <= 0 || height <= 0) return null;
                 width = Math.Min(2044, width);
                 height = Math.Min(2044, height);
-                string key = fontHeight + ":" + bold + ":" + left + ":" + right + ":" + multiline
-                    + ":" + width + ":" + height + ":" + value;
-                if (textCache.TryGetValue(key, out UIBitmap? cached)) return cached;
+                var key = (value, width, height, fontHeight, bold, left, right, multiline);
+                if (textCache.Find(key, out UIBitmap? cached)) return cached;
                 int required = checked(width * height);
                 if (textPixels.Length < required)
                     Array.Resize(ref textPixels, required);
@@ -354,14 +478,17 @@ namespace PX86
                             rightEdge = Math.Max(rightEdge, x);
                             bottomEdge = Math.Max(bottomEdge, y);
                         }
-                if (rightEdge < leftEdge) return null;
+                if (rightEdge < leftEdge)
+                {
+                    textCache.Add(key, null);
+                    return null;
+                }
                 int croppedWidth = rightEdge - leftEdge + 1;
                 int croppedHeight = bottomEdge - topEdge + 1;
                 int[] cropped = new int[croppedWidth * croppedHeight];
                 for (int y = 0; y < croppedHeight; y++)
                     Array.Copy(pixels, (y + topEdge) * width + leftEdge, cropped, y * croppedWidth, croppedWidth);
                 cached = new UIBitmap(cropped, croppedWidth, croppedHeight, offsetX: leftEdge, offsetY: topEdge);
-                if (textCache.Count >= 256) textCache.Clear();
                 textCache.Add(key, cached);
                 return cached;
             }
@@ -370,35 +497,26 @@ namespace PX86
         public static UIBitmap? Path(string relativePath)
         {
             if (string.IsNullOrWhiteSpace(relativePath)) return null;
-            if (pathCache.TryGetValue(relativePath, out UIBitmap? cached)) return cached;
-            if (!UIImages.TryReadPixels(relativePath, null, out int[] pixels, out int width, out int height)) return null;
-            cached = new UIBitmap(pixels, width, height);
-            if (pathCache.Count >= 64) pathCache.Clear();
-            pathCache.Add(relativePath, cached);
-            return cached;
+            lock (pathCache)
+            {
+                if (pathCache.Find(relativePath, out UIBitmap? cached)) return cached;
+                if (!UIImages.TryReadPixels(relativePath, null, out int[] pixels, out int width, out int height)) return null;
+                cached = new UIBitmap(pixels, width, height);
+                pathCache.Add(relativePath, cached);
+                return cached;
+            }
         }
 
         public static UIBitmap? Artwork(byte[] artwork)
         {
             if (artwork == null || artwork.Length == 0) return null;
-            if (frameArtwork.TryGetValue(artwork, out UIBitmap? cached)) return cached;
-            if (visibleArtwork.TryGetValue(artwork, out cached))
+            lock (staticArtwork)
             {
-                frameArtwork.Add(artwork, cached);
+                if (staticArtwork.TryGetValue(artwork, out UIBitmap? cached)) return cached;
+                cached = DecodeArtwork(artwork, staticArtworkWorkspace);
+                if (cached != null) staticArtwork.Add(artwork, cached);
                 return cached;
             }
-
-            int[] pixels = spareArtworkPixels.Count > 0
-                ? spareArtworkPixels.Pop() : new int[320 * 320];
-            if (!UIImages.DecodeArtworkInto(artwork, artwork.Length, pixels, out int width, out int height))
-            {
-                spareArtworkPixels.Push(pixels);
-                return null;
-            }
-
-            cached = new UIBitmap(pixels, width, height);
-            frameArtwork.Add(artwork, cached);
-            return cached;
         }
     }
 }

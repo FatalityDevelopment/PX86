@@ -22,6 +22,10 @@ public sealed unsafe partial class Program
         hw.gpu.SaveState(writer); hw.pic.SaveState(writer);
     }
 
+    internal bool SaveCaches(BinaryWriter writer, string folder) => hw.ide.SaveCaches(writer, folder);
+    internal Action? ReadCaches(BinaryReader reader, string folder) => hw.ide.ReadCaches(reader, folder);
+    internal void CompactCaches(string folder, HashSet<UInt128> live) => hw.ide.CompactCaches(folder, live);
+
     internal void ReadState(BinaryReader reader, int version)
     {
         if (!cpu.memory.ram.CheckIdentity(reader) || reader.ReadByte() != hw.pci.Revision || !hw.ide.CheckMediaIdentity(reader))
@@ -56,6 +60,7 @@ public sealed unsafe partial class Program
         if (!loaded && stateLoadStarted) return HardwareUnavailable;
         if (loaded)
         {
+            ResetDirectLaunch(false);
             GameConsole.Audio.Clear();
             renderer.StateRestored();
         }

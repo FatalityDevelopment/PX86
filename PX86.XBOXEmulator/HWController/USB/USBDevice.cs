@@ -53,6 +53,10 @@ namespace PX86.XBOXEmulator.HWController
         {
             children[port] = child; ports[port] |= 0x10001;
         }
+        internal void Detach(int port)
+        {
+            children[port] = null; ports[port] = 0;
+        }
         internal void Reset()
         {
             Address = Configured = 0; pendingAddress = pendingConfiguration = -1;

@@ -132,6 +132,19 @@ namespace PX86.GCEmulator.GX
                 return 0;
             }
 
+            // A single draw can span all of RAM. When starting an
+            // empty batch, make room for its full range before scanning.
+            if (drawSlot == 0 && vertexArrayUsed[batch] != 0)
+            {
+                int pages = 0;
+                for (int i = 0; i < merged; i++)
+                    pages += vertexLayoutLastPage[slot, i] - vertexLayoutFirstPage[slot, i] + 1;
+                if (pages * RAM.GX_RAM_PAGE_SIZE > ArrayBufferBytes - vertexArrayUsed[batch])
+                {
+                    vertexArrayUsed[batch] = vertexMapUsed[batch] = 0;
+                    Array.Clear(vertexPageValid, batch * RAM.GX_RAM_PAGE_COUNT, RAM.GX_RAM_PAGE_COUNT);
+                }
+            }
             int requiredPages = 0;
             ulong changedLow = 0, changedHigh = 0;
             for (int i = 0; i < merged; i++)
@@ -159,19 +172,17 @@ namespace PX86.GCEmulator.GX
                 vertexMapUsed[batch] + mapWords > ArrayBufferBytes / 4) return 1;
             long started = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             int used = vertexArrayUsed[batch];
-            fixed (uint* source = RAM.MAIN_RAM)
+            uint* source = RAM.MAIN_RAM;
+            for (int i = 0; i < requiredPages; i++)
             {
-                for (int i = 0; i < requiredPages; i++)
-                {
-                    int page = vertexUploadPages[i];
-                    RAM.ResolveGpuWrites((uint)page * RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
-                    Buffer.MemoryCopy((byte*)source + page * RAM.GX_RAM_PAGE_SIZE,
-                        (byte*)drawMapped[4] + used, RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
-                    vertexPageOffsets[batch, page] = (uint)used / 4;
-                    used += RAM.GX_RAM_PAGE_SIZE;
-                    vertexPageVersions[batch, page] = RAM.GX_RAM_PAGE_STAMP[page];
-                    vertexPageValid[batch, page] = true;
-                }
+                int page = vertexUploadPages[i];
+                RAM.ResolveGpuWrites((uint)page * RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
+                Buffer.MemoryCopy((byte*)source + page * RAM.GX_RAM_PAGE_SIZE,
+                    (byte*)drawMapped[4] + used, RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
+                vertexPageOffsets[batch, page] = (uint)used / 4;
+                used += RAM.GX_RAM_PAGE_SIZE;
+                vertexPageVersions[batch, page] = RAM.GX_RAM_PAGE_STAMP[page];
+                vertexPageValid[batch, page] = true;
             }
             int mapUsed = vertexMapUsed[batch];
             for (int half = 0; half < 2; half++)

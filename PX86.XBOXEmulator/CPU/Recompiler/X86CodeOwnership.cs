@@ -6,178 +6,220 @@ namespace PX86.XBOXEmulator.CPU
 {
     internal static unsafe partial class JITx86_x86ia32
     {
-        private struct CodeOwner
+        // JIT cache pools in Unified Memory (MemoryLayout.JIT_HEADS / JIT_OWNERS), handed out
+        // while compiling and released together when the code cache is reset (Invalidate).
+        // Nothing is allocated from the host while the console runs.
+        private static int headsUsed;   // JitHeads[0] is never handed out
+        private static int ownerUsed;   // owner pool offset 0 means "no list"
+        private const int HeadReserve = 64, OwnerReserve = 16 << 20;
+
+        // Head-owner lists grow a few references at a time. Free lists per capacity class:
+        // pool offset of the first free list (0 = none); a free list's Count holds the next.
+        private const int OwnerClasses = 40;
+        private static readonly int[] ownerClassCapacity = OwnerClassCapacities();
+        private static readonly int[] ownerFree = new int[OwnerClasses];
+        private static int[] OwnerClassCapacities()
         {
-            public nint Head;
-            public nint Entry;
+            int[] capacity = new int[OwnerClasses];
+            int value = 2;
+            for (int i = 0; i < OwnerClasses; i++)
+            {
+                capacity[i] = value;
+                value = value < 8 ? value + 2 : (value + (value >> 1) + 1) & ~1;
+            }
+            return capacity;
         }
 
-        // Same native chunk/size-class owner-list allocator as EE/IOP. Only
-        // instruction cache entries point to these lists; no managed per-word
-        // arrays or pinned per-list objects are created.
-        private sealed unsafe class OwnerStore
+        private static void ResetJitPools()
         {
-            private const int HeaderBytes = 8;
-            private const int ChunkBytes = 4 << 20;
-            private const int Classes = 24;
-            private long[] chunks = new long[64];
-            private int chunkCount;
-            private int chunkIndex = -1;
-            private int chunkUsed = ChunkBytes;
-            private readonly long[] freeHeads = new long[Classes];
-
-            internal static int Capacity(CodeOwner* list) => list == null ? 0 : ((int*)list)[-2];
-            internal CodeOwner* Allocate(int minimumCapacity)
-            {
-                int sizeClass = 0;
-                while ((4 << sizeClass) < minimumCapacity) sizeClass++;
-                int capacity = 4 << sizeClass;
-                long previous = freeHeads[sizeClass];
-                if (previous != 0)
-                {
-                    CodeOwner* reused = (CodeOwner*)previous;
-                    freeHeads[sizeClass] = *(long*)reused;
-                    return reused;
-                }
-                int blockBytes = HeaderBytes + capacity * sizeof(CodeOwner);
-                if (chunkUsed + blockBytes > ChunkBytes)
-                {
-                    chunkIndex++;
-                    if (chunkIndex == chunkCount)
-                    {
-                        if (chunkCount == chunks.Length) Array.Resize(ref chunks, chunks.Length * 2);
-                        chunks[chunkCount++] = (long)NativeMemory.AlignedAlloc(ChunkBytes, 64);
-                    }
-                    chunkUsed = 0;
-                }
-                byte* block = (byte*)chunks[chunkIndex] + chunkUsed;
-                chunkUsed += blockBytes;
-                CodeOwner* list = (CodeOwner*)(block + HeaderBytes);
-                ((int*)list)[-2] = capacity;
-                ((int*)list)[-1] = sizeClass;
-                return list;
-            }
-            internal void Free(CodeOwner* list)
-            {
-                if (list == null) return;
-                int sizeClass = ((int*)list)[-1];
-                *(long*)list = freeHeads[sizeClass];
-                freeHeads[sizeClass] = (long)list;
-            }
-            internal void ReleaseAll()
-            {
-                Array.Clear(freeHeads);
-                chunkIndex = -1;
-                chunkUsed = ChunkBytes;
-            }
-            internal void Dispose()
-            {
-                for (int i = 0; i < chunkCount; i++)
-                    NativeMemory.AlignedFree((void*)chunks[i]);
-                chunkCount = 0;
-                ReleaseAll();
-            }
+            headsUsed = 1;
+            ownerUsed = 16;
+            Array.Clear(ownerFree);
         }
 
-        private static readonly OwnerStore owners = new();
+        // Below the reserve a compile first resets the code cache, like a full arena.
+        private static bool JitPoolsLow() =>
+            headsUsed > MemoryLayout.JIT_HEAD_CAPACITY - HeadReserve || MemoryLayout.JIT_OWNER_BYTES - ownerUsed < OwnerReserve;
 
-        private static bool LiveOwner(CodeOwner item)
+        private static JitCacheEntry* CacheEntry(uint physical)
         {
-            if (item.Head == 0 || item.Entry == 0) return false;
-            Assembly.ICacheEntry* head = (Assembly.ICacheEntry*)item.Head;
-            return head->cacheValid != 0 && head->isBlockHead != 0 &&
-                head->isBlockJit != 0 && head->x86Count != 0 &&
-                head->x86DelegatePtr == item.Entry;
+            if (physical < RAM.SIZE_RAM) return cpu.RAM_JitCache + physical;
+            if (physical >= RAM.FLASH_BASE) return cpu.ROM_JitCache + (physical - RAM.FLASH_BASE);
+            return null;
         }
 
-        // Called while compiling, not on the execution fast path. A word's
-        // reverse owners are pruned in place, then the new head is appended.
-        private static void AddOwner(Assembly.ICacheEntry* child, nint head, nint entry)
+        // JitCacheEntry.Head is relative to the entry's own cache (RAM or ROM table).
+        private static byte* CacheBase(uint physical) =>
+            physical < RAM.SIZE_RAM ? (byte*)cpu.RAM_JitCache : (byte*)cpu.ROM_JitCache;
+
+        private static JitHead* HeadAt(uint physical)
         {
-            CodeOwner* owners = (CodeOwner*)child->blockOwners;
-            int capacity = OwnerStore.Capacity(owners);
-            int count = child->ownerCount;
-            if (count < 0) count = 0;
-            if (count > capacity) count = capacity;
+            JitCacheEntry* entry = CacheEntry(physical);
+            return entry == null || entry->Head == 0 ? null : (JitHead*)(CacheBase(physical) + entry->Head);
+        }
+
+        // A compiled byte's page holds code: stores to it take the code-write check.
+        private static void MarkCode(uint physical)
+        {
+            if ((Volatile.Read(ref codePages[physical >> 12]) & 1) != 0) return;
+            OrPageFlags(physical >> 12, 1);
+            if (physical < RAM.SIZE_RAM) FastClearWritePhysical(physical >> 12);
+        }
+
+        private static JitCacheEntry* CodeEntry(uint physical)
+        {
+            MarkCode(physical);
+            return CacheEntry(physical);
+        }
+
+        private static JitHead* AllocateHead(uint physical)
+        {
+            JitCacheEntry* entry = CodeEntry(physical);
+            if (entry->Head == 0)
+            {
+                if (headsUsed >= MemoryLayout.JIT_HEAD_CAPACITY)
+                    throw new InvalidOperationException("Xbox JIT head pool exhausted.");
+                JitHead* head = cpu.JitHeads + headsUsed++;
+                *head = default;
+                entry->Head = (uint)((byte*)head - CacheBase(physical));
+            }
+            return (JitHead*)(CacheBase(physical) + entry->Head);
+        }
+
+        private static OwnerList* OwnerListAt(uint offset) => (OwnerList*)(cpu.JitOwners + offset);
+        private static uint* OwnerRefs(OwnerList* list) => (uint*)((byte*)list + OwnerList.RefsOffset);
+        private static uint OwnerRef(JitHead* head) => ((uint)(head - cpu.JitHeads) << 8) | head->Generation;
+        private static JitHead* OwnerHead(uint reference) => cpu.JitHeads + (reference >> 8);
+
+        private static int OwnerClass(int capacity)
+        {
+            int index = 0;
+            while (ownerClassCapacity[index] < capacity) index++;
+            return index;
+        }
+
+        private static uint AllocateOwnerList(int minimum)
+        {
+            int index = OwnerClass(minimum);
+            uint offset = (uint)ownerFree[index];
+            OwnerList* list;
+            if (offset != 0)
+            {
+                list = OwnerListAt(offset);
+                ownerFree[index] = list->Count;
+            }
+            else
+            {
+                int bytes = OwnerList.RefsOffset + ownerClassCapacity[index] * sizeof(uint);
+                if (bytes > MemoryLayout.JIT_OWNER_BYTES - ownerUsed)
+                    throw new InvalidOperationException("Xbox JIT head-owner pool exhausted.");
+                offset = (uint)ownerUsed;
+                ownerUsed += bytes;
+                list = OwnerListAt(offset);
+                list->Capacity = ownerClassCapacity[index];
+            }
+            list->Count = 0;
+            return offset;
+        }
+
+        private static void FreeOwnerList(uint offset)
+        {
+            OwnerList* list = OwnerListAt(offset);
+            int index = OwnerClass(list->Capacity);
+            list->Count = ownerFree[index];
+            ownerFree[index] = (int)offset;
+        }
+
+        // The reference still names the head's current publication.
+        private static bool LiveOwner(uint reference)
+        {
+            JitHead* head = OwnerHead(reference);
+            return head->Generation == (byte)reference && head->cacheValid != 0 && head->isBlockHead != 0 &&
+                head->isBlockJit != 0 && head->x86Count != 0 && head->x86DelegatePtr != 0;
+        }
+
+        // Called while compiling, not on the execution fast path. A byte's
+        // head-owner list is pruned in place, then the new head is appended.
+        private static void AddOwner(JitCacheEntry* child, JitHead* head)
+        {
+            uint reference = OwnerRef(head);
+            OwnerList* list = child->Owners != 0 ? OwnerListAt(child->Owners) : null;
+            int capacity = list != null ? list->Capacity : 0;
+            int count = list != null ? Math.Clamp(list->Count, 0, capacity) : 0;
+            uint* refs = list != null ? OwnerRefs(list) : null;
             // Append while there is room: invalidation ignores stale owners
             // (LiveOwner) and a duplicate only invalidates the same head twice.
             // A full list is pruned (dead and duplicate owners) before growing.
-            if (owners != null && count < capacity)
+            if (list != null && count < capacity)
             {
                 // Overlapping IA-32 instruction streams may name the same
-                // source byte twice during one CFG scan. Do not add the
-                // same reverse owner twice.
-                if (count != 0 && owners[count - 1].Head == head && owners[count - 1].Entry == entry)
-                    return;
-                owners[count] = new CodeOwner { Head = head, Entry = entry };
-                child->ownerCount = count + 1;
+                // source byte twice during one CFG scan.
+                if (count != 0 && refs[count - 1] == reference) return;
+                refs[count] = reference;
+                list->Count = count + 1;
                 return;
             }
             int dst = 0;
             bool present = false;
             for (int i = 0; i < count; i++)
             {
-                CodeOwner item = owners[i];
-                bool sameEntry = item.Head == head && item.Entry == entry;
-                if (sameEntry && present) continue;
-                if (sameEntry) present = true;
+                uint item = refs[i];
+                bool same = item == reference;
+                if (same && present) continue;
+                if (same) present = true;
                 // The head is published only after its child references have
-                // been registered. Keep the in-progress head even though its
-                // publication gate is not yet enabled.
-                if (sameEntry || LiveOwner(item)) owners[dst++] = item;
+                // been registered. Keep the in-progress head.
+                if (same || LiveOwner(item)) refs[dst++] = item;
             }
-            if (present) { child->ownerCount = dst; return; }
-            if (owners == null || dst == capacity)
+            if (present) { list!->Count = dst; return; }
+            if (list == null || dst == capacity)
             {
-                CodeOwner* next = JITx86_x86ia32.owners.Allocate(capacity == 0 ? 4 : capacity * 2);
-                for (int i = 0; i < dst; i++) next[i] = owners[i];
-                JITx86_x86ia32.owners.Free(owners);
-                owners = next;
-                child->blockOwners = (nint)owners;
+                uint grown = AllocateOwnerList(dst + 1);
+                OwnerList* next = OwnerListAt(grown);
+                uint* nextRefs = OwnerRefs(next);
+                for (int i = 0; i < dst; i++) nextRefs[i] = refs[i];
+                if (list != null) FreeOwnerList(child->Owners);
+                child->Owners = grown;
+                list = next;
+                refs = nextRefs;
             }
-            owners[dst++] = new CodeOwner { Head = head, Entry = entry };
-            child->ownerCount = dst;
+            refs[dst++] = reference;
+            list->Count = dst;
         }
 
-        private static Assembly.ICacheEntry* PhysicalICache(uint physical)
-        {
-            if (physical < RAM.SIZE_RAM)
-                return cpu.ramInstructionPointer[physical];
-            if (physical >= RAM.FLASH_BASE)
-                return cpu.romInstructionPointer[physical - RAM.FLASH_BASE];
-            return null;
-        }
-
-        private static Assembly.ICacheEntry* AllocateICache(uint physical)
-        {
-            Assembly.ICacheEntry** slot = physical < RAM.SIZE_RAM
-                ? cpu.ramInstructionPointer + physical
-                : cpu.romInstructionPointer + (physical - RAM.FLASH_BASE);
-            if (*slot == null)
-            {
-                *slot = (Assembly.ICacheEntry*)NativeMemory.AllocZeroed((nuint)sizeof(Assembly.ICacheEntry));
-                if ((Volatile.Read(ref codePages[physical >> 12]) & 1) == 0)
-                {
-                    OrPageFlags(physical >> 12, 1);
-                    if (physical < RAM.SIZE_RAM) FastClearWritePhysical(physical >> 12);
-                }
-            }
-            return *slot;
-        }
-
-        private static void RegisterBlockOwners(Assembly.ICacheEntry* head, nint entry, int count)
+        private static void RegisterBlockOwners(JitHead* head, int count)
         {
             for (int i = 0; i < count; i++)
-            {
-                Assembly.ICacheEntry* child = AllocateICache(sourceBytes[i]);
-                AddOwner(child, (nint)head, entry);
-            }
+                AddOwner(CodeEntry(sourceBytes[i]), head);
         }
 
-        private static void Unpublish(Assembly.ICacheEntry* head)
+        // Every withdrawn or replaced published entry ends all link cells.
+        internal static void AdvanceLinkGeneration() { if (state != null) (*(uint*)((byte*)state + CPU.LinkGenerationOffset))++; }
+
+        // A breakpoint was set or cleared here: withdraw every block holding the byte, and
+        // forget remembered sections (one may hold it) so none is republished around it.
+        internal static void DropCode(uint physical)
+        {
+            if (codePages == null) return;
+            sharedSections.Clear();
+            JitCacheEntry* entry = CacheEntry(physical);
+            if (entry == null || *(ulong*)entry == 0) return;
+            if (entry->Head != 0) Unpublish((JitHead*)(CacheBase(physical) + entry->Head));
+            if (entry->Owners == 0) return;
+            OwnerList* list = OwnerListAt(entry->Owners);
+            uint* refs = OwnerRefs(list);
+            int count = Math.Min(list->Count, list->Capacity);
+            for (int i = 0; i < count; i++)
+                if (LiveOwner(refs[i]))
+                    Unpublish(OwnerHead(refs[i]));
+            list->Count = 0;
+        }
+
+        private static void Unpublish(JitHead* head)
         {
             if (head->x86DelegatePtr == 0)
                 return;
+            AdvanceLinkGeneration();
             head->cacheValid = 0;
             head->x86Count = 0;
             head->x86DelegatePtr = 0;
@@ -250,12 +292,17 @@ namespace PX86.XBOXEmulator.CPU
         {
             if (end <= start || codePages == null) return;
             SetLines(CPU.SurfaceLinesOffset, start, end);
+            // One pass over the fill log for the freshly armed span (not one
+            // per page): pages already watched have no write entry to clear.
+            uint first = uint.MaxValue, last = 0;
             for (uint page = start >> 12; page <= (end - 1) >> 12; page++)
                 if ((Volatile.Read(ref codePages[page]) & 6) == 0)
                 {
                     OrPageFlags(page, 2);
-                    FastClearWritePhysical(page);
+                    if (first == uint.MaxValue) first = page;
+                    last = page;
                 }
+            if (first != uint.MaxValue) FastClearWritePhysical(first, last - first + 1);
         }
         // Renderer thread, decoded texture cache: watch these pages again, also
         // those a CPU store already marked dirty (the texture is decoded after
@@ -345,22 +392,29 @@ namespace PX86.XBOXEmulator.CPU
                     offset = page == (offset >> 12) ? (offset | 0xFFFUL) + 1 : page << 12;
                     continue;
                 }
-                Assembly.ICacheEntry* child = PhysicalICache((uint)offset++);
-                if (child == null)
+                uint physical = (uint)offset++;
+                JitCacheEntry* child = CacheEntry(physical);
+                if (child == null || *(ulong*)child == 0)
                     continue;
-                if (!recorded && (child->x86DelegatePtr != 0 || child->ownerCount != 0))
+                JitHead* own = child->Head != 0 ? (JitHead*)(CacheBase(physical) + child->Head) : null;
+                OwnerList* list = child->Owners != 0 ? OwnerListAt(child->Owners) : null;
+                if (!recorded && (own != null && own->x86DelegatePtr != 0 || list != null && list->Count != 0))
                 {
                     RecordCodeWrite(address, width);
                     recorded = true;
                 }
-                child->cacheValid = 0;
-                Unpublish(child);
-                CodeOwner* list = (CodeOwner*)child->blockOwners;
-                int count = Math.Min(child->ownerCount, OwnerStore.Capacity(list));
+                if (own != null)
+                {
+                    own->cacheValid = 0;
+                    Unpublish(own);
+                }
+                if (list == null) continue;
+                uint* refs = OwnerRefs(list);
+                int count = Math.Min(list->Count, list->Capacity);
                 for (int i = 0; i < count; i++)
-                    if (LiveOwner(list[i]))
-                        Unpublish((Assembly.ICacheEntry*)list[i].Head);
-                child->ownerCount = 0;
+                    if (LiveOwner(refs[i]))
+                        Unpublish(OwnerHead(refs[i]));
+                list->Count = 0;
             }
         }
     }

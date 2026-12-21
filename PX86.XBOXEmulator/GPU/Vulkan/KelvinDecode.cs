@@ -21,11 +21,15 @@ namespace PX86.XBOXEmulator.GPU
     // the batch writes (render to texture, shadow maps) is decoded in command
     // order (above native size only) at the draw that uses it, after the resolves the software sampler
     // would have observed, and again only after a later GPU write that
-    // overlaps its memory. Mipmapped border-addressed, volume and 16-bit
-    // luminance textures keep the software sampler.
+    // overlaps its memory. Volume and 16-bit luminance textures keep the
+    // software sampler.
     public sealed unsafe partial class XboxVulkan
     {
-        private const int DecodedEntries = 64, DecodedImageLimit = 1024;
+        // Texture/sampler pairs one batch can bind (KelvinFragment.glsl declares
+        // the same array; the index has 8 bits). Draws past it run the software
+        // sampler per pixel, and those are a frame's last draws: the blended
+        // full-screen layers, where that costs most.
+        private const int DecodedEntries = 160, DecodedImageLimit = 1024;
         private const ulong DecodeScratchBytes = 32ul << 20; // scratch head, free at batch start
         private const VkFormat DecodedFormat = VkFormat.R16G16B16A16Unorm, DecodedDepthFormat = VkFormat.R32Sfloat;
         private bool depthDecodeLinear;
@@ -142,6 +146,7 @@ namespace PX86.XBOXEmulator.GPU
                 var stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = module, pName = entry };
                 var info = new VkComputePipelineCreateInfo { stage = stage, layout = decodePipelineLayout };
                 status = api.vkCreateComputePipeline(kelvinPipelineCache, info, out decodePipeline);
+                ShaderBuild.Step();
             }
             api.vkDestroyShaderModule(module);
             if (status != VkResult.Success) { ErrorContext = $"Xbox texture decode pipeline: {status}."; return -2; }
@@ -257,6 +262,21 @@ namespace PX86.XBOXEmulator.GPU
             return false;
         }
 
+        // Some write range has End > start and Start < end. The ranges are
+        // sorted and merged (MergeIntervals): the first with End > start has
+        // the lowest Start of those.
+        private bool IntersectsBatchWrites(uint start, uint end)
+        {
+            int lo = 0, hi = surfaceWriteRanges.Count;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (surfaceWriteRanges[mid].End <= start) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo < surfaceWriteRanges.Count && surfaceWriteRanges[lo].Start < end;
+        }
+
         private bool OverlapsBatchWrites(uint address, uint length)
         {
             if (length == 0) return false;
@@ -293,10 +313,8 @@ namespace PX86.XBOXEmulator.GPU
             {
                 List<TextureKey>? stale = null;
                 foreach (var (key, cached) in textureCache)
-                    foreach (SurfaceInterval range in surfaceWriteRanges)
-                        if ((cached.Start < range.End && range.Start < cached.End) ||
-                            (cached.PaletteStart < range.End && range.Start < cached.PaletteEnd))
-                        { (stale ??= new()).Add(key); break; }
+                    if (IntersectsBatchWrites(cached.Start, cached.End) || IntersectsBatchWrites(cached.PaletteStart, cached.PaletteEnd))
+                        (stale ??= new()).Add(key);
                 if (stale != null) foreach (TextureKey key in stale) DropCachedTexture(key, textureCache[key]);
             }
             uint[] words = BatchDrawState;
@@ -322,18 +340,18 @@ namespace PX86.XBOXEmulator.GPU
                     bool ordered = OverlapsBatchWrites(words[e], length) || OverlapsBatchWrites(words[e + 8], words[e + 9] * 4);
                     // A texture the batch writes is decoded at its use only above
                     // native size (at native size the per-batch decode outweighs
-                    // the sampling it saves) and only if the scaled attachment
-                    // itself cannot serve it (CaptureEnhancedTextures' formats).
-                    if (ordered && (!Enhanced || (type is 0x05 or 0x06 or 0x07 or 0x11 or 0x12 or 0x1E && words[e + 6] == 1 && words[e + 11] == 0))) continue;
+                    // the sampling it saves). Where the scaled attachment serves it
+                    // at that draw, its ordered decode is skipped (RecordOrderedDecodes);
+                    // otherwise the draw samples the decoded image, not the software path.
+                    if (ordered && !Enhanced) continue;
                     uint filter = words[registers + 0x19F4 / 4 + stage];
                     uint minFilter = (filter >> 16) & 63, magFilter = (filter >> 24) & 15;
                     uint storedLevels = Math.Clamp(words[e + 6], 1u, 15u);
                     bool mipmapped = pitch == 0 && storedLevels > 1 && minFilter >= 3;
                     bool linearMin = mipmapped ? minFilter is 4 or 6 : minFilter == 2;
                     bool linearMag = mipmapped ? linearMin : magFilter == 2;
-                    // Border addressing reads the decoded base level with the
+                    // Border addressing reads the decoded levels with the
                     // software sampler's taps (the shader's decodedBorder).
-                    if ((u == 4 || v == 4) && mipmapped) continue;
                     if (depth && !depthDecodeLinear && (linearMin || linearMag || (mipmapped && minFilter is 5 or 6))) continue;
                     int sampler = DecodedSamplerIndex(linearMin, linearMag, mipmapped && minFilter is 5 or 6, u, v);
                     uint levels = pitch != 0 ? 1 : Math.Min(storedLevels, (uint)BitOperations.Log2(Math.Max(width, height)) + 1);
@@ -341,6 +359,8 @@ namespace PX86.XBOXEmulator.GPU
                     var key = new TextureKey(words[e], length, type, width, height, pitch, levels, words[e + 11], words[e + 8], words[e + 9]);
                     if (!batchDecodeIndex.TryGetValue(key, out int texture))
                     {
+                        // No descriptor entry left for a new texture: the draw uses the software sampler.
+                        if (decodedEntryCount == DecodedEntries) continue;
                         uint textureStart = words[e], textureEnd = words[e] + length;
                         uint paletteStart = words[e + 8], paletteEnd = words[e + 8] + words[e + 9] * 4;
                         textureCache.TryGetValue(key, out CachedTexture? cached);
@@ -440,22 +460,22 @@ namespace PX86.XBOXEmulator.GPU
         {
             if (dummyDecoded != null && dummyDecoded.Layout != VkImageLayout.ShaderReadOnlyOptimal)
                 ImageLayoutBarrier(dummyDecoded, VkImageLayout.ShaderReadOnlyOptimal);
-            Span<int> pending = stackalloc int[DecodedEntries];
+            int[] pending = new int[batchDecodes.Count];
             int count = 0;
             for (int i = 0; i < batchDecodes.Count; i++) if (!batchDecodes[i].Ordered && !batchDecodes[i].Current) pending[count++] = i;
-            RecordDecodes(pending[..count]);
+            RecordDecodes(pending.AsSpan(0, count));
         }
 
         // Before a draw that samples textures the batch writes: decode those not
         // decoded since the last GPU write to guest memory. Caller has ended the
         // rendering scope and flushed every attachment the draw depends on.
-        private bool OrderedDecodePending(int start)
+        private bool OrderedDecodePending(int start, bool useColor)
         {
             if (staleOrderedDecodes == 0 || !drawDecoded.TryGetValue(start, out ulong packed)) return false;
             for (int stage = 0; stage < 4; stage++)
             {
                 uint entry = (uint)(packed >> (stage * 16)) & 0xFFFF;
-                if (entry == 0) continue;
+                if (entry == 0 || AttachmentServes(start, stage, useColor)) continue;
                 if (batchDecodes[decodedEntries[entry - 1].Texture].Stale) return true;
             }
             return false;
@@ -476,7 +496,10 @@ namespace PX86.XBOXEmulator.GPU
                 }
             }
         }
-        private void RecordOrderedDecodes(int start)
+        // The scaled attachment serves this stage (it wins over a decoded image).
+        private bool AttachmentServes(int start, int stage, bool useColor) =>
+            AnyEnhancedColor && EnhancedTexture(start, stage, useColor, out _, out _, out _);
+        private void RecordOrderedDecodes(int start, bool useColor)
         {
             if (staleOrderedDecodes == 0 || !drawDecoded.TryGetValue(start, out ulong packed)) return;
             Span<int> pending = stackalloc int[4];
@@ -484,7 +507,7 @@ namespace PX86.XBOXEmulator.GPU
             for (int stage = 0; stage < 4; stage++)
             {
                 uint entry = (uint)(packed >> (stage * 16)) & 0xFFFF;
-                if (entry == 0) continue;
+                if (entry == 0 || AttachmentServes(start, stage, useColor)) continue;
                 int texture = decodedEntries[entry - 1].Texture;
                 BatchDecode decode = batchDecodes[texture];
                 if (!decode.Stale) continue;
@@ -557,6 +580,18 @@ namespace PX86.XBOXEmulator.GPU
             foreach (BatchDecode decode in batchDecodes) { decode.Image.LastUse = submitted; decode.Image.InBatch = false; }
         }
 
+        // After the attachment capture: a stage still pointing at a stale ordered
+        // decode (not recorded for this draw) samples guest memory instead.
+        private void DropStaleDecodes(KelvinRasterPush* push, int start)
+        {
+            if (staleOrderedDecodes == 0 || !drawDecoded.TryGetValue(start, out ulong packed)) return;
+            for (int stage = 0; stage < 4; stage++)
+            {
+                uint entry = (uint)(packed >> (stage * 16)) & 0xFFFF;
+                if (entry == 0 || (push->Index[stage] & 255) != 0 || (push->Index[stage] >> 8) != entry) continue;
+                if (batchDecodes[decodedEntries[entry - 1].Texture].Stale) push->Index[stage] = 0;
+            }
+        }
         private void CaptureDecodedTextures(KelvinRasterPush* push, int start)
         {
             if (drawDecoded.Count == 0 || !drawDecoded.TryGetValue(start, out ulong packed)) return;

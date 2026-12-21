@@ -1,6 +1,6 @@
 namespace PX86.PS2Emulator.Memory
 {
-    public static class RAM
+    public static unsafe class RAM
     {
         //========================================================================================================== Register Memory
         // Memory Backings for CPU Registers
@@ -23,7 +23,7 @@ namespace PX86.PS2Emulator.Memory
         // EXPANSION PACK MEMORY
         // Physical : 0x05400000 - 0x058FFFFF
         public const uint SIZE_EE_EXPANSION_RAM = 0x00400000;
-        public static readonly uint[] EE_EXPANSION_RAM = new uint[SIZE_EE_EXPANSION_RAM / 4];
+        public static readonly uint* EE_EXPANSION_RAM = (uint*)(UnifiedMemory.Base + MemoryLayout.EE_EXPANSION_RAM);
 
         //----------------------------------------------------------------------------------------------------------
         // EE MAIN RAM
@@ -33,13 +33,13 @@ namespace PX86.PS2Emulator.Memory
         // KSEG0    : 0x80000000 - 0x81FFFFFF  (cached)
         // KSEG1    : 0xA0000000 - 0xA1FFFFFF  (uncached)
         public const uint SIZE_EE = 0x02000000;
-        public static readonly uint[] EE = new uint[SIZE_EE / 4];
+        public static readonly uint* EE = (uint*)(UnifiedMemory.Base + MemoryLayout.EE);
 
         //----------------------------------------------------------------------------------------------------------
         // EE SCRATCHPAD
         // Physical : 0x70000000 - 0x70003FFF
         public const uint SIZE_EE_SCRATCHPAD = 0x00004000;
-        public static readonly uint[] EE_SCRATCHPAD = new uint[SIZE_EE_SCRATCHPAD / 4];
+        public static readonly uint* EE_SCRATCHPAD = (uint*)(UnifiedMemory.Base + MemoryLayout.EE_SCRATCHPAD);
 
         //----------------------------------------------------------------------------------------------------------
         // EE HARDWARE REGISTERS
@@ -61,7 +61,7 @@ namespace PX86.PS2Emulator.Memory
         // Mirror   : 0x9FC00000 - 0x9FFFFFFF
         // Mirror   : 0xBFC00000 - 0xBFFFFFFF
         public const uint SIZE_ROM0 = 0x00400000;
-        public static readonly uint[] ROM0 = new uint[SIZE_ROM0 / 4];
+        public static readonly uint* ROM0 = (uint*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(SIZE_ROM0);
 
         //----------------------------------------------------------------------------------------------------------
         // ROM1
@@ -98,7 +98,7 @@ namespace PX86.PS2Emulator.Memory
         // EE View  : 0x1C000000 - 0x1C1FFFFF
         // Mirror   : 0xBC000000 - 0xBC1FFFFF
         public const uint SIZE_IOP = 0x00200000;
-        public static readonly uint[] IOP = new uint[SIZE_IOP / 4];
+        public static readonly uint* IOP = (uint*)(UnifiedMemory.Base + MemoryLayout.IOP);
 
         //----------------------------------------------------------------------------------------------------------
         // PS1 Expansion RAM
@@ -106,14 +106,14 @@ namespace PX86.PS2Emulator.Memory
         // Mirror   : 0x9F000000 - 0x9C00FFFF
         // Mirror   : 0xBF000000 - 0xBC00FFFF
         public const uint SIZE_PS1_EXPANSION = 0x00010000;
-        public static readonly uint[] PS1_EXPANSION = new uint[SIZE_PS1_EXPANSION / 4];
+        public static readonly uint* PS1_EXPANSION = (uint*)(UnifiedMemory.Base + MemoryLayout.PS1_EXPANSION);
 
         //----------------------------------------------------------------------------------------------------------
         // IOP SCRATCHPAD
         // Physical : 0x1F800000 - 0x1F8003FF (IOP-local canonical)
         // Mirror   : 0xBF800000 - 0xBF8003FF
         public const uint SIZE_IOP_SCRATCHPAD = 0x00001000;
-        public static readonly uint[] IOP_SCRATCHPAD = new uint[SIZE_IOP_SCRATCHPAD / 4];
+        public static readonly uint* IOP_SCRATCHPAD = (uint*)(UnifiedMemory.Base + MemoryLayout.IOP_SCRATCHPAD);
 
         //----------------------------------------------------------------------------------------------------------
         // CDVD REGISTERS
@@ -140,7 +140,7 @@ namespace PX86.PS2Emulator.Memory
         // Physical : N/A - N/A
         // Mirror   : N/A - N/A
         public const uint SIZE_SPU2_RAM = 0x00200000;
-        public static readonly uint[] SPU2_RAM = new uint[SIZE_SPU2_RAM / 4];
+        public static readonly uint* SPU2_RAM = (uint*)(UnifiedMemory.Base + MemoryLayout.SPU2_RAM);
 
         //----------------------------------------------------------------------------------------------------------
         // CONFIG REGISTERS
@@ -154,7 +154,7 @@ namespace PX86.PS2Emulator.Memory
         // Physical : 0xFFFE0000 - 0xFFFFFFFF
         // Special CPU control / cache-related region. Small explicit region is fine for decode completeness.
         public const uint SIZE_KSEG3 = 0x00020000;
-        public static readonly uint[] KSEG3 = new uint[SIZE_KSEG3 / 4];
+        public static readonly uint* KSEG3 = (uint*)(UnifiedMemory.Base + MemoryLayout.KSEG3);
 
         //----------------------------------------------------------------------------------------------------------
         // 0x0BC1xxxx SPECIAL WINDOW
@@ -162,7 +162,7 @@ namespace PX86.PS2Emulator.Memory
         // Size here is a placeholder decode page. If your working model already treats this as a page-sized region,
         // keep it explicit until you discover the exact device semantics.
         public const uint SIZE_0BC1 = 0x00010000;
-        public static readonly uint[] _0BC1 = new uint[SIZE_0BC1 / 4];
+        public static readonly uint* _0BC1 = (uint*)(UnifiedMemory.Base + MemoryLayout._0BC1);
 
         //----------------------------------------------------------------------------------------------------------
         // VU0 MEMORIES
@@ -188,7 +188,7 @@ namespace PX86.PS2Emulator.Memory
         // GS LOCAL MEMORY (eDRAM / video memory)
         // Size : 4MB
         public const uint SIZE_GS_LOCAL = 0x00400000;
-        public static readonly uint[] GS_LOCAL = new uint[SIZE_GS_LOCAL / 4];
+        public static readonly uint* GS_LOCAL = (uint*)(UnifiedMemory.Base + MemoryLayout.GS_LOCAL);
 
         //----------------------------------------------------------------------------------------------------------
         // IOP SIF REGISTERS
@@ -204,14 +204,14 @@ namespace PX86.PS2Emulator.Memory
         // Mirror  : (none)
         // Size    : 0x00020000  // 128 KB, same as EE KSEG3
         public const uint SIZE_IOP_KSEG3 = 0x00020000;
-        public static readonly uint[] IOP_KSEG3 = new uint[SIZE_IOP_KSEG3 / 4];
+        public static readonly uint* IOP_KSEG3 = (uint*)(UnifiedMemory.Base + MemoryLayout.IOP_KSEG3);
 
         //----------------------------------------------------------------------------------------------------------
         // IOP ISC (Isolated Cache, not a designated memory region)
         // Virtual : n/a
         // Mirror  : (none)
         public const uint SIZE_IOP_ISC = 0x00010000;
-        public static readonly uint[] IOP_ISC = new uint[SIZE_IOP_ISC / 4];
+        public static readonly uint* IOP_ISC = (uint*)(UnifiedMemory.Base + MemoryLayout.IOP_ISC);
 
         //----------------------------------------------------------------------------------------------------------
         // DEV9 / Expansion Bus
@@ -219,9 +219,46 @@ namespace PX86.PS2Emulator.Memory
         // Mirror   : (none)
         // Size     : 0x01000000
         public const uint SIZE_DEV9 = 0x01000000;
-        public static readonly uint[] DEV9 = new uint[SIZE_DEV9 / 4];
+        public static readonly uint* DEV9 = (uint*)(UnifiedMemory.Base + MemoryLayout.DEV9);
 
-        public static void FlushRAM(uint[] ram, uint startAddr, uint endAddr)
+        // A region as the bytes the bus addresses.
+        public static Span<byte> Bytes(uint* region, uint size) => new(region, (int)size);
+
+        // The words of a region the TLB handed out.
+        public static int Words(uint* region)
+        {
+            if (region == EE) return (int)(SIZE_EE / 4);
+            if (region == ROM0) return (int)(SIZE_ROM0 / 4);
+            if (region == IOP) return (int)(SIZE_IOP / 4);
+            if (region == EE_EXPANSION_RAM) return (int)(SIZE_EE_EXPANSION_RAM / 4);
+            if (region == EE_SCRATCHPAD) return (int)(SIZE_EE_SCRATCHPAD / 4);
+            if (region == IOP_SCRATCHPAD) return (int)(SIZE_IOP_SCRATCHPAD / 4);
+            if (region == IOP_KSEG3) return (int)(SIZE_IOP_KSEG3 / 4);
+            if (region == IOP_ISC) return (int)(SIZE_IOP_ISC / 4);
+            if (region == PS1_EXPANSION) return (int)(SIZE_PS1_EXPANSION / 4);
+            if (region == KSEG3) return (int)(SIZE_KSEG3 / 4);
+            if (region == _0BC1) return (int)(SIZE_0BC1 / 4);
+            if (region == DEV9) return (int)(SIZE_DEV9 / 4);
+            foreach ((nint address, int words) in pinned)
+                if (address == (nint)region) return words;
+            return 0;
+        }
+
+        // The regions that keep arrays of their own (device registers, VU memories, ROMs, NVM),
+        // each pinned once for the life of the process.
+        private static readonly List<(nint Address, int Words)> pinned = [];
+
+        public static uint* Pin(uint[] region)
+        {
+            uint* address = (uint*)System.Runtime.InteropServices.GCHandle.Alloc(region,
+                System.Runtime.InteropServices.GCHandleType.Pinned).AddrOfPinnedObject();
+            foreach ((nint known, int words) in pinned)
+                if (known == (nint)address) return address;
+            pinned.Add(((nint)address, region.Length));
+            return address;
+        }
+
+        public static void FlushRAM(uint* ram, uint startAddr, uint endAddr)
         {
             for (uint i = startAddr / 4; i < endAddr / 4; i++)
                 ram[i] = 0;

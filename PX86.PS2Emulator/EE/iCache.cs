@@ -11,172 +11,202 @@ using System.Text;
 
 namespace PX86.PS2Emulator.EE
 {
-    public partial class EE
+    public unsafe partial class EE
     {
-        /*
-        // Native EE dispatch/invalidation uses this exact 80-byte stride. Keep the
-        // four one-byte dispatch gates adjacent: emitted x64 compares them as a
-        // single 0x01010101 dword. All other native offsets use sizeof/field addresses.
-        [StructLayout(LayoutKind.Explicit, Size = 80)]
-        public unsafe struct ICacheEntry
-        {
-            [FieldOffset(0)] public int iIndex;
-            [FieldOffset(4)] public uint iAddress;
+        // Three caches per word of executable memory, each used only by its owner:
+        //   Interpreter  ICache/XCache: the decoded instruction and its handler. Allocated only
+        //                while the EE interprets (SetInterpreterCaches); null otherwise.
+        //   Recompiler   JitICacheEntry/JitXCacheEntry: what compiled code and the recompiler
+        //                keep per word. The decode it compiles from is its own (DecodedOps).
+        //   Breakpoints  read by the interpreter, and by the recompiler while it compiles.
 
-            [FieldOffset(8)] public int* blockOwners;
-            [FieldOffset(16)] public int ownerCount;
-
-            [FieldOffset(20)] public bool cacheValid;
-            [FieldOffset(21)] public bool canJIT;
-            [FieldOffset(22)] public bool isBlockHead;
-            [FieldOffset(23)] public bool isBlockJit;
-
-            [FieldOffset(24)] public uint u32;
-            [FieldOffset(28)] public short Index;
-
-            [FieldOffset(30)] public bool isPolling;
-            [FieldOffset(32)] public int pollStart;
-            [FieldOffset(36)] public int pollEnd;
-
-            // Aliases are identical raw instruction bits across EE and VU macro decoders.
-            [FieldOffset(40)] public byte Rs;
-            [FieldOffset(41)] public byte Rt;
-            [FieldOffset(42)] public byte Rd;
-            [FieldOffset(43)] public byte Sa;
-
-            [FieldOffset(42)] public byte Fs; // same bits as Rd
-            [FieldOffset(41)] public byte Ft; // same bits as Rt
-            [FieldOffset(43)] public byte Fd; // same bits as Sa
-
-            [FieldOffset(44)] public short Imm;
-            [FieldOffset(44)] public ushort uImm; // same low 16 bits, interpreted unsigned
-
-            [FieldOffset(46)] public short MacroIndex;
-
-            [FieldOffset(48)] public int bTarget;
-            [FieldOffset(52)] public int iTarget;
-            [FieldOffset(56)] public int ReturnAddress;
-
-            [FieldOffset(60)] public byte MacroDest;   // xyzw mask
-            [FieldOffset(61)] public byte MacroFsf;    // fs component selector
-            [FieldOffset(62)] public byte MacroFtf;    // ft component selector
-
-            [FieldOffset(63)] public byte MacroId;     // VI dest
-            [FieldOffset(64)] public byte MacroIs;     // VI source
-            [FieldOffset(65)] public byte MacroIt;     // VI target/source
-
-            [FieldOffset(43)] public byte MacroImm5; // same bits as Sa and Fd
-            [FieldOffset(66)] public ushort MacroImm15;
-
-            [FieldOffset(44)] public short MacroOffset16; // same low 16 bits as Imm and uImm
-
-            [FieldOffset(69)] public byte breakPointOpType;
-            [FieldOffset(70)] public byte breakPointFlags;
-            [FieldOffset(71)] public byte breakPointResume;
-
-            [FieldOffset(72)] public IntPtr x86DelegatePtr;
-        }
-        */
         public unsafe struct XCacheEntry
         {
             public delegate*<EE, ref R5900.ICacheEntry, int> Exec;
             public delegate*<EE, VU0, ref R5900.ICacheEntry, int> MacroExec;
+        }
 
+        // Emitted code reads these through the Offset/EntrySize constants in JITx86. The four
+        // dispatch gates stay adjacent: compiled exits compare them as one dword.
+        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        public unsafe struct JitICacheEntry
+        {
+            // The heads whose blocks hold this word, so a write to it can drop them.
+            [FieldOffset(0)] public int* blockOwners;
+            [FieldOffset(8)] public IntPtr x86DelegatePtr;
+            [FieldOffset(16)] public int ownerCount;
+
+            [FieldOffset(20)] public bool cacheValid;
+            [FieldOffset(21)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
+            [FieldOffset(22)] public bool isBlockHead;
+            [FieldOffset(23)] public bool isBlockJit;
+
+            [FieldOffset(24)] public bool isPolling;
+            // 1: a routine a through-call polling loop calls (EE X86BlockScanner). Entering it
+            // leaves the EE's polling mode as it is -- on from the loop, off from anywhere else
+            // -- where an ordinary entry sets it from isPolling. The pair is read as one
+            // 16-bit word (0x0100: callee, not itself a polling loop).
+            [FieldOffset(25)] public byte pollCallee;
+            // On the first entry of each 1024-entry (4 KB) page only: set once any entry of
+            // the page has been cacheValid. Never cleared but by clearing the whole cache, so
+            // a page with it clear holds no valid entry (the EE stores' code test skips it).
+            [FieldOffset(26)] public byte pageMayHoldCode;
+        }
+
+        // Read only while compiling.
+        public struct JitXCacheEntry
+        {
             // The head block's pooled code place, plus one (0 = none); see PlaceEeBlock.
             public int PoolSlot;
         }
-        public R5900.ICacheEntry[] ICache;
-        public XCacheEntry[] XCache;
+
+        public struct BreakpointEntry
+        {
+            public byte OpType;
+            public byte Flags;
+            public byte Resume;
+        }
+
+        // The caches of the memory being executed, switched together (SelectCaches).
+        public R5900.ICacheEntry* ICache;
+        public XCacheEntry* XCache;
+        public JitICacheEntry* JitICache;
+        public JitXCacheEntry* JitXCache;
+        public BreakpointEntry* Breakpoints;
+        // Words with a breakpoint set: while there are none, nothing reads the breakpoint cache.
+        internal int BreakpointCount;
+
+        private const uint ROM0_FIRST = 0, RAM_FIRST = RAM.SIZE_ROM0 / 4, EXPANSION_FIRST = (RAM.SIZE_ROM0 + RAM.SIZE_EE) / 4;
+
+        private static T* Section<T>(uint section, uint firstWord) where T : unmanaged => (T*)(UnifiedMemory.Base + section) + firstWord;
 
         // ROM0 Caching
-        public R5900.ICacheEntry[] EE_ROM0_Cache = new R5900.ICacheEntry[RAM.SIZE_ROM0 / 4];
-        public XCacheEntry[] EE_ROM0_XCache = new XCacheEntry[RAM.SIZE_ROM0 / 4];
+        public R5900.ICacheEntry* EE_ROM0_Cache;
+        public XCacheEntry* EE_ROM0_XCache;
+        public JitICacheEntry* EE_ROM0_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, ROM0_FIRST);
+        public JitXCacheEntry* EE_ROM0_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, ROM0_FIRST);
+        public BreakpointEntry* EE_ROM0_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, ROM0_FIRST);
 
         // RAM Caching
-        public R5900.ICacheEntry[] EE_RAM_Cache = new R5900.ICacheEntry[RAM.SIZE_EE / 4];
-        public XCacheEntry[] EE_RAM_XCache = new XCacheEntry[RAM.SIZE_EE / 4];
+        public R5900.ICacheEntry* EE_RAM_Cache;
+        public XCacheEntry* EE_RAM_XCache;
+        public JitICacheEntry* EE_RAM_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, RAM_FIRST);
+        public JitXCacheEntry* EE_RAM_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, RAM_FIRST);
+        public BreakpointEntry* EE_RAM_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, RAM_FIRST);
 
         // Expansion Caching
-        public R5900.ICacheEntry[] EE_EXPANSION_Cache = new R5900.ICacheEntry[RAM.SIZE_EE_EXPANSION_RAM / 4];
-        public XCacheEntry[] EE_EXPANSION_XCache = new XCacheEntry[RAM.SIZE_EE_EXPANSION_RAM / 4];
+        public R5900.ICacheEntry* EE_EXPANSION_Cache;
+        public XCacheEntry* EE_EXPANSION_XCache;
+        public JitICacheEntry* EE_EXPANSION_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, EXPANSION_FIRST);
+        public JitXCacheEntry* EE_EXPANSION_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, EXPANSION_FIRST);
+        public BreakpointEntry* EE_EXPANSION_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, EXPANSION_FIRST);
 
         public unsafe VectorUnit_Registers* vu0RegistersPtr;
 
         public unsafe JITx86.EEJitContext* x86CtxPtr;
 
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        public unsafe void InitCache()
+        // The caches hold this session's entries: from a launch's reset until Stop. Outside it
+        // another console may be using the memory, so nothing walks or clears them.
+        internal bool CachesLive;
+        // The interpreter's caches, one allocation: every region's decoded entries, then their
+        // handlers. Null while the EE is recompiled.
+        private static byte* interpreterBlock;
+        private static readonly nuint InterpreterICacheBytes = (nuint)MemoryLayout.EE_ICACHE_ENTRIES * (nuint)sizeof(R5900.ICacheEntry);
+        internal bool InterpreterCachesLive => interpreterBlock != null;
+
+        // The execution mode's caches (LoadSettings, where the mode is set, and a fresh launch,
+        // which passes false first for empty ones): the interpreter's exist only while it runs.
+        internal void SetInterpreterCaches(bool interpreting)
         {
-            // Fresh managed arrays are already zeroed. However, iIndex and canJIT
-            // are required initial state for *every* entry, including entries that
-            // have not been decoded yet. Do not omit these writes.
-            fixed (R5900.ICacheEntry* entries = EE_RAM_Cache)
+            if (interpreting == (interpreterBlock != null))
+                return;
+            if (interpreting)
+                interpreterBlock = InterpreterCacheMemory.Allocate(InterpreterICacheBytes + (nuint)MemoryLayout.EE_ICACHE_ENTRIES * (nuint)sizeof(XCacheEntry));
+            else
             {
-                R5900.ICacheEntry* entry = entries;
-                for (int i = 0; i < EE_RAM_Cache.Length; i++, entry++)
-                {
-                    entry->iIndex = i;
-                    entry->canJIT = true;
-                }
+                InterpreterCacheMemory.Free(interpreterBlock);
+                interpreterBlock = null;
             }
-
-            fixed (R5900.ICacheEntry* entries = EE_ROM0_Cache)
+            R5900.ICacheEntry* decoded = (R5900.ICacheEntry*)interpreterBlock;
+            XCacheEntry* handlers = interpreterBlock != null ? (XCacheEntry*)(interpreterBlock + InterpreterICacheBytes) : null;
+            EE_ROM0_Cache = decoded != null ? decoded + ROM0_FIRST : null;
+            EE_RAM_Cache = decoded != null ? decoded + RAM_FIRST : null;
+            EE_EXPANSION_Cache = decoded != null ? decoded + EXPANSION_FIRST : null;
+            EE_ROM0_XCache = handlers != null ? handlers + ROM0_FIRST : null;
+            EE_RAM_XCache = handlers != null ? handlers + RAM_FIRST : null;
+            EE_EXPANSION_XCache = handlers != null ? handlers + EXPANSION_FIRST : null;
+            if (execRAM == null || !SelectCaches(execRAM))
             {
-                R5900.ICacheEntry* entry = entries;
-                for (int i = 0; i < EE_ROM0_Cache.Length; i++, entry++)
-                {
-                    entry->iIndex = i;
-                    entry->canJIT = true;
-                }
+                ICache = null;
+                XCache = null;
             }
-
-            fixed (R5900.ICacheEntry* entries = EE_EXPANSION_Cache)
-            {
-                R5900.ICacheEntry* entry = entries;
-                for (int i = 0; i < EE_EXPANSION_Cache.Length; i++, entry++)
-                {
-                    entry->iIndex = i;
-                    entry->canJIT = true;
-                }
-            }
-
-            ICache = EE_ROM0_Cache;
-            XCache = EE_ROM0_XCache;
         }
 
-        public unsafe void ResetCache(R5900.ICacheEntry[] iCache, XCacheEntry[] xCache)
+        // Every cache of the memory 'ram' holds, for the interpreter, the recompiler and the
+        // emitted dispatcher (RuntimeState.ICachePtr) alike. False for memory that has none.
+        internal bool SelectCaches(uint* ram)
         {
-            for (int i = 0; i < iCache.Length; i++)
+            if (ram == RAM.EE)
             {
-                ref var icache = ref iCache[i];
-                ref var xcache = ref xCache[i];
-
-                icache.cacheValid = false;
-                icache.iIndex = i;
-                icache.canJIT = true;
-                icache.u32 = 0;
-                icache.Index = -1;
-                icache.isPolling = false;
-                JITx86.EeOwners.Free(icache.blockOwners);
-                icache.blockOwners = null;
-                icache.ownerCount = 0;
-                if (xcache.PoolSlot != 0)
-                    JITx86.JITx86ExecutableMemory.ReleaseEeBlock(xcache.PoolSlot - 1);
-
-                icache.isBlockHead = false;
-                icache.isBlockJit = false;
+                ICache = EE_RAM_Cache; XCache = EE_RAM_XCache; Breakpoints = EE_RAM_Breakpoints;
+                JitICache = EE_RAM_JitCache; JitXCache = EE_RAM_JitXCache;
             }
-            Array.Clear(xCache);
+            else if (ram == RAM.ROM0)
+            {
+                ICache = EE_ROM0_Cache; XCache = EE_ROM0_XCache; Breakpoints = EE_ROM0_Breakpoints;
+                JitICache = EE_ROM0_JitCache; JitXCache = EE_ROM0_JitXCache;
+            }
+            else if (ram == RAM.EE_EXPANSION_RAM)
+            {
+                ICache = EE_EXPANSION_Cache; XCache = EE_EXPANSION_XCache; Breakpoints = EE_EXPANSION_Breakpoints;
+                JitICache = EE_EXPANSION_JitCache; JitXCache = EE_EXPANSION_JitXCache;
+            }
+            else
+                return false;
+            if (runState != null) runState->ICachePtr = (IntPtr)JitICache;
+            return true;
         }
-        public void InvalidateCache(int index, uint[] backing = null)
+
+        private static int RegionEntries<T>(T* cache, T* first) where T : unmanaged
+        {
+            if (cache == null) return 0;
+            long word = cache - first;
+            return (int)(word == RAM_FIRST ? RAM.SIZE_EE / 4 : word == ROM0_FIRST ? RAM.SIZE_ROM0 / 4 : RAM.SIZE_EE_EXPANSION_RAM / 4);
+        }
+        internal static int Entries(R5900.ICacheEntry* cache) => RegionEntries(cache, (R5900.ICacheEntry*)interpreterBlock);
+        internal static int Entries(JitICacheEntry* cache) => RegionEntries(cache, (JitICacheEntry*)(UnifiedMemory.Base + MemoryLayout.EE_JIT_ICACHE));
+        internal static int Entries(JitXCacheEntry* cache) => RegionEntries(cache, (JitXCacheEntry*)(UnifiedMemory.Base + MemoryLayout.EE_JIT_XCACHE));
+
+        // Empty entries are zero, as at launch, in every cache: the pages go back until code is
+        // decoded again. Breakpoints stay set.
+        public unsafe void ResetCache(JitICacheEntry* iCache, JitXCacheEntry* xCache)
+        {
+            int count = Entries(iCache);
+            for (int i = 0; i < count; i++)
+            {
+                JITx86.EeOwners.Free(iCache[i].blockOwners);
+                if (xCache[i].PoolSlot != 0)
+                    JITx86.JITx86ExecutableMemory.ReleaseEeBlock(xCache[i].PoolSlot - 1);
+            }
+            UnifiedMemory.Clear(iCache, (nuint)count * (nuint)sizeof(JitICacheEntry));
+            UnifiedMemory.Clear(xCache, (nuint)count * (nuint)sizeof(JitXCacheEntry));
+        }
+        public unsafe void ResetCache(R5900.ICacheEntry* iCache, XCacheEntry* xCache)
+        {
+            if (iCache == null) return;
+            int count = Entries(iCache);
+            UnifiedMemory.Clear(iCache, (nuint)count * (nuint)sizeof(R5900.ICacheEntry));
+            UnifiedMemory.Clear(xCache, (nuint)count * (nuint)sizeof(XCacheEntry));
+        }
+        public void InvalidateCache(int index, uint* backing = null)
         {
             if (backing == null)
                 backing = RAM.EE;
             JITx86.InvalidateOverlappingBlocksForWrite(this, backing, index, 1);
         }
 
-        public void InvalidateCacheRange(int start, int end, uint[] backing = null)
+        public void InvalidateCacheRange(int start, int end, uint* backing = null)
         {
             if (backing == null)
                 backing = RAM.EE;

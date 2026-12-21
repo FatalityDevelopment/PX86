@@ -68,7 +68,7 @@ namespace PX86.GCEmulator.GX
                 indirectUsed = indirectFirst = indirectCount = 0;
                 boundAdvance = ulong.MaxValue;
                 gpuEfbDirty = false;
-                copyResultValid = false;
+                InvalidateCopyResults();
                 EfbChanged = true;
                 EfbReadRequired = false;
                 HWController.PE.EfbReadPending = false;
@@ -295,7 +295,7 @@ namespace PX86.GCEmulator.GX
                     RAM.ResolveGpuWrites(topAddress, fieldBytes);
                     if (interlaced) RAM.ResolveGpuWrites(bottomAddress, fieldBytes);
                 }
-                fixed (uint* ram = RAM.MAIN_RAM)
+                uint* ram = RAM.MAIN_RAM;
                 fixed (uint* output = pendingWords)
                 {
                     for (int field = 0; field < (interlaced ? 2 : 1); field++)

@@ -180,6 +180,7 @@ namespace PX86.N64Emulator.HWController
             outputImage = VkImage.Null;
             outputMemory = VkDeviceMemory.Null;
             outputLayout = VkImageLayout.Undefined;
+            pacer = default;
             renderScale = Volatile.Read(ref requestedRenderScale);
             renderFactor = Volatile.Read(ref requestedRenderFactor);
             if (CreateOutputImage() < 0 || CreateEnhancedImage() < 0)

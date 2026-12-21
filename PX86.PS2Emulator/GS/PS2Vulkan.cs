@@ -716,6 +716,27 @@ namespace PX86.PS2Emulator.GS
             Reset();
         }
 
+        // The console shut down: the Vulkan renderer goes, with the device, its buffers and its
+        // pipelines. The GS front end stays, as emitted code holds its addresses; Init attaches
+        // a new renderer to it.
+        public void ReleaseRenderer()
+        {
+            Vulkan.VkHardwareRenderer renderer = vkRenderer;
+            if (renderer == null)
+                return;
+            SyncFront();
+            renderer.DeferredUploadsPending = false;
+            vkPendCount = 0;
+            vkFrameActive = false;
+            renderer.EnqueueDiscardPendingWork();
+            // Nothing may be drawn here: the window already belongs to the menu.
+            renderer.WaitForGpuJobsIdle();
+            frontQueueActive = false;
+            *FrontQueueLive = 0;
+            renderer.Dispose();
+            vkRenderer = null;
+        }
+
         // Stops only PS2 rendering. The host-owned window/UI stay alive.
         public void Dispose()
         {
@@ -725,17 +746,7 @@ namespace PX86.PS2Emulator.GS
             BindFrontToGif(false);
             try
             {
-                Vulkan.VkHardwareRenderer renderer = vkRenderer;
-                if (renderer != null)
-                {
-                    renderer.DeferredUploadsPending = false;
-                    vkPendCount = 0;
-                    renderer.EnqueueDiscardPendingWork();
-                    renderer.EnqueueGpuJob(renderer.ColdResetGsState);
-                    renderer.WaitForGpuJobsIdle();
-                    renderer.Dispose();
-                    vkRenderer = null;
-                }
+                ReleaseRenderer();
 
                 // The upload queue this instance held goes back to the shared pool.
                 vkImageTransferQueue?.Return();
@@ -811,6 +822,19 @@ namespace PX86.PS2Emulator.GS
             // Relinquish the shared HWND swapchain after the GPU worker drains.
             // Keep all device, shader and GS VRAM resources alive for the next boot.
             vkRenderer?.YieldSharedPresentation();
+            ReleaseSessionPages();
+        }
+
+        // The queues between the front end and the GPU worker are fixed blocks sized for the
+        // heaviest scene. Nothing is queued now, so what this session filled of them goes back.
+        private void ReleaseSessionPages()
+        {
+            Vulkan.VkImageTransferQueue.ReleasePoolPages();
+            PageRelease.Clear(FrontQueueData, (nuint)FrontQueueBytes);
+            if (vkPrimBatchPool != null)
+                foreach (VkPrimitiveBatch batch in vkPrimBatchPool)
+                    PageRelease.Clear(front->BatchItems[batch.Index], (nuint)batch.Items.Length * (nuint)sizeof(VkPendingPrim));
+            vkRenderer?.ReleaseStreamPages();
         }
 
         public void DisableGIF(int path)
@@ -1216,6 +1240,7 @@ namespace PX86.PS2Emulator.GS
             Vulkan.VkHardwareRenderer.PublishAsThread = q->Producer;
             uint workerMxcsr = ReadMxcsr();
             WriteMxcsr(q->Mxcsr);
+            InFrontPresent = true;
             try
             {
                 presented = PresentVulkanFrame(in q->Display, q->Smode1, q->PalMode != 0, q->RequestedLines,
@@ -1223,6 +1248,7 @@ namespace PX86.PS2Emulator.GS
             }
             finally
             {
+                InFrontPresent = false;
                 WriteMxcsr(workerMxcsr);
                 Vulkan.VkHardwareRenderer.PublishAsThread = 0;
             }
@@ -2584,7 +2610,6 @@ namespace PX86.PS2Emulator.GS
             renderer.StartGpuWorker();
             vkRenderer = renderer;
             StartFrontQueue();
-            PX86.ConsoleOutput.PrintLine(ConsoleColor.Green, "[VULKAN] hardware renderer active.");
             return 0;
         }
 
@@ -5451,7 +5476,7 @@ namespace PX86.PS2Emulator.GS
             }
             byte[] s = state.DumpState();
             byte[] runtime = DumpRuntimeState();
-            byte[] data = new byte[4 + s.Length + 98 + (RAM.GS_LOCAL.Length * 4) + 8 +
+            byte[] data = new byte[4 + s.Length + 98 + ((int)RAM.SIZE_GS_LOCAL) + 8 +
                 (captureVulkan ? Vulkan.VkHardwareRenderer.SavedPaletteBytes : 0) + runtime.Length + 4];
             int offset = 0;
 
@@ -5486,7 +5511,7 @@ namespace PX86.PS2Emulator.GS
             u32 = trxWriteY; data[offset++] = (byte)u32; data[offset++] = (byte)(u32 >> 8); data[offset++] = (byte)(u32 >> 16); data[offset++] = (byte)(u32 >> 24);
             u32 = trxDstPsm; data[offset++] = (byte)u32; data[offset++] = (byte)(u32 >> 8); data[offset++] = (byte)(u32 >> 16); data[offset++] = (byte)(u32 >> 24);
 
-            for (int i = 0; i < RAM.GS_LOCAL.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_GS_LOCAL / 4); i++)
             {
                 uint v = RAM.GS_LOCAL[i];
                 data[offset++] = (byte)v;
@@ -5501,7 +5526,7 @@ namespace PX86.PS2Emulator.GS
             {
                 if (vkRenderer.DeferredUploadsPending)
                     PublishDeferredImageUploads();
-                vkRenderer.CaptureLocalMemory(data, offset - RAM.GS_LOCAL.Length * 4);
+                vkRenderer.CaptureLocalMemory(data, offset - (int)RAM.SIZE_GS_LOCAL);
             }
             runtime.CopyTo(data, data.Length - 4 - runtime.Length);
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(data.Length - 4), runtime.Length);
@@ -5545,7 +5570,7 @@ namespace PX86.PS2Emulator.GS
             trxDstPsm = (uint)(stateData[offset] | (stateData[offset + 1] << 8) | (stateData[offset + 2] << 16) | (stateData[offset + 3] << 24)); offset += 4;
 
             int vramOffset = offset;
-            for (int i = 0; i < RAM.GS_LOCAL.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_GS_LOCAL / 4); i++)
             {
                 RAM.GS_LOCAL[i] = (uint)(stateData[offset]
                     | (stateData[offset + 1] << 8)

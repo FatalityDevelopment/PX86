@@ -10,70 +10,55 @@ namespace PX86
 {
     public static partial class R5900
     {
-        [StructLayout(LayoutKind.Explicit, Size = 80)]
+        // One decoded instruction: what the interpreter's handlers (and the recompiler's
+        // emitters, from their own decode) read. A CPU's interpreter keeps one per word it
+        // executed; the recompiler's and the breakpoints' per-word state live in caches of their own.
+        [StructLayout(LayoutKind.Explicit, Size = 52)]
         public unsafe struct ICacheEntry
         {
             [FieldOffset(0)] public int iIndex;
             [FieldOffset(4)] public uint iAddress;
 
-            [FieldOffset(8)] public int* blockOwners;
-            [FieldOffset(16)] public int ownerCount;
+            [FieldOffset(8)] public uint u32;
+            [FieldOffset(8)] public uint Raw32;
+            [FieldOffset(8)] public byte Raw8;
+            [FieldOffset(12)] public short Index;
 
-            [FieldOffset(20)] public bool cacheValid;
-            [FieldOffset(21)] public bool canJIT;
-            [FieldOffset(22)] public bool isBlockHead;
-            [FieldOffset(23)] public bool isBlockJit;
-
-            [FieldOffset(24)] public uint u32;
-            [FieldOffset(24)] public uint Raw32;
-            [FieldOffset(24)] public byte Raw8;
-            [FieldOffset(28)] public short Index;
-
-            [FieldOffset(30)] public bool isPolling;
-            [FieldOffset(32)] public int pollStart;
-            [FieldOffset(36)] public int pollEnd;
+            // The interpreter's polling loops.
+            [FieldOffset(14)] public bool isPolling;
+            [FieldOffset(16)] public int pollStart;
+            [FieldOffset(20)] public int pollEnd;
 
             // Aliases are identical raw instruction bits across EE and VU macro decoders.
-            [FieldOffset(40)] public byte Rs;
-            [FieldOffset(41)] public byte Rt;
-            [FieldOffset(42)] public byte Rd;
-            [FieldOffset(43)] public byte Sa;
+            [FieldOffset(24)] public byte Rs;
+            [FieldOffset(25)] public byte Rt;
+            [FieldOffset(26)] public byte Rd;
+            [FieldOffset(27)] public byte Sa;
 
-            [FieldOffset(42)] public byte Fs; // same bits as Rd
-            [FieldOffset(41)] public byte Ft; // same bits as Rt
-            [FieldOffset(43)] public byte Fd; // same bits as Sa
+            [FieldOffset(26)] public byte Fs; // same bits as Rd
+            [FieldOffset(25)] public byte Ft; // same bits as Rt
+            [FieldOffset(27)] public byte Fd; // same bits as Sa
+            [FieldOffset(27)] public byte MacroImm5; // same bits as Sa and Fd
 
-            [FieldOffset(44)] public short Imm;
-            [FieldOffset(44)] public ushort uImm; // same low 16 bits, interpreted unsigned
+            [FieldOffset(28)] public short Imm;
+            [FieldOffset(28)] public ushort uImm; // same low 16 bits, interpreted unsigned
+            [FieldOffset(28)] public short MacroOffset16; // same low 16 bits as Imm and uImm
 
-            [FieldOffset(46)] public short MacroIndex;
+            [FieldOffset(30)] public short MacroIndex;
 
-            [FieldOffset(48)] public int bTarget;
-            [FieldOffset(52)] public int iTarget;
-            [FieldOffset(56)] public int ReturnAddress;
+            [FieldOffset(32)] public int bTarget;
+            [FieldOffset(36)] public int iTarget;
+            [FieldOffset(40)] public int ReturnAddress;
 
-            [FieldOffset(60)] public byte MacroDest;   // xyzw mask
-            [FieldOffset(61)] public byte MacroFsf;    // fs component selector
-            [FieldOffset(62)] public byte MacroFtf;    // ft component selector
+            [FieldOffset(44)] public byte MacroDest;   // xyzw mask
+            [FieldOffset(45)] public byte MacroFsf;    // fs component selector
+            [FieldOffset(46)] public byte MacroFtf;    // ft component selector
 
-            [FieldOffset(63)] public byte MacroId;     // VI dest
-            [FieldOffset(64)] public byte MacroIs;     // VI source
-            [FieldOffset(65)] public byte MacroIt;     // VI target/source
+            [FieldOffset(47)] public byte MacroId;     // VI dest
+            [FieldOffset(48)] public byte MacroIs;     // VI source
+            [FieldOffset(49)] public byte MacroIt;     // VI target/source
 
-            [FieldOffset(43)] public byte MacroImm5; // same bits as Sa and Fd
-            [FieldOffset(66)] public ushort MacroImm15;
-
-            [FieldOffset(44)] public short MacroOffset16; // same low 16 bits as Imm and uImm
-
-            // On the first entry of each 1024-entry (4 KB) page only: set once any entry of
-            // the page has been cacheValid. Never cleared but by clearing the whole cache, so
-            // a page with it clear holds no valid entry (the EE stores' code test skips it).
-            [FieldOffset(68)] public byte pageMayHoldCode;
-            [FieldOffset(69)] public byte breakPointOpType;
-            [FieldOffset(70)] public byte breakPointFlags;
-            [FieldOffset(71)] public byte breakPointResume;
-
-            [FieldOffset(72)] public IntPtr x86DelegatePtr;
+            [FieldOffset(50)] public ushort MacroImm15;
         }
         public struct AssemblyStruct
         {

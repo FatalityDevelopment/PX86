@@ -14,9 +14,7 @@ namespace PX86.PS2Emulator.IOP
     {
         public static void DumpMemory(string path)
         {
-            byte[] bytes = new byte[RAM.IOP.Length * 4];
-            Buffer.BlockCopy(RAM.IOP, 0, bytes, 0, bytes.Length);
-            File.WriteAllBytes(path + ".bin", bytes);
+            File.WriteAllBytes(path + ".bin", RAM.Bytes(RAM.IOP, RAM.SIZE_IOP));
             File.WriteAllText(path + "_IOP_Registers.txt", instance.regDump());
 
             ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"IOP Memory Dumped: {path}.bin");

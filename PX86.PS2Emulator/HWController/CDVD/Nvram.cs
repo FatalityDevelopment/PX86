@@ -101,7 +101,7 @@ namespace PX86.PS2Emulator.HWController
             }
         }
 
-        private void SaveNvramOverride()
+        internal void SaveNvramOverride()
         {
             if (!nvmDirty || nvmOverridePath == null)
                 return;

@@ -97,6 +97,7 @@ namespace PX86.GCEmulator.GX
             if (pendingWidth > 0 && pendingHeight > 0)
                 api.vkCmdBlitImage(command, gpuOutput, VkImageLayout.TransferSrcOptimal,
                     images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, VkFilter.Nearest);
+            if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.None, VkAccessFlags2.None);

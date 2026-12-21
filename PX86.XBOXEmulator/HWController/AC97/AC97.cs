@@ -50,7 +50,7 @@ namespace PX86.XBOXEmulator.HWController
         }
         public void Reset()
         {
-            pcm.Reset(); spdif.Reset(); ResetCodec(); ResetMonitor(); ringStart = ringEnd = 0;
+            pcm.Reset(); spdif.Reset(); ResetCodec(); ResetMonitor(); ResetLevel(); ringStart = ringEnd = 0;
             control = sticky = digitalControl = 0; phase = 0; linkReady = false;
             metricPCMFrames = metricPCMNonzero = metricDigitalSamples = metricPCMFullScale = 0; metricPCMPeak = 0;
             LastError = string.Empty;
@@ -301,6 +301,7 @@ namespace PX86.XBOXEmulator.HWController
                     if ((left | right) != 0) metricPCMNonzero++;
                     metricPCMPeak = Math.Max(metricPCMPeak, Math.Max(Math.Abs((int)left), Math.Abs((int)right)));
                 }
+                Level(ref left, ref right);
                 GameConsole.Audio.Push(left, right);
             }
             return 0;

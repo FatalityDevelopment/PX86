@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace PX86.N64Emulator.Memory
 {
     public static unsafe class RAM
@@ -16,8 +14,6 @@ namespace PX86.N64Emulator.Memory
         // KSEG1     : 0xA0000000 - 0xA07FFFFF (uncached direct physical mapping)
         // Only InstalledRDRAMSize is guest-visible; Vulkan imports this same backing.
         public const uint RDRAMSize = 0x800000;
-        public const uint RDRAMAlignment = 0x10000;
-        private static readonly uint[] rdramStorage = new uint[(RDRAMSize + RDRAMAlignment) / 4];
         public static Span<uint> RDRAM => new(RDRAMPtr, (int)RDRAMSize / 4);
         public static uint InstalledRDRAMSize = RDRAMSize;
 
@@ -25,22 +21,18 @@ namespace PX86.N64Emulator.Memory
         // Physical  : 0x04000000 - 0x04000FFF (4 KiB RSP DMEM)
         // CPU KSEG1 : 0xA4000000 - 0xA4000FFF; SP DMA uses physical addresses.
         public const uint SPMemorySize = 0x1000;
-        public static readonly uint[] SP_DMEM = new uint[SPMemorySize / 4];
+        public static readonly uint* SP_DMEM = (uint*)(UnifiedMemory.Base + MemoryLayout.SP_DMEM);
 
         //---------------------------------------------------------------------------------------------------------- SIGNAL PROCESSOR INSTRUCTION MEMORY
         // Physical  : 0x04001000 - 0x04001FFF (4 KiB RSP IMEM)
         // CPU KSEG1 : 0xA4001000 - 0xA4001FFF; RSP executes its microcode here.
-        public static readonly uint[] SP_IMEM = new uint[SPMemorySize / 4];
+        public static readonly uint* SP_IMEM = (uint*)(UnifiedMemory.Base + MemoryLayout.SP_IMEM);
 
-        //---------------------------------------------------------------------------------------------------------- PINNED MEMORY VIEWS
+        //---------------------------------------------------------------------------------------------------------- BYTE-ADDRESSED VIEWS
         // Native byte-addressed views into the same physical backing stores above.
-        // The RDRAM view is 64 KiB aligned for imported Vulkan buffer requirements.
-        // These pins do not allocate additional guest-visible memory regions.
-        private static readonly GCHandle RDRAMPin = GCHandle.Alloc(rdramStorage, GCHandleType.Pinned);
-        private static readonly GCHandle SPDMEMPin = GCHandle.Alloc(SP_DMEM, GCHandleType.Pinned);
-        private static readonly GCHandle SPIMEMPin = GCHandle.Alloc(SP_IMEM, GCHandleType.Pinned);
-        public static readonly byte* RDRAMPtr = (byte*)(((nuint)RDRAMPin.AddrOfPinnedObject() + RDRAMAlignment - 1) & ~(nuint)(RDRAMAlignment - 1));
-        public static readonly byte* SPDMEMPtr = (byte*)SPDMEMPin.AddrOfPinnedObject();
-        public static readonly byte* SPIMEMPtr = (byte*)SPIMEMPin.AddrOfPinnedObject();
+        // RDRAM starts the block, 64 KiB aligned for imported Vulkan buffer requirements.
+        public static readonly byte* RDRAMPtr = UnifiedMemory.Base + MemoryLayout.RDRAM;
+        public static readonly byte* SPDMEMPtr = (byte*)SP_DMEM;
+        public static readonly byte* SPIMEMPtr = (byte*)SP_IMEM;
     }
 }

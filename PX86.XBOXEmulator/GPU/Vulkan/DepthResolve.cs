@@ -60,6 +60,7 @@ namespace PX86.XBOXEmulator.GPU
                     var stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = module, pName = entry };
                     var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = depthResolveLayout };
                     status = api.vkCreateComputePipeline(kelvinPipelineCache, pipeline, out depthResolvePipelines[format]);
+                    ShaderBuild.Step();
                     api.vkDestroyShaderModule(module);
                     if (status != VkResult.Success) { ErrorContext = $"Xbox depth resolve pipeline: {status}."; return -2; }
                 }

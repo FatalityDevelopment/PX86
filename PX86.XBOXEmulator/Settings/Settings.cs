@@ -1,3 +1,5 @@
+using PX86.Input;
+
 namespace PX86.Menus.ConsoleSettings
 {
     public sealed class Xbox : ConsoleSettingsPage
@@ -52,6 +54,33 @@ namespace PX86.Menus.ConsoleSettings
 
         private bool customizeKeys;
 
+        // Four controller ports, each with a standard controller.
+        public static readonly ControllerLayout Pad = new("Xbox Controller", 4,
+            new PadControl("A", "a", "Buttons", "A", true),
+            new PadControl("B", "b", "Buttons", "B", true),
+            new PadControl("X", "x", "Buttons", "X", true),
+            new PadControl("Y", "y", "Buttons", "Y", true),
+            new PadControl("Black", "black", "Buttons", "RB", true),
+            new PadControl("White", "white", "Buttons", "LB", true),
+            new PadControl("Back", "back", "Buttons", "Back"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("LS Click", "l3", "Buttons", "LS Click"),
+            new PadControl("RS Click", "r3", "Buttons", "RS Click"),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up"),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down"),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left"),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right"),
+            new PadControl("Up", "left_stick_up", "Left Stick", "LS Up", true),
+            new PadControl("Down", "left_stick_down", "Left Stick", "LS Down", true),
+            new PadControl("Left", "left_stick_left", "Left Stick", "LS Left", true),
+            new PadControl("Right", "left_stick_right", "Left Stick", "LS Right", true),
+            new PadControl("Up", "right_stick_up", "Right Stick", "RS Up", true),
+            new PadControl("Down", "right_stick_down", "Right Stick", "RS Down", true),
+            new PadControl("Left", "right_stick_left", "Right Stick", "RS Left", true),
+            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true),
+            new PadControl("Left", "l", "Triggers", "LT", true),
+            new PadControl("Right", "r", "Triggers", "RT", true));
+
         public Xbox() : base(Console, "Xbox Settings")
         {
             Section("System");
@@ -60,8 +89,10 @@ namespace PX86.Menus.ConsoleSettings
             Choice("mcpx_revision", "MCPX Revision", "B2", ["B2", "C3"]);
 
             Section("Controller");
+
+            InputMode(Pad);
             Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
-                captionWhen: () => customizeKeys ? "Close" : "Customize");
+                captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
             Heading("Controller 1", ShowKeys);
             PositionedBindings(ShowKeys, 286,
                 ("L Trigger", "key_l", 55, 5), ("R Trigger", "key_r", 333, 5),
@@ -90,6 +121,8 @@ namespace PX86.Menus.ConsoleSettings
             Key("key_r_partial", "R Partial (hold)", "Shift", visible: ShowKeys);
             Slider("r_partial_level", "R Partial Input", 50, visible: ShowKeys);
 
+
+            ControllerPortRows();
             Section("Graphics");
             Toggle("fps_limiter_enabled", "FPS Limiter", true);
             Dropdown("render_size", "Render Size", "Native (No Scaling)", RenderSizes, RenderSizeGroups);
@@ -161,7 +194,7 @@ namespace PX86.Menus.ConsoleSettings
             return 0;
         }
 
-        private bool ShowKeys() => customizeKeys;
+        private bool ShowKeys() => customizeKeys && KeyboardMode;
 
         public override void OnSelected()
         {

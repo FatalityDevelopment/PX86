@@ -166,7 +166,7 @@ namespace PX86.N64Emulator.HWController
                 enabledExtensionCount = deviceExtensions.Length,
                 ppEnabledExtensionNames = deviceExtensions
             };
-            VkResult created = instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device);
+            VkResult created = gameplayCapture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device);
             if (created != VkResult.Success)
             {
                 ErrorContext = $"N64 vkCreateDevice failed: {created}.";
@@ -276,7 +276,7 @@ namespace PX86.N64Emulator.HWController
                 surface = surface, minImageCount = count,
                 imageFormat = chosen.format, imageColorSpace = chosen.colorSpace,
                 imageExtent = extent, imageArrayLayers = 1,
-                imageUsage = VkImageUsageFlags.TransferDst,
+                imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = (VkCompositeAlphaFlagsKHR)alpha,

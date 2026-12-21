@@ -9,8 +9,8 @@ namespace PX86.XBOXEmulator.GPU
         private VkDescriptorPool colorResolvePool;
         private VkPipelineLayout colorResolveLayout;
         private VkPipeline colorResolvePipeline;
-        private readonly VkDescriptorSet[] colorResolveSets = new VkDescriptorSet[4];
-        private readonly VkImageView[] colorResolveViews = new VkImageView[4];
+        private readonly VkDescriptorSet[] colorResolveSets = new VkDescriptorSet[ColorImages];
+        private readonly VkImageView[] colorResolveViews = new VkImageView[ColorImages];
 
         private int CreateColorResolveResources()
         {
@@ -24,8 +24,8 @@ namespace PX86.XBOXEmulator.GPU
             var pipelineLayout = new VkPipelineLayoutCreateInfo { setLayoutCount = 2, pSetLayouts = sets, pushConstantRangeCount = 1, pPushConstantRanges = &push };
             status = api.vkCreatePipelineLayout(in pipelineLayout, out colorResolveLayout);
             if (status != VkResult.Success) { ErrorContext = $"Xbox color resolve layout: {status}."; return -2; }
-            var size = new VkDescriptorPoolSize { type = VkDescriptorType.CombinedImageSampler, descriptorCount = 4 };
-            var pool = new VkDescriptorPoolCreateInfo { maxSets = 4, poolSizeCount = 1, pPoolSizes = &size };
+            var size = new VkDescriptorPoolSize { type = VkDescriptorType.CombinedImageSampler, descriptorCount = ColorImages };
+            var pool = new VkDescriptorPoolCreateInfo { maxSets = ColorImages, poolSizeCount = 1, pPoolSizes = &size };
             status = api.vkCreateDescriptorPool(in pool, out colorResolvePool);
             if (status != VkResult.Success) { ErrorContext = $"Xbox color resolve pool: {status}."; return -2; }
             VkDescriptorSetLayout setLayout = colorResolveSetLayout;
@@ -45,13 +45,14 @@ namespace PX86.XBOXEmulator.GPU
                 var stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = module, pName = entry };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = colorResolveLayout };
                 status = api.vkCreateComputePipeline(kelvinPipelineCache, pipeline, out colorResolvePipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (status != VkResult.Success) { ErrorContext = $"Xbox color resolve pipeline: {status}."; return -2; }
             }
             return 0;
         }
 
-        // Called only after allocating the four physical images; old GPU uses
+        // Called only after allocating the physical images; old GPU uses
         // have retired. Logical target swaps do not update descriptors.
         private void BindColorResolveImages()
         {

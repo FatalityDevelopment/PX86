@@ -9,22 +9,14 @@ namespace PX86.GCEmulator.Gekko
         // one 8-byte access and one packed conversion (cvtps2pd/cvtpd2ps are
         // the per-lane cvtss2sd/cvtsd2ss of the generic transfer). Returns the
         // edges that must take the generic transfer instead.
-        private (List<int> Fails, List<int> LaneFails) EmitQuantizedFloatFast(ref Assembly.ICacheEntry op, bool store, bool indexed,
+        private List<int> EmitQuantizedFloatFast(ref Assembly.ICacheEntry op, bool store, bool indexed,
             bool update, bool one, int gqr, uint pc)
         {
-            List<int> fails = new(), laneFails = new();
+            List<int> fails = new(6);
             int fpr = 128 + op.Rd * 16;
             if (store)
             {
-                // The stored singles, converted before the address (which
-                // needs EDX/R9/R10): XMM0 = ps1:ps0 (or ps0) single bits.
-                if (!one) EmitPairedSingleBits(fpr, pc);               // XMM2 = ps1:ps0 single bits
-                else
-                {
-                    Bytes(0x48, 0x8b, 0x81); Dword(fpr);               // mov rax,[FPR.ps0]
-                    EmitSingleFtzFromRax();
-                    Bytes(0x66, 0x0f, 0x6e, 0xc0);                     // movd xmm0,eax
-                }
+                if (!one) EmitPairedSingleBits(fpr, pc); // XMM2 = ps1:ps0 single bits
                 eaxSource = -1;
             }
             EmitEffectiveAddress(op.Ra, op.Rb, (short)(op.Immediate << 4) >> 4, indexed);
@@ -54,22 +46,15 @@ namespace PX86.GCEmulator.Gekko
             {
                 if (!one)
                 {
-                    Bytes(0x49, 0x8b, 0x04, 0x12);             // mov rax,[r10+rdx]
-                    if (fpRunActive)
-                    {
-                        EmitRunLaneCheck(laneFails);
-                        Bytes(0x48, 0xc1, 0xc8, 32);           // ror rax,32: second lane
-                        EmitRunLaneCheck(laneFails);
-                        Bytes(0x48, 0xc1, 0xc8, 32);           // ror rax,32
-                    }
-                    Bytes(0x66, 0x48, 0x0f, 0x6e, 0xc0);       // movq xmm0,rax
+                    Bytes(0xf3, 0x41, 0x0f, 0x7e, 0x04, 0x12); // movq xmm0,[RAM]
+                    if (fpRunActive) EmitRunLaneCheck(fails, paired: true);
                     Bytes(0x0f, 0x5a, 0xc0);                   // cvtps2pd xmm0,xmm0
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr); // movupd [FPR],xmm0
                 }
                 else
                 {
                     Bytes(0x41, 0x8b, 0x04, 0x12);             // mov eax,[r10+rdx]
-                    if (fpRunActive) EmitRunLaneCheck(laneFails);
+                    if (fpRunActive) EmitRunLaneCheck(fails);
                     Bytes(0x66, 0x0f, 0x6e, 0xc0);             // movd xmm0,eax
                     Bytes(0xf3, 0x0f, 0x5a, 0xc0);             // cvtss2sd xmm0,xmm0
                     // A following paired operation reads the whole FPR. One
@@ -84,13 +69,13 @@ namespace PX86.GCEmulator.Gekko
                 if (!one) Bytes(0x66, 0x41, 0x0f, 0xd6, 0x14, 0x12); // movq [r10+rdx],xmm2
                 else
                 {
-                    Bytes(0x66, 0x0f, 0x7e, 0xc0);             // movd eax,xmm0
+                    EmitGroupSingleBits(fpr);                  // EDX and R10 hold the mapped address
                     Bytes(0x41, 0x89, 0x04, 0x12);             // mov [r10+rdx],eax
                 }
                 EmitGxStamp();
             }
             if (update) StoreR8dAsRegister(op.Ra);
-            return (fails, laneFails);
+            return fails;
         }
 
         // Both lanes of the FPR at fpr as a float-typed PSQ_ST stores them
@@ -121,22 +106,16 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x66, 0x0f, 0x6f, 0xc8);                     // movdqa xmm1,xmm0
             Bytes(0x66, 0x0f, 0x73, 0xd1, 29);                 // psrlq xmm1,29
             Bytes(0x66, 0x0f, 0x70, 0xc9, 0x08);               // pshufd xmm1,xmm1: low dwords
-            Bytes(0x66, 0x0f, 0x72, 0xf1, 2);                  // pslld xmm1,2
-            Bytes(0x66, 0x0f, 0x72, 0xd1, 2);                  // psrld xmm1,2: mantissa + low exponent
+            Bytes(0x66, 0x0f, 0xdb, 0x0d); RipConstant(QuantLowBits); // mantissa + low exponent
             Bytes(0x66, 0x0f, 0x70, 0xc0, 0x0d);               // pshufd xmm0,xmm0: high words
             Bytes(0x66, 0x0f, 0x6f, 0xd0);                     // movdqa xmm2,xmm0
-            Bytes(0x66, 0x0f, 0x72, 0xd2, 30);                 // psrld xmm2,30
-            Bytes(0x66, 0x0f, 0x72, 0xf2, 30);                 // pslld xmm2,30: sign + exponent top
-            Bytes(0x66, 0x0f, 0xeb, 0xca);                     // por xmm1,xmm2: unflushed bits
-            Bytes(0x66, 0x0f, 0x6f, 0xd0);                     // movdqa xmm2,xmm0
-            Bytes(0x66, 0x0f, 0x72, 0xf2, 1);                  // pslld xmm2,1
-            Bytes(0x66, 0x0f, 0x72, 0xd2, 1);                  // psrld xmm2,1: |high word|
-            Bytes(0x66, 0x0f, 0x66, 0x15); RipConstant(QuantSingleNormalConstant); // pcmpgtd: keep
-            Bytes(0x66, 0x0f, 0x72, 0xd0, 31);                 // psrld xmm0,31
-            Bytes(0x66, 0x0f, 0x72, 0xf0, 31);                 // pslld xmm0,31: sign
-            Bytes(0x66, 0x0f, 0xdb, 0xca);                     // pand xmm1,xmm2
-            Bytes(0x66, 0x0f, 0xdf, 0xd0);                     // pandn xmm2,xmm0: flushed lanes' sign
-            Bytes(0x66, 0x0f, 0xeb, 0xd1);                     // por xmm2,xmm1
+            Bytes(0x66, 0x0f, 0xdb, 0x15); RipConstant(QuantMagnitude);
+            Bytes(0x66, 0x0f, 0x66, 0x15); RipConstant(QuantSingleNormalConstant);
+            Bytes(0x66, 0x0f, 0xdb, 0xd1);                     // keep low bits only for normal exponents
+            // A flushed lane's double exponent is <= 896, so its top bit
+            // is already zero. Both cases keep the original sign.
+            Bytes(0x66, 0x0f, 0xdb, 0x05); RipConstant(QuantHighBits);
+            Bytes(0x66, 0x0f, 0xeb, 0xd0);                     // por xmm2,xmm0
         }
 
         // Quantized float store: the double in RAX to single bits in EAX the
@@ -180,6 +159,14 @@ namespace PX86.GCEmulator.Gekko
         // Four dwords 0x380FFFFF: |double high word| above it has exponent >= 897
         // (a single normal); at or below it a float-typed PSQ_ST lane flushes.
         private const int QuantSingleNormalConstant = QuantNanConstant + 16 + 32 * 16;
+        private const int QuantLowBits = QuantSingleNormalConstant + 16;
+        private const int QuantHighBits = QuantLowBits + 16;
+        private const int QuantMagnitude = QuantHighBits + 16;
+        private const int SingleExtractMask = QuantMagnitude + 16;
+        private const int SingleUnderflowLimit = SingleExtractMask + 8;
+        private const int LaneBias = SingleUnderflowLimit + 8;
+        private const int LaneLimit = LaneBias + 16;
+        private const int DoubleSigns = LaneLimit + 16;
         private void EmitQuantConstantTable()
         {
             while ((length & 15) != 0) Byte(0xcc);
@@ -209,6 +196,14 @@ namespace PX86.GCEmulator.Gekko
                 Qword(tiny); Qword(tiny);
             }
             Qword(0x380FFFFF380FFFFF); Qword(0x380FFFFF380FFFFF);
+            Qword(0x3FFFFFFF3FFFFFFF); Qword(0x3FFFFFFF3FFFFFFF);
+            Qword(unchecked((long)0xC0000000C0000000)); Qword(unchecked((long)0xC0000000C0000000));
+            Qword(0x7FFFFFFF7FFFFFFF); Qword(0x7FFFFFFF7FFFFFFF);
+            Qword(unchecked((long)0xC7FFFFFFE0000000));
+            Qword((897L << 53) - 1);
+            Qword(0x0080000000800000); Qword(0x0080000000800000);
+            Qword(0x00FFFFFF00FFFFFF); Qword(0x00FFFFFF00FFFFFF);
+            Qword(long.MinValue); Qword(long.MinValue);
         }
         // rip-relative disp32 of a quantization constant, patched at placement.
         private readonly List<(int At, int Offset)> constantRefs = new();
@@ -388,15 +383,32 @@ namespace PX86.GCEmulator.Gekko
         // Inside an FP run a lane converts natively only when its conversion is
         // independent of the guest MXCSR and raises no flags: a normal or zero
         // single. Others take the generic (host-MXCSR) transfer.
-        // Lane in EAX. A failure leaves EDX = page offset and R9 = map index.
-        private void EmitRunLaneCheck(List<int> fails)
+        // One lane in EAX or up to four in XMM0 on AVX hosts. Keep the address and map intact.
+        private void EmitRunLaneCheck(List<int> fails, bool paired = false)
         {
-            Bytes(0x44, 0x8d, 0x9c, 0x00); Dword(0x01000000); // lea r11d,[rax+rax+2^24]
-            Bytes(0x41, 0x81, 0xfb); Dword(0x02000000);
-            int normal = Near(0x83);                           // jae: exponent 1..254
-            Bytes(0xa9); Dword(0x7fffffff);
-            fails.Add(Near(0x85));                             // nonzero: subnormal/inf/NaN
-            Patch(normal, length);
+            if (paired && System.Runtime.Intrinsics.X86.Avx.IsSupported)
+            {
+                // Add one exponent step to each magnitude. Exponent 255
+                // wraps negative and exponent 0 stays below 0x01000000.
+                // VPTEST's carry accepts both zeros alongside normal lanes.
+                Bytes(0xc5, 0xf9, 0xdb, 0x0d); RipConstant(QuantMagnitude); // vpand xmm1,xmm0,[abs]
+                Bytes(0xc5, 0xf1, 0xfe, 0x15); RipConstant(LaneBias);       // vpaddd xmm2,xmm1,[bias]
+                Bytes(0xc5, 0xe9, 0x66, 0x15); RipConstant(LaneLimit);      // vpcmpgtd xmm2,xmm2,[limit]
+                Bytes(0xc4, 0xe2, 0x79, 0x17, 0xd1);                        // vptest xmm2,xmm1
+                fails.Add(Near(0x83));                                      // jnc: exceptional nonzero
+                return;
+            }
+            if (paired) Bytes(0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+            for (int lane = 0; lane < (paired ? 2 : 1); lane++)
+            {
+                if (lane != 0) Bytes(0x48, 0xc1, 0xe8, 32);
+                Bytes(0x44, 0x8d, 0x9c, 0x00); Dword(0x01000000); // lea r11d,[rax+rax+2^24]
+                Bytes(0x41, 0x81, 0xfb); Dword(0x02000000);
+                int normal = Near(0x83);                           // jae: exponent 1..254
+                Bytes(0xa9); Dword(0x7fffffff);
+                fails.Add(Near(0x85));                             // nonzero: subnormal/inf/NaN
+                Patch(normal, length);
+            }
         }
     }
 }

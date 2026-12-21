@@ -48,7 +48,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             }
             else
             {
-                CreateBlankFormatted8MbCard().CopyTo(card, 0);
+                card = CreateBlankFormatted8MbCard();
                 SaveRawImage();
             }
 
@@ -112,6 +112,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
                 filesystemPages.Clear();
                 mountedAllocOffset = 41;
                 directoryTraversalValid = true;
+                if (card.Length == 0) card = new byte[RawCardSize];
                 if (directoryUsesFullImage) Array.Fill(card, (byte)0xFF);
                 else Array.Clear(card);
                 blankFormattedCard.CopyTo(card, 0);
@@ -274,7 +275,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
 
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath) ?? ".");
 
-            CreateBlankFormatted8MbCard().CopyTo(card, 0);
+            card = CreateBlankFormatted8MbCard();
             SaveRawImage();
 
             SetInserted(true);
@@ -287,7 +288,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             if (data.Length != RawCardSize)
                 throw new InvalidDataException($"Memory card image '{path}' is {data.Length} bytes; expected {RawCardSize} bytes.");
 
-            NativeHelpers.CopyUnmanaged(data, 0u, card, 0u, RawCardSize);
+            card = data;
         }
 
         private void MarkDirty()

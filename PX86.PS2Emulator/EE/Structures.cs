@@ -23,7 +23,6 @@ namespace PX86.PS2Emulator.EE
 
         public bool EnableBreakpoints = false;
 
-        public byte[] eeBreakPoints = new byte[8388609];
 
         public MemoryWatcher[] memWatch = new MemoryWatcher[0];
         public MemoryRangeWatcher memRangeWatch;

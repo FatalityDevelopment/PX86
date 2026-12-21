@@ -18,11 +18,11 @@ namespace PX86.GBAEmulator
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
             ("BIOS", 0x00000000u, RAM.BIOS.Length * 1, 0),
-            ("EWRAM", 0x02000000u, RAM.EWRAM.Length * 1, 0),
-            ("IWRAM", 0x03000000u, RAM.IWRAM.Length * 1, 0),
-            ("Palette", 0x05000000u, RAM.Palette.Length * 1, 0),
-            ("VRAM", 0x06000000u, RAM.VRAM.Length * 1, 0),
-            ("OAM", 0x07000000u, RAM.OAM.Length * 1, 0),
+            ("EWRAM", 0x02000000u, RAM.SIZE_EWRAM, 0),
+            ("IWRAM", 0x03000000u, RAM.SIZE_IWRAM, 0),
+            ("Palette", 0x05000000u, RAM.SIZE_Palette, 0),
+            ("VRAM", 0x06000000u, RAM.SIZE_VRAM, 0),
+            ("OAM", 0x07000000u, RAM.SIZE_OAM, 0),
             ("CPU Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 1, 0),
         ];
 
@@ -65,24 +65,24 @@ namespace PX86.GBAEmulator
                     Buffer.BlockCopy(RAM.BIOS, (int)offset, data, 0, length);
                     return data;
                 case 1:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.EWRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.EWRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_EWRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.EWRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 2:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.IWRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.IWRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_IWRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.IWRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 3:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.Palette.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.Palette, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_Palette) return [];
+                    new ReadOnlySpan<byte>(RAM.Palette + (int)offset, length).CopyTo(data);
                     return data;
                 case 4:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.VRAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.VRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_VRAM) return [];
+                    new ReadOnlySpan<byte>(RAM.VRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 5:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.OAM.Length * 1) return [];
-                    Buffer.BlockCopy(RAM.OAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_OAM) return [];
+                    new ReadOnlySpan<byte>(RAM.OAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 6:
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS.Length * 1) return [];
@@ -123,24 +123,24 @@ namespace PX86.GBAEmulator
                     Buffer.BlockCopy(data, 0, RAM.BIOS, (int)offset, data.Length);
                     return true;
                 case 1:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.EWRAM.Length) return false;
-                    Buffer.BlockCopy(data, 0, RAM.EWRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_EWRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.EWRAM + (int)offset, data.Length));
                     return true;
                 case 2:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.IWRAM.Length) return false;
-                    Buffer.BlockCopy(data, 0, RAM.IWRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_IWRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.IWRAM + (int)offset, data.Length));
                     return true;
                 case 3:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.Palette.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.Palette, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_Palette) return false;
+                    data.CopyTo(new Span<byte>(RAM.Palette + (int)offset, data.Length));
                     return true;
                 case 4:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.VRAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.VRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_VRAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.VRAM + (int)offset, data.Length));
                     return true;
                 case 5:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.OAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, RAM.OAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_OAM) return false;
+                    data.CopyTo(new Span<byte>(RAM.OAM + (int)offset, data.Length));
                     return true;
                 case 6:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS.Length * 1) return false;

@@ -18,9 +18,22 @@ namespace PX86.GBAEmulator.HWController
             keyboard = new Keyboard(this);
         }
 
+        // Host pad in the controller port (Controllers input mode); the keyboard drives it otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.GameBoyAdvance.Console, PX86.Menus.ConsoleSettings.GameBoyAdvance.Pad);
+        // KEYINPUT bits for each layout control, in GameBoyAdvance.Pad order.
+        private static readonly uint[] PadBits = [A, B, L, R, Select, Start, Up, Down, Left, Right];
+
         public void SetButtons(int port, ushort buttons)
         {
-            Keys = (ushort)(~buttons & 0x3ff);
+            if (!Pads.Active) Keys = (ushort)(~buttons & 0x3ff);
+        }
+
+        // Read the host pad once per frame, before the frame's keypad interrupt check.
+        public void SyncPads()
+        {
+            if (!Pads.Active) return;
+            Pads.Poll();
+            Keys = (ushort)(~Pads.Buttons(0, PadBits) & 0x3ff);
         }
 
         public void CheckIRQ()

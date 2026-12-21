@@ -95,13 +95,15 @@ namespace PX86.GameDatabase
             string extension = Path.GetExtension(path);
             if (extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".cue", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".gdi", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".chd", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".img", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".gcm", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".xiso", StringComparison.OrdinalIgnoreCase))
             {
                 GameInfo? disc = IdentifyGameISO(path);
-                if (disc != null) return disc;
+                if (disc != null || extension.Equals(".chd", StringComparison.OrdinalIgnoreCase)) return disc;
             }
 
             GameInfo? rom = await IdentifyGameROMAsync(path, cancellationToken).ConfigureAwait(false);

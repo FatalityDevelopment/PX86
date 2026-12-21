@@ -2,7 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 namespace PX86 {
     public static unsafe partial class ARMv3 {
-        [StructLayout(LayoutKind.Explicit, Size = 40)]
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
         public struct ICacheEntry {
             [FieldOffset(0)] public ushort Index; [FieldOffset(2)] public byte Width;
             [FieldOffset(3)] public byte Mode; 
@@ -14,7 +14,14 @@ namespace PX86 {
             [FieldOffset(20)] public byte Condition; [FieldOffset(21)] public byte Flags;
             [FieldOffset(22)] public byte Format; [FieldOffset(23)] public byte Shift;
             [FieldOffset(24)] public uint RegList; [FieldOffset(28)] public uint AddressOffset;
-            [FieldOffset(32)] public uint Flags2; [FieldOffset(36)] public uint Reserved;
+            [FieldOffset(32)] public uint Flags2;
+            // Recompiler: the instruction's own index, and the four gates dispatch tests as one dword.
+            [FieldOffset(36)] public int iIndex;
+            [FieldOffset(40)] public bool cacheValid; [FieldOffset(41)] public bool canJIT;
+            [FieldOffset(42)] public bool isBlockHead; [FieldOffset(43)] public bool isBlockJit;
+            // The heads of the blocks that hold the instruction.
+            [FieldOffset(44)] public int ownerCount; [FieldOffset(48)] public int* blockOwners;
+            [FieldOffset(56)] public IntPtr x86DelegatePtr;
         }
         public struct AssemblyStruct { public string Instruction; public string Name; public string Processor; public AssemblyForm[] Syntaxes; }
         public const int InstructionCount=40; public const int INVALID=-1;

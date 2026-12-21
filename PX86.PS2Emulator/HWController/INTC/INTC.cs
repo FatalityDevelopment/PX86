@@ -4,7 +4,7 @@ using System;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal partial class Intc
+    internal unsafe partial class Intc
     {
         public static Intc instance;
         private readonly HWController hw;
@@ -38,6 +38,7 @@ namespace PX86.PS2Emulator.HWController
         {
             hw = HW;
             instance = this;
+            IntcNative.Install(hw.ee);
         }
 
         public void Reset()
@@ -49,88 +50,19 @@ namespace PX86.PS2Emulator.HWController
             CheckInterrupt();
         }
 
-        // SetInterrupt/ClearInterrupt are called from the EE thread (VBLANK, clock-driven
-        // -- see GS.Advance) and, once the GPU work-recording thread lands, will also be
-        // called from that thread (GS FINISH, fired when queued GPU work actually
-        // completes -- not on a fixed clock, so it belongs on whichever thread finishes
-        // the work). Interlocked so both threads can safely raise/clear bits concurrently.
-        public static void SetInterrupt(IRQ irq)
-        {
-            uint bit = 1u << (int)irq;
-            System.Threading.Interlocked.Or(ref RAM.HW_REGS[INTC_STAT], bit);
+        // The controller runs as native code (IntcNative): raises and acknowledges are atomic
+        // on INTC_STAT, and the EE's interrupt lines are updated under the native lock every
+        // raiser (the EE thread, VU1 on its own thread) meets in.
+        public static void SetInterrupt(IRQ irq) => IntcNative.Raise(1u << (int)irq);
 
-            CheckInterrupt();
-        }
+        public static void ClearInterrupt(IRQ irq) => IntcNative.Clear(1u << (int)irq);
 
-        public static void ClearInterrupt(IRQ irq)
-        {
-            uint bit = 1u << (int)irq;
-            System.Threading.Interlocked.And(ref RAM.HW_REGS[INTC_STAT], ~bit);
+        // Cause.IP2 from INTC_STAT & INTC_MASK.
+        public static void CheckInterrupt() => IntcNative.Check();
 
-            CheckInterrupt();
-
-            //ConsoleOutput.PrintLine(ConsoleColor.Red, $"[EE INTC CLEAR] irq={irq} bit={bit:X8} STAT=0x{RAM.HW_REGS[INTC_STAT]:X8} MASK=0x{RAM.HW_REGS[INTC_MASK]:X8}");
-        }
-
-        // Guards the read(STAT,MASK)-then-write(CPr[13]) sequence below: two threads
-        // computing "should IP2 be active" from a stat/mask snapshot and then applying
-        // it to CPr[13] can otherwise interleave so the thread with the newer snapshot
-        // gets clobbered by the one with the staler snapshot's write landing after it.
-        private static readonly object eeInterruptLineSync = new object();
-
-        public static unsafe void CheckInterrupt()
-        {
-            if (instance?.hw?.ee == null)
-                return;
-
-            lock (eeInterruptLineSync)
-            {
-                uint stat = RAM.HW_REGS[INTC_STAT] & VALID;
-                uint mask = RAM.HW_REGS[INTC_MASK] & VALID;
-                SetEeInterruptLine(0x400u, (stat & mask) != 0); // IP2 / INTC
-            }
-        }
-
-        // EE DMAC is a separate external CPU interrupt line (Cause.IP3), not an
-        // INTC_STAT source.  INTC still owns assertion/deassertion of every EE
-        // CPU interrupt line and the shared event-test wake flag.
-        public static unsafe void SetDmacInterruptLine(bool active)
-        {
-            lock (eeInterruptLineSync)
-            {
-                SetEeInterruptLine(0x800u, active); // IP3 / DMAC
-            }
-        }
-
-        private static unsafe void SetEeInterruptLine(uint causeBit, bool active)
-        {
-            if (instance?.hw?.ee == null)
-                return;
-
-            if (active)
-                instance.hw.ee.CPr[13] |= causeBit;
-            else
-                instance.hw.ee.CPr[13] &= ~causeBit;
-
-            if ((instance.hw.ee.CPr[13] & 0xC00u) != 0)
-            {
-                // Arm once per pending interrupt: re-evaluations while a line stays active
-                // must not push the deadline out again.
-                if (!instance.hw.ee.runState->pendingInterrupt)
-                {
-                    instance.hw.ee.runState->pendingInterrupt = true;
-                    instance.hw.ee.runState->InterruptExecCount = unchecked(instance.hw.ee.CPr[9] + 5u);
-                }
-            }
-            else
-            {
-                // Every line dropped before the deadline (source acked by polling): nothing
-                // left to take, so stop every instruction from re-testing it.
-                instance.hw.ee.runState->pendingInterrupt = false;
-            }
-
-        }
-
+        // EE DMAC is a separate external CPU interrupt line (Cause.IP3), not an INTC_STAT
+        // source.
+        public static void SetDmacInterruptLine(bool active) => IntcNative.DmacLine(active ? 1 : 0);
 
         // INTC_STAT/INTC_MASK live in the shared RAM.HW_REGS array -- dump just
         // this module's own two words, not the whole array (every other module

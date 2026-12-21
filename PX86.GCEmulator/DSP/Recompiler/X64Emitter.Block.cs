@@ -47,7 +47,7 @@ namespace PX86.GCEmulator.DSP
         // it the same way): PRODM2 = 0 from this block's own product store.
         internal const uint ProductNormalized = 4;
         internal static bool WritesAllAccumulatorFlags(ref ICacheEntry op) => op.Index is
-            O.ASM_ADD or O.ASM_ADDAX or O.ASM_ADDAXL or O.ASM_ADDI or O.ASM_ADDIS or O.ASM_ADDR or
+            O.ASM_CLR or O.ASM_ADD or O.ASM_ADDAX or O.ASM_ADDAXL or O.ASM_ADDI or O.ASM_ADDIS or O.ASM_ADDR or
             O.ASM_SUB or O.ASM_SUBAX or O.ASM_SUBR or O.ASM_INC or O.ASM_INCM or O.ASM_DEC or
             O.ASM_DECM or O.ASM_CMP or O.ASM_CMPAXH or O.ASM_CMPI or O.ASM_CMPIS or O.ASM_ADDP or
             O.ASM_SUBP or O.ASM_MOV or O.ASM_MOVAX or O.ASM_MOVR or O.ASM_TSTAXH or O.ASM_TST or
@@ -286,8 +286,10 @@ namespace PX86.GCEmulator.DSP
             if (observePreviousInstruction && !conditionalMemoryBoundary) cachedAccumulators = 0;
             bool defer = AggregateRetirement && !loopCheck &&
                 CanDeferRetirement(ref op, inlineStaticTarget);
-            // NEG and ADDPAXZ add further SR bits after the common status.
-            bool overwritten = NextOverwritesFlags && !loopCheck && op.Index is not (O.ASM_NEG or O.ASM_ADDPAXZ);
+            // NEG sets sticky overflow. ADDPAXZ sets only a special carry,
+            // which can die at a full overwrite, never at an event exit.
+            bool overwritten = NextOverwritesFlags && !loopCheck && op.Index != O.ASM_NEG &&
+                (op.Index != O.ASM_ADDPAXZ || !FlagsEventLazy);
             // L/LN to AC.m in an unknown mode commits through R8/R9.
             bool commitClobbers = (op.ExtIndex is E.ASM_L or E.ASM_LN) && (op.ExtReg0 & 31) >= 30 &&
                 !KnownMode(0x4000, out _);
@@ -484,49 +486,26 @@ namespace PX86.GCEmulator.DSP
             EmitLocalJmpBackedgeOrLink();
         }
 
-        // Loop-specialized head: the body [head..E] was emitted without loop
-        // checks (the entry guard proved ST2 == E, ST0 == head). This is the
-        // exact per-instruction loop-end logic of the instruction ending at E,
-        // with a native back-edge instead of a trip through the dispatcher.
-        internal void EmitInlineLoopEnd(ushort end, int headIndex, int bodyCycles, int bodyStart)
+        // A complete deferred body leaves PC at the loop head on a
+        // taken edge. Publish the linear successor only on the final trip.
+        internal void EmitInlineLoopEnd(ushort end, int bodyStart, bool memoryBoundary)
         {
-            FlushRetirement();
-            List<int> noEvent = new();
-            Cmp16ImmMemory(12, 14 * 2, end);
-            noEvent.Add(Jcc(5));                                // ST2 changed: no event here
-            Cmp16ImmMemory(12, 15 * 2, 0);
-            noEvent.Add(Jcc(4));                                // count zero
-            Load64(8, 3, JITx86_DSP.OffsetStackDepth);
-            Load8(1, 8, 2); Test32(1, 1); noEvent.Add(Jcc(4));
-            Load8(1, 8, 3); Test32(1, 1); noEvent.Add(Jcc(4));
-            Load8(1, 8, 0); Test32(1, 1);
-            int hasStack = Jcc(5);
-            Store32Imm(3, JITx86_DSP.OffsetError, DSP.StackFault);
-            EmitNativeLink();
-            Patch(hasStack, Length);
-            Load16(0, 12, 15 * 2);
-            SubImm(0, 1);
-            StoreReg16(15, 0);
-            Test32(0, 0);
+            int bodyCycles = deferredRetirement;
+            deferredRetirement = 0;
+            Add64ImmediateMemory(13, JITx86_DSP.OffsetCycles, bodyCycles);
+            Byte(0x66); Rex(false, 0, 0, 12);
+            Byte(0xff); MemoryModrm(1, 12, 15 * 2);              // dec word [ST3]
             int loopDone = Jcc(4);
-            // Next iteration: PC = ST0.
-            Load16(0, 12, 12 * 2);
-            CmpImm(0, unchecked((ushort)(headIndex + (backingBase))));
-            int otherStart = Jcc(5);
-            Store16Imm(13, JITx86_DSP.OffsetGlobalIndex, headIndex);
+            EmitBoundary(true, memoryBoundary, memoryBoundary, false);
             Load64(0, 13, JITx86_DSP.OffsetCycles);
             AddImm(0, bodyCycles, true);
             Cmp64Memory(0, 3, JITx86_DSP.OffsetSliceEnd);
-            int exhausted = Jcc(7);                             // JA: slice cannot hold the body
-            // Interrupts, HALT and code invalidation, exactly as the chain checks.
-            EmitBoundaryCheck();
-            int back = Jmp(); Patch(back, bodyStart);
-            Patch(exhausted, Length);
-            EmitNativeLink();                                   // PC = loop start (set above)
-            Patch(otherStart, Length);
-            EmitDynamicTarget(0);
+            Patch(Jcc(6), bodyStart);                            // JBE: another whole iteration fits
             EmitNativeLink();
+
             Patch(loopDone, Length);
+            Store16Imm(13, JITx86_DSP.OffsetGlobalIndex, deferredSuccessor);
+            Load64(8, 3, JITx86_DSP.OffsetStackDepth);
             // Loop finished: pop ST0/ST2/ST3 exactly as the shared unwind does,
             // then apply any enclosing loop that ends on the same word.
             Load8(1, 8, 0);
@@ -549,11 +528,8 @@ namespace PX86.GCEmulator.DSP
             OmitHardwareLoopChecks = false;
             EmitLoopBoundary(end);
             OmitHardwareLoopChecks = omit;
-            foreach (int edge in noEvent) Patch(edge, Length);
-            EmitNativeLink();                                   // PC = word after E
+            EmitNativeLink();
         }
-        // 0 for IRAM heads, 0x8000 for IROM heads (set by the compiler).
-        internal int backingBase;
 
         private void EmitLoopBoundary(ushort lastFetchedWord)
         {

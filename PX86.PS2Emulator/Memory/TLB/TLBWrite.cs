@@ -42,7 +42,7 @@ namespace PX86.PS2Emulator.Memory
             uint* mem32 = null;
             ushort* mem16 = null;
             byte* mem8 = null;
-            uint[] backing32 = null;
+            uint* backing32 = null;
 
             int ramType = RAM_TYPE_CACHED;
 
@@ -344,7 +344,7 @@ namespace PX86.PS2Emulator.Memory
             uint* mem32 = null;
             ushort* mem16 = null;
             byte* mem8 = null;
-            uint[] backing32 = null;
+            uint* backing32 = null;
             int ramType = RAM_TYPE_CACHED;
 
             int ex = Translate(
@@ -399,7 +399,7 @@ namespace PX86.PS2Emulator.Memory
             uint* mem32 = null;
             ushort* mem16 = null;
             byte* mem8 = null;
-            uint[] backing32 = null;
+            uint* backing32 = null;
             uint u32;
 
             int ramType = RAM_TYPE_CACHED;

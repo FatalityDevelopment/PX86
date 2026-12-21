@@ -36,7 +36,7 @@ namespace PX86.PS2Emulator.EE
 
         public TLB tlb = new TLB(0);
 
-        private GCHandle _gprPin, _hiloPin, _hilo1Pin, _cprPin, _fprPin, _fcrPin, _faccPin, _branchPin, _v0Ptr, _memMapPtr, _iCacheRamPtr, _iCacheRomPtr, _iCacheExpansionPtr;
+        private GCHandle _gprPin, _hiloPin, _hilo1Pin, _cprPin, _fprPin, _fcrPin, _faccPin, _branchPin, _v0Ptr, _memMapPtr;
 
         public Register128* GPrPtr;
         public Register128* HIloSAPtr;
@@ -46,17 +46,13 @@ namespace PX86.PS2Emulator.EE
         public RegisterFloat* FCrPtr;
         public RegisterFloat* FAccPtr;
         public TLB.MapEntry* tlbMapTablePtr;
-        public R5900.ICacheEntry* ICacheRAMPtr;
-        public R5900.ICacheEntry* ICacheROM0Ptr;
-        public R5900.ICacheEntry* ICacheExpansionPtr;
-        public R5900.ICacheEntry* ICachePtr;
 
         //=============================================================== EE Positioning
 
         public bool isReadOrWrite;
 
-        public uint[] newRAM;
-        public uint[] execRAM;
+        public uint* newRAM;
+        public uint* execRAM;
         public uint* execMem;
 
         public int irqAcc = 0;
@@ -124,26 +120,17 @@ namespace PX86.PS2Emulator.EE
 
                 if (execRAM == RAM.EE)
                 {
-                    ICache = EE_RAM_Cache;
-                    XCache = EE_RAM_XCache;
-                    ICachePtr = ICacheRAMPtr;
-                    runState->ICachePtr = (IntPtr)ICacheRAMPtr;
+                    SelectCaches(RAM.EE);
                     runState->OldRam = 1;
                 }
                 else if (execRAM == RAM.ROM0)
                 {
-                    ICache = EE_ROM0_Cache;
-                    XCache = EE_ROM0_XCache;
-                    ICachePtr = ICacheROM0Ptr;
-                    runState->ICachePtr = (IntPtr)ICacheROM0Ptr;
+                    SelectCaches(RAM.ROM0);
                     runState->OldRam = 0;
                 }
                 else if (execRAM == RAM.EE_EXPANSION_RAM)
                 {
-                    ICache = EE_EXPANSION_Cache;
-                    XCache = EE_EXPANSION_XCache;
-                    ICachePtr = ICacheExpansionPtr;
-                    runState->ICachePtr = (IntPtr)ICacheExpansionPtr;
+                    SelectCaches(RAM.EE_EXPANSION_RAM);
                     runState->OldRam = 2;
                 }
 

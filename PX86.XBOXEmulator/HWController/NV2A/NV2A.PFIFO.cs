@@ -175,8 +175,36 @@ namespace PX86.XBOXEmulator.HWController
         private bool CachePending => pfifo[GET / 4] != pfifo[PUT / 4];
         private bool Cache0Pending => (pfifo[0x1050 / 4] & 1) != 0 && pfifo[0x1070 / 4] != pfifo[0x1010 / 4];
         private uint OtherDMAChannels => pfifo[DMA / 4] & pfifo[MODE / 4] & ~(1u << (int)(pfifo[PUSH1 / 4] & 31));
-        private bool SwitchDMA => (pfifo[CACHES / 4] & 1) != 0 && (pfifo[PUSH0 / 4] & 1) != 0 && !CachePending && !fifoAcquireWait &&
-            OtherDMAChannels != 0 && (!DMAActive || ((pfifo[DMA_TIMESLICE / 4] & 0x1000000) != 0 && pfifo[TIMESLICE / 4] == 0x3FFFF));
+        // Data words of the current method that can be consumed at once:
+        // the slice budget, PUT (when ahead; behind = the guest wrapped the
+        // ring and the method's data runs contiguously up to the wrap jump,
+        // which the per-word loop also reads), the DMA limit, RAM, and the
+        // gap between outstanding GPU writes computed for this fetch.
+        private uint BulkWords(uint count, int budget, uint next, uint limit, uint address, int safeWriteCount, uint safeBegin, uint safeEnd)
+        {
+            uint put = pfifo[DMA_PUT / 4];
+            uint run = Math.Min(count - 1, (uint)Math.Max(budget, 0));
+            run = put > next ? Math.Min(run, (put - next) / 4) : put == next ? 0 : run;
+            if (run != 0 && (ulong)next + run * 4 - 1 > limit) run = 0;
+            if (run != 0 && (ulong)address + next + run * 4 > PX86.XBOXEmulator.Memory.RAM.SIZE_RAM - 1) run = 0;
+            if (run != 0 && (safeWriteCount != surfaceWriteCounts[SurfaceSlots] || safeEnd == 0 ||
+                address + next < safeBegin || (ulong)address + next + run * 4 > safeEnd)) run = 0;
+            return run;
+        }
+        // Book-keeping after a bulk run of the current method's data words.
+        private void BulkAdvance(uint last, uint count, uint run, ref uint next, ref int n)
+        {
+            graphTrapData = last;
+            pfifo[DATA_SHADOW / 4] = last;
+            pfifo[DMA_STATE / 4] = (pfifo[DMA_STATE / 4] & ~0x1FFC0000u) | ((count - 1 - run) << 18);
+            pfifo[DCOUNT / 4] += run;
+            next += run * 4;
+            FIFOProgress += run;
+            n += (int)run;
+        }
+        // Another DMA channel enabled is the rare term: tested first (one AND of two registers).
+        private bool SwitchDMA => OtherDMAChannels != 0 && (pfifo[CACHES / 4] & 1) != 0 && (pfifo[PUSH0 / 4] & 1) != 0 && !CachePending && !fifoAcquireWait &&
+            (!DMAActive || ((pfifo[DMA_TIMESLICE / 4] & 0x1000000) != 0 && pfifo[TIMESLICE / 4] == 0x3FFFF));
         private void ScheduleFIFO()
         {
             bool active = dmaWords == 0 && (pmcEnable & 0x1100) == 0x1100 && graphFIFO != 0 &&
@@ -423,8 +451,14 @@ namespace PX86.XBOXEmulator.HWController
                 for (int i = 0; i < 4; i++) graphContext[0x160 / 4 + i * 8 + subchannel] = pramin[instance / 4 + i];
                 graphContext[0x1E0 / 4 + subchannel] = instance;
             }
-            // Every method uses the bound object's cached context.
-            for (int i = 0; i < 5; i++) graphContext[0x14C / 4 + i] = graphContext[0x160 / 4 + i * 8 + subchannel];
+            // Every method uses the bound object's cached context: copied when
+            // the subchannel changes or is rebound (the words cannot change
+            // otherwise; register writes, context loads and resets invalidate it).
+            if (method == 0 || contextSubchannel != (int)subchannel)
+            {
+                for (int i = 0; i < 5; i++) graphContext[0x14C / 4 + i] = graphContext[0x160 / 4 + i * 8 + subchannel];
+                contextSubchannel = (int)subchannel;
+            }
             graphContext[0x148 / 4] = (graphContext[0x148 / 4] & ~0xE000u) | (subchannel << 13);
             if (method == 0) return 0;
             uint objectInstance = graphContext[0x1E0 / 4 + subchannel];
@@ -590,6 +624,9 @@ namespace PX86.XBOXEmulator.HWController
                     // sequential words. A newly enqueued target invalidates it.
                     uint safeBegin = 0, safeEnd = 0;
                     int safeWriteCount = -1;
+                    // Other enabled DMA channels change only by guest register
+                    // writes and channel switches, never inside this loop.
+                    bool otherChannels = OtherDMAChannels != 0;
                     for (int n = 0; n < wordBudget; n++)
                     {
                         uint get = pfifo[DMA_GET / 4];
@@ -657,13 +694,7 @@ namespace PX86.XBOXEmulator.HWController
                             if (method == 0x1800 && (state & 1) != 0 && count > 1 && !notifierPending && !notifierCompletion &&
                                 (graphContext[0x14C / 4] & 255) == 0x97 && kelvinPrimitive != 0 && kelvinDrawMode == 0)
                             {
-                                uint put = pfifo[DMA_PUT / 4];
-                                uint run = Math.Min(count - 1, (uint)(wordBudget - n - 1));
-                                run = put > next ? Math.Min(run, (put - next) / 4) : 0;
-                                if (run != 0 && (ulong)next + run * 4 - 1 > limit) run = 0;
-                                if (run != 0 && (ulong)address + next + run * 4 > PX86.XBOXEmulator.Memory.RAM.SIZE_RAM - 1) run = 0;
-                                if (run != 0 && (safeWriteCount != surfaceWriteCounts[SurfaceSlots] || safeEnd == 0 ||
-                                    address + next < safeBegin || (ulong)address + next + run * 4 > safeEnd)) run = 0;
+                                uint run = BulkWords(count, wordBudget - n - 1, next, limit, address, safeWriteCount, safeBegin, safeEnd);
                                 run = Math.Min(run, (uint)(kelvinPendingVertices.Length - kelvinPendingWords) / 2);
                                 if (run != 0)
                                 {
@@ -689,6 +720,79 @@ namespace PX86.XBOXEmulator.HWController
                                     n += (int)run;
                                 }
                             }
+                            // Incrementing vertex-program / constant upload (LOAD_PROGRAM,
+                            // LOAD_CONSTANTS): the first word took the full method path; each
+                            // further word only stores one register and advances the load
+                            // pointer, as Kelvin does. Same bounds as the per-word loop; a
+                            // load pointer past its range stops the run there.
+                            else if ((state & 1) == 0 && count > 1 && method is >= 0xB00 and < 0xBFC && !notifierPending && !notifierCompletion &&
+                                (graphContext[0x14C / 4] & 255) == 0x97)
+                            {
+                                bool constants = method >= 0xB80;
+                                uint run = BulkWords(count, wordBudget - n - 1, next, limit, address, safeWriteCount, safeBegin, safeEnd);
+                                run = Math.Min(run, ((constants ? 0xC00u : 0xB80u) - (method + 4)) / 4);
+                                if (run != 0)
+                                {
+                                    uint* source = (uint*)(memory + address + next);
+                                    bool swap = (pfifo[DMA_FETCH / 4] & 0x80000000) != 0;
+                                    uint load = constants ? (graphContext[0xFC4 / 4] >> 8) & 0xFF : graphContext[0xFC4 / 4] & 0xFF;
+                                    uint limitLoad = constants ? 192u : 136u, m = method + 4, done = 0, last = 0;
+                                    uint[] registers = constants ? graphConstants : graphProgram;
+                                    for (; done < run && load < limitLoad; done++, m += 4)
+                                    {
+                                        last = swap ? SwapFIFO(source[done]) : source[done];
+                                        registers[load * 4 + ((m >> 2) & 3)] = last;
+                                        if ((m & 0xC) == 0xC) load++;
+                                    }
+                                    if (done != 0)
+                                    {
+                                        graphContext[0xFC4 / 4] = constants ? (graphContext[0xFC4 / 4] & ~0xFF00u) | (load << 8)
+                                                                            : (graphContext[0xFC4 / 4] & ~0xFFu) | load;
+                                        graphTrapAddress = (m - 4) | (subchannel << 16) | ((pfifo[PUSH1 / 4] & 31) << 20);
+                                        graphTrapData = last;
+                                        pfifo[DATA_SHADOW / 4] = last;
+                                        uint after = pfifo[DMA_STATE / 4];
+                                        pfifo[DMA_STATE / 4] = (after & ~0x1FFC1FFCu) | (m & 0x1FFC) | ((count - 1 - done) << 18);
+                                        pfifo[DCOUNT / 4] += done;
+                                        next += done * 4;
+                                        FIFOProgress += done;
+                                        n += (int)done;
+                                    }
+                                }
+                            }
+                            // Non-incrementing INLINE_ARRAY run: the first word took the full
+                            // method path; each further word only appends one inline vertex
+                            // word, as Kelvin does. Same bounds as the per-word loop.
+                            else if (method == 0x1818 && (state & 1) != 0 && count > 1 && !notifierPending && !notifierCompletion &&
+                                (graphContext[0x14C / 4] & 255) == 0x97 && kelvinPrimitive != 0 && kelvinDrawMode == 1)
+                            {
+                                uint run = BulkWords(count, wordBudget - n - 1, next, limit, address, safeWriteCount, safeBegin, safeEnd);
+                                run = Math.Min(run, (uint)(kelvinPendingVertices.Length - kelvinPendingWords));
+                                if (run != 0)
+                                {
+                                    uint* source = (uint*)(memory + address + next);
+                                    bool swap = (pfifo[DMA_FETCH / 4] & 0x80000000) != 0;
+                                    uint last = 0;
+                                    fixed (uint* pending = kelvinPendingVertices)
+                                    {
+                                        uint* output = pending + kelvinPendingWords;
+                                        for (uint i = 0; i < run; i++) output[i] = last = swap ? SwapFIFO(source[i]) : source[i];
+                                    }
+                                    kelvinPendingWords += (int)run;
+                                    BulkAdvance(last, count, run, ref next, ref n);
+                                }
+                            }
+                            // Non-incrementing NO_OPERATION run with zero data: each further
+                            // zero word only updates the trap shadows. A nonzero word (a
+                            // software trap) ends the run and takes the full method path.
+                            else if (method == 0x100 && word == 0 && (state & 1) != 0 && count > 1 && !notifierPending && !notifierCompletion)
+                            {
+                                uint run = BulkWords(count, wordBudget - n - 1, next, limit, address, safeWriteCount, safeBegin, safeEnd);
+                                uint* source = (uint*)(memory + address + next);
+                                uint zeros = 0;
+                                while (zeros < run && source[zeros] == 0) zeros++;
+                                if (zeros != 0) BulkAdvance(0, count, zeros, ref next, ref n);
+                            }
                         }
                         else
                         {
@@ -711,7 +815,7 @@ namespace PX86.XBOXEmulator.HWController
                         }
                         pfifo[DMA_GET / 4] = next;
                         FIFOProgress++;
-                        if (dmaWords != 0 || graphNotifyWait || graphContextWait || graphFlipWait || fifoAcquireWait || SwitchDMA || SurfaceBlocked) break;
+                        if (dmaWords != 0 || graphNotifyWait || graphContextWait || graphFlipWait || fifoAcquireWait || (otherChannels && SwitchDMA) || SurfaceBlocked) break;
                     }
                 }
                 ScheduleFIFO(); return 0;

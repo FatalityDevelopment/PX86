@@ -8,13 +8,16 @@ internal static class SaveState
 {
     private const int FormatVersion = 7;
     private const string EntryName = "xbox.sbin";
+    // The HDD cache partitions this state depends on; absent in older states.
+    private const string CacheEntryName = "cache";
 
     internal static bool Save(string path, Program console)
     {
         string temporary = path + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            string folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            Directory.CreateDirectory(folder);
             using (var archive = new ZipArchive(File.Create(temporary), ZipArchiveMode.Create))
             {
                 using var hash = SHA256.Create();
@@ -32,8 +35,18 @@ internal static class SaveState
                 }
                 using var checksum = archive.CreateEntry("sha256", CompressionLevel.NoCompression).Open();
                 checksum.Write(digest);
+                checksum.Dispose();
+                using var caches = new MemoryStream();
+                using (var writer = new BinaryWriter(caches, Encoding.UTF8, leaveOpen: true))
+                    if (!console.SaveCaches(writer, folder)) caches.SetLength(0);
+                if (caches.Length != 0)
+                {
+                    using var entry = archive.CreateEntry(CacheEntryName, CompressionLevel.Fastest).Open();
+                    caches.Position = 0; caches.CopyTo(entry);
+                }
             }
             File.Move(temporary, path, true);
+            Compact(folder, console);
             return true;
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or CryptographicException)
@@ -47,6 +60,25 @@ internal static class SaveState
                 try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
         }
+    }
+
+    // Cache clusters only overwritten or deleted states used. The state is
+    // already saved: a failure here, or an unreadable state, keeps them all.
+    private static void Compact(string folder, Program console)
+    {
+        try
+        {
+            var live = new HashSet<UInt128>();
+            foreach (string file in Directory.EnumerateFiles(folder, "*.sav"))
+            {
+                using var archive = ZipFile.OpenRead(file);
+                if (archive.GetEntry(CacheEntryName) is not ZipArchiveEntry entry) continue;
+                using var reader = new BinaryReader(new BufferedStream(entry.Open(), 1 << 16));
+                PX86.XBOXEmulator.HWController.FatxFolderDisk.CacheHashes(reader, live);
+            }
+            console.CompactCaches(folder, live);
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidDataException) { }
     }
 
     internal static bool Load(string path, Program console)
@@ -67,7 +99,15 @@ internal static class SaveState
             using var reader = new BinaryReader(input);
             int version = reader.ReadInt32();
             if (version < 2 || version > FormatVersion) throw new InvalidDataException("Unsupported Xbox save state version.");
+            // Resolved completely before the live console changes.
+            Action? mountCaches = null;
+            if (archive.GetEntry(CacheEntryName) is ZipArchiveEntry caches)
+            {
+                using var buffered = new BinaryReader(new BufferedStream(caches.Open(), 1 << 16));
+                mountCaches = console.ReadCaches(buffered, Path.GetDirectoryName(Path.GetFullPath(path))!);
+            }
             console.ReadState(reader, version);
+            mountCaches?.Invoke();
             if (input.ReadByte() != -1) throw new InvalidDataException("Unexpected trailing Xbox state data.");
             return true;
         }

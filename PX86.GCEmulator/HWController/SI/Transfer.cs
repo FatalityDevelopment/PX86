@@ -13,6 +13,7 @@ namespace PX86.GCEmulator.HWController
                 else
                 {
                     RemainingCycles = 0;
+                    Controller.SyncPads(Controllers);
                     int channel = (int)((TransferControl >> 1) & 3);
                     Controller controller = Controllers[channel];
                     uint output = (TransferControl >> 16) & 127;
@@ -109,6 +110,7 @@ namespace PX86.GCEmulator.HWController
                     PollCycles -= interval;
                     if (PollCount >= ((poll >> 8) & 255)) continue;
                     PollCount++;
+                    Controller.SyncPads(Controllers);
                     for (int channel = 0; channel < 4; channel++)
                     {
                         if ((poll & (0x80u >> channel)) == 0) continue;

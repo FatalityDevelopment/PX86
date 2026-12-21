@@ -26,12 +26,12 @@ namespace PX86.GCEmulator.HWController
             BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(RuntimeOffset + 36), ListRemaining);
             BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(VertexStateOffset), VertexCount);
             RAM.GX_VERTEX_FIFO.CopyTo(data, VertexStateOffset + 4);
-            RAM.GX_VERTEX_RECORDS.AsSpan().CopyTo(data.AsSpan(VertexDataOffset));
+            new Span<byte>(RAM.GX_VERTEX_RECORDS, RAM.SIZE_GX_VERTEX_RECORDS).CopyTo(data.AsSpan(VertexDataOffset));
             // The state format keeps its original 144-byte record slots. Only
             // live capture and GPU upload use the packed guest stride.
             int recordBytes = (int)Packet.Array;
             for (int vertex = 0; vertex < VertexCount; vertex++)
-                RAM.GX_VERTEX_RECORDS.AsSpan(vertex * recordBytes, (int)Packet.Array).CopyTo(
+                new Span<byte>(RAM.GX_VERTEX_RECORDS + vertex * recordBytes, (int)Packet.Array).CopyTo(
                     data.AsSpan(VertexDataOffset + vertex * RAM.GX_VERTEX_RECORD_BYTES));
             return data;
         }
@@ -92,11 +92,11 @@ namespace PX86.GCEmulator.HWController
             ListRemaining = listRemaining;
             VertexCount = vertices;
             data.AsSpan(VertexStateOffset + 4, 129).CopyTo(RAM.GX_VERTEX_FIFO);
-            data.AsSpan(VertexDataOffset).CopyTo(RAM.GX_VERTEX_RECORDS.AsSpan());
+            data.AsSpan(VertexDataOffset).CopyTo(new Span<byte>(RAM.GX_VERTEX_RECORDS, RAM.SIZE_GX_VERTEX_RECORDS));
             int recordBytes = (int)packet.Array;
             for (int vertex = 0; vertex < vertices; vertex++)
                 data.AsSpan(VertexDataOffset + vertex * RAM.GX_VERTEX_RECORD_BYTES, (int)packet.Array).CopyTo(
-                    RAM.GX_VERTEX_RECORDS.AsSpan(vertex * recordBytes));
+                    new Span<byte>(RAM.GX_VERTEX_RECORDS + vertex * recordBytes, RAM.SIZE_GX_VERTEX_RECORDS - vertex * recordBytes));
             Array.Clear(vertexFormats);
             VertexArrayRevision++;
             XFRevision++;

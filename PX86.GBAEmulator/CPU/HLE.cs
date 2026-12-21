@@ -19,15 +19,15 @@ namespace PX86.GBAEmulator.CPU
                 case 0x01: // RegisterRamReset
                 uint flags = GPr[0].u32;
                 if ((flags & 1) != 0)
-                    Array.Clear(RAM.EWRAM);
+                    new Span<byte>(RAM.EWRAM, RAM.SIZE_EWRAM).Clear();
                 if ((flags & 2) != 0)
-                    Array.Clear(RAM.IWRAM, 0, RAM.IWRAM.Length - 0x200);
+                    new Span<byte>(RAM.IWRAM, RAM.SIZE_IWRAM - 0x200).Clear();
                 if ((flags & 4) != 0)
-                    Array.Clear(RAM.Palette);
+                    new Span<byte>(RAM.Palette, RAM.SIZE_Palette).Clear();
                 if ((flags & 8) != 0)
-                    Array.Clear(RAM.VRAM);
+                    new Span<byte>(RAM.VRAM, RAM.SIZE_VRAM).Clear();
                 if ((flags & 16) != 0)
-                    Array.Clear(RAM.OAM);
+                    new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
                 if ((flags & 0x20) != 0)
                     Array.Clear(bus.Registers, 0x120, 0x40);
                 if ((flags & 0x40) != 0)
@@ -100,7 +100,7 @@ namespace PX86.GBAEmulator.CPU
         private int SoftResetHLE()
         {
             bool startInRAM = RAM.IWRAM[0x7ffa] != 0;
-            Array.Clear(RAM.IWRAM, 0x7e00, 0x200);
+            new Span<byte>(RAM.IWRAM + 0x7e00, 0x200).Clear();
             SetStatus(0x13);
             GPr[SP].u32 = 0x03007fe0;
             SetStatus(0x12);

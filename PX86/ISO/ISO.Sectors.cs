@@ -30,6 +30,8 @@ namespace PX86
                     throw new ArgumentException("Sector output requires 2048 bytes.", nameof(output));
                 if (directory != null)
                     return lba < SectorCount && TryReadVirtualIsoSector(lba, output);
+                if (chd != null)
+                    return lba < SectorCount && chd.ReadSector((int)lba, output) == 0;
                 long position = fileBase + (long)lba * physicalSectorBytes + userDataOffset;
                 if (stream == null || (mediaLength != 0 && lba >= SectorCount))
                     return false;

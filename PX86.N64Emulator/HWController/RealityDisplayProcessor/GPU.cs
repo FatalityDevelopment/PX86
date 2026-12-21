@@ -122,7 +122,7 @@ namespace PX86.N64Emulator.HWController
         // The previous field's first line (VVideo start): interlaced fields alternate it.
         private uint lastFieldStart;
         // The Y step the VI pass sampled with (halved when weaving interlaced fields).
-        private uint scanoutStepY;
+        private uint scanoutStepX, scanoutStepY;
         private bool srgbPresentation;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -218,6 +218,7 @@ namespace PX86.N64Emulator.HWController
                         rdramImportedDeviceLocal = (memory.memoryTypes[(int)selected].propertyFlags &
                             VkMemoryPropertyFlags.DeviceLocal) != 0;
                         rdramTransferSupported = transfers;
+                        UnifiedMemory.KeepImported(MemoryLayout.RDRAM + RAM.RDRAMSize);
                         return 0;
                     }
                     if (rdramMemory != VkDeviceMemory.Null)
@@ -912,96 +913,61 @@ namespace PX86.N64Emulator.HWController
                 api.vkUpdateDescriptorSets(11, writes, 0, null);
             }
 
-            if (GPUShader.CompileVI(out byte[] bytecode, out string context) < 0)
+            return CreateComputePipelines();
+        }
+
+        private delegate int ShaderSource(out byte[] spirv, out string error);
+
+        // Every pipeline is independent of the others: built together, the tile rasterizers
+        // first because each takes many times as long as all the rest.
+        private int CreateComputePipelines()
+        {
+            var jobs = new System.Collections.Generic.List<(string Name, uint Subgroup, ShaderSource Compile)>();
+            for (int i = 0; i < RDPSegments.TileVariants; i++)
             {
-                ErrorContext = context;
-                return -2;
+                int variant = i;
+                jobs.Add(("tile", tileSubgroupSize, (out byte[] spirv, out string error) => GPUShader.CompileRDPTiles(variant, out spirv, out error)));
+                jobs.Add(("enhanced tile", tileSubgroupSize, (out byte[] spirv, out string error) =>
+                    GPUShader.CompileEnhancedRDPTiles(rdramLocalEnabled, variant, out spirv, out error)));
             }
-            fixed (byte* code = bytecode)
-            fixed (byte* entry = "main\0"u8)
+            int fixedJobs = jobs.Count;
+            jobs.Add(("VI", 0, GPUShader.CompileVI));
+            jobs.Add(("native fill", 0, GPUShader.CompileRDPFills));
+            jobs.Add(("enhanced fill", 0, GPUShader.CompileEnhancedRDPFills));
+            jobs.Add(("resolve", 0, GPUShader.CompileRDPResolve));
+            jobs.Add(("texture-load", 0, GPUShader.CompileRDPLoads));
+            if (asyncRdp) jobs.Add(("writeback", 0, GPUShader.CompileRDPWriteback));
+
+            var built = new VkPipeline[jobs.Count];
+            int failed = 0;
+            ShaderBuild.Run(jobs.Count, Environment.ProcessorCount, jobs.Count, i =>
             {
-                var moduleInfo = new VkShaderModuleCreateInfo { codeSize = (nuint)bytecode.Length, pCode = (uint*)code };
-                result = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule shader);
-                if (result != VkResult.Success)
-                {
-                    ErrorContext = $"N64 Vulkan VI shader module creation failed: {result}.";
-                    return -2;
-                }
-                var pipeline = new VkComputePipelineCreateInfo
-                {
-                    layout = pipelineLayout,
-                    stage = new VkPipelineShaderStageCreateInfo
-                    {
-                        stage = VkShaderStageFlags.Compute, module = shader, pName = entry
-                    }
-                };
-                result = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out viPipeline);
-                api.vkDestroyShaderModule(shader);
-            }
-            if (result != VkResult.Success)
-            {
-                ErrorContext = $"N64 Vulkan VI pipeline creation failed: {result}.";
-                return -2;
-            }
-            if (asyncRdp)
-            {
-                if (GPUShader.CompileRDPWriteback(out byte[] writebackBytes, out string writebackError) < 0)
-                {
-                    ErrorContext = writebackError;
-                    return -2;
-                }
-                if (CreateComputePipeline(writebackBytes, out rdpWritebackPipeline, "writeback") < 0)
-                    return -2;
-            }
+                var job = jobs[i];
+                if (job.Compile(out byte[] spirv, out string error) < 0)
+                    ErrorContext = error;
+                else if (CreateComputePipeline(spirv, out built[i], job.Name, job.Subgroup) == 0)
+                    return;
+                Interlocked.Exchange(ref failed, 1);
+            });
+            // The fields own every pipeline that was created, also after a failure.
             for (int variant = 0; variant < RDPSegments.TileVariants; variant++)
             {
-                if (GPUShader.CompileRDPTiles(variant, out byte[] tileBytes, out string tileError) < 0)
-                {
-                    ErrorContext = tileError;
-                    return -2;
-                }
-                if (CreateComputePipeline(tileBytes, out rdpTilePipelines[variant], "tile", tileSubgroupSize) < 0)
-                    return -2;
-                if (GPUShader.CompileEnhancedRDPTiles(rdramLocalEnabled, variant, out byte[] enhancedBytes, out string enhancedError) < 0)
-                {
-                    ErrorContext = enhancedError;
-                    return -2;
-                }
-                if (CreateComputePipeline(enhancedBytes, out enhancedTilePipelines[variant], "enhanced tile", tileSubgroupSize) < 0)
-                    return -2;
+                rdpTilePipelines[variant] = built[variant * 2];
+                enhancedTilePipelines[variant] = built[variant * 2 + 1];
             }
-            if (GPUShader.CompileRDPFills(out byte[] fillBytes, out string fillError) < 0)
-            {
-                ErrorContext = fillError;
-                return -2;
-            }
-            if (CreateComputePipeline(fillBytes, out rdpFillPipeline, "native fill") < 0)
-                return -2;
-            if (GPUShader.CompileEnhancedRDPFills(out byte[] enhancedFillBytes, out string enhancedFillError) < 0)
-            {
-                ErrorContext = enhancedFillError;
-                return -2;
-            }
-            if (CreateComputePipeline(enhancedFillBytes, out enhancedFillPipeline, "enhanced fill") < 0)
-                return -2;
-            if (GPUShader.CompileRDPLoads(out byte[] loadBytes, out string loadError) < 0)
-            {
-                ErrorContext = loadError;
-                return -2;
-            }
-            if (GPUShader.CompileRDPResolve(out byte[] resolveBytes, out string resolveError) < 0)
-            {
-                ErrorContext = resolveError;
-                return -2;
-            }
-            if (CreateComputePipeline(resolveBytes, out rdpResolvePipeline, "resolve") < 0)
-                return -2;
-            return CreateComputePipeline(loadBytes, out rdpLoadPipeline, "texture-load");
+            viPipeline = built[fixedJobs];
+            rdpFillPipeline = built[fixedJobs + 1];
+            enhancedFillPipeline = built[fixedJobs + 2];
+            rdpResolvePipeline = built[fixedJobs + 3];
+            rdpLoadPipeline = built[fixedJobs + 4];
+            if (asyncRdp) rdpWritebackPipeline = built[fixedJobs + 5];
+            return failed != 0 ? -2 : 0;
         }
 
         // DIAG: register usage (and ISA) of every compute pipeline, to dumps/n64_shaders*.txt.
         private bool diagShaderInfoAvailable, diagShaderInfo;
         private int diagShaderIndex;
+        private readonly object diagShaderLock = new();
         private void DiagShaderInfo(VkPipeline pipeline, string name)
         {
             try
@@ -1057,7 +1023,7 @@ namespace PX86.N64Emulator.HWController
             }
             if (result == VkResult.Success)
             {
-                if (diagShaderInfo) DiagShaderInfo(pipeline, name); // DIAG
+                if (diagShaderInfo) lock (diagShaderLock) DiagShaderInfo(pipeline, name); // DIAG
                 return 0;
             }
 
@@ -2097,6 +2063,9 @@ namespace PX86.N64Emulator.HWController
 
         private void RecordRDP()
         {
+            // A VI-only submission reuses a fenced slot too. Its previous draw
+            // ranges must not suppress uploads in FreezeRDRAMUploads.
+            slotWritebackCount[slot] = 0;
             int count = dpc.OperationCount;
             if (count == 0)
                 return;
@@ -2457,6 +2426,7 @@ namespace PX86.N64Emulator.HWController
                 yScale = (yScale & 0x0fff0000u) | (stepY / 2);
             }
             lastFieldStart = vStart;
+            scanoutStepX = registers[VI.XScale] & 4095u;
             scanoutStepY = yScale & 4095u;
             var parameters = new VIParameters
             {
@@ -2511,11 +2481,11 @@ namespace PX86.N64Emulator.HWController
             dependency.pMemoryBarriers = null;
             api.vkCmdPipelineBarrier2(command, &dependency);
             outputLayout = VkImageLayout.TransferSrcOptimal;
-            DiagRecordFrameDump((int)MathF.Ceiling(scanoutWidth * renderFactor), (int)MathF.Ceiling(scanoutHeight * renderFactor)); // DIAG
         }
 
         private void RecordPresentation(uint imageIndex)
         {
+            DiagRecordFrameDump((int)MathF.Ceiling(scanoutWidth * renderFactor), (int)MathF.Ceiling(scanoutHeight * renderFactor)); // DIAG
             var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
             var barrier = new VkImageMemoryBarrier2
             {
@@ -2538,7 +2508,7 @@ namespace PX86.N64Emulator.HWController
             // VI scanout clocks are not framebuffer pixels: the X/Y scale registers
             // select how many native source texels the active scanout samples.
             // Determine the presentation ratio from that source, not H/V timing.
-            uint stepX = vi.Registers[VI.XScale] & 4095u;
+            uint stepX = scanoutStepX;
             uint stepY = scanoutStepY;
             long sourceWidth = Math.Max(1, (long)scanoutWidth * (stepX == 0 ? 1024 : stepX) / 1024);
             long sourceHeight = Math.Max(1, (long)scanoutHeight * (stepY == 0 ? 1024 : stepY) / 1024);
@@ -2583,6 +2553,7 @@ namespace PX86.N64Emulator.HWController
                 images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region,
                 mode == 0 ? VkFilter.Nearest : VkFilter.Linear);
 
+            if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             barrier.dstStageMask = VkPipelineStageFlags2.None;
             barrier.dstAccessMask = VkAccessFlags2.None;
             barrier.newLayout = VkImageLayout.PresentSrcKHR;

@@ -2,7 +2,7 @@ using PX86.GCEmulator.Memory;
 
 namespace PX86.GCEmulator.HWController
 {
-    public static partial class PE
+    public static unsafe partial class PE
     {
         public static byte PendingInterrupts;
         public static byte BoundingBoxEnabled;
@@ -21,9 +21,9 @@ namespace PX86.GCEmulator.HWController
             Array.Clear(RAM.HW_REGS, BASE, 0x40 / 4);
             Array.Clear(RAM.GX_BP_REGS);
             Array.Clear(RAM.GX_TEV_REGS);
-            Array.Clear(RAM.GX_TMEM);
-            Array.Clear(RAM.EFB_COLOR);
-            Array.Clear(RAM.EFB_DEPTH);
+            new Span<uint>(RAM.GX_TMEM, (int)RAM.SIZE_GX_TMEM / 4).Clear();
+            new Span<uint>(RAM.EFB_COLOR, RAM.SIZE_EFB_PLANE / 4).Clear();
+            new Span<uint>(RAM.EFB_DEPTH, RAM.SIZE_EFB_PLANE / 4).Clear();
             RAM.GX_BP_REGS[0xFE] = 0x00FFFFFF;
             RenderStateRevision++;
             TextureStateRevision++;

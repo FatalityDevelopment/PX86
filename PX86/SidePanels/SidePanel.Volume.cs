@@ -41,11 +41,19 @@ namespace PX86
                 new ButtonState("\uE74F", "Muted", () => ToggleVolumeMute())
             ], 0, 0, Alignment.Center);
             AddButton("Screenshot", "\uE722", "Screenshot", 1, Alignment.Center, () => CaptureScreenshot());
+            AddStateButton("Record", [
+                new ButtonState("Resources/SidePanel/RecordStart.png", "Record", () => ToggleCapture(false)),
+                new ButtonState("Resources/SidePanel/RecordStop.png", "Stop Recording", () => ToggleCapture(false))
+            ], 0, 2, Alignment.Center);
+            AddStateButton("Stream", [
+                new ButtonState("Resources/SidePanel/StreamStart.png", "Stream", () => ToggleCapture(true)),
+                new ButtonState("Resources/SidePanel/StreamStop.png", "Stop Stream", () => ToggleCapture(true))
+            ], 0, 3, Alignment.Center);
             if (console is "GameBoy" or "GameBoy Color" or "GameBoy Advance")
                 AddStateButton("GameLink", [
                     new ButtonState("Resources/SidePanel/CableDisconnected.png", "Game Link disconnected", ToggleLinkPopup),
                     new ButtonState("Resources/SidePanel/CableConnected.png", "Game Link connected", ToggleLinkPopup)
-                ], 0, 2, Alignment.Center);
+                ], 0, 4, Alignment.Center);
             // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
             // FPS Limit, Memory Dump, Debugger, Settings.
             AddStateButton("FpsLimit", [
@@ -79,6 +87,8 @@ namespace PX86
             ], 0, 3, Alignment.Bottom);
             AddButton("Settings", "\uE713", "Settings", 4, Alignment.Bottom, ToggleSettingsOverlay);
         }
+
+        internal void ToggleCapture(bool stream) => GameConsole.Recorder.Toggle(this, volumeConsole, stream);
 
         // The running session's FPS limiter. The console setting is left as it is: the
         // settings page owns that.

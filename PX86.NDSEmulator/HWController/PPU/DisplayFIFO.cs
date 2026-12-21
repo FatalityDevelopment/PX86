@@ -38,7 +38,7 @@ namespace PX86.NDSEmulator.HWController
         {
             uint capture = 0;
             if (captureActive)
-                fixed (byte* r = PX86.NDSEmulator.Memory.RAM.ARM9_HW_REGS) capture = *(uint*)(r + 0x64);
+                capture = *(uint*)(PX86.NDSEmulator.Memory.RAM.ARM9_HW_REGS + 0x64);
             bool captureFIFO = (capture & 0x02000000) != 0 && (capture & 0x60000000) != 0;
             if ((((display >> 16) & 3) != 3 && !captureFIFO) || line >= ScreenHeight) return 0;
             int end = Math.Min(ScreenWidth, cycles / 6);

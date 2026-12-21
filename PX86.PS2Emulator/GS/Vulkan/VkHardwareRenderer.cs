@@ -268,11 +268,38 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             int slot = (int)(head & (GpuRingSlots - 1));
             GpuJobData* d = gpuRingData + slot;
+            GpuJobKind kind = d->Kind;
+            if (kind == GpuJobKind.PrimitiveBatch || kind == GpuJobKind.QueueClutLoad)
+            {
+                // The two kinds the native GS front end queues -- nearly every job here once
+                // the managed front end's own run inline (RunFromFront): a batch reads its
+                // pool index and count, a CLUT load U64A/U64B, and nothing else (ExecuteCore,
+                // ReleaseWithoutExecution). Neither carries a payload reference.
+                Unsafe.SkipInit(out job);
+                job.Kind = kind;
+                job.Action = null;
+                job.Signal = null;
+                job.ImageTransferQueue = null;
+                if (kind == GpuJobKind.PrimitiveBatch)
+                {
+                    PX86.PS2Emulator.GS.PS2Vulkan.VkPrimitiveBatch batch = PrimitiveBatchPool[d->U32A];
+                    batch.Count = (int)d->U32B;
+                    job.PrimitiveBatch = batch;
+                }
+                else
+                {
+                    job.PrimitiveBatch = null;
+                    job.U64A = d->U64A;
+                    job.U64B = d->U64B;
+                }
+                Volatile.Write(ref GpuRing[8], head + 1);
+                return true;
+            }
             object payload = gpuRingRefs[slot];
             gpuRingRefs[slot] = null;
             // Every field written straight into the job: no zeroed temporary to fill and copy.
             Unsafe.SkipInit(out job);
-            job.Kind = d->Kind;
+            job.Kind = kind;
             job.Action = null;
             job.PrimitiveBatch = null;
             job.Signal = null;
@@ -403,6 +430,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return true;
         }
 
+        // Queued front records up to tail: the parked worker is woken once a batch has come in.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal void WakeGpuWorkerForFront(long tail)
+        {
+            if (gpuWorkerParked && tail - PS2Vulkan.FrontWakeCells[4] >= PS2Vulkan.FrontWakeBatchBytes)
+                WakeGpuWorker();
+        }
+
         internal void WakeGpuWorker()
         {
             if (gpuWorkerParked && Interlocked.Exchange(ref gpuWakePosted, 1) == 0)
@@ -415,7 +450,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The worker parks on a Win32 auto-reset event (not a managed semaphore) so emitted
         // code -- the GIF publish queueing GS front-end work -- can wake it with SetEvent
         // without entering managed code. PS2Vulkan.FrontWakeCells: [0] the event, [1] the
-        // address of the parked flag, [2] SetEvent.
+        // address of the parked flag, [2] SetEvent, [3] the posted wake, [4] the front queue's
+        // tail when the worker parked (PS2Vulkan.FrontWakeBatchBytes).
         private IntPtr gpuWakeEvent;
 
         [System.Runtime.InteropServices.DllImport("kernel32", SetLastError = false)]
@@ -444,12 +480,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             cells[2] = (long)System.Runtime.InteropServices.NativeLibrary.GetExport(
                 System.Runtime.InteropServices.NativeLibrary.Load("kernel32.dll"), "SetEvent");
             cells[3] = 0;
+            cells[4] = 0;
             gpuWorkerThread = new System.Threading.Thread(GpuWorkerLoop) { IsBackground = true, Name = "GS/GPU Worker" };
             gpuWorkerThread.Start();
         }
 
-        // Time the worker spent executing jobs (written by the worker only; read for the
-        // title-bar busy percentage).
+        // Time the worker was busy (written by the worker only; read for the title-bar busy
+        // percentage): the jobs, with the GS front-end records that produced them.
         internal static long GpuBusyTicks;
         // Per job kind (indexed by GpuJobKind), and the number of draws Flush records.
         internal static readonly long[] GpuJobKindTicks = new long[16];
@@ -470,11 +507,29 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // last submit: a frame's GPU work can only finish after its last chunk is
         // submitted, and the next frame using that slot waits for it. With chunks bounded
         // by job count alone, a long frame's last chunk held several milliseconds of GPU
-        // work that started only at present (Area 51: ~4 ms waits every other frame, ~10%
-        // of the worker).
+        // work that started only at present (~4 ms waits every other frame, ~10%
+        // of the worker). Every millisecond, not three: a GS readback the EE issues once a
+        // frame waited for up to that much unsubmitted GPU work at the end of the frame
+        // (5.6 ms average at 3 ms, 2.2 ms at 1 ms; 0.5 ms only halved it again at twice the
+        // submits). While the EE keeps reading GS memory back (a readback within the last
+        // second), every half millisecond: the wait at each readback is the GPU work still
+        // unsubmitted or queued when it comes, and it halves again (2.7 -> 2.1 ms a readback,
+        // twice the submits) -- content that never reads back keeps the millisecond.
         private static readonly long GpuSubmitIntervalTicks = System.Diagnostics.Stopwatch.Frequency *
-            3000 / 1000000;
-        private const int GpuSubmitTimedMinJobs = 64;
+            1000 / 1000000;
+        private static readonly long GpuSubmitReadbackIntervalTicks = System.Diagnostics.Stopwatch.Frequency *
+            500 / 1000000;
+        private static readonly long ReadbackRecentTicks = System.Diagnostics.Stopwatch.Frequency;
+        // While reading back, work also goes over the moment the GPU has finished everything
+        // handed to it (VkGsDevice.GpuCaughtUp), at most this often: the wait at a readback is
+        // the GPU work still queued or unsubmitted when it comes, and an idle GPU holding
+        // nothing while the recorder accumulates is that wait growing. Asked no more often
+        // than this, and only once the job count says there is something to hand over.
+        private static readonly long GpuSubmitIdleCheckTicks = System.Diagnostics.Stopwatch.Frequency *
+            100 / 1000000;
+        // When the EE last read GS memory back (DownloadRect, on the EE thread).
+        private long lastReadbackTicks = long.MinValue / 2;
+        private const int GpuSubmitTimedMinJobs = 16;
         private long lastGpuSubmitTicks;
 
         private void SubmitRecordedWorkForOverlap()
@@ -492,10 +547,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
             device.GlobalMemoryBarrier();
         }
 
+        // When the worker's time was last accounted. A job's time runs from here to its end,
+        // so it takes in the front-end record that produced it and whatever the worker did
+        // since the previous job: one clock read a job instead of two. Moved on after every
+        // idle spin or park, so waiting is never counted.
+        private long workerAccountedTicks;
+
         private void GpuWorkerLoop()
         {
             Diagnostics.RegisterGpuWorker();
             int idleSpins = 0;
+            workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             while (!gpuWorkerStop || !GpuRingEmpty)
             {
                 // One GS front-end record (it may queue jobs behind those already here), then the
@@ -504,47 +566,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 if (GpuRingTryPop(out GpuJob job))
                 {
                     idleSpins = 0;
-                    if (gpuWorkerFailed || gpuWorkerStop)
-                    {
-                        // Keep consuming on this thread: the primitive pool has one returner.
-                        // Signals and pooled payloads must not remain stranded after failure.
-                        job.ReleaseWithoutExecution(this);
-                        continue;
-                    }
-                    long started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    try
-                    {
-                        job.Execute(this);
-                    }
-                    catch (VkGsDevice.VkDeviceLostException ex)
-                    {
-                        // Terminal. Report it once with the job that hit it and stop; the
-                        // device cannot be submitted to again, so continuing only reprints
-                        // this stack for every frame the emulator keeps producing.
-                        PX86.ConsoleOutput.PrintLine(ConsoleColor.Red,
-                            $"[GPU-WORKER] VULKAN DEVICE LOST during {job.Kind}. The GPU driver reset the " +
-                            "device; rendering is stopped for this session. Cause is upstream of the submit " +
-                            "-- a GPU timeout or an out-of-range access built into the command buffer.");
-                        PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, ex.ToString());
-                        gpuWorkerFailed = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[GPU-WORKER] job threw: {ex}");
-                        gpuWorkerFailed = true;
-                    }
-                    long jobTicks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
-                    jobsSinceGpuSubmit++;
-                    // A queue that never runs dry still hands its work to the GPU in steps,
-                    // so a long burst is already executing when a readback or present
-                    // needs it finished.
-                    if (jobsSinceGpuSubmit >= GpuSubmitBurstJobs && !gpuWorkerFailed)
-                        SubmitRecordedWorkForOverlap();
-                    else if (jobsSinceGpuSubmit >= GpuSubmitTimedMinJobs && !gpuWorkerFailed &&
-                        started + jobTicks - lastGpuSubmitTicks >= GpuSubmitIntervalTicks)
-                        SubmitRecordedWorkForOverlap();
-                    GpuBusyTicks += jobTicks;
-                    GpuJobKindTicks[(int)job.Kind] += jobTicks;
+                    ExecuteWorkerJob(ref job);
                     continue;
                 }
 
@@ -565,10 +587,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     idleSpins++;
                     System.Threading.Thread.SpinWait(40);
+                    workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                     continue;
                 }
 
                 gpuJobsSinceWake = 0;
+                // Before the flag: a producer that sees the worker parked sees this tail too.
+                PS2Vulkan.FrontWakeCells[4] = Volatile.Read(ref *PS2Vulkan.FrontQueuePositions);
                 gpuWorkerParked = true;
                 Volatile.Write(ref gpuWakePosted, 0);
                 Interlocked.MemoryBarrier();
@@ -577,7 +602,76 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 gpuWorkerParked = false;
                 Volatile.Write(ref gpuWakePosted, 0);
                 idleSpins = 0;
+                workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             }
+        }
+
+        // One job on the worker: run (or, after a failure or at stop, released), timed
+        // (workerAccountedTicks), and the recorded work handed to the GPU on the loop's schedule.
+        private void ExecuteWorkerJob(ref GpuJob job)
+        {
+            if (gpuWorkerFailed || gpuWorkerStop)
+            {
+                // Keep consuming on this thread: the primitive pool has one returner.
+                // Signals and pooled payloads must not remain stranded after failure.
+                job.ReleaseWithoutExecution(this);
+                return;
+            }
+            try
+            {
+                job.Execute(this);
+            }
+            catch (VkGsDevice.VkDeviceLostException ex)
+            {
+                // Terminal. Report it once with the job that hit it and stop; the
+                // device cannot be submitted to again, so continuing only reprints
+                // this stack for every frame the emulator keeps producing.
+                PX86.ConsoleOutput.PrintLine(ConsoleColor.Red,
+                    $"[GPU-WORKER] VULKAN DEVICE LOST during {job.Kind}. The GPU driver reset the " +
+                    "device; rendering is stopped for this session. Cause is upstream of the submit " +
+                    "-- a GPU timeout or an out-of-range access built into the command buffer.");
+                PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, ex.ToString());
+                gpuWorkerFailed = true;
+            }
+            catch (Exception ex)
+            {
+                PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[GPU-WORKER] job threw: {ex}");
+                gpuWorkerFailed = true;
+            }
+            long ended = System.Diagnostics.Stopwatch.GetTimestamp();
+            long jobTicks = ended - workerAccountedTicks;
+            workerAccountedTicks = ended;
+            jobsSinceGpuSubmit++;
+            // A queue that never runs dry still hands its work to the GPU in steps,
+            // so a long burst is already executing when a readback or present
+            // needs it finished.
+            if (jobsSinceGpuSubmit >= GpuSubmitBurstJobs && !gpuWorkerFailed)
+                SubmitRecordedWorkForOverlap();
+            else if (jobsSinceGpuSubmit >= GpuSubmitTimedMinJobs && !gpuWorkerFailed)
+            {
+                long sinceSubmit = ended - lastGpuSubmitTicks;
+                bool readingBack = ended - Volatile.Read(ref lastReadbackTicks) < ReadbackRecentTicks;
+                if (sinceSubmit >= (readingBack ? GpuSubmitReadbackIntervalTicks : GpuSubmitIntervalTicks) ||
+                    (readingBack && sinceSubmit >= GpuSubmitIdleCheckTicks && device.GpuCaughtUp()))
+                    SubmitRecordedWorkForOverlap();
+            }
+            GpuBusyTicks += jobTicks;
+            GpuJobKindTicks[(int)job.Kind] += jobTicks;
+        }
+
+        // The GS front end runs on the worker (PS2Vulkan's front queue): a job it produces runs
+        // here at once, after whatever the emulation thread queued ahead of it, instead of a
+        // trip through the ring (a cold 440-byte slot written, then read back by this thread).
+        // The ring was built for a front end on another thread, where the worker could take a
+        // job the moment it was pushed: running it at the push is that order. Not inside a
+        // queued present: it runs under the producer's MXCSR, the job under the worker's.
+        private bool RunsFromFront => PS2Vulkan.InFrontRecord && !PS2Vulkan.InFrontPresent && IsGpuWorkerThread;
+
+        private void RunFromFront(ref GpuJob job)
+        {
+            while (GpuRingTryPop(out GpuJob queued))
+                ExecuteWorkerJob(ref queued);
+            ExecuteWorkerJob(ref job);
         }
 
         // Enqueue one already-self-contained unit of GPU work. Callers must copy any
@@ -611,6 +705,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 RetireDownloadImage();
             }
             *ClutElideKeyPtr = 0;
+            if (RunsFromFront)
+            {
+                var run = new GpuJob { Kind = GpuJobKind.Action, Action = job };
+                RunFromFront(ref run);
+                return;
+            }
             GpuRingPush(new GpuJob { Kind = GpuJobKind.Action, Action = job });
             if (gpuWorkerParked && ++gpuJobsSinceWake >= GpuWakeBatch)
                 WakeGpuWorker();
@@ -632,6 +732,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // stale; the rest of it stays current.
             if (downloadImageValid)
                 NoteBatchWritesForDownloadImage(batch);
+            if (RunsFromFront)
+            {
+                var run = new GpuJob { Kind = GpuJobKind.PrimitiveBatch, PrimitiveBatch = batch };
+                RunFromFront(ref run);
+                return;
+            }
             GpuRingPush(new GpuJob { Kind = GpuJobKind.PrimitiveBatch, U32A = (uint)batch.Index, U32B = (uint)batch.Count });
             if (gpuWorkerParked && ++gpuJobsSinceWake >= GpuWakeBatch)
                 WakeGpuWorker();
@@ -719,6 +825,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     }
                     *ClutElideKeyPtr = 0;
                     break;
+            }
+            if (RunsFromFront)
+            {
+                GpuJob run = job;
+                RunFromFront(ref run);
+                return;
             }
             GpuRingPush(in job);
             if (gpuWorkerParked && (++gpuJobsSinceWake >= GpuWakeBatch || job.Kind == GpuJobKind.Signal ||
@@ -930,6 +1042,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             WaitForGpuJobsIdle();
         }
 
+        internal void ReleaseStreamPages()
+        {
+            vertexRing?.ReleaseShadowPages();
+            indexRing?.ReleaseShadowPages();
+        }
+
         private void StopGpuWorker()
         {
             if (gpuWorkerThread == null)
@@ -1064,9 +1182,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // Texel alpha range the draw can sample; AtKnown false when nothing bounds it.
             public uint AtMin, AtMax;
             public bool AtKnown;
-            // 1: the fixed-function blend can leave RGB above 255, 2: below 0 -- one
-            // Min/Max draw over the batch rectangle clamps it after the batch.
-            public uint ClampAfter;
+            // The range came from a CT32 texture's upload records (TryCt32TextureAlphaBound):
+            // valid while its pages still carry TexAlphaStamp (Flush re-checks).
+            public bool TexAlphaBounded;
+            public ulong TexAlphaKey, TexAlphaStamp;
             public SurfaceViewClass FrameView;
             public SurfaceViewClass DepthView;
         }
@@ -1129,7 +1248,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public int GpuJobQueueDepth => GpuRingCount;
         public bool GpuWorkerParked => gpuWorkerParked;
         public bool GpuWorkerAlive => gpuWorkerThread?.IsAlive ?? false;
+        // Bumped only on the thread that runs the renderer's jobs (the worker, or the caller
+        // when there is none): a plain increment, published whole. A locked increment here was
+        // a full fence once per draw batch, waiting out every store before it.
         private long renderedOutputGeneration;
+        private void BumpRenderedOutputGeneration() =>
+            Volatile.Write(ref renderedOutputGeneration, renderedOutputGeneration + 1);
         public ulong RenderedOutputGeneration => unchecked((ulong)System.Threading.Interlocked.Read(ref renderedOutputGeneration));
         private long presentedOutputFrameCount;
         public ulong PresentedOutputFrameCount => unchecked((ulong)Interlocked.Read(ref presentedOutputFrameCount));
@@ -1320,6 +1444,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The CLUT entries each pending load writes: [start, end) in the lower half, and
         // the same range +256 when it is a 32-bit palette (both halves).
         private readonly uint[] pendingClutWriteStart = new uint[64];
+        private readonly int[] clutKeptPrefix = new int[65];
         private readonly uint[] pendingClutWriteEnd = new uint[64];
         private readonly bool[] pendingClutWriteBoth = new bool[64];
         // The GS pages each pending load reads (first page, count); first -1: unknown (a
@@ -1432,8 +1557,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private const int SurfaceRetireAge = 180;
         private readonly List<VkColorTarget>[] colorTargetPageUsers = new List<VkColorTarget>[512];
         private readonly List<VkDepthTarget>[] depthTargetPageUsers = new List<VkDepthTarget>[512];
-        private readonly List<VkColorTarget> colorTargetCandidateScratch = new(32);
-        private readonly List<VkDepthTarget> depthTargetCandidateScratch = new(16);
+        // Not readonly: a lane run published inside a walk of them collects into a spare pair
+        // (PreserveDrawAliases).
+        private List<VkColorTarget> colorTargetCandidateScratch = new(32);
+        private List<VkDepthTarget> depthTargetCandidateScratch = new(16);
+        private readonly Stack<(List<VkColorTarget> Color, List<VkDepthTarget> Depth)> spareCandidateLists = new();
         private uint surfaceCandidateStamp = 1;
         private ulong indexedSurfaceGeneration = ulong.MaxValue;
         private readonly List<uint> invalidateColorKeyScratch = new(32);
@@ -1600,6 +1728,19 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private VkDescriptorSetLayout drawSetLayout;
         private VkDescriptorSetLayout drawTexSetLayout;  // set 1: render-target texture source; set 2 reuses this layout for the feedback view
         private VkPipelineLayout drawPipelineLayout;
+        // Interlocked destination-reading draws (VK_EXT_fragment_shader_interlock): set 2 is
+        // the bound target as a storage image, read and written inside the shader's
+        // pixel-ordered critical section. Sets 0 and 1 are the draw layout's.
+        private VkDescriptorSetLayout interlockSetLayout;
+        private VkPipelineLayout interlockPipelineLayout;
+        private VkShaderModule tfxFragInterlockModule;
+        // The Z half of a split interlocked batch (GS_DEPTH_ONLY: late tests, no colour).
+        private VkShaderModule tfxFragDepthOnlyModule;
+        private bool batchDepthOnly;
+        private bool renderingIsInterlock;
+        // Set while a batch draws through the interlocked pipelines (EmitDrawPass keys on it).
+        private bool batchInterlock;
+        private readonly Dictionary<VkImageView, VkDescriptorSet>[] interlockSetCaches = new Dictionary<VkImageView, VkDescriptorSet>[VkGsDevice.FramesInFlight];
         private VkDescriptorPool staticDescriptorPool;
         private VkDescriptorSet drawDescriptorSet;   // UBO with dynamic offset, bound per flush
         private VkDescriptorSet fallbackTexSet;      // dummy view, survives transient-pool exhaustion
@@ -1742,35 +1883,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         blocks++;
                     }
                     uint words = rowBytes / 8u;
-                    for (int i = 0; i < blocks; i += 2)
+                    ulong seed = 0x9E3779B97F4A7C15UL ^ c.DstPsm ^ ((ulong)bpp << 40);
+                    for (int i = 0; i < blocks; i++)
                     {
-                        bool pair = i + 1 < blocks;
-                        byte* p0 = blockSource[i], p1 = pair ? blockSource[i + 1] : blockSource[i];
-                        ulong ha0 = 0x9E3779B97F4A7C15UL ^ c.DstPsm, hb0 = 0xC2B2AE3D27D4EB4FUL + bpp;
-                        ulong ha1 = ha0, hb1 = hb0;
-                        for (int r = 0; r < blockHeight; r++, p0 += stride, p1 += stride)
-                        {
-                            ulong* q0 = (ulong*)p0, q1 = (ulong*)p1;
-                            for (uint k = 0; k < words; k++)
-                            {
-                                ulong v0 = q0[k], v1 = q1[k];
-                                ha0 = System.Numerics.BitOperations.RotateLeft((ha0 ^ v0) * 0x87C37B91114253D5UL, 31);
-                                ha1 = System.Numerics.BitOperations.RotateLeft((ha1 ^ v1) * 0x87C37B91114253D5UL, 31);
-                                hb0 = System.Numerics.BitOperations.RotateLeft((hb0 + v0) * 0x4CF5AD432745937FUL, 33) ^ ha0;
-                                hb1 = System.Numerics.BitOperations.RotateLeft((hb1 + v1) * 0x4CF5AD432745937FUL, 33) ^ ha1;
-                            }
-                        }
-                        ha0 ^= ha0 >> 33; ha0 *= 0xFF51AFD7ED558CCDUL; ha0 ^= hb0 ^ (hb0 >> 29);
-                        uint abs0 = blockAt[i];
-                        vramBlockHash[abs0] = ha0 | 1UL;
-                        vramBlockHashGeneration[abs0] = Math.Max(vramBlockGeneration[abs0], vramPageWholeGeneration[abs0 >> 5]);
-                        if (pair)
-                        {
-                            ha1 ^= ha1 >> 33; ha1 *= 0xFF51AFD7ED558CCDUL; ha1 ^= hb1 ^ (hb1 >> 29);
-                            uint abs1 = blockAt[i + 1];
-                            vramBlockHash[abs1] = ha1 | 1UL;
-                            vramBlockHashGeneration[abs1] = Math.Max(vramBlockGeneration[abs1], vramPageWholeGeneration[abs1 >> 5]);
-                        }
+                        ulong h = HashBlockRows(blockSource[i], words, blockHeight, stride, seed);
+                        uint abs = blockAt[i];
+                        vramBlockHash[abs] = h | 1UL;
+                        vramBlockHashGeneration[abs] = Math.Max(vramBlockGeneration[abs], vramPageWholeGeneration[abs >> 5]);
                     }
                 }
             }
@@ -1839,28 +1958,77 @@ namespace PX86.PS2Emulator.GS.Vulkan
             c.Width | ((ulong)c.Height << 32),
             c.SourceBitOffset | ((ulong)c.BitsPerPixel << 32) | ((ulong)c.QwordCount << 40));
 
-        // Two independent 64-bit lanes over the payload (128 bits of identity).
+        // Content identities (upload payloads, VRAM blocks) are compared only with others
+        // made here, never stored: four independent multiply-rotate lanes, each qword into
+        // one of them, so the loop runs at the multiplier's throughput instead of one serial
+        // chain's latency (the old two lanes fed each other every step), then the lanes are
+        // mixed together at the end.
+        private const ulong HashK1 = 0x87C37B91114253D5UL, HashK2 = 0x4CF5AD432745937FUL;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong HashLane(ulong lane, ulong value, ulong k, int r) =>
+            System.Numerics.BitOperations.RotateLeft((lane ^ value) * k, r);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong HashMix(ulong h)
+        {
+            h ^= h >> 33; h *= 0xFF51AFD7ED558CCDUL;
+            h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53UL;
+            return h ^ (h >> 33);
+        }
+
+        // One GS block: `height` rows of `words` qwords, `stride` bytes apart.
+        private static ulong HashBlockRows(byte* p, uint words, int height, ulong stride, ulong seed)
+        {
+            ulong l0 = seed, l1 = seed + HashK2, l2 = seed ^ HashK1, l3 = seed - 0x61C8864680B583EBUL;
+            for (int r = 0; r < height; r++, p += stride)
+            {
+                ulong* q = (ulong*)p;
+                uint k = 0;
+                for (; k + 4 <= words; k += 4)
+                {
+                    l0 = HashLane(l0, q[k], HashK1, 31);
+                    l1 = HashLane(l1, q[k + 1], HashK2, 33);
+                    l2 = HashLane(l2, q[k + 2], HashK1, 29);
+                    l3 = HashLane(l3, q[k + 3], HashK2, 27);
+                }
+                if (k + 2 <= words)
+                {
+                    l0 = HashLane(l0, q[k], HashK1, 31);
+                    l1 = HashLane(l1, q[k + 1], HashK2, 33);
+                    k += 2;
+                }
+                if (k < words)
+                    l2 = HashLane(l2, q[k], HashK1, 29);
+                // The row boundary turns the lanes, so equal rows in other positions differ.
+                ulong t = l0; l0 = l1; l1 = l2; l2 = l3; l3 = t;
+            }
+            return HashMix(l0 + System.Numerics.BitOperations.RotateLeft(l1, 17) * HashK2) ^
+                   HashMix(l2 + System.Numerics.BitOperations.RotateLeft(l3, 41) * HashK1);
+        }
+
+        // An upload's payload: 128 bits of identity.
         private static void HashUploadPayload(ulong* data, uint count, out ulong hashA, out ulong hashB)
         {
-            ulong a = 0x9E3779B97F4A7C15UL ^ count, b = 0xC2B2AE3D27D4EB4FUL + count;
+            ulong l0 = 0x9E3779B97F4A7C15UL ^ count, l1 = 0xC2B2AE3D27D4EB4FUL + count;
+            ulong l2 = 0x165667B19E3779F9UL ^ count, l3 = 0x27D4EB2F165667C5UL + count;
             uint i = 0;
-            for (; i + 2 <= count; i += 2)
+            for (; i + 4 <= count; i += 4)
             {
-                ulong x = data[i], y = data[i + 1];
-                a = System.Numerics.BitOperations.RotateLeft((a ^ x) * 0x87C37B91114253D5UL, 31);
-                b = System.Numerics.BitOperations.RotateLeft((b ^ y) * 0x4CF5AD432745937FUL, 33);
-                a += b;
-                b ^= a >> 29;
+                l0 = HashLane(l0, data[i], HashK1, 31);
+                l1 = HashLane(l1, data[i + 1], HashK2, 33);
+                l2 = HashLane(l2, data[i + 2], HashK1, 29);
+                l3 = HashLane(l3, data[i + 3], HashK2, 27);
             }
-            if (i < count)
-            {
-                a = System.Numerics.BitOperations.RotateLeft((a ^ data[i]) * 0x87C37B91114253D5UL, 31);
-                b += a;
-            }
-            a ^= a >> 33; a *= 0xFF51AFD7ED558CCDUL; a ^= a >> 33;
-            b ^= b >> 29; b *= 0xC4CEB9FE1A85EC53UL; b ^= b >> 32;
-            hashA = a;
-            hashB = b;
+            if (i < count) l0 = HashLane(l0, data[i], HashK2, 23);
+            if (i + 1 < count) l1 = HashLane(l1, data[i + 1], HashK1, 37);
+            if (i + 2 < count) l2 = HashLane(l2, data[i + 2], HashK2, 19);
+            ulong a = l0 + System.Numerics.BitOperations.RotateLeft(l2, 17) * HashK2;
+            ulong b = l1 + System.Numerics.BitOperations.RotateLeft(l3, 41) * HashK1;
+            a ^= b >> 29;
+            b += a;
+            hashA = HashMix(a);
+            hashB = HashMix(b ^ 0x9E3779B97F4A7C15UL);
         }
 
         private VkDescriptorSet presentFallbackSet;  // dummy views, survives transient-pool exhaustion at present time
@@ -1949,7 +2117,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             public uint BlendA, BlendB, BlendC, BlendD;
             public uint BlendFix, BlendFlags, FbMask, FramePsm;
             public uint DimxLo, DimxHi, Pad7, Pad8;
-            public uint DepthPsm, FragmentDepthClamp, Aa1DepthOnly, ShuffleChannels;
+            // ShaderWriteMasks (u_depth.w): bit 8 set -- a destination-reading draw keeps the
+            // channels outside its write mask itself (low nibble: the pass's mask; bits 4-7:
+            // the AFAIL second pass's) and draws with every channel enabled.
+            public uint DepthPsm, FragmentDepthClamp, Aa1DepthOnly, ShaderWriteMasks;
             // u_resolution: x = the internal resolution scale, y = the point/line centre
             // shift (GS pixels).
             // z = sprites snap to the native pixels they cover (above scale 1).
@@ -2106,6 +2277,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 decodedImageQuarantine[i] ??= new List<VkDecodedTexture>(DecodedImagePoolCap);
                 rtTexSetCaches[i] ??= new Dictionary<(VkImageView View, bool Linear, VkImageLayout Layout), VkDescriptorSet>(256);
+                interlockSetCaches[i] ??= new Dictionary<VkImageView, VkDescriptorSet>(64);
                 presentSetCaches[i] ??= new Dictionary<(VkImageView View1, VkImageView View2), VkDescriptorSet>(32);
             }
 
@@ -2322,6 +2494,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             clutSnapshotValid = false;
             LoadPipelineCache();
+            CompileShaders();
 
             // Draw set 0: DrawConstants UBO with dynamic offset (VS+FS) + VRAM SSBO (FS).
             var drawBindings = stackalloc VkDescriptorSetLayoutBinding[3];
@@ -2362,6 +2535,24 @@ namespace PX86.PS2Emulator.GS.Vulkan
             var drawSetLayouts = stackalloc VkDescriptorSetLayout[3] { drawSetLayout, drawTexSetLayout, drawTexSetLayout };
             var drawPlInfo = new VkPipelineLayoutCreateInfo { setLayoutCount = 3, pSetLayouts = drawSetLayouts };
             CheckResult(api.vkCreatePipelineLayout(in drawPlInfo, out drawPipelineLayout), "vkCreatePipelineLayout(draw)");
+            if (device.HasFragmentShaderInterlock)
+            {
+                // Binding 0 the target, binding 1 the batch-depth image.
+                var storageBindings = stackalloc VkDescriptorSetLayoutBinding[2];
+                for (uint b = 0; b < 2; b++)
+                    storageBindings[b] = new VkDescriptorSetLayoutBinding
+                    {
+                        binding = b,
+                        descriptorType = VkDescriptorType.StorageImage,
+                        descriptorCount = 1,
+                        stageFlags = VkShaderStageFlags.Fragment,
+                    };
+                var storageLayoutInfo = new VkDescriptorSetLayoutCreateInfo { bindingCount = 2, pBindings = storageBindings };
+                CheckResult(api.vkCreateDescriptorSetLayout(in storageLayoutInfo, out interlockSetLayout), "vkCreateDescriptorSetLayout(interlock)");
+                var interlockSetLayouts = stackalloc VkDescriptorSetLayout[3] { drawSetLayout, drawTexSetLayout, interlockSetLayout };
+                var interlockPlInfo = new VkPipelineLayoutCreateInfo { setLayoutCount = 3, pSetLayouts = interlockSetLayouts };
+                CheckResult(api.vkCreatePipelineLayout(in interlockPlInfo, out interlockPipelineLayout), "vkCreatePipelineLayout(interlock)");
+            }
 
             // Compute set: VRAM SSBO (read/write) + transfer-data SSBO (qwords/staging).
             var computeBindings = stackalloc VkDescriptorSetLayoutBinding[2];
@@ -2394,11 +2585,22 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             CheckResult(api.vkCreatePipelineLayout(in computePlInfo, out computePipelineLayout), "vkCreatePipelineLayout(compute)");
 
-            imageTransferPipeline = CreateComputePipeline(VkShaders.ImageTransferComp, "image_transfer.comp");
-            imageTransferMultiPipeline = CreateComputePipeline(VkShaders.ImageTransferMultiComp, "image_transfer_multi.comp");
-            localToLocalPipeline = CreateComputePipeline(VkShaders.LocalToLocalComp, "local_to_local.comp");
-            imageDownloadPipeline = CreateComputePipeline(VkShaders.ImageDownloadComp, "image_download.comp");
-            clutLoadPipeline = CreateComputePipeline(VkShaders.ClutLoadComp, "clut_load.comp");
+            (string Source, string Name)[] transfers =
+            [
+                (VkShaders.ImageTransferComp, "image_transfer.comp"),
+                (VkShaders.ImageTransferMultiComp, "image_transfer_multi.comp"),
+                (VkShaders.LocalToLocalComp, "local_to_local.comp"),
+                (VkShaders.ImageDownloadComp, "image_download.comp"),
+                (VkShaders.ClutLoadComp, "clut_load.comp"),
+            ];
+            var transferPipelines = new VkPipeline[transfers.Length];
+            ShaderBuild.Run(transfers.Length, PrebuildCompilers, 5, i =>
+                transferPipelines[i] = CreateComputePipeline(transfers[i].Source, transfers[i].Name));
+            imageTransferPipeline = transferPipelines[0];
+            imageTransferMultiPipeline = transferPipelines[1];
+            localToLocalPipeline = transferPipelines[2];
+            imageDownloadPipeline = transferPipelines[3];
+            clutLoadPipeline = transferPipelines[4];
 
             // Texture-decode pipeline: VRAM SSBO in, RGBA8 storage image out.
             var decodeBindings = stackalloc VkDescriptorSetLayoutBinding[3];
@@ -2442,6 +2644,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             CheckResult(api.vkCreatePipelineLayout(in decodePlInfo, out decodePipelineLayout), "vkCreatePipelineLayout(decode)");
             textureDecodePipeline = CreateComputePipelineWithLayout(VkShaders.TextureDecodeComp, "texture_decode.comp", decodePipelineLayout);
+            ShaderBuild.Step();
 
             var decodeSizes = stackalloc VkDescriptorPoolSize[2];
             // Decode sets live as long as their images: every texture shell (live, quarantined
@@ -2558,8 +2761,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 pPushConstantRanges = &resolvePushRange,
             };
             CheckResult(api.vkCreatePipelineLayout(in resolvePlInfo, out resolvePipelineLayout), "vkCreatePipelineLayout(resolve)");
-            resolvePipeline = CreateComputePipelineWithLayout(VkShaders.RtResolveComp, "rt_resolve.comp", resolvePipelineLayout);
-            depthResolvePipeline = CreateComputePipelineWithLayout(VkShaders.DepthResolveComp, "depth_resolve.comp", resolvePipelineLayout);
+            ShaderBuild.Run(2, PrebuildCompilers, 2, i =>
+            {
+                if (i == 0) resolvePipeline = CreateComputePipelineWithLayout(VkShaders.RtResolveComp, "rt_resolve.comp", resolvePipelineLayout);
+                else depthResolvePipeline = CreateComputePipelineWithLayout(VkShaders.DepthResolveComp, "depth_resolve.comp", resolvePipelineLayout);
+            });
 
             VkDescriptorSetLayout layout = drawSetLayout;
             var allocInfo = new VkDescriptorSetAllocateInfo
@@ -2678,11 +2884,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             // tfx shader modules.
             tfxVertModule = CreateShaderModule(ShadercNative.Compile(VkShaders.TfxVert, "tfx.vert", VkShaderKind.Vertex));
-            string tfxDefines = device.HasDualSrcBlend ? "#version 450\n#define GS_DUAL_SOURCE" : "#version 450";
-            tfxFragModule = CreateShaderModule(ShadercNative.Compile(
-                VkShaders.TfxFrag.Replace("#version 450", tfxDefines, StringComparison.Ordinal), "tfx.frag", VkShaderKind.Fragment));
-            tfxFragFastModule = CreateShaderModule(ShadercNative.Compile(
-                VkShaders.TfxFragFast.Replace("#version 450", tfxDefines, StringComparison.Ordinal), "tfx_fast.frag", VkShaderKind.Fragment));
+            tfxFragModule = CreateTfxModule("tfx.frag");
+            tfxFragFastModule = CreateTfxModule("tfx_fast.frag");
+            if (device.HasFragmentShaderInterlock)
+            {
+                tfxFragInterlockModule = CreateTfxModule("tfx_interlock.frag");
+                tfxFragDepthOnlyModule = CreateTfxModule("tfx_depth_only.frag");
+            }
 
             // Present set: two combined image samplers + the VRAM SSBO (direct scanout
             // of image-only display circuits) + the editable metrics text buffer.
@@ -2838,6 +3046,57 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             PrebuildPipelines();
+        }
+
+        // The GS fragment shader under each set of defines it is used with.
+        private string TfxSource(string name)
+        {
+            string dualSource = device.HasDualSrcBlend ? "\n#define GS_DUAL_SOURCE" : string.Empty;
+            string defines = name switch
+            {
+                "tfx.frag" or "tfx_fast.frag" => dualSource,
+                "tfx_depth_clamp.frag" or "tfx_fast_depth_clamp.frag" => dualSource + "\n#define GS_FRAGMENT_DEPTH_CLAMP",
+                "tfx_interlock.frag" => "\n#extension GL_ARB_fragment_shader_interlock : require\n#define GS_INTERLOCK",
+                "tfx_depth_only.frag" => "\n#define GS_DEPTH_ONLY",
+                _ => throw new ArgumentOutOfRangeException(nameof(name))
+            };
+            return (name.StartsWith("tfx_fast", StringComparison.Ordinal) ? VkShaders.TfxFragFast : VkShaders.TfxFrag)
+                .Replace("#version 450", "#version 450" + defines, StringComparison.Ordinal);
+        }
+
+        private VkShaderModule CreateTfxModule(string name) =>
+            CreateShaderModule(ShadercNative.Compile(TfxSource(name), name, VkShaderKind.Fragment));
+
+        // Every GLSL source on all cores, the largest first. The code below still compiles each
+        // where it is used, and finds it in the shader cache.
+        private void CompileShaders()
+        {
+            var shaders = new List<(string Source, string Name, VkShaderKind Kind)>();
+            foreach (string name in new[] { "tfx.frag", "tfx_depth_clamp.frag", "tfx_interlock.frag", "tfx_depth_only.frag", "tfx_fast.frag", "tfx_fast_depth_clamp.frag" })
+                if (device.HasFragmentShaderInterlock || name is not ("tfx_interlock.frag" or "tfx_depth_only.frag"))
+                    shaders.Add((TfxSource(name), name, VkShaderKind.Fragment));
+            shaders.AddRange(
+            [
+                (VkShaders.TextureDecodeComp, "texture_decode.comp", VkShaderKind.Compute),
+                (VkShaders.RtResolveComp, "rt_resolve.comp", VkShaderKind.Compute),
+                (VkShaders.DepthResolveComp, "depth_resolve.comp", VkShaderKind.Compute),
+                (VkShaders.ImageTransferComp, "image_transfer.comp", VkShaderKind.Compute),
+                (VkShaders.ImageTransferMultiComp, "image_transfer_multi.comp", VkShaderKind.Compute),
+                (VkShaders.LocalToLocalComp, "local_to_local.comp", VkShaderKind.Compute),
+                (VkShaders.ImageDownloadComp, "image_download.comp", VkShaderKind.Compute),
+                (VkShaders.ClutLoadComp, "clut_load.comp", VkShaderKind.Compute),
+                (VkShaders.TfxVert, "tfx.vert", VkShaderKind.Vertex),
+                (VkShaders.PresentVert, "present.vert", VkShaderKind.Vertex),
+                (VkShaders.PresentVert, "gpu_page_copy.vert", VkShaderKind.Vertex),
+                (VkShaders.PresentMergeFrag, "present_merge.frag", VkShaderKind.Fragment),
+                (VkShaders.VramImportFrag, "vram_import.frag", VkShaderKind.Fragment),
+                (VkShaders.RawImageImportFrag, "raw_image_import.frag", VkShaderKind.Fragment),
+                (VkShaders.VramDepthImportFrag, "vram_depth_import.frag", VkShaderKind.Fragment),
+                (VkShaders.GpuPageCopyFrag, "gpu_page_copy.frag", VkShaderKind.Fragment),
+                (VkShaders.ViewConvertFrag, "view_convert.frag", VkShaderKind.Fragment),
+            ]);
+            ShaderBuild.Run(shaders.Count, Environment.ProcessorCount, 10, i =>
+                ShadercNative.Compile(shaders[i].Source, shaders[i].Name, shaders[i].Kind));
         }
 
         private VkPipeline CreateComputePipeline(string glslSource, string name) =>
@@ -2998,8 +3257,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // as its CT twin (Z32 = CT32, Z24 = CT24, Z16/Z16S = CT16/CT16S): read
                 // back in the format it was drawn in, it is that image, not a depth
                 // reinterpretation. Decoding it from GS memory instead replaced an
-                // enhanced frame copy with a native one (Grand Theft Auto: San Andreas
-                // copies its frame into the Z buffer's pages as Z24 and blends it back).
+                // enhanced frame copy with a native one (a frame copied into the Z buffer's
+                // pages as Z24 and blended back).
                 if (texturePsm == GSPsm.PSMZ32 || texturePsm == GSPsm.PSMZ24 ||
                     texturePsm == GSPsm.PSMZ16 || texturePsm == GSPsm.PSMZ16S)
                     return true;
@@ -3250,8 +3509,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // per page for a shifted arrangement), joined before they reach the target's dirty
         // list: they all share one producer, so neighbours that make a rectangle are one
         // rectangle -- the join AddDirtyRect would do, without a list scan per piece. A
-        // full-screen Z draw over the CT32 view of its own buffer gave ~100 pieces; Area 51
-        // made ~900k AddDirtyRect calls a second, ~13 per batch.
+        // full-screen Z draw over the CT32 view of its own buffer gave ~100 pieces: ~900k
+        // AddDirtyRect calls a second, ~13 per batch.
         private readonly List<DirtyRect> translatedScratch = new(64);
 
         private void QueueTranslated(in DirtyRect r)
@@ -3384,8 +3643,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         // target page. A block-offset write base (a texture streamed to
                         // base + N blocks) straddles two target pages and must take the
                         // per-block walk below; skipping it left those pages unmarked, so
-                        // the target kept pixels the upload had replaced (Splinter Cell
-                        // PT's lightmaps sampled night-vision pixels after it was off).
+                        // the target kept pixels the upload had replaced (a texture sampled
+                        // what an earlier pass had left there).
                         if (TryTranslateSurfaceBase(target.BaseBytes, target.Fbw, target.Psm,
                                 target.Height, pageBaseBytes, out int ptx, out int pty, out uint pageDelta) &&
                             (pageDelta & 31u) == 0u)
@@ -3420,7 +3679,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // Part of a page, same block permutation and page shape, landing on a
                     // target page boundary: the part maps as one rectangle (the layout
                     // inside the page is identical), not up to 32 block pieces each merged
-                    // into the dirty list. Tekken 5's main Z (pitch 640) drawn in small
+                    // into the dirty list. A Z buffer (pitch 640) drawn in small
                     // primitives over its pitch-320/192 views spent 12% of the GS worker
                     // walking blocks here.
                     if (ReferenceEquals(srcBx, dstBx) && ReferenceEquals(srcBy, dstBy) &&
@@ -3455,7 +3714,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // wrapping shift (Z32/Z24 vs CT32/CT24: block n of one is block n ^ 24 of
                     // the other, half a page across and down; the 16-bit Z/C pairs alike): at
                     // most four rectangles, not up to 32 blocks each merged into the dirty
-                    // list. God of War II's Z24 draws over its CT24 views of the depth pages
+                    // list. Z24 draws over CT24 views of the same depth pages
                     // walked 11M blocks a second here.
                     if (!ReferenceEquals(srcBx, dstBx) && !IsHighLanePsm(writePsm) &&
                         PagePixelDims(target.Psm) == (pageW, pageH) &&
@@ -6729,9 +6988,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     (indexed4 ? record.Width >= 8u && record.Height >= 2u
                               : record.Width >= 16u && record.Height >= 16u);
                 // A 16-colour palette is 8x2 texels of block CBP alone: only that block has
-                // to be as the upload left it (the generation over CBP..CBP+3 also moved
-                // when Area 51 uploaded a texture into CBP+1 right after its palette, so
-                // the bound was never used and its Cd * As draws ran as clamp waves).
+                // to be as the upload left it (the generation over CBP..CBP+3 also moves
+                // when a texture is uploaded into CBP+1 right after its palette, which left
+                // the bound unused).
                 uint cbpBlock = tex.CBP & 0x3FFFu;
                 ulong firstBlockGeneration = Math.Max(vramBlockGeneration[cbpBlock], vramPageWholeGeneration[cbpBlock >> 5]);
                 if (covers && (indexed4 ? record.Generation0 == firstBlockGeneration : record.Generation == sourceGeneration))
@@ -6795,6 +7054,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 int kept = 0;
                 for (int k = 0; k < pendingClutLoadCount; k++)
                 {
+                    // Held uploads' split points count the loads kept ahead of them.
+                    clutKeptPrefix[k] = kept;
                     bool dead = pendingClutWriteEnd[k] != 0u &&
                         pendingClutWriteStart[k] >= writtenStart && pendingClutWriteEnd[k] <= writtenEnd &&
                         (!pendingClutWriteBoth[k] || writesBoth);
@@ -6811,6 +7072,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     }
                     kept++;
                 }
+                clutKeptPrefix[pendingClutLoadCount] = kept;
+                for (int d = 0; d < deferredUploadCount; d++)
+                    deferredSplit[d] = clutKeptPrefix[deferredSplit[d]];
                 pendingClutLoadCount = kept;
             }
 
@@ -6872,16 +7136,41 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 MarkClutRangeWritten(writtenStart + 256u, writtenEnd + 256u, ~clutIdentity);
         }
 
-        // Dispatches the recorded CLUT loads, in order, in one rendering break.
+        // Dispatches the recorded CLUT loads, in order, in one rendering break. Ending the
+        // pass first runs any held uploads -- and the loads queued before them -- in place.
         private void ExecutePendingClutLoads()
         {
+            if (pendingClutLoadCount == 0)
+                return;
+            device.BeginRecording();
+            EndRenderingIfOpen();
             int count = pendingClutLoadCount;
             if (count == 0)
                 return;
             pendingClutLoadCount = 0;
+            RecordClutLoads(count);
+        }
 
-            device.BeginRecording();
-            EndRenderingIfOpen();
+        // The first count pending loads, recorded at a pass end ahead of the held uploads;
+        // the rest move down and stay pending.
+        private void ExecuteClutLoadPrefix(int count)
+        {
+            count = Math.Min(count, pendingClutLoadCount);
+            if (count <= 0)
+                return;
+            RecordClutLoads(count);
+            int rest = pendingClutLoadCount - count;
+            Array.Copy(pendingClutLoads, count, pendingClutLoads, 0, rest);
+            Array.Copy(pendingClutWriteStart, count, pendingClutWriteStart, 0, rest);
+            Array.Copy(pendingClutWriteEnd, count, pendingClutWriteEnd, 0, rest);
+            Array.Copy(pendingClutWriteBoth, count, pendingClutWriteBoth, 0, rest);
+            Array.Copy(pendingClutSourceFirstPage, count, pendingClutSourceFirstPage, 0, rest);
+            Array.Copy(pendingClutSourcePages, count, pendingClutSourcePages, 0, rest);
+            pendingClutLoadCount = rest;
+        }
+
+        private void RecordClutLoads(int count)
+        {
             VkCommandBuffer cmd = device.CurrentCommandBuffer;
             var api = device.Api;
             VramWritersToComputeBarrier();
@@ -7035,6 +7324,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             target.ValidRgb = true;
             target.ValidAlpha |= c.DstPsm != GSPsm.PSMCT24;
+            // Every pending rect is dropped below, the upload covering only its own: the
+            // rest of them are not current.
+            target.InvalidateDirtyRects();
             target.MarkValidRect(x, y, x + w, y + h,
                 (byte)(c.DstPsm == GSPsm.PSMCT24 ? 7 : 15));
             target.MarkShadowStaleRect(x, y, x + w, y + h);
@@ -7199,6 +7491,131 @@ namespace PX86.PS2Emulator.GS.Vulkan
             pendingUploadGroups += groups;
         }
 
+        // Upload dispatches held across an open render pass (UploadImageTransferQueueCore), in
+        // order, in groups whose GS blocks never overlap (deferredBlocks: the latest group's).
+        private readonly TransferPush[] deferredUploads = new TransferPush[UploadBatchMax];
+        // Each held upload's split point: how many of the pending palette loads were queued
+        // before it (they run ahead of it at the pass end).
+        private readonly int[] deferredSplit = new int[UploadBatchMax];
+        private int deferredUploadCount;
+        private readonly ulong[] deferredBlocks = new ulong[256];
+        private readonly ulong[] uploadBlocksSaved = new ulong[256];
+        // The held group each held upload belongs to (deferredGroup: the latest).
+        private readonly int[] deferredGroupOf = new int[UploadBatchMax];
+        private int deferredGroup;
+
+        // Whether every transfer of the run this queue writes can wait for the pass end: none
+        // needs GPU work on a target (UploadNeedsTargetWork), no two of the run write one
+        // block (they would need a barrier between), no lane run is pending, and the deferred
+        // batch has room. The run joins the latest held group, or opens a new one (newGroup)
+        // when it writes a block that group writes or palette loads were queued since: each
+        // group goes behind its own barrier at the pass end, after the loads queued before it.
+        // A palette load still pending that reads these pages is such a load.
+        private bool UploadRunDeferrable(VkImageTransferQueue queue, out bool newGroup)
+        {
+            newGroup = false;
+            if (laneRunPending || pendingUploadCount != 0)
+                return false;
+            List<VkImageTransferQueue.Command> commands = queue.Commands;
+            int count = 0;
+            for (int i = 0; i < commands.Count; i++)
+                if (!uploadSkipScratch[i])
+                    count++;
+            if (count == 0 || deferredUploadCount + commands.Count > UploadBatchMax)
+                return false;
+            Array.Copy(uploadBlocksSinceBarrier, uploadBlocksSaved, uploadBlocksSaved.Length);
+            try
+            {
+                Array.Clear(uploadBlocksSinceBarrier);
+                // Skipped transfers too: one an earlier transfer of the run overwrites is
+                // written after all (the loop re-checks), and must not need a barrier.
+                for (int i = 0; i < commands.Count; i++)
+                {
+                    VkImageTransferQueue.Command c = commands[i];
+                    if (!uploadSkipScratch[i] && UploadNeedsTargetWork(in c))
+                        return false;
+                    if (UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: false))
+                        return false;
+                    UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: true);
+                }
+                bool overlapsGroup = false;
+                for (int w = 0; w < deferredBlocks.Length && !overlapsGroup; w++)
+                    overlapsGroup = (uploadBlocksSinceBarrier[w] & deferredBlocks[w]) != 0;
+                newGroup = deferredUploadCount == 0 || overlapsGroup ||
+                    deferredSplit[deferredUploadCount - 1] != pendingClutLoadCount;
+                if (newGroup)
+                    Array.Copy(uploadBlocksSinceBarrier, deferredBlocks, deferredBlocks.Length);
+                else
+                    for (int w = 0; w < deferredBlocks.Length; w++)
+                        deferredBlocks[w] |= uploadBlocksSinceBarrier[w];
+            }
+            finally
+            {
+                Array.Copy(uploadBlocksSaved, uploadBlocksSinceBarrier, uploadBlocksSaved.Length);
+            }
+            return true;
+        }
+
+        // Whether a transfer needs GPU work on a target before or right after it: a drawn
+        // target to resolve first (the upload loop's own test), an exact color target it
+        // would import into directly, or the pages of the target the open pass draws to.
+        private bool UploadNeedsTargetWork(in VkImageTransferQueue.Command c)
+        {
+            if (c.Width == 0 || c.Height == 0)
+                return false;
+            int x = (int)c.DstX, y = (int)c.DstY, w = (int)c.Width, h = (int)c.Height;
+            bool partialRows = c.PixelOffset != 0 || c.PixelCount != c.Width * c.Height;
+            if (ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, x, y, w, h, preserveAllocatedTargets: true) ||
+                (partialRows && ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, x, y, w, h)))
+                return true;
+            if ((c.DstPsm == GSPsm.PSMCT32 || c.DstPsm == GSPsm.PSMCT24 || c.DstPsm == GSPsm.PSMCT16 || c.DstPsm == GSPsm.PSMCT16S) &&
+                surfaces.TryGetColorExact(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, out _))
+                return true;
+            if (boundColor != null && WriteRectPagesIntersectSurface(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, x, y, w, h,
+                    boundColor.BaseBytes, Math.Max(64u, boundColor.Fbw), boundColor.Psm, (uint)Math.Max(1, boundColor.Height)))
+                return true;
+            if (boundDepth != null && WriteRectPagesIntersectSurface(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, x, y, w, h,
+                    boundDepth.BaseBytes, Math.Max(64u, boundDepth.Fbw), boundDepth.Psm, (uint)Math.Max(1, boundDepth.Height)))
+                return true;
+            return false;
+        }
+
+        // At a pass end: the held upload dispatches, behind the barrier their run would have
+        // issued, before anything else is recorded.
+        private void FlushDeferredUploads()
+        {
+            int n = deferredUploadCount;
+            if (n == 0)
+                return;
+            deferredUploadCount = 0;
+            FlushUploadBatch();
+            hasBoundDrawPipeline = false;
+            // In queue order: the palette loads queued ahead of each group of uploads, then
+            // the group behind the barrier its run would have issued.
+            int loadsRun = 0;
+            for (int k = 0; k < n;)
+            {
+                int split = deferredSplit[k];
+                if (split > loadsRun)
+                {
+                    ExecuteClutLoadPrefix(split - loadsRun);
+                    loadsRun = split;
+                }
+                UploadVramBarrier();
+                int end = k;
+                while (end < n && deferredGroupOf[end] == deferredGroupOf[k])
+                    QueueUploadDispatch(in deferredUploads[end++]);
+                FlushUploadBatch();
+                k = end;
+            }
+            Array.Copy(deferredBlocks, uploadBlocksSinceBarrier, deferredBlocks.Length);
+            Array.Clear(deferredBlocks);
+            uploadChainValid = true;
+            uploadChainOps = vramOtherOps;
+            uploadChainSerial = device.RecordingSerial;
+            vramComputeWritesPendingFragment = true;
+        }
+
         private void FlushUploadBatch()
         {
             int n = pendingUploadCount;
@@ -7298,6 +7715,24 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     queue.MarkSubmitted();
                     return;
                 }
+            }
+
+            // Inside an open render pass, a run that only writes GS memory no target holds
+            // (texture and palette data) keeps the pass open: its dispatches wait in
+            // deferredUploads for the next pass end (FlushDeferredUploads), which comes before
+            // anything else reads GS memory -- every compute or transfer reader ends the pass
+            // first, and a draw that reads GS memory in its fragment shader ends it (Flush).
+            // The draws in between write only target images, never GS memory.
+            bool newDeferredGroup = false;
+            bool deferRun = renderingOpen && UploadRunDeferrable(queue, out newDeferredGroup);
+            if (deferRun && newDeferredGroup)
+                deferredGroup++;
+            // A palette load still pending may read what this run overwrites: it runs first --
+            // now, or for a held run at the pass end, ahead of its uploads with every load
+            // queued before them (deferredSplit).
+            if (!deferRun)
+            {
+                List<VkImageTransferQueue.Command> pending = queue.Commands;
                 for (int i = 0; i < pending.Count && pendingClutLoadCount != 0; i++)
                 {
                     if (uploadSkipScratch[i])
@@ -7307,9 +7742,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     ExecutePendingClutLoadsBeforeWrite(wFirst, wCount);
                 }
             }
-
-            hasBoundDrawPipeline = false;
-            EndRenderingIfOpen();
+            if (!deferRun)
+            {
+                hasBoundDrawPipeline = false;
+                EndRenderingIfOpen();
+            }
 
             var api = device.Api;
             VkCommandBuffer cmd = device.CurrentCommandBuffer;
@@ -7324,7 +7761,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             }
 
-            if (!storageRing.Allocate(byteCount, 8, out ulong dataOffset, out byte* dataPtr))
+            ulong dataOffset = 0;
+            byte* dataPtr = null;
+            if (deferRun && !storageRing.Allocate(byteCount, 8, out dataOffset, out dataPtr))
+            {
+                deferRun = false;
+                hasBoundDrawPipeline = false;
+                EndRenderingIfOpen();
+            }
+            if (!deferRun && !storageRing.Allocate(byteCount, 8, out dataOffset, out dataPtr))
             {
                 RolloverSubmit();
                 if (!storageRing.Allocate(byteCount, 8, out dataOffset, out dataPtr))
@@ -7339,8 +7784,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint qwordBase = (uint)(dataOffset / 8);
             cmd = device.CurrentCommandBuffer; // the ring rollover may have switched buffers
 
-            if (uploadChainValid && uploadChainSerial == device.RecordingSerial && uploadChainOps == vramOtherOps &&
-                !vramFragmentReadsSinceBarrier)
+            if (deferRun || (uploadChainValid && uploadChainSerial == device.RecordingSerial && uploadChainOps == vramOtherOps &&
+                !vramFragmentReadsSinceBarrier))
             {
             }
             else
@@ -7371,7 +7816,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
                 // Upload after upload into the same blocks (WAW): a compute-only barrier, unless
                 // a fragment shader that binds VRAM ran since (UploadVramBarrier decides).
-                if (UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: false))
+                if (!deferRun && UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: false))
                 {
                     // The batch so far is recorded before the barrier, as each of its
                     // dispatches was.
@@ -7386,11 +7831,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // nothing at all. When they will record, the batch goes first, so every
                 // earlier upload still precedes them.
                 bool resolved = false;
-                if (laneRunPending ||
+                if (!deferRun && (laneRunPending ||
                     ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
                         (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height, preserveAllocatedTargets: true) ||
                     (partialRows && ResolveTargetsOverlap(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
-                        (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height)))
+                        (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height))))
                 {
                     FlushUploadBatch();
                     resolved = ResolveDeferredWritersBeforeWrite(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
@@ -7539,22 +7984,32 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     BitsPerPixel = c.BitsPerPixel,
                 };
                 VkGsDevice.UploadCount++;
+                if (deferRun)
+                {
+                    deferredSplit[deferredUploadCount] = pendingClutLoadCount;
+                    deferredGroupOf[deferredUploadCount] = deferredGroup;
+                    deferredUploads[deferredUploadCount++] = push;
+                    continue;
+                }
                 QueueUploadDispatch(in push);
                 UploadBlocks(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm, c.DstX, c.DstY, c.Width, c.Height, mark: true);
             }
-            FlushUploadBatch();
-            // Every operation counted so far is behind a barrier this run issued (or the one it
-            // continued): the next run may follow on with disjoint blocks.
-            uploadChainValid = true;
-            uploadChainOps = vramOtherOps;
-            uploadChainSerial = device.RecordingSerial;
-            // No trailing barrier: every later VRAM user orders itself against these writes.
-            // Compute readers and writers (decode, CLUT load, resolves, copies, downloads,
-            // the next upload run) issue VramWritersToComputeBarrier immediately before
-            // their own dispatch, transfer copies take a global memory barrier, and fragment
-            // reads take EnsureVramFragmentReadable through the flag below. No fragment
-            // shader writes VRAM. A barrier here only drained the GPU once more per upload.
-            vramComputeWritesPendingFragment = true;
+            if (!deferRun)
+            {
+                FlushUploadBatch();
+                // Every operation counted so far is behind a barrier this run issued (or the one it
+                // continued): the next run may follow on with disjoint blocks.
+                uploadChainValid = true;
+                uploadChainOps = vramOtherOps;
+                uploadChainSerial = device.RecordingSerial;
+                // No trailing barrier: every later VRAM user orders itself against these writes.
+                // Compute readers and writers (decode, CLUT load, resolves, copies, downloads,
+                // the next upload run) issue VramWritersToComputeBarrier immediately before
+                // their own dispatch, transfer copies take a global memory barrier, and fragment
+                // reads take EnsureVramFragmentReadable through the flag below. No fragment
+                // shader writes VRAM. A barrier here only drained the GPU once more per upload.
+                vramComputeWritesPendingFragment = true;
+            }
 
             // Exact resident color targets receive the linear host IMAGE stream directly
             // from the same GPU storage ring. This avoids reconstructing a 640-wide raw
@@ -7710,8 +8165,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // (DeferDrawAliases) and its pending rects are other surfaces' newer
                 // writes: with no own draw since, retiring it loses nothing. Requiring
                 // an empty dirty list kept views whose memory other surfaces keep
-                // drawing over alive forever (Tomb Raider AoD's 1024-wide boot surface
-                // under its frame buffer and texture pool after a fresh boot: every
+                // drawing over alive forever (a 1024-wide boot surface left under the
+                // frame buffer and texture pool after a fresh boot: every
                 // draw then added dirty blocks to it, slowing in-game frames to a crawl).
                 if (t.Age > SurfaceRetireAge &&
                     (t.Dirty.Count == 0 || (t.AliasPending)) &&
@@ -7762,6 +8217,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             lastTransientResetSlot = slot;
             device.Api.vkResetDescriptorPool(transientPools[slot], 0);
             rtTexSetCaches[slot]?.Clear();
+            interlockSetCaches[slot]?.Clear();
             rtTexSetCacheEpoch++;
             ReleaseQuarantinedDecodedImages(slot);
             presentSetCaches[slot]?.Clear();
@@ -8029,8 +8485,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // The views this bind keeps as they are (exact base, pitch and format, already
             // large enough) hold their own newest pixels: writing them back here served
             // no reader -- every GS-memory read (decode, CLUT load, import, copy, readback,
-            // present) writes back the targets over what it reads first. Area 51 re-binds
-            // its shadow and scene buffers ~1.5k times a second; each paid a write-back,
+            // present) writes back the targets over what it reads first. Alternating shadow
+            // and scene buffers re-bind ~1.5k times a second; each paid a write-back,
             // a render-pass break and its barriers. Other views over these pages still go
             // to GS memory first: their writes are older than anything drawn from here on.
             // (At fractional scales the edge pixels a draw rasterizes just outside its GS
@@ -8253,6 +8709,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             cachedClutSourceGeneration = 0;
             clutGenerationCounter = 0;
             pendingClutLoadCount = 0;
+            for (int d = 0; d < deferredUploadCount; d++)
+                deferredSplit[d] = 0;
             clutSnapshotValid = false;
             // CSR.RESET resets drawing state, not GS local memory. Keep deferred
             // alias ownership intact while resident color/depth images survive.
@@ -8592,6 +9050,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // reason out of the retirement counters the enqueue below would charge it to.
             downloadImageValid = false;
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            Volatile.Write(ref lastReadbackTicks, started);
             dlBase = srcBaseBytes; dlWidthPixels = srcWidthPixels; dlPsm = srcPsm;
             dlX = srcX; dlY = srcY; dlW = width; dlH = height; dlBpp = bitsPerPixel;
             if (System.Threading.Thread.CurrentThread == gpuWorkerThread)
@@ -8758,6 +9217,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             *ClutElideKeyPtr = 0;
             pendingClutLoadCount = 0;
+            for (int d = 0; d < deferredUploadCount; d++)
+                deferredSplit[d] = 0;
             RequireInitialized();
             // Reset frees cached descriptors; finish the old timeline before doing so.
             device.BeginRecording();
@@ -8868,6 +9329,103 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return channels;
         }
 
+        // The texel alpha range of a CT32 texture (TEX0 base, width, size and the region the
+        // CLAMP modes can reach), from the upload records each of its 256-byte blocks
+        // carries (vramBlockAlphaMax/Min): known only while every block is still as an
+        // upload left it. Not for mipmapped sampling (the other levels are elsewhere).
+        // Cached per texture; an entry holds while the pages carry the same generation.
+        private struct TexAlphaBoundEntry
+        {
+            public ulong Key, Stamp;
+            public byte Max, Min;
+            public bool Known;
+        }
+        private readonly TexAlphaBoundEntry[] texAlphaBounds = new TexAlphaBoundEntry[64];
+
+        private static bool Ct32TextureAlphaExtent(in VkDrawConfig cfg, out uint tbp, out uint tbw, out uint w, out uint h)
+        {
+            tbp = (uint)(cfg.Tex0 & 0x3FFFUL);
+            tbw = Math.Max(1u, (uint)((cfg.Tex0 >> 14) & 0x3FUL));
+            w = 1u << (int)Math.Min(10UL, (cfg.Tex0 >> 26) & 0xFUL);
+            h = 1u << (int)Math.Min(10UL, (cfg.Tex0 >> 30) & 0xFUL);
+            uint mxl = (uint)((cfg.Tex1 >> 2) & 7UL), mmin = (uint)((cfg.Tex1 >> 6) & 7UL);
+            if (mxl != 0u && mmin >= 2u && mmin <= 5u)
+                return false;
+            ulong clamp = cfg.Clamp;
+            uint wms = (uint)(clamp & 3UL), wmt = (uint)((clamp >> 2) & 3UL);
+            uint minu = (uint)((clamp >> 4) & 0x3FFUL), maxu = (uint)((clamp >> 14) & 0x3FFUL);
+            uint minv = (uint)((clamp >> 24) & 0x3FFUL), maxv = (uint)((clamp >> 34) & 0x3FFUL);
+            if (wms == 2u) w = Math.Max(w, maxu + 1u);
+            else if (wms == 3u) w = Math.Max(w, (minu | maxu) + 1u);
+            if (wmt == 2u) h = Math.Max(h, maxv + 1u);
+            else if (wmt == 3u) h = Math.Max(h, (minv | maxv) + 1u);
+            return true;
+        }
+
+        // The newest generation of the VRAM pages a CT32 texture extent spans.
+        private ulong Ct32TextureAlphaStamp(uint tbp, uint tbw, uint w, uint h)
+        {
+            uint cols = (w + 63u) >> 6, rows = (h + 31u) >> 5;
+            uint firstPage = tbp >> 5;
+            bool straddles = (tbp & 31u) != 0u;
+            ulong stamp = 0;
+            for (uint row = 0; row < rows; row++)
+                for (uint col = 0; col < cols; col++)
+                {
+                    uint page = (firstPage + row * tbw + col) & 511u;
+                    stamp = Math.Max(stamp, Math.Max(vramPageGeneration[page], vramPageWholeGeneration[page]));
+                    if (straddles)
+                    {
+                        uint next = (page + 1u) & 511u;
+                        stamp = Math.Max(stamp, Math.Max(vramPageGeneration[next], vramPageWholeGeneration[next]));
+                    }
+                }
+            return stamp;
+        }
+
+        private bool TryCt32TextureAlphaBound(in VkDrawConfig cfg, out uint max, out uint min, out ulong key, out ulong stamp)
+        {
+            max = 0xFFu; min = 0u; key = 0; stamp = 0;
+            if (!Ct32TextureAlphaExtent(in cfg, out uint tbp, out uint tbw, out uint w, out uint h))
+                return false;
+            key = tbp | ((ulong)tbw << 14) | ((ulong)w << 20) | ((ulong)h << 32) | (1UL << 63);
+            stamp = Ct32TextureAlphaStamp(tbp, tbw, w, h);
+            ref TexAlphaBoundEntry entry = ref texAlphaBounds[(int)((key * 0x9E3779B97F4A7C15UL) >> 58)];
+            if (entry.Key != key || entry.Stamp != stamp)
+            {
+                uint cols = (w + 63u) >> 6, rows = (h + 31u) >> 5;
+                uint hi = 0, lo = 255;
+                bool known = true;
+                for (uint row = 0; row < rows && known; row++)
+                    for (uint col = 0; col < cols && known; col++)
+                    {
+                        uint pageBlock = tbp + (row * tbw + col) * 32u;
+                        // The 8x8 blocks of this page the extent reaches.
+                        uint bxEnd = Math.Min(8u, (w - col * 64u + 7u) >> 3);
+                        uint byEnd = Math.Min(4u, (h - row * 32u + 7u) >> 3);
+                        for (uint by = 0; by < byEnd && known; by++)
+                            for (uint bx = 0; bx < bxEnd; bx++)
+                            {
+                                uint block = (pageBlock + Block32Grid[by * 8u + bx]) & 0x3FFFu;
+                                ulong generation = Math.Max(vramBlockGeneration[block], vramPageWholeGeneration[block >> 5]);
+                                if (vramBlockAlphaGeneration[block] == 0 || vramBlockAlphaGeneration[block] != generation)
+                                {
+                                    known = false;
+                                    break;
+                                }
+                                hi = Math.Max(hi, vramBlockAlphaMax[block]);
+                                lo = Math.Min(lo, vramBlockAlphaMin[block]);
+                            }
+                    }
+                entry = new TexAlphaBoundEntry { Key = key, Stamp = stamp, Known = known, Max = (byte)hi, Min = (byte)lo };
+            }
+            if (!entry.Known)
+                return false;
+            max = entry.Max;
+            min = entry.Min;
+            return true;
+        }
+
         private DrawAnalysis AnalyzeDraw(in VkDrawConfig cfg)
         {
             DrawAnalysis analysis = new DrawAnalysis();
@@ -8924,6 +9482,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     bool aem = ((cfg.TexA >> 15) & 1UL) != 0UL;
                     analysis.AtMin = aem ? 0u : alphaPsm is 0x01u or 0x31u ? ta0 : Math.Min(ta0, ta1);
                 }
+                else if (texPsm == 0x00u &&
+                    TryCt32TextureAlphaBound(in cfg, out uint texMax, out uint texMin, out analysis.TexAlphaKey, out analysis.TexAlphaStamp))
+                {
+                    // A CT32 texture still as its uploads left it: their alpha range.
+                    atMax = texMax;
+                    analysis.AtKnown = true;
+                    analysis.AtMin = texMin;
+                    analysis.TexAlphaBounded = true;
+                }
                 analysis.AtMax = atMax;
                 uint tfx = (uint)((cfg.Tex0 >> 35) & 3UL);
                 (asMaxLow, asMaxHigh) = tfx switch
@@ -8939,22 +9506,19 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 destinationReadAnyway, asMaxHigh);
             analysis.AsMaxHigh = asMaxHigh;
             // With As bounded only by a vertex alpha above 0x80, the blend may need the
-            // destination-reading shader, or (a hardware blend that can leave 0..255 both
-            // ways) a clamp after every wave of non-overlapping primitives. When the vertex
-            // alpha stays at or below 0x80 neither may be needed: draw the low variant, and
+            // destination-reading shader (a coefficient whose sign As can flip). When the
+            // vertex alpha stays at or below 0x80 it may not: draw the low variant, and
             // Flush returns to the high one for a batch whose vertices pass 0x80.
-            bool highTwoWayClamp = (hwBlendFlags & 1u) == 0u && ((hwBlendFlags >> 10) & 3u) == 3u;
-            if (((hwBlendFlags & 1u) != 0u || highTwoWayClamp) && !destinationReadAnyway && asMaxLow < asMaxHigh)
+            if ((hwBlendFlags & 1u) != 0u && !destinationReadAnyway && asMaxLow < asMaxHigh)
             {
                 var low = ResolveBlend(in cfg, false, asMaxLow);
-                if ((low.Item4 & 1u) == 0u && (!highTwoWayClamp || ((low.Item4 >> 10) & 3u) != 3u))
+                if ((low.Item4 & 1u) == 0u)
                 {
                     (cachedBlendBits, cachedBlendState, cachedBlendConstant, hwBlendFlags) = low;
                     analysis.BlendNeedsLowVertexAlpha = true;
                 }
             }
             analysis.NeedsFeedback = destinationReadAnyway || (hwBlendFlags & 1u) != 0u;
-            analysis.ClampAfter = (hwBlendFlags >> 10) & 3u;
             analysis.DepthOp = cfg.DepthTestEnabled
                 ? cfg.DepthCompare switch
                 {
@@ -9001,7 +9565,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 (cfg.DateMode != 0 ? 0x20u : 0u) |
                 (cfg.DitherEnabled ? 0x40u : 0u) |
                 (cfg.AlphaBlend ? 0x80u : 0u) |
-                (hwBlendFlags & 0x300u);
+                (hwBlendFlags & 0x1F00u);
             return analysis;
         }
 
@@ -9092,9 +9656,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     DrawSurfaceMayOverlapTexturePages(in cfg, cfg.FrameKey, cfg.Fbw,
                         cfg.FramePsm, texPsm, fullTarget: true));
                 cachedSpanUvNeeded = couldShuffle;
+                // A texture alpha bound can lapse before Flush (a destination read then):
+                // track as if it had.
                 cachedTrackPrimitiveSpans = cachedNeedsFeedback || cachedBlendNeedsLowVertexAlpha ||
-                    currentDrawAnalysis.ClampAfter == 3u ||
-                                        possibleSelfTarget || couldShuffle ||
+                    currentDrawAnalysis.TexAlphaBounded || possibleSelfTarget || couldShuffle ||
                     (currentDrawAnalysis.TwoPassAfail && !currentDrawAnalysis.SkipPass1);
             }
             cachedEffectiveFbMask = currentDrawAnalysis.EffectiveFbMask;
@@ -9698,16 +10263,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             // Overlap decides whether a destination-reading batch must order its primitives
-            // (fullFeedbackBarrier). A two-way clamp-after batch (ClampAfter 3) is set up as a
-            // hardware blend but falls back to the destination-reading shader blend at Flush
-            // when it cannot be clamped per wave, so it needs the overlap answer too: without
-            // it every primitive blended against the destination as it was before the batch,
-            // and a later glyph's transparent texels wrote back the panel under an earlier one.
-            // AFAIL two-pass batches use it too: with no two primitives on one tile, the
-            // ordered passes are a single wave without claiming any pixel.
-            uint clampAfter = currentDrawAnalysis.ClampAfter;
+            // (fullFeedbackBarrier). AFAIL two-pass batches use it too:
+            // with no two primitives on one tile, the ordered passes are a single wave
+            // without claiming any pixel.
             if (!cachedNeedsFeedback && !cachedBlendNeedsLowVertexAlpha &&
-                !(clampAfter == 3u || false) &&
+                !currentDrawAnalysis.TexAlphaBounded &&
                 !(currentDrawAnalysis.TwoPassAfail && !currentDrawAnalysis.SkipPass1))
                 return;
             MarkPrimitiveTiles(x0, y0, x1, y1);
@@ -10037,7 +10597,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // A resident color image can already cover the draw while its ZBUF view was
             // created at the one-page provisional extent (a Z buffer at another base);
             // sizing against color alone left the draw clipped to the depth image's
-            // first rows (Splinter Cell PT's night-vision noise pass: 32 of 448 rows).
+            // first rows (a full-screen noise pass: 32 of 448 rows).
             bool depthAttached = !boundDepthDetached && boundDepth != null;
             int extentW = depthAttached ? Math.Min(boundColor.Width, boundDepth.Width) : boundColor.Width;
             int extentH = depthAttached ? Math.Min(boundColor.Height, boundDepth.Height) : boundColor.Height;
@@ -10164,7 +10724,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             bool spans = cachedTrackPrimitiveSpans;
             bool spanUv = cachedSpanUvNeeded;
             bool tiles = cachedNeedsFeedback || cachedBlendNeedsLowVertexAlpha ||
-                currentDrawAnalysis.ClampAfter == 3u ||
+                currentDrawAnalysis.TexAlphaBounded ||
                 (currentDrawAnalysis.TwoPassAfail && !currentDrawAnalysis.SkipPass1);
 
             // x, y, u, v of the batch bounds; Z and "any alpha above 0x80" beside them.
@@ -10742,7 +11302,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // gl_FragCoord, i.e. in bound-target pixels, while X/Y stay draw-local (the
             // viewport carries a container/mapped-page offset): give the corners the same
             // origin. Without it a draw at a nonzero page offset sampled its texture
-            // shifted by that offset (Tekken 5's per-page glow passes at HD clamped to the
+            // shifted by that offset (per-page post-processing passes at HD clamped to the
             // scratch page's edge column/row: smeared bands, glow shifted left).
             float gx0 = x0 * (1f / 16f) + boundOffsetX, gx1 = x1 * (1f / 16f) + boundOffsetX;
             float gy0 = y0 * (1f / 16f) + boundOffsetY, gy1 = y1 * (1f / 16f) + boundOffsetY;
@@ -10846,7 +11406,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // gl_FragCoord, i.e. in bound-target pixels, while X/Y stay draw-local (the
             // viewport carries a container/mapped-page offset): give the corners the same
             // origin. Without it a draw at a nonzero page offset sampled its texture
-            // shifted by that offset (Tekken 5's per-page glow passes at HD clamped to the
+            // shifted by that offset (per-page post-processing passes at HD clamped to the
             // scratch page's edge column/row: smeared bands, glow shifted left).
             float gx0 = x0 * (1f / 16f) + boundOffsetX, gx1 = x1 * (1f / 16f) + boundOffsetX;
             float gy0 = y0 * (1f / 16f) + boundOffsetY, gy1 = y1 * (1f / 16f) + boundOffsetY;
@@ -11040,18 +11600,27 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // reinterpretations. Do not sample a normalized host attachment through the
             // wrong semantic view; materialize the overlapping resident bytes first.
             CollectSurfaceCandidates(baseBytes, widthPixels, psm, requestedHeight);
-            foreach (VkColorTarget resident in colorTargetCandidateScratch)
+            VkColorTarget[] residents = CopyColorCandidates(out int residentCount);
+            try
             {
-                if (!resident.Initialized ||
-                    !RequiresTypelessVramReinterpretation(psm, resident.Psm))
-                    continue;
-                uint residentHeight = (uint)Math.Clamp(Math.Max(resident.MaxDrawnY, resident.DisplayHeight), 1, resident.Height);
-                if (WriteRectPagesIntersectSurface(baseBytes, widthPixels, psm, 0, 0,
-                    requestedWidth, requestedHeight, resident.BaseBytes, Math.Max(64u, resident.Fbw),
-                    resident.Psm, residentHeight))
+                for (int ri = 0; ri < residentCount; ri++)
                 {
-                    ResolveTargetToVram(resident);
+                    VkColorTarget resident = residents[ri];
+                    if (!resident.Initialized ||
+                        !RequiresTypelessVramReinterpretation(psm, resident.Psm))
+                        continue;
+                    uint residentHeight = (uint)Math.Clamp(Math.Max(resident.MaxDrawnY, resident.DisplayHeight), 1, resident.Height);
+                    if (WriteRectPagesIntersectSurface(baseBytes, widthPixels, psm, 0, 0,
+                        requestedWidth, requestedHeight, resident.BaseBytes, Math.Max(64u, resident.Fbw),
+                        resident.Psm, residentHeight))
+                    {
+                        ResolveTargetToVram(resident);
+                    }
                 }
+            }
+            finally
+            {
+                ReleaseColorCandidates(residents);
             }
 
             bool sourceNeedsRgb = TextureSourceNeedsRgb(psm);
@@ -11228,8 +11797,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // The overlay only takes GPU-rendered pages (IndexedRectHasGpuBlocks
                     // below). When no sampled page has GPU pixels now or a GPU draw among
                     // its pending writes, the import cannot change that answer: skip it.
-                    // A large stale view over a texture pool (Tomb Raider AoD's 1024-wide
-                    // boot surface at 0x000000 over its menu textures at 0x320000) was
+                    // A large stale view over a texture pool (a 1024-wide boot surface
+                    // at 0x000000 over textures at 0x320000) was
                     // re-imported before every draw that sampled the pool.
                     if (!IndexedPagesMayHoldGpu(t, basePage, texPagesPerRow, firstPageX, lastPageX,
                             firstPageY, lastPageY, spill, targetFirstPage, targetPitchPages))
@@ -11514,6 +12083,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return true;
         }
 
+        // The candidate scratch lists are refilled by any nested collection -- an import or a
+        // resolve inside the walk can first publish a pending lane run, which collects that
+        // run's aliases -- so a loop that imports or resolves walks a copy (pooled: nothing
+        // allocated per call) and the nested work cannot change the set it is walking.
+        private VkColorTarget[] CopyColorCandidates(out int count)
+        {
+            count = colorTargetCandidateScratch.Count;
+            VkColorTarget[] copy = System.Buffers.ArrayPool<VkColorTarget>.Shared.Rent(Math.Max(1, count));
+            colorTargetCandidateScratch.CopyTo(copy);
+            return copy;
+        }
+
+        private static void ReleaseColorCandidates(VkColorTarget[] copy) =>
+            System.Buffers.ArrayPool<VkColorTarget>.Shared.Return(copy, clearArray: true);
+
         private bool TryFindTargetRegion(uint baseBytes, uint widthPixels, uint psm,
             int requestedWidth, int requestedHeight, bool requireAlpha,
             out VkColorTarget target, out int sourceX, out int sourceY)
@@ -11528,64 +12112,73 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint bestArea = uint.MaxValue;
 
             CollectSurfaceCandidates(baseBytes, widthPixels, psm, requestedHeight);
-            foreach (VkColorTarget candidate in colorTargetCandidateScratch)
+            VkColorTarget[] candidates = CopyColorCandidates(out int candidateCount);
+            try
             {
-                if (!candidate.Initialized ||
-                    !CanSampleTargetDirectly(psm, candidate.Psm, requireAlpha))
+                for (int ci = 0; ci < candidateCount; ci++)
                 {
-                    continue;
+                    VkColorTarget candidate = candidates[ci];
+                    if (!candidate.Initialized ||
+                        !CanSampleTargetDirectly(psm, candidate.Psm, requireAlpha))
+                    {
+                        continue;
+                    }
+
+                    if (!TryTranslateSurfaceBase(candidate.BaseBytes, candidate.Fbw, candidate.Psm,
+                        candidate.Height, baseBytes, out int x, out int y, out uint deltaBlocks))
+                        continue;
+
+                    uint candidatePitch = Math.Max(64u, candidate.Fbw);
+                    (uint candidatePageW, uint candidatePageH) = PagePixelDims(candidate.Psm);
+                    uint candidatePagesPerRow = candidatePitch / candidatePageW;
+                    uint candidatePageRows = Math.Max(1u,
+                        ((uint)Math.Max(candidate.Height, 1) + candidatePageH - 1u) / candidatePageH);
+                    uint candidateBlockCount = candidatePagesPerRow * candidatePageRows * 32u;
+                    if (deltaBlocks >= candidateBlockCount)
+                        continue;
+
+                    if (x >= candidate.Width || y >= candidate.Height ||
+                        !TargetPitchCompatibleForRect(candidate, widthPixels, psm, x, y, requestedWidth, requestedHeight) ||
+                        !TargetRegionHasEquivalentBlockLayout(candidate, baseBytes, widthPixels,
+                            psm, x, y, requestedWidth, requestedHeight))
+                    {
+                        continue;
+                    }
+
+                    if (candidate.Dirty.Count != 0)
+                        UpdateTargetIfDirty(candidate);
+                    if (!TargetUsableForSourceRect(candidate, x, y, requestedWidth, requestedHeight,
+                        requireRgb: TextureSourceNeedsRgb(psm),
+                        requireAlpha: TextureSourceNeedsAlpha(psm, requireAlpha)))
+                    {
+                        continue;
+                    }
+
+                    // Prefer exact base, then the closest containing target in GS block
+                    // space, then the smallest host target. This avoids dictionary-order
+                    // dependent source selection when multiple cached targets overlap.
+                    uint area = checked((uint)Math.Max(1, candidate.Width) *
+                                        (uint)Math.Max(1, candidate.Height));
+                    bool better =
+                        deltaBlocks < bestDeltaBlocks ||
+                        (deltaBlocks == bestDeltaBlocks && area < bestArea);
+
+                    if (!better)
+                        continue;
+
+                    best = candidate;
+                    bestX = x;
+                    bestY = y;
+                    bestDeltaBlocks = deltaBlocks;
+                    bestArea = area;
+
+                    if (deltaBlocks == 0u)
+                        break;
                 }
-
-                if (!TryTranslateSurfaceBase(candidate.BaseBytes, candidate.Fbw, candidate.Psm,
-                    candidate.Height, baseBytes, out int x, out int y, out uint deltaBlocks))
-                    continue;
-
-                uint candidatePitch = Math.Max(64u, candidate.Fbw);
-                (uint candidatePageW, uint candidatePageH) = PagePixelDims(candidate.Psm);
-                uint candidatePagesPerRow = candidatePitch / candidatePageW;
-                uint candidatePageRows = Math.Max(1u,
-                    ((uint)Math.Max(candidate.Height, 1) + candidatePageH - 1u) / candidatePageH);
-                uint candidateBlockCount = candidatePagesPerRow * candidatePageRows * 32u;
-                if (deltaBlocks >= candidateBlockCount)
-                    continue;
-
-                if (x >= candidate.Width || y >= candidate.Height ||
-                    !TargetPitchCompatibleForRect(candidate, widthPixels, psm, x, y, requestedWidth, requestedHeight) ||
-                    !TargetRegionHasEquivalentBlockLayout(candidate, baseBytes, widthPixels,
-                        psm, x, y, requestedWidth, requestedHeight))
-                {
-                    continue;
-                }
-
-                if (candidate.Dirty.Count != 0)
-                    UpdateTargetIfDirty(candidate);
-                if (!TargetUsableForSourceRect(candidate, x, y, requestedWidth, requestedHeight,
-                    requireRgb: TextureSourceNeedsRgb(psm),
-                    requireAlpha: TextureSourceNeedsAlpha(psm, requireAlpha)))
-                {
-                    continue;
-                }
-
-                // Prefer exact base, then the closest containing target in GS block
-                // space, then the smallest host target. This avoids dictionary-order
-                // dependent source selection when multiple cached targets overlap.
-                uint area = checked((uint)Math.Max(1, candidate.Width) *
-                                    (uint)Math.Max(1, candidate.Height));
-                bool better =
-                    deltaBlocks < bestDeltaBlocks ||
-                    (deltaBlocks == bestDeltaBlocks && area < bestArea);
-
-                if (!better)
-                    continue;
-
-                best = candidate;
-                bestX = x;
-                bestY = y;
-                bestDeltaBlocks = deltaBlocks;
-                bestArea = area;
-
-                if (deltaBlocks == 0u)
-                    break;
+            }
+            finally
+            {
+                ReleaseColorCandidates(candidates);
             }
 
             if (best == null)
@@ -11963,7 +12556,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // clips rasterization at the viewport's truncated edge, so the last physical
         // column and row of every image were never drawn or imported -- invisible at a
         // screen edge, but a black line at every page edge of an image assembled from
-        // 64x32 page draws (Tekken 5's glow grid). Draw vertices map through
+        // 64x32 page draws (a per-page post-processing grid). Draw vertices map through
         // ViewportGsWidth/Height, the same extent in GS units, so a GS coordinate still
         // lands at exactly coordinate * scale.
         private void PhysViewport(VkCommandBuffer cmd, float x, float y, float w, float h)
@@ -12028,6 +12621,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             VkDrawConfig drawCfg = batchEnvironmentValid ? batchEnvironmentCfg : currentCfg;
             DrawAnalysis drawAnalysis = batchEnvironmentValid ? batchEnvironmentAnalysis : currentDrawAnalysis;
+            // A texture alpha bound whose pages were written since: derive the state again
+            // (a batch never spans a state change, so its config is the current one).
+            if (drawAnalysis.TexAlphaBounded && Ct32TextureAlphaExtent(in drawCfg, out uint boundTbp, out uint boundTbw,
+                    out uint boundW, out uint boundH) &&
+                Ct32TextureAlphaStamp(boundTbp, boundTbw, boundW, boundH) != drawAnalysis.TexAlphaStamp)
+            {
+                UpdateDerivedDrawState(in drawCfg);
+                drawAnalysis = currentDrawAnalysis;
+                if (batchEnvironmentValid)
+                    batchEnvironmentAnalysis = currentDrawAnalysis;
+            }
             var api = device.Api;
             VkCommandBuffer cmd = device.CurrentCommandBuffer;
 
@@ -12362,7 +12966,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // resident upscaled target) moves exact data: every physical fragment of
                     // a GS pixel reads that pixel's native sample. Continuous UV let a 16-wide
                     // block's last column read the next 8-column group -- the other halfword
-                    // (God of War II's depth-to-alpha shuffle: alpha dashes at 720p).
+                    // (a depth-to-alpha shuffle: alpha dashes at 720p).
                     | (indexedFramebufferRead || (textureShuffle && texSource == null &&
                         VkSurfaceCache.RenderScale > 1f) ? 256u : 0u)
                     | (texSource != null && tex.TCC != 0u &&
@@ -12410,39 +13014,60 @@ namespace PX86.PS2Emulator.GS.Vulkan
             float constant = cachedBlendConstant;
             bool needsFeedback = drawAnalysis.NeedsFeedback;
             uint blendFlags = cachedBlendFlags;
-            uint clampAfter = drawAnalysis.ClampAfter;
             if (drawAnalysis.BlendNeedsLowVertexAlpha && batchHasHighSourceAlpha)
             {
+                // The high variant: the hardware blend only when the low one was not needed
+                // (AnalyzeDraw keeps the low variant only for a high one that reads the
+                // destination), so the destination-reading shader blend.
                 uint highFlags;
                 (blendBits, blendState, constant, highFlags) = ResolveBlend(in drawCfg, false, drawAnalysis.AsMaxHigh);
-                if ((highFlags & 1u) == 0u)
+                needsFeedback = true;
+                blendFlags = (blendFlags & ~0x1F00u) | 1u | (highFlags & 0x1F00u);
+            }
+            // The analysis bounded As by a vertex alpha of 0x80 (or 0xFF); the batch knows
+            // its own. A blend that reads the destination only because As might pass 0x80
+            // (a coefficient whose sign As could flip) is resolved again with the batch's
+            // bound: interpolation stays between the vertex alphas, filtering between the
+            // texels, and TFX combines them as in ApplyGsTfx.
+            if (needsFeedback && drawCfg.AlphaBlend && !drawAnalysis.EffectiveDate && drawAnalysis.EffectiveFbMask == 0u)
+            {
+                uint av = batchAlphaMax;
+                uint asBatch = av;
+                if (drawCfg.TextureEnabled && ((drawCfg.Tex0 >> 34) & 1UL) != 0UL)
+                    asBatch = ((drawCfg.Tex0 >> 35) & 3UL) switch
+                    {
+                        0UL => Math.Min(0xFFu, (drawAnalysis.AtMax * av) >> 7),
+                        2UL => Math.Min(0xFFu, drawAnalysis.AtMax + av),
+                        _ => drawAnalysis.AtMax,
+                    };
+                if (drawCfg.Aa1Enabled)
+                    asBatch = Math.Max(asBatch, 0x80u);
+                if (asBatch < drawAnalysis.AsMaxHigh)
                 {
-                    // The high variant is a hardware blend: its clamp after the blend
-                    // (two-way, per wave below) instead of the destination read.
-                    blendFlags = (blendFlags & ~0x301u) | (highFlags & 0x300u);
-                    clampAfter = (highFlags >> 10) & 3u;
-                }
-                else
-                {
-                    needsFeedback = true;
-                    blendFlags = (blendFlags & ~0x300u) | 1u | (highFlags & 0x300u);
-                    clampAfter = 0u;
+                    var batchBlend = ResolveBlend(in drawCfg, false, asBatch);
+                    if ((batchBlend.Item4 & 1u) == 0u)
+                    {
+                        (blendBits, blendState, constant, _) = batchBlend;
+                        needsFeedback = false;
+                        blendFlags = (blendFlags & ~0x1F01u) | (batchBlend.Item4 & 0x1F00u);
+                    }
                 }
             }
-            // A two-way clamp holds per wave of non-overlapping primitives (each pixel blends
-            // once per wave): the ordered alpha-test passes form those waves, a single-pass
-            // batch is split into them below, and one primitive is one wave.
-            bool clampWaves = batchPrimitiveCount > 1 && batchPrimitiveCount < batchPrimitiveSpans.Length &&
-                (!drawAnalysis.TwoPassAfail || !drawAnalysis.SkipPass1);
-            if (clampAfter != 0u && (texIsSelf || (clampAfter == 3u && !clampWaves && batchPrimitiveCount != 1)))
+            // An interlock pass open on this target: a blending draw that reads no destination
+            // joins it as an exact shader blend (the same equation) instead of closing it --
+            // every switch between the interlock pass and a colour-attachment pass is a render
+            // pass and two barriers -- and so does a small opaque one. A large opaque draw
+            // closes it: the fixed-function path writes big opaque areas far cheaper than the
+            // interlocked shader.
+            bool smallBatch = batchBoundsValid &&
+                (long)((batchMaxX - batchMinX) >> 4) * ((batchMaxY - batchMinY) >> 4) <= InterlockJoinOpaquePixels;
+            if (!needsFeedback && (drawCfg.AlphaBlend || smallBatch) && renderingOpen && renderingIsInterlock &&
+                InterlockMode(in drawCfg, in drawAnalysis, texIsSelf,
+                    decoded != null && texSource == null && !liveHighLaneSource && texOverlay == null) != 0)
             {
-                // A batch sampling its own target would read the unclamped sums of its
-                // earlier primitives, and a two-way clamp needs its waves: the exact
-                // shader blend instead.
                 (blendBits, blendState, constant, _) = ResolveBlend(in drawCfg, true, drawAnalysis.AsMaxHigh);
                 needsFeedback = true;
-                blendFlags = (blendFlags & ~0x300u) | 1u;
-                clampAfter = 0u;
+                blendFlags = (blendFlags & ~0x1F00u) | 1u;
             }
             // Never compile in a draw: a hardware-blend batch whose pipelines are not built
             // yet blends in the shader meanwhile (the same equation, exactly), while the
@@ -12452,13 +13077,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 bool predictFast = !mipMappedTexture && !textureShuffle && !texIsSelf && !liveHighLaneSource &&
                     texOverlay == null && (!drawCfg.TextureEnabled || decoded != null || texSource != null);
                 if (!EnsureDrawPipelinesReady(batchTopology, blendBits, in blendState,
-                        drawAnalysis.PrimaryWriteMaskVariant, drawAnalysis.AfailWriteMaskVariant, drawAnalysis.TwoPassAfail,
-                        ubo.FragmentDepthClamp != 0u, predictFast))
+                        drawAnalysis.PrimaryWriteMaskVariant, drawAnalysis.AfailWriteMaskVariant,
+                        drawAnalysis.TwoPassAfail, ubo.FragmentDepthClamp != 0u, predictFast))
                 {
                     (blendBits, blendState, constant, _) = ResolveBlend(in drawCfg, true, drawAnalysis.AsMaxHigh);
                     needsFeedback = true;
-                    blendFlags = (blendFlags & ~0x300u) | 1u;
-                    clampAfter = 0u;
+                    blendFlags = (blendFlags & ~0x1F00u) | 1u;
                 }
             }
 
@@ -12517,9 +13141,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // Ordinary and constant-depth draws retain fixed-function depth output.
             ubo.FragmentDepthClamp = NeedsFragmentDepthClamp(in drawCfg, batchMinZ, batchMaxZ) ? 1u : 0u;
             ubo.Aa1DepthOnly = 0u;
-            // These targets retain native 16-bit coordinates/storage. The GS addressing
-            // already performs the shuffle; 32-bit lane routing here would apply it twice.
-            ubo.ShuffleChannels = 0u;
 
             cmd = device.CurrentCommandBuffer; // texture decode may have rolled the submission over
 
@@ -12561,6 +13182,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             uint primaryWriteMaskVariant = drawAnalysis.PrimaryWriteMaskVariant;
             uint afailWriteMaskVariant = drawAnalysis.AfailWriteMaskVariant;
+            // A destination-reading draw has every byte it does not write in the shader: it
+            // writes those back itself and draws through the all-channels pipeline -- one
+            // per topology instead of one per write mask (PrebuildPipelines, EmitDrawPass).
+            ubo.ShaderWriteMasks = needsFeedback &&
+                (primaryWriteMaskVariant != 15u || (drawAnalysis.TwoPassAfail && afailWriteMaskVariant != 15u))
+                ? 256u | primaryWriteMaskVariant | (afailWriteMaskVariant << 4)
+                : 0u;
 
             bool drawReadsClutInFragment = drawCfg.TextureEnabled &&
                 (liveHighLaneSource || (decoded == null && IsIndexedPsm(flushTexPsm)));
@@ -12591,17 +13219,29 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 cmd = device.CurrentCommandBuffer;
             }
 
-            bool fullFeedbackBarrier = (needsFeedback && batchPrimitiveOverlap && !FeedbackOrderFree(in drawCfg, in drawAnalysis)) ||
-                (texIsSelf && batchPrimitiveCount > 1);
+            // A destination-only read with fragment shader interlock: the shader reads and
+            // writes the target inside a pixel-ordered critical section, so overlapping
+            // primitives are ordered by the GPU itself -- one draw, no waves, no barriers.
+            // Not with a fragment depth (early tests), the AFAIL two passes, or a Z write by a
+            // draw that can discard (the early depth write would precede the discard).
+            // Entering the interlock pass costs a render pass and two barriers; a batch whose
+            // primitives share no tile needs no ordering of its own and draws in the feedback
+            // loop as before. Once the pass is open, every eligible reading batch stays in it.
+            int interlockMode = needsFeedback ? InterlockMode(in drawCfg, in drawAnalysis, texIsSelf,
+                decoded != null && texSource == null && !liveHighLaneSource && texOverlay == null) : 0;
+            bool interlockDraw = interlockMode != 0 && (batchPrimitiveOverlap || (renderingOpen && renderingIsInterlock));
+            bool interlockSplit = interlockDraw && interlockMode == 2;
+            bool fullFeedbackBarrier = !interlockDraw && ((needsFeedback && batchPrimitiveOverlap && !FeedbackOrderFree(in drawCfg, in drawAnalysis)) ||
+                (texIsSelf && batchPrimitiveCount > 1));
             // Attachment-feedback-loop layout is also the ordered overlapping tier.
             // Non-overlap batches stay in one rendering instance. Dependency-wave
             // batches use the same live attachment, but insert an explicit GPU image
             // dependency between waves so later fragments observe earlier color writes.
-            bool nativeFeedbackLoop = device.HasAttachmentFeedbackLoopLayout &&
+            bool nativeFeedbackLoop = device.HasAttachmentFeedbackLoopLayout && !interlockDraw &&
                 (needsFeedback || texIsSelf);
 
             VkImageView feedbackView = nativeFeedbackLoop ? boundColor.View : dummyView;
-            if ((needsFeedback || texIsSelf) && !fullFeedbackBarrier && !nativeFeedbackLoop)
+            if ((needsFeedback || texIsSelf) && !fullFeedbackBarrier && !nativeFeedbackLoop && !interlockDraw)
             {
                 int feedbackX0 = drawX0;
                 int feedbackY0 = drawY0;
@@ -12680,13 +13320,24 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // earlier feedback draw of the pass reads (WAR). AFAIL ordered passes restart the
             // pass's coverage epoch with their own waves, so one is followed by an in-pass
             // barrier that makes all of it visible (still far cheaper than a pass switch).
-            bool feedbackPassenger = !nativeFeedbackLoop && renderingOpen && renderingIsFeedback &&
+            bool feedbackPassenger = !nativeFeedbackLoop && !interlockDraw && renderingOpen && renderingIsFeedback &&
                 feedbackLayoutActive && feedbackLayoutImage == boundColor.Image;
             if (feedbackPassenger && (feedbackPassRectsFull ||
                     FeedbackRectsTouch(feedbackPassReadRects, feedbackPassReadCount, drawX0, drawY0, drawX1, drawY1)))
                 OrderedColorFeedbackBarrier();
             bool pipelineFeedbackLoop = nativeFeedbackLoop || feedbackPassenger;
-            EnsureRenderingOpen(pipelineFeedbackLoop);
+            // A draw sampling GS memory in its fragment shader reads what held uploads write.
+            if (deferredUploadCount != 0 && drawCfg.TextureEnabled && texSource == null && decoded == null)
+            {
+                EndRenderingIfOpen();
+                feedbackPassenger = false;
+                pipelineFeedbackLoop = nativeFeedbackLoop;
+                cmd = device.CurrentCommandBuffer;
+            }
+            if (interlockDraw)
+                EnsureInterlockRenderingOpen();
+            else
+                EnsureRenderingOpen(pipelineFeedbackLoop);
 
             // The draw's dynamic state, each set only when the recording does not already
             // hold it (consecutive draws mostly repeat all of it).
@@ -12755,29 +13406,34 @@ namespace PX86.PS2Emulator.GS.Vulkan
             VkImageLayout texLayout = texIsSelf && nativeFeedbackLoop
                 ? AttachmentFeedbackLoopLayout : VkImageLayout.General;
             VkDescriptorSet texSet = GetOrCreateRtTexSet(texView, linearFilter: false, texLayout);
-            VkDescriptorSet feedbackSet = GetOrCreateRtTexSet(feedbackView, linearFilter: false,
-                nativeFeedbackLoop ? AttachmentFeedbackLoopLayout : VkImageLayout.General);
-            // Sets 1 and 2 stay bound from the previous batch while nothing but draw (and
-            // clamp) pipelines took the graphics bind point since: what disturbs them -- an
-            // import or present layout -- goes through BindAuxiliaryGraphicsPipeline, which
-            // the set-0 tracking already keys on. Consecutive batches mostly sample the same
-            // texture through the same feedback view.
-            bool drawSetsKept = boundDrawSetsRecording == device.RecordingSerial &&
-                (hasBoundDrawPipeline || (clampKeptDrawSets && clampKeptDrawSetsRecording == device.RecordingSerial));
+            VkDescriptorSet feedbackSet = interlockDraw ? GetOrCreateInterlockSet(boundColor.View) :
+                GetOrCreateRtTexSet(feedbackView, linearFilter: false,
+                    nativeFeedbackLoop ? AttachmentFeedbackLoopLayout : VkImageLayout.General);
+            // An interlocked batch binds every set through its own layout: sets 0 and 1 are
+            // compatible with the draw layout's, and binding one of them through the draw
+            // layout would disturb the storage set 2.
+            VkPipelineLayout setLayout = interlockDraw ? interlockPipelineLayout : drawPipelineLayout;
+            batchInterlock = interlockDraw;
+            // Sets 1 and 2 stay bound from the previous batch while nothing but draw pipelines
+            // took the graphics bind point since: what disturbs them -- an import or present
+            // layout -- goes through BindAuxiliaryGraphicsPipeline, which the set-0 tracking
+            // already keys on. Consecutive batches mostly sample the same texture through the
+            // same feedback view.
+            bool drawSetsKept = boundDrawSetsRecording == device.RecordingSerial && hasBoundDrawPipeline;
             if (!drawSetsKept)
             {
                 boundDrawSet1 = VkDescriptorSet.Null;
                 boundDrawSet2 = VkDescriptorSet.Null;
                 boundDrawSetsRecording = device.RecordingSerial;
             }
-            if (boundDrawSet1 != texSet)
+            if (boundDrawSet1 != texSet || (interlockDraw && boundDrawSet2 != feedbackSet))
             {
-                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 1, texSet);
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, setLayout, 1, texSet);
                 boundDrawSet1 = texSet;
             }
             if (boundDrawSet2 != feedbackSet)
             {
-                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 2, feedbackSet);
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, setLayout, 2, feedbackSet);
                 boundDrawSet2 = feedbackSet;
             }
 
@@ -12794,6 +13450,34 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     twoPassAfail = false;
                 else if (alphaOutcome == 2)
                     skipPass1 = true;
+            }
+            // Interlocked: both AFAIL outcomes in one draw -- each fragment takes the write mask
+            // of its own test result (ShaderWriteMasks bit 9) instead of being discarded. That
+            // draw writes no Z (a Z-writing batch whose test can fail is split, InterlockMode 2,
+            // and writes its Z per outcome in depth-only draws), so it differs in colour alone.
+            bool splitTwoPass = twoPassAfail, splitSkipPass1 = skipPass1;
+            if (interlockDraw && twoPassAfail)
+            {
+                ubo.ShaderWriteMasks = 768u | primaryWriteMaskVariant | (afailWriteMaskVariant << 4);
+                twoPassAfail = false;
+                skipPass1 = false;
+            }
+            // A split batch's colour draw: the GS depth test (bits 10-11), the batch-depth
+            // test (bit 12) and which outcomes write Z there (13: alpha passed, 14: failed under
+            // an AFAIL that writes Z), under this batch's own number.
+            if (interlockSplit)
+            {
+                uint zOp = drawAnalysis.DepthOp switch
+                {
+                    VkCompareOp.Never => 0u,
+                    VkCompareOp.Always => 1u,
+                    VkCompareOp.GreaterOrEqual => 2u,
+                    _ => 3u,
+                };
+                bool zPrimary = drawCfg.DepthTestEnabled && drawCfg.DepthWrite && !(drawCfg.Aa1Enabled && drawCfg.PrimClass == 1u);
+                ubo.ShaderWriteMasks |= 0x1000u | (zOp << 10) | (zPrimary ? 0x2000u : 0u) |
+                    (splitTwoPass && drawAnalysis.AfailDepthWrite ? 0x4000u : 0u);
+                ubo.ResolutionPad2 = NextBatchZNumber();
             }
 
             bool fastSimpleShader =
@@ -12817,69 +13501,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 !(drawCfg.Aa1Enabled && drawCfg.PrimClass == 1u);
             bool wroteDepth = false;
             bool orderedAlphaPasses = twoPassAfail && !skipPass1 && batchPrimitiveCount > 1;
-            // A single-pass two-way clamp batch: hardware blending per wave of primitives that
-            // do not overlap, each followed by its clamp. Blending is ordered within the pass,
-            // so this needs no destination read and no barrier -- the shader blend it replaces
-            // ordered overlapping glyphs and panels (menus and HUDs) with a feedback
-            // barrier per wave.
-            bool clampedPerWave = clampAfter == 3u && !twoPassAfail && batchPrimitiveCount > 1;
-            waveClampBits = clampAfter == 3u && BlendNeverNegative(in drawCfg) ? 1u : 3u;
-            if (clampedPerWave)
+            // Two passes per wave of non-overlapping primitives: the AFAIL outcomes (pass
+            // modes 1 and 2).
+            const uint passModeA = 1u, passModeB = 2u;
+            uint passMaskA = primaryWriteMaskVariant, passMaskB = afailWriteMaskVariant;
+            bool passDepthA = primaryDepthWrite, passDepthB = drawAnalysis.AfailDepthWrite;
+            bool passOverlap = batchPrimitiveOverlap;
+            if (interlockSplit)
             {
-                int first = 0;
-                // No two primitives on one 16x16 tile: one wave, no claims (as the AFAIL
-                // passes below).
-                if (!batchPrimitiveOverlap && !nativeFeedbackLoop && !texIsSelf &&
-                    batchPrimitiveCount < batchPrimitiveSpans.Length &&
-                    (feedbackPassenger || !feedbackLayoutActive))
-                {
-                    NextFeedbackWave();
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 0u, primaryWriteMaskVariant, primaryDepthWrite,
-                        batchTopology, blendBits, in blendState, fastSimpleShader, true,
-                        false, false, texSourceX, texSourceY, pipelineFeedbackLoop, 0, batchPrimitiveCount);
-                    EmitWaveColorClamp(0, batchPrimitiveCount, pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
-                    first = batchPrimitiveCount;
-                }
-                // Waves packed out of order, as for the AFAIL passes: a wave never holds two
-                // primitives that overlap, so clamping after each wave is clamping after each
-                // primitive, and fewer waves are fewer draws and clamps. (Area 51: ~70k clamp
-                // waves a second, ~4 per batch.)
-                int packedClampWaves = first < batchPrimitiveCount && !nativeFeedbackLoop && !texIsSelf
-                    ? PackOrderedWaves(ubo.PrimClass, boundColor.Width, boundColor.Height)
-                    : 0;
-                if (packedClampWaves > 0)
-                {
-                    for (int w = 0; w < packedClampWaves; w++)
-                    {
-                        int elementFirst = packWaveElements[w];
-                        EmitDrawPass(ref ubo, uboOffset1, uboPtr1, 0u, primaryWriteMaskVariant, primaryDepthWrite,
-                            batchTopology, blendBits, in blendState, fastSimpleShader, pipelineFeedbackLoop,
-                            elementFirst, packWaveElements[w + 1] - elementFirst);
-                        EmitWaveColorClampRect(packWaveBounds[w * 4], packWaveBounds[w * 4 + 1],
-                            packWaveBounds[w * 4 + 2], packWaveBounds[w * 4 + 3],
-                            pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
-                        waveUboWritten = true;
-                    }
-                    first = batchPrimitiveCount;
-                }
-                while (first < batchPrimitiveCount)
-                {
-                    NextFeedbackWave();
-                    int end = first;
-                    while (end < batchPrimitiveCount &&
-                        ClaimWaveCoverage(ref batchPrimitiveSpans[end], ubo.PrimClass,
-                            boundColor.Width, boundColor.Height))
-                        end++;
-                    if (end == first) end++;
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 0u, primaryWriteMaskVariant, primaryDepthWrite,
-                        batchTopology, blendBits, in blendState, fastSimpleShader, true,
-                        false, false, texSourceX, texSourceY, pipelineFeedbackLoop, first, end);
-                    EmitWaveColorClamp(first, end, pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
-                    first = end;
-                    waveUboWritten = true;
-                }
-                waveUboWritten = false;
-                wroteDepth = primaryDepthWrite;
+                EmitInterlockSplit(ref ubo, uboOffset1, uboPtr1, batchTopology, primaryDepthWrite,
+                    splitTwoPass, splitSkipPass1, drawAnalysis.AfailDepthWrite);
+                wroteDepth = primaryDepthWrite || (splitTwoPass && drawAnalysis.AfailDepthWrite);
             }
             else if (orderedAlphaPasses)
             {
@@ -12891,19 +13523,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // when nothing reads the wave's coverage afterwards: not a destination-
                 // reading or self-sampling batch, and either a passenger of the feedback
                 // pass (a barrier follows) or drawn with no feedback pass open.
-                if (!batchPrimitiveOverlap && !nativeFeedbackLoop && !texIsSelf &&
+                if (!passOverlap && !nativeFeedbackLoop && !texIsSelf &&
                     batchPrimitiveCount < batchPrimitiveSpans.Length &&
                     (feedbackPassenger || !feedbackLayoutActive))
                 {
                     NextFeedbackWave();
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 1u, primaryWriteMaskVariant, primaryDepthWrite,
+                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, passModeA, passMaskA, passDepthA,
                         batchTopology, blendBits, in blendState, fastSimpleShader, true,
                         needsFeedback || texIsSelf, texIsSelf, texSourceX, texSourceY, pipelineFeedbackLoop, 0, batchPrimitiveCount);
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 2u, afailWriteMaskVariant, drawAnalysis.AfailDepthWrite,
+                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, passModeB, passMaskB, passDepthB,
                         batchTopology, blendBits, in blendState, fastSimpleShader, true,
                         needsFeedback || texIsSelf, texIsSelf, texSourceX, texSourceY, pipelineFeedbackLoop, 0, batchPrimitiveCount);
-                    if (clampAfter == 3u)
-                        EmitWaveColorClamp(0, batchPrimitiveCount, pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
                     first = batchPrimitiveCount;
                 }
                 // Waves packed out of order: a primitive joins the current wave when it
@@ -12918,14 +13548,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     {
                         int elementFirst = packWaveElements[w];
                         int elementCount = packWaveElements[w + 1] - elementFirst;
-                        EmitDrawPass(ref ubo, uboOffset1, uboPtr1, 1u, primaryWriteMaskVariant, primaryDepthWrite,
+                        EmitDrawPass(ref ubo, uboOffset1, uboPtr1, passModeA, passMaskA, passDepthA,
                             batchTopology, blendBits, in blendState, fastSimpleShader, pipelineFeedbackLoop, elementFirst, elementCount);
-                        EmitDrawPass(ref ubo, uboOffset1, uboPtr1, 2u, afailWriteMaskVariant, drawAnalysis.AfailDepthWrite,
+                        EmitDrawPass(ref ubo, uboOffset1, uboPtr1, passModeB, passMaskB, passDepthB,
                             batchTopology, blendBits, in blendState, fastSimpleShader, pipelineFeedbackLoop, elementFirst, elementCount);
-                        if (clampAfter == 3u)
-                            EmitWaveColorClampRect(packWaveBounds[w * 4], packWaveBounds[w * 4 + 1],
-                                packWaveBounds[w * 4 + 2], packWaveBounds[w * 4 + 3],
-                                pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
                         waveUboWritten = true;
                     }
                     first = batchPrimitiveCount;
@@ -12944,19 +13570,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     if (end == first) end++;
                     if (nativeFeedbackLoop)
                         OrderedColorFeedbackBarrier();
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 1u, primaryWriteMaskVariant, primaryDepthWrite,
+                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, passModeA, passMaskA, passDepthA,
                         batchTopology, blendBits, in blendState, fastSimpleShader, true,
                         needsFeedback || texIsSelf, texIsSelf, texSourceX, texSourceY, pipelineFeedbackLoop, first, end);
-                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, 2u, afailWriteMaskVariant, drawAnalysis.AfailDepthWrite,
+                    EmitDrawSequence(ref ubo, uboOffset1, uboPtr1, passModeB, passMaskB, passDepthB,
                         batchTopology, blendBits, in blendState, fastSimpleShader, true,
                         needsFeedback || texIsSelf, texIsSelf, texSourceX, texSourceY, pipelineFeedbackLoop, first, end);
-                    if (clampAfter == 3u)
-                        EmitWaveColorClamp(first, end, pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
                     first = end;
                     waveUboWritten = true;
                 }
                 waveUboWritten = false;
-                wroteDepth = primaryDepthWrite || drawAnalysis.AfailDepthWrite;
+                wroteDepth = passDepthA || passDepthB;
             }
             else if (!skipPass1)
             {
@@ -12974,14 +13598,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 wroteDepth |= drawAnalysis.AfailDepthWrite;
             }
 
-            // A monotone blend ran unclamped in the float target: clamp the batch rectangle
-            // once, in the pass, by blend order (no barrier). Pixels of the rectangle the
-            // batch did not reach already hold GS bytes, which the clamp leaves alone.
-            uint clampChannels = (skipPass1 ? 0u : primaryWriteMaskVariant) |
-                (twoPassAfail ? afailWriteMaskVariant : 0u);
-            if (clampAfter != 0u && (clampChannels & 7u) != 0u && !(clampAfter == 3u && (orderedAlphaPasses || clampedPerWave)))
-                EmitColorClamps(clampAfter, pipelineFeedbackLoop, drawX0, drawY0, drawX1, drawY1);
-
             // The pass stays open in the feedback-loop layout for the next feedback draw;
             // record what this one read and wrote for its RAW/WAR test.
             // Ordered waves already left the last wave's pixels claimed in the open
@@ -12991,7 +13607,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     drawX0, drawY0, drawX1, drawY1, feedbackDateOnly, ubo.PrimClass,
                     wavesClaimed: orderedAlphaPasses ||
                         (fullFeedbackBarrier && (needsFeedback || texIsSelf) && batchPrimitiveCount > 1));
-            else if (feedbackPassenger && (orderedAlphaPasses || clampedPerWave))
+            else if (feedbackPassenger && orderedAlphaPasses)
             {
                 // Its waves restarted the coverage epoch: make every write visible instead.
                 OrderedColorFeedbackBarrier();
@@ -13004,6 +13620,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 AddFeedbackRect(feedbackPassSelfWriteRects, ref feedbackPassSelfWriteCount, drawX0, drawY0, drawX1, drawY1);
             }
 
+            batchInterlock = false;
             batchCount = 0;
             batchIndexCount = 0;
             batchHasHighSourceAlpha = false;
@@ -13112,7 +13729,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // each halfword is written. Bits 0-3 = R, G, B, A. 0 = not a 16-bit draw (or not
         // known exactly): the alias imports every channel, as before. Only these channels
         // of the 32-bit view go stale; re-reading the others from GS memory threw away
-        // their internal-resolution pixels (God of War II: an alpha-only depth-to-alpha
+        // their internal-resolution pixels (an alpha-only depth-to-alpha
         // shuffle re-imported the whole frame at native resolution).
         private byte aliasImportChannels16;
         private byte batchCt16Channels;
@@ -13292,6 +13909,49 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // own. A barrier is recorded only where a primitive lands on a pixel written
             // since -- by an earlier draw or an earlier primitive of this one.
             bool continueOpenWave = !texIsSelf;
+            // Destination-only feedback over the whole batch, with primitives sharing a tile:
+            // waves packed out of order (PackOrderedWaves) -- a primitive moves ahead of
+            // earlier ones it overlaps none of, so the batch takes as many waves as its
+            // deepest chain of overlaps rather than one per overlap met in draw order. Each
+            // pair of overlapping primitives keeps its order. Every wave starts behind a
+            // barrier, the first one too: the open epoch's coverage is native samples, and an
+            // upscaled target also draws the pixels between them, so a batch continuing the
+            // epoch could read upscaled pixels an earlier draw wrote (small distant geometry
+            // drawn over itself lost the first layer). The last wave's pixels are claimed
+            // again for the next draw's test.
+            if (!texIsSelf && firstPrimitive == 0 && endPrimitive == batchPrimitiveCount && batchPrimitiveOverlap)
+            {
+                uint epochBefore = feedbackWaveEpoch;
+                int waves = PackOrderedWaves(ubo.PrimClass, boundColor.Width, boundColor.Height);
+                if (waves > 0)
+                {
+                    for (int w = 0; w < waves; w++)
+                    {
+                        OrderedColorFeedbackBarrier();
+                        EnsureRenderingOpen(colorFeedbackLoop: true);
+                        int elementFirst = packWaveElements[w];
+                        EmitDrawPass(ref ubo, uboOffset, uboPtr, alphaPassMode, writeMaskVariant, depthWrite,
+                            topology, blendBits, in blendState, fastSimpleShader, true,
+                            elementFirst, packWaveElements[w + 1] - elementFirst);
+                        waveUboWritten = true;
+                    }
+                    waveUboWritten = false;
+                    // Each barrier cleared the coverage: the last wave claims its pixels.
+                    for (int i = waves >= 2 ? packWaveEnds[waves - 2] : 0; i < batchPrimitiveCount; i++)
+                        ClaimWaveCoverage(ref batchPrimitiveSpans[i], ubo.PrimClass,
+                            boundColor.Width, boundColor.Height, mode: 2);
+                    if (writeMaskVariant != 0u)
+                        for (int i = 0; i < batchPrimitiveCount; i++)
+                        {
+                            ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[i];
+                            boundColor.MarkShadowStaleRect(span.X0, span.Y0, span.X1, span.Y1);
+                        }
+                    return;
+                }
+                // Not packed after it started: the open epoch's coverage is gone.
+                if (feedbackWaveEpoch != epochBefore)
+                    continueOpenWave = false;
+            }
             while (waveStart < endPrimitive)
             {
                 if (!continueOpenWave)
@@ -13907,9 +14567,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly int[] packOrder = new int[MaxBatchPrimitives];
         private readonly int[] packWaveEnds = new int[MaxBatchPrimitives];
         // Wave w draws index elements [packWaveElements[w], packWaveElements[w + 1]) of the
-        // rewritten index block; its bounds (for a per-wave clamp) in packWaveBounds.
+        // rewritten index block.
         private readonly int[] packWaveElements = new int[MaxBatchPrimitives + 1];
-        private readonly int[] packWaveBounds = new int[MaxBatchPrimitives * 4];
         private uint[] packIndexCopy = new uint[4096];
         // Deferred primitives a pass tests before it stops looking further ahead.
         private const int PackLookahead = 64;
@@ -14029,7 +14688,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 packWaveElements[0] = 0;
                 for (int w = 0; w < waves; w++)
                 {
-                    int bx0 = int.MaxValue, by0 = int.MaxValue, bx1 = int.MinValue, by1 = int.MinValue;
                     for (; i < packWaveEnds[w]; i++)
                     {
                         ref BatchPrimitiveSpan sp = ref batchPrimitiveSpans[packOrder[i]];
@@ -14047,12 +14705,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                             }
                         }
                         at += sp.Count;
-                        bx0 = Math.Min(bx0, sp.X0); by0 = Math.Min(by0, sp.Y0);
-                        bx1 = Math.Max(bx1, sp.X1); by1 = Math.Max(by1, sp.Y1);
                     }
                     packWaveElements[w + 1] = at;
-                    packWaveBounds[w * 4] = bx0; packWaveBounds[w * 4 + 1] = by0;
-                    packWaveBounds[w * 4 + 2] = bx1; packWaveBounds[w * 4 + 3] = by1;
                 }
             }
             if (moved)
@@ -14218,33 +14872,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private VkCompareOp drawDepthOp;
         private float dynBlendConstant;
 
-        // The clamp pipelines share drawPipelineLayout: binding one leaves the draw's
-        // descriptor sets (and set 0's uniform offset) bound for the next wave's draw.
-        private bool clampKeptDrawSets;
         // The texture (1) and feedback (2) sets the draw layout holds, in this recording.
         private VkDescriptorSet boundDrawSet1, boundDrawSet2;
         private ulong boundDrawSetsRecording = ulong.MaxValue;
-        private ulong clampKeptDrawSetsRecording;
 
-        private void BindAuxiliaryGraphicsPipeline(VkCommandBuffer cmd, VkPipeline pipeline, bool keepsDrawSets = false)
+        private void BindAuxiliaryGraphicsPipeline(VkCommandBuffer cmd, VkPipeline pipeline)
         {
-            if (!keepsDrawSets)
-                clampKeptDrawSets = false;
-            else if (hasBoundDrawPipeline && drawUboBound)
-            {
-                // A clamp right after a draw. (A second clamp after the first keeps what
-                // the first kept.)
-                clampKeptDrawSets = true;
-                clampKeptDrawSetsRecording = device.RecordingSerial;
-            }
             vramFragmentReadsSinceBarrier = true;
-            // A clamp pipeline shares the draw pipelines' dynamic state; EmitColorClamps
-            // keeps the tracking of it. Anything else invalidates it.
-            if (!keepsDrawSets)
-            {
-                dynStateValid = false;
-                dynDepthValid = false;
-            }
+            // Another pipeline leaves the draw pipelines' dynamic state undefined.
+            dynStateValid = false;
+            dynDepthValid = false;
             // Imports/presentation share the graphics bind point with GS draws.
             hasBoundDrawPipeline = false;
             device.Api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, pipeline);
@@ -14267,7 +14904,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             // Depth compare/write are dynamic state (see PrebuildPipelines).
             bool depthClamp = ubo.FragmentDepthClamp != 0u;
-            ulong key = DrawPipelineKey(topology, writeMaskVariant, blendBits, depthClamp, nativeFeedbackLoop, fastSimpleShader);
+            // The shader applies the write mask (ShaderWriteMasks): the all-channels pipeline.
+            if ((ubo.ShaderWriteMasks & 256u) != 0u)
+                writeMaskVariant = 15u;
+            ulong key = batchInterlock
+                ? DrawPipelineKey(topology, 15u, 0UL, false, false, false) | DrawKeyInterlock | (batchDepthOnly ? DrawKeyDepthOnly : 0UL)
+                : DrawPipelineKey(topology, writeMaskVariant, blendBits, depthClamp, nativeFeedbackLoop, fastSimpleShader);
             VkPipeline pipeline;
             if (hasLastResolvedDrawPipeline && key == lastResolvedDrawPipelineKey)
             {
@@ -14310,18 +14952,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 hasLastResolvedDrawPipeline = true;
             }
 
-            // Whatever cleared this bound something else at the graphics bind point --
-            // unless that was only a clamp pipeline of the same layout (sets kept).
+            // Whatever cleared this bound something else at the graphics bind point.
             if (!hasBoundDrawPipeline)
             {
-                // Only clamp pipelines since the last draw: its sets and its dynamic depth
-                // write and compare op are still bound (EmitColorClamps tracks them).
-                bool keptByClamp = clampKeptDrawSets && clampKeptDrawSetsRecording == device.RecordingSerial;
-                if (!keptByClamp)
-                    drawUboBound = false;
-                clampKeptDrawSets = false;
-                if (!keptByClamp)
-                    dynDepthValid = false;
+                drawUboBound = false;
+                dynDepthValid = false;
             }
             if (!hasBoundDrawPipeline || key != boundDrawPipelineKey)
             {
@@ -14346,7 +14981,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (!drawUboBound || boundDrawUboOffset != dynamicOffset)
             {
                 VkDescriptorSet set = drawDescriptorSet;
-                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, drawPipelineLayout, 0, 1, &set, 1, &dynamicOffset);
+                // An interlocked batch's storage set 2 survives only a set 0 bound through its layout.
+                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics,
+                    batchInterlock ? interlockPipelineLayout : drawPipelineLayout, 0, 1, &set, 1, &dynamicOffset);
                 drawUboBound = true;
                 boundDrawUboOffset = dynamicOffset;
             }
@@ -14362,7 +14999,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             // Once per batch: it only says something was drawn.
             if (!waveUboWritten)
-                System.Threading.Interlocked.Increment(ref renderedOutputGeneration);
+                BumpRenderedOutputGeneration();
         }
 
         private static uint TopologyClass(VkPrimitiveTopology topology) => topology switch
@@ -14381,21 +15018,37 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The GS blend Cv = (A - B) * C / 128 + D, A/B/D in {Cs, Cd, 0}, C in {As, Ad, FIX}.
         //
         // An equation that reads the destination is blended by the fixed-function
-        // blender wherever the blender can express it, so a draw never samples its own
-        // target and overlapping primitives need no GPU barriers between them:
-        //   - C = As / FIX (and Ad on a CT24 frame, which reads as 0x80), with dual-source
-        //     blending: the shader splits the equation into its Cs and Cd coefficients per
-        //     pixel and the blender computes Cs*o + Cd*src1 (blend bits 1, flags 0x100).
-        //     Any A/B/D, PABE and As above 0x80 included.
-        //   - C = Ad, or no dual source: fixed factors from {0, 1, k, 1-k} with
-        //     add/subtract/reverse-subtract, k being DstAlpha, the FIX constant, or SrcAlpha
-        //     when the stored alpha is As itself (blend bits 2 | factors, flags 0x300).
-        // The blender works in float, so the result is the exact equation rounded once
-        // rather than the GS's integer >> 7 truncation. Only range-bounded equations
-        // may use it: RGBA16F does not clamp at attachment writes. What it cannot express keeps the exact shader blend that
-        // reads the destination (flags 1): DATE or a partial FBMSK (which read it anyway),
-        // COLCLAMP=0 wrap, 16-bit frames (quantize after blending, dither), and
-        // equations needing a 1 + k factor or two negated terms without dual source.
+        // blender only where the blender gives the GS's result bit for bit, so such a draw
+        // never samples its own target and overlapping primitives need no GPU barriers.
+        // The blender rounds the exact sum once; the GS truncates it (>> 7). They agree
+        // only where every coefficient is 0 or +-1 over the draw's whole k range (the sum
+        // is a whole byte): Cs + Cd, Cd - Cs, FIX = 0x80, Ad on a CT24 frame and the like.
+        // A rounded blend is up to a level high per pass, and effects that blend over
+        // their own output every pass (glows, blurs, layered skies) drift tens of levels.
+        //
+        // The targets are UNORM: the attachment clamps every blend result to 0..255, which
+        // is COLCLAMP = 1 per pixel, per primitive. It also clamps the source colour and
+        // every blend factor to [0, 1] BEFORE blending, so each draw's coefficients must be
+        // expressible inside that range. Each side's coefficient is linear in the C factor
+        // k: Cs gets sk*k + s1 and Cd gets dk*k + d1 (s1/d1: D is Cs/Cd).
+        //   - Dual-source blending (blend bits 1, flags 0x100), C = As / FIX (and Ad on a
+        //     CT24 frame, 0x80): the shader outputs o = Cs*|Cs coefficient| and
+        //     src1 = |Cd coefficient| per pixel, and the blend op carries the signs:
+        //     Add (both >= 0), ReverseSubtract (Cd's >= 0, Cs's <= 0) or Subtract (Cs's >= 0,
+        //     Cd's <= 0). Each sign must hold over the draw's whole k range and |Cd's| <= 1.
+        //     o above 1 clamps harmlessly where Cs's term moves the result toward the
+        //     clamp it already reaches (Add: the sum is >= 1 anyway; ReverseSubtract: <= 0);
+        //     Subtract needs o <= 1, so Cs's coefficient <= 1 there.
+        //   - C = Ad on a frame with alpha reads the destination (DstAlpha is Ad / 255).
+        //   - No dual source: fixed factors from {0, 1, k, 1-k} with add/subtract/reverse-
+        //     subtract and k the FIX constant (<= 0x80) or 1 (Ad on CT24), on the plain
+        //     source (blend bits 2 | factors, flags 0x300). SrcAlpha would be the stored
+        //     alpha / 255, not As / 128.
+        // Everything else keeps the exact shader blend that reads the destination
+        // (flags 1): a fractional coefficient (As, Ad, any FIX but 0 and 0x80), DATE or a partial FBMSK
+        // (which read it anyway), COLCLAMP = 0 wrap where the result can leave 0..255,
+        // 16-bit frames (quantize after blending, dither), a coefficient whose sign depends
+        // on As within the draw, and |Cd's coefficient| above 1 beside a Cs term.
         private (ulong, VkPipelineColorBlendAttachmentState, float, uint) ResolveBlend(in VkDrawConfig cfg, bool destinationReadAnyway,
             uint asMax)
         {
@@ -14416,94 +15069,78 @@ namespace PX86.PS2Emulator.GS.Vulkan
             uint d = (uint)((cfg.Alpha >> 6) & 3UL);
             uint fix = (uint)((cfg.Alpha >> 32) & 255UL);
             bool product = a != b && !(c == 2u && fix == 0u);
-            bool readsDestination = d == 1u || (product &&
-                (a == 1u || b == 1u || (c == 1u && cfg.FrameColorFormat != GSPsm.PSMCT24)));
+            bool frameAlpha = cfg.FrameColorFormat != GSPsm.PSMCT24;
+            bool readsDestination = d == 1u || (product && (a == 1u || b == 1u || (c == 1u && frameAlpha)));
             if (!readsDestination)
                 return (0UL, state, 0.0f, 0u);
             bool frame16 = cfg.FrameColorFormat == GSPsm.PSMCT16 || cfg.FrameColorFormat == GSPsm.PSMCT16S;
             if (destinationReadAnyway || frame16)
                 return (0UL, state, 0.0f, 1u);
+            // C = Ad on a frame with alpha: DstAlpha is Ad / 255, not Ad / 128, and Cs*Ad/128
+            // is no whole byte -- the shader blends it.
+            if (product && c == 1u && frameAlpha)
+                return (0UL, state, 0.0f, 1u);
 
-            // Clamp must happen after EACH blend, not when a later pass samples the
-            // float attachment. Check both endpoints of the possible alpha range;
-            // negative coefficients or a sum above one can leave the GS byte range.
-            // A blend that passes stays inside 0..255, where COLCLAMP's clamp and its
-            // wrap (COLCLAMP = 0) give the same byte -- so COLCLAMP no longer matters.
+            // k's range in 1/128 units: As is bounded by the draw (vertex and texel alpha).
+            int kLo = c == 0u ? 0 : c == 1u ? 128 : (int)fix;
+            int kHi = c == 0u ? (int)asMax : kLo;
             int sk = product ? (a == 0u ? 1 : 0) - (b == 0u ? 1 : 0) : 0;
             int dk = product ? (a == 1u ? 1 : 0) - (b == 1u ? 1 : 0) : 0;
-            int s1 = d == 0u ? 1 : 0, d1 = d == 1u ? 1 : 0;
-            bool variableFactor = c == 0u || (c == 1u && cfg.FrameColorFormat != GSPsm.PSMCT24);
-            // As is bounded by the draw (vertex and texel alpha); Ad by nothing.
-            int factorHi = variableFactor ? (c == 0u ? (int)asMax : 255) : c == 1u ? 128 : (int)fix;
-            int factorLo = variableFactor ? 0 : factorHi;
-            int slo = sk * factorLo + s1 * 128, dlo = dk * factorLo + d1 * 128;
-            int shi = sk * factorHi + s1 * 128, dhi = dk * factorHi + d1 * 128;
-            uint clampFlags = 0u;
-            if (slo < 0 || dlo < 0 || slo + dlo > 128 ||
-                shi < 0 || dhi < 0 || shi + dhi > 128)
-            {
-                // Cd + k*Cs with D = Cd and neither A nor B = Cd: every primitive moves the
-                // pixel one way (up for A = Cs, down for B = Cs, k >= 0), and clamping
-                // same-sign sums after each blend equals clamping once after the batch
-                // (min(min(x + a, 1) + b, 1) = min(x + a + b, 1) for a, b >= 0). So the
-                // fixed-function blender runs it and one in-pass Min/Max draw clamps the
-                // batch rectangle (flags 0x400 / 0x800) -- no destination read, no
-                // barrier. Additive glow/particles (Cs*As + Cd, Cs*Ad + Cd) and
-                // subtractive shading (Cd - Cs*As) were all feedback draws before.
-                // COLCLAMP = 0 wraps instead of saturating: that stays in the shader.
-                // Any other equation (Cd's coefficient not 1, e.g. (Cs - Cd) * As + Cd with
-                // As above 0x80) can leave the range either way and the next blend of the
-                // same pixel must see the clamped value: both clamps (0xC00), after every
-                // wave of primitives that do not overlap -- Flush keeps the shader blend
-                // for a batch it cannot order that way.
-                if (!cfg.ColorClamp)
-                    return (0UL, state, 0.0f, 1u);
-                clampFlags = dk == 0 && d1 == 1 && sk != 0 ? (sk > 0 ? 0x400u : 0x800u) : 0xC00u;
-            }
+            int s1 = d == 0u ? 128 : 0, d1 = d == 1u ? 128 : 0;
+            // Both coefficients at both ends of k's range (linear in k, so the extremes).
+            int sLo = sk * kLo + s1, sHi = sk * kHi + s1;
+            int dLo = dk * kLo + d1, dHi = dk * kHi + d1;
+            // A result that can leave 0..255 wraps under COLCLAMP = 0: the shader does that.
+            if (!cfg.ColorClamp && (sLo < 0 || dLo < 0 || sLo + dLo > 128 || sHi < 0 || dHi < 0 || sHi + dHi > 128))
+                return (0UL, state, 0.0f, 1u);
+            int sMin = Math.Min(sLo, sHi), sMax = Math.Max(sLo, sHi);
+            int dMin = Math.Min(dLo, dHi), dMax = Math.Max(dLo, dHi);
+            // The blender rounds the exact sum once; the GS truncates it (>> 7). They agree
+            // only where the sum is always a whole byte: each coefficient 0 or +-1 over the
+            // draw's whole k range. Anything else blends in the shader, exactly -- a rounded
+            // blend is up to a level high per pass, and feedback effects that blend over their
+            // own output every pass (glows, blurs, sky layers) drift whole tens of levels.
+            // A coefficient that follows k over a range takes the values between its ends too
+            // (As anywhere from 0 to its bound): only a constant k can keep them whole.
+            static bool Unit(int v) => v == 0 || v == 128 || v == -128;
+            bool followsK = kLo != kHi && (sk != 0 || dk != 0);
+            if (followsK || !Unit(sLo) || !Unit(sHi) || !Unit(dLo) || !Unit(dHi))
+                return (0UL, state, 0.0f, 1u);
 
-            bool coefficientIsDstAlpha = c == 1u && cfg.FrameColorFormat != GSPsm.PSMCT24;
-            if (device.HasDualSrcBlend && !coefficientIsDstAlpha)
+            if (device.HasDualSrcBlend)
             {
+                if (Math.Max(-dMin, dMax) > 128)
+                    return (0UL, state, 0.0f, 1u);
+                VkBlendOp dualOp;
+                if (dMin >= 0 && sMin >= 0)
+                    dualOp = VkBlendOp.Add;
+                // PABE leaves a pixel as the plain Cs (coefficient +1), which Cd - o cannot give.
+                else if (dMin >= 0 && sMax <= 0 && !cfg.PabeEnabled)
+                    dualOp = VkBlendOp.ReverseSubtract;
+                else if (dMax <= 0 && sMin >= 0 && sMax <= 128)
+                    dualOp = VkBlendOp.Subtract;
+                else
+                    return (0UL, state, 0.0f, 1u);
                 state.blendEnable = true;
                 state.srcColorBlendFactor = VkBlendFactor.One;
                 state.dstColorBlendFactor = VkBlendFactor.Src1Color;
-                state.colorBlendOp = VkBlendOp.Add;
-                return (1UL, state, 0.0f, 0x100u | clampFlags);
+                state.colorBlendOp = dualOp;
+                return (1UL | ((ulong)(uint)dualOp << 14), state, 0.0f, 0x100u);
             }
 
-            // Fixed factors. k: the coefficient's own blend factor.
-            VkBlendFactor kFactor, oneMinusK;
-            float constant = 0.0f;
-            if (coefficientIsDstAlpha)
-            {
-                kFactor = VkBlendFactor.DstAlpha;
-                oneMinusK = VkBlendFactor.OneMinusDstAlpha;
-            }
-            else if (c == 0u)
-            {
-                // SrcAlpha is the stored alpha: only when that is As itself, and PABE's
-                // per-pixel bypass has no fixed-factor form.
-                if (cfg.PabeEnabled || (cfg.FbaEnabled && cfg.FrameColorFormat != GSPsm.PSMCT24))
-                    return (0UL, state, 0.0f, 1u);
-                kFactor = VkBlendFactor.SrcAlpha;
-                oneMinusK = VkBlendFactor.OneMinusSrcAlpha;
-            }
-            else
-            {
-                // FIX (C = 2, and the reserved 3 the GS reads the same way), or Ad on a
-                // CT24 frame (0x80).
-                constant = c == 1u ? 1.0f : fix / 128.0f;
-                kFactor = VkBlendFactor.ConstantColor;
-                oneMinusK = VkBlendFactor.OneMinusConstantColor;
-            }
-            if (cfg.PabeEnabled)
+            // Fixed factors. k: the FIX constant or Ad on a CT24 frame (0x80); a factor
+            // above 1 (FIX > 0x80) would clamp, and As has no blend factor.
+            if (cfg.PabeEnabled || (product && (c == 0u || (c != 1u && fix > 128u))))
                 return (0UL, state, 0.0f, 1u);
+            float constant = c == 1u ? 1.0f : fix / 128.0f;
+            VkBlendFactor kFactor = VkBlendFactor.ConstantColor, oneMinusK = VkBlendFactor.OneMinusConstantColor;
 
             // Each side's coefficient is kCoef * k + one: Cs side from A/B/D == 0, Cd side
             // from A/B/D == 1.
             // The factor for +coefficient, or for -coefficient (negated); -1 when the
             // blender has none (1 + k).
-            VkBlendFactor sPos = (sk, s1) switch
+            int so = s1 != 0 ? 1 : 0, dOne = d1 != 0 ? 1 : 0;
+            VkBlendFactor sPos = (sk, so) switch
             {
                 (0, 0) => VkBlendFactor.Zero,
                 (0, 1) => VkBlendFactor.One,
@@ -14511,7 +15148,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 (-1, 1) => oneMinusK,
                 _ => (VkBlendFactor)(-1),
             };
-            VkBlendFactor dPos = (dk, d1) switch
+            VkBlendFactor dPos = (dk, dOne) switch
             {
                 (0, 0) => VkBlendFactor.Zero,
                 (0, 1) => VkBlendFactor.One,
@@ -14519,8 +15156,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 (-1, 1) => oneMinusK,
                 _ => (VkBlendFactor)(-1),
             };
-            VkBlendFactor sNeg = sk == -1 && s1 == 0 ? kFactor : (VkBlendFactor)(-1);
-            VkBlendFactor dNeg = dk == -1 && d1 == 0 ? kFactor : (VkBlendFactor)(-1);
+            VkBlendFactor sNeg = sk == -1 && so == 0 ? kFactor : (VkBlendFactor)(-1);
+            VkBlendFactor dNeg = dk == -1 && dOne == 0 ? kFactor : (VkBlendFactor)(-1);
             VkBlendOp op;
             VkBlendFactor sf, df;
             if ((int)sPos >= 0 && (int)dPos >= 0) { op = VkBlendOp.Add; sf = sPos; df = dPos; }
@@ -14534,242 +15171,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             state.dstColorBlendFactor = df;
             state.colorBlendOp = op;
             ulong bits = 2UL | ((ulong)(uint)sf << 2) | ((ulong)(uint)df << 8) | ((ulong)(uint)op << 14);
-            return (bits, state, constant, 0x300u | clampFlags);
-        }
-
-        // A wave's pixels each blended once: clamp them before the next wave blends over
-        // them, then restore the draw's dynamic state -- only what the clamp set and the draw
-        // does not already match (the clamp pipelines leave the depth compare op and blend
-        // constants dynamic, untouched).
-        private void EmitWaveColorClamp(int first, int end, bool feedbackLoop, int drawX0, int drawY0, int drawX1, int drawY1,
-            int scX, int scY, int scW, int scH)
-        {
-            int wx0 = int.MaxValue, wy0 = int.MaxValue, wx1 = int.MinValue, wy1 = int.MinValue;
-            for (int i = first; i < end; i++)
-            {
-                ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[i];
-                wx0 = Math.Min(wx0, span.X0); wy0 = Math.Min(wy0, span.Y0);
-                wx1 = Math.Max(wx1, span.X1); wy1 = Math.Max(wy1, span.Y1);
-            }
-            EmitWaveColorClampRect(wx0, wy0, wx1, wy1, feedbackLoop, drawX0, drawY0, drawX1, drawY1, scX, scY, scW, scH);
-        }
-
-        // The clamps after each wave of a two-way clamp batch: both (3), or only RGB =
-        // min(RGB, 1) (1) when the equation cannot go below 0 (BlendNeverNegative).
-        private uint waveClampBits = 3u;
-
-        // (A - B) * C + D with every coefficient of Cs and Cd non-negative: A and B are
-        // never a colour term subtracted (B = Cs with A != Cs, or B = Cd with A != Cd),
-        // and C (As, Ad, FIX) is never negative -- the result is >= 0, so only its upper
-        // end can leave the byte range. Area 51's Cd * As (0x89) shading: one clamp draw
-        // per wave instead of two.
-        private static bool BlendNeverNegative(in VkDrawConfig cfg)
-        {
-            uint a = (uint)(cfg.Alpha & 3UL);
-            uint b = (uint)((cfg.Alpha >> 2) & 3UL);
-            uint c = (uint)((cfg.Alpha >> 4) & 3UL);
-            uint fix = (uint)((cfg.Alpha >> 32) & 255UL);
-            bool product = a != b && !(c == 2u && fix == 0u);
-            if (!product)
-                return true;
-            int sk = (a == 0u ? 1 : 0) - (b == 0u ? 1 : 0);
-            int dk = (a == 1u ? 1 : 0) - (b == 1u ? 1 : 0);
-            return sk >= 0 && dk >= 0;
-        }
-
-        private void EmitWaveColorClampRect(int wx0, int wy0, int wx1, int wy1, bool feedbackLoop,
-            int drawX0, int drawY0, int drawX1, int drawY1, int scX, int scY, int scW, int scH)
-        {
-            if (!EmitColorClamps(waveClampBits, feedbackLoop, Math.Max(wx0, drawX0), Math.Max(wy0, drawY0),
-                    Math.Min(wx1, drawX1), Math.Min(wy1, drawY1)))
-                return;
-            var api = device.Api;
-            VkCommandBuffer cmd = device.CurrentCommandBuffer;
-            // The draw's own dynamic state back, what differs from what the clamp left.
-            bool current = dynStateValid && dynStateRecording == device.RecordingSerial;
-            if (!current || dynTopology != batchTopology)
-            {
-                api.vkCmdSetPrimitiveTopology(cmd, batchTopology);
-                if (current) dynTopology = batchTopology;
-            }
-            // The clamp pipelines carry no line width: a line draw sets it after every clamp.
-            if (batchTopology == VkPrimitiveTopology.LineList)
-                api.vkCmdSetLineWidth(cmd, DrawLineWidth());
-            if (!current || dynViewX != boundOffsetX || dynViewY != boundOffsetY ||
-                dynViewW != boundColor.Width || dynViewH != boundColor.Height)
-            {
-                PhysViewport(cmd, boundOffsetX, boundOffsetY, boundColor.Width, boundColor.Height);
-                if (current) { dynViewX = boundOffsetX; dynViewY = boundOffsetY; dynViewW = boundColor.Width; dynViewH = boundColor.Height; }
-            }
-            if (!current || dynScX != scX || dynScY != scY || dynScW != scW || dynScH != scH)
-            {
-                PhysScissor(cmd, scX, scY, scW, scH);
-                if (current) { dynScX = scX; dynScY = scY; dynScW = scW; dynScH = scH; }
-            }
-        }
-
-        // [rgb max/min] x [dynamic rendering / feedback-loop variant].
-        private readonly VkPipeline[] colorClampPipelines = new VkPipeline[4];
-
-        // RGB = min(RGB, 1) (clamp bit 1) then max(RGB, 0) (bit 2) over a target rectangle,
-        // in the open pass. Leaves topology, viewport and scissor changed.
-        // Returns whether it drew (and so bound a clamp pipeline).
-        //
-        // The clamp and draw pipelines share their dynamic viewport, scissor, topology, depth
-        // write and compare op and blend constants, so a clamp sets only what differs from
-        // the tracked draw state and leaves the tracking describing what it left: the next
-        // wave or batch then re-sets only what differs again. The depth write needs no
-        // setting at all: with the depth test off (static in the clamp pipelines, as it is
-        // static on in the draw ones) nothing writes depth. (Each wave used to pay ~12 calls:
-        // topology, viewport, scissor, both depth enables, then the draw's topology,
-        // viewport, scissor, depth write and compare op again.)
-        private bool EmitColorClamps(uint clamp, bool feedbackLoop, int x0, int y0, int x1, int y1)
-        {
-            if (x1 <= x0 || y1 <= y0)
-                return false;
-            var api = device.Api;
-            VkCommandBuffer cmd = device.CurrentCommandBuffer;
-            bool dynCurrent = dynStateValid && dynStateRecording == device.RecordingSerial;
-            bool depthCurrent = dynDepthValid && dynDepthRecording == device.RecordingSerial;
-            int vw = boundColor.Width, vh = boundColor.Height, sw = x1 - x0, sh = y1 - y0;
-            bool stateSet = false, drew = false;
-            for (uint bit = 1u; bit <= 2u; bit++)
-            {
-                if ((clamp & bit) == 0u)
-                    continue;
-                BindAuxiliaryGraphicsPipeline(cmd, EnsureColorClampPipeline(bit == 1u, feedbackLoop), keepsDrawSets: true);
-                // Both clamp pipelines take these as dynamic state, so what the first set
-                // holds across the second bind.
-                if (!stateSet)
-                {
-                    if (!dynCurrent || dynTopology != VkPrimitiveTopology.TriangleList)
-                        api.vkCmdSetPrimitiveTopology(cmd, VkPrimitiveTopology.TriangleList);
-                    if (!dynCurrent || dynViewX != 0 || dynViewY != 0 || dynViewW != vw || dynViewH != vh)
-                        PhysViewport(cmd, 0, 0, vw, vh);
-                    if (!dynCurrent || dynScX != x0 || dynScY != y0 || dynScW != sw || dynScH != sh)
-                        PhysScissor(cmd, x0, y0, sw, sh);
-                    // The depth test is static off in the clamp pipelines (static on in the
-                    // draw ones): nothing to set for it.
-                    if (!depthCurrent)
-                        api.vkCmdSetDepthWriteEnable(cmd, false);
-                    stateSet = true;
-                }
-                api.vkCmdDraw(cmd, 3, 1, 0, 0);
-                drew = true;
-            }
-            if (drew && dynCurrent)
-            {
-                // Viewport, scissor, topology and blend constants as the clamp left them.
-                dynStateValid = true;
-                dynTopology = VkPrimitiveTopology.TriangleList;
-                dynViewX = 0; dynViewY = 0; dynViewW = vw; dynViewH = vh;
-                dynScX = x0; dynScY = y0; dynScW = sw; dynScH = sh;
-            }
-            if (drew && depthCurrent)
-                dynDepthValid = true;   // write and compare op untouched
-            return drew;
-        }
-
-        // The batch clamp: a fullscreen triangle cut to the batch rectangle by the scissor,
-        // blending 1 with MIN (or 0 with MAX) into RGB. Same rendering formats and dynamic
-        // state as the draw pipelines, so it runs inside whatever pass the batch drew in.
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private VkPipeline EnsureColorClampPipeline(bool high, bool feedbackLoop)
-        {
-            // Built once per variant: the lookup inlines into each clamp, the build does not.
-            VkPipeline built = colorClampPipelines[(high ? 0 : 1) | (feedbackLoop ? 2 : 0)];
-            return built != VkPipeline.Null ? built : CreateColorClampPipeline(high, feedbackLoop);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private VkPipeline CreateColorClampPipeline(bool high, bool feedbackLoop)
-        {
-            int slot = (high ? 0 : 1) | (feedbackLoop ? 2 : 0);
-
-            var api = device.Api;
-            VkShaderModule vert = CreateShaderModule(ShadercNative.Compile(VkShaders.PresentVert, "present.vert", VkShaderKind.Vertex));
-            VkShaderModule frag = CreateShaderModule(ShadercNative.Compile(
-                high ? VkShaders.ColorClampHighFrag : VkShaders.ColorClampLowFrag,
-                high ? "color_clamp_high.frag" : "color_clamp_low.frag", VkShaderKind.Fragment));
-            fixed (byte* entryPoint = "main\0"u8)
-            {
-                var stages = stackalloc VkPipelineShaderStageCreateInfo[2];
-                stages[0] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Vertex, module = vert, pName = entryPoint };
-                stages[1] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = frag, pName = entryPoint };
-                var vertexInput = new VkPipelineVertexInputStateCreateInfo();
-                var inputAssembly = new VkPipelineInputAssemblyStateCreateInfo { topology = VkPrimitiveTopology.TriangleList };
-                var viewportState = new VkPipelineViewportStateCreateInfo { viewportCount = 1, scissorCount = 1 };
-                var rasterization = new VkPipelineRasterizationStateCreateInfo
-                {
-                    polygonMode = VkPolygonMode.Fill,
-                    cullMode = VkCullModeFlags.None,
-                    frontFace = VkFrontFace.CounterClockwise,
-                    lineWidth = 1.0f,
-                };
-                var multisample = new VkPipelineMultisampleStateCreateInfo { rasterizationSamples = VkSampleCountFlags.Count1 };
-                var depthStencil = new VkPipelineDepthStencilStateCreateInfo { depthCompareOp = VkCompareOp.Always };
-                var blendAttachment = new VkPipelineColorBlendAttachmentState
-                {
-                    blendEnable = true,
-                    srcColorBlendFactor = VkBlendFactor.One,
-                    dstColorBlendFactor = VkBlendFactor.One,
-                    colorBlendOp = high ? VkBlendOp.Min : VkBlendOp.Max,
-                    srcAlphaBlendFactor = VkBlendFactor.Zero,
-                    dstAlphaBlendFactor = VkBlendFactor.One,
-                    alphaBlendOp = VkBlendOp.Add,
-                    colorWriteMask = VkColorComponentFlags.R | VkColorComponentFlags.G | VkColorComponentFlags.B,
-                };
-                var colorBlend = new VkPipelineColorBlendStateCreateInfo { attachmentCount = 1, pAttachments = &blendAttachment };
-                // Depth test static off (depthStencil above): the draw pipelines hold it
-                // static on, so it was set back and forth around every clamp for nothing.
-                var dynamicStates = stackalloc VkDynamicState[6]
-                {
-                    VkDynamicState.Viewport,
-                    VkDynamicState.Scissor,
-                    VkDynamicState.PrimitiveTopology,
-                    VkDynamicState.DepthWriteEnable,
-                    VkDynamicState.DepthCompareOp,
-                    VkDynamicState.BlendConstants,
-                };
-                var dynamicState = new VkPipelineDynamicStateCreateInfo { dynamicStateCount = 6, pDynamicStates = dynamicStates };
-                VkFormat colorFormat = VkSurfaceCache.ColorFormat;
-                var renderingCreate = new VkPipelineRenderingCreateInfo
-                {
-                    colorAttachmentCount = 1,
-                    pColorAttachmentFormats = &colorFormat,
-                    depthAttachmentFormat = VkSurfaceCache.DepthFormat,
-                    stencilAttachmentFormat = VkSurfaceCache.DepthFormat,
-                };
-                var pipelineInfo = new VkGraphicsPipelineCreateInfo
-                {
-                    pNext = &renderingCreate,
-                    flags = feedbackLoop ? (VkPipelineCreateFlags)PipelineColorAttachmentFeedbackLoopBit : 0,
-                    stageCount = 2,
-                    pStages = stages,
-                    pVertexInputState = &vertexInput,
-                    pInputAssemblyState = &inputAssembly,
-                    pViewportState = &viewportState,
-                    pRasterizationState = &rasterization,
-                    pMultisampleState = &multisample,
-                    pDepthStencilState = &depthStencil,
-                    pColorBlendState = &colorBlend,
-                    pDynamicState = &dynamicState,
-                    layout = drawPipelineLayout,
-                };
-                if (feedbackLoop && UseFeedbackRenderPass)
-                {
-                    EnsureFeedbackRenderPass();
-                    pipelineInfo.pNext = null;
-                    pipelineInfo.flags = 0;
-                    pipelineInfo.renderPass = feedbackRenderPass;
-                    pipelineInfo.subpass = 0;
-                }
-                CheckResult(api.vkCreateGraphicsPipeline(pipelineCache, pipelineInfo, out colorClampPipelines[slot]),
-                    "vkCreateGraphicsPipeline(color-clamp)");
-            }
-            api.vkDestroyShaderModule(vert);
-            api.vkDestroyShaderModule(frag);
-            return colorClampPipelines[slot];
+            return (bits, state, constant, 0x300u);
         }
 
         // ---- Draw pipelines: never compiled while a game draws ------------------------
@@ -14794,6 +15196,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private ulong dynDepthRecording;
 
         private const ulong DrawKeyDepthClamp = 1UL << 61, DrawKeyNative = 1UL << 62, DrawKeyFast = 1UL << 63;
+        private const ulong DrawKeyInterlock = 1UL << 60, DrawKeyDepthOnly = 1UL << 59;
+        // The largest opaque batch (native pixels of its bounds) that joins an open interlock pass.
+        private const long InterlockJoinOpaquePixels = 64 * 64;
 
         private static ulong DrawPipelineKey(VkPrimitiveTopology topology, uint writeMask, ulong blendBits,
             bool depthClamp, bool nativeFeedbackLoop, bool fastSimpleShader) =>
@@ -14814,7 +15219,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private VkPipeline CreateDrawPipelineFromRecipe(in DrawPipelineRecipe r) =>
             CreateDrawPipeline((VkPrimitiveTopology)r.Topology, in r.Blend, r.WriteMask,
-                (r.Flags & 1) != 0, (r.Flags & 2) != 0, (r.Flags & 4) != 0, false, VkCompareOp.Always);
+                (r.Flags & 1) != 0, (r.Flags & 2) != 0, (r.Flags & 4) != 0, false, VkCompareOp.Always,
+                (r.Flags & 8) != 0, (r.Flags & 16) != 0);
 
         private void RecordDrawRecipe(in DrawPipelineRecipe recipe)
         {
@@ -14909,30 +15315,37 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Renderer start: everything a draw can need, built before any game draw, on all
         // cores (vkCreateGraphicsPipelines and the pipeline cache are thread safe).
+        private const int PrebuildCompilers = 6;
+
         private void PrebuildPipelines()
         {
-            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             // Lazily created shader modules and passes, created now so the compilers
             // never race to create them.
             EnsureDepthClampModules();
             if (UseFeedbackRenderPass)
                 EnsureFeedbackRenderPass();
-            for (int c = 1; c < 16; c++)
+            // The first of each kind creates what the others share (layout, SPIR-V, compiled
+            // shaders); the other 14 channel masks then build together.
+            EnsureImportPipeline(false, false, 1);
+            EnsureGpuPageCopyPipeline(1);
+            EnsureGpuPageCopyPipeline(1, convert: true);
+            ShaderBuild.Run(14 * 3 + 2, PrebuildCompilers, 10, i =>
             {
-                EnsureImportPipeline(false, false, (byte)c);
-                EnsureGpuPageCopyPipeline((byte)c);
-                EnsureGpuPageCopyPipeline((byte)c, convert: true);
-            }
-            EnsureRawImageImportPipeline();
-            EnsureDepthImportPipeline();
-            for (int slot = 0; slot < 4; slot++)
-                EnsureColorClampPipeline((slot & 1) == 0, (slot & 2) != 0);
+                byte channels = (byte)(2 + i / 3);
+                if (i == 42) EnsureRawImageImportPipeline();
+                else if (i == 43) EnsureDepthImportPipeline();
+                else if (i % 3 == 0) EnsureImportPipeline(false, false, channels);
+                else EnsureGpuPageCopyPipeline(channels, convert: i % 3 == 2);
+            });
 
             var recipes = new List<DrawPipelineRecipe>();
             var keys = new HashSet<ulong>();
-            // Shader-blend fallbacks: blend off, every write mask, topology and depth clamp,
-            // on the feedback path the device uses (a destination-reading batch takes the
-            // attachment feedback loop whenever the device has one; Flush).
+            // Shader-blend fallbacks: blend off, every topology and depth clamp, on the feedback
+            // path the device uses (a destination-reading batch takes the attachment feedback
+            // loop whenever the device has one; Flush). All channels only: such a draw keeps
+            // the bytes outside its write mask in the shader (ShaderWriteMasks), so the other
+            // 15 masks need no pipeline -- each of these is a full compile of the large GS
+            // fragment shader, and building 96 of them dominated startup time and memory.
             var noBlend = new VkPipelineColorBlendAttachmentState
             {
                 blendEnable = false,
@@ -14943,14 +15356,30 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             bool native = device.HasAttachmentFeedbackLoopLayout;
             foreach (VkPrimitiveTopology topology in new[] { VkPrimitiveTopology.PointList, VkPrimitiveTopology.LineList, VkPrimitiveTopology.TriangleList })
-                for (uint mask = 0; mask < 16; mask++)
-                    for (int clamp = 0; clamp < 2; clamp++)
-                        for (int nat = native ? 1 : 0; nat < (native ? 2 : 1); nat++)
+                for (int clamp = 0; clamp < 2; clamp++)
+                    for (int nat = native ? 1 : 0; nat < (native ? 2 : 1); nat++)
+                    {
+                        ulong key = DrawPipelineKey(topology, 15u, 0UL, clamp != 0, nat != 0, false);
+                        if (keys.Add(key))
+                            recipes.Add(MakeDrawRecipe(key, topology, 15u, in noBlend, false, nat != 0, clamp != 0));
+                    }
+            // The interlocked destination-reading pipelines: no colour attachment and no
+            // blend state, so one per topology.
+            if (device.HasFragmentShaderInterlock)
+                foreach (VkPrimitiveTopology topology in new[] { VkPrimitiveTopology.PointList, VkPrimitiveTopology.LineList, VkPrimitiveTopology.TriangleList })
+                {
+                    for (int depthOnly = 0; depthOnly < 2; depthOnly++)
+                    {
+                        ulong key = DrawPipelineKey(topology, 15u, 0UL, false, false, false) | DrawKeyInterlock |
+                            (depthOnly != 0 ? DrawKeyDepthOnly : 0UL);
+                        if (keys.Add(key))
                         {
-                            ulong key = DrawPipelineKey(topology, mask, 0UL, clamp != 0, nat != 0, false);
-                            if (keys.Add(key))
-                                recipes.Add(MakeDrawRecipe(key, topology, mask, in noBlend, false, nat != 0, clamp != 0));
+                            DrawPipelineRecipe r = MakeDrawRecipe(key, topology, 15u, in noBlend, false, false, false);
+                            r.Flags |= 8 | (depthOnly != 0 ? 16 : 0);
+                            recipes.Add(r);
                         }
+                    }
+                }
             int fallbackCount = recipes.Count;
             // Every pipeline an earlier session needed.
             foreach (DrawPipelineRecipe saved in LoadDrawPipelineRecipes())
@@ -14964,9 +15393,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 recipes.Add(MakeDrawRecipe(key, (VkPrimitiveTopology)r.Topology, r.WriteMask, in r.Blend, fast, nat, clamp));
             }
 
+            // At most PrebuildCompilers driver compiles at once: each holds a few hundred MB
+            // while it runs, and past a handful the startup is no shorter (the longest single
+            // compile sets it) -- 23 at once took 2 GB more than 6 for one second less.
             var built = new VkPipeline[recipes.Count];
-            System.Threading.Tasks.Parallel.For(0, recipes.Count,
-                new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) },
+            ShaderBuild.Run(recipes.Count, PrebuildCompilers, 32,
                 i => { DrawPipelineRecipe r = recipes[i]; built[i] = CreateDrawPipelineFromRecipe(in r); });
             for (int i = 0; i < recipes.Count; i++)
             {
@@ -14974,8 +15405,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 if (i >= fallbackCount)
                     RecordDrawRecipe(recipes[i]);
             }
-            PX86.ConsoleOutput.PrintLine(ConsoleColor.DarkCyan,
-                $"[VULKAN] built {recipes.Count} draw pipelines ({fallbackCount} shader-blend, {recipes.Count - fallbackCount} from earlier sessions) in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms");
             StartPipelineCompilers();
         }
 
@@ -15008,34 +15437,23 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 ref VkShaderModule clamped = ref (fast != 0 ? ref tfxFragFastDepthClampModule : ref tfxFragDepthClampModule);
                 if (clamped != VkShaderModule.Null)
                     continue;
-                string source = fast != 0 ? VkShaders.TfxFragFast : VkShaders.TfxFrag;
-                source = source.Replace("#version 450", device.HasDualSrcBlend
-                    ? "#version 450\n#define GS_DUAL_SOURCE\n#define GS_FRAGMENT_DEPTH_CLAMP"
-                    : "#version 450\n#define GS_FRAGMENT_DEPTH_CLAMP", StringComparison.Ordinal);
-                clamped = CreateShaderModule(ShadercNative.Compile(source,
-                    fast != 0 ? "tfx_fast_depth_clamp.frag" : "tfx_depth_clamp.frag", VkShaderKind.Fragment));
+                clamped = CreateTfxModule(fast != 0 ? "tfx_fast_depth_clamp.frag" : "tfx_depth_clamp.frag");
             }
         }
 
         private VkPipeline CreateDrawPipeline(VkPrimitiveTopology topology,
             in VkPipelineColorBlendAttachmentState blendState, uint writeMaskVariant,
             bool fastSimpleShader, bool nativeFeedbackLoop, bool fragmentDepthClamp,
-            bool depthWrite, VkCompareOp depthOp)
+            bool depthWrite, VkCompareOp depthOp, bool interlock = false, bool depthOnly = false)
         {
             var api = device.Api;
-            VkShaderModule fragment = fastSimpleShader ? tfxFragFastModule : tfxFragModule;
+            VkShaderModule fragment = interlock ? (depthOnly ? tfxFragDepthOnlyModule : tfxFragInterlockModule) :
+                fastSimpleShader ? tfxFragFastModule : tfxFragModule;
             if (fragmentDepthClamp)
             {
                 ref VkShaderModule clamped = ref (fastSimpleShader ? ref tfxFragFastDepthClampModule : ref tfxFragDepthClampModule);
                 if (clamped == VkShaderModule.Null)
-                {
-                    string source = fastSimpleShader ? VkShaders.TfxFragFast : VkShaders.TfxFrag;
-                    source = source.Replace("#version 450", device.HasDualSrcBlend
-                        ? "#version 450\n#define GS_DUAL_SOURCE\n#define GS_FRAGMENT_DEPTH_CLAMP"
-                        : "#version 450\n#define GS_FRAGMENT_DEPTH_CLAMP", StringComparison.Ordinal);
-                    clamped = CreateShaderModule(ShadercNative.Compile(source,
-                        fastSimpleShader ? "tfx_fast_depth_clamp.frag" : "tfx_depth_clamp.frag", VkShaderKind.Fragment));
-                }
+                    clamped = CreateTfxModule(fastSimpleShader ? "tfx_fast_depth_clamp.frag" : "tfx_depth_clamp.frag");
                 fragment = clamped;
             }
             fixed (byte* entryPoint = "main\0"u8)
@@ -15090,7 +15508,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 };
                 VkPipelineColorBlendAttachmentState blendAttachment = blendState;
                 blendAttachment.colorWriteMask = (VkColorComponentFlags)writeMaskVariant;
-                var colorBlend = new VkPipelineColorBlendStateCreateInfo { attachmentCount = 1, pAttachments = &blendAttachment };
+                var colorBlend = new VkPipelineColorBlendStateCreateInfo { attachmentCount = interlock ? 0u : 1u, pAttachments = &blendAttachment };
 
                 var dynamicStates = stackalloc VkDynamicState[7]
                 {
@@ -15107,7 +15525,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkFormat colorFormat = VkSurfaceCache.ColorFormat;
                 var renderingCreate = new VkPipelineRenderingCreateInfo
                 {
-                    colorAttachmentCount = 1,
+                    colorAttachmentCount = interlock ? 0u : 1u,
                     pColorAttachmentFormats = &colorFormat,
                     depthAttachmentFormat = VkSurfaceCache.DepthFormat,
                     stencilAttachmentFormat = VkSurfaceCache.DepthFormat,
@@ -15129,7 +15547,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     pDepthStencilState = &depthStencil,
                     pColorBlendState = &colorBlend,
                     pDynamicState = &dynamicState,
-                    layout = drawPipelineLayout,
+                    layout = interlock ? interlockPipelineLayout : drawPipelineLayout,
                 };
                 // Feedback draws run inside the classic feedback render pass. There the
                 // feedback loop is declared by the subpass dependency and attachment layout;
@@ -15510,6 +15928,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
 
         // Ends whichever kind of pass is open, without touching layouts.
+
+
         private void EndOpenPassRaw()
         {
             if (renderingIsClassicPass)
@@ -15521,8 +15941,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 device.Api.vkCmdEndRendering(device.CurrentCommandBuffer);
             }
+            if (renderingIsInterlock)
+            {
+                // The pass's storage writes (and depth) to everything after it: later passes
+                // and copies order themselves against colour-attachment writes only.
+                InterlockPassBarrier(entering: false);
+                renderingIsInterlock = false;
+            }
             renderingOpen = false;
             renderingIsClassicPass = false;
+            FlushDeferredUploads();
         }
 
         // Returns the feedback-pass target to General. Called only from EndRenderingIfOpen.
@@ -15540,8 +15968,220 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // ---- Dynamic-rendering pass lifetime ----------------------------------------
 
+        // A batch the interlocked shader can draw: not sampling its own target, no fragment
+        // depth (early tests), and no Z write by a draw that can discard or fail its alpha
+        // test (the early depth write would precede the outcome).
+        // imageIsDecodedTexture: as for AlphaOutcome, which proves an alpha test that passes
+        // every fragment of the batch (it discards nothing then).
+        // 0: not interlocked. 1: one interlocked draw. 2: split -- a Z-writing batch whose
+        // alpha test can fail: its colour interlocked with the Z test but no Z write (the
+        // batch's own Z kept in the batch-depth image, EmitInterlockSplit), then its Z in
+        // depth-only draws with a late test the alpha test discards from, as the GS writes
+        // each primitive's Z by its own test.
+        private int InterlockMode(in VkDrawConfig cfg, in DrawAnalysis analysis, bool texIsSelf,
+            bool imageIsDecodedTexture)
+        {
+            if (interlockPipelineLayout == VkPipelineLayout.Null || texIsSelf ||
+                !boundColor.Initialized || NeedsFragmentDepthClamp(in cfg, batchMinZ, batchMaxZ))
+                return 0;
+            bool zWrite = cfg.DepthTestEnabled && cfg.DepthWrite && !(cfg.Aa1Enabled && cfg.PrimClass == 1u);
+            if (!zWrite)
+                return 1;
+            bool alphaMayFail = cfg.AlphaTestEnabled && cfg.AlphaTest != 1u &&
+                AlphaOutcome(in cfg, in analysis, imageIsDecodedTexture) != 1;
+            if (analysis.EffectiveDate || cfg.ScanMask >= 2u)
+                return 0;
+            return alphaMayFail ? 2 : 1;
+        }
+
+        // A split interlocked batch (InterlockMode 2): its colour in one interlocked draw that
+        // tests and writes the batch's own Z in the batch-depth image (no Z write of its own),
+        // then the depth-only draws that write the depth buffer for the fragments whose test
+        // keeps it -- in primitive order by the depth unit itself.
+        private void EmitInterlockSplit(ref DrawUbo ubo, ulong uboOffset, byte* uboPtr, VkPrimitiveTopology topology,
+            bool primaryDepthWrite, bool twoPass, bool skipPass1, bool afailDepthWrite)
+        {
+            var none = default(VkPipelineColorBlendAttachmentState);
+            batchDepthOnly = false;
+            EmitDrawPass(ref ubo, uboOffset, uboPtr, 0u, 15u, false, topology, 0UL, in none, false, false);
+            waveUboWritten = true;
+            batchDepthOnly = true;
+            if (twoPass)
+            {
+                if (!skipPass1 && primaryDepthWrite)
+                    EmitDrawPass(ref ubo, uboOffset, uboPtr, 1u, 15u, true, topology, 0UL, in none, false, false);
+                if (afailDepthWrite)
+                    EmitDrawPass(ref ubo, uboOffset, uboPtr, 2u, 15u, true, topology, 0UL, in none, false, false);
+            }
+            else if (primaryDepthWrite)
+                EmitDrawPass(ref ubo, uboOffset, uboPtr, 0u, 15u, true, topology, 0UL, in none, false, false);
+            batchDepthOnly = false;
+            waveUboWritten = false;
+        }
+
+        // The batch-depth image (set 2 binding 1, R32G32_UINT: Z bits, batch number): the Z a
+        // split batch's earlier primitives wrote at each pixel, tagged with the batch's number
+        // (BatchZNumber, the draw's u_resolution.w) so another batch's values read as absent.
+        // Inside the critical section a fragment tests it after the fixed-function early test
+        // against the depth buffer as it was before the batch: GS depth tests only ever
+        // advance Z (ALWAYS, GEQUAL, GREATER), so passing the batch's latest Z is passing the
+        // GS test. Shared by every target, as large as the largest; cleared when the numbers
+        // wrap (2^24, exact in the float).
+        private VkImage batchZImage;
+        private VkImageView batchZView;
+        private VkDeviceMemory batchZMemory;
+        private int batchZWidth, batchZHeight;
+        private uint batchZNumber;
+
+        // Outside any render pass: the batch-depth image at least width x height.
+        private void EnsureBatchZImage(int width, int height)
+        {
+            if (batchZImage != VkImage.Null && width <= batchZWidth && height <= batchZHeight)
+                return;
+            if (batchZImage != VkImage.Null)
+                device.DeferDestroyImage(batchZImage, batchZView, VkImageView.Null, batchZMemory);
+            batchZWidth = Math.Max(width, batchZWidth);
+            batchZHeight = Math.Max(height, batchZHeight);
+            batchZImage = device.CreateImage2D(VkFormat.R32G32Uint, batchZWidth, batchZHeight,
+                VkImageUsageFlags.Storage | VkImageUsageFlags.TransferDst, out batchZMemory);
+            batchZView = device.CreateImageView(batchZImage, VkFormat.R32G32Uint, VkImageAspectFlags.Color);
+            device.ImageBarrier(batchZImage, VkImageLayout.Undefined, VkImageLayout.General,
+                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferWrite);
+            ClearBatchZImage();
+            for (int i = 0; i < interlockSetCaches.Length; i++)
+                interlockSetCaches[i]?.Clear();
+        }
+
+        // Batch number 0 everywhere (numbers start at 1). The interlock pass's entry barrier
+        // orders it before every later use.
+        private void ClearBatchZImage()
+        {
+            var clear = new VkClearColorValue(0u, 0u, 0u, 0u);
+            var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
+            device.Api.vkCmdClearColorImage(device.CurrentCommandBuffer, batchZImage, VkImageLayout.General, &clear, 1, &range);
+            batchZNumber = 0;
+        }
+
+        // The next split batch's number; at the wrap the image is cleared first (outside the pass).
+        private uint NextBatchZNumber()
+        {
+            if (batchZNumber + 1 >= (1u << 24))
+            {
+                EndRenderingIfOpen();
+                ClearBatchZImage();
+                EnsureInterlockRenderingOpen();
+            }
+            return ++batchZNumber;
+        }
+
+        // The interlock pass: depth only, the colour target read and written as a storage
+        // image by the interlocked shader (no colour attachment, so no feedback loop).
+        private void EnsureInterlockRenderingOpen()
+        {
+            if (renderingOpen && renderingIsInterlock)
+                return;
+            EndRenderingIfOpen();
+            EnsureBatchZImage(boundColor.PhysWidth, boundColor.PhysHeight);
+            InterlockPassBarrier(entering: true);
+            var depthAttachment = new VkRenderingAttachmentInfo
+            {
+                imageView = boundDepth.View,
+                imageLayout = VkImageLayout.General,
+                loadOp = boundDepth.Initialized ? VkAttachmentLoadOp.Load : VkAttachmentLoadOp.Clear,
+                storeOp = VkAttachmentStoreOp.Store,
+                clearValue = new VkClearValue(0.0f, 0),
+            };
+            var renderingInfo = new VkRenderingInfo
+            {
+                renderArea = new VkRect2D(0, 0,
+                    (uint)Math.Min(boundColor.PhysWidth, boundDepth.PhysWidth),
+                    (uint)Math.Min(boundColor.PhysHeight, boundDepth.PhysHeight)),
+                layerCount = 1,
+                colorAttachmentCount = 0,
+                pDepthAttachment = &depthAttachment,
+                pStencilAttachment = &depthAttachment,
+            };
+            VkGsDevice.CmdRenderPassCount++;
+            device.Api.vkCmdBeginRendering(device.CurrentCommandBuffer, &renderingInfo);
+            renderingOpen = true;
+            renderingIsFeedback = false;
+            renderingIsClassicPass = false;
+            renderingIsInterlock = true;
+        }
+
+        // Entering: every earlier write (attachments, copies, compute) visible to the pass's
+        // storage and depth accesses. Leaving: the pass's storage and depth writes visible
+        // to everything after it.
+        private void InterlockPassBarrier(bool entering)
+        {
+            const VkPipelineStageFlags2 passStages = VkPipelineStageFlags2.FragmentShader |
+                VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests;
+            var barrier = entering
+                ? new VkMemoryBarrier2
+                {
+                    srcStageMask = VkPipelineStageFlags2.AllCommands,
+                    srcAccessMask = VkAccessFlags2.MemoryWrite,
+                    dstStageMask = passStages,
+                    dstAccessMask = VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite |
+                        VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
+                }
+                : new VkMemoryBarrier2
+                {
+                    srcStageMask = passStages,
+                    srcAccessMask = VkAccessFlags2.ShaderStorageWrite | VkAccessFlags2.DepthStencilAttachmentWrite,
+                    dstStageMask = VkPipelineStageFlags2.AllCommands,
+                    dstAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
+                };
+            var dep = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+            VkGsDevice.CountBarrier();
+            device.Api.vkCmdPipelineBarrier2(device.CurrentCommandBuffer, &dep);
+        }
+
+        // The bound target as the interlocked shader's storage image (set 2), per frame slot.
+        private VkDescriptorSet GetOrCreateInterlockSet(VkImageView view)
+        {
+            int slot = device.CurrentFrameSlot;
+            var cache = interlockSetCaches[slot];
+            if (cache.TryGetValue(view, out VkDescriptorSet cached))
+                return cached;
+            var api = device.Api;
+            VkDescriptorSetLayout layout = interlockSetLayout;
+            var allocInfo = new VkDescriptorSetAllocateInfo
+            {
+                descriptorPool = transientPools[slot],
+                descriptorSetCount = 1,
+                pSetLayouts = &layout,
+            };
+            CheckResult(api.vkAllocateDescriptorSets(in allocInfo, out VkDescriptorSet set), "vkAllocateDescriptorSets(interlock)");
+            var info = new VkDescriptorImageInfo { imageView = view, imageLayout = VkImageLayout.General };
+            var zInfo = new VkDescriptorImageInfo { imageView = batchZView, imageLayout = VkImageLayout.General };
+            var write = new VkWriteDescriptorSet
+            {
+                dstSet = set,
+                dstBinding = 0,
+                descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage,
+                pImageInfo = &info,
+            };
+            var zWrite = new VkWriteDescriptorSet
+            {
+                dstSet = set,
+                dstBinding = 1,
+                descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage,
+                pImageInfo = &zInfo,
+            };
+            api.vkUpdateDescriptorSets(write);
+            api.vkUpdateDescriptorSets(zWrite);
+            cache[view] = set;
+            return set;
+        }
+
         private void EnsureRenderingOpen(bool colorFeedbackLoop = false)
         {
+            if (renderingOpen && renderingIsInterlock)
+                EndRenderingIfOpen();
             if (renderingOpen)
             {
                 if (renderingIsFeedback == colorFeedbackLoop)
@@ -16348,7 +16988,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             int w = Math.Max((int)Math.Max(64u, circuit.WidthPixels), circuit.Dbx + circuit.VramWidth);
             // Only the rows the picture shows: a display area taller than the shown raster
-            // (Area 51: DBY 1 + a 512-row area over 448 shown lines) grew the frame buffer to
+            // (DBY 1 + a 512-row area over 448 shown lines) grew the frame buffer to
             // 513 rows, its last row the first of the other display buffer 512 rows on --
             // and every draw at the top of either buffer then marked the other one dirty.
             int dispH = Math.Max(1, circuit.Dby + circuit.VramHeight);
@@ -16995,8 +17635,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // A 16-bit draw into GS pages a 32-bit view also covers (or the reverse) used to
         // reach that view only through native GS memory: resolve, then re-import every
-        // written page at native resolution (God of War II's CT16 copy/shuffle passes
-        // turned its HD frame into native-resolution, colour-fringed pixels). When the
+        // written page at native resolution (CT16 copy/shuffle passes
+        // turned an HD frame into native-resolution, colour-fringed pixels). When the
         // writer's own view is current for the whole page, convert it on the GPU at the
         // internal resolution instead (ViewConvertFrag). Native resolution keeps the exact
         // VRAM import.
@@ -17187,7 +17827,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Then the writers need not reach GS memory first: that resolve (a compute pass
         // and its barriers) bought nothing but VRAM coherence, which every VRAM consumer
         // restores itself from the writers' DrawnSinceResolve. A per-channel shuffle
-        // (Tekken 5: ~130 steps a frame, each writing a few rows of one page and reading
+        // (~130 steps a frame, each writing a few rows of one page and reading
         // them back through another view) resolved its target before every step.
         private bool AliasImportIsGpuOnly(VkColorTarget dest)
         {
@@ -17231,7 +17871,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 DirtyRect rect = dest.Dirty[i];
                 // Part of a page copies too (the scissor keeps the copy inside the rect):
-                // a pass drawing a few rows of a page at a time -- Tekken 5's per-channel
+                // a pass drawing a few rows of a page at a time -- per-channel
                 // shuffle steps, 64x30 each -- went through GS memory at native resolution
                 // for every step instead.
                 bool pageCopy = rect.GpuDraw && rect.GpuChannels != 0 &&
@@ -17328,7 +17968,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
 
         // GS-memory imports waiting to run as one pass (ImportGpuAliasOrVram). Every one
-        // of them used to be its own pass and barrier pair: Area 51's main target took
+        // of them used to be its own pass and barrier pair: a main target taking
         // ~36 dirty rects per update, split per page -- 50k import passes a second.
         private readonly List<DirtyRect> vramFallbackPending = new();
 
@@ -17354,8 +17994,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // the written bits (so every interpolated alpha does too), no AA1 coverage alpha, no
         // DATE, no Z write, no two-pass AFAIL. A pixel then ends as (old & kept) | value
         // however often and in whatever order it is written, so no wave needs to wait for an
-        // earlier one: the batch draws as one, reading the destination as it was. (Area 51's
-        // shadow tiles: alpha-nibble masks, ~14k ordered feedback barriers a second.)
+        // earlier one: the batch draws as one, reading the destination as it was. (Shadow
+        // tiles drawn with alpha-nibble masks: ~14k ordered feedback barriers a second.)
         private bool FeedbackOrderFree(in VkDrawConfig cfg, in DrawAnalysis analysis)
         {
             if (analysis.EffectiveDate || analysis.TwoPassAfail ||
@@ -17376,7 +18016,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // The frame-buffer rows a display circuit's picture actually shows: its display area
         // capped to the shown raster (PictureLines). A display area taller than the raster
-        // (Area 51: DBY 1 + 512 rows over 448 shown lines) is overscan nobody sees; sizing
+        // (DBY 1 + 512 rows over 448 shown lines) is overscan nobody sees; sizing
         // the present target to it made the frame buffer 513 rows tall, its last row the
         // first of the other display buffer, so every draw at the top of either buffer
         // marked the other dirty (thousands of imports a frame).
@@ -17395,8 +18035,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // it was when each write happened. When every rect reads it through the same mapping,
         // a pixel's channel comes out the same whichever rect imports it, so the order is
         // irrelevant and the set reduces to its coverage: identical or contained rects fold into
-        // one with the union of their channels, and neighbours with equal channels join. Area 51
-        // re-imported its 128x128 shadow tiles page by page four times over (RGB, alpha, all,
+        // one with the union of their channels, and neighbours with equal channels join. 128x128
+        // shadow tiles were re-imported page by page four times over (RGB, alpha, all,
         // alpha) before each draw into them: ~16k import draws a frame. With mappings that
         // differ, a later rect can overwrite an earlier one, and the list is left as it is.
         private static readonly Dictionary<(int, int, int, int), int> coalesceIndex = new();
@@ -17807,7 +18447,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // one (regions[from..i))? In a 32-bit format every GS pixel is its own word, so a
         // region that overlaps none of them shares no word with them. 16-bit formats pack
         // two pixels per word: always. A burst of small HUD regions resolved at once (35
-        // in a Tekken 5 frame) put a full pipeline barrier between every pair.
+        // in a frame) put a full pipeline barrier between every pair.
         private static bool ResolveNeedsBarrier(List<ResolveRegion> regions, ref int from, int i, uint psm)
         {
             bool word32 = psm == GSPsm.PSMCT32 || psm == GSPsm.PSMCT24 ||
@@ -18205,20 +18845,55 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return false;
         }
 
+        // A lane run is published from inside imports and resolves (FlushLaneRun), which can
+        // run while a caller walks the candidate scratch lists: it collects into a spare pair
+        // swapped in for its duration, so the caller's lists -- and its walk -- are untouched.
+        // Its own walk is over copies, since each resolve can import and collect again.
         private void PreserveDrawAliases(uint baseBytes, uint pitch, uint psm, int x, int y, int w, int h,
             VkColorTarget colorWriter, VkDepthTarget depthWriter)
         {
-            CollectSurfaceCandidatesRect(baseBytes, pitch, psm, x, y, w, h);
-            foreach (VkColorTarget t in colorTargetCandidateScratch)
-                if (!ReferenceEquals(t, colorWriter) && HasSharedBits(psm, t.Psm) &&
-                    WriteRectPagesIntersectSurface(baseBytes, pitch, psm, x, y, w, h,
-                        t.BaseBytes, Math.Max(64u, t.Fbw), t.Psm, (uint)t.Height))
-                    ResolveTargetToVram(t);
-            foreach (VkDepthTarget t in depthTargetCandidateScratch)
-                if (!ReferenceEquals(t, depthWriter) && HasSharedBits(psm, t.Psm) &&
-                    WriteRectPagesIntersectSurface(baseBytes, pitch, psm, x, y, w, h,
-                        t.BaseBytes, Math.Max(64u, t.Fbw), t.Psm, (uint)t.Height))
-                    ResolveDepthTargetToVram(t);
+            List<VkColorTarget> outerColor = colorTargetCandidateScratch;
+            List<VkDepthTarget> outerDepth = depthTargetCandidateScratch;
+            (colorTargetCandidateScratch, depthTargetCandidateScratch) = spareCandidateLists.Count != 0
+                ? spareCandidateLists.Pop() : (new List<VkColorTarget>(32), new List<VkDepthTarget>(16));
+            VkColorTarget[] colors = null;
+            VkDepthTarget[] depths = null;
+            try
+            {
+                CollectSurfaceCandidatesRect(baseBytes, pitch, psm, x, y, w, h);
+                colors = CopyColorCandidates(out int colorCount);
+                int depthCount = depthTargetCandidateScratch.Count;
+                depths = System.Buffers.ArrayPool<VkDepthTarget>.Shared.Rent(Math.Max(1, depthCount));
+                depthTargetCandidateScratch.CopyTo(depths);
+                for (int i = 0; i < colorCount; i++)
+                {
+                    VkColorTarget t = colors[i];
+                    if (!ReferenceEquals(t, colorWriter) && HasSharedBits(psm, t.Psm) &&
+                        WriteRectPagesIntersectSurface(baseBytes, pitch, psm, x, y, w, h,
+                            t.BaseBytes, Math.Max(64u, t.Fbw), t.Psm, (uint)t.Height))
+                        ResolveTargetToVram(t);
+                }
+                for (int i = 0; i < depthCount; i++)
+                {
+                    VkDepthTarget t = depths[i];
+                    if (!ReferenceEquals(t, depthWriter) && HasSharedBits(psm, t.Psm) &&
+                        WriteRectPagesIntersectSurface(baseBytes, pitch, psm, x, y, w, h,
+                            t.BaseBytes, Math.Max(64u, t.Fbw), t.Psm, (uint)t.Height))
+                        ResolveDepthTargetToVram(t);
+                }
+            }
+            finally
+            {
+                if (colors != null)
+                    ReleaseColorCandidates(colors);
+                if (depths != null)
+                    System.Buffers.ArrayPool<VkDepthTarget>.Shared.Return(depths, clearArray: true);
+                colorTargetCandidateScratch.Clear();
+                depthTargetCandidateScratch.Clear();
+                spareCandidateLists.Push((colorTargetCandidateScratch, depthTargetCandidateScratch));
+                colorTargetCandidateScratch = outerColor;
+                depthTargetCandidateScratch = outerDepth;
+            }
         }
 
         // Whether any other surface shares a GS page with the bound color / depth target.
@@ -18311,8 +18986,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 return;
             }
 
-            // An alpha-byte colour write and a 24-bit Z write into the same GS words (Area 51's
-            // shadow projection: FRAME and ZBUF both at 0x200000, FBMSK 0x00FFFFFF, ~100
+            // An alpha-byte colour write and a 24-bit Z write into the same GS words (a
+            // shadow projection with FRAME and ZBUF both at 0x200000, FBMSK 0x00FFFFFF, ~100
             // draws in a row a frame) touch disjoint bytes, and the draws of the run read
             // neither through GS memory (DATE and the Z test read the attachments). Publish
             // the run once, when anything else needs these pages or the targets change
@@ -18538,7 +19213,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 uint targetRows = (uint)Math.Clamp(Math.Max(Math.Max(t.MaxDrawnY, t.DisplayHeight), t.HasValid ? t.ValidY1 : 0), 1, t.Height);
                 // A 16-bit view of a 32-bit write: every byte of a 32-bit pixel lands in a
                 // 16-bit pixel's colour, and the G and A bytes (the high byte of each
-                // halfword) carry its alpha bit. A G-only write (God of War II's shadow
+                // halfword) carry its alpha bit. A G-only write (a shadow
                 // mask, later shuffled into alpha through CT16 copies) must re-read the
                 // 16-bit view's alpha too, or the mask never reaches it.
                 // The draw's own channel mask (gpuChannels) means nothing in that view.
@@ -18752,7 +19427,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             FlushLaneRun();
             // Transfers can update image-only output without issuing a GS draw.
             if (w > 0 && h > 0)
-                Interlocked.Increment(ref renderedOutputGeneration);
+                BumpRenderedOutputGeneration();
             CollectSurfaceCandidates(baseBytes, widthPixels, psm, y + h);
             invalidateColorKeyScratch.Clear();
             foreach (VkColorTarget t in colorTargetCandidateScratch)
@@ -18902,7 +19577,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             // A view that keeps absorbing writes it never draws or shows (a stale render
             // target in a texture-streaming area) collects hundreds of dirty rectangles,
-            // and every later write scans them all (Ratchet: 1026 on one target, ~12% of
+            // and every later write scans them all (up to 1026 on one target, ~12% of
             // the GS worker). With no unresolved GPU pixels it owns nothing GS memory does
             // not: retire it, and a later use re-imports it whole.
             foreach (VkColorTarget t in colorTargetCandidateScratch)
@@ -19446,12 +20121,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             drawPipelines.Clear();
             hasLastResolvedDrawPipeline = false;
             hasPriorResolvedDrawPipeline = false;
-            for (int slot = 0; slot < colorClampPipelines.Length; slot++)
-            {
-                if (colorClampPipelines[slot] != VkPipeline.Null)
-                    api.vkDestroyPipeline(colorClampPipelines[slot]);
-                colorClampPipelines[slot] = VkPipeline.Null;
-            }
             foreach (VkFramebuffer framebuffer in feedbackFramebuffers.Values)
                 api.vkDestroyFramebuffer(framebuffer);
             feedbackFramebuffers.Clear();
@@ -19462,6 +20131,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (presentPipelineLayout != VkPipelineLayout.Null) { api.vkDestroyPipelineLayout(presentPipelineLayout); presentPipelineLayout = VkPipelineLayout.Null; }
             if (presentSetLayout != VkDescriptorSetLayout.Null) { api.vkDestroyDescriptorSetLayout(presentSetLayout); presentSetLayout = VkDescriptorSetLayout.Null; }
             if (drawPipelineLayout != VkPipelineLayout.Null) { api.vkDestroyPipelineLayout(drawPipelineLayout); drawPipelineLayout = VkPipelineLayout.Null; }
+            if (interlockPipelineLayout != VkPipelineLayout.Null) { api.vkDestroyPipelineLayout(interlockPipelineLayout); interlockPipelineLayout = VkPipelineLayout.Null; }
+            if (interlockSetLayout != VkDescriptorSetLayout.Null) { api.vkDestroyDescriptorSetLayout(interlockSetLayout); interlockSetLayout = VkDescriptorSetLayout.Null; }
+            if (tfxFragInterlockModule != VkShaderModule.Null) { api.vkDestroyShaderModule(tfxFragInterlockModule); tfxFragInterlockModule = VkShaderModule.Null; }
+            if (tfxFragDepthOnlyModule != VkShaderModule.Null) { api.vkDestroyShaderModule(tfxFragDepthOnlyModule); tfxFragDepthOnlyModule = VkShaderModule.Null; }
+            if (batchZView != VkImageView.Null) { api.vkDestroyImageView(batchZView); batchZView = VkImageView.Null; }
+            if (batchZImage != VkImage.Null) { device.DestroyImage(batchZImage); batchZImage = VkImage.Null; }
+            if (batchZMemory != VkDeviceMemory.Null) { api.vkFreeMemory(batchZMemory); batchZMemory = VkDeviceMemory.Null; }
             if (drawSetLayout != VkDescriptorSetLayout.Null) { api.vkDestroyDescriptorSetLayout(drawSetLayout); drawSetLayout = VkDescriptorSetLayout.Null; }
             if (drawTexSetLayout != VkDescriptorSetLayout.Null) { api.vkDestroyDescriptorSetLayout(drawTexSetLayout); drawTexSetLayout = VkDescriptorSetLayout.Null; }
             if (nearestSampler != VkSampler.Null) { api.vkDestroySampler(nearestSampler); nearestSampler = VkSampler.Null; }

@@ -14,6 +14,10 @@ namespace PX86.XBOXEmulator.HWController
         private readonly int[] rootResets;
         private readonly USBDevice? daughterboard, controllerHub, controller;
         internal readonly XidController keyboard = new();
+        // One controller (a hub with its XID pad) per front port; the keyboard's pad is front port 1.
+        private readonly USBDevice[] padHubs = [];
+        // Front ports 1-4 are hub/root ports 3, 4, 1, 2.
+        private static readonly int[] FrontPortSlots = [2, 3, 0, 1];
         private byte revision = 0xB2;
         private int doneDelay = 7;
         public long CompletedTransfers { get; private set; }
@@ -54,9 +58,15 @@ namespace PX86.XBOXEmulator.HWController
             rootDevices = new USBDevice?[ports.Length]; rootResets = new int[ports.Length];
             if (PCI_USB == 0)
             {
-                controller = new USBDevice(keyboard);
-                controllerHub = new USBDevice(3, false);
-                controllerHub.Attach(0, controller);
+                padHubs = new USBDevice[FrontPortSlots.Length];
+                for (int front = 0; front < padHubs.Length; front++)
+                {
+                    USBDevice pad = front == 0 ? new USBDevice(keyboard) : new USBDevice(new XidController(front));
+                    padHubs[front] = new USBDevice(3, false);
+                    padHubs[front].Attach(0, pad);
+                    if (front == 0) controller = pad;
+                }
+                controllerHub = padHubs[0];
                 daughterboard = new USBDevice(4, true);
                 daughterboard.Attach(2, controllerHub); // front port 1 = downstream port 3
             }
@@ -75,8 +85,21 @@ namespace PX86.XBOXEmulator.HWController
             Array.Clear(rootDevices); Array.Clear(rootResets);
             if (controllerHub != null)
             {
+                // Front port 1 holds the keyboard's pad; in Controllers mode each port with a host pad holds one.
+                // The pads are plugged when the host controller resets (power-on or a guest reset).
+                bool pads = XidController.Pads.Active;
+                for (int front = 0; front < padHubs.Length; front++)
+                {
+                    bool plugged = pads ? XidController.Pads.Connected(front) : front == 0;
+                    int slot = FrontPortSlots[front];
+                    if (revision == 0xB2)
+                    {
+                        if (plugged) daughterboard!.Attach(slot, padHubs[front]);
+                        else daughterboard!.Detach(slot);
+                    }
+                    else if (plugged) rootDevices[slot] = padHubs[front];
+                }
                 if (revision == 0xB2) rootDevices[0] = daughterboard;
-                else rootDevices[2] = controllerHub;
             }
             for (int i=0;i<ports.Length;i++)
             {

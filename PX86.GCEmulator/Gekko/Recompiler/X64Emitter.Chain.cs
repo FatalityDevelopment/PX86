@@ -46,7 +46,7 @@ namespace PX86.GCEmulator.Gekko
             Patch(failed, length);
             Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
             Bytes(0x8b, 0x93); Dword(JITx86_Gekko.Layout.ColdRetired);
-            Bytes(0x48, 0x01); RbxOperand(2, JITx86_Gekko.Layout.Cycles);    // retire the section prefix
+            Bytes(0x48, 0x01, 0xd7);    // retire the section prefix
             Bytes(0x8b, 0x83); Dword(JITx86_Gekko.Layout.ColdPC);
             ExitChain();
         }
@@ -84,8 +84,7 @@ namespace PX86.GCEmulator.Gekko
         private int LongJump() { Byte(0xe9); int at = length; Dword(0); return at; }
         private void Patch(int at, int target)
         {
-            int value = target - at - 4;
-            for (int i = 0; i < 4; i++) code[at + i] = (byte)(value >> (8 * i));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(at), target - at - 4);
         }
         private void ImmEax(int value) { Byte(0xb8); Dword(value); }
         // R9 = (EDX >> 12) * sizeof(MapEntry): the map entry offset of EDX's page.
@@ -197,13 +196,14 @@ namespace PX86.GCEmulator.Gekko
         private readonly List<int> codeInvalidateEdges = new();
         private void MarkExecutableWrite(int bytes = 4, int dynamicWidthOffset = -1)
         {
-            // Dense physical code-page byte (RDI + 64 + page): one load from
+            // Dense physical code-page byte (banks + 64 + page): one load from
             // a 1 MiB map instead of the bank pointer and the page's first
             // ICache entry. The cold invalidator re-checks the real owners.
             Bytes(0x41, 0x8b, 0x41, 20); // eax = map.pBase
             Bytes(0x01, 0xd0);           // + backing offset = physical address
             Bytes(0xc1, 0xe8, 12);
-            Bytes(0x80, 0x7c, 0x07, JITx86_Gekko.CodePageMapOffset, 0); // cmp byte [rdi+rax+64],0
+            MovR10Immediate((long)JITx86_Gekko.InstructionBanksPointer);
+            Bytes(0x41, 0x80, 0x7c, 0x02, JITx86_Gekko.CodePageMapOffset, 0);
             int dataPage = Near(0x84);
             if (dynamicWidthOffset < 0)
                 { Bytes(0x41, 0xbb); Dword(bytes); }
@@ -231,7 +231,8 @@ namespace PX86.GCEmulator.Gekko
             // the (at most two) words natively; R9/EDX/R8/RCX stay intact.
             List<int> owned = new();
             Bytes(0x41, 0x0f, 0xbf, 0x41, 30);       // eax = backing index
-            Bytes(0x48, 0x8b, 0x04, 0xc7);           // rax = [rdi+rax*8]: its ICache bank
+            MovR10Immediate((long)JITx86_Gekko.InstructionBanksPointer);
+            Bytes(0x49, 0x8b, 0x04, 0xc2);           // rax = [banks+rax*8]
             Bytes(0x48, 0x85, 0xc0);
             owned.Add(Near(0x84));
             Bytes(0x41, 0x89, 0xd2);                 // r10d = offset
@@ -362,7 +363,7 @@ namespace PX86.GCEmulator.Gekko
             }
         }
 
-        // One retirement per executed CFG section, straight into Cycles: the
+        // Retire each executed CFG section into RDI. The
         // deadline compares at backedges, links and linked entries read it
         // directly. Exception paths add the prefix executed inside that
         // section; there are no per-op counters.
@@ -370,8 +371,7 @@ namespace PX86.GCEmulator.Gekko
         {
             if (count == 0) return;
             bool shortCount = count <= 127;
-            Bytes(0x48, shortCount ? (byte)0x83 : (byte)0x81);             // add qword [cycles],count
-            RbxOperand(0, JITx86_Gekko.Layout.Cycles);
+            Bytes(0x48, shortCount ? (byte)0x83 : (byte)0x81, 0xc7); // add rdi,count
             if (shortCount) Byte((byte)count); else Dword(count);
         }
         // EE/IOP-style MarkPolling: after an actual taken backward polling
@@ -401,7 +401,7 @@ namespace PX86.GCEmulator.Gekko
             // Check remaining slice budget including the guest instructions
             // already executed within this CFG section.
             Bytes(0x4c, 0x8b, 0x93); Dword(RealSliceEndOffset); // mov r10,[slice end]
-            Bytes(0x4c, 0x2b, 0x93); Dword(JITx86_Gekko.Layout.Cycles); // sub r10,[cycles]
+            Bytes(0x4c, 0x2b, 0xd7); // sub r10,rdi
             Bytes(0x4d, 0x85, 0xd2); // test r10,r10 (the path is already retired)
             int outOfBudget = Near(0x84); // none left: let the normal backedge exit
             // Native RunX86Chain receives a bounded CPU slice (currently 2048).
@@ -412,7 +412,7 @@ namespace PX86.GCEmulator.Gekko
             // on ticks for the remaining slice (phase is at most 11).
             Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x8000);  // test [MSR],EE
             int masked = Near(0x84);
-            EmitElapsedTicks();
+            EmitElapsedTicks(0);
             Bytes(0x49, 0xb9); Qword((long)(cpu.SPr + Gekko.DEC)); // mov r9,&DEC
             Bytes(0x45, 0x8b, 0x19);                     // r11d = stored DEC
             Bytes(0x41, 0x29, 0xc3);                     // sub r11d,eax: DEC now
@@ -426,9 +426,7 @@ namespace PX86.GCEmulator.Gekko
             // Fill only the actually idle remainder of this *same* CPU slice.
             // The ordinary native link advances TB/DEC and returns to the
             // scheduler with exactly the slice's requested cycle count.
-            Bytes(0x4c, 0x8b, 0x93); Dword(RealSliceEndOffset);
-            Bytes(0x4c, 0x2b, 0x93); Dword(JITx86_Gekko.Layout.Cycles);
-            Bytes(0x4c, 0x01); RbxOperand(2, JITx86_Gekko.Layout.Cycles);   // retire the rest of the slice
+            Bytes(0x48, 0x8b); RbxOperand(7, RealSliceEndOffset); // mov rdi,[slice end]
             Bytes(0xc6, 0x83); Dword(JITx86_Gekko.Layout.PollingMode); Byte(1);
             EmitCfgExit(targetPC, direct: false);
             // Only a new observation rewrites the watcher. Skipped polls
@@ -449,7 +447,7 @@ namespace PX86.GCEmulator.Gekko
         // A loop can stay inside one executable CFG block. Check scheduler
         // boundaries only on backward edges; forward straight-line code has
         // no synthetic per-instruction budget gate.
-        public int EmitCfgBackedge(uint targetPC, Gekko cpu, int watchRegister)
+        public int EmitCfgBackedge(uint targetPC, Gekko cpu, int watchRegister, ReadOnlySpan<Assembly.ICacheEntry> copy = default)
         {
             if (watchRegister >= 0) EmitPollingPark(targetPC, cpu, watchRegister);
             // The native CFG owns its loop. The only compulsory scheduler
@@ -458,11 +456,67 @@ namespace PX86.GCEmulator.Gekko
             // slice end, the DEC wrap, or now when an interrupt became
             // deliverable mid-slice (JITx86_Gekko.PublishTimeDeadline and
             // Gekko.InterruptPending): one compare covers all three.
-            Bytes(0x48, 0x8b); RbxOperand(0, JITx86_Gekko.Layout.Cycles);  // mov rax,[cycles]
-            Bytes(0x48, 0x3b); RbxOperand(0, JITx86_Gekko.SliceEndOffset); // cmp rax,[deadline]
-            List<int> exits = new() { Near(0x83) };                         // jae: the link
-            int withinBudget = LongJump(); // patched to the native local target
-            foreach (int exit in exits) Patch(exit, length);
+            int checkBudget = length;
+            Bytes(0x48, 0x3b); RbxOperand(7, JITx86_Gekko.SliceEndOffset); // cmp rdi,[deadline]
+            if (copy.IsEmpty)
+            {
+                int taken = Near(0x82);                                    // jb: local target
+                EmitCfgExit(targetPC, direct: false);
+                return taken;
+            }
+            int exit = Near(0x83);
+            int source = copy[0].Ra, destination = copy[1].Ra;
+            int data = copy[0].Rd, counter = copy[2].Rd;
+            int step = copy[0].Displacement;
+            // LBZU / STBU / ADDIC. / BNE. Four aligned iterations move
+            // one host word in either direction. Aligned words are equal
+            // or disjoint even through aliases. Both exact tags must pass
+            // before the store. Any miss resumes at the original LBZU.
+            int floor = step > 0 ? 1 : -4;
+            Bytes(0x8b, 0x51, (byte)(source * 4));                     // edx = source
+            Bytes(0x44, 0x8b, 0x41, (byte)(destination * 4));          // r8d = destination
+            EmitAddEdx(floor);
+            Bytes(0x41, 0x83, 0xc0, (byte)floor);
+            Bytes(0x41, 0x89, 0xd1);                                   // mov r9d,edx
+            Bytes(0x45, 0x09, 0xc1);                                   // or r9d,r8d
+            Bytes(0x41, 0xf6, 0xc1, 3);                                // test r9b,3
+            int unaligned = Near(0x85);
+            Bytes(0x83, 0x79, (byte)(counter * 4), 5);                // cmp count,5
+            int tail = Near(0x8c);                                     // jl: leave final iteration scalar
+            Bytes(0x48, 0x8d, 0x47, 12);                             // lea rax,[rdi+12]: fourth iteration
+            Bytes(0x48, 0x3b); RbxOperand(0, JITx86_Gekko.SliceEndOffset);
+            int deadline = Near(0x83);
+            PageIndexR9();
+            Bytes(0x4f, 0x8b, 0x54, 0x0d, 4);                         // r10 = read bias
+            Bytes(0x47, 0x39, 0x7c, 0x0d, 24);
+            int readMiss = Near(0x85);
+            Bytes(0x45, 0x8b, 0x1c, 0x12);                            // r11d = source word
+            Bytes(0x44, 0x89, 0xc2);                                   // mov edx,r8d
+            PageIndexR9();
+            Bytes(0x4f, 0x8b, 0x54, 0x0e, 12);                        // r10 = write backing
+            Bytes(0x47, 0x39, 0x7c, 0x0e, 24);
+            int writeMiss = Near(0x85);
+            Bytes(0x43, 0x2b, 0x54, 0x0e, 0);
+            Bytes(0x45, 0x89, 0x1c, 0x12);                            // store word
+            EmitGxStamp();
+
+            // Each positive nonterminal decrement keeps CR0.GT and
+            // XER.CA set. The last loaded guest byte depends on direction.
+            if (step > 0) Bytes(0x45, 0x0f, 0xb6, 0xdb);               // movzx r11d,r11b
+            else Bytes(0x41, 0xc1, 0xeb, 24);                         // shr r11d,24
+            Bytes(0x44, 0x89, 0x59, (byte)(data * 4));
+            Bytes(0x83, 0x41, (byte)(source * 4), (byte)(step * 4));
+            Bytes(0x83, 0x41, (byte)(destination * 4), (byte)(step * 4));
+            Bytes(0x83, 0x69, (byte)(counter * 4), 4);
+            LoadCachedGpr();
+            EmitCfgRetire(16);
+            Patch(LongJump(), checkBudget);
+
+            Patch(tail, length); Patch(deadline, length);
+            Patch(unaligned, length);
+            Patch(readMiss, length); Patch(writeMiss, length);
+            int withinBudget = LongJump();
+            Patch(exit, length);
             EmitCfgExit(targetPC, direct: false);
             return withinBudget;
         }
@@ -532,7 +586,7 @@ namespace PX86.GCEmulator.Gekko
         internal uint LinkPage = uint.MaxValue;
         private readonly List<int> linkSites = new();
         internal IReadOnlyList<int> LinkSites => linkSites;
-        internal const int LinkedEntryBytes = 77, FarEntryBytes = 246, LinkedValidOffset = 47;
+        internal const int LinkedEntryBytes = 73, FarEntryBytes = 252, LinkedValidOffset = 43;
         internal static readonly int GprBankOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->GprBank));
         // mov rcx,[rbx+GprBank]: RCX = the GPR bank after a clobber.
         private void RestoreRegisterBank() { Bytes(0x48, 0x8b); RbxOperand(1, GprBankOffset); }
@@ -597,7 +651,8 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x41, 0x81, 0x79, 20); Dword(unchecked((int)link.PhysicalBase));
             NearToHandler(0x85, HandlerChainResolve);
             Bytes(0x48, 0xba); Qword(link.Cache);                                 // rdx = cache bank
-            Bytes(0x48, 0x3b, 0x97); Dword(link.Backing * 8);                     // cmp rdx,[rdi+backing*8]
+            Bytes(0x49, 0xb9); Qword((long)JITx86_Gekko.InstructionBanksPointer + link.Backing * 8);
+            Bytes(0x49, 0x3b, 0x11);                                               // cmp rdx,[r9]
             NearToHandler(0x85, HandlerChainResolve);
             Bytes(0x48, 0x89, 0x93); Dword(JITx86_Gekko.JitInstructionCacheOffset);
             Bytes(0x48, 0xba); Qword(link.Words);
@@ -656,8 +711,7 @@ namespace PX86.GCEmulator.Gekko
             // The source path is already retired into Cycles; the deadline
             // also covers an interrupt that became deliverable (see
             // EmitCfgBackedge), so no separate interrupt tests here.
-            Bytes(0x4c, 0x8b); RbxOperand(1, JITx86_Gekko.Layout.Cycles);        // mov r9,[cycles]
-            Bytes(0x4c, 0x3b); RbxOperand(1, JITx86_Gekko.SliceEndOffset);       // cmp r9,[deadline]
+            Bytes(0x48, 0x3b); RbxOperand(7, JITx86_Gekko.SliceEndOffset);       // cmp rdi,[deadline]
             NearToHandler(0x83, HandlerChainResolve);                             // jae
             Byte(0x83); RbxOperand(7, JITx86_Gekko.ErrorOffset); Byte(0);
             NearToHandler(0x85, HandlerChainResolve);
@@ -679,8 +733,7 @@ namespace PX86.GCEmulator.Gekko
         {
             length = 0;
             BeginCfgSection();
-            fpRunActive = fpRunFprf = BranchTerminal = SoAssumed = false;
-            ForgetFpRun();
+            BranchTerminal = SoAssumed = false;
             CachedGpr = -1;
             linkedValidAt = -1;
             BranchFails.Clear(); linkSites.Clear(); handlerJumps.Clear(); slowRecords.Clear(); constantRefs.Clear();
@@ -722,6 +775,7 @@ namespace PX86.GCEmulator.Gekko
             return true;
         }
         internal bool BranchTerminal;
+        internal int ConditionalFmrDestination = -1, ConditionalFmrSource;
         // Compile-time forwarding for an immediately preceding comparison.
         // CR is already written through; EDX only avoids reloading that value.
         private bool comparisonCrInEdx;
@@ -744,6 +798,18 @@ namespace PX86.GCEmulator.Gekko
             {
                 EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
                 BranchTerminal = true;
+                return true;
+            }
+            if (ConditionalFmrDestination >= 0)
+            {
+                // The preceding compare proved FP access and left this CR
+                // field in EDX. FMR selects raw ps0 bits and leaves ps1 alone.
+                EmitCfgRetire(retiredBefore + 2);
+                Bytes(0xf7, 0xc2); Dword(unchecked((int)(1u << (31 - op.BI))));
+                Bytes(0x48, 0x8b, 0x81); Dword(128 + ConditionalFmrDestination * 16);
+                Bytes(0x48, 0x0f, (op.BO & 8) == 0 ? (byte)0x44 : (byte)0x45, 0x81);
+                Dword(128 + ConditionalFmrSource * 16);
+                Bytes(0x48, 0x89, 0x81); Dword(128 + ConditionalFmrDestination * 16);
                 return true;
             }
             EmitCfgRetire(retiredBefore + 1);
@@ -799,16 +865,18 @@ namespace PX86.GCEmulator.Gekko
             comparisonField = field;
             if (SoAssumed)
             {
-                // Clear the field in CR, then EQ, LT/GT by cmov from the field
-                // constants (SO = 0) merged into it. EDX keeps the field bits
-                // for an adjacent branch on this field.
-                Bytes(0x81, 0xa1); Dword(1200 * 4); Dword(unchecked((int)~(15u << (28 - field * 4)))); // and [CR],~field
+                // Merge the field in R10D so the next comparison sees
+                // one CR store. EDX forwards the field to an adjacent BC.
+                Bytes(0x44, 0x8b, 0x91); Dword(1200 * 4);
+                Bytes(0x41, 0x81, 0xe2); Dword(unchecked((int)~(15u << (28 - field * 4))));
                 if (op.Index is Assembly.OpIndexes.ASM_CMPI or Assembly.OpIndexes.ASM_CMPLI)
                 {
                     int value = signed ? op.Displacement : op.Immediate;
                     bool short8 = signed ? value is >= -128 and <= 127 : value is >= 0 and <= 127;
                     Byte(short8 ? (byte)0x83 : (byte)0x81);                        // cmp dword [GPR],imm
-                    if (IsCached(op.Ra)) Byte(0xfd); else Bytes(0x79, (byte)(op.Ra * 4));
+                    if (eaxSource == op.Ra) Byte(0xf8);
+                    else if (IsCached(op.Ra)) Byte(0xfd);
+                    else Bytes(0x79, (byte)(op.Ra * 4));
                     if (short8) Byte((byte)value); else Dword(value);
                 }
                 else
@@ -819,7 +887,8 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0xba); Dword(2 << (28 - field * 4));                     // mov edx,EQ
                 CmovCrBits(signed ? (byte)0x4c : (byte)0x42, field);           // cmovl/b edx,LT
                 CmovCrBits(signed ? (byte)0x4f : (byte)0x47, 8 + field);       // cmovg/a edx,GT
-                Bytes(0x09, 0x91); Dword(1200 * 4);                            // or [CR],edx
+                Bytes(0x41, 0x09, 0xd2);                                       // or r10d,edx
+                Bytes(0x44, 0x89, 0x91); Dword(1200 * 4);                       // mov [CR],r10d
                 return true;
             }
             // Keep the unaffected CR fields in a register while comparing.
@@ -859,6 +928,10 @@ namespace PX86.GCEmulator.Gekko
         // Program exception as the Gekko architectural instruction handler.
         private void EmitSprPrivilegeCheck(uint pc, int retiredBefore)
         {
+            // A change to MSR.PR exits the section. Keep the first
+            // privileged instruction's fault PC and retirement count.
+            if (supervisorChecked) return;
+            supervisorChecked = true;
             Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x4000); // MSR.PR
             int supervisor = Near(0x84); // allowed when PR == 0
             EmitFault(Gekko.EXC_Program, 0x00040000u, pc, retiredBefore);
@@ -871,14 +944,14 @@ namespace PX86.GCEmulator.Gekko
             {
                 case Assembly.OpIndexes.ASM_DCBI:
                 case Assembly.OpIndexes.ASM_TLBSYNC:
-                    // Backing writes and translation changes are synchronous.
-                    // These operations only require the supervisor check.
-                    // Retain the existing retirement boundary without calling
-                    // managed hardware or synchronizing TB/DEC for a no-op.
+                    // The backing is synchronous. Keep the privilege fault
+                    // and the exact slice boundary. The CFG can continue
+                    // locally without dispatching the next instruction.
                     EmitSprPrivilegeCheck(pc, retiredBefore);
                     EmitCfgRetire(retiredBefore + 1);
-                    ImmEax(unchecked((int)(pc + 4)));
-                    ExitChain();
+                    Bytes(0x48, 0x3b); RbxOperand(7, JITx86_Gekko.SliceEndOffset);
+                    int expired = Near(0x83);
+                    DeferStub(expired, () => EmitCfgExit(pc + 4, direct: false));
                     return true;
                 case Assembly.OpIndexes.ASM_MFCR:
                     LoadCrEax(); StoreEax(op.Rd); return true;
@@ -895,7 +968,13 @@ namespace PX86.GCEmulator.Gekko
                     {
                         // The architectural time-base aliases read the same
                         // CPU-owned value as MFTB, without a hardware callback.
-                        EmitReadTimeBase(op.SPR);
+                        EmitReadTimeBase(op.SPR, retiredBefore);
+                    }
+                    else if (op.SPR == Gekko.DEC)
+                    {
+                        EmitElapsedTicks(retiredBefore);
+                        Bytes(0xf7, 0xd8); // neg eax
+                        Bytes(0x03, 0x81); Dword((160 + Gekko.DEC) * 4); // DEC at last sync minus elapsed ticks
                     }
                     else LoadSpecialEax(op.SPR);
                     StoreEax(op.Rd);
@@ -904,7 +983,7 @@ namespace PX86.GCEmulator.Gekko
                     if (op.SPR is not (268 or 269)) return false;
                     // MFTB has its own unprivileged ISA semantics; MFSPR to
                     // the same SPR encoding still follows MFSPR protection.
-                    EmitReadTimeBase(op.SPR);
+                    EmitReadTimeBase(op.SPR, retiredBefore);
                     StoreEax(op.Rd);
                     return true;
                 case Assembly.OpIndexes.ASM_MTSPR:
@@ -999,12 +1078,27 @@ namespace PX86.GCEmulator.Gekko
             EmitRamMapValidation(store, slow);
             if (store) Bytes(0x41, 0x2b, 0x11); // offset = EA - map.vBase
 
-            // One translation, then one move pair per word, unrolled. LMW
-            // reads its base before any word lands, so an overwritten base
-            // GPR does not matter.
+            // The GPR bank and RAM use the same host word order. Copy
+            // four registers per move pair, keeping the tail inside the
+            // bank. EDX already holds the address even if LMW replaces RA.
             for (int register = op.Rd; register < 32; register++)
             {
                 int offset = (register - op.Rd) * 4;
+                if (register <= 28)
+                {
+                    if (store)
+                    {
+                        Bytes(0xf3, 0x0f, 0x6f, 0x41, (byte)(register * 4));
+                        Bytes(0xf3, 0x41, 0x0f, 0x7f); GroupRamOperand(offset);
+                    }
+                    else
+                    {
+                        Bytes(0xf3, 0x41, 0x0f, 0x6f); GroupRamOperand(offset);
+                        Bytes(0xf3, 0x0f, 0x7f, 0x41, (byte)(register * 4));
+                    }
+                    register += 3;
+                    continue;
+                }
                 if (store)
                 {
                     Bytes(0x8b, 0x41, (byte)(register * 4)); // mov eax,[GPR]

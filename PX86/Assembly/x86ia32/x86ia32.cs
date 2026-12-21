@@ -9,7 +9,7 @@ namespace PX86
         public const int Truncated = -3;
         public const int MaximumLength = 15;
 
-        [StructLayout(LayoutKind.Explicit, Size = 88)]
+        [StructLayout(LayoutKind.Explicit, Size = 40)]
         public struct ICacheEntry
         {
             [FieldOffset(0)] public ushort Index;
@@ -43,19 +43,6 @@ namespace PX86
             [FieldOffset(32)] public uint Immediate;
             [FieldOffset(36)] public ushort Selector;
             [FieldOffset(38)] public byte MandatoryPrefix;
-            [FieldOffset(40)] public nint x86DelegatePtr;
-            [FieldOffset(48)] public nint blockOwners;
-            [FieldOffset(56)] public int ownerCount;
-            [FieldOffset(60)] public uint virtualPC;
-            [FieldOffset(64)] public int x86Count;
-            [FieldOffset(68)] public byte cacheValid;
-            [FieldOffset(69)] public byte isBlockHead;
-            [FieldOffset(70)] public byte isBlockJit;
-            [FieldOffset(71)] public byte pageMayHoldCode;
-            // Optional native recovery entries. Generation in the upper word,
-            // offset+1 into the reserved recovery arena in the lower word.
-            [FieldOffset(72)] public ulong RecoveryKey;
-            [FieldOffset(80)] public int EntryPrefix;
         }
 
         // IA-32 encodings have variable length. u32Value/u32Mask describe the fixed

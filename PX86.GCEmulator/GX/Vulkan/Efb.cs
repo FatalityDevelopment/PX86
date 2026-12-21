@@ -15,7 +15,7 @@ namespace PX86.GCEmulator.GX
             uint* colors = (uint*)drawMapped[3];
             float* depths = (float*)((byte*)drawMapped[3] + RAM.SIZE_EFB_PLANE);
             gpuEfbFormat = RAM.GX_BP_REGS[0x43] & 7;
-            for (int i = 0; i < RAM.EFB_COLOR.Length; i++)
+            for (int i = 0; i < RAM.SIZE_EFB_PLANE / 4; i++)
             {
                 uint packed = RAM.EFB_COLOR[i], red, green, blue, alpha = 255;
                 switch (gpuEfbFormat)
@@ -61,7 +61,7 @@ namespace PX86.GCEmulator.GX
                 efbLayouts[i] = VkImageLayout.TransferDstOptimal;
             }
             EfbChanged = false;
-            copyResultValid = false;
+            InvalidateCopyResults();
             gpuEfbDirty = false;
             return 0;
         }
@@ -76,7 +76,7 @@ namespace PX86.GCEmulator.GX
                 // shader state; only later reads interpret the EFB with it.
                 if (gpuEfbFormat == format) return 0;
                 gpuEfbFormat = format;
-                copyResultValid = false;
+                InvalidateCopyResults();
                 EfbReadRequired = true;
                 return 0;
             }
@@ -239,7 +239,7 @@ namespace PX86.GCEmulator.GX
                 {
                     uint* colors = (uint*)drawMapped[3];
                     float* depths = (float*)((byte*)drawMapped[3] + RAM.SIZE_EFB_PLANE);
-                    for (int i = 0; i < RAM.EFB_COLOR.Length; i++)
+                    for (int i = 0; i < RAM.SIZE_EFB_PLANE / 4; i++)
                     {
                         uint packed = colors[i];
                         uint red = packed & 255, green = packed >> 8 & 255, blue = packed >> 16 & 255, alpha = packed >> 24;

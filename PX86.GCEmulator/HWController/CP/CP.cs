@@ -38,7 +38,7 @@ namespace PX86.GCEmulator.HWController
             Array.Clear(RAM.GX_CP_REGS);
             Array.Clear(RAM.GX_XF_REGS);
             Array.Clear(RAM.GX_VERTEX_FIFO);
-            Array.Clear(RAM.GX_VERTEX_RECORDS);
+            new Span<byte>(RAM.GX_VERTEX_RECORDS, RAM.SIZE_GX_VERTEX_RECORDS).Clear();
             Array.Clear(vertexFormats);
             VertexArrayRevision++;
             XFRevision++;

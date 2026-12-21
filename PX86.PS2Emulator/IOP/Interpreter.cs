@@ -75,6 +75,7 @@ namespace PX86.PS2Emulator.IOP
 
                 if (icache.u32 != raw32)
                 {
+                    icache.iIndex = runState->GlobalIndex;
                     icache.u32 = raw32;
 
                     ClearPollingRange(runState->GlobalIndex);
@@ -184,16 +185,14 @@ namespace PX86.PS2Emulator.IOP
                     {
                         if (newRAM == RAM.IOP)
                         {
-                            ICache = IOP_RAM_Cache;
-                            XCache = IOP_RAM_XCache;
+                            SelectCaches(RAM.IOP);
 
                             ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to IOP RAM, ICache swapped.");
 
                         }
                         else if (newRAM == RAM.ROM0)
                         {
-                            ICache = IOP_ROM0_Cache;
-                            XCache = IOP_ROM0_XCache;
+                            SelectCaches(RAM.ROM0);
 
                             ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to ROM0, ICache swapped.");
                         }
@@ -210,7 +209,7 @@ namespace PX86.PS2Emulator.IOP
                     runState->BaseAddress = runState->NewBaseAddress;
                     runState->GlobalIndex = runState->GlobalNewIndex;
                     runState->GlobalAddress = unchecked((int)((runState->GlobalIndex << 2) | runState->BaseAddress));
-                    runState->GlobalMaxIndex = execRAM.Length - 1;
+                    runState->GlobalMaxIndex = RAM.Words(execRAM) - 1;
                     runState->isBranching = 0;
 
                     CheckInterrupts();
@@ -234,7 +233,7 @@ namespace PX86.PS2Emulator.IOP
             runState->isInterrupted = false;
 
             doJump = runState->isBranching;
-            if ((uint)runState->GlobalIndex >= (uint)execRAM.Length)
+            if ((uint)runState->GlobalIndex >= (uint)RAM.Words(execRAM))
             {
                 if (breakOnException)
                     return EXC_AddrError_LoadFetch;
@@ -270,32 +269,38 @@ namespace PX86.PS2Emulator.IOP
 
             if (raw32 > 0)
             {
-                ref var icache = ref ICache[runState->GlobalIndex];
-                ref var xcache = ref XCache[runState->GlobalIndex];
-
-                if (icache.u32 != raw32)
+                if (!InterpreterCachesLive)
+                    rt = JITx86_R3000A.ExecuteFallback(this, runState->GlobalIndex);
+                else
                 {
-                    runState->recacheCounter++;
+                    ref var icache = ref ICache[runState->GlobalIndex];
+                    ref var xcache = ref XCache[runState->GlobalIndex];
 
-                    icache.Index = (short)R3000A.Fetch(raw32);
-                    if (icache.Index == -1)
-                        return breakOnException ? UnknownInstruction : ProcessException(EXC_ReservedInstruction);
-
-                    if (icache.Index >= 0)
+                    if (icache.u32 != raw32)
                     {
-                        xcache.Exec = ExecTable[icache.Index];
+                        icache.iIndex = runState->GlobalIndex;
+                        runState->recacheCounter++;
 
-                        if (R3000A.Instructions[icache.Index].RegisterCount > 0)
-                            R3000A.FetchRegs(raw32, icache.Index, (R3000A.ICacheEntry*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref icache), runState->BaseAddress);
+                        icache.Index = (short)R3000A.Fetch(raw32);
+                        if (icache.Index == -1)
+                            return breakOnException ? UnknownInstruction : ProcessException(EXC_ReservedInstruction);
+
+                        if (icache.Index >= 0)
+                        {
+                            xcache.Exec = ExecTable[icache.Index];
+
+                            if (R3000A.Instructions[icache.Index].RegisterCount > 0)
+                                R3000A.FetchRegs(raw32, icache.Index, (R3000A.ICacheEntry*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref icache), runState->BaseAddress);
+
+                        }
+
+                        icache.u32 = raw32;
 
                     }
 
-                    icache.u32 = raw32;
-
+                    rt = xcache.Exec(this, ref icache);
+                    //rt = icache.MiniJitExec(this, ref icache);
                 }
-
-                rt = xcache.Exec(this, ref icache);
-                //rt = icache.MiniJitExec(this, ref icache);
                 if (!runState->isInterrupted)
                 {
                     if (rt < 0)
@@ -363,16 +368,14 @@ namespace PX86.PS2Emulator.IOP
                 {
                     if (newRAM == RAM.IOP)
                     {
-                        ICache = IOP_RAM_Cache;
-                        XCache = IOP_RAM_XCache;
+                        SelectCaches(RAM.IOP);
 
                         ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to IOP RAM, ICache swapped.");
 
                     }
                     else if (newRAM == RAM.ROM0)
                     {
-                        ICache = IOP_ROM0_Cache;
-                        XCache = IOP_ROM0_XCache;
+                        SelectCaches(RAM.ROM0);
 
                         ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to ROM0, ICache swapped.");
                     }
@@ -390,7 +393,7 @@ namespace PX86.PS2Emulator.IOP
 
                 runState->GlobalIndex = runState->GlobalNewIndex;
                 runState->GlobalAddress = unchecked((int)((runState->GlobalIndex << 2) | runState->BaseAddress));
-                runState->GlobalMaxIndex = execRAM.Length - 1;
+                runState->GlobalMaxIndex = RAM.Words(execRAM) - 1;
 
                 runState->isBranching = 0;
 

@@ -9,7 +9,7 @@ namespace PX86.SNESEmulator.HWController
 
     // SPC700 DSP: BRR decode, eight voices, envelopes, pitch/noise modulation and echo.
     // Register values belong to APUPorts. ARAM remains byte-backed and authoritative.
-    public sealed partial class DSP
+    public sealed unsafe partial class DSP
     {
         private const int OutputPeriod = 32;
         private static readonly int[] Rates =

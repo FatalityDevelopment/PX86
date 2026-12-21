@@ -273,7 +273,8 @@ namespace PX86
                     while (received < fetch)
                     {
                         int lengthToRead = Math.Min(4096, fetch - received);
-                        byte[] segment = debugger.ReadMemory(memoryRegion, memoryOffset - (uint)prefix + (uint)received, lengthToRead);
+                        byte[] segment;
+                        lock (UnifiedMemory.PageLock) { UnifiedMemory.Commit(); segment = debugger.ReadMemory(memoryRegion, memoryOffset - (uint)prefix + (uint)received, lengthToRead); }
                         if (segment.Length != lengthToRead) break;
                         Buffer.BlockCopy(segment, 0, data, received, segment.Length);
                         received += segment.Length;
@@ -342,7 +343,8 @@ namespace PX86
                 if (processors.Length != 0)
                 {
                     processor = Math.Clamp(processor, 0, processors.Length - 1);
-                    string registerText = debugger.ReadRegisters(processor).Replace("\r", "");
+                    string registerText;
+                    lock (UnifiedMemory.PageLock) { UnifiedMemory.Commit(); registerText = debugger.ReadRegisters(processor).Replace("\r", ""); }
                     if (registerText.Contains('=') && (registerText.Contains(';') || registerText.Contains("pc=")))
                     {
                         foreach (string item in registerText.Replace('\n', ';').Split(';', StringSplitOptions.RemoveEmptyEntries))
@@ -804,6 +806,7 @@ namespace PX86
             {
                 Consoles.PS2 or Consoles.GBA or Consoles.N64 or Consoles.PS1 => 4,
                 Consoles.Xbox when processor != 0 => 4,
+                Consoles.Dreamcast => processor == 0 ? 2 : 4,
                 _ => 1
             };
             if (processorAssemblyRegion != -2)
@@ -833,11 +836,12 @@ namespace PX86
             if (vu) processorAssemblyAddress &= ~7UL;
 
             int fetch = Math.Min(4096, (AvailableRows + 2) * (xboxCpu ? 15 : variableLength ? 4 : 8));
-            byte[] data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch);
+            byte[] data;
+            lock (UnifiedMemory.PageLock) { UnifiedMemory.Commit(); data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch); }
             if (data.Length == 0 && processorAssemblyFollowPC && processorAssemblyAddress != pc)
             {
                 processorAssemblyAddress = vu ? pc & ~7UL : pc;
-                data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch);
+                lock (UnifiedMemory.PageLock) { UnifiedMemory.Commit(); data = debugger.ReadExecution(processor, processorAssemblyAddress, fetch); }
             }
             List<string> nextLines = new List<string>(AvailableRows + 1);
             List<ulong> nextAddresses = new List<ulong>(AvailableRows + 1);
@@ -1625,7 +1629,8 @@ namespace PX86
                     start = 10 + byteIndex * 3;
                 }
                 else if (viewMode == 0 && column >= 29) return;
-                byte[] value = debugger.ReadMemory(memoryRegion, offset, len);
+                byte[] value;
+                lock (UnifiedMemory.PageLock) { UnifiedMemory.Commit(); value = debugger.ReadMemory(memoryRegion, offset, len); }
                 if (value.Length != len) return;
                 editKind = 2; editOffset = offset; editLength = len; editLine = row;
                 editText = viewMode >= 2 ? FormatAlignedValue(value, 0, len) : viewMode == 0 ? FormatAssemblyValue(value, 0, len) : Convert.ToHexString(value);

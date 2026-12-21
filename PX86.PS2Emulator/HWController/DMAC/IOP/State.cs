@@ -73,35 +73,29 @@ namespace PX86.PS2Emulator.HWController
             WriteUInt64(data, ref offset, request.RemainingBytes);
         }
 
-        private DmaRequest ReadRequest(byte[] data, ref int offset)
+        private static IopDmaRequestNative ReadRequest(byte[] data, ref int offset)
         {
-            DmaRequest request = RentRequest();
+            IopDmaRequestNative request = default;
             request.Sequence = ReadUInt64(data, ref offset);
             request.Channel = ReadInt32(data, ref offset);
             request.Madr = ReadUInt32(data, ref offset);
             request.Bcr = ReadUInt32(data, ref offset);
             request.Chcr = ReadUInt32(data, ref offset);
             request.Tadr = ReadUInt32(data, ref offset);
-            request.Started = data[offset++] != 0;
-            request.ForceCompleteOnly = data[offset++] != 0;
-            request.CompletionScheduled = data[offset++] != 0;
-            request.DeviceArmed = data[offset++] != 0;
+            request.Started = data[offset++] != 0 ? 1 : 0;
+            request.ForceCompleteOnly = data[offset++] != 0 ? 1 : 0;
+            request.CompletionScheduled = data[offset++] != 0 ? 1 : 0;
+            request.DeviceArmed = data[offset++] != 0 ? 1 : 0;
             request.RemainingBytes = ReadUInt64(data, ref offset);
             return request;
         }
 
         private void ClearRequestsForStateLoad()
         {
-            for (int channel = 0; channel < 13; channel++)
+            for (int channel = 0; channel < Channels; channel++)
             {
-                if (activeRequests[channel] != null)
-                {
-                    ReturnRequest(activeRequests[channel]);
-                    activeRequests[channel] = null;
-                }
-
-                while (pending[channel].Count != 0)
-                    ReturnRequest(pending[channel].Dequeue());
+                ClearActive(channel);
+                ClearPending(channel);
             }
         }
 
@@ -126,10 +120,10 @@ namespace PX86.PS2Emulator.HWController
             for (int channel = 0; channel < 13; channel++)
             {
                 size += 1;
-                if (activeRequests[channel] != null)
+                if (!Active(channel).IsNull)
                     size += SavedRequestSize;
 
-                size += 4 + (pending[channel].Count * SavedRequestSize);
+                size += 4 + (PendingCount(channel) * SavedRequestSize);
             }
 
             byte[] data = new byte[size];
@@ -169,14 +163,14 @@ namespace PX86.PS2Emulator.HWController
 
             for (int channel = 0; channel < 13; channel++)
             {
-                DmaRequest active = activeRequests[channel];
-                data[offset++] = (byte)(active != null ? 1 : 0);
-                if (active != null)
+                DmaRequest active = Active(channel);
+                data[offset++] = (byte)(!active.IsNull ? 1 : 0);
+                if (!active.IsNull)
                     WriteRequest(data, ref offset, active);
 
-                WriteInt32(data, ref offset, pending[channel].Count);
-                foreach (DmaRequest request in pending[channel])
-                    WriteRequest(data, ref offset, request);
+                WriteInt32(data, ref offset, PendingCount(channel));
+                for (int i = 0; i < PendingCount(channel); i++)
+                    WriteRequest(data, ref offset, new DmaRequest(PendingBlock(channel, i)));
             }
 
             return data;
@@ -227,11 +221,14 @@ namespace PX86.PS2Emulator.HWController
             for (int channel = 0; channel < 13; channel++)
             {
                 if (stateData[offset++] != 0)
-                    activeRequests[channel] = ReadRequest(stateData, ref offset);
+                {
+                    *ActiveBlock(channel) = ReadRequest(stateData, ref offset);
+                    S->ActiveMask |= 1u << channel;
+                }
 
                 int pendingCount = ReadInt32(stateData, ref offset);
                 for (int i = 0; i < pendingCount; i++)
-                    pending[channel].Enqueue(ReadRequest(stateData, ref offset));
+                    Enqueue(channel, ReadRequest(stateData, ref offset));
             }
 
             // The scheduler restores the original callback and deadline after all devices.

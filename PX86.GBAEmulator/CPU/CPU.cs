@@ -15,7 +15,7 @@ namespace PX86.GBAEmulator.CPU
         public string LastError = string.Empty;
         private readonly NoBios noBios;
         private const uint CacheIWRAM = 0x40000;
-        private const uint CacheEntries = CacheIWRAM + 0x8000;
+        internal const uint CacheEntries = CacheIWRAM + 0x8000;
         private const uint NoCache = uint.MaxValue;
         private ARM7TDMI.ICacheEntry* decodeCache;
         // Only nested firmware callbacks use a stop address inside BIOS space.
@@ -27,11 +27,7 @@ namespace PX86.GBAEmulator.CPU
             uint target = runState->Address;
             if (!UseBIOS && target < 0x4000 && target != activeRunStopAddress)
             {
-                if (noBios.IRQActive && (target == 0x1C || target == 0x18))
-                {
-                    noBios.FinishIRQ();
-                }
-                else if (!noBios.TryExecuteRedirect(target, out int redirectResult))
+                if (!noBios.TryExecuteRedirect(target, out int redirectResult))
                 {
                     LastError = $"GBA BIOS HLE: unmapped firmware branch 0x{target:X8} from 0x{sourceAddress:X8}, opcode 0x{runState->Opcode:X8}, LR 0x{GPr[LR].u32:X8}.";
                     return HardwareUnavailable;
@@ -81,8 +77,6 @@ namespace PX86.GBAEmulator.CPU
                 NativeMemory.Free(runState);
 
             runState = null;
-            if (decodeCache != null)
-                NativeMemory.Free(decodeCache);
             decodeCache = null;
             if (registerPin.IsAllocated)
                 registerPin.Free();

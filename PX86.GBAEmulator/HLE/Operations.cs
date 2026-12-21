@@ -6,52 +6,16 @@ namespace PX86.GBAEmulator.CPU
     {
         private unsafe sealed partial class NoBios
         {
+            // BIOS SWI 04: R0=1 discards old flags first; the halfword mask is used as given.
             private int IntrWait()
             {
-                uint mask = cpu.GPr[1].u32;
-                bool clear = cpu.GPr[0].u32 != 0;
-                if (mask == 0 || (mask & ~0x3fffu) != 0)
-                {
-                    cpu.LastError = $"GBA HLE IntrWait: invalid interrupt mask 0x{mask:X8}.";
-                    return HardwareUnavailable;
-                }
-
-                if (clear)
-                {
-                    ushort previous = (ushort)(RAM.IWRAM[0x7ff8] | (RAM.IWRAM[0x7ff9] << 8));
-                    previous &= (ushort)~mask;
-                    RAM.IWRAM[0x7ff8] = (byte)previous;
-                    RAM.IWRAM[0x7ff9] = (byte)(previous >> 8);
-                }
-
-                cpu.bus.cpuio.IME = true;
-                WaitMask = (ushort)mask;
-                WaitCompleted();
-                return 0;
+                return BeginIntrWait(cpu.GPr[1].u32, cpu.GPr[0].u32 != 0);
             }
 
+            // BIOS SWI 05: IntrWait(1, 1).
             private int VBlankIntrWait()
             {
-                uint mask = 1u;
-                bool clear = true;
-                if (mask == 0 || (mask & ~0x3fffu) != 0)
-                {
-                    cpu.LastError = $"GBA HLE IntrWait: invalid interrupt mask 0x{mask:X8}.";
-                    return HardwareUnavailable;
-                }
-
-                if (clear)
-                {
-                    ushort previous = (ushort)(RAM.IWRAM[0x7ff8] | (RAM.IWRAM[0x7ff9] << 8));
-                    previous &= (ushort)~mask;
-                    RAM.IWRAM[0x7ff8] = (byte)previous;
-                    RAM.IWRAM[0x7ff9] = (byte)(previous >> 8);
-                }
-
-                cpu.bus.cpuio.IME = true;
-                WaitMask = (ushort)mask;
-                WaitCompleted();
-                return 0;
+                return BeginIntrWait(1, true);
             }
 
             private int Div()
@@ -100,6 +64,11 @@ namespace PX86.GBAEmulator.CPU
                 bool fill = (flags & 0x01000000) != 0;
                 int width = (flags & 0x04000000) != 0 ? 32 : 16;
                 uint count = flags & 0x1fffffu;
+                if ((source & 0x0E000000) == 0)
+                {
+                    return 0;
+                }
+
                 source &= width == 32 ? ~3u : ~1u;
                 destination &= width == 32 ? ~3u : ~1u;
                 uint fillValue = 0;
@@ -135,6 +104,11 @@ namespace PX86.GBAEmulator.CPU
                 int width = 32;
                 uint count = flags & 0x1fffffu;
                 count = (count + 7) & ~7u;
+                if ((source & 0x0E000000) == 0)
+                {
+                    return 0;
+                }
+
                 source &= width == 32 ? ~3u : ~1u;
                 destination &= width == 32 ? ~3u : ~1u;
                 uint fillValue = 0;
@@ -168,10 +142,10 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint header = cpu.GPr[DATA].u32;
                 source += 4;
-                if ((header & 255) != 0x10 || (header >> 8) > 0x200000)
+                // The firmware only refuses BIOS-region sources; the type byte is not checked.
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA HLE LZ77: invalid compression header.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 uint length = header >> 8;
@@ -196,12 +170,7 @@ namespace PX86.GBAEmulator.CPU
                         token |= cpu.GPr[DATA].u32;
                         int count = (int)(token >> 12) + 3;
                         uint distance = (token & 0xfff) + 1;
-                        if (distance > position)
-                        {
-                            cpu.LastError = "GBA HLE LZ77: back-reference outside decoded output.";
-                            return HardwareUnavailable;
-                        }
-
+                        // A reference before the output start reads whatever memory precedes it.
                         while (count-- > 0 && position < length)
                         {
                             uint prior = position - distance;
@@ -222,10 +191,10 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint header = cpu.GPr[DATA].u32;
                 source += 4;
-                if ((header & 255) != 0x10 || (header >> 8) > 0x200000)
+                // The firmware only refuses BIOS-region sources; the type byte is not checked.
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA HLE LZ77: invalid compression header.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 uint length = header >> 8;
@@ -261,12 +230,7 @@ namespace PX86.GBAEmulator.CPU
                         token |= cpu.GPr[DATA].u32;
                         int count = (int)(token >> 12) + 3;
                         uint distance = (token & 0xfff) + 1;
-                        if (distance > position)
-                        {
-                            cpu.LastError = "GBA HLE LZ77: back-reference outside decoded output.";
-                            return HardwareUnavailable;
-                        }
-
+                        // A reference before the output start reads whatever memory precedes it.
                         while (count-- > 0 && position < length)
                         {
                             uint prior = position - distance;
@@ -312,10 +276,9 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint header = cpu.GPr[DATA].u32;
                 source += 4;
-                if ((header & 255) != 0x30 || (header >> 8) > 0x200000)
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA HLE RLE: invalid compression header.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 uint length = header >> 8;
@@ -357,10 +320,9 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint header = cpu.GPr[DATA].u32;
                 source += 4;
-                if ((header & 255) != 0x30 || (header >> 8) > 0x200000)
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA HLE RLE: invalid compression header.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 uint length = header >> 8;
@@ -428,32 +390,35 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Write_CPU(cpu, 0x04000000, DATA, 16);
                 if ((flags & 1) != 0)
                 {
-                    Array.Clear(RAM.EWRAM);
+                    new Span<byte>(RAM.EWRAM, RAM.SIZE_EWRAM).Clear();
                 }
 
                 if ((flags & 2) != 0)
                 {
-                    Array.Clear(RAM.IWRAM, 0, RAM.IWRAM.Length - 0x200);
+                    new Span<byte>(RAM.IWRAM, RAM.SIZE_IWRAM - 0x200).Clear();
                 }
 
                 if ((flags & 4) != 0)
                 {
-                    Array.Clear(RAM.Palette);
+                    new Span<byte>(RAM.Palette, RAM.SIZE_Palette).Clear();
                 }
 
                 if ((flags & 8) != 0)
                 {
-                    Array.Clear(RAM.VRAM);
+                    new Span<byte>(RAM.VRAM, RAM.SIZE_VRAM).Clear();
                 }
 
                 if ((flags & 16) != 0)
                 {
-                    Array.Clear(RAM.OAM);
+                    new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
                 }
 
                 if ((flags & 0x20) != 0)
                 {
+                    // SIO registers cleared and RCNT switched to general-purpose mode.
                     Array.Clear(cpu.bus.Registers, 0x120, 0x40);
+                    cpu.bus.ResetSerial();
+                    cpu.bus.Registers[0x135] = 0x80;
                 }
 
                 if ((flags & 0x40) != 0)
@@ -499,15 +464,25 @@ namespace PX86.GBAEmulator.CPU
             private int SoftReset()
             {
                 bool startInRAM = RAM.IWRAM[0x7ffa] != 0;
-                Array.Clear(RAM.IWRAM, 0x7e00, 0x200);
+                new Span<byte>(RAM.IWRAM + 0x7e00, 0x200).Clear();
+                // Stacks set, R0-R12 and the SVC/IRQ LR and SPSR cleared, System mode, ARM state.
                 cpu.SetStatus(0x13);
                 cpu.GPr[SP].u32 = 0x03007fe0;
+                cpu.GPr[LR].u32 = 0;
+                *cpu.SPSR = 0;
                 cpu.SetStatus(0x12);
                 cpu.GPr[SP].u32 = 0x03007fa0;
+                cpu.GPr[LR].u32 = 0;
+                *cpu.SPSR = 0;
                 cpu.SetStatus(0x1f);
                 cpu.GPr[SP].u32 = 0x03007f00;
+                for (int register = 0; register <= 12; register++)
+                {
+                    cpu.GPr[register].u32 = 0;
+                }
+
                 WaitMask = 0;
-                IRQActive = false;
+                WaitAddress = NotWaiting;
                 cpu.runState->Halted = false;
                 cpu.runState->Stopped = false;
                 cpu.runState->Address = (startInRAM ? 0x02000000u : 0x08000000u) & ((*cpu.CPSR & T) != 0 ? ~1u : ~3u);
@@ -729,10 +704,10 @@ namespace PX86.GBAEmulator.CPU
                 uint flags = cpu.GPr[DATA].u32;
                 uint offset = flags & 0x7FFFFFFF;
                 bool applyOffsetToZero = (flags & 0x80000000) != 0;
+                // BIOS-region sources are refused; unsupported widths unpack nothing.
                 if (source < 0x02000000 || (inputBits != 1 && inputBits != 2 && inputBits != 4 && inputBits != 8) || (outputBits != 1 && outputBits != 2 && outputBits != 4 && outputBits != 8 && outputBits != 16 && outputBits != 32))
                 {
-                    cpu.LastError = "GBA BIOS BitUnPack: invalid source or packing widths.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 uint inputMask = (1u << inputBits) - 1;
@@ -777,10 +752,20 @@ namespace PX86.GBAEmulator.CPU
                 uint header = cpu.GPr[DATA].u32;
                 int symbolBits = (int)(header & 15);
                 uint length = header >> 8;
-                if (source < 0x02000000 || (symbolBits != 4 && symbolBits != 8) || length > 0x200000)
+                if ((source & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA BIOS HuffUnComp: invalid source or compression header.";
-                    return HardwareUnavailable;
+                    return 0;
+                }
+
+                // A zero data size decodes bytes; sizes that do not tile a word decode nothing.
+                if (symbolBits == 0)
+                {
+                    symbolBits = 8;
+                }
+
+                if (symbolBits == 1 || 32 % symbolBits != 0)
+                {
+                    return 0;
                 }
 
                 cpu.bus.Read_CPU(cpu, source + 4, DATA, 8);
@@ -794,7 +779,6 @@ namespace PX86.GBAEmulator.CPU
                 uint output = 0;
                 uint written = 0;
                 uint node = root;
-                uint treeEnd = source + 4 + treeLength;
                 while (written < length)
                 {
                     if (bitsLeft == 0)
@@ -811,11 +795,6 @@ namespace PX86.GBAEmulator.CPU
                     cpu.bus.Read_CPU(cpu, node, DATA, 8);
                     uint entry = cpu.GPr[DATA].u32;
                     uint next = (node & ~1u) + ((entry & 63) + 1) * 2 + (uint)bit;
-                    if (next >= treeEnd)
-                    {
-                        cpu.LastError = "GBA BIOS HuffUnComp: tree node exceeds tree table.";
-                        return HardwareUnavailable;
-                    }
 
                     bool leaf = (entry & (bit == 0 ? 0x80u : 0x40u)) != 0;
                     if (!leaf)
@@ -851,10 +830,9 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint length = cpu.GPr[DATA].u32 >> 8;
                 source += 4;
-                if (length > 0x200000 || source < 0x02000000)
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA BIOS Diff8bitUnFilterWram: invalid input.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 byte previous = 0;
@@ -878,10 +856,9 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint length = cpu.GPr[DATA].u32 >> 8;
                 source += 4;
-                if (length > 0x200000 || source < 0x02000000)
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA BIOS Diff8bitUnFilterVram: invalid input.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 byte previous = 0;
@@ -909,10 +886,9 @@ namespace PX86.GBAEmulator.CPU
                 cpu.bus.Read_CPU(cpu, source, DATA, 32);
                 uint length = cpu.GPr[DATA].u32 >> 8;
                 source += 4;
-                if (length > 0x200000 || source < 0x02000000)
+                if ((cpu.GPr[0].u32 & 0x0E000000) == 0)
                 {
-                    cpu.LastError = "GBA BIOS Diff16bitUnFilter: invalid input.";
-                    return HardwareUnavailable;
+                    return 0;
                 }
 
                 ushort previous = 0;
@@ -948,12 +924,8 @@ namespace PX86.GBAEmulator.CPU
             // BIOS SWI 1A: establish the firmware's RAM sound-driver state and FIFO DMA.
             private int SoundDriverInit()
             {
-                uint area = cpu.GPr[0].u32;
-                if (area < 0x02000000 || area >= 0x04000000 || (area & 3) != 0)
-                {
-                    cpu.LastError = "GBA BIOS SoundDriverInit: invalid sound work-area pointer.";
-                    return HardwareUnavailable;
-                }
+                // The firmware uses the work-area pointer as given, without validation.
+                uint area = cpu.GPr[0].u32 & ~3u;
 
                 cpu.GPr[DATA].u32 = 0;
                 cpu.bus.Write_CPU(cpu, 0x040000C6, DATA, 16);
@@ -1016,12 +988,8 @@ namespace PX86.GBAEmulator.CPU
             {
                 cpu.bus.Read_CPU(cpu, 0x03007FF0, DATA, 32);
                 uint area = cpu.GPr[DATA].u32;
-                uint rate = (cpu.GPr[0].u32 >> 16) & 15;
-                if (rate < 1 || rate > 12)
-                {
-                    cpu.LastError = $"GBA BIOS SoundDriverFrequency: invalid rate {rate}.";
-                    return HardwareUnavailable;
-                }
+                // Rate codes outside the 12-entry table select its nearest end.
+                uint rate = Math.Clamp((cpu.GPr[0].u32 >> 16) & 15, 1u, 12u);
 
                 ReadOnlySpan<ushort> samplesPerFrame = [96, 132, 176, 224, 264, 304, 352, 448, 528, 608, 672, 704];
                 uint samples = samplesPerFrame[(int)rate - 1];
@@ -2532,8 +2500,11 @@ namespace PX86.GBAEmulator.CPU
                                 }
                                 else
                                 {
-                                    cpu.LastError = $"GBA BIOS music track has invalid running status 0x{command:X2}.";
-                                    return HardwareUnavailable;
+                                    // Data byte with no running status: the pointer does not advance,
+                                    // so the track stalls on it one tick at a time.
+                                    cpu.GPr[DATA].u32 = 1;
+                                    cpu.bus.Write_CPU(cpu, track + 1, DATA, 8);
+                                    continue;
                                 }
                             }
 
@@ -3751,12 +3722,15 @@ namespace PX86.GBAEmulator.CPU
                 cpu.GPr[SP].u32 = 0x03007F00;
                 cpu.runState->Halted = false;
                 cpu.runState->Stopped = false;
+                cpu.bus.ppu.ResetRegisters();
+                cpu.bus.Registers[0x300] = 1;
+                cpu.bus.BIOSLatch = LatchBoot;
                 cpu.runState->Address = 0x08000000;
                 cpu.runState->Sequential = false;
                 cpu.runState->Count += cpu.bus.AccessCycles(cpu.runState->Address, 32, false);
                 cpu.runState->Count += cpu.bus.AccessCycles(cpu.runState->Address, 32, true);
                 WaitMask = 0;
-                IRQActive = false;
+                WaitAddress = NotWaiting;
                 return 0;
             }
 

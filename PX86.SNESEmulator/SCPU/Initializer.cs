@@ -21,7 +21,7 @@ namespace PX86.SNESEmulator.SCPU
             runState = (RuntimeState*)Marshal.AllocHGlobal(sizeof(RuntimeState));
             *runState = default;
 
-            decodeCache = (W65C816.ICacheEntry*)NativeMemory.AllocZeroed((nuint)Memory.RAM.SIZE_WRAM, (nuint)sizeof(W65C816.ICacheEntry));
+            decodeCache = (W65C816.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.SCPU_ICACHE);
             InitializeExecTable();
             // Reset is performed after the host loads a cartridge.
         }

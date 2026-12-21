@@ -22,7 +22,6 @@ namespace PX86.SNESEmulator.SCPU
 
         public void Dispose()
         {
-            if (decodeCache != null) NativeMemory.Free(decodeCache);
             decodeCache = null;
             if (runState != null)
             {

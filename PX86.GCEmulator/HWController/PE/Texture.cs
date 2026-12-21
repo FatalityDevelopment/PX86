@@ -2,7 +2,7 @@ using PX86.GCEmulator.Memory;
 
 namespace PX86.GCEmulator.HWController
 {
-    public static partial class PE
+    public static unsafe partial class PE
     {
         public static int TransferTexture(uint value, bool palette)
         {
@@ -26,7 +26,7 @@ namespace PX86.GCEmulator.HWController
 
             if (!split)
             {
-                Array.Copy(RAM.MAIN_RAM, (int)(source >> 2), RAM.GX_TMEM, (int)(even >> 2), (int)(bytes >> 2));
+                new ReadOnlySpan<uint>(RAM.MAIN_RAM + (int)(source >> 2), (int)(bytes >> 2)).CopyTo(new Span<uint>(RAM.GX_TMEM + (int)(even >> 2), (int)(bytes >> 2)));
                 TextureSourceRevision++;
                 return 0;
             }
@@ -35,8 +35,8 @@ namespace PX86.GCEmulator.HWController
             // line. Each destination advances by one TMEM line per tile.
             for (uint line = 0; line < lines; line++)
             {
-                Array.Copy(RAM.MAIN_RAM, (int)(source >> 2), RAM.GX_TMEM, (int)(even >> 2), 8);
-                Array.Copy(RAM.MAIN_RAM, (int)((source + 32) >> 2), RAM.GX_TMEM, (int)(odd >> 2), 8);
+                new ReadOnlySpan<uint>(RAM.MAIN_RAM + (int)(source >> 2), 8).CopyTo(new Span<uint>(RAM.GX_TMEM + (int)(even >> 2), 8));
+                new ReadOnlySpan<uint>(RAM.MAIN_RAM + (int)((source + 32) >> 2), 8).CopyTo(new Span<uint>(RAM.GX_TMEM + (int)(odd >> 2), 8));
                 source += 64;
                 even += 32;
                 odd += 32;

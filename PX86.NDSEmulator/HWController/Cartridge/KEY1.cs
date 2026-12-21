@@ -64,9 +64,8 @@ namespace PX86.NDSEmulator.HWController
         {
             uint id;
             fixed (byte* rom = ROM) id = *(uint*)(rom + 12);
-            fixed (byte* bios = RAM.ARM7_BIOS)
             fixed (uint* destination = key)
-                Buffer.MemoryCopy(bios + 0x30, destination, 0x1048, 0x1048);
+                Buffer.MemoryCopy(RAM.ARM7_BIOS + 0x30, destination, 0x1048, 0x1048);
             uint* code = stackalloc uint[3];
             code[0] = id;
             code[1] = id >> 1;

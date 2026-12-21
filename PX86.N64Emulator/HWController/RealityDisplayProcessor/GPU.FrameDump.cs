@@ -7,7 +7,7 @@ namespace PX86.N64Emulator.HWController
     // DIAG: headless frame capture for renderer comparisons. PX86_N64_FRAMEDUMP is a comma
     // list of presented-frame numbers; at each, the VI output image (render resolution) is
     // copied back and written to <cwd>/dumps/frame_<n>.ppm. Delete this file and its two
-    // // DIAG call sites (RecordVI, Present) to remove it.
+    // DIAG call sites (RecordPresentation, Present) to remove it.
     public sealed unsafe partial class RDPVulkan
     {
         private static readonly ulong[] diagDumpFrames = ParseDumpFrames();
@@ -30,7 +30,7 @@ namespace PX86.N64Emulator.HWController
             return list.ToArray();
         }
 
-        // Called at the end of RecordVI with the output image in TransferSrcOptimal.
+        // Capture the actual image selected for presentation, before upscaling.
         private void DiagRecordFrameDump(int width, int height)
         {
             diagDumpRecorded = false;

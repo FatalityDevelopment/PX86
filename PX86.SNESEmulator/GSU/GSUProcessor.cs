@@ -17,7 +17,6 @@ namespace PX86.SNESEmulator.GSU
 
         public void Dispose()
         {
-            if (decodeCache != null) System.Runtime.InteropServices.NativeMemory.Free(decodeCache);
             if (runState != null) System.Runtime.InteropServices.NativeMemory.Free(runState);
             decodeCache = null;
             runState = null;

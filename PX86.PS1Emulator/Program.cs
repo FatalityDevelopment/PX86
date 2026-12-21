@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using PX86.PINE;
+using PX86.Grpc;
 using PX86.PS1Emulator.GPU;
 using PX86.PS1Emulator.Memory;
 using Processor = PX86.PS1Emulator.CPU.CPU;
@@ -11,7 +11,7 @@ namespace PX86.PS1Emulator
     {
         private const string ConsoleName = PX86.Menus.ConsoleSettings.Playstation1.Console;
         private const int CpuSliceCycles = 256;
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
         public static Program? instance;
         private readonly GraphicsSystem gs;
         internal PS1Vulkan renderer = null!;
@@ -32,6 +32,7 @@ namespace PX86.PS1Emulator
 
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -48,7 +49,7 @@ namespace PX86.PS1Emulator
             Directory.CreateDirectory(Path.Combine(directory, "RomData"));
             renderer = new PS1Vulkan(gs);
             renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("PS1", 2, renderer.Init) < 0)
             {
                 ErrorMessageString = renderer.ErrorContext;
                 renderer.Dispose();
@@ -230,6 +231,7 @@ namespace PX86.PS1Emulator
             ErrorMessageString = string.Empty;
             if (freshBoot || !paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 string? selected = Settings.GetString("bios_file", ConsoleName);
                 if (string.IsNullOrWhiteSpace(selected))
                 {
@@ -245,7 +247,7 @@ namespace PX86.PS1Emulator
                         ErrorMessageString = "PlayStation BIOS must be exactly 512 KiB.";
                         return Processor.NotImplementedYet;
                     }
-                    Buffer.BlockCopy(bios, 0, RAM.ROM0, 0, bios.Length);
+                    bios.CopyTo(new Span<byte>(RAM.ROM0, bios.Length));
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
                 {
@@ -260,7 +262,7 @@ namespace PX86.PS1Emulator
                     return gpuResult;
                 }
 
-                Array.Clear(RAM.MainRAM);
+                new Span<uint>(RAM.MainRAM, (int)(RAM.SIZE_RAM / 4)).Clear();
                 gte.Reset();
                 cpu.Reset();
                 Debugger.Debugger.ReapplyBreakpoints();
@@ -712,6 +714,9 @@ namespace PX86.PS1Emulator
             hw.sio.Dispose();
             cpu.Dispose();
             gte.Dispose();
+            // Statics that would keep the whole machine in memory until the next one replaces them.
+            CPU.CPU.instance = null!;
+            instance = null!;
             initialized = false;
         }
     }
@@ -720,7 +725,7 @@ namespace PX86.PS1Emulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.PS1, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.PS1, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.PS1, PX86.Menus.ConsoleSettings.Playstation1.Console, "Console-00.png",
                 new PX86.Menus.ConsoleSettings.Playstation1(),
                 [

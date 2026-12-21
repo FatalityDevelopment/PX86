@@ -2,7 +2,7 @@ using PX86.PS1Emulator.Memory;
 
 namespace PX86.PS1Emulator.HWController
 {
-    public sealed partial class SIO
+    public sealed unsafe partial class SIO
     {
         private readonly byte[,] receive = new byte[2, 8];
         private readonly int[] read = new int[2];
@@ -68,6 +68,55 @@ namespace PX86.PS1Emulator.HWController
         }
 
         private readonly Pad[] pads = [new() { connected = true }, new()];
+
+        // Host pads in the two controller ports (Controllers input mode); the keyboard drives the pads otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.Playstation1.Console, PX86.Menus.ConsoleSettings.Playstation1.Pad);
+        // Active-low button bits for each layout control, in Playstation1.Pad order (Analog and the sticks have none).
+        private static readonly uint[] PadBits =
+            [0x4000, 0x2000, 0x8000, 0x1000, 0x0400, 0x0800, 0x0100, 0x0200, 0x0001, 0x0008, 0x0002, 0x0004, 0, 0x0010, 0x0040, 0x0080, 0x0020];
+        private const int PadAnalog = 12, LeftUp = 17, LeftDown = 18, LeftLeft = 19, LeftRight = 20, RightUp = 21, RightDown = 22, RightLeft = 23, RightRight = 24;
+        private bool padsDriven;
+
+        // Plugs the pads as the input mode says and publishes the polled host pads.
+        // Called at the start of each controller transaction.
+        private void SyncPads()
+        {
+            if (!Pads.Active)
+            {
+                if (!padsDriven) return;
+                // Back to keyboard: controller 1 is inserted in port 1 again, controller 2 per its setting.
+                padsDriven = false;
+                lock (inputSync)
+                {
+                    controller1Port = 1;
+                    pads[0].connected = true;
+                    pads[1].connected = Settings.GetString("controller2_enabled", PX86.Menus.ConsoleSettings.Playstation1.Console) == "1";
+                    foreach (Pad pad in pads) { pad.buttons = pad.digitalButtons = 0xFFFF; pad.sticks = 0x80808080; pad.heldControls = 0; }
+                }
+                return;
+            }
+            padsDriven = true;
+            Pads.Poll();
+            lock (inputSync)
+            {
+                controller1Port = 1;
+                for (int port = 0; port < pads.Length; port++)
+                {
+                    Pad pad = pads[port];
+                    pad.connected = Pads.Connected(port);
+                    if (!pad.connected) continue;
+                    ushort digital = (ushort)~Pads.Buttons(port, PadBits);
+                    pad.buttons = pad.digitalButtons = digital;
+                    uint held = Pads.IsPressed(port, PadAnalog) ? 1u << 26 : 0;
+                    if (held != 0 && (pad.heldControls & (1u << 26)) == 0)
+                        Interlocked.Increment(ref pad.analogSequence);
+                    pad.heldControls = held;
+                    uint lx = Pads.AxisByte(port, LeftLeft, LeftRight), ly = Pads.AxisByte(port, LeftUp, LeftDown);
+                    uint rx = Pads.AxisByte(port, RightLeft, RightRight), ry = Pads.AxisByte(port, RightUp, RightDown);
+                    pad.sticks = rx | (ry << 8) | (lx << 16) | (ly << 24);
+                }
+            }
+        }
         private volatile int controller1Port = 1;
         public (bool Inserted, int Port) ControllerPadState => (pads[0].connected, controller1Port);
 
@@ -174,6 +223,7 @@ namespace PX86.PS1Emulator.HWController
                 pad.padWatchdog = 0;
                 pad.seenAnalogSequence = Volatile.Read(ref pad.analogSequence);
                 Array.Fill(pad.motorMap, (byte)0xFF);
+                Array.Clear(pad.padResponse);
             }
             ackCycles = 0;
             ackPending = false;
@@ -252,7 +302,7 @@ namespace PX86.PS1Emulator.HWController
                 0xA4 or 0xA5 => 0x12,
                 _ => key
             };
-            if ((uint)key >= (uint)pressed.Length)
+            if ((uint)key >= (uint)pressed.Length || Pads.Active)
                 return;
 
             lock (inputSync)
@@ -532,6 +582,7 @@ namespace PX86.PS1Emulator.HWController
                 byte response = 0xFF;
                 bool acknowledge = false;
 
+                if (position == 0) SyncPads();
                 // SIO0 selects the controller or memory card on the chosen physical port.
                 int physicalPort = (int)((control >> 13) & 1) + 1;
                 int padIndex = pads[0].connected && physicalPort == controller1Port ? 0 : physicalPort == 2 ? 1 : -1;

@@ -12,6 +12,8 @@ namespace PX86
         public static volatile string UI_GAME_TITLE = "";
         public static volatile int UI_STATE_SLOT = -1;
         public static volatile bool UI_MSG_READY;
+        // A resumed session can hit a breakpoint before the caller sees Running.
+        internal static int ResumeCompletions;
         private static volatile bool UI_ACK_PENDING;
         private static volatile bool UI_ACK_READY;
         private static volatile bool UI_ACK_SUCCESS;
@@ -33,6 +35,53 @@ namespace PX86
             UI_ACK_READY = false;
             UI_ACK_PENDING = false;
             return true;
+        }
+
+        // A state reply must identify the exact operation, even when the same
+        // slot is overwritten. The ordinary UI commands need no completion.
+        private sealed record StateRequest(IConsoleBackend Owner, string Path, bool Save)
+        {
+            internal readonly TaskCompletionSource<bool> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        private static StateRequest? pendingState;
+
+        internal static Task<bool>? QueueState(IConsoleBackend owner, string path, bool save, bool paused)
+        {
+            var request = new StateRequest(owner, path, save);
+            if (Interlocked.CompareExchange(ref pendingState, request, null) != null) return null;
+            bool queued = paused ? SendUI(save ? "save_paused" : "load_paused", path)
+                : SendGame(save ? CMD.SaveState : CMD.LoadState, path);
+            if (queued) return request.Result.Task;
+            Interlocked.CompareExchange(ref pendingState, null, request);
+            return null;
+        }
+
+        internal static void CancelState(Task<bool> task)
+        {
+            var request = Volatile.Read(ref pendingState);
+            if (request?.Result.Task == task) Interlocked.CompareExchange(ref pendingState, null, request);
+        }
+
+        public static bool TransferState(IConsoleBackend owner, string path, bool save)
+        {
+            var request = Volatile.Read(ref pendingState);
+            bool reply = request != null && ReferenceEquals(request.Path, path) && request.Save == save;
+            bool success = false;
+            try
+            {
+                if (reply && owner != request!.Owner) return false;
+                // A concurrent debugger read or step must see a complete state.
+                lock (UnifiedMemory.PageLock)
+                    return success = owner.TransferState(path, save);
+            }
+            finally
+            {
+                if (reply)
+                {
+                    Interlocked.CompareExchange(ref pendingState, null, request);
+                    request!.Result.TrySetResult(success);
+                }
+            }
         }
 
         // UI -> running console. GameCMD is published LAST by the producer.

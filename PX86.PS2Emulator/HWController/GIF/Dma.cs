@@ -91,7 +91,7 @@ namespace PX86.PS2Emulator.HWController
                     uint contiguousQwc = (DmaScratchMask + 1u - byteOffset) >> 4;
                     uint chunk = inlineRemaining < contiguousQwc ? inlineRemaining : contiguousQwc;
                     ulong enqueueSeqSpr = ReserveEnqueueSequence(checked((int)chunk));
-                    path3Queue.EnqueueBulkFromWords(RAM.EE_SCRATCHPAD, checked((int)(byteOffset >> 2)), checked((int)chunk), ref enqueueSeqSpr);
+                    path3Queue.EnqueueBulkFromPointer(RAM.EE_SCRATCHPAD + (byteOffset >> 2), checked((int)chunk), ref enqueueSeqSpr);
                     inlineAddr = IncrementDmaAddress(inlineAddr, chunk * 16u);
                     inlineRemaining -= chunk;
                 }
@@ -101,7 +101,7 @@ namespace PX86.PS2Emulator.HWController
                     uint contiguousQwc = (DmaMainMask + 1u - byteOffset) >> 4;
                     uint chunk = inlineRemaining < contiguousQwc ? inlineRemaining : contiguousQwc;
                     ulong enqueueSeqMain = ReserveEnqueueSequence(checked((int)chunk));
-                    path3Queue.EnqueueBulkFromWords(RAM.EE, checked((int)(byteOffset >> 2)), checked((int)chunk), ref enqueueSeqMain);
+                    path3Queue.EnqueueBulkFromPointer(RAM.EE + (byteOffset >> 2), checked((int)chunk), ref enqueueSeqMain);
                     inlineAddr = IncrementDmaAddress(inlineAddr, chunk * 16u);
                     inlineRemaining -= chunk;
                 }
@@ -112,56 +112,5 @@ namespace PX86.PS2Emulator.HWController
             FinishPath3BulkEnqueue();
             return true;
         }
-
-
-        // Queue/DMA/XGKICK traffic already arrives as two 64-bit halves. Keep it in
-        // that form through the payload hot path instead of splitting every qword
-        // into four uints only to rebuild the same two ulongs for GS dispatch.
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private void WriteQword128(ulong lo, ulong hi, int path)
-        {
-            GifPathState ps = paths[path];
-
-            if (stopped)
-            {
-                if (fifoQwc < FIFO_QWC_CAPACITY) fifoQwc++;
-                SetPathQueued(path, true);
-                return;
-            }
-
-            activePath = path;
-            if (fifoQwc < FIFO_QWC_CAPACITY) fifoQwc++;
-
-            if (ps.ExpectingTag || ps.Nloop == 0)
-            {
-                uint w0 = (uint)lo;
-                uint w1 = (uint)(lo >> 32);
-                uint w2 = (uint)hi;
-                uint w3 = (uint)(hi >> 32);
-                CaptureTagWords(w0, w1, w2, w3);
-
-                DecodeGifTag(ps, w0, w1, path);
-
-                if (ps.Nloop == 0)
-                {
-                    if (fifoQwc > 0) fifoQwc--;
-                    CompletePathPayload(path);
-                    CommitStat();
-                    return;
-                }
-            }
-            else
-            {
-                ConsumeGifPayloadQword128(ps, lo, hi, path);
-            }
-
-            if (fifoQwc > 0) fifoQwc--;
-
-            if (ps.Nloop == 0)
-                CompletePathPayload(path);
-
-            CommitStat();
-        }
-
     }
 }

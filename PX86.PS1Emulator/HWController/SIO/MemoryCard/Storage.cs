@@ -20,6 +20,7 @@ namespace PX86.PS1Emulator.HWController
             Format();
             Reset();
             flag = 8;
+            Array.Clear(writeSector);
 
             try
             {
@@ -84,6 +85,7 @@ namespace PX86.PS1Emulator.HWController
             Format();
             Reset();
             flag = 8;
+            Array.Clear(writeSector);
 
             try
             {

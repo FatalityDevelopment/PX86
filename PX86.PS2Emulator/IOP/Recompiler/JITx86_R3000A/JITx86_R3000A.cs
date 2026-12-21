@@ -26,12 +26,17 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         public static string LastTraceError { get; private set; }
         public static string CurrentTracePath => TraceLogPath;
 
-        internal static readonly int ICacheEntrySize = sizeof(ICacheEntry);
+        internal static readonly int ICacheEntrySize = sizeof(JitICacheEntry);
+        // log2 of the stride when it is a power of two (one shift scales an index), else -1.
+        internal static readonly int ICacheEntryShift = (ICacheEntrySize & (ICacheEntrySize - 1)) == 0 ? System.Numerics.BitOperations.Log2((uint)ICacheEntrySize) : -1;
         internal static readonly int ICacheCacheValidOffset = OffsetOfCacheValid();
         internal static readonly int ICacheIsBlockHeadOffset = OffsetOfIsBlockHead();
         internal static readonly int ICacheIsBlockJitOffset = OffsetOfIsBlockJit();
         internal static readonly int ICacheBlockOwnersOffset = OffsetOfBlockOwners();
         internal static readonly int ICacheOwnerCountOffset = OffsetOfOwnerCount();
+        internal static readonly int ICacheX86DelegateOffset = OffsetOfX86Delegate();
+        // The RAM validity map's address for emitted code outside the JIT (0 until pinned).
+        internal static readonly ulong* NativeIopRamCacheValidCell = (ulong*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(8);
         internal const int TlbMapEntryVBaseOffset = 0;
         internal const int TlbMapEntrySizeOffset = 4;
         internal const int TlbMapEntryRamTypeOffset = 8;
@@ -43,8 +48,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static readonly object TraceLock = new object();
         private static IOP _iop = null!;
-        private static ICacheEntry[] _icache;
-        private static XCacheEntry[] _xcache;
         // Owner-array pins are kept PER CACHE and persist for the process. The
         // native store-invalidation footer always tears down the RAM cache (it is
         // emitted for RAM_TYPE_CACHED writes), so RAM's blockOwners pointers must
@@ -55,8 +58,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         // nothing managed per instruction.
         internal static readonly PX86.PS2Emulator.EE.JITx86.OwnerStore IopOwners = new PX86.PS2Emulator.EE.JITx86.OwnerStore();
 
-        // Called from InitICache (IOP.Reset). The per-entry block flags are reset by
-        // the InitICache loop; this drops the write-invalidation metadata that lives
+        // Called from IOP.Reset. The per-entry block flags went with
+        // the launch clear; this drops the write-invalidation metadata that lives
         // outside the ICache arrays — the RAM valid-map and the owner-array pins —
         // so a fresh boot never sees a stale valid-map bit or a stale owner list
         // (AddBlockOwner appends, so a surviving list would accumulate dead heads).
@@ -98,13 +101,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             return mem;
         }
 
-        private static IntPtr PlaceBlock(IOP iop, ICacheEntry[] cache, int index, X86BuildResult build, out int allocatedBytes)
+        private static IntPtr PlaceBlock(IOP iop, IopDecodedOps cache, int index, X86BuildResult build, out int allocatedBytes)
         {
             // A build without unwind info keeps the standalone allocation it always had.
             if (build.WindowsUnwindInfoLength <= 0 && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 return JITx86ExecutableMemory.Allocate(build.Code, build.CodeLength,
                     build.WindowsUnwindInfo, build.WindowsUnwindInfoLength, out allocatedBytes);
-            int cacheId = ReferenceEquals(cache, iop.IOP_ROM0_Cache) ? 1 : 0;
+            int cacheId = cache.Jit == iop.IOP_ROM0_JitCache ? 1 : 0;
             IntPtr mem = PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PlacePooledBlock(((long)cacheId << 32) | (uint)index,
                 PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PoolGroupIop, build.CodeLength, build.WindowsUnwindInfoLength,
                 out IntPtr unwindAt, out allocatedBytes);
@@ -114,9 +117,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             return mem;
         }
 
-        private static GCHandle _iopRamHandle;
-        private static GCHandle _iopScratchHandle;
-        private static GCHandle _rom0Handle;
         private static GCHandle _iopRamCacheValidHandle;
 
         // All execution and branch-publication state is owned by one pinned RuntimeState.
@@ -139,31 +139,37 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static int OffsetOfCacheValid()
         {
-            ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.cacheValid - (byte*)&v);
         }
 
         private static int OffsetOfIsBlockHead()
         {
-            ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.isBlockHead - (byte*)&v);
         }
 
         private static int OffsetOfIsBlockJit()
         {
-            ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.isBlockJit - (byte*)&v);
         }
 
         private static int OffsetOfBlockOwners()
         {
-            ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.blockOwners - (byte*)&v);
+        }
+
+        private static int OffsetOfX86Delegate()
+        {
+            JitICacheEntry v = default;
+            return (int)((byte*)&v.x86DelegatePtr - (byte*)&v);
         }
 
         private static int OffsetOfOwnerCount()
         {
-            ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.ownerCount - (byte*)&v);
         }
 
@@ -244,21 +250,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static void PinNativeMemory()
         {
-            if (!_iopRamHandle.IsAllocated)
-                _iopRamHandle = GCHandle.Alloc(RAM.IOP, GCHandleType.Pinned);
-            if (!_iopScratchHandle.IsAllocated)
-                _iopScratchHandle = GCHandle.Alloc(RAM.IOP_SCRATCHPAD, GCHandleType.Pinned);
-            if (!_rom0Handle.IsAllocated)
-                _rom0Handle = GCHandle.Alloc(RAM.ROM0, GCHandleType.Pinned);
             if (_iopRamCacheValid == null)
-                _iopRamCacheValid = new byte[RAM.IOP.Length];
+                _iopRamCacheValid = new byte[(int)(RAM.SIZE_IOP / 4)];
             if (!_iopRamCacheValidHandle.IsAllocated)
                 _iopRamCacheValidHandle = GCHandle.Alloc(_iopRamCacheValid, GCHandleType.Pinned);
 
-            _nativeIopRam8 = (ulong)_iopRamHandle.AddrOfPinnedObject().ToInt64();
-            _nativeIopScratch8 = (ulong)_iopScratchHandle.AddrOfPinnedObject().ToInt64();
-            _nativeRom08 = (ulong)_rom0Handle.AddrOfPinnedObject().ToInt64();
+            _nativeIopRam8 = (ulong)RAM.IOP;
+            _nativeIopScratch8 = (ulong)RAM.IOP_SCRATCHPAD;
+            _nativeRom08 = (ulong)RAM.ROM0;
             _nativeIopRamCacheValid = (ulong)_iopRamCacheValidHandle.AddrOfPinnedObject().ToInt64();
+            *NativeIopRamCacheValidCell = _nativeIopRamCacheValid;
         }
 
         private static readonly long _sifRead8SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&SifRead8S;
@@ -297,9 +298,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static readonly long _hwWrite16Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&HwWrite16;
         private static readonly long _hwWrite32Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&HwWrite32;
 
-        private static readonly long _spu2Read16SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&Spu2Read16S;
-        private static readonly long _spu2Read16UPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&Spu2Read16U;
-        private static readonly long _spu2Write16Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&Spu2Write16;
+        private static readonly long _spu2Read16SPtr = PX86.PS2Emulator.HWController.SPU2.Read16Entry(signed: true);
+        private static readonly long _spu2Read16UPtr = PX86.PS2Emulator.HWController.SPU2.Read16Entry(signed: false);
+        private static readonly long _spu2Write16Ptr = PX86.PS2Emulator.HWController.SPU2.Write16Entry();
 
         private static readonly long _cdvdRead8SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&CdvdRead8S;
         private static readonly long _cdvdRead8UPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&CdvdRead8U;
@@ -342,9 +343,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int HwWrite16(Register32* g, uint a, int r) { fixed (uint* h = RAM.IOP_HW_REGS) _iop.tlb.HW_Regs_Write_IOP(_iop, a, (byte*)h, (ushort*)h, h, r & 31, 16); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int HwWrite32(Register32* g, uint a, int r) { fixed (uint* h = RAM.IOP_HW_REGS) _iop.tlb.HW_Regs_Write_IOP(_iop, a, (byte*)h, (ushort*)h, h, r & 31, 32); return 0; }
 
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int Spu2Read16S(Register32* g, uint a, int r) { g[r & 31].s32 = (short)PX86.PS2Emulator.HWController.SPU2.ReadStatic(a); return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int Spu2Read16U(Register32* g, uint a, int r) { g[r & 31].u32 = PX86.PS2Emulator.HWController.SPU2.ReadStatic(a); return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int Spu2Write16(Register32* g, uint a, int r) { PX86.PS2Emulator.HWController.SPU2.WriteStatic(a, g[r & 31].u16_1); return 0; }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int CdvdRead8S(Register32* g, uint a, int r) { g[r & 31].s32 = (sbyte)(byte)PX86.PS2Emulator.HWController.Cdvd.ReadStatic(a, 0); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int CdvdRead8U(Register32* g, uint a, int r) { g[r & 31].u32 = (byte)PX86.PS2Emulator.HWController.Cdvd.ReadStatic(a, 0); return 0; }
@@ -372,12 +370,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
 
 
-        private static void MarkRamCacheValid(IOP iop, ICacheEntry[] cache, int index)
+        private static void MarkRamCacheValid(IOP iop, IopDecodedOps cache, int index)
         {
             if (_iopRamCacheValid == null || iop == null || cache == null)
                 return;
 
-            if (!ReferenceEquals(cache, iop.IOP_RAM_Cache))
+            if (cache.Jit != iop.IOP_RAM_JitCache)
                 return;
 
             if ((uint)index < (uint)_iopRamCacheValid.Length)
@@ -386,29 +384,25 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         public static BlockDelegateX86 Recompile(int index)
         {
-            if (_iop == null || _iop.ICache == null)
+            if (_iop == null)
                 return null!;
 
-            return Recompile(_iop, _iop.ICache, _iop.XCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
+            return Recompile(_iop, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
         public static BlockDelegateX86 Recompile(int index, int scanLimit)
         {
-            if (_iop == null || _iop.ICache == null)
+            if (_iop == null)
                 return null!;
 
-            return Recompile(_iop, _iop.ICache, _iop.XCache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
+            return Recompile(_iop, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
         public static BlockDelegateX86 Recompile(IOP iop, int index)
         {
-            return iop != null ? Recompile(iop, iop.ICache, iop.XCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet) : null;
+            return iop != null ? Recompile(iop, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet) : null;
         }
 
-        public static BlockDelegateX86 Recompile(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index)
-        {
-            return Recompile(iop, cache, xcache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
-        }
 
         public static void SetTrace(bool enabled)
         {
@@ -485,29 +479,23 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
         }
 
-        public static BlockDelegateX86 Recompile(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit)
+        public static BlockDelegateX86 Recompile(IOP iop, int index, int scanLimit)
         {
-            return Recompile(iop, cache, xcache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
+            return Recompile(iop, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
-        public static BlockDelegateX86 Recompile(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet)
+        public static BlockDelegateX86 Recompile(IOP iop, int index, int scanLimit, X86InstructionSet instructionSet)
         {
             if (IntPtr.Size != 8)
                 return null;
 
-            if (iop == null || cache == null || xcache == null || cache.Length != xcache.Length || (uint)index >= (uint)cache.Length)
+            if (iop == null)
                 return null;
-
             if (!ReferenceEquals(_iop, iop))
                 _iop = iop;
-            if (!ReferenceEquals(_icache, cache) || !ReferenceEquals(_xcache, xcache))
-            {
-                _icache = cache;
-                _xcache = xcache;
-            }
-
-            ICacheEntry* nativeCache = ResolveNativeCachePtr(iop, cache);
-            if (nativeCache == null)
+            IopDecodedOps cache = _ops;
+            cache.Begin(iop);
+            if ((uint)index >= (uint)cache.Count)
                 return null;
 
             if (scanLimit <= 0)
@@ -515,22 +503,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             instructionSet ??= X86InstructionDispatch.ActiveInstructionSet;
 
-            if (!cache[index].cacheValid)
-                ClearInvalidatedEntryForRecompile(cache, xcache, index);
+            if (!cache.IsCached(index))
+                ClearInvalidatedEntryForRecompile(cache.Jit, index);
             else
-                PruneStaleOwners(cache, xcache, index);
+                PruneStaleOwners(cache.Jit, index);
 
-            if (!EnsureDecoded(iop, cache, xcache, index))
+            if (!EnsureDecoded(iop, cache, index))
             {
-                MarkNotCompiled(cache, xcache, index);
+                MarkNotCompiled(cache, index);
                 return null;
             }
 
-            if (!CanJitDecoded(instructionSet, ref cache[index], index, cache.Length))
+            if (!CanJitDecoded(instructionSet, ref cache[index], index, cache.Count))
                 return null;
 
             X86BlockShape shape = X86BlockScanner.Build(
-                iop, cache, xcache, index, scanLimit, instructionSet, EnableTraceLog);
+                iop, cache, index, scanLimit, instructionSet, EnableTraceLog);
 
             if (shape == null || shape.OrderedIndices == null || shape.OrderedIndices.Length == 0 ||
                 shape.OwnedIndices == null || shape.OwnedIndices.Length == 0)
@@ -540,7 +528,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             X86BuildResult build = X86BlockBuilder.Build(
-                iop, cache, xcache, shape, X64RegPlan.Default(), instructionSet);
+                iop, cache, shape, X64RegPlan.Default(), instructionSet);
 
             if (build == null || !build.NativeComplete || build.Code == null ||
                 build.CodeLength == 0 || build.NativeOpCount <= 0)
@@ -558,67 +546,61 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             BlockDelegateX86 exec = Marshal.GetDelegateForFunctionPointer<BlockDelegateX86>(mem);
             RuntimeHelpers.PrepareDelegate(exec);
 
-            MarkCompiled(cache, xcache, index, shape.MaxIndex, shape.OwnedIndices,
+            MarkCompiled(cache, index, shape.MaxIndex, shape.OwnedIndices,
                          build.NativeOpCount, build.EmittedX86InstructionCount, exec, mem);
             return exec;
         }
 
 
-        internal static IntPtr RecompileChain(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet, nint chainLinkPtr, nint normalChainLinkPtr, nint staticBranchChainLinkPtr)
+        internal static IntPtr RecompileChain(IOP iop, int index, int scanLimit, X86InstructionSet instructionSet, nint chainLinkPtr, nint normalChainLinkPtr, nint staticBranchChainLinkPtr)
         {
             if (chainLinkPtr == 0 || normalChainLinkPtr == 0 || staticBranchChainLinkPtr == 0)
                 return IntPtr.Zero;
             if (IntPtr.Size != 8)
                 return IntPtr.Zero;
-            if (iop == null || cache == null || xcache == null || cache.Length != xcache.Length || (uint)index >= (uint)cache.Length)
+            if (iop == null)
                 return IntPtr.Zero;
-
             if (!ReferenceEquals(_iop, iop))
                 _iop = iop;
-            if (!ReferenceEquals(_icache, cache) || !ReferenceEquals(_xcache, xcache))
-            {
-                _icache = cache;
-                _xcache = xcache;
-            }
-
-            ICacheEntry* nativeCache = ResolveNativeCachePtr(iop, cache);
-            if (nativeCache == null)
+            IopDecodedOps cache = _ops;
+            cache.Begin(iop);
+            if ((uint)index >= (uint)cache.Count)
                 return IntPtr.Zero;
 
             if (scanLimit <= 0)
                 scanLimit = DefaultLinearScanLimit;
             instructionSet ??= X86InstructionDispatch.ActiveInstructionSet;
 
-            if (!cache[index].cacheValid)
-                ClearInvalidatedEntryForRecompile(cache, xcache, index);
+            if (!cache.IsCached(index))
+                ClearInvalidatedEntryForRecompile(cache.Jit, index);
             else
-                PruneStaleOwners(cache, xcache, index);
+                PruneStaleOwners(cache.Jit, index);
 
-            if (!EnsureDecoded(iop, cache, xcache, index))
+            if (!EnsureDecoded(iop, cache, index))
             {
-                MarkNotCompiled(cache, xcache, index);
+                MarkNotCompiled(cache, index);
                 return IntPtr.Zero;
             }
 
-            if (!CanJitDecoded(instructionSet, ref cache[index], index, cache.Length))
+            if (!CanJitDecoded(instructionSet, ref cache[index], index, cache.Count))
                 return IntPtr.Zero;
 
             X86BlockShape shape = X86BlockScanner.Build(
-                iop, cache, xcache, index, scanLimit, instructionSet, EnableTraceLog);
+                iop, cache, index, scanLimit, instructionSet, EnableTraceLog);
             if (shape == null || shape.OrderedIndices == null || shape.OrderedIndices.Length == 0 ||
                 shape.OwnedIndices == null || shape.OwnedIndices.Length == 0)
                 return IntPtr.Zero;
 
             X64RegPlan plan = X64RegPlan.Chain(chainLinkPtr, normalChainLinkPtr, staticBranchChainLinkPtr);
             X86BuildResult build = X86BlockBuilder.Build(
-                iop, cache, xcache, shape, plan, instructionSet);
+                iop, cache, shape, plan, instructionSet);
             if (build == null || !build.NativeComplete || build.Code == null ||
                 build.CodeLength == 0 || build.NativeOpCount <= 0)
                 return IntPtr.Zero;
 
             IntPtr mem = PlaceGroupBlock(build, out int allocatedBytes);
 
-            MarkCompiled(cache, xcache, index, shape.MaxIndex, shape.OwnedIndices,
+            MarkCompiled(cache, index, shape.MaxIndex, shape.OwnedIndices,
                          build.NativeOpCount, build.EmittedX86InstructionCount, null, mem);
             return mem;
         }
@@ -629,13 +611,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         internal static IntPtr CompilePendingDelaySlot(IOP iop, bool chain)
         {
             int index = iop.runState->GlobalIndex;
-            if (!EnsureDecoded(iop, iop.ICache, iop.XCache, index)) return IntPtr.Zero;
-            ref ICacheEntry op = ref iop.ICache[index];
+            IopDecodedOps cache = _ops;
+            cache.Begin(iop);
+            if (!EnsureDecoded(iop, cache, index)) return IntPtr.Zero;
+            ref ICacheEntry op = ref cache[index];
             X64RegPlan p = chain
                 ? X64RegPlan.Chain(_iopChainLinkPtr, _iopNormalChainLinkPtr, _iopStaticBranchChainLinkPtr)
                 : X64RegPlan.Default();
-            p.ICacheBasePtr = (long)iop.ICachePtr;
-            p.ICacheCount = iop.ICache.Length;
+            p.ICacheBasePtr = (long)iop.JitICache;
+            p.ICacheCount = cache.Count;
             p.EmittingDelaySlot = true;
             X64Emitter x = _pendingDelayEmitter ??= new X64Emitter();
             x.Reset();
@@ -659,25 +643,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             return _pendingDelayCode;
         }
 
-        private static ICacheEntry* ResolveNativeCachePtr(IOP iop, ICacheEntry[] cache)
-        {
-            if (iop == null || cache == null)
-                return null;
-
-            if (ReferenceEquals(cache, iop.IOP_RAM_Cache))
-                return iop.ICacheRAMPtr;
-
-            if (ReferenceEquals(cache, iop.IOP_ROM0_Cache))
-                return iop.ICacheROM0Ptr;
-
-            return iop.ICachePtr;
-        }
 
         private sealed class EmitState
         {
             public IOP Iop;
-            public ICacheEntry[] Cache;
-            public XCacheEntry[] XCache;
+            public IopDecodedOps Cache;
             public X64Emitter X;
             public X64RegPlan P;
             public X86InstructionSet Set;
@@ -952,7 +922,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             terminated = false;
             ref ICacheEntry delay = ref st.Cache[delayIndex];
             delay.iIndex = delayIndex;
-            delay.isPolling = false;
+            st.Cache.Jit[delayIndex].isPolling = false;
 
             if (traceRow)
                 TraceInstr(st, delayIndex, jalDepth, null);
@@ -1001,19 +971,18 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         {
             result = StreamResult.Aborted;
             IOP iop = st.Iop;
-            ICacheEntry[] cache = st.Cache;
-            XCacheEntry[] xcache = st.XCache;
+            IopDecodedOps cache = st.Cache;
             X86InstructionSet set = st.Set;
 
             int branch = -1;
             int cursor = start;
-            int hardEnd = Math.Min(cache.Length - 1, start + st.ScanLimit - 1);
+            int hardEnd = Math.Min(cache.Count - 1, start + st.ScanLimit - 1);
 
             // Scan the common linear prefix exactly as the EE scanner does: stop
             // at the first control-flow instruction, but do not emit anything yet.
             while (cursor <= hardEnd)
             {
-                if (!EnsureDecoded(iop, cache, xcache, cursor))
+                if (!EnsureDecoded(iop, cache, cursor))
                     return false;
                 ref ICacheEntry op = ref cache[cursor];
                 if (IsConditionalBranch(ref op))
@@ -1036,8 +1005,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             int delay = branch + 1;
             int fallthrough = branch + 2;
             int targetIndex = branchOp.bTarget;
-            if ((uint)delay >= (uint)cache.Length ||
-                !EnsureDecoded(iop, cache, xcache, delay) ||
+            if ((uint)delay >= (uint)cache.Count ||
+                !EnsureDecoded(iop, cache, delay) ||
                 !IsLegalJitDelaySlot(set, ref cache[delay]))
                 return false;
 
@@ -1054,7 +1023,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 ref ICacheEntry op = ref cache[i];
                 op.iIndex = i;
-                op.isPolling = false;
+                cache.Jit[i].isPolling = false;
                 TraceInstr(st, i, 0, null);
                 Own(st, i);
                 if (!set.TryEmit(st.X, st.P, ref op))
@@ -1064,7 +1033,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             branchOp.iIndex = branch;
-            branchOp.isPolling = false;
+            st.Cache.Jit[branch].isPolling = false;
             TraceInstr(st, branch, 0, "-> [" + TraceAddr(iop, targetIndex).ToString("X8") + "]");
             Own(st, branch);
 
@@ -1117,7 +1086,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             end = start - 1;
             for (int i = start; i <= hardEnd; i++)
             {
-                if (!EnsureDecoded(st.Iop, st.Cache, st.XCache, i))
+                if (!EnsureDecoded(st.Iop, st.Cache, i))
                     return false;
                 ref ICacheEntry op = ref st.Cache[i];
                 end = i;
@@ -1129,8 +1098,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 {
                     int delay = i + 1;
                     if ((IsStaticAbsoluteJump(op.Index) || IsRegisterJump(ref op)) &&
-                        ((uint)delay >= (uint)st.Cache.Length ||
-                         !EnsureDecoded(st.Iop, st.Cache, st.XCache, delay) ||
+                        ((uint)delay >= (uint)st.Cache.Count ||
+                         !EnsureDecoded(st.Iop, st.Cache, delay) ||
                          !IsLegalJitDelaySlot(st.Set, ref st.Cache[delay])))
                         return false;
                     terminal = i;
@@ -1147,7 +1116,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 ref ICacheEntry op = ref st.Cache[i];
                 op.iIndex = i;
-                op.isPolling = false;
+                st.Cache.Jit[i].isPolling = false;
                 TraceInstr(st, i, depth, null);
                 Own(st, i);
                 if (!st.Set.TryEmit(st.X, st.P, ref op))
@@ -1158,7 +1127,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             ref ICacheEntry term = ref st.Cache[terminal];
             term.iIndex = terminal;
-            term.isPolling = false;
+            st.Cache.Jit[terminal].isPolling = false;
             Own(st, terminal);
 
             if (IsRegisterJump(ref term))
@@ -1205,7 +1174,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static StreamResult EmitStream(EmitState st, int cursor, int verticalLimit, int jalDepth, int inlineReturnAddress = 0)
         {
             IOP iop = st.Iop;
-            ICacheEntry[] cache = st.Cache;
+            IopDecodedOps cache = st.Cache;
             X64Emitter x = st.X;
             X64RegPlan p = st.P;
             X86InstructionSet set = st.Set;
@@ -1220,24 +1189,24 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     return StreamResult.PathEnded;
                 }
 
-                if (st.Count >= st.ScanLimit || (uint)cursor >= (uint)cache.Length)
+                if (st.Count >= st.ScanLimit || (uint)cursor >= (uint)cache.Count)
                     return EndOpenPath(st, cursor, "scan limit");
 
-                if (!EnsureDecoded(iop, cache, st.XCache, cursor))
+                if (!EnsureDecoded(iop, cache, cursor))
                     return EndOpenPath(st, cursor, "decode failed");
 
                 ref ICacheEntry op = ref cache[cursor];
                 op.iIndex = cursor;
-                op.isPolling = false;
+                cache.Jit[cursor].isPolling = false;
 
                 if (IsConditionalBranch(ref op))
                 {
                     int target = op.bTarget;
                     int delayIndex = cursor + 1;
 
-                    if ((uint)target >= (uint)cache.Length ||
-                        (uint)delayIndex >= (uint)cache.Length ||
-                        !EnsureDecoded(iop, cache, st.XCache, delayIndex) ||
+                    if ((uint)target >= (uint)cache.Count ||
+                        (uint)delayIndex >= (uint)cache.Count ||
+                        !EnsureDecoded(iop, cache, delayIndex) ||
                         !IsLegalJitDelaySlot(set, ref cache[delayIndex]))
                         return EndOpenPath(st, cursor, "illegal branch shape");
 
@@ -1272,7 +1241,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         // Match the EE block model: a forward branch target is part
                         // of this native block. isBranching is emitted only for a
                         // real terminal edge (backward/self/out of range).
-                        if (target > delayIndex && (uint)target < (uint)cache.Length)
+                        if (target > delayIndex && (uint)target < (uint)cache.Count)
                         {
                             TraceSkip(st, target);
                             cursor = target;
@@ -1281,7 +1250,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                         X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                         if (target <= cursor)
-                            TryMarkPollingLoop(iop, cache, st.XCache, target, cursor, delayIndex);
+                            TryMarkPollingLoop(iop, cache, target, cursor, delayIndex);
                         return StreamResult.PathEnded;
                     }
 
@@ -1327,7 +1296,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (!termTaken)
                     {
                         st.Count = fallthroughInstructions;
-                        if (target > delayIndex && (uint)target < (uint)cache.Length)
+                        if (target > delayIndex && (uint)target < (uint)cache.Count)
                         {
                             StreamResult takenResult = EmitStream(st, target, -1, jalDepth);
                             if (takenResult == StreamResult.InlineReturned)
@@ -1337,7 +1306,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         {
                             X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                             if (target <= cursor)
-                                TryMarkPollingLoop(iop, cache, st.XCache, target, cursor, delayIndex);
+                                TryMarkPollingLoop(iop, cache, target, cursor, delayIndex);
                         }
                     }
 
@@ -1361,8 +1330,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         return StreamResult.PathEnded;
                     }
 
-                    if ((uint)delayIndex >= (uint)cache.Length ||
-                        !EnsureDecoded(iop, cache, st.XCache, delayIndex) ||
+                    if ((uint)delayIndex >= (uint)cache.Count ||
+                        !EnsureDecoded(iop, cache, delayIndex) ||
                         !IsLegalJitDelaySlot(set, ref cache[delayIndex]))
                         return EndOpenPath(st, cursor, "illegal jump shape");
 
@@ -1398,7 +1367,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         if (!termHleDeclined)
                             X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                         if (target <= cursor)
-                            TryMarkPollingLoop(iop, cache, st.XCache, target, cursor, delayIndex);
+                            TryMarkPollingLoop(iop, cache, target, cursor, delayIndex);
                         return StreamResult.PathEnded;
                     }
 
@@ -1408,7 +1377,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (termJ)
                         return StreamResult.PathEnded;
 
-                    if (target > delayIndex && (uint)target < (uint)cache.Length)
+                    if (target > delayIndex && (uint)target < (uint)cache.Count)
                     {
                         // Compile-time always-taken forward control: inline continue.
                         TraceSkip(st, target);
@@ -1420,7 +1389,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // as a terminal path; polling detection throttles it).
                     X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                     if (target <= cursor)
-                        TryMarkPollingLoop(iop, cache, st.XCache, target, cursor, delayIndex);
+                        TryMarkPollingLoop(iop, cache, target, cursor, delayIndex);
                     return StreamResult.PathEnded;
                 }
 
@@ -1429,8 +1398,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     int target = op.iTarget;
                     int returnIndex = cursor + 2;
                     int delayIndex = cursor + 1;
-                    if ((uint)delayIndex >= (uint)cache.Length ||
-                        !EnsureDecoded(iop, cache, st.XCache, delayIndex) ||
+                    if ((uint)delayIndex >= (uint)cache.Count ||
+                        !EnsureDecoded(iop, cache, delayIndex) ||
                         !IsLegalJitDelaySlot(set, ref cache[delayIndex]))
                         return EndOpenPath(st, cursor, "illegal jump shape");
 
@@ -1450,7 +1419,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     st.JalStack ??= new HashSet<int>();
                     bool canInline =
                         jalDepth < MaxInlineJalDepth &&
-                        (uint)target < (uint)cache.Length &&
+                        (uint)target < (uint)cache.Count &&
                         st.JalStack.Add(target);
 
                     if (canInline)
@@ -1475,8 +1444,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (IsRegisterJump(ref op))
                 {
                     int delayIndex = cursor + 1;
-                    if ((uint)delayIndex >= (uint)cache.Length ||
-                        !EnsureDecoded(iop, cache, st.XCache, delayIndex) ||
+                    if ((uint)delayIndex >= (uint)cache.Count ||
+                        !EnsureDecoded(iop, cache, delayIndex) ||
                         !IsLegalJitDelaySlot(set, ref cache[delayIndex]))
                         return EndOpenPath(st, cursor, "illegal jump shape");
 
@@ -1559,20 +1528,20 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static StreamResult EmitVerticalHeadBranch(EmitState st, int head)
         {
             IOP iop = st.Iop;
-            ICacheEntry[] cache = st.Cache;
+            IopDecodedOps cache = st.Cache;
             X64Emitter x = st.X;
             X64RegPlan p = st.P;
 
             ref ICacheEntry op = ref cache[head];
             op.iIndex = head;
-            op.isPolling = false;
+            cache.Jit[head].isPolling = false;
 
             int target = op.bTarget;
             int delayIndex = head + 1;
             int fallthrough = head + 2;
 
-            if ((uint)delayIndex >= (uint)cache.Length ||
-                !EnsureDecoded(iop, cache, st.XCache, delayIndex) ||
+            if ((uint)delayIndex >= (uint)cache.Count ||
+                !EnsureDecoded(iop, cache, delayIndex) ||
                 !IsLegalJitDelaySlot(st.Set, ref cache[delayIndex]))
             {
                 TraceStop(st, head, "illegal branch shape");
@@ -1610,7 +1579,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 st.Count += 2;
                 if (termT)
                     return StreamResult.PathEnded;
-                TryMarkPollingLoop(iop, cache, st.XCache, target, head, delayIndex);
+                TryMarkPollingLoop(iop, cache, target, head, delayIndex);
                 TraceSkip(st, target);
                 return EmitStream(st, target, head, 0);
             }
@@ -1632,7 +1601,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             if (!termTaken)
             {
-                TryMarkPollingLoop(iop, cache, st.XCache, target, head, delayIndex);
+                TryMarkPollingLoop(iop, cache, target, head, delayIndex);
                 TraceSkip(st, target);
                 StreamResult body = EmitStream(st, target, head, 0);
                 if (body == StreamResult.Aborted)
@@ -1654,12 +1623,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         // scan time instead of in the run loop.  Source of truth:
         // IOP/WaitWatcher.cs DetectPollingLoop — the allowed-op set, the raw==0
         // nop skip, the distance window, and the flag/range writes are identical.
-        private static void TryMarkPollingLoop(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int targetIndex, int branchIndex, int delayIndex)
+        private static void TryMarkPollingLoop(IOP iop, IopDecodedOps cache, int targetIndex, int branchIndex, int delayIndex)
         {
-            if (iop == null || cache == null || xcache == null ||
-                (uint)targetIndex >= (uint)cache.Length ||
-                (uint)branchIndex >= (uint)cache.Length ||
-                (uint)delayIndex >= (uint)cache.Length)
+            if (iop == null || cache == null ||
+                (uint)targetIndex >= (uint)cache.Count ||
+                (uint)branchIndex >= (uint)cache.Count ||
+                (uint)delayIndex >= (uint)cache.Count)
                 return;
 
             if (targetIndex >= branchIndex)
@@ -1674,7 +1643,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (i == branchIndex)
                     continue;
 
-                if (!EnsureDecoded(iop, cache, xcache, i))
+                if (!EnsureDecoded(iop, cache, i))
                     return;
 
                 if (cache[i].u32 == 0)
@@ -1708,9 +1677,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             for (int i = targetIndex; i <= delayIndex; i++)
             {
-                cache[i].isPolling = true;
-                cache[i].pollStart = targetIndex;
-                cache[i].pollEnd = delayIndex;
+                cache.Jit[i].isPolling = true;
             }
         }
 
@@ -1784,7 +1751,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static long ResolveJumpHleHookPtr(IOP iop, int jumpIndex, int fncIndex)
         {
-            if (iop == null || iop.execRAM == null || jumpIndex <= 0 || (uint)jumpIndex >= (uint)iop.execRAM.Length)
+            if (iop == null || iop.execRAM == null || jumpIndex <= 0 || (uint)jumpIndex >= (uint)RAM.Words(iop.execRAM))
                 return 0;
 
             for (int i = 1; i < 50 && jumpIndex - i >= 0; i++)
@@ -1793,7 +1760,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (iop.execRAM[moduleIndex] != 0x41e00000u)
                     continue;
 
-                if ((uint)(moduleIndex + 4) >= (uint)iop.execRAM.Length)
+                if ((uint)(moduleIndex + 4) >= (uint)RAM.Words(iop.execRAM))
                     return 0;
 
                 uint name1 = iop.execRAM[moduleIndex + 3];
@@ -2269,7 +2236,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         // emission walk, with '>' depth prefixes for inlined JAL bodies, skip
         // markers, stop reasons, size/efficiency footer, and block bounds.
 
-        private static void EmitShapeTrace(IOP iop, ICacheEntry[] cache, int start, X86BlockShape shape, int nativeMipsCount, int nativeCount)
+        private static void EmitShapeTrace(IOP iop, IopDecodedOps cache, int start, X86BlockShape shape, int nativeMipsCount, int nativeCount)
         {
             if (!EnableTraceLog)
                 return;
@@ -2332,7 +2299,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
             }
 
-            if (shape != null && shape.StopIndex >= 0 && StopReasonHasInstructionRow(shape.StopReason) && (uint)shape.StopIndex < (uint)cache.Length)
+            if (shape != null && shape.StopIndex >= 0 && StopReasonHasInstructionRow(shape.StopReason) && (uint)shape.StopIndex < (uint)cache.Count)
             {
                 if (rowSet.Add(shape.StopIndex))
                     rowsList.Add(shape.StopIndex);
@@ -2405,7 +2372,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 sb.Append("                                    ~ Scan Stop: ");
                 sb.Append(shape.StopReason);
-                if ((uint)shape.StopIndex < (uint)cache.Length)
+                if ((uint)shape.StopIndex < (uint)cache.Count)
                 {
                     sb.Append(" [");
                     sb.Append(TraceAddr(iop, shape.StopIndex).ToString("X8"));
@@ -2466,9 +2433,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
         }
 
-        private static string FormatTraceOp(IOP iop, ICacheEntry[] cache, int index)
+        private static string FormatTraceOp(IOP iop, IopDecodedOps cache, int index)
         {
-            if ((uint)index >= (uint)cache.Length)
+            if ((uint)index >= (uint)cache.Count)
                 return string.Empty;
 
             uint raw = cache[index].u32;
@@ -2476,9 +2443,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             return TraceAddr(iop, index).ToString("X8") + " " + raw.ToString("X8") + " " + decoded;
         }
 
-        private static string TraceBranchTargetSuffix(IOP iop, ICacheEntry[] cache, int index)
+        private static string TraceBranchTargetSuffix(IOP iop, IopDecodedOps cache, int index)
         {
-            if (cache == null || (uint)index >= (uint)cache.Length)
+            if (cache == null || (uint)index >= (uint)cache.Count)
                 return string.Empty;
 
             ref ICacheEntry op = ref cache[index];
@@ -2489,13 +2456,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             else if (op.Index == global::PX86.R3000A.OpIndexes.ASM_J || op.Index == global::PX86.R3000A.OpIndexes.ASM_JAL)
                 target = op.iTarget;
 
-            if ((uint)target >= (uint)cache.Length)
+            if ((uint)target >= (uint)cache.Count)
                 return string.Empty;
 
             return "  -> [" + TraceAddr(iop, target).ToString("X8") + "]";
         }
 
-        private static void EmitTrace(IOP iop, ICacheEntry[] cache, int start, EmitState st, int nativeCount)
+        private static void EmitTrace(IOP iop, IopDecodedOps cache, int start, EmitState st, int nativeCount)
         {
             if (!EnableTraceLog || st == null)
                 return;
@@ -2517,9 +2484,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     }
 
                     uint raw = 0;
-                    if ((uint)row.Index < (uint)cache.Length && cache[row.Index].cacheValid)
+                    if ((uint)row.Index < (uint)cache.Count && cache.IsCached(row.Index))
                         raw = cache[row.Index].u32;
-                    else if (iop != null && iop.execRAM != null && (uint)row.Index < (uint)iop.execRAM.Length)
+                    else if (iop != null && iop.execRAM != null && (uint)row.Index < (uint)RAM.Words(iop.execRAM))
                         raw = iop.execRAM[row.Index];
 
                     string dis;
@@ -2556,85 +2523,64 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             TraceAppend(sb.ToString());
         }
 
-        private static bool EnsureDecoded(IOP iop, ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        // Takes the word at 'index' into the recompiler's cache: false when it is no instruction.
+        private static bool EnsureDecoded(IOP iop, IopDecodedOps cache, int index)
         {
-            if ((uint)index >= (uint)cache.Length || (uint)index >= (uint)xcache.Length || iop == null)
+            if ((uint)index >= (uint)cache.Count || iop == null)
                 return false;
 
-            if (cache[index].cacheValid && (xcache[index].Exec != null || (cache[index].Index < 0 && cache[index].u32 != 0)))
+            ref JitICacheEntry entry = ref cache.Jit[index];
+            if (entry.cacheValid)
             {
-                bool validOp = true;
-                cache[index].canJIT = validOp && CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index], index, cache.Length);
-                if (validOp)
-                    MarkRamCacheValid(iop, cache, index);
-                return validOp;
+                entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index], index, cache.Count);
+                MarkRamCacheValid(iop, cache, index);
+                return true;
             }
 
-            ClearInvalidatedEntryForRecompile(cache, xcache, index);
+            ClearInvalidatedEntryForRecompile(cache.Jit, index);
 
-            if (iop == null || iop.execRAM == null || (uint)index >= (uint)iop.execRAM.Length)
+            if (iop.execRAM == null || (uint)index >= (uint)RAM.Words(iop.execRAM))
                 return false;
-            uint raw = iop.execRAM[index];
 
-            ref ICacheEntry icache = ref cache[index];
-            ref XCacheEntry xc = ref xcache[index];
-            icache.cacheValid = false;
-            icache.iIndex = index;
-            icache.u32 = raw;
-            xc.Exec = null;
-            icache.isBlockHead = false;
-            icache.isBlockJit = false;
-            icache.canJIT = false;
+            entry.isBlockHead = false;
+            entry.isBlockJit = false;
+            entry.cantJIT = true;
+            if (!cache.IsInstruction(index))
+                return false;
 
-            if (raw == 0)
-            {
-                icache.Index = global::PX86.R3000A.OpIndexes.ASM_SLL;
-                R3000A.FetchRegs(raw, icache.Index, (R3000A.ICacheEntry*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref icache), iop.runState->BaseAddress);
-                xc.Exec = iop.ExecTable[icache.Index];
-                if (xc.Exec == null)
-                    return false;
-            }
-            else
-            {
-                icache.Index = (short)R3000A.Fetch(raw);
-                if (icache.Index >= 0)
-                {
-                    R3000A.FetchRegs(raw, icache.Index, (R3000A.ICacheEntry*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref icache), iop.runState->BaseAddress);
-                    xc.Exec = iop.ExecTable[icache.Index];
-                }
-            }
-
-            icache.canJIT = CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref icache, index, cache.Length);
-            icache.cacheValid = true;
+            entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index], index, cache.Count);
+            entry.cacheValid = true;
             MarkRamCacheValid(iop, cache, index);
             return true;
         }
 
-        private static void MarkNotCompiled(ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkNotCompiled(IopDecodedOps cache, int index)
         {
-            if ((uint)index >= (uint)cache.Length || (uint)index >= (uint)xcache.Length)
+            if ((uint)index >= (uint)cache.Count)
                 return;
 
             // A compile refusal must not poison a cache-valid compiled block head
             // at this address. cacheValid is the authority; delegate storage is not.
-            if (cache[index].cacheValid && cache[index].isBlockHead && cache[index].isBlockJit)
+            ref JitICacheEntry entry = ref cache.Jit[index];
+            if (entry.cacheValid && entry.isBlockHead && entry.isBlockJit)
                 return;
 
-            cache[index].canJIT = CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index], index, cache.Length);
-            cache[index].isBlockHead = false;
-            cache[index].isBlockJit = false;
-            cache[index].x86DelegatePtr = IntPtr.Zero;
+            entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index], index, cache.Count);
+            entry.isBlockHead = false;
+            entry.isBlockJit = false;
+            entry.x86DelegatePtr = IntPtr.Zero;
         }
 
-        private static void MarkCompiled(ICacheEntry[] cache, XCacheEntry[] xcache, int start, int end, int[] owned, int mipsCount, int nativeCount, BlockDelegateX86 exec, IntPtr execPtr)
+        private static void MarkCompiled(IopDecodedOps ops, int start, int end, int[] owned, int mipsCount, int nativeCount, BlockDelegateX86 exec, IntPtr execPtr)
         {
-            if ((uint)start >= (uint)cache.Length || (uint)start >= (uint)xcache.Length || mipsCount <= 0 || execPtr == IntPtr.Zero || owned == null)
+            JitICacheEntry* cache = ops.Jit;
+            if ((uint)start >= (uint)ops.Count || mipsCount <= 0 || execPtr == IntPtr.Zero || owned == null)
                 return;
 
             if (end < start)
                 end = start;
-            if ((uint)end >= (uint)cache.Length)
-                end = cache.Length - 1;
+            if ((uint)end >= (uint)ops.Count)
+                end = ops.Count - 1;
 
             // Retained indices are not necessarily contiguous (inlined JAL bodies,
             // forward jumps). Only the actually owned instructions are marked so
@@ -2646,7 +2592,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 int i = ownedPos < 0 ? start : owned[ownedPos];
                 if (ownedPos >= 0 && i == start)
                     continue;
-                if ((uint)i >= (uint)cache.Length)
+                if ((uint)i >= (uint)ops.Count)
                     continue;
 
                 bool existingBlockHead =
@@ -2656,23 +2602,23 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     cache[i].isBlockJit;
 
                 if (!cache[i].cacheValid)
-                    ClearInvalidatedEntryForRecompile(cache, xcache, i);
+                    ClearInvalidatedEntryForRecompile(cache, i);
                 else
-                    PruneStaleOwners(cache, xcache, i);
+                    PruneStaleOwners(cache, i);
 
                 if (existingBlockHead)
                 {
-                    cache[i].canJIT = true;
+                    cache[i].cantJIT = false;
                     cache[i].cacheValid = true;
-                    MarkRamCacheValid(_iop, cache, i);
-                    AddBlockOwner(cache, xcache, i, start);
+                    MarkRamCacheValid(_iop, ops, i);
+                    AddBlockOwner(cache, i, start);
                     continue;
                 }
 
-                cache[i].canJIT = true;
+                cache[i].cantJIT = false;
                 cache[i].cacheValid = true;
                 cache[i].isBlockJit = true;
-                MarkRamCacheValid(_iop, cache, i);
+                MarkRamCacheValid(_iop, ops, i);
 
                 if (i != start)
                 {
@@ -2683,20 +2629,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     cache[i].x86DelegatePtr = IntPtr.Zero;
                 }
 
-                AddBlockOwner(cache, xcache, i, start);
+                AddBlockOwner(cache, i, start);
             }
 
             cache[start].x86DelegatePtr = execPtr;
-            cache[start].canJIT = true;
+            cache[start].cantJIT = false;
             cache[start].cacheValid = true;
             cache[start].isBlockHead = true;
             cache[start].isBlockJit = true;
-            AddBlockOwner(cache, xcache, start, start);
+            AddBlockOwner(cache, start, start);
         }
 
-        private static void AddBlockOwner(ICacheEntry[] cache, XCacheEntry[] xcache, int index, int headIndex)
+        private static void AddBlockOwner(JitICacheEntry* cache, int index, int headIndex)
         {
-            if ((uint)index >= (uint)cache.Length || (uint)index >= (uint)xcache.Length || (uint)headIndex >= (uint)cache.Length)
+            int entries = global::PX86.PS2Emulator.IOP.IOP.Entries(cache);
+            if ((uint)index >= (uint)entries || (uint)headIndex >= (uint)entries)
                 return;
 
             int* owners = cache[index].blockOwners;
@@ -2741,14 +2688,14 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             cache[index].ownerCount = dst;
         }
 
-        private static void ClearInvalidatedEntryForRecompile(ICacheEntry[] icache, XCacheEntry[] xcache, int index)
+        private static void ClearInvalidatedEntryForRecompile(JitICacheEntry* icache, int index)
         {
-            if (icache == null || xcache == null || (uint)index >= (uint)icache.Length || (uint)index >= (uint)xcache.Length)
+            if (icache == null || (uint)index >= (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(icache))
                 return;
 
             if (icache[index].cacheValid)
             {
-                PruneStaleOwners(icache, xcache, index);
+                PruneStaleOwners(icache, index);
                 return;
             }
 
@@ -2761,9 +2708,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             icache[index].isBlockJit = false;
         }
 
-        private static void PruneStaleOwners(ICacheEntry[] icache, XCacheEntry[] xcache, int index)
+        private static void PruneStaleOwners(JitICacheEntry* icache, int index)
         {
-            if (icache == null || xcache == null || (uint)index >= (uint)icache.Length || (uint)index >= (uint)xcache.Length)
+            if (icache == null || (uint)index >= (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(icache))
                 return;
 
             int* owners = icache[index].blockOwners;
@@ -2785,7 +2732,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (owner < 0)
                     continue;
 
-                if ((uint)owner < (uint)icache.Length &&
+                if ((uint)owner < (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(icache) &&
                     icache[owner].cacheValid &&
                     icache[owner].isBlockHead &&
                     icache[owner].isBlockJit)
@@ -2797,39 +2744,36 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             icache[index].ownerCount = dst;
         }
 
-        public static void InvalidateOverlappingBlocksForWrite(IOP iop, uint[] backing, int startIndex, int wordCount)
+        public static void InvalidateOverlappingBlocksForWrite(IOP iop, uint* backing, int startIndex, int wordCount)
         {
             if (iop == null || backing == null || wordCount <= 0)
                 return;
 
-            ICacheEntry[] icache;
-            XCacheEntry[] xcache;
+            JitICacheEntry* icache;
 
-            if (ReferenceEquals(backing, RAM.IOP))
+            if (backing == RAM.IOP)
             {
-                icache = iop.IOP_RAM_Cache;
-                xcache = iop.IOP_RAM_XCache;
+                icache = iop.IOP_RAM_JitCache;
             }
-            else if (ReferenceEquals(backing, RAM.ROM0))
+            else if (backing == RAM.ROM0)
             {
-                icache = iop.IOP_ROM0_Cache;
-                xcache = iop.IOP_ROM0_XCache;
+                icache = iop.IOP_ROM0_JitCache;
             }
             else
             {
                 return;
             }
 
-            if (icache == null || xcache == null || icache.Length != xcache.Length || icache.Length == 0)
+            if (icache == null || global::PX86.PS2Emulator.IOP.IOP.Entries(icache) == 0)
                 return;
 
             long last = (long)startIndex + wordCount - 1L;
             int endIndex = last > int.MaxValue ? int.MaxValue : (int)last;
             if (startIndex < 0) startIndex = 0;
-            if (endIndex >= icache.Length) endIndex = icache.Length - 1;
+            if (endIndex >= global::PX86.PS2Emulator.IOP.IOP.Entries(icache)) endIndex = global::PX86.PS2Emulator.IOP.IOP.Entries(icache) - 1;
             if (endIndex < startIndex) return;
 
-            bool ramBacking = ReferenceEquals(backing, RAM.IOP);
+            bool ramBacking = backing == RAM.IOP;
 
             for (int index = startIndex; index <= endIndex; index++)
             {
@@ -2860,7 +2804,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (owner < 0)
                         continue;
 
-                    if ((uint)owner < (uint)icache.Length && icache[owner].isBlockHead)
+                    if ((uint)owner < (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(icache) && icache[owner].isBlockHead)
                     {
                         icache[owner].cacheValid = false;
                         if (ramBacking && _iopRamCacheValid != null && (uint)owner < (uint)_iopRamCacheValid.Length)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -19,11 +19,11 @@ namespace PX86.Menus
         internal InternalDNSSettingsPage DnsPage => dns;
         internal Action? OverlayDNSRequested;
 
-        public ApplicationSettingsMenu(MainMenu mainMenu, Action returnToLibrary, Action<int, int> resizeWindow)
+        public ApplicationSettingsMenu(MainMenu mainMenu, Action returnToLibrary, Action<int, int, bool> applyDisplay)
             : base("ApplicationSettingsMenu", "System Settings", mainMenu, returnToLibrary)
         {
             this.returnToLibrary = returnToLibrary;
-            settings = new ApplicationSettingsPage(ShowDNS, resizeWindow);
+            settings = new ApplicationSettingsPage(ShowDNS, applyDisplay);
             applyButton = new UIButton("Apply", new UIRect(500, 347, 108, 30), Apply) { MenuStyle = true };
             cancelButton = new UIButton("Cancel", new UIRect(500, 390, 108, 30), Cancel) { MenuStyle = true };
         }
@@ -33,6 +33,10 @@ namespace PX86.Menus
             dnsVisible = false;
             SelectPage(settings);
         }
+
+        // Internal DNS opens over the settings and returns to the row that opened it.
+        internal override int NavigationLayer => base.NavigationLayer + (dnsVisible ? 10 : 0);
+        internal override void OnNavigateBack(object? owner) => cancelButton.Click();
 
         protected override void AddFooterButtons()
         {
@@ -79,21 +83,56 @@ namespace PX86.Menus
     public sealed class ApplicationSettingsPage : SettingsPage
     {
         public const string DefaultSettings = """
+        ui_display_mode = Window
+        ui_fullscreen_key = VK7A
         ui_window_size = 1024 x 768
         ui_custom_width = 1024
         ui_custom_height = 768
         ui_animated_background = 1
         ui_wallpaper = Default
         ui_wallpaper_files =
+        key_menu_up = VK26
+        key_menu_down = VK28
+        key_menu_left = VK25
+        key_menu_right = VK27
+        key_menu_select = VK0D
+        key_menu_back = VK1B
+        game_library_view_mode = 0
+        game_library_sort_order = 0
+        game_library_visible_rows = 6
         network_driver = Windows Socket
         sidepanel_size = Compact
         sidepanel_position = Left
         sidepanel_auto_hide = 1
+        sidepanel_toggle_key = VK7B
+        gameplay_screenshot_folder = Screenshots
+        gameplay_screenshot_key = VK78
+        gameplay_recording_folder = Recordings
+        gameplay_record_key = VK79
+        gameplay_stream_key = VK77
+        gameplay_capture_size = 720p
+        gameplay_capture_fps = 60
+        gameplay_video_mbps = 6
         debug_metrics_enabled = 1
         debug_metrics_position = Right
         debug_ipc_port = 28011
         debug_ipc_enabled = 0
         """;
+
+        private static readonly string[] LibraryViewModes = ["List", "Carousel"];
+        private static readonly string[] LibraryRowCounts = ["3", "4", "5", "6", "7", "8", "9", "10"];
+
+        private const string BorderlessMode = "Full Screen (Borderless Window)";
+        internal static bool SavedBorderless => global::PX86.Settings.GetString("ui_display_mode") == BorderlessMode;
+        private bool Windowed => !Is("ui_display_mode", BorderlessMode);
+
+        internal void SaveDisplayMode(bool borderless)
+        {
+            string mode = borderless ? BorderlessMode : "Window";
+            Set("ui_display_mode", mode, false);
+            if (!global::PX86.Settings.SetValue("ui_display_mode", mode))
+                ShowNotice("Unable to save display mode.");
+        }
 
         private static readonly string[] WindowSizes =
         [
@@ -105,8 +144,10 @@ namespace PX86.Menus
         ];
 
         private readonly Action showDns;
-        private readonly Action<int, int> resizeWindow;
+        private readonly Action<int, int, bool> applyDisplay;
         private bool ipExpanded;
+        private bool customizeKeys;
+        private bool ShowKeys() => customizeKeys;
         private (Consoles Type, string Name)[] registeredConsoles = [];
 
         internal void RegisterConsoles()
@@ -119,17 +160,39 @@ namespace PX86.Menus
             SetCheckList("Pre-Init on startup:", items);
         }
 
-        public ApplicationSettingsPage(Action showDns, Action<int, int> resizeWindow) : base(null, "System Settings")
+        public ApplicationSettingsPage(Action showDns, Action<int, int, bool> applyDisplay) : base(null, "System Settings")
         {
             this.showDns = showDns;
-            this.resizeWindow = resizeWindow;
+            this.applyDisplay = applyDisplay;
             Section("User Interface");
             Subsection("Window");
-            Dropdown("ui_window_size", "Size", "1024 x 768", WindowSizes, ["4:3", "5:4", "16:9", "16:10", "Special"]);
-            NumberPair("ui_custom_width", "ui_custom_height", "Custom Size", 1024, 768, () => Is("ui_window_size", "Custom"));
+            Dropdown("ui_display_mode", "Display Mode", "Window", ["Window", BorderlessMode]);
+            Dropdown("ui_window_size", "Size", "1024 x 768", WindowSizes, ["4:3", "5:4", "16:9", "16:10", "Special"], enabled: () => Windowed);
+            NumberPair("ui_custom_width", "ui_custom_height", "Custom Size", 1024, 768, () => Windowed && Is("ui_window_size", "Custom"));
+            Shortcut("ui_fullscreen_key", "Toggle Full Screen", Window.VK_F11);
             Subsection("Background");
             Toggle("ui_animated_background", "Animated Background", true, enabled: () => Is("ui_wallpaper", "Default"));
             Dropdown("ui_wallpaper", "Wallpaper", "Default", WallpaperOptions, AddWallpaper, "Add", "ui_wallpaper_files");
+
+            Section("Controller");
+            KeyboardAndControllers(Input.MenuInput.Pad);
+            Note("For PX86's menus. The keyboard always works; a controller is optional.");
+            Button("Keyboard", "Customize", () => customizeKeys = !customizeKeys,
+                captionWhen: () => customizeKeys ? "Close" : "Customize");
+            Heading("Keyboard Layout", ShowKeys);
+            VirtualKeyBindings(ShowKeys, 125, ("Up", "key_menu_up", 88, 2), ("Left", "key_menu_left", 50, 41),
+                ("Right", "key_menu_right", 126, 41), ("Down", "key_menu_down", 88, 80),
+                ("Select", "key_menu_select", 266, 41), ("Back", "key_menu_back", 342, 41));
+            // A stick exists only on a controller; this row is the template for its layout.
+            Heading("Analog Stick", () => false);
+            VirtualKeyBindings(() => false, 125, ("Up", "key_menu_stick_up", 196, 2), ("Left", "key_menu_stick_left", 158, 41),
+                ("Right", "key_menu_stick_right", 234, 41), ("Down", "key_menu_stick_down", 196, 80));
+            ControllerPortRows();
+
+            Section("Library");
+            Choice("game_library_view_mode", "View Mode", "List", LibraryViewModes);
+            Dropdown("game_library_sort_order", "Sort", MainMenu.SortOptions[0], MainMenu.SortOptions);
+            Dropdown("game_library_visible_rows", "Games Visible", "6", LibraryRowCounts);
 
             Section("Consoles");
             CheckList("Pre-Init on startup:", []);
@@ -146,18 +209,45 @@ namespace PX86.Menus
             Section("Side Panel");
             Choice("sidepanel_size", "Size", "Compact", ["Compact", "Full"]);
             Choice("sidepanel_position", "Position", "Left", ["Left", "Right"]);
-            Toggle("sidepanel_auto_hide", "Auto-Hide", true);
+            Toggle("sidepanel_auto_hide", "Auto-Hide", true, enabled: () => Windowed);
+            Shortcut("sidepanel_toggle_key", "Show/Hide Toggle", Window.VK_F12);
+
+            Section("Gameplay");
+            FolderChoice("gameplay_screenshot_folder", "Screenshots", "Screenshots");
+            Shortcut("gameplay_screenshot_key", "Screenshot Hotkey", Window.VK_F9);
+            Subsection("Recording and streaming");
+            FolderChoice("gameplay_recording_folder", "Recordings", "Recordings");
+            Shortcut("gameplay_record_key", "Record Hotkey", Window.VK_F10);
+            Shortcut("gameplay_stream_key", "Stream Hotkey", Window.VK_F8);
+            Choice("gameplay_capture_size", "Capture Size", "720p", ["720p", "1080p"]);
+            Choice("gameplay_capture_fps", "Capture FPS", "60", ["30", "60"]);
+            Choice("gameplay_video_mbps", "Video bitrate (Mbps)", "6", ["3", "6", "8", "12", "16"]);
+            Note("Requires Vulkan Video H.264 encoding on the game device.");
+            Subsection("Live streaming (optional)");
+            TextField("gameplay_stream_server", "Broadcast server");
+            TextField("gameplay_publish_key", "Stream key", masked: true);
+            Note("Copy the RTMP or RTMPS server and key from your streaming dashboard.");
+            Note("Both are session only. Leave blank for local recordings.");
 
             Section("Debugging");
             Toggle("debug_metrics_enabled", "System Metrics Window", true);
             Choice("debug_metrics_position", "Position", "Right", ["Left", "Right"], enabled: () => IsOn("debug_metrics_enabled"));
-            NumberToggle("debug_ipc_port", "debug_ipc_enabled", "PINE Socket", false, "28011");
+            NumberToggle("debug_ipc_port", "debug_ipc_enabled", "gRPC Socket", false, "28011");
         }
 
         public override void OnSelected()
         {
-            ipExpanded = false;
+            ipExpanded = customizeKeys = false;
             LoadSettings(DefaultSettings);
+            StreamDestination? destination = GameConsole.Recorder.Destination;
+            Set("gameplay_stream_server", destination?.Server ?? "", false);
+            Set("gameplay_publish_key", destination?.Key ?? "", false);
+            if (Windowed) Set("ui_display_mode", "Window", false);
+            int view = int.TryParse(Value("game_library_view_mode"), out int savedView) ? savedView : 0;
+            int sort = int.TryParse(Value("game_library_sort_order"), out int savedSort) ? savedSort : 0;
+            Set("game_library_view_mode", LibraryViewModes[Math.Clamp(view, 0, LibraryViewModes.Length - 1)], false);
+            Set("game_library_sort_order", MainMenu.SortOptions[sort >= 0 && sort < MainMenu.SortOptions.Length ? sort : 0], false);
+            if (!LibraryRowCounts.Contains(Value("game_library_visible_rows"))) Set("game_library_visible_rows", "6", false);
             NetworkSettings.AddressOverride[] fields = NetworkSettings.Load();
             string[] names = ["ip", "mask", "gateway"];
             for (int i = 0; i < names.Length; i++)
@@ -177,8 +267,17 @@ namespace PX86.Menus
         internal bool Apply()
         {
             FinishSettingsEdit();
+            string server = Value("gameplay_stream_server").Trim();
+            string publishKey = Value("gameplay_publish_key").Trim();
+            StreamDestination? destination = StreamDestination.Create(server, publishKey);
+            if ((server.Length != 0 || publishKey.Length != 0) && destination == null)
+            {
+                ShowNotice("Enter an RTMP(S) server and stream key, or clear both.");
+                return false;
+            }
             string option = Value("ui_window_size");
-            if (!ParseWindowSize(option, Value("ui_custom_width"), Value("ui_custom_height"), out int width, out int height))
+            bool validSize = ParseWindowSize(option, Value("ui_custom_width"), Value("ui_custom_height"), out int width, out int height);
+            if (!validSize && Windowed)
             {
                 ShowNotice("Invalid window size.");
                 return false;
@@ -197,18 +296,31 @@ namespace PX86.Menus
                 fields[i] = new NetworkSettings.AddressOverride(address, IsOn(names[i] + "_enabled"));
             }
 
-            string pinePort = Value("debug_ipc_port");
-            if (IsOn("debug_ipc_enabled") && !string.IsNullOrWhiteSpace(pinePort) &&
-                (!int.TryParse(pinePort, NumberStyles.None, CultureInfo.InvariantCulture, out int selectedPort) ||
+            string grpcPort = Value("debug_ipc_port");
+            if (IsOn("debug_ipc_enabled") && !string.IsNullOrWhiteSpace(grpcPort) &&
+                (!int.TryParse(grpcPort, NumberStyles.None, CultureInfo.InvariantCulture, out int selectedPort) ||
                 selectedPort < 1 || selectedPort > 65535))
             {
-                ShowNotice("PINE port must be between 1 and 65535.");
+                ShowNotice("gRPC port must be between 1 and 65535.");
                 return false;
             }
 
             Dictionary<string, string> values = new(StringComparer.Ordinal);
             foreach (string key in global::PX86.Settings.GetAllValuesFromString(DefaultSettings).Keys)
                 values[key] = Value(key);
+            foreach (string key in ControllerPortKeys())
+                values[key] = Value(key);
+            if (!validSize)
+            {
+                // A partial custom-size edit must not overwrite the windowed
+                // preference if the user switches to full screen instead.
+                values.Remove("ui_window_size");
+                values.Remove("ui_custom_width");
+                values.Remove("ui_custom_height");
+                (width, height) = SavedWindowSize();
+            }
+            values["game_library_view_mode"] = Math.Max(0, Array.IndexOf(LibraryViewModes, Value("game_library_view_mode"))).ToString(CultureInfo.InvariantCulture);
+            values["game_library_sort_order"] = Math.Max(0, Array.IndexOf(MainMenu.SortOptions, Value("game_library_sort_order"))).ToString(CultureInfo.InvariantCulture);
             foreach (var (type, _) in registeredConsoles)
             {
                 string key = GameConsole.PreInitKey(type);
@@ -224,9 +336,11 @@ namespace PX86.Menus
                 ShowNotice("Unable to save system settings.");
                 return false;
             }
-            global::PX86.Settings.DeleteValues(["network_internal_dns_enabled", "network_ip_override_enabled"]);
-            resizeWindow(width, height);
-            global::PX86.PINE.PINE.Configure();
+            global::PX86.Settings.DeleteValues(["network_internal_dns_enabled", "network_ip_override_enabled", Input.ControllerSettings.InputModeKey]);
+            // Deliberately absent from DefaultSettings and the persisted values above.
+            GameConsole.Recorder.Destination = destination;
+            applyDisplay(width, height, !Windowed);
+            global::PX86.Grpc.GrpcServer.Configure();
             DiscardPendingChanges();
             return true;
         }

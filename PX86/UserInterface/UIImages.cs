@@ -55,9 +55,16 @@ namespace PX86
                         return false;
                     try
                     {
-                        for (int y = 0; y < height; y++)
-                            for (int x = 0; x < width; x++)
-                                pixels[y * width + x] = Marshal.ReadInt32(data.Scan0, y * divisor * data.Stride + x * divisor * 4);
+                        unsafe
+                        {
+                            byte* source = (byte*)data.Scan0;
+                            for (int y = 0; y < height; y++)
+                            {
+                                int* row = (int*)(source + y * divisor * data.Stride);
+                                for (int x = 0; x < width; x++)
+                                    pixels[y * width + x] = row[x * divisor];
+                            }
+                        }
                     }
                     finally { GdipBitmapUnlockBits(image, ref data); }
                 }

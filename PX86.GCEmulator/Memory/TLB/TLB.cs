@@ -246,9 +246,8 @@ namespace PX86.GCEmulator.Memory
             for (int i = 0; i < dspHandles.Length; i++)
                 if (dspHandles[i].IsAllocated)
                     dspHandles[i].Free();
-            for (int i = 0; i < tableHandles.Length; i++)
-                if (tableHandles[i].handle.IsAllocated)
-                    tableHandles[i].handle.Free();
+            if (hardwareRegistersPin.IsAllocated)
+                hardwareRegistersPin.Free();
         }
     }
 }

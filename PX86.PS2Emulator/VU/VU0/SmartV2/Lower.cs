@@ -542,6 +542,7 @@ namespace PX86.PS2Emulator.VU.VU0
             }
 
             if ((pre || post) && addressReg != 0) EmitBackupVI(x, addressReg);
+            bool offsetFolded = false;
             if ((pre || post) && addressReg != 0 && addressReg != _smartViCache)
             {
                 // The step is one 16-bit add on the register file and the address a
@@ -557,6 +558,12 @@ namespace PX86.PS2Emulator.VU.VU0
                     x.Movzx32FromMem16(R8, Reg.Vu, Vu.VI + addressReg * 2);
                     x.Add16MemImm(Reg.Vu, Vu.VI + addressReg * 2, 1);
                 }
+            }
+            else if (!pre && !post && offsetForm && p.L_IMM11 != 0 && addressReg != 0 && addressReg == _smartViCache)
+            {
+                // The cached VI plus the offset in one LEA: the ADD below is folded in.
+                x.Lea32(R8, Reg.Cache, p.L_IMM11);
+                offsetFolded = true;
             }
             else
             {
@@ -575,7 +582,7 @@ namespace PX86.PS2Emulator.VU.VU0
                     if (addressReg == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
                 }
             }
-            if (offsetForm && p.L_IMM11 != 0)
+            if (offsetForm && p.L_IMM11 != 0 && !offsetFolded)
                 x.Add32Imm(R8, p.L_IMM11);
 
             // Bit 10 is the VU1 window; RAM is everything else, 256 qwords mirrored.

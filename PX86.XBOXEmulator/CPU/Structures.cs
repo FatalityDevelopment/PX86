@@ -7,7 +7,7 @@ namespace PX86.XBOXEmulator.CPU
     {
         // Native ABI. Offsets are shared with the emitter. PackedFlags holds
         // LAHF bits in AH and OF in AL; system flags never enter host RFLAGS.
-        [StructLayout(LayoutKind.Explicit, Size = 15120)]
+        [StructLayout(LayoutKind.Explicit, Size = 15152)]
         internal struct RuntimeState
         {
             [FieldOffset(0)] public fixed uint GPR[8];
@@ -140,13 +140,26 @@ namespace PX86.XBOXEmulator.CPU
             [FieldOffset(14816)] public uint ReturnIndex;
             [FieldOffset(14824)] public fixed byte NullReturn[32];
             [FieldOffset(14856)] public fixed ulong ReturnStack[32];
+            // Call-poll iteration mark (X64Emitter.CallIdleSkip): the loop head
+            // of the iteration in progress and the quota there; 0 = none.
+            [FieldOffset(15112)] public uint CallIdleHead;
+            [FieldOffset(15116)] public int CallIdleQuota;
+            // JIT cache pools (CPU.JitHeads, CPU.JitOwners): native code finds heads and
+            // head-owner lists through these.
+            [FieldOffset(15120)] public nint JitHeads;
+            [FieldOffset(15128)] public nint JitOwners;
         }
         // One native allocation: RuntimeState, then the per-linear-page fast
         // read/write host-bias tables (0 = take the full checked path), then the
         // log of filled pages used to clear them. Emitted code indexes the
         // tables from R12 with a 32-bit displacement. A full log stops new
         // fills until the console thread compacts it at a slice boundary.
+        // Fake cache-entry "head" for empty link cells, return descriptors and target
+        // cache entries: its x86DelegatePtr field lands on LinkNull (always zero).
+        internal const int LinkNullOffset = 14808, NullHeadOffset = LinkNullOffset - JitHead.DelegateOffset;
+        internal const int JitHeadsOffset = 15120, JitOwnersOffset = 15128;
         internal const int ReturnIndexOffset = 14816, NullReturnOffset = 14824, ReturnStackOffset = 14856, ReturnMask = 31;
+        internal const int CallIdleOffset = 15112;
         internal const int FastReadOffset = 0x4000;
         internal const int FastWriteOffset = FastReadOffset + (1 << 23);
         internal const int FastLogOffset = FastWriteOffset + (1 << 23);
@@ -170,9 +183,20 @@ namespace PX86.XBOXEmulator.CPU
         // A store to a watched page (flag bit 1) dirties it only when it
         // touches one of these lines (stores wider than a line: always).
         internal const int SurfaceLinesOffset = GpuSourceLinesOffset + GpuLineBytes;
-        internal const int StateAllocation = SurfaceLinesOffset + GpuLineBytes;
+        // TLB chunk bitmap: one bit per 1024 TLB entries (4 MiB of linear
+        // space), set by every TLB fill. A clear bit means the whole chunk
+        // is zero, so a full flush clears only the marked chunks.
+        internal const int TLBChunksOffset = SurfaceLinesOffset + GpuLineBytes;
+        // Block-link generation: advanced whenever a published block entry is
+        // withdrawn or replaced. A link cell is valid while it matches.
+        internal const int LinkGenerationOffset = TLBChunksOffset + 128;
+        // A checked copy being emitted on first use (CPU.SlowEmit): its
+        // descriptor and whether guest FP was resident.
+        internal const int SlowDescriptorOffset = LinkGenerationOffset + 16, SlowFPOffset = LinkGenerationOffset + 24;
+        internal const int StateAllocation = LinkGenerationOffset + 64;
         internal const uint ArithmeticFlags = 0x8D5;
-        internal const int BudgetEnd = 0, CompileMiss = 1, InvalidatePage = 2, CodeWrite = 3, TraceBoundary = 4, BusRead = 5, TailComplete = 6, PageMiss = 7, BusWrite = 8, DivideFault = 9, SplitAccess = 10, SplitWrite = 11, MSRFault = 12, CPUIDFault = 13, ModeChanged = 14, TranslationChanged = 15, ControlFault = 16, DebugFault = 17, PortRead = 18, PortWrite = 19, DescriptorWrite = 20, DescriptorFault = 21, HaltFault = 22, FlagsFault = 23, PortWriteResume = 24, StackWrite = 25, SoftwareInterrupt = 26, Halted = 27, InterruptBoundary = 28, GuestFault = 29, FPControlUnavailable = 30, NativeDataRefill = 31, PageFaultFallback = 32, NativeCodeCheck = 33, NativeSplitFault = 34, NativeMemoryUnavailable = 35, FastFillRead = 36, FastFillWrite = 37, ChainResolve = 38, GpuResultSync = 39, ServiceCount = 40;
+        internal const int BudgetEnd = 0, CompileMiss = 1, InvalidatePage = 2, CodeWrite = 3, TraceBoundary = 4, BusRead = 5, TailComplete = 6, PageMiss = 7, BusWrite = 8, DivideFault = 9, SplitAccess = 10, SplitWrite = 11, MSRFault = 12, CPUIDFault = 13, ModeChanged = 14, TranslationChanged = 15, ControlFault = 16, DebugFault = 17, PortRead = 18, PortWrite = 19, DescriptorWrite = 20, DescriptorFault = 21, HaltFault = 22, FlagsFault = 23, PortWriteResume = 24, StackWrite = 25, SoftwareInterrupt = 26, Halted = 27, InterruptBoundary = 28, GuestFault = 29, FPControlUnavailable = 30, NativeDataRefill = 31, PageFaultFallback = 32, NativeCodeCheck = 33, NativeSplitFault = 34, NativeMemoryUnavailable = 35, FastFillRead = 36, FastFillWrite = 37, ChainResolve = 38, GpuResultSync = 39, PCHook = 40, FastMissRead = 41, FastMissWrite = 42, FastMissGroup = 43, SlowEmit = 44, ServiceCount = 45;
         public const int UnknownInstruction = -1, HardwareUnavailable = -2;
+        public const int BreakPointOperation = -4, UnknownBreakPointOperation = -5;
     }
 }

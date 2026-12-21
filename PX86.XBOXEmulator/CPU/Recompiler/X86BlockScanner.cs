@@ -32,6 +32,7 @@ namespace PX86.XBOXEmulator.CPU
             byte* bytes, uint* physical)
         {
             retainedCount = byteCount = pendingCount = 0;
+            hookHead = false;
             scannedPCs.Clear(); queuedPCs.Clear();
             uint headBase = 0;
             bool headROM = false;
@@ -43,6 +44,11 @@ namespace PX86.XBOXEmulator.CPU
                        !scannedPCs.Contains(cursor))
                 {
                     bool first = retainedCount == 0;
+                    // An armed hook PC is never inside a block: it ends the
+                    // block before it, or is the sole instruction of its own.
+                    bool hooked = !tail && Hooked(cursor);
+                    if (hooked && !first) break;
+                    if (hooked) hookHead = true;
                     // A paged graph is owned by its instruction page. Cross-page
                     // branches use the ordinary native dispatcher, which validates
                     // the destination translation after CR3/INVLPG without discarding
@@ -57,14 +63,19 @@ namespace PX86.XBOXEmulator.CPU
                     {
                         bool targetROM = physical[0] >= RAM.FLASH_BASE;
                         uint targetOffset = targetROM ? physical[0] - RAM.FLASH_BASE : physical[0];
-                        Assembly.ICacheEntry* target = PhysicalICache(physical[0]);
+                        JitCacheEntry* targetEntry = CacheEntry(physical[0]);
+                        JitHead* target = HeadAt(physical[0]);
                         if (targetROM != headROM || unchecked(cursor - targetOffset) != headBase)
                             break;
-                        if (!tail && target != null &&
-                            (target->x86DelegatePtr != 0 && target->virtualPC == cursor ||
+                        // Already compiled code: a published head here, or a remembered section.
+                        if (!tail && targetEntry != null && *(ulong*)targetEntry != 0 &&
+                            (target != null && target->x86DelegatePtr != 0 && target->virtualPC == cursor ||
                              FindCFGSection(cursor, physical[0], out _)))
                             break;
                     }
+                    // A breakpoint address is never inside a block: the block ends before it.
+                    if (!first && !tail && available != 0 && cpu.BreakpointCount != 0 && cpu.HasBreakpoint(physical[0]))
+                        break;
                     int decodeStatus = available == 0 ? Assembly.Truncated : 0;
                     Assembly.ICacheEntry op = default;
                     if (available != 0)
@@ -107,11 +118,10 @@ namespace PX86.XBOXEmulator.CPU
                     {
                         for (int i = 0; i < op.Length; i++)
                             sourceBytes[byteCount++] = physical[i];
-                        Assembly.ICacheEntry* slot = AllocateICache(physical[0]);
-                        Buffer.MemoryCopy(&op, slot, 40, 40);
+                        MarkCode(physical[0]);
                     }
                     uint next = cpu.NextPC(cursor, op.Length);
-                    if (singleStep || split || crossing)
+                    if (singleStep || split || crossing || hooked)
                         break;
                     if (!tail && DirectBranch(op))
                     {

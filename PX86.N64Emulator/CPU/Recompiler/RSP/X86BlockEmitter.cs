@@ -8,95 +8,96 @@ namespace PX86.N64Emulator
     {
         public static class X86BlockEmitter
         {
-            // R15 counts RCP clocks, including scalar pipeline stalls. All
-            // dependency metadata comes from the existing decoded instruction.
             internal static void EmitRetireCount(X64Emitter x, X64RegPlan p, int index = -1)
             {
-                ref PX86.RSP.ICacheEntry op = ref _view[index < 0 ? p.CurrentIndex : index];
-                int readMask = unchecked((int)op.ScalarReadMask);
-                bool store = (op.Flags & PX86.RSP.PipelineStore) != 0;
-                uint result = (op.Flags & PX86.RSP.DelayedScalarResult) != 0
-                    ? (1u << op.Rt) & ~1u : 0;
-                if ((op.Flags & PX86.RSP.PipelineLoad) != 0) result |= 1;
+                if (index < 0) index = p.CurrentIndex;
+                if (index == p.PairEnd) return;
+                RSP.Issue issue = RSP.Issue.Decode(_view[index]);
+                if (index + 1 == p.PairEnd)
+                    issue = issue.With(RSP.Issue.Decode(_view[index + 1]));
+                EmitIssue(x, p, issue);
+            }
 
-                // Both masks known at compile time: the stall the code below would
-                // select at run time, with the same stores and clock count. With only
-                // Stage0 known, the two outcomes that never read Stage1 fold as well:
-                // no dependency test at all (one clock), or a read waiting on Stage0.
-                bool s1Irrelevant = p.StageTracking && p.StageS0Known &&
-                    ((readMask == 0 && !store) || ((uint)readMask & p.StageS0) != 0);
-                if (s1Irrelevant || (p.StageTracking && p.StageS0Known && p.StageS1Known))
+            // S0,V0 and S1,V1 are adjacent pairs. Shift both masks together.
+            private static void EmitShift(X64Emitter x, in RSP.Issue issue)
+            {
+                x.Mov32(X64Reg.R8, X64Reg.R14, Stage + 12);
+                x.MovMem32(X64Reg.R14, Stage + 16, X64Reg.R8);
+                x.Mov64(X64Reg.R8, X64Reg.R14, Stage);
+                x.MovMem64(X64Reg.R14, Stage + 8, X64Reg.R8);
+                if (issue.VectorWrites == 0 && issue.ScalarWrites < 0x80000000u)
+                    x.MovMem64Imm32(X64Reg.R14, Stage, (int)issue.ScalarWrites);
+                else
                 {
-                    uint s0 = p.StageS0, s1 = p.StageS1, mask = (uint)readMask;
-                    int cycles;
-                    if ((mask & s0) != 0)
-                        cycles = 3;
-                    else if ((mask & s1) != 0)
-                        cycles = store && (s0 & 1) != 0 ? 3 : 2;
-                    else if (store && (s1 & 1) != 0)
-                        cycles = (s0 & 1) != 0 ? 3 : 2;
+                    x.MovMem32Imm32(X64Reg.R14, Stage, (int)issue.ScalarWrites);
+                    x.MovMem32Imm32(X64Reg.R14, Stage + 4, (int)issue.VectorWrites);
+                }
+            }
+
+            internal static void EmitIssue(X64Emitter x, X64RegPlan p, in RSP.Issue issue)
+            {
+                int known = p.StageTracking ? p.KnownStages : 0;
+                int required = issue.VectorReads != 0 ? 3 : issue.ScalarReads != 0 || issue.Store ? 2 : 0;
+                // For older, uncertain stages Stages contains a superset of
+                // possible destinations. No intersection means no interlock.
+                if (known >= required || p.StageTracking && !p.Stages.Blocked(issue))
+                {
+                    RSP.Pipeline before = p.Stages;
+                    int cycles = p.Stages.Advance(issue);
+                    if (cycles == 1 && known < 2)
+                        EmitShift(x, issue);
                     else
-                        cycles = 1;
-                    uint stage1 = cycles == 1 ? s0 : 0;
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, unchecked((int)stage1));
+                    {
+                        // The newest two stages are known. Most scalar ALU
+                        // sequences leave their empty masks unchanged.
+                        if (before.S0 != p.Stages.S0) x.MovMem32Imm32(X64Reg.R14, Stage, (int)p.Stages.S0);
+                        if (before.V0 != p.Stages.V0) x.MovMem32Imm32(X64Reg.R14, Stage + 4, (int)p.Stages.V0);
+                        if (before.S1 != p.Stages.S1) x.MovMem32Imm32(X64Reg.R14, Stage + 8, (int)p.Stages.S1);
+                        if (before.V1 != p.Stages.V1) x.MovMem32Imm32(X64Reg.R14, Stage + 12, (int)p.Stages.V1);
+                        if (known < 3 || before.V2 != p.Stages.V2) x.MovMem32Imm32(X64Reg.R14, Stage + 16, (int)p.Stages.V2);
+                    }
                     x.Add64Imm(p.Count, cycles);
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, unchecked((int)result));
-                    p.StageS1Known = true;
-                    p.StageS1 = stage1;
-                    p.StageS0 = result;
+                    p.KnownStages = Math.Min(3, known + cycles);
                     return;
                 }
-                // Run-time selection. Afterwards Stage1 is known when every path agrees:
-                // no test (it is Stage0's old value) or an old Stage0 of 0 (every path 0).
-                bool tested = readMask != 0 || store;
-                p.StageS1Known = p.StageTracking && p.StageS0Known && (!tested || p.StageS0 == 0);
-                p.StageS1 = p.StageS1Known ? p.StageS0 : 0;
-                p.StageS0Known = p.StageTracking;
-                p.StageS0 = result;
-                int waitTwo = 0, waitOne = 0, storeWaitTwo = 0, storeWaitOne = 0;
-                if (readMask != 0)
-                {
-                    x.TestMem32Imm(X64Reg.R14, StateScalarStage0, readMask);
-                    waitTwo = x.JnzRel32Placeholder();
-                    x.TestMem32Imm(X64Reg.R14, StateScalarStage1, readMask);
-                    waitOne = x.JnzRel32Placeholder();
-                }
-                if (store)
-                {
-                    x.TestMem32Imm(X64Reg.R14, StateScalarStage1, 1);
-                    int noLoad = x.JzRel32Placeholder();
-                    x.TestMem32Imm(X64Reg.R14, StateScalarStage0, 1);
-                    storeWaitTwo = x.JnzRel32Placeholder();
-                    storeWaitOne = x.JmpRel32Placeholder();
-                    x.PatchRel32(noLoad, x.Position);
-                }
 
-                x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
-                x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
-                x.Add64Imm(p.Count, 1);
-                if (readMask != 0 || store)
+                // At a join, a previous block can still have results in flight.
+                // Insert bubbles until the entire issue group is ready (at most three).
+                int test = x.Position;
+                Span<int> busy = stackalloc int[5];
+                int count = 0;
+                if (issue.ScalarReads != 0)
                 {
-                    int issued = x.JmpRel32Placeholder();
-                    if (waitOne != 0) x.PatchRel32(waitOne, x.Position);
-                    if (storeWaitOne != 0) x.PatchRel32(storeWaitOne, x.Position);
-                    int secondLoad = 0;
-                    if (store)
+                    x.TestMem32Imm(X64Reg.R14, Stage, (int)issue.ScalarReads);
+                    busy[count++] = x.JnzRel32Placeholder();
+                }
+                if (issue.ScalarReads != 0 || issue.Store)
+                {
+                    x.TestMem32Imm(X64Reg.R14, Stage + 8, (int)issue.ScalarReads | (issue.Store ? 1 : 0));
+                    busy[count++] = x.JnzRel32Placeholder();
+                }
+                if (issue.VectorReads != 0)
+                {
+                    for (int i = 0; i < 3; i++)
                     {
-                        x.TestMem32Imm(X64Reg.R14, StateScalarStage0, 1);
-                        secondLoad = x.JnzRel32Placeholder();
+                        x.TestMem32Imm(X64Reg.R14, Stage + (i == 2 ? 16 : i * 8 + 4), (int)issue.VectorReads);
+                        busy[count++] = x.JnzRel32Placeholder();
                     }
-                    x.Add64Imm(p.Count, 2);
-                    int stalled = x.JmpRel32Placeholder();
-                    if (waitTwo != 0) x.PatchRel32(waitTwo, x.Position);
-                    if (storeWaitTwo != 0) x.PatchRel32(storeWaitTwo, x.Position);
-                    if (secondLoad != 0) x.PatchRel32(secondLoad, x.Position);
-                    x.Add64Imm(p.Count, 3);
-                    x.PatchRel32(stalled, x.Position);
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, 0);
-                    x.PatchRel32(issued, x.Position);
                 }
-
-                x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, unchecked((int)result));
+                int ready = x.JmpRel32Placeholder();
+                for (int i = 0; i < count; i++) x.PatchRel32(busy[i], x.Position);
+                EmitShift(x, default);
+                x.Add64Imm(p.Count, 1);
+                x.PatchRel32(x.JmpRel32Placeholder(), test);
+                x.PatchRel32(ready, x.Position);
+                EmitShift(x, issue);
+                x.Add64Imm(p.Count, 1);
+                // One or more stalls can only push an earlier destination
+                // farther back. V2 may inherit either V1 or V0.
+                uint possibleV2 = p.Stages.V1 | p.Stages.V0;
+                p.Stages.Shift(issue);
+                p.Stages.V2 = possibleV2;
+                p.KnownStages = 1;
             }
 
             // SP_PC = the instruction at IMEM index `index` (IMEM wraps at 4 KiB).

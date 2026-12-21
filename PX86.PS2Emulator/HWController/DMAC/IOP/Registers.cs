@@ -15,40 +15,11 @@ namespace PX86.PS2Emulator.HWController
         {
             WriteDicr(value, 0xFFFFFFFFu);
         }
-        public static void WriteDpcr(uint value)
-        {
-            RAM.IOP_HW_REGS[DPCR >> 2] = value;
+        public static void WriteDpcr(uint value) => IopDmacNative.WriteDpcr(value);
 
-            for (int ch = 0; ch <= 6; ch++)
-            {
-                if ((value & (8u << (ch * 4))) != 0)
-                    TriggerDMA(ch);
-            }
-        }
+        public static void WriteDpcr2(uint value) => IopDmacNative.WriteDpcr2(value);
 
-        public static void WriteDpcr2(uint value)
-        {
-            RAM.IOP_HW_REGS[DPCR2 >> 2] = value;
-
-            for (int ch = 7; ch <= 12; ch++)
-            {
-                if ((value & (8u << ((ch - 7) * 4))) != 0)
-                    TriggerDMA2(ch);
-            }
-        }
-
-        private static void WriteDicr(uint value, uint writeMask)
-        {
-            uint dicr = RAM.IOP_HW_REGS[DICR >> 2];
-
-            uint controlMask = writeMask & 0x00FFFFFFu;
-            dicr = (dicr & ~controlMask) | (value & controlMask);
-            dicr &= ~(value & writeMask & 0x7F000000u);
-
-            RAM.IOP_HW_REGS[DICR >> 2] = dicr;
-
-            CheckDmaIrq();
-        }
+        private static void WriteDicr(uint value, uint writeMask) => IopDmacNative.WriteDicr(value, writeMask);
 
         // Use this from your IOP HW write path for writes to 0x1F801574.
         public static void WriteDicr2(uint value)
@@ -56,36 +27,10 @@ namespace PX86.PS2Emulator.HWController
             WriteDicr2(value, 0xFFFFFFFFu);
         }
 
-        private static void WriteDicr2(uint value, uint writeMask)
-        {
-            uint dicr2 = RAM.IOP_HW_REGS[DICR2 >> 2];
-
-            uint controlMask = writeMask & 0x00FFFFFFu;
-            dicr2 = (dicr2 & ~controlMask) | (value & controlMask);
-            dicr2 &= ~(value & writeMask & 0x3F000000u);
-
-            RAM.IOP_HW_REGS[DICR2 >> 2] = dicr2;
-
-            CheckDmaIrq();
-        }
+        private static void WriteDicr2(uint value, uint writeMask) => IopDmacNative.WriteDicr2(value, writeMask);
 
         // Use this from your IOP HW write path for writes to 0x1F801578.
-        public static void WriteDmacEnable(uint value)
-        {
-            bool wasEnabled = (dmacEnable & 1u) != 0;
-            dmacEnable = value;
-            RAM.IOP_HW_REGS[DMACEN >> 2] = value;
-
-            Dmac_IOP d = instance;
-            if (wasEnabled || (value & 1u) == 0 || d == null)
-                return;
-
-            for (int channel = 0; channel < d.activeRequests.Length; channel++)
-            {
-                if (d.activeRequests[channel] == null && d.pending[channel].Count == 0)
-                    d.QueueDMA(channel, secondBlock: channel >= 7);
-            }
-        }
+        public static void WriteDmacEnable(uint value) => IopDmacNative.WriteDmacEnable(value);
 
         public static uint ReadDmacEnable()
         {
@@ -93,13 +38,7 @@ namespace PX86.PS2Emulator.HWController
         }
 
         // Use this from your IOP HW write path for writes to 0x1F80157C.
-        public static void WriteDmacInten(uint value)
-        {
-            dmacInten = value;
-            RAM.IOP_HW_REGS[DMACINTEN >> 2] = value;
-
-            CheckDmaIrq();
-        }
+        public static void WriteDmacInten(uint value) => IopDmacNative.WriteDmacInten(value);
 
         public static uint ReadDmacInten()
         {

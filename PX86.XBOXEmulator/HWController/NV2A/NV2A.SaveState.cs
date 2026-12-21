@@ -230,7 +230,7 @@ public sealed unsafe partial class NV2A
         startWritten = StateData.ReadValue<bool>(r);
         widthWritten = StateData.ReadValue<bool>(r);
         heightWritten = StateData.ReadValue<bool>(r);
-        StateData.Read(r, graphContext);
+        StateData.Read(r, graphContext); contextSubchannel = -1;
         StateData.Read(r, graphTileRDI);
         StateData.Read(r, graphConstants);
         StateData.Read(r, graphProgram);

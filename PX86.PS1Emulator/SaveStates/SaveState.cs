@@ -27,18 +27,18 @@ namespace PX86.PS1Emulator.SaveStates
                     writer.Write(FormatVersion);
                     writer.Write(Path.GetFileName(gameFile));
                     writer.Write(new FileInfo(gameFile).Length);
-                    writer.Write(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan())));
+                    writer.Write(SHA256.HashData(new Span<byte>(RAM.ROM0, (int)RAM.SIZE_ROM0)));
                     writer.Write(Path.GetFileName(console.MountedDiscPath ?? string.Empty));
 
                     //------------------------------- Processor and memory
                     writer.Write(new ReadOnlySpan<byte>(console.cpu.runState, sizeof(Processor.RuntimeState)));
                     writer.Write(MemoryMarshal.AsBytes(RAM.CPU_REGISTERS.AsSpan()));
                     writer.Write(MemoryMarshal.AsBytes(RAM.GTE_REGISTERS.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.MainRAM.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
-                    writer.Write(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
+                    writer.Write(new Span<byte>(RAM.MainRAM, (int)RAM.SIZE_RAM));
+                    writer.Write(new Span<byte>(RAM.SCRATCHPAD, (int)RAM.SIZE_SCRATCHPAD));
+                    writer.Write(new Span<byte>(RAM.HW_REGS, (int)RAM.SIZE_HW_REGS));
+                    writer.Write(new Span<byte>(RAM.SPU_RAM, RAM.SIZE_SPU_RAM));
+                    writer.Write(new Span<byte>(RAM.CACHE_CONTROL, RAM.SIZE_CACHE_CONTROL));
 
                     //------------------------------- Hardware
                     console.hw.gpu.DumpState(writer);
@@ -105,7 +105,7 @@ namespace PX86.PS1Emulator.SaveStates
                 if (version is < 1 or > FormatVersion ||
                     !reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
                     reader.ReadInt64() != new FileInfo(gameFile).Length ||
-                    !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(MemoryMarshal.AsBytes(RAM.ROM0.AsSpan()))))
+                    !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(new Span<byte>(RAM.ROM0, (int)RAM.SIZE_ROM0))))
                     return false;
                 if (version >= 10 && !reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
                 {
@@ -117,7 +117,7 @@ namespace PX86.PS1Emulator.SaveStates
                 Processor.RuntimeState state = default;
                 payload.ReadExactly(new Span<byte>(&state, sizeof(Processor.RuntimeState)));
                 if (state.OldRam > 1 || state.NewRam > 2 || state.isBranching > 2 ||
-                    state.GlobalMaxIndex < -1 || state.GlobalMaxIndex >= (state.OldRam == 1 ? RAM.MainRAM.Length : RAM.ROM0.Length) ||
+                    state.GlobalMaxIndex < -1 || state.GlobalMaxIndex >= (state.OldRam == 1 ? RAM.SIZE_RAM / 4 : RAM.SIZE_ROM0 / 4) ||
                     state.LoadReg is < 0 or > 31 || state.NextLoadReg is < 0 or > 31)
                     return false;
                 if (console.renderer.Reset() < 0)
@@ -126,18 +126,18 @@ namespace PX86.PS1Emulator.SaveStates
                 *cpu.runState = state;
                 cpu.execRAM = state.OldRam == 1 ? RAM.MainRAM : RAM.ROM0;
                 cpu.newRAM = state.NewRam == 1 ? RAM.MainRAM : RAM.ROM0;
-                cpu.ICache = state.OldRam == 1 ? cpu.CPU_RAM_Cache : cpu.CPU_ROM0_Cache;
-                cpu.XCache = state.OldRam == 1 ? cpu.CPU_RAM_XCache : cpu.CPU_ROM0_XCache;
+                cpu.ICache = state.OldRam == 1 ? Processor.CPU_RAM_Cache : Processor.CPU_ROM0_Cache;
+                cpu.XCache = state.OldRam == 1 ? Processor.CPU_RAM_XCache : Processor.CPU_ROM0_XCache;
                 cpu.runState->isParked = false;
                 cpu.runState->PollingMode = cpu.runState->wasPolling = false;
 
                 //------------------------------- Processor and memory
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.CPU_REGISTERS.AsSpan()));
                 payload.ReadExactly(MemoryMarshal.AsBytes(RAM.GTE_REGISTERS.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.MainRAM.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SCRATCHPAD.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan()));
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.SPU_RAM.AsSpan()));
+                payload.ReadExactly(new Span<byte>(RAM.MainRAM, (int)RAM.SIZE_RAM));
+                payload.ReadExactly(new Span<byte>(RAM.SCRATCHPAD, (int)RAM.SIZE_SCRATCHPAD));
+                payload.ReadExactly(new Span<byte>(RAM.HW_REGS, (int)RAM.SIZE_HW_REGS));
+                payload.ReadExactly(new Span<byte>(RAM.SPU_RAM, RAM.SIZE_SPU_RAM));
                 // Versions 1–8 stored 4 KiB of physical instruction-cache data
                 // followed by 1 KiB of tags. Discard both without restoring them.
                 if (version < 9)
@@ -147,7 +147,7 @@ namespace PX86.PS1Emulator.SaveStates
                         return false;
                     payload.Position += legacyCacheBytes;
                 }
-                payload.ReadExactly(MemoryMarshal.AsBytes(RAM.CACHE_CONTROL.AsSpan()));
+                payload.ReadExactly(new Span<byte>(RAM.CACHE_CONTROL, RAM.SIZE_CACHE_CONTROL));
 
                 //------------------------------- Hardware
                 console.hw.gpu.LoadState(reader);

@@ -7,7 +7,7 @@ using PX86.PS2Emulator.Memory;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal class RomDir
+    internal unsafe class RomDir
     {
         private const int EntrySize = 16;
 
@@ -44,7 +44,7 @@ namespace PX86.PS2Emulator.HWController
         {
             ReadOnlySpan<byte> bytes = sourceBytes != null
                 ? sourceBytes
-                : MemoryMarshal.AsBytes((ReadOnlySpan<uint>)RAM.ROM0);
+                : RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0);
 
             if (offset < 0 || length < 0 || offset + length > bytes.Length)
                 return default;
@@ -134,7 +134,7 @@ namespace PX86.PS2Emulator.HWController
             int wordIndex = byteOffset >> 2;
             int byteShift = (byteOffset & 3) * 8;
 
-            if (wordIndex < 0 || wordIndex >= RAM.ROM0.Length)
+            if (wordIndex < 0 || wordIndex >= (int)(RAM.SIZE_ROM0 / 4))
                 return 0;
 
             return (byte)((RAM.ROM0[wordIndex] >> byteShift) & 0xFF);

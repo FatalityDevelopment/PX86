@@ -5,7 +5,7 @@ using System;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal partial class Spr
+    internal unsafe partial class Spr
     {
         private HWController hw;
         public static Spr instance;
@@ -24,7 +24,9 @@ namespace PX86.PS2Emulator.HWController
         private const uint DMA9_ASR1 = 0xD450u;
         private const uint DMA9_SADR = 0xD480u;
 
-        private bool toSprChainTerminalAfterPayload;
+        // In native memory: the emitted channel 9 keeps it too.
+        internal static readonly unsafe int* ToSprTerminalCell = (int*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(4);
+        private unsafe bool toSprChainTerminalAfterPayload { get => *ToSprTerminalCell != 0; set => *ToSprTerminalCell = value ? 1 : 0; }
 
         public Spr(HWController HW)
         {
@@ -332,6 +334,9 @@ namespace PX86.PS2Emulator.HWController
             RAM.HW_REGS[(index == 0 ? DMA9_ASR0 : DMA9_ASR1) >> 2] = AlignDmaAddress(value);
         }
 
+        // A word of a VU window (the emitted toSPR's tag read).
+        internal static uint ReadVuWindow32(uint addr) => ReadDma32(addr);
+
         private static uint ReadDma32(uint addr)
         {
             switch (ClassifyFromSprDest(addr))
@@ -452,7 +457,7 @@ namespace PX86.PS2Emulator.HWController
             return FromSprDest.Invalid;
         }
 
-        private static unsafe void SyncVu1BeforeSprAccess(uint physAddr)
+        internal static unsafe void SyncVu1BeforeSprAccess(uint physAddr)
         {
             // A VU0 window is only accessible while VU0 is stopped: the program runs to its
             // E-bit before the transfer reads or writes its memory, and the EE pays that
@@ -524,7 +529,7 @@ namespace PX86.PS2Emulator.HWController
             }
         }
 
-        private static void CopyQwordBetweenVuMemAndSpr(uint addr, ref uint sprAddr, bool toSpr)
+        internal static void CopyQwordBetweenVuMemAndSpr(uint addr, ref uint sprAddr, bool toSpr)
         {
             uint[] vuMem = SelectVuWindow(addr, out uint offset);
 
@@ -558,7 +563,7 @@ namespace PX86.PS2Emulator.HWController
         private static uint vu0CodeWriteLast;
         private static bool vu0CodeWritten;
 
-        private static void NoteVuCodeWrite(uint addr)
+        internal static void NoteVuCodeWrite(uint addr)
         {
             if ((addr & 0x0000C000u) == 0)
             {
@@ -591,7 +596,7 @@ namespace PX86.PS2Emulator.HWController
             if (word + 3u > vu1CodeWriteLast) vu1CodeWriteLast = word + 3u;
         }
 
-        private static void PublishVuCodeWrites()
+        internal static void PublishVuCodeWrites()
         {
             if (vu0CodeWritten)
             {
@@ -732,7 +737,7 @@ namespace PX86.PS2Emulator.HWController
                         CopyQwordBetweenVuMemAndSpr(eeAddr, ref sprAddr, toSpr: true);
                         break;
                     case FromSprDest.Discard:
-                        Array.Clear(RAM.EE_SCRATCHPAD, (int)((sprAddr & ScratchpadMask) >> 2), 4);
+                        new Span<uint>(RAM.EE_SCRATCHPAD + ((sprAddr & ScratchpadMask) >> 2), 4).Clear();
                         sprAddr = (sprAddr + 16u) & ScratchpadMask;
                         break;
                     default:

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -52,12 +52,15 @@ namespace PX86
             public ulong TimesPlayed;
             public ulong HoursPlayed;
 
-            // The complete encoded artwork is loaded once with its game entry.
-            // UI rendering never reads Games.gdb or depends on saved offsets.
-            public byte[] Artwork;
-            public string ArtworkSourcePath;
-            public long ArtworkOffset;
-            public int ArtworkLength;
+            // Copies of a game entry share the same immutable artwork identity.
+            // The backing location is changed only after a successful database save.
+            internal ArtworkData? Cover;
+            public byte[] Artwork
+            {
+                get => Cover?.Read() ?? [];
+                set => Cover = value is { Length: > 0 } ? new ArtworkData(value) : null;
+            }
+            public int ArtworkLength => Cover?.Length ?? 0;
             public GameSettings Settings;
         }
 
@@ -67,6 +70,120 @@ namespace PX86
             public bool ExpansionEnabled;
             public bool PatchesEnabled;
             public string Patches;
+        }
+
+        // All file-backed artwork is addressed against a database generation.
+        // Serialize database writers; readers only hold ArtworkGate during a
+        // single read, or the short atomic replacement/offset publication.
+        private static readonly object SaveGate = new();
+        private static readonly object ArtworkGate = new();
+        private static readonly Dictionary<string, ArtworkFile> ArtworkFiles = new(StringComparer.OrdinalIgnoreCase);
+
+        internal sealed class ArtworkFile
+        {
+            internal readonly string Path;
+            internal bool Valid = true;
+            private long length;
+            private DateTime written;
+
+            internal ArtworkFile(string path, string? stampPath = null)
+            {
+                Path = path;
+                UpdateStamp(stampPath ?? path);
+            }
+
+            internal void UpdateStamp(string path)
+            {
+                FileInfo info = new(path);
+                length = info.Length;
+                written = info.LastWriteTimeUtc;
+            }
+
+            // Never copy artwork through offsets into a database that another
+            // process has replaced or edited while this library is loaded.
+            internal bool Matches()
+            {
+                if (!Valid) return false;
+                FileInfo info = new(Path);
+                return info.Exists && info.Length == length && info.LastWriteTimeUtc == written;
+            }
+        }
+
+        internal sealed class ArtworkData
+        {
+            private byte[]? bytes;
+            private ArtworkFile? file;
+            private long offset;
+            internal readonly int Length;
+
+            internal ArtworkData(byte[] bytes)
+            {
+                this.bytes = bytes;
+                Length = bytes.Length;
+            }
+
+            internal ArtworkData(ArtworkFile file, long offset, int length)
+            {
+                this.file = file;
+                this.offset = offset;
+                Length = length;
+            }
+
+            internal byte[] Read()
+            {
+                lock (ArtworkGate)
+                {
+                    if (bytes != null) return bytes;
+                    if (file == null || !file.Valid) return [];
+                    try
+                    {
+                        if (!file.Matches()) return [];
+                        using FileStream stream = new(file.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        stream.Position = offset;
+                        byte[] result = new byte[Length];
+                        stream.ReadExactly(result);
+                        return result;
+                    }
+                    catch (IOException) { return []; }
+                    catch (UnauthorizedAccessException) { return []; }
+                }
+            }
+
+            // Called only by the serialized writer. Keep one reader per source
+            // file and copy through a bounded workspace, not a full-cover buffer.
+            internal void WriteTo(BinaryWriter writer, Dictionary<ArtworkFile, FileStream> readers, byte[] buffer)
+            {
+                if (bytes != null)
+                {
+                    writer.Write(bytes);
+                    return;
+                }
+                if (file == null || !file.Valid) throw new IOException("Artwork database generation is no longer available.");
+                if (!readers.TryGetValue(file, out FileStream? stream))
+                {
+                    if (!file.Matches()) throw new IOException("Artwork database changed outside PX86.");
+                    stream = new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    readers.Add(file, stream);
+                }
+                stream.Position = offset;
+                int remaining = Length;
+                while (remaining > 0)
+                {
+                    int count = Math.Min(remaining, buffer.Length);
+                    stream.ReadExactly(buffer.AsSpan(0, count));
+                    writer.Write(buffer, 0, count);
+                    remaining -= count;
+                }
+            }
+
+            // Save snapshots and the UI share this identity. Publishing here
+            // releases imported byte arrays in both, without stale UI offsets.
+            internal void Rebind(ArtworkFile destination, long newOffset)
+            {
+                file = destination;
+                offset = newOffset;
+                bytes = null;
+            }
         }
 
         private LibraryHeader dbHeader;
@@ -88,25 +205,30 @@ namespace PX86
             if (Games == null || Games.Length < 2) return;
 
             // Sort Modes: 0 = Name; 1 = Times played; 2 = Hours played
-            switch (mode)
+            if (mode < 0 || mode > 2) return;
+            int Compare(GameEntry a, GameEntry b)
             {
-                case 0:
-                    Array.Sort(Games, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-                    break;
+                int result = mode switch
+                {
+                    0 => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name),
+                    1 => a.TimesPlayed.CompareTo(b.TimesPlayed),
+                    _ => a.HoursPlayed.CompareTo(b.HoursPlayed)
+                };
+                if (result != 0) return ascending ? result : -Math.Sign(result);
 
-                case 1:
-                    Array.Sort(Games, (a, b) => a.TimesPlayed.CompareTo(b.TimesPlayed));
-                    break;
-
-                case 2:
-                    Array.Sort(Games, (a, b) => a.HoursPlayed.CompareTo(b.HoursPlayed));
-                    break;
-
-                default:
-                    return;
+                // Secondary ordering is always A-Z, even for descending statistics.
+                result = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                if (result != 0) return result;
+                return StringComparer.OrdinalIgnoreCase.Compare(a.FilePath, b.FilePath);
             }
-
-            if (!ascending) Array.Reverse(Games);
+            // Most console switches revisit an already-sorted array. Check it
+            // in linear time; also detects direct title/statistics edits.
+            for (int i = 1; i < Games.Length; i++)
+                if (Compare(Games[i - 1], Games[i]) > 0)
+                {
+                    Array.Sort(Games, Compare);
+                    break;
+                }
         }
 
         public void AddGameFromISO(byte consoleType, string path)
@@ -147,11 +269,61 @@ namespace PX86
                 DatabaseId = Math.Max(0, databaseId),
                 TimesPlayed = 0,
                 HoursPlayed = 0,
-                Artwork = artwork ?? [],
-                ArtworkLength = artwork?.Length ?? 0
+                Artwork = artwork ?? []
             };
 
             dbHeader.EntryCount = (uint)Games.Length;
+        }
+
+        // A single import batch owns a growable list and path index. Publish one
+        // exact-sized array at the end; callers never observe unused capacity.
+        internal sealed class ImportBatch
+        {
+            private readonly List<GameEntry> entries;
+            private readonly Dictionary<string, int> paths = new(StringComparer.OrdinalIgnoreCase);
+
+            internal ImportBatch(GameEntry[] games)
+            {
+                entries = new List<GameEntry>(games);
+                for (int i = 0; i < games.Length; i++)
+                {
+                    string path = NormalizeFilePath(games[i].FilePath);
+                    if (path.Length > 0) paths.TryAdd(path, i);
+                }
+            }
+
+            internal bool AddOrUpdate(GameInfo game)
+            {
+                string path = NormalizeFilePath(game.FilePath);
+                if (path.Length > 0 && paths.TryGetValue(path, out int index))
+                {
+                    if (string.IsNullOrWhiteSpace(game.Title) || game.Artwork.Length > MaxArtworkBytes ||
+                        (game.DatabaseId <= 0 && game.Artwork.Length == 0)) return false;
+                    GameEntry entry = entries[index];
+                    entry.Name = game.Title;
+                    if (game.DatabaseId > 0) entry.DatabaseId = game.DatabaseId;
+                    if (game.Artwork.Length > 0) entry.Artwork = game.Artwork;
+                    entries[index] = entry;
+                    return true;
+                }
+                if (game.MediaType > 2 || string.IsNullOrWhiteSpace(game.Title) ||
+                    string.IsNullOrWhiteSpace(game.FilePath) || Encoding.UTF8.GetByteCount(game.Title) > MaxTextBytes ||
+                    Encoding.UTF8.GetByteCount(game.FilePath) > MaxTextBytes || game.Artwork.Length > MaxArtworkBytes ||
+                    entries.Count >= MaxEntries) return false;
+                if (path.Length > 0) paths.Add(path, entries.Count);
+                entries.Add(new GameEntry
+                {
+                    MediaType = game.MediaType, Name = game.Title, FilePath = game.FilePath,
+                    DatabaseId = Math.Max(0, game.DatabaseId), Artwork = game.Artwork
+                });
+                return true;
+            }
+
+            internal void Commit(GameLibrary library)
+            {
+                library.Games = entries.ToArray();
+                library.dbHeader.EntryCount = (uint)library.Games.Length;
+            }
         }
 
         // Re-importing a resolved file refreshes metadata without replacing play history or settings.
@@ -178,7 +350,6 @@ namespace PX86
                 if (game.Artwork.Length > 0)
                 {
                     entry.Artwork = game.Artwork;
-                    entry.ArtworkLength = game.Artwork.Length;
                 }
                 Games[i] = entry;
                 return true;
@@ -221,6 +392,11 @@ namespace PX86
 
         public bool Save(string path)
         {
+            lock (SaveGate) return SaveCore(path);
+        }
+
+        private bool SaveCore(string path)
+        {
             if (string.IsNullOrWhiteSpace(path)) return false;
 
             GameEntry[] entries = Games ?? [];
@@ -233,26 +409,22 @@ namespace PX86
                 if (string.IsNullOrWhiteSpace(entry.Name)) return false;
                 if (Encoding.UTF8.GetByteCount(entry.Name) > MaxTextBytes) return false;
                 if (Encoding.UTF8.GetByteCount(entry.FilePath ?? string.Empty) > MaxTextBytes) return false;
-                if ((entry.Artwork?.Length ?? 0) > MaxArtworkBytes || entry.ArtworkLength > MaxArtworkBytes) return false;
+                if (entry.ArtworkLength > MaxArtworkBytes) return false;
                 if (Encoding.UTF8.GetByteCount(entry.Settings.ExpansionPack ?? string.Empty) > MaxTextBytes) return false;
                 if (Encoding.UTF8.GetByteCount(entry.Settings.Patches ?? string.Empty) > MaxTextBytes) return false;
             }
 
-            // Every entry owns its artwork bytes. Never copy from an old database
-            // through file offsets when rewriting, since those offsets may be stale.
-            foreach (GameEntry entry in entries)
-                if ((entry.Artwork?.Length ?? 0) == 0 && entry.ArtworkLength > 0)
-                    return false;
-
             string tempPath = path + ".tmp";
             long[] artworkOffsets = new long[entries.Length];
-            int[] artworkLengths = new int[entries.Length];
+            Dictionary<ArtworkFile, FileStream> artworkReaders = new();
+            byte[] copyBuffer = new byte[64 * 1024];
 
             try
             {
                 string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
 
+                path = Path.GetFullPath(path);
                 uint[] offsets;
                 using (FileStream stream = new(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 using (BinaryWriter writer = new(stream, Encoding.UTF8))
@@ -272,7 +444,7 @@ namespace PX86
                     {
                         if (stream.Position > uint.MaxValue) return false;
                         offsets[i] = (uint)stream.Position;
-                        WriteEntry(writer, entries[i], out artworkOffsets[i], out artworkLengths[i]);
+                        WriteEntry(writer, entries[i], artworkReaders, copyBuffer, out artworkOffsets[i]);
                     }
 
                     if (stream.Position > uint.MaxValue) return false;
@@ -282,17 +454,23 @@ namespace PX86
                         writer.Write(offset);
                 }
 
-                // A failed write must not destroy the last good Games.gdb.
-                File.Move(tempPath, path, true);
-                libraryPath = path;
-                for (int i = 0; i < entries.Length; i++)
+                // Close old-file readers before replacing a Windows database.
+                foreach (FileStream reader in artworkReaders.Values) reader.Dispose();
+                artworkReaders.Clear();
+                lock (ArtworkGate)
                 {
-                    GameEntry entry = entries[i];
-                    entry.ArtworkSourcePath = path;
-                    entry.ArtworkOffset = artworkOffsets[i];
-                    entry.ArtworkLength = artworkLengths[i];
-                    entries[i] = entry;
+                    // No reader can see new bytes with old offsets. The old
+                    // generation stays valid if replacement fails.
+                    ArtworkFiles.TryGetValue(path, out ArtworkFile? previous);
+                    if (previous != null && !previous.Matches()) return false;
+                    ArtworkFile destination = new(path, tempPath);
+                    File.Move(tempPath, path, true);
+                    if (previous != null) previous.Valid = false;
+                    ArtworkFiles[path] = destination;
+                    for (int i = 0; i < entries.Length; i++)
+                        entries[i].Cover?.Rebind(destination, artworkOffsets[i]);
                 }
+                libraryPath = path;
 
                 dbHeader.magic = FileMagic;
                 dbHeader.FileType = GameFileType;
@@ -303,11 +481,38 @@ namespace PX86
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
             catch (ArgumentException) { return false; }
+            finally
+            {
+                foreach (FileStream reader in artworkReaders.Values) reader.Dispose();
+            }
         }
 
         // Game launch statistics occupy sixteen fixed bytes in each record.
         // In-place updates leave the Games.gdb artwork and its offsets intact.
         public bool SaveStatistics(string path)
+        {
+            lock (SaveGate)
+            lock (ArtworkGate)
+            {
+                if (string.IsNullOrWhiteSpace(path)) return false;
+                try
+                {
+                    string fullPath = Path.GetFullPath(path);
+                    ArtworkFiles.TryGetValue(fullPath, out ArtworkFile? source);
+                    if (source != null && !source.Matches()) return false;
+                    bool saved = SaveStatisticsCore(fullPath);
+                    // The writer has closed, so Windows has published the new
+                    // write time. Artwork offsets did not change.
+                    if (saved && source != null) source.UpdateStamp(fullPath);
+                    return saved;
+                }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+                catch (ArgumentException) { return false; }
+            }
+        }
+
+        private bool SaveStatisticsCore(string path)
         {
             if (string.IsNullOrWhiteSpace(path) || Games == null || Games.Length != 1 ||
                 string.IsNullOrWhiteSpace(Games[0].FilePath)) return false;
@@ -378,6 +583,11 @@ namespace PX86
 
         public int Load(string path)
         {
+            lock (SaveGate) return LoadCore(path);
+        }
+
+        private int LoadCore(string path)
+        {
             Games = [];
             libraryPath = string.Empty;
             dbHeader.EntryCount = 0;
@@ -388,6 +598,14 @@ namespace PX86
 
             try
             {
+                path = Path.GetFullPath(path);
+                ArtworkFile source;
+                lock (ArtworkGate)
+                {
+                    if (ArtworkFiles.TryGetValue(path, out ArtworkFile? existing) && existing.Matches())
+                        source = existing;
+                    else source = new ArtworkFile(path);
+                }
                 using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                 using BinaryReader reader = new(stream, Encoding.UTF8);
 
@@ -422,11 +640,18 @@ namespace PX86
                     long entryEnd = i + 1 < loaded.Length ? offsets[i + 1] : stream.Length;
                     stream.Position = offsets[i];
 
-                    if (!TryReadEntry(reader, entryEnd, path, out loaded[i])) return -1;
+                    if (!TryReadEntry(reader, entryEnd, source, out loaded[i])) return -1;
                     if (stream.Position != entryEnd) return -1;
                 }
 
                 // Only expose the entries once the entire database has loaded.
+                lock (ArtworkGate)
+                {
+                    if (!source.Matches()) return -1;
+                    if (ArtworkFiles.TryGetValue(path, out ArtworkFile? previous) && !ReferenceEquals(previous, source))
+                        previous.Valid = false;
+                    ArtworkFiles[path] = source;
+                }
                 Games = loaded;
                 libraryPath = path;
                 dbHeader.magic = FileMagic;
@@ -441,20 +666,17 @@ namespace PX86
             catch (ArgumentException) { return -1; }
         }
 
-        private static void WriteEntry(BinaryWriter writer, GameEntry entry, out long artworkOffset, out int artworkLength)
+        private static void WriteEntry(BinaryWriter writer, GameEntry entry,
+            Dictionary<ArtworkFile, FileStream> readers, byte[] buffer, out long artworkOffset)
         {
-            // Write the resident artwork directly. No database reads, offset
-            // remapping, temporary cover buffers or whole-file artwork copies.
             writer.Write(entry.MediaType);
             WriteBytes(writer, Encoding.UTF8.GetBytes(entry.Name ?? string.Empty));
             WriteBytes(writer, Encoding.UTF8.GetBytes(entry.FilePath ?? string.Empty));
             writer.Write(entry.TimesPlayed);
             writer.Write(entry.HoursPlayed);
-            byte[] artwork = entry.Artwork ?? [];
-            artworkLength = artwork.Length;
-            writer.Write((uint)artworkLength);
+            writer.Write((uint)entry.ArtworkLength);
             artworkOffset = writer.BaseStream.Position;
-            writer.Write(artwork);
+            entry.Cover?.WriteTo(writer, readers, buffer);
             WriteBytes(writer, Encoding.UTF8.GetBytes(entry.Settings.ExpansionPack ?? string.Empty));
             writer.Write(entry.Settings.ExpansionEnabled);
             writer.Write(entry.Settings.PatchesEnabled);
@@ -462,18 +684,18 @@ namespace PX86
             writer.Write(Math.Max(0L, entry.DatabaseId));
         }
 
-        private static bool TryReadEntry(BinaryReader reader, long end, string sourcePath, out GameEntry entry)
+        private static bool TryReadEntry(BinaryReader reader, long end, ArtworkFile source, out GameEntry entry)
         {
             // Old databases stored name and description, without a media type.
             // Accept those entries once and save them in the new format later.
             long start = reader.BaseStream.Position;
-            if (TryReadMediaEntry(reader, end, sourcePath, out entry)) return true;
+            if (TryReadMediaEntry(reader, end, source, out entry)) return true;
 
             reader.BaseStream.Position = start;
-            return TryReadLegacyEntry(reader, end, sourcePath, out entry);
+            return TryReadLegacyEntry(reader, end, source, out entry);
         }
 
-        private static bool TryReadMediaEntry(BinaryReader reader, long end, string sourcePath, out GameEntry entry)
+        private static bool TryReadMediaEntry(BinaryReader reader, long end, ArtworkFile source, out GameEntry entry)
         {
             entry = default;
 
@@ -487,8 +709,7 @@ namespace PX86
             ulong timesPlayed = reader.ReadUInt64();
             ulong hoursPlayed = reader.ReadUInt64();
 
-            if (!TryReadArtworkBytes(reader, end, out byte[] artwork, out long artworkOffset)) return false;
-            int artworkLength = artwork.Length;
+            if (!TryReadArtwork(reader, end, source, out ArtworkData? artwork)) return false;
 
             GameSettings settings = default;
             if (reader.BaseStream.Position < end)
@@ -524,17 +745,14 @@ namespace PX86
                 FilePath = Encoding.UTF8.GetString(filePath),
                 TimesPlayed = timesPlayed,
                 HoursPlayed = hoursPlayed,
-                Artwork = artwork,
-                ArtworkSourcePath = sourcePath,
-                ArtworkOffset = artworkOffset,
-                ArtworkLength = artworkLength,
+                Cover = artwork,
                 Settings = settings
             };
 
             return !string.IsNullOrWhiteSpace(entry.Name) && reader.BaseStream.Position == end;
         }
 
-        private static bool TryReadLegacyEntry(BinaryReader reader, long end, string sourcePath, out GameEntry entry)
+        private static bool TryReadLegacyEntry(BinaryReader reader, long end, ArtworkFile source, out GameEntry entry)
         {
             entry = default;
 
@@ -545,8 +763,7 @@ namespace PX86
             ulong timesPlayed = reader.ReadUInt64();
             ulong hoursPlayed = reader.ReadUInt64();
 
-            if (!TryReadArtworkBytes(reader, end, out byte[] artwork, out long artworkOffset)) return false;
-            int artworkLength = artwork.Length;
+            if (!TryReadArtwork(reader, end, source, out ArtworkData? artwork)) return false;
 
             entry = new GameEntry
             {
@@ -555,37 +772,33 @@ namespace PX86
                 FilePath = string.Empty,
                 TimesPlayed = timesPlayed,
                 HoursPlayed = hoursPlayed,
-                Artwork = artwork,
-                ArtworkSourcePath = sourcePath,
-                ArtworkOffset = artworkOffset,
-                ArtworkLength = artworkLength
+                Cover = artwork
             };
 
             return !string.IsNullOrWhiteSpace(entry.Name) && reader.BaseStream.Position == end;
         }
 
-        // Retained for callers using a shared destination. Normal UI painting
-        // consumes GameEntry.Artwork directly without reopening the database.
+        // Explicit encoded artwork access for non-rendering callers.
         public static bool ReadArtwork(GameEntry game, byte[] destination, out int length, FileStream? reader = null)
         {
             length = 0;
-            byte[] artwork = game.Artwork ?? [];
+            if (game.ArtworkLength == 0 || game.ArtworkLength > destination.Length) return false;
+            byte[] artwork = game.Artwork;
             if (artwork.Length == 0 || artwork.Length > destination.Length) return false;
             artwork.CopyTo(destination, 0);
             length = artwork.Length;
             return true;
         }
 
-        private static bool TryReadArtworkBytes(BinaryReader reader, long end, out byte[] artwork, out long offset)
+        private static bool TryReadArtwork(BinaryReader reader, long end, ArtworkFile source, out ArtworkData? artwork)
         {
-            artwork = [];
-            offset = 0;
+            artwork = null;
             if (end - reader.BaseStream.Position < 4) return false;
             uint size = reader.ReadUInt32();
             if (size > MaxArtworkBytes || size > end - reader.BaseStream.Position) return false;
-            offset = reader.BaseStream.Position;
-            artwork = reader.ReadBytes((int)size);
-            return artwork.Length == size;
+            if (size > 0) artwork = new ArtworkData(source, reader.BaseStream.Position, (int)size);
+            reader.BaseStream.Position += size;
+            return true;
         }
 
         private static void WriteBytes(BinaryWriter writer, byte[] bytes)

@@ -23,7 +23,7 @@ namespace PX86.PS2Emulator.IOP
             PauseEmulator = 1 << 0,     // Bit 1
             ConsoleOutput = 1 << 1,     // Bit 2
             FileOutput = 1 << 2,        // Bit 3
-            PineCallback = 1 << 3,      // Bit 4
+            RemoteCallback = 1 << 3,      // Bit 4
             Reserved5 = 1 << 4,         // Bit 5
             Reserved6 = 1 << 5,         // Bit 6
             Reserved7 = 1 << 6,         // Bit 7
@@ -38,16 +38,16 @@ namespace PX86.PS2Emulator.IOP
 
         public int HandleBreakpoint()
         {
-            ref var icache = ref ICache[runState->GlobalIndex];
+            ref BreakpointEntry breakpoint = ref Breakpoints[runState->GlobalIndex];
 
-            switch (icache.breakPointOpType)
+            switch (breakpoint.OpType)
             {
                 case BP_Pause: //------------------------- System pause
                     if (CanResume()) return 0;
                     return BreakPointOperation;
                 case BP_RegDump: //------------------------- Register dump
                     {
-                        byte flags = icache.breakPointFlags;
+                        byte flags = breakpoint.Flags;
 
                         bool pause = (flags & (byte)BPFlags.PauseEmulator) != 0;
                         bool console = (flags & (byte)BPFlags.ConsoleOutput) != 0;
@@ -74,7 +74,7 @@ namespace PX86.PS2Emulator.IOP
                     }
                 case BP_StackTrace: //------------------------- Stack trace
                     {
-                        byte flags = icache.breakPointFlags;
+                        byte flags = breakpoint.Flags;
 
                         bool pause = (flags & (byte)BPFlags.PauseEmulator) != 0;
                         bool console = (flags & (byte)BPFlags.ConsoleOutput) != 0;
@@ -101,7 +101,7 @@ namespace PX86.PS2Emulator.IOP
                     }
                 case BP_MemDump: //------------------------- Memory dump
                     {
-                        byte flags = icache.breakPointFlags;
+                        byte flags = breakpoint.Flags;
 
                         bool pause = (flags & (byte)BPFlags.PauseEmulator) != 0;
                         bool console = (flags & (byte)BPFlags.ConsoleOutput) != 0;
@@ -123,7 +123,7 @@ namespace PX86.PS2Emulator.IOP
                         ConsoleOutput.PrintLine(BPCColor, $"    Stack trace dumped to '{path}'");
 
                         path = TryNextFileName($"Dumps\\EE_Dump_{Position:X8}.bin");
-                        File.WriteAllBytes(path, MemoryMarshal.AsBytes(RAM.EE.AsSpan()));
+                        File.WriteAllBytes(path, RAM.Bytes(RAM.EE, RAM.SIZE_EE));
 
                         ConsoleOutput.PrintLine(BPCColor, $"    RAM dumped to '{path}'");
 
@@ -140,10 +140,10 @@ namespace PX86.PS2Emulator.IOP
         }
         private bool CanResume()
         {
-            ref var icache = ref ICache[runState->GlobalIndex];
+            ref BreakpointEntry breakpoint = ref Breakpoints[runState->GlobalIndex];
 
-            icache.breakPointResume = (byte)(1 - icache.breakPointResume);
-            if (icache.breakPointResume == 0) return true;
+            breakpoint.Resume = (byte)(1 - breakpoint.Resume);
+            if (breakpoint.Resume == 0) return true;
 
             return false;
         }
@@ -168,38 +168,41 @@ namespace PX86.PS2Emulator.IOP
         public unsafe void SetBreakpoint(uint address, byte breakType, byte breakFlags)
         {
             uint bAddr = 0, pAddr = 0;
-            uint[] backing = null;
+            uint* backing = null;
             uint* ptr = null;
 
-            if (tlb.TranslateAddress(address, ref bAddr, ref pAddr, ref backing, ref ptr) != 0)
+            if (!global::PX86.PS2Emulator.EE.EE.instance.CachesLive || tlb.TranslateAddress(address, ref bAddr, ref pAddr, ref backing, ref ptr) != 0)
                 return;
 
-            R3000A.ICacheEntry[] cache;
+            BreakpointEntry* breakpoints;
+            JitICacheEntry* jit;
 
             string cacheName = null;
             if (backing == RAM.IOP)
             {
-                cache = IOP_RAM_Cache;
+                breakpoints = IOP_RAM_Breakpoints;
+                jit = IOP_RAM_JitCache;
                 cacheName = "RAM";
             }
             else if (backing == RAM.ROM0)
             {
-                cache = IOP_ROM0_Cache;
+                breakpoints = IOP_ROM0_Breakpoints;
+                jit = IOP_ROM0_JitCache;
                 cacheName = "ROM0";
             }
             else
                 return;
 
             int index = (int)(pAddr >> 2);
-            if ((uint)index >= (uint)cache.Length)
+            if ((uint)index >= (uint)Entries(jit))
                 return;
 
-            ref R3000A.ICacheEntry ic = ref cache[index];
-
-            ic.breakPointOpType = breakType;
-            ic.breakPointFlags = breakFlags;
-            ic.breakPointResume = 0;
-            ic.canJIT = false;
+            ref BreakpointEntry breakpoint = ref breakpoints[index];
+            BreakpointCount += (breakType != 0 ? 1 : 0) - (breakpoint.OpType != 0 ? 1 : 0);
+            breakpoint.OpType = breakType;
+            breakpoint.Flags = breakFlags;
+            breakpoint.Resume = 0;
+            jit[index].cantJIT = true;
             InvalidateICacheWrite(index, backing);
 
             if (breakType != 0)

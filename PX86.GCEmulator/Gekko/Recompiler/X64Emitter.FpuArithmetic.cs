@@ -20,6 +20,10 @@ namespace PX86.GCEmulator.Gekko
             Dword(128 + reg * 16 + lane);
         }
 
+        // EmitRoundToSingle leaves the rounded bits in XMM3. Only the
+        // immediately following store in this section can use them.
+        private int singleStoreFpr;
+        private uint singleStorePc;
         private bool pairedSectionEnabled;
         private void InvalidatePairedSection() { pairedSectionEnabled = false; pseSectionChecked = false; psqProven = 0; }
         // HID2 bits (PSE/LSQE) already tested set in this CFG section by a PSQ op.
@@ -30,22 +34,17 @@ namespace PX86.GCEmulator.Gekko
         // hardware boundary. The FIRST
         // FP instruction keeps the exact fault PC and retired prefix; later
         // FP instructions in the same section reuse the established guard.
+        private bool supervisorChecked;
         private bool fpSectionEnabled;
-        // The section-constant facts established so far (MSR.FP, HID2 PSE and
-        // LSQE, MSR.FE0/FE1 clear, the PSE assumption). A section whose only
-        // entry is the fall-through from the end of another section holds
-        // all of them on entry (none of them changes without ending a
-        // section or invalidating them in place).
-        internal (bool Fp, bool Paired, bool Pse, uint Psq, bool Fe) SectionProofs =>
-            (fpSectionEnabled, pairedSectionEnabled, pseSectionChecked, psqProven, feGuarded);
-        internal void InheritSectionProofs((bool Fp, bool Paired, bool Pse, uint Psq, bool Fe) proofs)
+        public void BeginCfgSection(bool fallThroughOnly = false)
         {
-            (fpSectionEnabled, pairedSectionEnabled, pseSectionChecked, psqProven, feGuarded) = proofs;
-        }
-        public void BeginCfgSection()
-        {
+            singleStoreFpr = -1;
             pairedStoreFpr = -1;
+            pairedXmm0 = pairedXmm3 = -1;
             constantGprs = 0;
+            if (fallThroughOnly) return;
+
+            supervisorChecked = false;
             fpSectionEnabled = false;
             pairedSectionEnabled = false;
             pseSectionChecked = false;
@@ -95,33 +94,6 @@ namespace PX86.GCEmulator.Gekko
             // cvtsd2ss xmm3,xmmN; cvtss2sd xmmN,xmm3
             Bytes(0xf2, 0x0f, 0x5a, (byte)(0xd8 | xmm));
             Bytes(0xf3, 0x0f, 0x5a, (byte)(0xc0 | (xmm << 3) | 3));
-        }
-
-        private void EmitFpFma(int dest, int addend, int multiplicand, bool subtract, bool negated)
-        {
-            // The FMA3 fast path preserves PowerPC's one-rounding fused semantics.
-            // When FMA is absent the x64 baseline still executes native arithmetic.
-            if (Fma.IsSupported)
-            {
-                // vfmadd231sd xmm(dest),xmm(multiplicand),xmm(addend) computes
-                // dest += multiplicand * addend. Rearrange dest to the addend.
-                // Use VEX.128.F2.0F38.W1 opcode B9 (vfmadd231sd).
-                // XMM register fields: dest=0, multiplier=1, source=2.
-                // For the current caller dest is xmm0, addend is xmm1, multiplier xmm2.
-                if (subtract) EmitNegateXmm(addend);
-                // Swap xmm0,xmm1 so dest receives addend and operands are a,c.
-                Bytes(0x66, 0x0f, 0x28, 0xd9); // movapd xmm3,xmm1
-                Bytes(0x66, 0x0f, 0x28, 0xc8); // movapd xmm1,xmm0
-                Bytes(0x66, 0x0f, 0x28, 0xc3); // movapd xmm0,xmm3
-                Bytes(0xc4, 0xe2, 0xf1, 0xb9, 0xc2); // vfmadd231sd xmm0,xmm1,xmm2
-            }
-            else
-            {
-                EmitFpMath(0x59, dest, multiplicand);
-                if (subtract) EmitFpMath(0x5c, dest, addend);
-                else EmitFpMath(0x58, dest, addend);
-            }
-            if (negated) EmitNegateXmm(dest);
         }
 
         // Save host MXCSR, select the guest FPSCR rounding direction, and clear
@@ -286,7 +258,7 @@ namespace PX86.GCEmulator.Gekko
 
         private bool EmitFpArithmetic(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
-            bool single = false, fused = false, negate = false, subtract = false;
+            bool fused = false;
             switch (op.Index)
             {
                 case Assembly.OpIndexes.ASM_FADD: case Assembly.OpIndexes.ASM_FADDS: break;
@@ -315,62 +287,44 @@ namespace PX86.GCEmulator.Gekko
                 EmitFloatingFault(Gekko.EXC_Program, pc, retiredBefore, program: true);
                 return true;
             }
-            single = op.Index is Assembly.OpIndexes.ASM_FADDS or Assembly.OpIndexes.ASM_FSUBS or
+            bool single = op.Index is Assembly.OpIndexes.ASM_FADDS or Assembly.OpIndexes.ASM_FSUBS or
                 Assembly.OpIndexes.ASM_FMULS or Assembly.OpIndexes.ASM_FDIVS or
                 Assembly.OpIndexes.ASM_FMADDS or Assembly.OpIndexes.ASM_FMSUBS or
                 Assembly.OpIndexes.ASM_FNMADDS or Assembly.OpIndexes.ASM_FNMSUBS or
                 Assembly.OpIndexes.ASM_FRES or Assembly.OpIndexes.ASM_FRSP;
-            if (single) EmitPseGuard(pc, retiredBefore);
-            BeginFpRun(pc, retiredBefore);
-            if (op.Index is Assembly.OpIndexes.ASM_FADD or Assembly.OpIndexes.ASM_FADDS or
-                Assembly.OpIndexes.ASM_FSUB or Assembly.OpIndexes.ASM_FSUBS or
-                Assembly.OpIndexes.ASM_FMUL or Assembly.OpIndexes.ASM_FMULS or
-                Assembly.OpIndexes.ASM_FDIV or Assembly.OpIndexes.ASM_FDIVS or
-                Assembly.OpIndexes.ASM_FRSP)
+            if (single)
             {
-                // SSE2 memory operands straight from the register file.
-                int a = 128 + op.Ra * 16, b = 128 + op.Rb * 16, c = 128 + op.FC * 16;
-                switch (op.Index)
+                EmitPseGuard(pc, retiredBefore);
+                if (op.Record == 0 && !JITx86_Gekko.FpTrapChecks)
                 {
-                    case Assembly.OpIndexes.ASM_FADD: case Assembly.OpIndexes.ASM_FADDS:
-                        EmitFprXmm(0, op.Ra); Bytes(0xf2, 0x0f, 0x58, 0x81); Dword(b); break;
-                    case Assembly.OpIndexes.ASM_FSUB: case Assembly.OpIndexes.ASM_FSUBS:
-                        EmitFprXmm(0, op.Ra); Bytes(0xf2, 0x0f, 0x5c, 0x81); Dword(b); break;
-                    case Assembly.OpIndexes.ASM_FMUL: case Assembly.OpIndexes.ASM_FMULS:
-                        EmitFprXmm(0, op.Ra); Bytes(0xf2, 0x0f, 0x59, 0x81); Dword(c); break;
-                    case Assembly.OpIndexes.ASM_FDIV: case Assembly.OpIndexes.ASM_FDIVS:
-                        EmitFprXmm(0, op.Ra); Bytes(0xf2, 0x0f, 0x5e, 0x81); Dword(b); break;
-                    case Assembly.OpIndexes.ASM_FRSP:
-                        EmitFprXmm(0, op.Rb); break;
+                    singleStoreFpr = op.Rd;
+                    singleStorePc = unchecked(pc + 4);
                 }
-                if (single) EmitRoundToSingle(0);
-                StashFprf(0);
-                EmitFpEnabledExceptionInRun(pc, retiredBefore);
-                EmitFpPostResult(op.Rd, single, false);
-                if (op.Record != 0)
-                {
-                    EndFpRun();
-                    EmitRecordCr1FromFpscr();
-                }
-                return true;
             }
-            EmitFprXmm(0, op.Ra);
-            EmitFprXmm(1, op.Rb);
-            EmitFprXmm(2, op.FC);
+            BeginFpRun(pc, retiredBefore);
             switch (op.Index)
             {
                 case Assembly.OpIndexes.ASM_FADD: case Assembly.OpIndexes.ASM_FADDS:
-                    EmitFpMath(0x58, 0, 1); break;
+                    EmitFprXmm(0, op.Ra);
+                    Bytes(0xf2, 0x0f, 0x58, 0x81); Dword(128 + op.Rb * 16);
+                    break;
                 case Assembly.OpIndexes.ASM_FSUB: case Assembly.OpIndexes.ASM_FSUBS:
-                    EmitFpMath(0x5c, 0, 1); break;
+                    EmitFprXmm(0, op.Ra);
+                    Bytes(0xf2, 0x0f, 0x5c, 0x81); Dword(128 + op.Rb * 16);
+                    break;
                 case Assembly.OpIndexes.ASM_FMUL: case Assembly.OpIndexes.ASM_FMULS:
-                    EmitFpMath(0x59, 0, 2); break;
+                    EmitFprXmm(0, op.Ra);
+                    Bytes(0xf2, 0x0f, 0x59, 0x81); Dword(128 + op.FC * 16);
+                    break;
                 case Assembly.OpIndexes.ASM_FDIV: case Assembly.OpIndexes.ASM_FDIVS:
-                    EmitFpMath(0x5e, 0, 1); break;
+                    EmitFprXmm(0, op.Ra);
+                    Bytes(0xf2, 0x0f, 0x5e, 0x81); Dword(128 + op.Rb * 16);
+                    break;
                 case Assembly.OpIndexes.ASM_FRSP:
-                    // Rounding is performed below.
-                    Bytes(0x66, 0x0f, 0x28, 0xc1); break; // movapd xmm0,xmm1
+                    EmitFprXmm(0, op.Rb);
+                    break;
                 case Assembly.OpIndexes.ASM_FRES:
+                    EmitFprXmm(1, op.Rb);
                     // reciprocal estimate: float(1.0 / source) with full x64 division.
                     Bytes(0x66, 0x0f, 0xef, 0xc0); // pxor xmm0,xmm0
                     Bytes(0x41, 0xb9); Dword(0x3ff00000);
@@ -379,6 +333,7 @@ namespace PX86.GCEmulator.Gekko
                     EmitFpMath(0x5e, 0, 1);
                     break;
                 case Assembly.OpIndexes.ASM_FRSQRTE:
+                    EmitFprXmm(1, op.Rb);
                     Bytes(0xf2, 0x0f, 0x51, 0xc1); // sqrtsd xmm0,xmm1
                     Bytes(0x41, 0xb9); Dword(0x3ff00000);
                     Bytes(0x66, 0x49, 0x0f, 0x6e, 0xc9); // movq xmm1,r9
@@ -388,6 +343,9 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0x66, 0x0f, 0x28, 0xc1);
                     break;
                 case Assembly.OpIndexes.ASM_FSEL:
+                    EmitFprXmm(0, op.Ra);
+                    EmitFprXmm(1, op.Rb);
+                    EmitFprXmm(2, op.FC);
                     // Select FC for A>=0, else B; NaN selects B.
                     Bytes(0x66, 0x0f, 0x57, 0xdb); // xorpd xmm3,xmm3
                     Bytes(0x66, 0x0f, 0x2e, 0xc3); // ucomisd xmm0,xmm3
@@ -399,11 +357,27 @@ namespace PX86.GCEmulator.Gekko
                     Patch(chosen, length);
                     break;
                 default:
-                    negate = op.Index is Assembly.OpIndexes.ASM_FNMADD or Assembly.OpIndexes.ASM_FNMADDS or
+                    if (!fused) return false;
+                    bool negate = op.Index is Assembly.OpIndexes.ASM_FNMADD or Assembly.OpIndexes.ASM_FNMADDS or
                         Assembly.OpIndexes.ASM_FNMSUB or Assembly.OpIndexes.ASM_FNMSUBS;
-                    subtract = op.Index is Assembly.OpIndexes.ASM_FMSUB or Assembly.OpIndexes.ASM_FMSUBS or
+                    bool subtract = op.Index is Assembly.OpIndexes.ASM_FMSUB or Assembly.OpIndexes.ASM_FMSUBS or
                         Assembly.OpIndexes.ASM_FNMSUB or Assembly.OpIndexes.ASM_FNMSUBS;
-                    if (fused) EmitFpFma(0, 1, 2, subtract, negate);
+                    if (Fma.IsSupported)
+                    {
+                        // Load B directly into the accumulator. Keep the same
+                        // B + A*C operand order for NaNs and fused rounding.
+                        EmitFprXmm(0, op.Rb);
+                        EmitFprXmm(1, op.Ra);
+                        if (subtract) { Bytes(0x66, 0x0f, 0x57, 0x05); RipConstant(DoubleSigns); }
+                        Bytes(0xc4, 0xe2, 0xf1, 0xb9, 0x81); Dword(128 + op.FC * 16); // vfmadd231sd xmm0,xmm1,[C]
+                    }
+                    else
+                    {
+                        EmitFprXmm(0, op.Ra);
+                        Bytes(0xf2, 0x0f, 0x59, 0x81); Dword(128 + op.FC * 16);
+                        Bytes(0xf2, 0x0f, subtract ? (byte)0x5c : (byte)0x58, 0x81); Dword(128 + op.Rb * 16);
+                    }
+                    if (negate) { Bytes(0x66, 0x0f, 0x57, 0x05); RipConstant(DoubleSigns); }
                     break;
             }
             if (single) EmitRoundToSingle(0);

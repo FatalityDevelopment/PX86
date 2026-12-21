@@ -1,3 +1,5 @@
+using PX86.Input;
+
 namespace PX86.Menus.ConsoleSettings
 {
     // The shared PX86 settings page owns layout, keyboard capture, scrolling and persistence.
@@ -50,6 +52,29 @@ namespace PX86.Menus.ConsoleSettings
 
         private bool customizeKeys;
 
+        // Four controller ports, each with a standard controller.
+        public static readonly ControllerLayout Pad = new("GameCube Controller", 4,
+            new PadControl("A", "a", "Buttons", "A"),
+            new PadControl("B", "b", "Buttons", "X"),
+            new PadControl("X", "x", "Buttons", "B"),
+            new PadControl("Y", "y", "Buttons", "Y"),
+            new PadControl("Z", "z", "Buttons", "RB"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up"),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down"),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left"),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right"),
+            new PadControl("Up", "left_stick_up", "Main Stick", "LS Up", true),
+            new PadControl("Down", "left_stick_down", "Main Stick", "LS Down", true),
+            new PadControl("Left", "left_stick_left", "Main Stick", "LS Left", true),
+            new PadControl("Right", "left_stick_right", "Main Stick", "LS Right", true),
+            new PadControl("Up", "right_stick_up", "C-Stick", "RS Up", true),
+            new PadControl("Down", "right_stick_down", "C-Stick", "RS Down", true),
+            new PadControl("Left", "right_stick_left", "C-Stick", "RS Left", true),
+            new PadControl("Right", "right_stick_right", "C-Stick", "RS Right", true),
+            new PadControl("L", "l", "Triggers", "LT", true),
+            new PadControl("R", "r", "Triggers", "RT", true));
+
         // Existing GameCube profiles used these names before the PX86 stick layout.
         private static readonly (string Current, string Previous)[] LegacyBindings =
         [
@@ -81,8 +106,10 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("mc1_path", "Slot 2", "mc1_mode", defaultFolder: "MemoryCards");
 
             Section("Controller");
+
+            InputMode(Pad);
             Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
-                captionWhen: () => customizeKeys ? "Close" : "Customize");
+                captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
             Heading("Controller Layout", ShowKeys);
             PositionedBindings(ShowKeys, 215,
                 ("L", "key_l", 55, 5), ("R", "key_r", 333, 5),
@@ -109,6 +136,8 @@ namespace PX86.Menus.ConsoleSettings
             Key("key_r_partial", "R Partial (hold)", "Shift", visible: ShowKeys);
             Slider("r_partial_level", "R Partial Input", 50, visible: ShowKeys);
 
+
+            ControllerPortRows();
             Section("Graphics");
             Toggle("fps_limiter_enabled", "FPS Limiter", true);
 
@@ -124,7 +153,7 @@ namespace PX86.Menus.ConsoleSettings
             Note("Execution-mode changes apply on the next game start.");
         }
 
-        private bool ShowKeys() => customizeKeys;
+        private bool ShowKeys() => customizeKeys && KeyboardMode;
 
         public override void OnSelected()
         {

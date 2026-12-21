@@ -121,6 +121,26 @@ namespace PX86.XBOXEmulator.HWController
             return 0;
         }
 
+        // Smallest and largest index of a draw's index list (SIMD, then the tail).
+        private static void IndexRange(ReadOnlySpan<uint> indices, out uint min, out uint max)
+        {
+            min = uint.MaxValue; max = 0;
+            int i = 0, width = System.Numerics.Vector<uint>.Count;
+            if (System.Numerics.Vector.IsHardwareAccelerated && indices.Length >= width)
+            {
+                var low = new System.Numerics.Vector<uint>(uint.MaxValue);
+                var high = System.Numerics.Vector<uint>.Zero;
+                for (; i <= indices.Length - width; i += width)
+                {
+                    var value = new System.Numerics.Vector<uint>(indices.Slice(i));
+                    low = System.Numerics.Vector.Min(low, value);
+                    high = System.Numerics.Vector.Max(high, value);
+                }
+                for (int lane = 0; lane < width; lane++) { min = Math.Min(min, low[lane]); max = Math.Max(max, high[lane]); }
+            }
+            for (; i < indices.Length; i++) { min = Math.Min(min, indices[i]); max = Math.Max(max, indices[i]); }
+        }
+
         private int QueueKelvinDraw()
         {
             if (surfaceTransferCount == surfaceTransfers.Length || kelvinDrawWords + DrawHeaderWords + kelvinPendingWords + graphConstants.Length + graphProgram.Length > kelvinDrawData.Length)
@@ -191,12 +211,7 @@ namespace PX86.XBOXEmulator.HWController
             if (kelvinDrawMode == 0)
             {
                 count = (uint)kelvinPendingWords;
-                for (int i = 0; i < kelvinPendingWords; i++)
-                {
-                    uint index = kelvinPendingVertices[i];
-                    min = Math.Min(min, index);
-                    max = Math.Max(max, index);
-                }
+                IndexRange(kelvinPendingVertices.AsSpan(0, kelvinPendingWords), out min, out max);
             }
             else if (kelvinDrawMode == 1)
             {
@@ -339,7 +354,13 @@ namespace PX86.XBOXEmulator.HWController
                     if (size > VertexSnapshotBytes || kelvinDrawWords + (int)(size / 4) > words.Length) continue;
                     bool pending = false;
                     for (uint page = first >> 12; page <= (end - 1) >> 12 && !pending; page++)
-                        pending = gpuResultSequence[page] != 0 && gpuResultWritten[page] != 0;
+                    {
+                        if (gpuResultSequence[page] == 0 || gpuResultWritten[page] == 0) continue;
+                        // Line-precise, as the CPU guards: a vertex buffer may
+                        // share its first or last page with a render target.
+                        uint from = Math.Max(first, page << 12), to = Math.Min(end, (page + 1) << 12);
+                        pending = PX86.XBOXEmulator.CPU.JITx86_x86ia32.GpuLinesMarked(false, from, (int)(to - from));
+                    }
                     if (pending) continue;
                     int offset = kelvinDrawWords;
                     new ReadOnlySpan<uint>(memory + first, (int)(size / 4)).CopyTo(words.AsSpan(offset));

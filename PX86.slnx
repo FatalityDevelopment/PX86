@@ -8,6 +8,9 @@
   <Project Path="PX86.NESEmulator/PX86.NESEmulator.csproj" Id="4537ab9b-910a-4e15-827e-493f0514047b" />
   <Project Path="PX86.PS1Emulator/PX86.PS1Emulator.csproj" Id="dcac948a-0821-4b3d-a870-1362a0134ccb" />
   <Project Path="PX86.PS2Emulator/PX86.PS2Emulator.csproj" />
+  <Project Path="PX86.SEGADreamcastEmulator/PX86.SEGADreamcastEmulator.csproj" Id="26db5a31-36aa-452b-8b2e-f81379bd7d4c" />
+  <Project Path="PX86.SEGAGenesisEmulator/PX86.SEGAGenesisEmulator.csproj" Id="7c925157-d1cb-413d-a745-48a56f0dae5b" />
+  <Project Path="PX86.SEGASaturnEmulator/PX86.SEGASaturnEmulator.csproj" Id="494486dc-0d7c-483e-acdf-48bf18b8759d" />
   <Project Path="PX86.SNESEmulator/PX86.SNESEmulator.csproj" Id="8afd2078-7754-4297-905a-48c29e540e4b" />
   <Project Path="PX86.XBOXEmulator/PX86.XBOXEmulator.csproj" Id="b309f087-f272-4cd4-8472-71d0d40d587c" />
   <Project Path="PX86/PX86.csproj" />

@@ -1,4 +1,5 @@
 using PX86;
+using PX86.PS2Emulator.Memory;
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -68,10 +69,10 @@ namespace PX86.PS2Emulator.IOP
         {
             string errDetails = "{IOP ERROR}\r\n";
 
-            if ((uint)runState->GlobalIndex < (uint)execRAM.Length)
+            if ((uint)runState->GlobalIndex < (uint)RAM.Words(execRAM))
                 errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8}={execRAM[runState->GlobalIndex]:X8}=>{R3000A.Disassemble(execRAM[runState->GlobalIndex])}\r\n";
             else
-                errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8} (GlobalIndex {runState->GlobalIndex} out of execRAM bounds [{execRAM.Length}])\r\n";
+                errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8} (GlobalIndex {runState->GlobalIndex} out of execRAM bounds [{RAM.Words(execRAM)}])\r\n";
 
             errDetails += "Exception: ";
             switch (code)

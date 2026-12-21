@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using O = PX86.DSP16.OpIndexes;
 using ICacheEntry = PX86.DSP16.ICacheEntry;
 
@@ -6,6 +7,91 @@ namespace PX86.GCEmulator.DSP
 {
     public sealed unsafe partial class X64DspEmitter
     {
+        // LRRI / LSL16'LS / MULXAC'S / ASR16'L with alternating accumulators.
+        // AR0 supplies AX0.h, AR3 stores the previous result, AR1 or AR2
+        // supplies AC.l and the next AC.m. SXM and linear WR are entry facts.
+        internal void EmitProductStream(int index, int input, int first, int groups,
+            bool observe, bool memory, bool head, List<(int Site, int PreciseOffset)> checks, int precise)
+        {
+            MaterializeLazyFlags();
+            FlushRetirement();
+            EmitBoundary(true, observe, memory, head);
+            cachedAccumulators = 0;
+
+            // Check every span before the first write. A non-RAM operand
+            // resumes the precise variant at the original LRRI.
+            GuestRead(1, 0);
+            CmpImm(1, 0x1000 - groups);
+            checks.Add((Jcc(7), precise));
+            GuestRead(2, 3);
+            CmpImm(2, 0x1000 - groups * 2);
+            checks.Add((Jcc(7), precise));
+            GuestRead(0, input);
+            CmpImm(0, 0x1000 - groups * 2);
+            checks.Add((Jcc(7), precise));
+
+            // Only the incoming middle word can saturate. Later ASR16
+            // results fit in signed 24 bits. Preserve the input address.
+            Mov32(11, 0);
+            ReadDSPParallelValue(31 - first);
+            Mov32(9, 0);
+            Mov32(0, 11);
+            LoadDSPProduct(8);
+            GuestRead(10, 30 + first);
+            ShlImm(10, 16);
+
+            for (int i = 0; i < groups; i++)
+            {
+                // Preserve bus order even when the streams overlap.
+                byte offset = (byte)(i * 4);
+                Bytes(0x45, 0x0F, 0xB7, 0x5C, 0x46, offset); // movzx r11d,[r14+rax*2+offset]
+                Or32(10, 11);
+                Mov32(11, 9);
+                if (i == 0) GuestRead(9, 29 - first);
+                else SarImm(11, 16);
+                Bytes(0x66, 0x45, 0x89, 0x5C, 0x56, offset); // store AC.m
+                Bytes(0x4D, 0x0F, 0xBF, 0x5C, 0x4E, (byte)(i * 2)); // movsx r11,[r14+rcx*2+i*2]
+                Bytes(0x66, 0x45, 0x89, 0x4C, 0x56, (byte)(offset + 2)); // store AC.l
+
+                // LSL16 cleared the low word, so the low product word
+                // cannot carry. ASR16 retains bits 16..39 of the sum.
+                ShrImm(8, 16, true);
+                Add32(10, 8);
+                ShlImm(10, 8);
+                SarImm(10, 8);
+                Mov32(9, 10);
+                LoadDspMultiplyOperand(8, 25, true);
+                Imul64(8, 11);
+                if ((ModeValue & 0x2000) == 0) ShlImm(8, 1, true);
+
+                Bytes(0x45, 0x0F, 0xBF, 0x54, 0x46, (byte)(offset + 2)); // next AC.m
+                if (i + 1 < groups) ShlImm(10, 16);
+            }
+
+            GuestWrite(26, 11);
+            Mov64Imm(11, 0xFFFFFFFFFFL);
+            And64(8, 11);
+            Store64(12, 20 * 2, 8);
+            cachedAccumulators = ProductNormalized;
+            AddImm(0, groups * 2);
+            GuestWrite(input, 0);
+            AddImm(1, groups);
+            GuestWrite(0, 1);
+            AddImm(2, groups * 2);
+            GuestWrite(3, 2);
+
+            int last = first ^ ((groups - 1) & 1);
+            GuestWriteImmediate(29 - last, 0);
+            GuestWrite(31 - last, 10);
+            SarImm(10, 31);
+            GuestWrite(17 - last, 10);
+            SignExtend32To64(10, 9);
+            StoreDSPAccumulator(last);
+            EmitLazyStatusStore(0);
+            deferredRetirement = groups * 4;
+            deferredSuccessor = index + deferredRetirement;
+        }
+
         // DSP multiplier and product pipeline. These are x64 arithmetic instructions,
         // not calls to _ASM_* or an intermediate language compiler. Product consumption
         // always precedes replacement of PRODL/PRODM/PRODH/PRODM2.

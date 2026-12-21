@@ -55,6 +55,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             shadowFlushed = regionOffset;
         }
 
+        // With the device idle and nothing left to submit: the copy holds nothing needed.
+        internal void ReleaseShadowPages()
+        {
+            if (shadow != null)
+                PageRelease.Clear(shadow, (nuint)(regionSize * VkGsDevice.FramesInFlight));
+        }
+
         // Reserves size bytes aligned to `alignment`; returns the buffer offset and a
         // host pointer to fill. Returns false when the frame's region is exhausted
         // (caller should drop the work and log — sized so real workloads never hit it).

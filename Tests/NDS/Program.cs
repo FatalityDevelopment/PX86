@@ -7,6 +7,8 @@ internal static unsafe class Program
 {
     private static int Main(string[] args)
     {
+        PX86.UnifiedMemory.Require(MemoryLayout.TOTAL);
+        PX86.UnifiedMemory.Allocate();
         using ARM9Processor arm9 = new ARM9Processor();
         using ARM7Processor arm7 = new ARM7Processor();
         arm9.Init();
@@ -28,7 +30,7 @@ internal static unsafe class Program
         if (arm9.CacheCounter != cached9 || arm7.CacheCounter != cached7) return 5;
         // Overwrite through the other processor's mirrored address.
         if (arm7.tlb.TLB_Write(address + 0x400000, 32, 0xE3A00002) != 0) return 6;
-        if (arm9.ARM9_RAM_Cache[0].Width != 0 || arm7.ARM7_RAM_Cache[0].Width != 0) return 7;
+        if (ARM9Processor.ARM9_RAM_Cache[0].Width != 0 || ARM7Processor.ARM7_RAM_Cache[0].Width != 0) return 7;
         arm9.Position = arm7.Position = address;
         if (arm9.RunX(1) != 1 || arm7.RunX(1) != 1) return 8;
         if (arm9.GPr[0].u32 != 2 || arm7.GPr[0].u32 != 2) return 9;
@@ -39,7 +41,7 @@ internal static unsafe class Program
         arm9.Position = arm7.Position = address + 2;
         if (arm9.RunX(1) != 1 || arm7.RunX(1) != 1) return 11;
         if (arm9.GPr[0].u32 != 3 || arm7.GPr[0].u32 != 3) return 12;
-        if (arm9.ARM9_RAM_Cache[1].Width != 2 || arm7.ARM7_RAM_Cache[1].Width != 2) return 13;
+        if (ARM9Processor.ARM9_RAM_Cache[1].Width != 2 || ARM7Processor.ARM7_RAM_Cache[1].Width != 2) return 13;
         // Shared-WRAM split, private ARM7 WRAM, and cross-processor ownership.
         if (arm9.tlb.TLB_Write(0x04000247, 8, 1) != 0) return 14;
         if (arm9.tlb.TLB_Write(0x03000000, 32, 0x11223344) != 0) return 15;
@@ -188,7 +190,7 @@ internal static unsafe class Program
         if (arm9.RunX(1) != 1 || arm7.RunX(1) != 1) return 80;
         if (arm9.tlb.TLB_Write(0x040000B0, 32, address + 0x100) != 0 || arm9.tlb.TLB_Write(0x040000B4, 32, address) != 0 || arm9.tlb.TLB_Write(0x040000B8, 32, 0xC4000001) != 0) return 81;
         if (arm9.dmac.Advance(1, false) != 0 || (arm9.cpuio.IF & 0x100) == 0) return 82;
-        if (arm9.ARM9_RAM_Cache[0].Width != 0 || arm7.ARM7_RAM_Cache[0].Width != 0) return 83;
+        if (ARM9Processor.ARM9_RAM_Cache[0].Width != 0 || ARM7Processor.ARM7_RAM_Cache[0].Width != 0) return 83;
         if (arm7.tlb.TLB_Read(address, 32, out a) != 0 || a != 0xE3A00002) return 84;
         // VRAM banks A/B overlap: writes broadcast, reads OR; LCDC exposes each bank.
         if (arm9.tlb.TLB_Write(0x04000240, 16, 0x8181) != 0 || arm9.tlb.TLB_Write(0x06000000, 32, 0x12345678) != 0) return 85;
@@ -362,7 +364,7 @@ internal static unsafe class Program
         // DISP3DCNT control and sticky error acknowledgement.
         if (arm9.tlb.TLB_Write(0x04000060, 32, uint.MaxValue) != 0 ||
             arm9.tlb.TLB_Read(0x04000060, 32, out a) != 0 || a != 0x4FFF) return 142;
-        fixed (byte* r = RAM.ARM9_HW_REGS) *(ushort*)(r + 0x60) |= 0x3000;
+        *(ushort*)(RAM.ARM9_HW_REGS + 0x60) |= 0x3000;
         if (arm9.tlb.TLB_Write(0x04000061, 8, 0x10) != 0 ||
             arm9.tlb.TLB_Read(0x04000060, 32, out a) != 0 || a != 0x20FF) return 143;
         // Disabled capture must retain its configuration without initiating a capture.
@@ -370,7 +372,7 @@ internal static unsafe class Program
             arm9.tlb.TLB_Read(0x04000064, 32, out a) != 0 || a != (0x12345678u & 0xEF3F1F1F)) return 144;
         // Rendering parameters and direct geometry commands.
         if (arm9.tlb.TLB_Write(0x04000350, 32, uint.MaxValue) != 0) return 145;
-        fixed (byte* r = RAM.ARM9_HW_REGS) if (*(uint*)(r + 0x350) != 0x3F1FFFFF) return 146;
+        if (*(uint*)(RAM.ARM9_HW_REGS + 0x350) != 0x3F1FFFFF) return 146;
         ppu.geometry.Reset();
         if (arm9.tlb.TLB_Write(0x04000440, 32, 0) != 0 ||
             arm9.tlb.TLB_Write(0x04000454, 32, 0) != 0 ||
@@ -502,8 +504,8 @@ internal static unsafe class Program
             arm9.tlb.TLB_Write(irqCode + 16, 32, 0xE3A05007) != 0 || // MOV r5,#7 (ARM)
             arm9.tlb.TLB_Write(irqCode + 22, 16, 0x2509) != 0) return 162; // MOVS r5,#9 (Thumb)
         // Synthetic IRQ vector, shared by the two test cases; never part of production BIOS.
-        fixed (byte* bios9 = RAM.ARM9_BIOS, bios7 = RAM.ARM7_BIOS)
         {
+            byte* bios9 = RAM.ARM9_BIOS, bios7 = RAM.ARM7_BIOS;
             *(uint*)(bios9 + 0x18) = *(uint*)(bios7 + 0x18) = 0xE51FF004;
             *(uint*)(bios9 + 0x1C) = *(uint*)(bios7 + 0x1C) = irqCode + 4;
         }
@@ -1250,7 +1252,8 @@ internal static unsafe class Program
             PX86.Menus.ConsoleSettings.NintendoDS.RenderLinesOf("4x Pixels (4x the pixel count)") != 384 ||
             PX86.Menus.ConsoleSettings.NintendoDS.RenderLinesOf("UHD (2160p, aspect kept)") != 2160) return 410;
         hw.ppu.Reset();
-        fixed (byte* oam = RAM.OAM) {
+        {
+            byte* oam = RAM.OAM;
             for (int i = 0; i < 256; i++) *(ushort*)(oam + i * 8) = 0x0200;
             *(ushort*)oam = 250; *(ushort*)(oam + 2) = 0;
         }
@@ -1852,13 +1855,13 @@ internal static unsafe class Program
 
     private static int DirectBootTests(ARM9Processor arm9, ARM7Processor arm7, HWController hw)
     {
-        Array.Clear(RAM.MainRAM);
-        Array.Clear(RAM.SharedWRAM);
-        Array.Clear(RAM.ARM7_WRAM);
-        Array.Clear(RAM.ARM9_HW_REGS);
-        Array.Clear(RAM.ARM7_HW_REGS);
-        Array.Clear(RAM.ITCM);
-        Array.Clear(RAM.DTCM);
+        new Span<byte>(RAM.MainRAM, RAM.SIZE_MAIN_RAM).Clear();
+        new Span<byte>(RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM).Clear();
+        new Span<byte>(RAM.ARM7_WRAM, RAM.SIZE_ARM7_WRAM).Clear();
+        new Span<byte>(RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS).Clear();
+        new Span<byte>(RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS).Clear();
+        new Span<byte>(RAM.ITCM, RAM.SIZE_ITCM).Clear();
+        new Span<byte>(RAM.DTCM, RAM.SIZE_DTCM).Clear();
         hw.cartridge.ROM = new byte[0x10000];
         hw.cartridge.ROMSize = 0x10000;
         hw.firmware.Data = new byte[0x40000];
@@ -1925,7 +1928,7 @@ internal static unsafe class Program
         if (hw.BootCartridge() != -2) return 611;
         // BIOS-only startup: clear the old cartridge, reset, and probe the empty bus.
         hw.cartridge.ROMSize = 0;
-        Array.Clear(RAM.ARM9_HW_REGS); Array.Clear(RAM.ARM7_HW_REGS);
+        new Span<byte>(RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS).Clear(); new Span<byte>(RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS).Clear();
         arm9.Reset(); arm7.Reset(); hw.Reset();
         if (arm9.Position != 0xFFFF0000 || arm7.Position != 0 || RAM.ARM9_HW_REGS[0x300] != 0 || RAM.ARM7_HW_REGS[0x300] != 0) return 612;
         hw.cartridge.AuxControl = 0xC000;
@@ -1990,7 +1993,7 @@ internal static unsafe class Program
             !arm9.DecodedPages[TLB.MAIN_RAM][page] || !arm7.DecodedPages[TLB.MAIN_RAM][page] ||
             arm9.GPr[0].u32 != 7 || arm7.GPr[0].u32 != 7) return 432;
         if (arm9.tlb.TLB_Write(code, 32, 0xE3A00008) != 0 ||
-            arm9.ARM9_RAM_Cache[index].Width != 0 || arm7.ARM7_RAM_Cache[index].Width != 0) return 433;
+            ARM9Processor.ARM9_RAM_Cache[index].Width != 0 || ARM7Processor.ARM7_RAM_Cache[index].Width != 0) return 433;
         arm9.Position = arm7.Position = code;
         if (arm9.RunX(1) != 1 || arm7.RunX(1) != 1 || arm9.GPr[0].u32 != 8 || arm7.GPr[0].u32 != 8) return 434;
         return 0;
@@ -2237,8 +2240,8 @@ internal static unsafe class Program
             Console.Error.WriteLine("Invalid NDS BIOS, firmware or cartridge size.");
             return 2;
         }
-        bios9.CopyTo(RAM.ARM9_BIOS, 0);
-        bios7.CopyTo(RAM.ARM7_BIOS, 0);
+        bios9.CopyTo(new Span<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS));
+        bios7.CopyTo(new Span<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS));
         hw.firmware.Data = firmware;
         using (MemoryStream stream = new(rom)) if (hw.cartridge.LoadROM(stream) < 0) return 2;
         string backupPath = Path.Combine(Path.GetTempPath(), "PX86-NDS-Boot-" + Guid.NewGuid().ToString("N") + ".bin");
@@ -2247,8 +2250,8 @@ internal static unsafe class Program
             Console.Error.WriteLine(hw.cartridge.backup.Error);
             return 2;
         }
-        fixed (byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS)
         {
+            byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS;
             *(ushort*)(r9 + 0x130) = *(ushort*)(r7 + 0x130) = 0x03FF;
             *(ushort*)(r7 + 0x136) = 0x007F;
         }
@@ -2306,8 +2309,7 @@ internal static unsafe class Program
                 Console.WriteLine($"RAM[{address:X8}]={value:X8}");
             }
         }
-        fixed (byte* r9 = RAM.ARM9_HW_REGS)
-            Console.WriteLine($"DISPCNT A={*(uint*)r9:X8} B={*(uint*)(r9 + 0x1000):X8}");
+        Console.WriteLine($"DISPCNT A={*(uint*)RAM.ARM9_HW_REGS:X8} B={*(uint*)(RAM.ARM9_HW_REGS + 0x1000):X8}");
         // This test observes firmware execution only, not Vulkan presentation or game compatibility.
         return unchangedFrames >= 4 ? 1 : 0;
     }

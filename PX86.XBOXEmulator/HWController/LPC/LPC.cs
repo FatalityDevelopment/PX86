@@ -30,6 +30,13 @@ namespace PX86.XBOXEmulator.HWController
         // MCPX GPIO window C0-D9. Configuration latches only; external
         // GPIO signal levels and peripheral pin effects are not yet modeled.
         private readonly byte[] gpio = new byte[0x1A];
+        // GPIO0 bit 5 is the TV encoder's FIELD output: it changes level at
+        // every vertical blank (one field per blank in interlaced modes).
+        // D3D's VBlank handler samples it to track the even/odd field.
+        internal Func<ulong>? FieldCount;
+        private uint GpioByte(uint index) => index == 0
+            ? (gpio[0] & ~0x20u) | (((uint)(FieldCount?.Invoke() ?? 0) & 1) << 5)
+            : gpio[index];
         private ulong remainder;
         private uint timer;
         public void Reset()
@@ -93,12 +100,12 @@ namespace PX86.XBOXEmulator.HWController
                 case 0x22 when width == 8: value = (byte)gpeEnable; return 0;
                 case 0x23 when width == 8: value = (uint)gpeEnable >> 8; return 0;
                 case >= 0xC0 and <= 0xD9 when width == 8:
-                    value = gpio[offset - 0xC0]; return 0;
+                    value = GpioByte(offset - 0xC0); return 0;
                 case >= 0xC0 and <= 0xD8 when width == 16:
-                    value = (uint)gpio[offset - 0xC0] | ((uint)gpio[offset - 0xBF] << 8); return 0;
+                    value = GpioByte(offset - 0xC0) | (GpioByte(offset - 0xBF) << 8); return 0;
                 case >= 0xC0 and <= 0xD6 when width == 32:
-                    value = (uint)gpio[offset - 0xC0] | ((uint)gpio[offset - 0xBF] << 8) |
-                            ((uint)gpio[offset - 0xBE] << 16) | ((uint)gpio[offset - 0xBD] << 24); return 0;
+                    value = GpioByte(offset - 0xC0) | (GpioByte(offset - 0xBF) << 8) |
+                            (GpioByte(offset - 0xBE) << 16) | (GpioByte(offset - 0xBD) << 24); return 0;
                 default: return -2;
             }
         }

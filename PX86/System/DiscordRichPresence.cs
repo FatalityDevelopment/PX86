@@ -27,6 +27,10 @@ namespace PX86
         private const string PS1_APP_ID = "1565951889252556860";
         private const string PS2_APP_ID = "1562246818618937465";
         private const string GC_APP_ID = "1571275086604795964";
+        private const string XBOX_APP_ID = "1581833868443656224";
+        private const string GENESIS_APP_ID = "1581835714474152020";
+        private const string SATURN_APP_ID = "1581838825812918435";
+        private const string DREAMCAST_APP_ID = "1581839073377784052";
 
         /// <summary>
         /// Initializes immediately on construction to layout your basic main menu state.
@@ -69,6 +73,10 @@ namespace PX86
                 "PS1" => PS1_APP_ID,
                 "PS2" or "Playstation 2" or "PlayStation 2" => PS2_APP_ID,
                 "GC" or "GameCube" => GC_APP_ID,
+                "XBOX" => XBOX_APP_ID,
+                "GENESIS" => GENESIS_APP_ID,
+                "SATURN" => SATURN_APP_ID,
+                "DREAMCAST" => DREAMCAST_APP_ID,
                 _ => BASE_APP_ID
             };
 

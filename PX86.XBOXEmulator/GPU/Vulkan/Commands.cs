@@ -26,6 +26,7 @@ namespace PX86.XBOXEmulator.GPU
             api.vkCmdClearColorImage(command, target, VkImageLayout.TransferDstOptimal, &black, 1, &range);
             if (frame.Width == 0)
             {
+                if (gameplayCapture.TryPresent(command, slot, target)) return;
                 Transition(command, target, VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                     VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite, VkPipelineStageFlags2.None, VkAccessFlags2.None);
                 return;
@@ -100,6 +101,7 @@ namespace PX86.XBOXEmulator.GPU
             };
             api.vkCmdBlitImage(command, source, VkImageLayout.TransferSrcOptimal, target, VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, enhancedScanout && kelvinColorLinearFilter ? VkFilter.Linear : VkFilter.Nearest);
             if (enhancedScanout) RestoreEnhancedScanout(command, source);
+            if (gameplayCapture.TryPresent(command, slot, target)) return;
             Transition(command, target, VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite, VkPipelineStageFlags2.None, VkAccessFlags2.None);
         }

@@ -17,10 +17,10 @@ namespace PX86.NESEmulator
 
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
-            ("WRAM", 0x0000u, bus.ram.WRAM.Length * 1, 0),
-            ("VRAM", 0x2000u, bus.ram.VRAM.Length * 1, 0),
-            ("OAM", 0x0000u, bus.ram.OAM.Length * 1, 0),
-            ("Palette", 0x3F00u, bus.ram.Palette.Length * 1, 0),
+            ("WRAM", 0x0000u, Memory.RAM.SIZE_WRAM, 0),
+            ("VRAM", 0x2000u, Memory.RAM.SIZE_VRAM, 0),
+            ("OAM", 0x0000u, Memory.RAM.SIZE_OAM, 0),
+            ("Palette", 0x3F00u, Memory.RAM.SIZE_Palette, 0),
             ("PRG RAM", 0x6000u, bus.cartridge.SaveRAM.Length * 1, 0),
             ("CHR RAM", 0x0000u, bus.cartridge.CHR.Length * 1, 0),
         ];
@@ -50,20 +50,20 @@ namespace PX86.NESEmulator
             switch (region)
             {
                 case 0:
-                    if ((ulong)offset + (uint)length > (ulong)bus.ram.WRAM.Length * 1) return [];
-                    Buffer.BlockCopy(bus.ram.WRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)Memory.RAM.SIZE_WRAM) return [];
+                    new ReadOnlySpan<byte>(bus.ram.WRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 1:
-                    if ((ulong)offset + (uint)length > (ulong)bus.ram.VRAM.Length * 1) return [];
-                    Buffer.BlockCopy(bus.ram.VRAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)Memory.RAM.SIZE_VRAM) return [];
+                    new ReadOnlySpan<byte>(bus.ram.VRAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 2:
-                    if ((ulong)offset + (uint)length > (ulong)bus.ram.OAM.Length * 1) return [];
-                    Buffer.BlockCopy(bus.ram.OAM, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)Memory.RAM.SIZE_OAM) return [];
+                    new ReadOnlySpan<byte>(bus.ram.OAM + (int)offset, length).CopyTo(data);
                     return data;
                 case 3:
-                    if ((ulong)offset + (uint)length > (ulong)bus.ram.Palette.Length * 1) return [];
-                    Buffer.BlockCopy(bus.ram.Palette, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)Memory.RAM.SIZE_Palette) return [];
+                    new ReadOnlySpan<byte>(bus.ram.Palette + (int)offset, length).CopyTo(data);
                     return data;
                 case 4:
                     if ((ulong)offset + (uint)length > (ulong)bus.cartridge.SaveRAM.Length * 1) return [];
@@ -104,20 +104,20 @@ namespace PX86.NESEmulator
             switch (region)
             {
                 case 0:
-                    if ((ulong)offset + (uint)data.Length > (ulong)bus.ram.WRAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, bus.ram.WRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)Memory.RAM.SIZE_WRAM) return false;
+                    data.CopyTo(new Span<byte>(bus.ram.WRAM + (int)offset, data.Length));
                     return true;
                 case 1:
-                    if ((ulong)offset + (uint)data.Length > (ulong)bus.ram.VRAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, bus.ram.VRAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)Memory.RAM.SIZE_VRAM) return false;
+                    data.CopyTo(new Span<byte>(bus.ram.VRAM + (int)offset, data.Length));
                     return true;
                 case 2:
-                    if ((ulong)offset + (uint)data.Length > (ulong)bus.ram.OAM.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, bus.ram.OAM, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)Memory.RAM.SIZE_OAM) return false;
+                    data.CopyTo(new Span<byte>(bus.ram.OAM + (int)offset, data.Length));
                     return true;
                 case 3:
-                    if ((ulong)offset + (uint)data.Length > (ulong)bus.ram.Palette.Length * 1) return false;
-                    Buffer.BlockCopy(data, 0, bus.ram.Palette, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)Memory.RAM.SIZE_Palette) return false;
+                    data.CopyTo(new Span<byte>(bus.ram.Palette + (int)offset, data.Length));
                     return true;
                 case 4:
                     if ((ulong)offset + (uint)data.Length > (ulong)bus.cartridge.SaveRAM.Length * 1) return false;

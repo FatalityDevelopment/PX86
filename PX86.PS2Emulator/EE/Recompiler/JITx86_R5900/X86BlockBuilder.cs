@@ -845,17 +845,17 @@ namespace PX86.PS2Emulator.EE
         // make its OLD value worth retaining; conditional writes conservatively end
         // that value's lifetime too. All runtime writes remain write-through.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static uint GprCacheWantAfter(R5900.ICacheEntry[] cache, int index, X64RegPlan p)
+        private static uint GprCacheWantAfter(DecodedOps cache, int index, X64RegPlan p)
         {
             uint want = 0;
             uint near = 0;
             uint overwritten = 1u; // $zero is never cached.
-            int end = Math.Min(cache.Length - 1, index + 32);
+            int end = Math.Min(cache.Count - 1, index + 32);
             for (int k = index + 1; k <= end; k++)
             {
-                ref R5900.ICacheEntry n = ref cache[k];
-                if (!n.cacheValid)
+                if (!cache.IsCached(k))
                     break;
+                ref R5900.ICacheEntry n = ref cache[k];
                 uint reads = GprCacheReadMask(ref n) & ~overwritten;
                 want |= reads;
                 if (k <= index + 4)
@@ -872,16 +872,18 @@ namespace PX86.PS2Emulator.EE
         // Do not retain a value past its next architectural write, a packed op
         // (which uses XMM7), a macro, or any non-linear/control-flow boundary.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static uint FpuOperandWantAfter(R5900.ICacheEntry[] cache, int index, X64RegPlan p)
+        private static uint FpuOperandWantAfter(DecodedOps cache, int index, X64RegPlan p)
         {
             uint want = 0;
             uint repeated = 0;
             uint overwritten = 0;
-            int end = Math.Min(cache.Length - 1, index + 12);
+            int end = Math.Min(cache.Count - 1, index + 12);
             for (int k = index + 1; k <= end; k++)
             {
+                if (!cache.IsCached(k))
+                    break;
                 ref R5900.ICacheEntry next = ref cache[k];
-                if (!next.cacheValid || !X86InstructionSet.FpuOperandCache.IsPreserving(next.Index))
+                if (!X86InstructionSet.FpuOperandCache.IsPreserving(next.Index))
                     break;
                 uint reads = X86InstructionSet.FpuOperandCache.NormalizedReadMask(ref next) & ~overwritten;
                 repeated |= reads & want;
@@ -900,12 +902,12 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        internal static X86BuildResult BuildStreamingLinear(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int start, int scanLimit, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
+        internal static X86BuildResult BuildStreamingLinear(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int start, int scanLimit, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
         {
             X64RegPlan p = plan ?? X64RegPlan.Default();
             X86InstructionSet set = instructionSet ?? X86InstructionDispatch.ActiveInstructionSet;
             int blockLimit = scanLimit > 0 ? scanLimit : DefaultLinearScanLimit;
-            int hardEnd = Math.Min(cache.Length - 1, start + blockLimit - 1);
+            int hardEnd = Math.Min(cache.Count - 1, start + blockLimit - 1);
 
             X86BuildResult result = new X86BuildResult
             {
@@ -913,7 +915,7 @@ namespace PX86.PS2Emulator.EE
                 TerminalBounceIndex = -1
             };
 
-            if ((uint)start >= (uint)cache.Length)
+            if ((uint)start >= (uint)cache.Count)
                 return result;
 
             int markMin = start;
@@ -945,7 +947,7 @@ namespace PX86.PS2Emulator.EE
                     return result;
                 }
             }
-            X86BlockEmitter.EmitInitBlock(x, p, ee.x86CtxPtr, ee.ICachePtr, start, ee.tlbMapTablePtr);
+            X86BlockEmitter.EmitInitBlock(x, p, ee.x86CtxPtr, ee.JitICache, start, ee.tlbMapTablePtr);
 
             int pendingNopCycles = 0;
             for (int cursor = start; cursor <= hardEnd; cursor++)
@@ -1352,7 +1354,7 @@ namespace PX86.PS2Emulator.EE
 
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void ConfigureRegisterPlanUsage(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, X64RegPlan p)
+        private static void ConfigureRegisterPlanUsage(DecodedOps cache, ReadOnlySpan<int> indices, X64RegPlan p)
         {
             ResetRegisterPlanUsage(p);
             if (indices == null)
@@ -1368,7 +1370,7 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < indices.Length; i++)
             {
                 int idx = indices[i];
-                if ((uint)idx >= (uint)cache.Length)
+                if ((uint)idx >= (uint)cache.Count)
                     continue;
                 ref R5900.ICacheEntry op = ref cache[idx];
                 sawRetained = true;
@@ -1415,7 +1417,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool ConfigureRegisterPlanUsageLinear(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int start, int hardEnd, X86InstructionSet set, X64RegPlan p, out int decodedThrough, out int retainableThrough)
+        private static bool ConfigureRegisterPlanUsageLinear(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int start, int hardEnd, X86InstructionSet set, X64RegPlan p, out int decodedThrough, out int retainableThrough)
         {
             decodedThrough = start - 1;
             retainableThrough = start - 1;
@@ -1520,16 +1522,16 @@ namespace PX86.PS2Emulator.EE
 
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool CanSuppressCurrentVu0DestinationWrite(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index, int hardEnd, X86InstructionSet set, ref R5900.ICacheEntry current)
+        private static bool CanSuppressCurrentVu0DestinationWrite(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index, int hardEnd, X86InstructionSet set, ref R5900.ICacheEntry current)
         {
             if (current.Index != -2 || !TryGetVu0ArithmeticWrite(ref current, out bool currentAcc, out int currentReg, out int remainingMask))
                 return false;
 
             // Walk only the straight-line arithmetic region.  The current publication is
             // dead iff every written lane is overwritten before any instruction can read it.
-            for (int nextIndex = index + 1; nextIndex <= hardEnd && (uint)nextIndex < (uint)cache.Length; nextIndex++)
+            for (int nextIndex = index + 1; nextIndex <= hardEnd && (uint)nextIndex < (uint)cache.Count; nextIndex++)
             {
-                if (!cache[nextIndex].cacheValid && !EnsureDecoded(ee, cache, nextIndex))
+                if (!cache.IsCached(nextIndex) && !EnsureDecoded(ee, cache, nextIndex))
                     return false;
 
                 ref R5900.ICacheEntry next = ref cache[nextIndex];
@@ -1656,21 +1658,21 @@ namespace PX86.PS2Emulator.EE
         // between them. The current writer leaves VU0 idle (its finish gate) and nothing in
         // the walk can restart it, so no later gate can leave the block before the last
         // writers' live publications apply the skipped pipe slots.
-        private static bool Vu0FlagsDeadAhead(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, int pos,
+        private static bool Vu0FlagsDeadAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
             ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
         {
             int writers = 0;
             for (int j = pos + 1; j < indices.Length; j++)
             {
                 int idx = indices[j];
-                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Length ||
+                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Count ||
                     jumpTargets.Contains(idx) || inlineFooterTargets.Contains(idx))
                     return false;
                 if (shape != null && (shape.IsElidedAlwaysTakenBranch(idx) || shape.IsInlineBranch(idx) ||
                     shape.IsInlineReturnDelay(idx) || shape.IsInlineReturnJump(idx) || shape.IsRegisterJumpDelayExit(idx)))
                     return false;
                 ref R5900.ICacheEntry op = ref cache[idx];
-                if (!op.cacheValid || op.breakPointOpType != 0)
+                if (!cache.IsCached(idx) || cache.HasBreakpoint(idx))
                     return false;
                 if (op.Index == -2)
                 {
@@ -1694,18 +1696,18 @@ namespace PX86.PS2Emulator.EE
         // and VU0-neutral ops that follows it (no label, no other instruction), before a macro
         // writes them. A macro's fs and ft fields are taken as reads (an over-estimate only
         // costs a register copy). Decides which clamped operands keep an XMM slot.
-        private static uint Vu0VfReadsAhead(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, int pos,
+        private static uint Vu0VfReadsAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
             ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, int[] nextRead)
         {
             uint reads = 0, written = 0;
             for (int j = pos + 1; j < indices.Length && j <= pos + 32; j++)
             {
                 int idx = indices[j];
-                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Length ||
+                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Count ||
                     jumpTargets.Contains(idx) || inlineFooterTargets.Contains(idx))
                     break;
                 ref R5900.ICacheEntry op = ref cache[idx];
-                if (!op.cacheValid)
+                if (!cache.IsCached(idx))
                     break;
                 if (op.Index == -2)
                 {
@@ -1728,12 +1730,12 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool NextLinearInstructionSupportsFlagStateCache(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index, int hardEnd, X86InstructionSet set)
+        private static bool NextLinearInstructionSupportsFlagStateCache(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index, int hardEnd, X86InstructionSet set)
         {
             int next = index + 1;
-            if (next > hardEnd || (uint)next >= (uint)cache.Length)
+            if (next > hardEnd || (uint)next >= (uint)cache.Count)
                 return false;
-            if (!cache[next].cacheValid && !EnsureDecoded(ee, cache, next))
+            if (!cache.IsCached(next) && !EnsureDecoded(ee, cache, next))
                 return false;
             ref R5900.ICacheEntry op = ref cache[next];
             return CanRetainDecoded(set, ref op) && op.Index == -2 && MacroSupportsFlagStateCache(op.MacroIndex);
@@ -2150,7 +2152,7 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static bool CanRetainDecoded(X86InstructionSet instructionSet, ref R5900.ICacheEntry op)
         {
-            if (op.breakPointOpType != 0)
+            if (_ops.HasBreakpoint(op.iIndex))
                 return false;
 
             if (op.Index == -2)
@@ -2165,19 +2167,19 @@ namespace PX86.PS2Emulator.EE
         // non-native memory ops must not poison a legal queued forward branch target.
         // R5900.ICacheEntry is compile-time truth only. Generated x86 never reads R5900.ICacheEntry.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        internal static X86BuildResult Build(R5900.ICacheEntry[] cache, X86BlockShape shape, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
+        internal static X86BuildResult Build(DecodedOps cache, X86BlockShape shape, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
         {
             return Build(cache, shape != null ? shape.OrderedIndices.AsSpan() : ReadOnlySpan<int>.Empty, shape, normalReturnValue, excArithmeticOverflow, plan, instructionSet);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static X86BuildResult Build(R5900.ICacheEntry[] cache, int[] indices, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
+        public static X86BuildResult Build(DecodedOps cache, int[] indices, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
         {
             return Build(cache, indices, null, normalReturnValue, excArithmeticOverflow, plan, instructionSet);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static X86BuildResult Build(R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, X86BlockShape shape, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
+        private static X86BuildResult Build(DecodedOps cache, ReadOnlySpan<int> indices, X86BlockShape shape, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
         {
             X64RegPlan p = plan ?? X64RegPlan.Default();
             X64Emitter x = AcquireCompileEmitter();
@@ -2263,7 +2265,7 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < indices.Length; i++)
             {
                 int idx = indices[i];
-                if ((uint)idx >= (uint)cache.Length || i + 1 >= indices.Length || indices[i + 1] != idx + 1)
+                if ((uint)idx >= (uint)cache.Count || i + 1 >= indices.Length || indices[i + 1] != idx + 1)
                     continue;
 
                 bool pairedControl =
@@ -2288,7 +2290,7 @@ namespace PX86.PS2Emulator.EE
                 for (int i = 0; i < indices.Length; i++)
                 {
                     int idx = indices[i];
-                    if ((uint)idx >= (uint)cache.Length)
+                    if ((uint)idx >= (uint)cache.Count)
                         continue;
                     if (shape.TryGetForcedNext(idx, out int continuationTarget))
                         jumpTargets.Add(continuationTarget);
@@ -2360,7 +2362,7 @@ namespace PX86.PS2Emulator.EE
                     return result;
                 }
             }
-            X86BlockEmitter.EmitInitBlock(x, p, _ee.x86CtxPtr, _ee.ICachePtr, startIndex, _ee.tlbMapTablePtr);
+            X86BlockEmitter.EmitInitBlock(x, p, _ee.x86CtxPtr, _ee.JitICache, startIndex, _ee.tlbMapTablePtr);
 
             // Emit this block's compile-time final index directly into
             // RuntimeState.nextPCindex before any guest path executes. This preserves
@@ -2376,7 +2378,7 @@ namespace PX86.PS2Emulator.EE
                 // A macro whose gate will not run joins the COUNT batch too. Decided here with
                 // the state TryEmit will see: an entry label or a non-plain predecessor clears
                 // the idle knowledge below, so those keep the gate (and the flush).
-                bool countDeferrable = (uint)cacheIndex < (uint)cache.Length &&
+                bool countDeferrable = (uint)cacheIndex < (uint)cache.Count &&
                     (IsCountDeferrable(cache[cacheIndex].Index) ||
                      (previousPlain && !jumpTargets.Contains(cacheIndex) && !inlineFooterTargets.Contains(cacheIndex) &&
                       set.MacroCountFree(p, ref cache[cacheIndex], cacheIndex)));
@@ -2386,14 +2388,14 @@ namespace PX86.PS2Emulator.EE
                 // A carried flag-cycle advance is settled before anything but the macro it was
                 // carried to (safety net: the builder only carries it to that macro).
                 if (p.Vu0PendingFlagCycle != 0 &&
-                    ((uint)cacheIndex >= (uint)cache.Length || cache[cacheIndex].Index != -2 || !previousPlain ||
+                    ((uint)cacheIndex >= (uint)cache.Count || cache[cacheIndex].Index != -2 || !previousPlain ||
                      i == 0 || indices[i - 1] + 1 != cacheIndex || jumpTargets.Contains(cacheIndex) ||
                      inlineFooterTargets.Contains(cacheIndex)))
                     X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                 // Skipped flag-pipe slots never cross anything but the flag-neutral run the
                 // liveness walk accepted (safety net: normally nothing is pending here).
                 if (p.Vu0PendingFlagAdvance != 0 &&
-                    ((uint)cacheIndex >= (uint)cache.Length || !previousPlain || jumpTargets.Contains(cacheIndex) ||
+                    ((uint)cacheIndex >= (uint)cache.Count || !previousPlain || jumpTargets.Contains(cacheIndex) ||
                      inlineFooterTargets.Contains(cacheIndex) || (i > 0 && indices[i - 1] + 1 != cacheIndex) ||
                      (cache[cacheIndex].Index == -2
                         ? !MacroSupportsFlagStateCache(cache[cacheIndex].MacroIndex) && !MacroIsFlagNeutral(cache[cacheIndex].MacroIndex)
@@ -2449,7 +2451,7 @@ namespace PX86.PS2Emulator.EE
                     x.SubRspImm8(8);
                 }
 
-                if ((uint)cacheIndex >= (uint)cache.Length)
+                if ((uint)cacheIndex >= (uint)cache.Count)
                 {
                     result.NativeComplete = false;
                     result.TerminalBounceIndex = cacheIndex;
@@ -2550,8 +2552,8 @@ namespace PX86.PS2Emulator.EE
                 // The flag-cycle advance waits for the next macro only when that macro is the
                 // very next thing this loop emits (contiguous, no label, no special shape).
                 p.Vu0FlagCycleMayDefer = cache[cacheIndex].Index == -2 && i + 1 < indices.Length &&
-                    indices[i + 1] == cacheIndex + 1 && (uint)(cacheIndex + 1) < (uint)cache.Length &&
-                    cache[cacheIndex + 1].cacheValid && cache[cacheIndex + 1].Index == -2 &&
+                    indices[i + 1] == cacheIndex + 1 && (uint)(cacheIndex + 1) < (uint)cache.Count &&
+                    cache.IsCached(cacheIndex + 1) && cache[cacheIndex + 1].Index == -2 &&
                     !jumpTargets.Contains(cacheIndex + 1) && !inlineFooterTargets.Contains(cacheIndex + 1) &&
                     (shape == null || (!shape.IsInlineReturnDelay(cacheIndex + 1) &&
                                        !shape.IsElidedAlwaysTakenBranch(cacheIndex + 1) &&
@@ -2694,19 +2696,9 @@ namespace PX86.PS2Emulator.EE
             return result;
         }
 
-        // Compatibility overload for older call sites that pass a temporary block-local op array.
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static X86BuildResult Build(R5900.ICacheEntry[] ops, int opCount, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
-        {
-            IndexBuffer indices = _compileWorkspace?.CompatibilityIndices ?? (_compileWorkspace = new CompileWorkspace()).CompatibilityIndices;
-            indices.SetLength(opCount);
-            for (int i = 0; i < opCount; i++) indices[i] = i;
-            return Build(ops, indices.AsSpan(), null, normalReturnValue, excArithmeticOverflow, plan, instructionSet);
-        }
-
         // Compatibility overload for older contiguous call sites.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static X86BuildResult Build(R5900.ICacheEntry[] cache, int startIndex, int opCount, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
+        public static X86BuildResult Build(DecodedOps cache, int startIndex, int opCount, int normalReturnValue, int excArithmeticOverflow, X64RegPlan? plan = null, X86InstructionSet? instructionSet = null)
         {
             IndexBuffer indices = _compileWorkspace?.CompatibilityIndices ?? (_compileWorkspace = new CompileWorkspace()).CompatibilityIndices;
             indices.SetLength(opCount);
@@ -2750,7 +2742,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitNativeBranch(X64Emitter x, X64RegPlan p, X86InstructionSet set, R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet flatIndices, int startIndex, int branchPos, X86BlockShape shape, BranchPatchBuffer patches, bool fallthroughFollows = false)
+        private static bool EmitNativeBranch(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet flatIndices, int startIndex, int branchPos, X86BlockShape shape, BranchPatchBuffer patches, bool fallthroughFollows = false)
         {
             int branchIndex = indices[branchPos];
             int delayIndex = branchIndex + 1;
@@ -2800,7 +2792,7 @@ namespace PX86.PS2Emulator.EE
             bool likely = IsLikely(ref op);
             bool constKnown;
             bool constTaken;
-            bool targetOutOfRange = (uint)target >= (uint)cache.Length;
+            bool targetOutOfRange = (uint)target >= (uint)cache.Count;
 
             // A plain GPR branch with a forward in-block target whose delay slot is a NOP, or
             // a pure ALU op (never faults, never reads COUNT) that writes neither compared
@@ -3000,6 +2992,8 @@ namespace PX86.PS2Emulator.EE
                     X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                 else if (inBlockUpBranch && !likely && IsCountdownLoop(cache, target, branchIndex, out int countReg))
                     X86BlockEmitter.EmitCountdownLoopBackEdge(x, p, target, countReg, branchIndex - target + 2, notTakenTail);
+                else if (inBlockUpBranch && !likely && IsConditionPollLoop(cache, target, branchIndex, out int pollReg))
+                    patches.Add(X86BlockEmitter.EmitConditionPollLoopBackEdge(x, p, target, pollReg, branchIndex - target + 2), target);
                 else if (inBlockUpBranch)
                     patches.Add(X86BlockEmitter.EmitUpBranchInBlock(x, p, target), target);
                 else
@@ -3014,10 +3008,10 @@ namespace PX86.PS2Emulator.EE
         // slot, and between them exactly one ADDIU rs, rs, -1 and NOPs -- one cycle each, so a
         // pass is (branchIndex - target + 2) cycles and touches nothing but rs.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool IsCountdownLoop(R5900.ICacheEntry[] cache, int target, int branchIndex, out int rs)
+        private static bool IsCountdownLoop(DecodedOps cache, int target, int branchIndex, out int rs)
         {
             rs = 0;
-            if (target < 0 || target >= branchIndex || branchIndex + 1 >= cache.Length || branchIndex - target > 16)
+            if (target < 0 || target >= branchIndex || branchIndex + 1 >= cache.Count || branchIndex - target > 16)
                 return false;
             ref R5900.ICacheEntry br = ref cache[branchIndex];
             if (br.Index != R5900.OpIndexes.ASM_BNE || br.Rt != 0 || br.Rs == 0 || cache[branchIndex + 1].u32 != 0)
@@ -3041,8 +3035,40 @@ namespace PX86.PS2Emulator.EE
             return true;
         }
 
+        // A timed COP0-condition poll: ADDI/ADDIU rs, rs, -1 at target, BLEZ rs out of the
+        // loop with a NOP delay slot right after it, NOPs, and BC0F/BC0T at branchIndex back to
+        // target with a NOP delay slot -- one cycle each, so a pass is (branchIndex - target
+        // + 2) cycles and touches nothing but rs. CPCOND0 is the DMAC's (D_STAT/D_PCR), which
+        // only DMAC events and EE stores change: never inside a pass of such a loop.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitStraightTailClone(X64Emitter x, X64RegPlan p, X86InstructionSet set, R5900.ICacheEntry[] cache, ArrayIndexSet retained, int target)
+        private static bool IsConditionPollLoop(DecodedOps cache, int target, int branchIndex, out int rs)
+        {
+            rs = 0;
+            if (target < 0 || target + 3 > branchIndex || branchIndex + 1 >= cache.Count || branchIndex - target > 16)
+                return false;
+            ref R5900.ICacheEntry br = ref cache[branchIndex];
+            if (br.Index is not (R5900.OpIndexes.ASM_BC0F or R5900.OpIndexes.ASM_BC0T) || cache[branchIndex + 1].u32 != 0)
+                return false;
+            ref R5900.ICacheEntry dec = ref cache[target];
+            if (dec.Index is not (R5900.OpIndexes.ASM_ADDI or R5900.OpIndexes.ASM_ADDIU) || dec.Rs == 0 ||
+                dec.Rt != dec.Rs || dec.Imm != -1)
+                return false;
+            ref R5900.ICacheEntry exit = ref cache[target + 1];
+            if (exit.Index != R5900.OpIndexes.ASM_BLEZ || exit.Rs != dec.Rs || cache[target + 2].u32 != 0)
+                return false;
+            // BLEZ's target: past the loop's last delay slot.
+            int exitTarget = target + 2 + exit.Imm;
+            if (exitTarget <= branchIndex + 1)
+                return false;
+            for (int k = target + 3; k < branchIndex; k++)
+                if (cache[k].u32 != 0)
+                    return false;
+            rs = dec.Rs;
+            return true;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static bool EmitStraightTailClone(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ArrayIndexSet retained, int target)
         {
             int cursor = target;
             int emitted = 0;
@@ -3058,7 +3084,7 @@ namespace PX86.PS2Emulator.EE
             p.FpuOperandCacheProducer = -1;
             p.FpuOperandCacheWantMask = 0;
             p.FpuOperandCacheRepeatMask = 0;
-            while ((uint)cursor < (uint)cache.Length)
+            while ((uint)cursor < (uint)cache.Count)
             {
                 // The clone walks raw cache entries, so it can leave the range the
                 // scanner decoded and the register plan analyzed. Emitting from an
@@ -3066,7 +3092,7 @@ namespace PX86.PS2Emulator.EE
                 // bases/frame slots that entry's skeleton consumes (SP fast-memory
                 // base/mask, TLB pointer, FPR/CPR/HI-LO bases), and an undecoded entry
                 // carries a stale opcode entirely. Only clone proven ground.
-                if (!retained.Contains(cursor) || !cache[cursor].cacheValid)
+                if (!retained.Contains(cursor) || !cache.IsCached(cursor))
                     return false;
 
                 ref R5900.ICacheEntry op = ref cache[cursor];
@@ -3074,7 +3100,7 @@ namespace PX86.PS2Emulator.EE
                     FlushNopCycles(x, p, ref pendingNopCycles);
                 if (IsRegisterJump(ref op))
                 {
-                    if (!(op.Index == R5900.OpIndexes.ASM_JR && (op.Rs & 31) == 31) || (uint)(cursor + 1) >= (uint)cache.Length)
+                    if (!(op.Index == R5900.OpIndexes.ASM_JR && (op.Rs & 31) == 31) || (uint)(cursor + 1) >= (uint)cache.Count)
                         return false;
                     Span<int> pair = stackalloc int[2] { cursor, cursor + 1 };
                     return EmitNativeRegisterJump(x, p, set, cache, pair, 0);
@@ -3099,7 +3125,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitElidedAlwaysTakenControl(X64Emitter x, X64RegPlan p, X86InstructionSet set, R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet inlineFooterTargets, ArrayIndexSet flatIndices, int startIndex, int controlPos, X86BlockShape shape, BranchPatchBuffer patches)
+        private static bool EmitElidedAlwaysTakenControl(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet inlineFooterTargets, ArrayIndexSet flatIndices, int startIndex, int controlPos, X86BlockShape shape, BranchPatchBuffer patches)
         {
             int controlIndex = indices[controlPos];
             int delayIndex = controlIndex + 1;
@@ -3192,7 +3218,7 @@ namespace PX86.PS2Emulator.EE
             if (shape == null || !shape.TryGetTerminalControlTargetAfterDelay(delayIndex, out target))
                 target = op.Index == R5900.OpIndexes.ASM_J || op.Index == R5900.OpIndexes.ASM_JAL ? op.iTarget : GetBranchTargetIndexForBlock(ref op, controlIndex);
 
-            if ((uint)target >= (uint)cache.Length)
+            if ((uint)target >= (uint)cache.Count)
             {
                 // J/JAL/always-taken target outside the block's cache is known at compile
                 // time: emit the address-error exit here rather than a terminal that would
@@ -3208,7 +3234,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitInlineReturnDelay(X64Emitter x, X64RegPlan p, X86InstructionSet set, R5900.ICacheEntry[] cache, int delayIndex, int delayPos, X86BlockShape shape, BranchPatchBuffer patches, ArrayIndexSet retained, ArrayIndexSet consumedDelays, int startIndex)
+        private static bool EmitInlineReturnDelay(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, int delayIndex, int delayPos, X86BlockShape shape, BranchPatchBuffer patches, ArrayIndexSet retained, ArrayIndexSet consumedDelays, int startIndex)
         {
             if (shape == null || !shape.TryGetForcedNext(delayIndex, out _))
                 return false;
@@ -3234,7 +3260,7 @@ namespace PX86.PS2Emulator.EE
             p.CompileMode == X86CompileMode.Chain ? X64Reg.RSI : p.T2;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitNativeRegisterJump(X64Emitter x, X64RegPlan p, X86InstructionSet set, R5900.ICacheEntry[] cache, ReadOnlySpan<int> indices, int jumpPos)
+        private static bool EmitNativeRegisterJump(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, int jumpPos)
         {
             int jumpIndex = indices[jumpPos];
             int delayIndex = jumpIndex + 1;
@@ -3277,7 +3303,7 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.LoadRunStatePtr(x, p, runState);
             x.MovMem32(runState, X86BlockEmitter.RunStateNewBaseAddressOffset, p.T1);
             x.MovMem32(runState, X86BlockEmitter.RunStateGlobalNewIndexOffset, X64Reg.R8);
-            long eeRam = (long)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(PX86.PS2Emulator.Memory.RAM.EE, 0);
+            long eeRam = (long)PX86.PS2Emulator.Memory.RAM.EE;
             if (p.CompileMode == X86CompileMode.Chain && Instructions.Macros.RamPointerCellNear(eeRam, out int ramCell))
                 x.Cmp64(X64Reg.R11, X64Reg.RBP, ramCell);
             else

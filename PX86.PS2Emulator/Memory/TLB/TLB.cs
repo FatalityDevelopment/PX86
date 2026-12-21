@@ -7,7 +7,7 @@ using System.Text;
 
 namespace PX86.PS2Emulator.Memory
 {
-    public partial class TLB
+    public unsafe partial class TLB
     {
         public const int RAM_TYPE_UNCACHED = -1;
         public const int RAM_TYPE_CACHED = 0;
@@ -45,7 +45,6 @@ namespace PX86.PS2Emulator.Memory
             if (cpu == 0) // EE
             {
                 table = new MapEntry[1 << 20]; //MapEntry[4096];
-                tableHandles = new MapEntry2[1 << 20];
                 Initialize_EE_Table();
                 unsafe
                 {
@@ -57,7 +56,6 @@ namespace PX86.PS2Emulator.Memory
             else if (cpu == 1) // IOP
             {
                 table = new MapEntry[1 << 20]; //MapEntry[4096];
-                tableHandles = new MapEntry2[1 << 20];
                 Initialize_IOP_Table();
             }
 
@@ -90,7 +88,7 @@ namespace PX86.PS2Emulator.Memory
             return 0;
         }
 
-        public unsafe int Translate(uint vAddr, ref uint vBase, ref uint pAddr, ref uint[] backing32, ref ulong* mem64, ref uint* mem32, ref ushort* mem16, ref byte* mem8)
+        public unsafe int Translate(uint vAddr, ref uint vBase, ref uint pAddr, ref uint* backing32, ref ulong* mem64, ref uint* mem32, ref ushort* mem16, ref byte* mem8)
         {
             mem8 = null;
             mem16 = null;
@@ -100,7 +98,6 @@ namespace PX86.PS2Emulator.Memory
             pAddr = 0;
 
             MapEntry e = table[vAddr >> 12];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
             if (e.mem32 == null) return EXC_BusError_Data;
 
@@ -114,7 +111,7 @@ namespace PX86.PS2Emulator.Memory
             mem16 = e.mem16;
             mem32 = e.mem32;
             mem64 = e.mem64;
-            backing32 = e2.backing32;
+            backing32 = e.mem32;
 
             return 0;
         }
@@ -133,30 +130,15 @@ namespace PX86.PS2Emulator.Memory
 
             return 0;
         }
-        public int TranslateAddress(uint vAddr, ref uint bAddr, ref uint pAddr, ref uint[] mem32)
+        public unsafe int TranslateAddress(uint vAddr, ref uint bAddr, ref uint pAddr, ref uint* mem32, ref uint* mem32ptr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return EXC_AddressError_LoadFetch;
+            if (e.mem32 == null) return EXC_AddressError_LoadFetch;
 
             bAddr = e.vBase;
             pAddr = vAddr - e.vBase;
-            mem32 = e2.backing32;
-            if (pAddr >= e.size) return EXC_AddressError_LoadFetch;
-
-            return 0;
-        }
-        public unsafe int TranslateAddress(uint vAddr, ref uint bAddr, ref uint pAddr, ref uint[] mem32, ref uint* mem32ptr)
-        {
-            MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
-
-            if (e2.backing32 == null) return EXC_AddressError_LoadFetch;
-
-            bAddr = e.vBase;
-            pAddr = vAddr - e.vBase;
-            mem32 = e2.backing32;
+            mem32 = e.mem32;
             if (pAddr >= e.size) return EXC_AddressError_LoadFetch;
 
             mem32ptr = e.mem32;
@@ -165,9 +147,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe int TranslateAddress(uint vAddr, ref uint* mem32ptr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return EXC_AddressError_LoadFetch;
+            if (e.mem32 == null) return EXC_AddressError_LoadFetch;
 
             uint pAddr;
             pAddr = vAddr - e.vBase;
@@ -179,9 +160,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe byte* TranslateAddress8(uint vAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             uint pAddr;
             pAddr = vAddr - e.vBase;
@@ -192,9 +172,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe byte* TranslateAddress8(uint vAddr, ref uint pAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             pAddr = vAddr - e.vBase;
             if (pAddr >= e.size) return null;
@@ -204,9 +183,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe ushort* TranslateAddress16(uint vAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             uint pAddr;
             pAddr = vAddr - e.vBase;
@@ -217,9 +195,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe ushort* TranslateAddress16(uint vAddr, ref uint pAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             pAddr = vAddr - e.vBase;
             if (pAddr >= e.size) return null;
@@ -229,9 +206,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe uint* TranslateAddress32(uint vAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             uint pAddr;
             pAddr = vAddr - e.vBase;
@@ -242,9 +218,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe uint* TranslateAddress32(uint vAddr, ref uint pAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             pAddr = vAddr - e.vBase;
             if (pAddr >= e.size) return null;
@@ -254,9 +229,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe ulong* TranslateAddress64(uint vAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             uint pAddr;
             pAddr = vAddr - e.vBase;
@@ -267,9 +241,8 @@ namespace PX86.PS2Emulator.Memory
         public unsafe ulong* TranslateAddress64(uint vAddr, ref uint pAddr)
         {
             MapEntry e = table[vAddr >> 12]; //table[vAddr >> 20];
-            MapEntry2 e2 = tableHandles[vAddr >> 12];
 
-            if (e2.backing32 == null) return null;
+            if (e.mem32 == null) return null;
 
             pAddr = vAddr - e.vBase;
             if (pAddr >= e.size) return null;

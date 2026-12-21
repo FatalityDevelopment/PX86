@@ -64,7 +64,7 @@ namespace PX86.GCEmulator.GX
                 value = r | g << 8 | b << 16 | a << 24;
             }
             EfbReadRequired = true;
-            copyResultValid = false;
+            InvalidateCopyResults();
             var key = (fifoSequence, x, y, depth);
             if (pendingPixelIndex.TryGetValue(key, out int existing))
                 pendingEfbWrites[existing] = new EfbPixelWrite(fifoSequence, x, y, depth, value);

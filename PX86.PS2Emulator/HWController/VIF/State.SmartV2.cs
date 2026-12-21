@@ -249,18 +249,9 @@ internal sealed unsafe partial class VifMicroProgramCache
             if (compiled == null)
                 continue;
             SavedV2Program s = saved[i];
-            newId[i] = smartV2Programs.Count;
-            var p = new SmartV2Program
-            {
-                Id = newId[i], Full = s.Full, Pairs = s.Pairs, Words = s.Words,
-                Entries = s.Entries, Master = rebuiltMaster[i]!, Delta = rebuiltDelta[i], Compiled = compiled
-            };
-            smartV2Programs.Add(p);
-            foreach (int entry in p.Entries)
-                (smartV2ByEntry[entry] ??= new List<SmartV2Program>(2)).Add(p);
-            if (p.Full)
-                foreach (int pair in p.Pairs)
-                    (smartV2Coverers[pair] ??= new List<SmartV2Program>(2)).Add(p);
+            SmartV2Program p = SmartV2AddProgram(s.Full, s.Pairs, s.Words, s.Entries,
+                rebuiltMaster[i]!, rebuiltDelta[i], compiled);
+            newId[i] = p.Id;
         }
 
         for (int i = 0; i < saved.Length; i++)
@@ -381,12 +372,7 @@ internal sealed unsafe partial class VifMicroProgramCache
                 Entries = s.Entries, Compiled = compiled, RootPair = s.Root,
                 CompileRegions = s.Regions, CompileStops = s.Stops, CompileImage = s.Image
             };
-            smartV2Vu0Programs.Add(p);
-            foreach (int entry in p.Entries)
-                (smartV2Vu0ByEntry[entry] ??= new List<SmartV2Vu0Program>(2)).Add(p);
-            if (p.Full)
-                foreach (int pair in p.Pairs)
-                    (smartV2Vu0Coverers[pair] ??= new List<SmartV2Vu0Program>(2)).Add(p);
+            SmartV2Vu0Register(p);
         }
 
         for (int i = 0; i < saved.Length; i++)

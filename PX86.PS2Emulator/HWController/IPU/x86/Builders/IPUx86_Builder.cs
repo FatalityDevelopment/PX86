@@ -78,6 +78,10 @@ namespace PX86.PS2Emulator.HWController
             ipu.X86Read128 = (delegate* unmanaged[SuppressGCTransition]<IPUState*, uint, ulong*, ulong*, uint>)(void*)read128;
             ipu.X86DmaTo = (delegate* unmanaged[SuppressGCTransition]<IPUState*, byte*, uint, uint, uint>)(void*)dmaTo;
             ipu.X86DmaFrom = (delegate* unmanaged[SuppressGCTransition]<IPUState*, byte*, uint, uint, uint>)(void*)dmaFrom;
+            // The native DMAC's IPU channels run these straight.
+            DmacNative.IpuCells[1] = (long)dmaTo;
+            DmacNative.IpuCells[2] = (long)dmaFrom;
+            DmacNative.IpuCells[0] = (long)ipu.state;
             ipu.X86NotifyFromReady = (delegate* unmanaged[SuppressGCTransition]<IPUState*, uint>)(void*)Entry("IPU_NotifyFromReady");
             ipu.X86ResumeCommand = (delegate* unmanaged[SuppressGCTransition]<IPUState*, uint>)(void*)Entry("IPU_ResumeCommand");
             ipu.X86RebuildVq = (delegate* unmanaged[SuppressGCTransition]<IPUState*, void>)(void*)Entry("IPU_RebuildVq");

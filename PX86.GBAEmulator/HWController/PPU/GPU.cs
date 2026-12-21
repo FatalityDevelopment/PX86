@@ -307,6 +307,7 @@ namespace PX86.GBAEmulator.HWController
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = gpuPipelineLayout };
                 VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out gpuPipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(shader);
                 if (build != VkResult.Success)
                 {
@@ -414,6 +415,7 @@ namespace PX86.GBAEmulator.HWController
             api.vkCmdBlitImage(command, sourceImage, VkImageLayout.TransferSrcOptimal,
                 images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, blitFilter);
 
+            if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.None, VkAccessFlags2.None);

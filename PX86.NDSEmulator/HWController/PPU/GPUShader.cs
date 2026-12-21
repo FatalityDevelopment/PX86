@@ -1,13 +1,10 @@
 using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 
 namespace PX86.NDSEmulator.HWController
 {
     internal static class GPUShader
     {
-        public static int CompileUpscale(out byte[] spirv, out string error) => CompileSource(UpscaleCompute, "upscale.comp\0", out spirv, out error);
+        public static int CompileUpscale(out byte[] spirv, out string error) => CompileSource(UpscaleCompute, "nds_upscale.comp", out spirv, out error);
 
         private const string UpscaleCompute = """
 #version 450
@@ -122,126 +119,20 @@ void main() {
 }
 """;
 
-        private const int ComputeKind = 2;
-        private const uint Vulkan13 = (1u << 22) | (3u << 12);
-
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr CreateCompiler();
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FreeCompiler(IntPtr value);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr CreateOptions();
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FreeOptions(IntPtr value);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetTarget(IntPtr options, int environment, uint version);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr Compile(IntPtr compiler, byte[] text, UIntPtr length, int kind, byte[] name, byte[] entry, IntPtr options);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Status(IntPtr result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate UIntPtr Length(IntPtr result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr Bytes(IntPtr result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr Error(IntPtr result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FreeResult(IntPtr result);
-
         public static int CompilePPU(out byte[] spirv, out string error) =>
-            CompileSource(PPUCompute, "nds_ppu.comp\0", out spirv, out error);
+            CompileSource(PPUCompute, "nds_ppu.comp", out spirv, out error);
 
         public static int CompileCapture(out byte[] spirv, out string error) =>
-            CompileSource(PPUCompute.Replace("#version 450", "#version 450\n#define CAPTURE 1"), "nds_capture.comp\0", out spirv, out error);
+            CompileSource(PPUCompute.Replace("#version 450", "#version 450\n#define CAPTURE 1"), "nds_capture.comp", out spirv, out error);
 
         public static int CompileLayers(out byte[] spirv, out string error) =>
-            CompileSource(PPUCompute.Replace("#version 450", "#version 450\n#define LAYERS 1"), "nds_layers.comp\0", out spirv, out error);
+            CompileSource(PPUCompute.Replace("#version 450", "#version 450\n#define LAYERS 1"), "nds_layers.comp", out spirv, out error);
 
         public static int CompileEnhanced(out byte[] spirv, out string error) =>
-            CompileSource(EnhancedCompute, "nds_enhanced.comp\0", out spirv, out error);
+            CompileSource(EnhancedCompute, "nds_enhanced.comp", out spirv, out error);
 
-        internal static int CompileSource(string shaderSource, string filename, out byte[] spirv, out string error)
-        {
-            spirv = Array.Empty<byte>();
-            error = string.Empty;
-            IntPtr library = IntPtr.Zero;
-            string sdk = Environment.GetEnvironmentVariable("VULKAN_SDK") ?? string.Empty;
-
-            if (!NativeLibrary.TryLoad("shaderc_shared.dll", out library) &&
-                (sdk.Length == 0 || !NativeLibrary.TryLoad(Path.Combine(sdk, "Bin", "shaderc_shared.dll"), out library)))
-            {
-                error = "Vulkan shaderc_shared.dll is unavailable.";
-                return -2;
-            }
-
-            string[] functions =
-            {
-                "shaderc_compiler_initialize", "shaderc_compiler_release", "shaderc_compile_options_initialize",
-                "shaderc_compile_options_release", "shaderc_compile_options_set_target_env", "shaderc_compile_into_spv",
-                "shaderc_result_get_compilation_status", "shaderc_result_get_length", "shaderc_result_get_bytes",
-                "shaderc_result_get_error_message", "shaderc_result_release"
-            };
-            IntPtr[] exports = new IntPtr[functions.Length];
-            for (int i = 0; i < functions.Length; i++)
-            {
-                if (!NativeLibrary.TryGetExport(library, functions[i], out exports[i]))
-                {
-                    error = "Vulkan shader compiler is missing " + functions[i];
-                    NativeLibrary.Free(library);
-                    return -2;
-                }
-            }
-
-            CreateCompiler create = Marshal.GetDelegateForFunctionPointer<CreateCompiler>(exports[0]);
-            FreeCompiler freeCompiler = Marshal.GetDelegateForFunctionPointer<FreeCompiler>(exports[1]);
-            CreateOptions createOptions = Marshal.GetDelegateForFunctionPointer<CreateOptions>(exports[2]);
-            FreeOptions freeOptions = Marshal.GetDelegateForFunctionPointer<FreeOptions>(exports[3]);
-            SetTarget setTarget = Marshal.GetDelegateForFunctionPointer<SetTarget>(exports[4]);
-            Compile compile = Marshal.GetDelegateForFunctionPointer<Compile>(exports[5]);
-            Status status = Marshal.GetDelegateForFunctionPointer<Status>(exports[6]);
-            Length length = Marshal.GetDelegateForFunctionPointer<Length>(exports[7]);
-            Bytes bytes = Marshal.GetDelegateForFunctionPointer<Bytes>(exports[8]);
-            Error resultError = Marshal.GetDelegateForFunctionPointer<Error>(exports[9]);
-            FreeResult release = Marshal.GetDelegateForFunctionPointer<FreeResult>(exports[10]);
-
-            IntPtr compiler = create();
-            IntPtr options = createOptions();
-            if (compiler == IntPtr.Zero || options == IntPtr.Zero)
-            {
-                error = "Vulkan shader compiler initialization failed.";
-                if (compiler != IntPtr.Zero) freeCompiler(compiler);
-                if (options != IntPtr.Zero) freeOptions(options);
-                NativeLibrary.Free(library);
-                return -2;
-            }
-
-            setTarget(options, 0, Vulkan13);
-            byte[] source = Encoding.UTF8.GetBytes(shaderSource);
-            IntPtr result = compile(compiler, source, (UIntPtr)source.Length, ComputeKind,
-                Encoding.UTF8.GetBytes(filename), "main\0"u8.ToArray(), options);
-            int code = -2;
-            if (result != IntPtr.Zero)
-            {
-                if (status(result) == 0)
-                {
-                    ulong size = (ulong)length(result);
-                    if (size >= 4 && (size & 3) == 0 && size <= 32 * 1024 * 1024)
-                    {
-                        spirv = new byte[(int)size];
-                        Marshal.Copy(bytes(result), spirv, 0, (int)size);
-                        code = 0;
-                    }
-                    else
-                    {
-                        error = "Vulkan PPU shader compiler returned invalid SPIR-V length: " + size;
-                    }
-                }
-                else
-                {
-                    error = Marshal.PtrToStringUTF8(resultError(result)) ?? "Vulkan PPU shader compilation failed.";
-                }
-
-                release(result);
-            }
-            else
-            {
-                error = "Vulkan PPU shader compiler returned no result.";
-            }
-
-            freeOptions(options);
-            freeCompiler(compiler);
-            NativeLibrary.Free(library);
-            return code;
-        }
+        internal static int CompileSource(string shaderSource, string filename, out byte[] spirv, out string error) =>
+            ShaderCompiler.Compile(shaderSource, filename, ShaderKind.Compute, false, out spirv, out error);
 
         // Edge-preserving reconstruction for bitmap and polygon-based NDS graphics.
         // Scale2x magnifies source dithering into large patterns; this filter instead
@@ -479,10 +370,12 @@ const int geomBase=0x196400/4, polygonBase=geomBase+4+192*64;
 const int spriteBase=polygonBase+2048*84, captureBase=spriteBase+192*8;
 const int layerBase=captureBase+256*192;
 int geometryAlpha=31;
+// 3D texture and texture-palette reads use the bank assignment latched when
+// the 3D engine started this list (geometry header words 2-3), not the line's.
 int textureByte(int address) {
     address&=0x7ffff;
     int slot=address>>17, value=0;
-    uint banks=state.words[(scanline+0x104)>>2];
+    uint banks=state.words[geomBase+2];
     for(int bank=0;bank<4;bank++) {
         int control=int((banks>>(bank*8))&255u);
         if((control&0x87)==0x83 && ((control>>3)&3)==slot)
@@ -493,7 +386,7 @@ int textureByte(int address) {
 int textureHalf(int address) {
     address&=0x7ffff;
     int slot=address>>17, value=0;
-    uint banks=state.words[(scanline+0x104)>>2];
+    uint banks=state.words[geomBase+2];
     for(int bank=0;bank<4;bank++) {
         int control=int((banks>>(bank*8))&255u);
         if((control&0x87)==0x83 && ((control>>3)&3)==slot)
@@ -503,7 +396,7 @@ int textureHalf(int address) {
 }
 int texturePalette(int address) {
     address&=0x1ffff;
-    uint banks=state.words[(scanline+0x108)>>2];
+    uint banks=state.words[geomBase+3];
     int value=0, control=int(banks&255u);
     if((control&0x87)==0x83 && address<0x10000) value|=halfAt(0x80000+address);
     for(int bank=0;bank<2;bank++) {
@@ -946,6 +839,11 @@ void main() {
 void main() {
     int x=int(gl_GlobalInvocationID.x), y=dimensions.height;
     if(x>=256)return;
+    // Composited capture: height is the first line, the last word the line count.
+    if(dimensions.scale!=2) {
+        if(int(gl_GlobalInvocationID.y)>=dimensions.startupBlankMask)return;
+        y+=int(gl_GlobalInvocationID.y);
+    }
     row=y; engine=0; scanline=0xA6400+y*0x1200;
     selectMapping();
     if(dimensions.scale==2) {
@@ -955,7 +853,6 @@ void main() {
         state.words[captureBase+py*256+x]=uint(c|(geometryAlpha!=0?0x8000:0));
         return;
     }
-    if(gl_GlobalInvocationID.y!=0u)return;
     uint control=uint(word(0x64));
     int source=int((control>>29)&3u), a=0,b=0;
     if(source!=1) {
@@ -983,7 +880,7 @@ void main() {
         ivec3 c=min(ivec3(31),(rgb(a)*wa+rgb(b)*wb)>>4);
         result=c.r|(c.g<<5)|(c.b<<10)|((wa|wb)!=0?0x8000:0);
     }
-    state.words[captureBase+x]=uint(result);
+    state.words[captureBase+y*256+x]=uint(result);
 }
 #else
 void main() {

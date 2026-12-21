@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Assembly = PX86.Gekko;
 
@@ -5,7 +6,114 @@ namespace PX86.GCEmulator.Gekko
 {
     public sealed partial class X64Emitter
     {
-        private bool EmitFloatingCompare(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
+        // LFS, LFS, FCMP, BC, B/FMR, STFS. With no intervening
+        // observer only the last comparison and final FPR pair survive.
+        internal int EmitFloatingSelection(Span<Assembly.ICacheEntry> ops, int lanes, uint pc)
+        {
+            ref readonly Assembly.ICacheEntry a = ref ops[0];
+            ref readonly Assembly.ICacheEntry b = ref ops[1];
+            int bit = ops[3].BI;
+            EndFpRun();
+            EmitFpUnitEnabled(pc, 0);
+            EmitPseGuard(pc, 0);
+            EmitFeGuard(pc, 0);
+
+            // R11 = second array. R10 = first array, both read and written.
+            // Validate both spans before changing any guest data. The
+            // ordinary CFG below retains the exact access and fault order.
+            // Preserve scalar conversion semantics for a host that treats
+            // subnormal inputs as zero. The guest FP run has already ended.
+            Byte(0xf6); RbxOperand(0, HostMxcsrOffset); Byte(0x40);
+            int denormalsAreZero = Near(0x85);
+            int size = lanes * 4;
+            EmitEffectiveAddress(b.Ra, 0, b.Displacement, false);
+            Bytes(0x89, 0xd0, 0xc1, 0xc8, 2);          // mov eax,edx; ror eax,2
+            Imm(0x25, unchecked((int)0xc00003ff));
+            Imm(0x3d, (4096 - size) >> 2);
+            int sourceSpan = Near(0x87);
+            PageIndexR9();
+            Bytes(0x4f, 0x8b, 0x5c, 0x0d, 4);
+            Bytes(0x47, 0x39, 0x7c, 0x0d, 24);
+            int sourceTag = Near(0x85);
+            Bytes(0x49, 0x01, 0xd3);                    // add r11,rdx
+
+            EmitEffectiveAddress(a.Ra, 0, a.Displacement, false);
+            Bytes(0x89, 0xd0, 0xc1, 0xc8, 2);
+            Imm(0x25, unchecked((int)0xc00003ff));
+            Imm(0x3d, (4096 - size) >> 2);
+            int targetSpan = Near(0x87);
+            PageIndexR9();
+            Bytes(0x4f, 0x8b, 0x54, 0x0e, 4);
+            Bytes(0x47, 0x39, 0x7c, 0x0e, 24);
+            int writeTag = Near(0x85);
+            Bytes(0x47, 0x39, 0x7c, 0x0d, 24);
+            int readTag = Near(0x85);
+            Bytes(0x4f, 0x3b, 0x54, 0x0d, 4);
+            int different = Near(0x85);
+            Bytes(0x49, 0x01, 0xd2);                    // add r10,rdx
+            Bytes(0x43, 0x2b, 0x54, 0x0e, 0);          // backing offset
+            Bytes(0x4c, 0x89, 0xd0, 0x4c, 0x29, 0xd8); // rax = destination - source
+            Bytes(0x48, 0x83, 0xf8, (byte)size);
+            int overlap = Near(0x82);
+
+            if (lanes == 4)
+            {
+                Bytes(0x41, 0x0f, 0x10, 0x02);         // movups xmm0,[r10]
+                Bytes(0x41, 0x0f, 0x10, 0x0b);         // movups xmm1,[r11]
+            }
+            else
+            {
+                Bytes(0xf3, 0x41, 0x0f, 0x7e, 0x02);   // movq xmm0,[r10]
+                Bytes(0xf3, 0x41, 0x0f, 0x7e, 0x0b);
+                if (lanes == 3)
+                {
+                    Bytes(0xf3, 0x41, 0x0f, 0x10, 0x52, 8);
+                    Bytes(0xf3, 0x41, 0x0f, 0x10, 0x5b, 8);
+                    Bytes(0x0f, 0x16, 0xc2, 0x0f, 0x16, 0xcb); // movlhps
+                }
+            }
+            Bytes(0x0f, 0x28, 0xd0);                   // movaps xmm2,xmm0
+            Bytes(0x0f, 0xc2, 0xd1, 3);                // cmpunordps xmm2,xmm1
+            Bytes(0x0f, 0x50, 0xc2, 0x85, 0xc0);
+            int unordered = Near(0x85);
+
+            // MINPS/MAXPS return the second operand on equality, including
+            // opposite signed zeros, just as the conditional FMR does.
+            Bytes(0x0f, 0x28, 0xd0);
+            Bytes(0x0f, (bit & 1) == 0 ? (byte)0x5d : (byte)0x5f, 0xd1);
+            if (lanes == 4) Bytes(0x41, 0x0f, 0x11, 0x12);
+            else Bytes(0x66, 0x41, 0x0f, 0xd6, 0x12);
+            byte last = (byte)((lanes - 1) * 0x55);
+            Bytes(0x0f, 0xc6, 0xd2, last);             // final selected value
+            if (lanes == 3) Bytes(0xf3, 0x41, 0x0f, 0x11, 0x52, 8);
+            EmitGxStamp();
+            Bytes(0x0f, 0xc6, 0xc0, last);
+            Bytes(0x0f, 0xc6, 0xc9, last);
+            if (JITx86_Gekko.PseAssumed)
+            {
+                Bytes(0x0f, 0x14, 0xd0);              // ps1 retains the first LFS
+                Bytes(0x0f, 0x5a, 0xd2, 0x0f, 0x5a, 0xd9);
+                Bytes(0x66, 0x0f, 0x11, 0x91); Dword(128 + a.Rd * 16);
+                Bytes(0x66, 0x0f, 0x11, 0x99); Dword(128 + b.Rd * 16);
+            }
+            else
+            {
+                Bytes(0xf3, 0x0f, 0x5a, 0xd2, 0xf3, 0x0f, 0x5a, 0xd9);
+                Bytes(0xf2, 0x0f, 0x11, 0x91); Dword(128 + a.Rd * 16);
+                Bytes(0xf2, 0x0f, 0x11, 0x99); Dword(128 + b.Rd * 16);
+            }
+            // The last lane is still in XMM0/XMM1, before selection.
+            EmitFloatingCompare(ref ops[2], pc, 0, selected: true);
+            EmitCfgRetire(6 * lanes);
+            int done = LongJump();
+            Patch(denormalsAreZero, length);
+            Patch(sourceSpan, length); Patch(sourceTag, length);
+            Patch(targetSpan, length); Patch(writeTag, length); Patch(readTag, length);
+            Patch(different, length); Patch(overlap, length); Patch(unordered, length);
+            return done;
+        }
+
+        private bool EmitFloatingCompare(ref Assembly.ICacheEntry op, uint pc, int retiredBefore, bool selected = false)
         {
             bool paired = op.Index is Assembly.OpIndexes.ASM_PS_CMPO0 or Assembly.OpIndexes.ASM_PS_CMPO1 or
                 Assembly.OpIndexes.ASM_PS_CMPU0 or Assembly.OpIndexes.ASM_PS_CMPU1;
@@ -19,32 +127,38 @@ namespace PX86.GCEmulator.Gekko
             // section: no FP-enabled exception can be taken here.
             bool traps = JITx86_Gekko.FpTrapChecks;
             if (!traps) EmitFeGuard(pc, retiredBefore);
-            // A pending FPRF is classified first (the compare replaces FPCC,
-            // keeps C). Inside an FP run (never with trap checks) the compares
-            // run under the host MXCSR (no DAZ, no IE from a SNaN).
-            bool inRun = fpRunActive;
+            // Dispatch closes the FP run before every scalar or paired
+            // compare. UCOMISD uses the restored host MXCSR.
             EmitMaterializeFprfForCompare();
             int lane = op.Index is Assembly.OpIndexes.ASM_PS_CMPO1 or Assembly.OpIndexes.ASM_PS_CMPU1 ? 8 : 0;
             int a = 128 + op.Ra * 16 + lane, b = 128 + op.Rb * 16 + lane;
             int field = op.Rd >> 2, shiftField = 28 - field * 4;
+            comparisonField = field;
             // Ordered operands (no NaN): FCMPU/FCMPO change only the CR field
             // and FPSCR.FPCC; no VXSNAN/VXVC, FX or summary bit can change.
             // A NaN operand takes the complete original sequence out of line.
-            if (inRun) { StmxcsrRbx(MxcsrSavedOffset); LdmxcsrRbx(HostMxcsrOffset); }
-            Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a); // movsd xmm0,[FRA]
-            Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b); // ucomisd xmm0,[FRB]
-            if (inRun) LdmxcsrRbx(MxcsrSavedOffset);  // flags unaffected
-            int nanOperand = Near(0x8a);              // jp
+            int nanOperand = -1;
+            if (selected)
+                Bytes(0x0f, 0x2e, 0xc1);              // ucomiss xmm0,xmm1, already ordered
+            else
+            {
+                Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a); // movsd xmm0,[FRA]
+                Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b); // ucomisd xmm0,[FRB]
+                nanOperand = Near(0x8a);                 // jp
+            }
             Bytes(0xba); Dword(4 << shiftField);      // GT
             CmovCrBits(0x42, field);                  // cmovb edx,LT
             CmovCrBits(0x44, 16 + field);             // cmovz edx,EQ
-            Bytes(0x81, 0xA1); Dword(1200 * 4); Dword(unchecked((int)~(15u << shiftField)));
-            Bytes(0x09, 0x91); Dword(1200 * 4);       // or [CR],edx
+            Bytes(0x8b, 0x81); Dword(1200 * 4);       // mov eax,[CR]
+            Imm(0x25, unchecked((int)~(15u << shiftField)));
+            Bytes(0x09, 0xd0);                        // or eax,edx
+            Bytes(0x89, 0x81); Dword(1200 * 4);       // mov [CR],eax
             Bytes(0x89, 0xd0);                        // FPCC = the same nibble at bit 12
             if (shiftField > 12) Bytes(0xc1, 0xe8, (byte)(shiftField - 12));
             else if (shiftField < 12) Bytes(0xc1, 0xe0, (byte)(12 - shiftField));
-            Bytes(0x81, 0xA1); Dword(1202 * 4); Dword(unchecked((int)~0x0000F000u));
-            Bytes(0x09, 0x81); Dword(1202 * 4);       // or [FPSCR],eax
+            Bytes(0x44, 0x09, 0xc0);                  // or eax,r8d
+            Bytes(0x89, 0x81); Dword(1202 * 4);       // mov [FPSCR],eax
+            if (selected) return true;
             int fastDone = -1, fastNoTrap = -1;
             if (traps)
             {
@@ -61,15 +175,14 @@ namespace PX86.GCEmulator.Gekko
                 // NaN operand: the shared handler (the result is unordered).
                 ulong meta = ((ulong)pc << 32) | (ordered ? 1ul << 15 : 0) | ((ulong)(uint)field << 12) |
                     ((ulong)(uint)((b - 128) >> 3) << 6) | (uint)((a - 128) >> 3);
-                DeferStub(nanOperand, () => EmitSlowStub(meta, continuation, HandlerFpCompareNaN));
+                deferredMemory.Add((nanOperand, -1, -1, meta, continuation, HandlerFpCompareNaN, -1));
                 return true;
             }
             Assembly.ICacheEntry full = op;
             DeferStub(nanOperand, () =>
             {
-                if (inRun) { StmxcsrRbx(MxcsrSavedOffset); LdmxcsrRbx(HostMxcsrOffset); }
+                Bytes(0x44, 0x89, 0x81); Dword(1202 * 4); // save C for the full compare
                 EmitFloatingCompareFull(ref full, a, b, ordered, pc, retiredBefore, traps);
-                if (inRun) LdmxcsrRbx(MxcsrSavedOffset);
                 int back = LongJump(); Patch(back, continuation);
             });
             return true;
@@ -94,8 +207,8 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0xba); Dword(1); Bytes(0xd3, 0xe2);
             Bytes(0x41, 0x09, 0x92); Dword(1200 * 4);                 // or [r10+CR],FU
             Bytes(0x4c, 0x89, 0xd1);                                  // mov rcx,r10
-            Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(unchecked((int)~0x0000F000u));
-            Bytes(0x81, 0x89); Dword(1202 * 4); Dword(0x1000);         // FPCC = FU
+            Bytes(0x41, 0x81, 0xc8); Dword(0x1000);                   // FPCC = FU
+            Bytes(0x44, 0x89, 0x81); Dword(1202 * 4);                 // mov [FPSCR],r8d
             Bytes(0x45, 0x31, 0xc9);                                  // xor r9d,r9d
             for (int shift = 0; shift <= 6; shift += 6)
             {
@@ -129,6 +242,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x44, 0x09, 0xc8);                                  // or eax,r9d
             EmitUpdateFpscrSummary();
             Bytes(0x89, 0x81); Dword(1202 * 4);                       // FPSCR = eax
+            Bytes(0x8b, 0x91); Dword(1200 * 4);                       // EDX forwards FU to an adjacent branch
             EmitHandlerReturn();
         }
 

@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System.Diagnostics;
 using PX86.GBAEmulator.Memory;
@@ -9,7 +9,7 @@ namespace PX86.GBAEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -28,8 +28,18 @@ namespace PX86.GBAEmulator
         public string ErrorMessageString = string.Empty;
         internal string loadedGameFile = string.Empty;
 
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, cpu, bus);
+            if (!SaveStates.SaveState.Load(path, cpu, bus)) return false;
+            renderer.Reset();
+            GameConsole.Audio.Clear();
+            return true;
+        }
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -97,7 +107,7 @@ namespace PX86.GBAEmulator
             renderer.SetRenderSize(Settings.GetString("render_size", "GameBoy Advance"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy Advance"));
             renderer.SetOutputSize(Settings.GetString("output_size", "GameBoy Advance"));
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("GBA", 3, renderer.Init) < 0)
             {
                 string context = renderer.ErrorContext;
                 ErrorMessageString = "GBA Vulkan initialization failed: " +
@@ -199,6 +209,7 @@ namespace PX86.GBAEmulator
             ErrorMessageString = string.Empty;
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bool useBIOS = Settings.GetString("use_bios", "GameBoy Advance") == "1";
                 if (useBIOS)
                 {
@@ -294,11 +305,11 @@ namespace PX86.GBAEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         try
                         {
-                            System.IO.File.WriteAllBytes(commandFile, RAM.EWRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".IWRAM.bin"), RAM.IWRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), RAM.VRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), RAM.OAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), RAM.Palette);
+                            System.IO.File.WriteAllBytes(commandFile, new ReadOnlySpan<byte>(RAM.EWRAM, RAM.SIZE_EWRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".IWRAM.bin"), new ReadOnlySpan<byte>(RAM.IWRAM, RAM.SIZE_IWRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), new ReadOnlySpan<byte>(RAM.VRAM, RAM.SIZE_VRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), new ReadOnlySpan<byte>(RAM.OAM, RAM.SIZE_OAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), new ReadOnlySpan<byte>(RAM.Palette, RAM.SIZE_Palette));
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBA memory dump saved: " + commandFile + " (and component files).");
                         }
                         catch (System.IO.IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "GBA memory dump failed: " + ex.Message + " (" + commandFile + ")"); }
@@ -309,7 +320,7 @@ namespace PX86.GBAEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBA state saved: " + commandFile);
@@ -324,10 +335,8 @@ namespace PX86.GBAEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Load(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, false))
                         {
-                            renderer.Reset();
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBA state loaded: " + commandFile);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "GBA state load failed: " + commandFile);
@@ -458,7 +467,7 @@ namespace PX86.GBAEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.GBA, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.GBA, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GBA, "GameBoy Advance", "Console-05.png", new PX86.Menus.ConsoleSettings.GameBoyAdvance(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),

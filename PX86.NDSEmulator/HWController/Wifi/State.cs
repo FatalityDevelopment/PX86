@@ -21,7 +21,7 @@ namespace PX86.NDSEmulator.HWController
             Array.Clear(registers);
             Array.Clear(baseband);
             Array.Clear(rf);
-            Array.Clear(Memory.RAM.WifiRAM);
+            new Span<byte>(Memory.RAM.WifiRAM, Memory.RAM.SIZE_WIFI_RAM).Clear();
             powered = irq = false;
             lite = firmware.Length > 0x40 && firmware[0x1D] == 0x20;
             rfType = firmware.Length > 0x40 ? firmware[0x40] : 2;

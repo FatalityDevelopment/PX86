@@ -10,7 +10,7 @@ using System.Text;
 
 namespace PX86.PS1Emulator.CPU
 {
-    public partial class CPU
+    public unsafe partial class CPU
     {
         public unsafe struct XCacheEntry
         {
@@ -19,44 +19,41 @@ namespace PX86.PS1Emulator.CPU
             public GTEAsm.ICacheEntry GTECache;
         }
 
-        public ICacheEntry[] ICache;
-        public XCacheEntry[] XCache;
-
-        public ICacheEntry[] CPU_RAM_Cache  = new ICacheEntry[RAM.SIZE_RAM  / 4];
-        public ICacheEntry[] CPU_ROM0_Cache = new ICacheEntry[RAM.SIZE_ROM0 / 4];
-
-        public XCacheEntry[] CPU_RAM_XCache = new XCacheEntry[RAM.SIZE_RAM / 4];
-        public XCacheEntry[] CPU_ROM0_XCache = new XCacheEntry[RAM.SIZE_ROM0 / 4];
-
-        public unsafe void InitICache()
+        public struct BreakpointEntry
         {
-            // CPU.Reset clears the arrays before assigning their word indices.
-            // 2. Loop 1: Initialize CPU ROM0 Cache (No internal branches)
-            fixed (ICacheEntry* pROM0 = CPU_ROM0_Cache)
-            {
-                for (int i = 0; i < CPU_ROM0_Cache.Length; i++)
-                {
-                    pROM0[i].iIndex = i;
+            public byte OpType;
+            public byte Flags;
+            public byte Resume;
+        }
 
-                }
-            }
+        public ICacheEntry* ICache;
+        public XCacheEntry* XCache;
 
-            // 3. Loop 2: Initialize CPU RAM Cache (No internal branches, completely isolated)
-            fixed (ICacheEntry* pRAM = CPU_RAM_Cache)
-            {
-                for (int i = 0; i < CPU_RAM_Cache.Length; i++)
-                {
-                    pRAM[i].iIndex = i;
+        // One entry per instruction word of main RAM, then of the BIOS, in UnifiedMemory.
+        public static readonly ICacheEntry* CPU_RAM_Cache = (ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
+        public static readonly ICacheEntry* CPU_ROM0_Cache = CPU_RAM_Cache + RAM.SIZE_RAM / 4;
 
-                }
-            }
+        public static readonly XCacheEntry* CPU_RAM_XCache = (XCacheEntry*)(UnifiedMemory.Base + MemoryLayout.XCACHE);
+        public static readonly XCacheEntry* CPU_ROM0_XCache = CPU_RAM_XCache + RAM.SIZE_RAM / 4;
+
+        // Breakpoints in a cache of their own, read only while any is set (EnableBreakpoints).
+        public static readonly BreakpointEntry* CPU_RAM_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.BREAKPOINTS);
+        public static readonly BreakpointEntry* CPU_ROM0_Breakpoints = CPU_RAM_Breakpoints + RAM.SIZE_RAM / 4;
+
+        // Instruction words of the region execution is in (main RAM or the BIOS).
+        internal static int ExecWords(uint* ram) => (int)(ram == RAM.MainRAM ? RAM.SIZE_RAM : RAM.SIZE_ROM0) / 4;
+
+        public void InitICache()
+        {
+            for (int i = 0; i < (int)RAM.SIZE_ROM0 / 4; i++)
+                CPU_ROM0_Cache[i].iIndex = i;
+            for (int i = 0; i < (int)RAM.SIZE_RAM / 4; i++)
+                CPU_RAM_Cache[i].iIndex = i;
 
             ICache = CPU_ROM0_Cache;
             XCache = CPU_ROM0_XCache;
         }
 
-        // Interpreter entries are re-decoded on instruction-byte change.
-        // A store also clears the polling range owned by the written RAM cache.
         public void InvalidateICacheWrite(int index)
         {
             ref ICacheEntry entry = ref CPU_RAM_Cache[index];

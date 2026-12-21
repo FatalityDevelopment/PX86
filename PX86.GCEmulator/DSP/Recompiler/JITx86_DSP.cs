@@ -49,9 +49,6 @@ namespace PX86.GCEmulator.DSP
             // The exit cell of the block whose link missed (set by the link
             // entry that carries one); the dispatcher fills it on success.
             public nint PendingLinkCell;
-            // Backing << 16 | index where the last slice stopped: the next
-            // slice may resume there, inside an already compiled head.
-            public int ResumeKey;
             public nint Registers;
             public nint Runtime;
             public nint DataMap;
@@ -99,12 +96,6 @@ namespace PX86.GCEmulator.DSP
         internal static int OffsetLazyMode = OffsetOf(29);
         internal static readonly int OffsetTargetMap = TargetMapOffset();
         internal static readonly int OffsetPendingLinkCell = PendingLinkCellOffset();
-        internal static readonly int OffsetResumeKey = ResumeKeyOffset();
-        private static int ResumeKeyOffset()
-        {
-            ChainState state = default;
-            return (int)((byte*)&state.ResumeKey - (byte*)&state);
-        }
         private static int PendingLinkCellOffset()
         {
             ChainState state = default;
@@ -402,13 +393,13 @@ namespace PX86.GCEmulator.DSP
             return entry;
         }
 
-        // Only the memory-mapped DSP hardware bus enters a host callback. An
-        // ordinary DRAM/DROM access emits direct native loads/stores instead.
+        // The native memory instruction has already validated the map entry
+        // and selected RAM_TYPE_HW. Dispatch its side effects on the DSP bus.
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static long ReadHardware(ushort address)
         {
             DSP cpu = owner!;
-            int result = cpu.tlb.TLB_Read_DSP(address, false, out ushort value);
+            int result = cpu.tlb.HW_Read_DSP(address, out ushort value);
             // Hardware reads can raise accelerator exceptions, but cannot
             // change DSP control or instruction memory. Keep ordinary sample
             // transfers in the native head until an exception needs observing.
@@ -420,7 +411,7 @@ namespace PX86.GCEmulator.DSP
         internal static int WriteHardware(ushort address, ushort value)
         {
             DSP cpu = owner!;
-            int result = cpu.tlb.TLB_Write_DSP(address, value);
+            int result = cpu.tlb.HW_Write_DSP(address, value);
             // Coefficient, accelerator-state and mailbox writes do not change
             // the DSP halt or interrupt masks. A raw accelerator write can
             // raise an exception; instruction DMA can invalidate this head.

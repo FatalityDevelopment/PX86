@@ -10,6 +10,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
 {
     internal sealed unsafe class VkGpuDevice : IDisposable
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         public const int FramesInFlight = 2;
 
         public string FailureReason { get; private set; } = string.Empty;
@@ -59,6 +60,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
         private bool frameOpen;
         private bool imageAcquired;
 
+        public bool CapturePresent(VkImage target) => gameplayCapture.TryPresent(CurrentCommandBuffer, frameSlot, target);
         public VkCommandBuffer CurrentCommandBuffer => commandBuffers[frameSlot];
         public VkImage CurrentSwapchainImage => swapchainImages[acquiredImageIndex];
         public VkImageView CurrentSwapchainView => swapchainViews[acquiredImageIndex];
@@ -247,7 +249,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions
             };
-            CheckResult(InstanceApi.vkCreateDevice(PhysicalDevice, in info, out VkDevice device), "vkCreateDevice");
+            CheckResult(gameplayCapture.CreateDevice(InstanceApi, PhysicalDevice, in info, out VkDevice device), "vkCreateDevice");
             Device = device;
             Api = new VkDeviceApi(InstanceApi, device);
             Api.vkGetDeviceQueue(QueueFamily, 0, out VkQueue queue);
@@ -293,7 +295,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 imageColorSpace = chosenFormat.colorSpace,
                 imageExtent = new VkExtent2D(w, h),
                 imageArrayLayers = 1,
-                imageUsage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst,
+                imageUsage = gameplayCapture.Configure(InstanceApi, PhysicalDevice, Api, caps, chosenFormat.format, new VkExtent2D(w, h), VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -648,7 +650,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 signalSemaphoreInfoCount = (uint)signalCount,
                 pSignalSemaphoreInfos = signals,
             };
-            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2");
+            CheckResult(gameplayCapture.Submit(Api, Queue, submit, VkFence.Null), "vkQueueSubmit2");
 
             if (imageAcquired)
             {
@@ -815,6 +817,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
                 DestroySwapchainViews();
                 if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
+                gameplayCapture.Dispose();
                 Api.vkDestroyDevice();
                 Device = VkDevice.Null;
             }

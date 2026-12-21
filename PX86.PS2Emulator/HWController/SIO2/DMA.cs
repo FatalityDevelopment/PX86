@@ -6,7 +6,7 @@ using PX86.PS2Emulator.HWController.X86;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal partial class Sio2
+    internal unsafe partial class Sio2
     {
         public bool Dma11(uint madr, uint bcr, uint chcr)
         {

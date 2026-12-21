@@ -320,6 +320,8 @@ namespace PX86.PS2Emulator.HWController
                         if (parseOpenUnpackX86 != null && !pendingInterruptStall)
                         {
                             int parsedTo = parseOpenUnpackX86(source - 1, (startSlot + 3) & 3, totalWords + 1, wordIndex + 1, null) - 1;
+                            if (PendingMpgCompletion[0] != 0)
+                                CompletePendingMpg();
                             if (parsedTo >= wordIndex)
                             {
                                 wordIndex = parsedTo;
@@ -385,6 +387,8 @@ namespace PX86.PS2Emulator.HWController
                         !pendingInterruptStall)
                     {
                         int parsedTo = parseCommandsX86(source, startSlot, totalWords, wordIndex, null);
+                        if (PendingMpgCompletion[0] != 0)
+                            CompletePendingMpg();
                         if (parsedTo != wordIndex)
                         {
                             wordIndex = parsedTo;

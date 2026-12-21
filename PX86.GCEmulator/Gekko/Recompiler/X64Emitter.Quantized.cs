@@ -320,13 +320,11 @@ namespace PX86.GCEmulator.Gekko
             }
             int gqrIndex = indexed ? ((op.FC >> 1) & 7) : op.GQR;
             uint gqrValue = GqrValues[gqrIndex];
-            List<int> genericEdges, laneEdges;
-            if (((store ? gqrValue : gqrValue >> 16) & 7) >= 4)
-            {
-                genericEdges = EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue);
-                laneEdges = new();
-            }
-            else (genericEdges, laneEdges) = EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex, pc);
+            // Both the map and lane guards leave the same effective
+            // address in EDX and share one quantized transfer.
+            List<int> genericEdges = ((store ? gqrValue : gqrValue >> 16) & 7) >= 4
+                ? EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue)
+                : EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex, pc);
             // GQR selects a non-float type, the access is misaligned, crosses a
             // page/reservation line, misses the RAM map, or (inside an FP run)
             // loads a value needing host MXCSR semantics: the shared handler.
@@ -334,9 +332,6 @@ namespace PX86.GCEmulator.Gekko
             ulong metadata = SlowMetadata(pc, retiredBefore, gqrIndex | (one ? 8 : 0), op.Rd, store, update, op.Ra);
             int handler = store ? HandlerQuantizedStore : HandlerQuantizedLoad;
             DeferStub(genericEdges, () => EmitSlowStub(metadata, continuation, handler));
-            // Lane checks follow a biased load: EDX is still the EA.
-            if (laneEdges.Count != 0)
-                DeferStub(laneEdges, () => EmitSlowStub(metadata, continuation, handler));
             return true;
         }
     }

@@ -36,14 +36,14 @@ namespace PX86.PS1Emulator.Debugger
                 foreach (var point in BreakPoints[0])
                 {
                     uint baseAddress = 0, offset = 0;
-                    uint[] backing = null!;
+                    uint* backing = null;
                     if (backend.cpu.tlb.TranslateAddress(point.Key, ref baseAddress, ref offset, ref backing) < 0)
                         return false;
-                    var cache = backing == RAM.MainRAM ? backend.cpu.CPU_RAM_Cache : backend.cpu.CPU_ROM0_Cache;
+                    var cache = backing == RAM.MainRAM ? CPU.CPU.CPU_RAM_Breakpoints : CPU.CPU.CPU_ROM0_Breakpoints;
                     ref var entry = ref cache[offset >> 2];
-                    entry.breakPointOpType = point.Value.Type;
-                    entry.breakPointFlags = point.Value.Flags;
-                    entry.breakPointResume = 0;
+                    entry.OpType = point.Value.Type;
+                    entry.Flags = point.Value.Flags;
+                    entry.Resume = 0;
                 }
                 backend.cpu.EnableBreakpoints = BreakPoints[0].Count != 0;
             }
@@ -58,7 +58,7 @@ namespace PX86.PS1Emulator.Debugger
             if (cpuIndex != 0 || bpType != 1 || backend == null || backend.cpu == null || !backend.DebuggerWindow.Paused || backend.running)
                 return false;
             uint baseAddress = 0, offset = 0;
-            uint[] backing = null!;
+            uint* backing = null;
             if (backend.cpu.tlb.TranslateAddress(vAddr, ref baseAddress, ref offset, ref backing) < 0)
                 return false;
             lock (BreakPointLock)
@@ -78,12 +78,12 @@ namespace PX86.PS1Emulator.Debugger
                 if (!BreakPoints[0].Remove(vAddr))
                     return false;
                 uint baseAddress = 0, offset = 0;
-                uint[] backing = null!;
+                uint* backing = null;
                 if (backend.cpu.tlb.TranslateAddress(vAddr, ref baseAddress, ref offset, ref backing) == 0)
                 {
-                    var cache = backing == RAM.MainRAM ? backend.cpu.CPU_RAM_Cache : backend.cpu.CPU_ROM0_Cache;
+                    var cache = backing == RAM.MainRAM ? CPU.CPU.CPU_RAM_Breakpoints : CPU.CPU.CPU_ROM0_Breakpoints;
                     ref var entry = ref cache[offset >> 2];
-                    entry.breakPointOpType = entry.breakPointFlags = entry.breakPointResume = 0;
+                    entry.OpType = entry.Flags = entry.Resume = 0;
                 }
                 return ReapplyBreakpoints();
             }

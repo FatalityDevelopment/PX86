@@ -1,104 +1,18 @@
-using System.Runtime.InteropServices;
-using System.Text;
-
 namespace PX86.GCEmulator.GX
 {
     public sealed unsafe partial class GCVulkan
     {
         // Shader compilation happens during Vulkan initialization, never during
         // FIFO decoding, draw recording, CPU execution, or GPU submission.
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint CompilerInit();
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CompilerRelease(nint compiler);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint OptionsInit();
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void OptionsRelease(nint options);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetTarget(nint options, int target, uint version);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetOptimization(nint options, int level);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint CompileSpv(nint compiler, byte[] source, nuint size, int kind, byte[] name, byte[] entry, nint options);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ResultStatus(nint result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint ResultError(nint result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nuint ResultLength(nint result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint ResultBytes(nint result);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void ResultRelease(nint result);
-
-        private int CompileDrawShader(int stage, out byte[] spirv)
+        private int CompileDrawShader(int stage, bool dualSource, out byte[] spirv)
         {
-            spirv = Array.Empty<byte>();
-            nint library = 0;
-            string sdk = Environment.GetEnvironmentVariable("VULKAN_SDK") ?? "";
-            string[] paths =
-            {
-                Path.Combine(AppContext.BaseDirectory, "shaderc_shared.dll"),
-                Path.Combine(AppContext.BaseDirectory, "runtimes", "win-x64", "native", "shaderc_shared.dll"),
-                Path.Combine(sdk, "Bin", "shaderc_shared.dll"),
-                "shaderc_shared"
-            };
-            foreach (string path in paths)
-                if (NativeLibrary.TryLoad(path, out library)) break;
-            if (library == 0)
-            {
-                ErrorContext = "GameCube GX shaders require shaderc_shared.dll in the application or Vulkan SDK path.";
-                return -2;
-            }
-            nint compiler = 0, options = 0, result = 0;
-            CompilerRelease? releaseCompiler = null;
-            OptionsRelease? releaseOptions = null;
-            ResultRelease? releaseResult = null;
-            try
-            {
-                T Export<T>(string name) where T : Delegate =>
-                    Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
-                CompilerInit initialize = Export<CompilerInit>("shaderc_compiler_initialize");
-                releaseCompiler = Export<CompilerRelease>("shaderc_compiler_release");
-                OptionsInit initializeOptions = Export<OptionsInit>("shaderc_compile_options_initialize");
-                releaseOptions = Export<OptionsRelease>("shaderc_compile_options_release");
-                SetTarget setTarget = Export<SetTarget>("shaderc_compile_options_set_target_env");
-                SetOptimization setOptimization = Export<SetOptimization>("shaderc_compile_options_set_optimization_level");
-                CompileSpv compile = Export<CompileSpv>("shaderc_compile_into_spv");
-                ResultStatus status = Export<ResultStatus>("shaderc_result_get_compilation_status");
-                ResultError error = Export<ResultError>("shaderc_result_get_error_message");
-                ResultLength length = Export<ResultLength>("shaderc_result_get_length");
-                ResultBytes bytes = Export<ResultBytes>("shaderc_result_get_bytes");
-                releaseResult = Export<ResultRelease>("shaderc_result_release");
-                compiler = initialize();
-                options = initializeOptions();
-                if (compiler == 0 || options == 0)
-                {
-                    ErrorContext = "GX shaderc compiler initialization failed.";
-                    return -2;
-                }
-                setTarget(options, 0, (1u << 22) | (3u << 12)); // Vulkan 1.3
-                setOptimization(options, 2);
-                byte[] source = Encoding.UTF8.GetBytes(stage == 0 ? DrawVertexSource : DrawFragmentSource);
-                result = compile(compiler, source, (nuint)source.Length, stage,
-                    stage == 0 ? "Draw.vert\0"u8.ToArray() : "Draw.frag\0"u8.ToArray(), "main\0"u8.ToArray(), options);
-                if (result == 0 || status(result) != 0)
-                {
-                    ErrorContext = result == 0 ? "GX shaderc returned no shader." :
-                        "GX shader compilation: " + Marshal.PtrToStringUTF8(error(result));
-                    return -2;
-                }
-                nuint size = length(result);
-                if (size < (nuint)4 || size > (nuint)int.MaxValue || (size & (nuint)3) != 0)
-                {
-                    ErrorContext = "GX shader compilation returned invalid SPIR-V.";
-                    return -2;
-                }
-                spirv = new byte[(int)size];
-                Marshal.Copy(bytes(result), spirv, 0, spirv.Length);
-                return 0;
-            }
-            catch (Exception exception)
-            {
-                ErrorContext = "GX shader compilation: " + exception.Message;
-                return -2;
-            }
-            finally
-            {
-                if (result != 0) releaseResult?.Invoke(result);
-                if (options != 0) releaseOptions?.Invoke(options);
-                if (compiler != 0) releaseCompiler?.Invoke(compiler);
-                NativeLibrary.Free(library);
-            }
+            string source = stage == 0 ? DrawVertexSource : DrawFragmentSource
+                .Replace("//DUAL_SOURCE_OUTPUT", dualSource ? DualSourceOutput : SingleSourceOutput)
+                .Replace("//DUAL_SOURCE_WRITE", dualSource ? DualSourceWrite : "");
+            int result = ShaderCompiler.Compile(source, stage == 0 ? "gc_draw.vert" : dualSource ? "gc_draw_dual.frag" : "gc_draw.frag",
+                (ShaderKind)stage, true, out spirv, out string error);
+            if (result < 0) ErrorContext = "GX shader compilation: " + error;
+            return result;
         }
 
         // Kept in C# so source-only PX86 builds do not need a project-file
@@ -619,6 +533,25 @@ namespace PX86.GCEmulator.GX
             }
         }
         """;
+        // Dual-source blending: the blend factors read output 1's alpha (the
+        // TEV alpha); output 0 holds the EFB value, with any constant alpha.
+        private const string DualSourceOutput = """
+        layout(location=0, index=1) out vec4 outputBlend;
+        bool BlendReadsSourceAlpha(uint mode) { return false; }
+        """;
+        private const string DualSourceWrite = "outputBlend = vec4(result.rgb, blendAlpha)/255.0;";
+        // Single-output variant. Its pipelines weigh with source alpha only when
+        // the adapter has no dual-source blending: one alpha then serves both,
+        // so such a blend keeps the TEV alpha (exact colors; the EFB alpha then
+        // holds the TEV alpha instead of the constant).
+        private const string SingleSourceOutput = """
+        bool BlendReadsSourceAlpha(uint mode)
+        {
+            if ((mode&1u)==0u || (mode&0x800u)!=0u) return false;
+            uint source = (mode>>8)&7u, destination = (mode>>5)&7u;
+            return source==4u || source==5u || destination==4u || destination==5u;
+        }
+        """;
         private const string DrawFragmentSource = """
         #version 450
         layout(set=0,binding=0,std430) readonly buffer Registers { uint regs[]; };
@@ -627,6 +560,7 @@ namespace PX86.GCEmulator.GX
         layout(location=1) in vec4 raster1;
         layout(location=2) in vec3 texCoords[8];
         layout(location=0) out vec4 outputColor;
+        //DUAL_SOURCE_OUTPUT
         layout(location=10) flat in uint stateSlot;
         uint stateBase;
         
@@ -965,7 +899,13 @@ namespace PX86.GCEmulator.GX
                 ivec3 fogColor = ivec3(packed>>16&255u,packed>>8&255u,packed&255u);
                 result.rgb = (result.rgb*(256-weight)+fogColor*weight)>>8;
             }
-            if ((regs[stateBase + (bp+0x42u)]&256u)!=0u) result.a=int(regs[stateBase + (bp+0x42u)]&255u);
+            // PE constant alpha replaces only the alpha written to the EFB; the
+            // blender still weighs with the TEV alpha (dual-source output 1).
+            int blendAlpha = result.a;
+            uint constantAlpha = regs[stateBase + (bp+0x42u)];
+            //DUAL_SOURCE_WRITE
+            if ((constantAlpha&256u)!=0u && !BlendReadsSourceAlpha(regs[stateBase + (bp+0x41u)]))
+                result.a=int(constantAlpha&255u);
             outputColor = vec4(result)/255.0;
         }
         """;

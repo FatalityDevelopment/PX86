@@ -84,7 +84,7 @@ namespace PX86.GBAEmulator.Debugger
             if (length is not (1 or 2 or 4 or 8) || (ulong)address + length > 0x100000000UL)
                 return [];
 
-            byte[]? source;
+            ReadOnlySpan<byte> source;
             uint offset, mask;
             switch (address >> 24)
             {
@@ -94,28 +94,28 @@ namespace PX86.GBAEmulator.Debugger
                     mask = 0x3fff;
                     break;
                 case 0x02:
-                    source = RAM.EWRAM;
+                    source = new(RAM.EWRAM, RAM.SIZE_EWRAM);
                     offset = address & 0x3ffff;
                     mask = 0x3ffff;
                     break;
                 case 0x03:
-                    source = RAM.IWRAM;
+                    source = new(RAM.IWRAM, RAM.SIZE_IWRAM);
                     offset = address & 0x7fff;
                     mask = 0x7fff;
                     break;
                 case 0x05:
-                    source = RAM.Palette;
+                    source = new(RAM.Palette, RAM.SIZE_Palette);
                     offset = address & 0x3ff;
                     mask = 0x3ff;
                     break;
                 case 0x06:
-                    source = RAM.VRAM;
+                    source = new(RAM.VRAM, RAM.SIZE_VRAM);
                     offset = address & 0x1ffff;
                     if (offset >= 0x18000) offset -= 0x8000;
                     mask = offset < 0x10000 ? 0xffffu : 0x7fffu;
                     break;
                 case 0x07:
-                    source = RAM.OAM;
+                    source = new(RAM.OAM, RAM.SIZE_OAM);
                     offset = address & 0x3ff;
                     mask = 0x3ff;
                     break;
@@ -126,7 +126,7 @@ namespace PX86.GBAEmulator.Debugger
             // Reject a request spanning a mirror/region boundary as a whole.
             if ((address & mask) + length > mask + 1 || offset + length > source.Length)
                 return [];
-            return source.AsSpan((int)offset, length).ToArray();
+            return source.Slice((int)offset, length).ToArray();
         }
 
         public static bool Write(uint address, byte[] data, byte length)
@@ -136,16 +136,16 @@ namespace PX86.GBAEmulator.Debugger
 
             // Work RAM is fetched from its backing on every instruction. The
             // interpreter already compares raw bytes before reusing decoded data.
-            byte[] destination;
+            Span<byte> destination;
             uint offset;
             switch (address >> 24)
             {
                 case 0x02:
-                    destination = RAM.EWRAM;
+                    destination = new(RAM.EWRAM, RAM.SIZE_EWRAM);
                     offset = address & 0x3ffff;
                     break;
                 case 0x03:
-                    destination = RAM.IWRAM;
+                    destination = new(RAM.IWRAM, RAM.SIZE_IWRAM);
                     offset = address & 0x7fff;
                     break;
                 default:
@@ -153,7 +153,7 @@ namespace PX86.GBAEmulator.Debugger
             }
             if (offset + length > destination.Length)
                 return false;
-            data.CopyTo(destination, (int)offset);
+            data.CopyTo(destination.Slice((int)offset));
             return true;
         }
 

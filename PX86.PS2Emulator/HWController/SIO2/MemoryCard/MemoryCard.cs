@@ -34,7 +34,9 @@ namespace PX86.PS2Emulator.HWController.SIO2
         private readonly int cardIndex;
         private bool defaultInserted;
         private static readonly byte[] blankFormattedCard = CreateFormattedStorage(42 * 2 * PageSizeWithEcc);
-        private readonly byte[] card;
+        // The raw card, from the first time this slot is given a backing: the ports and multitap
+        // slots without a card hold none.
+        private byte[] card = [];
         private string backingPath = string.Empty;
         private string backingDirectoryPath = string.Empty;
         private bool backingIsDirectory;
@@ -74,8 +76,6 @@ namespace PX86.PS2Emulator.HWController.SIO2
             this.cardIndex = slot;
             defaultInserted = inserted;
             Inserted = inserted;
-            card = new byte[RawCardSize];
-            NativeHelpers.CopyUnmanaged(blankFormattedCard, 0u, card, 0u, (uint)blankFormattedCard.Length);
             Reset();
         }
 

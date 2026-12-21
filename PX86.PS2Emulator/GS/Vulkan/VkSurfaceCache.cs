@@ -79,7 +79,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
     // The writer rectangles a pending alias view has already taken into its dirty list
     // (DeferDrawAliases), valid while nothing else touched that list (DirtyVersion): a
     // draw inside one of them adds blocks already marked, in the same order, so it is
-    // skipped. Area 51's scene pass re-marked four views over its Z buffer per draw.
+    // skipped. A scene pass re-marked four views over its Z buffer per draw.
     internal sealed class AliasSkipState
     {
         public int Version = -1;
@@ -104,7 +104,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // The same writer (base, pitch, PSM, kind, import channels) recorded with every
         // channel the new write would bring, and more: the recorded rectangles import those
         // channels from the same source at the same reconcile, so the narrower write adds
-        // nothing (Area 51 alternates RGBA and RGB-only passes over its views). Key layout:
+        // nothing (RGBA and RGB-only passes alternating over the same views). Key layout:
         // AliasSkipKey.
         private static bool KeyCoveredBy(ulong key, ulong recorded)
         {
@@ -204,6 +204,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // for each 8x8 tile. A rectangular bounding union cannot prove ownership
         // of the holes between draws or of RGB bytes written in separate passes.
         // This is CPU-side metadata, not a copy of GS VRAM or Vulkan image pixels.
+        //
+        // A pixel's channel is current when its mask holds it and no pending Dirty rect
+        // covers it: a write another view made over these pages is recorded once, as the
+        // Dirty rect, not also by clearing the masks -- the import that follows re-marks
+        // what it brings in, so clearing them only for that import to set them again was
+        // pure churn on every draw through overlapping views. Whatever reads pixels
+        // imports the pending rects first (UpdateTargetIfDirty), and a page-copy source
+        // is refused while a pending rect reaches the page (DirtyRectsReach). Dropping
+        // pending rects without importing them must clear their masks first
+        // (InvalidateDirtyRects).
         //
         // Summaries keep the queries off the per-tile masks: validTileFull holds, per
         // tile, the channels set at every in-image pixel of the tile, and
@@ -358,8 +368,29 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     byte add = (byte)(channels & ~validTileFull[tile]);
                     if (add == 0)
                         continue;
-                    ulong bits = ValidBits(x0, y0, x1, y1, tx, ty);
                     int index = tile * 4;
+                    int tileX0 = tx * ValidTileSize, tileY0 = ty * ValidTileSize;
+                    if (x0 <= tileX0 && tileX0 + ValidTileSize <= x1 && y0 <= tileY0 && tileY0 + ValidTileSize <= y1)
+                    {
+                        // The rect covers the whole tile (inside the image): every added
+                        // channel becomes full and the others keep their state -- what
+                        // UpdateTileSummary would recompute from the masks.
+                        for (int channel = 0; channel < 4; channel++)
+                            if ((add & (1 << channel)) != 0)
+                            {
+                                if (validPixelChannels[index + channel] == 0)
+                                {
+                                    rowNonzeroMasks[ty * 4 + channel]++;
+                                    nonzeroMasks[channel]++;
+                                }
+                                validPixelChannels[index + channel] = ulong.MaxValue;
+                                tileChannelBits[channel * tilePlaneWords + ty * tileWordsX + (tx >> 6)] |= 1UL << (tx & 63);
+                                incompleteTiles[channel]--;
+                            }
+                        validTileFull[tile] |= add;
+                        continue;
+                    }
+                    ulong bits = ValidBits(x0, y0, x1, y1, tx, ty);
                     for (int channel = 0; channel < 4; channel++)
                         if ((add & (1 << channel)) != 0)
                         {
@@ -376,8 +407,22 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
         }
 
-        // Out of line: inlined into AddDirtyRect (its only hot caller, a very large method)
-        // the tile walk ran with its state spilled to the stack.
+        // Pending rects about to be dropped without an import: their pixels are not current.
+        public void InvalidateDirtyRects()
+        {
+            for (int i = 0; i < Dirty.Count; i++)
+            {
+                DirtyRect rect = Dirty[i];
+                InvalidateValidRect(rect.X0, rect.Y0, rect.X1, rect.Y1, DirtyChannels(in rect));
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static byte DirtyChannels(in DirtyRect rect) =>
+            rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
+            rect.ImportChannels != 0 ? rect.ImportChannels :
+            (byte)((rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void InvalidateValidRect(int x0, int y0, int x1, int y1, byte channels)
         {
@@ -465,8 +510,25 @@ namespace PX86.PS2Emulator.GS.Vulkan
                                 tileChannelBits[channel * tilePlaneWords + ty * tileWordsX + (tx >> 6)] &= ~(1UL << (tx & 63));
                         }
                     // Clearing can only end "full" for these channels.
-                    if ((validTileFull[tile] & channels) != 0)
-                        UpdateTileSummary(tile, tx, ty);
+                    byte wasFull = validTileFull[tile];
+                    if ((wasFull & channels) != 0)
+                    {
+                        int tileX0 = tx * ValidTileSize, tileY0 = ty * ValidTileSize;
+                        if (ty < validTilesY && tx < validTilesX &&
+                            x0 <= tileX0 && tileX0 + ValidTileSize <= x1 && y0 <= tileY0 && tileY0 + ValidTileSize <= y1)
+                        {
+                            // The whole tile (inside the image) cleared in these channels: each
+                            // that was full no longer is; the rest keep their state -- what
+                            // UpdateTileSummary would recompute from the masks.
+                            byte lost = (byte)(wasFull & channels);
+                            for (int channel = 0; channel < 4; channel++)
+                                if ((lost & (1 << channel)) != 0)
+                                    incompleteTiles[channel]++;
+                            validTileFull[tile] = (byte)(wasFull & ~channels);
+                        }
+                        else
+                            UpdateTileSummary(tile, tx, ty);
+                    }
                 }
         }
 
@@ -599,11 +661,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // coordinate; interpreting it as "not initialized" silently redirects
             // imports to the destination target and changes the source format.
 
-            byte channels = rect.GpuDraw && rect.GpuChannels != 0 ? rect.GpuChannels :
-                rect.ImportChannels != 0 ? rect.ImportChannels :
-                (byte)((rect.Rgb ? 7 : 0) | (rect.Alpha ? 8 : 0));
-            InvalidateValidRect(rect.X0, rect.Y0, rect.X1, rect.Y1, channels);
-
+            // The rect itself marks its pixels stale (see validPixelChannels).
 
             // Inside the newest rectangle of the same producer: the join below would only
             // take that rectangle out and put the same one back (nothing follows it to
@@ -645,7 +703,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int i = Dirty.Count - 1; i >= 0; i--)
             {
                 // By reference: a copy of each 72-byte record per step was most of the cost
-                // with the long lists of Area 51's views (~65 steps per add, 400k adds/s).
+                // with long lists over many views (~65 steps per add, 400k adds/s).
                 Span<DirtyRect> list = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Dirty);
                 ref DirtyRect d = ref list[i];
                 // The geometry first: it rejects nearly every rectangle with four compares.
@@ -661,7 +719,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     continue;
                 // Covered whole, at the same source mapping, in channels this rect is sure to
                 // write: imports run in order, so this one overwrites everything d would write
-                // and d is dead. (Area 51: every draw at the top of one display buffer marks
+                // and d is dead. (With two display buffers 512 rows apart, every draw at the top of one marks
                 // the 513th row of the other; RGB, alpha and full marks of that same row piled
                 // up to ~1000 entries, each add scanning them all.)
                 if (contains && sureChannels != 0 &&
@@ -1069,7 +1127,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
     internal sealed class VkSurfaceCache : IDisposable
     {
         public ulong Generation { get; private set; }
-        public const VkFormat ColorFormat = VkFormat.R16G16B16A16Sfloat;
+        // Every channel stored as GS byte / 255 (alpha too): the attachment clamps each blend
+        // result to the GS byte range (COLCLAMP needs no extra pass) and stores a whole byte
+        // per blend, as the GS does. A format every Vulkan device must render to and blend
+        // (Required Format Support), so it is the default on all hardware.
+        public const VkFormat ColorFormat = VkFormat.R8G8B8A8Unorm;
         public const VkFormat DepthFormat = VkFormat.D32SfloatS8Uint; // stencil reserved for DATE tier C
 
         // Target image usages, one definition for image creation and for the feedback
@@ -1081,6 +1143,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 VkImageUsageFlags.TransferSrc | VkImageUsageFlags.TransferDst;
             if (device.HasAttachmentFeedbackLoopLayout)
                 usage |= (VkImageUsageFlags)0x00080000u; // VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT
+            // Interlocked destination-reading draws read and write the target as a storage image.
+            if (device.HasFragmentShaderInterlock)
+                usage |= VkImageUsageFlags.Storage;
             return usage;
         }
 

@@ -37,6 +37,9 @@ namespace PX86.NDSEmulator.HWController
                 for (int i = 0; i < 8; i++) affineReference[i] = Sign28(r.ReadInt32());
                 for (int i = 0; i < 8; i++) affineMosaicReference[i] = Sign28(r.ReadInt32());
             }
+            // States saved before the render-start texture latch have no bank
+            // assignment in the geometry header; latch the live banks instead.
+            if (BitConverter.ToUInt64(FrameState, TextureBanksOffset) == 0) LatchTextureMemory();
             CaptureRenderer?.InvalidateCapture();
             CaptureError = string.Empty;
         }

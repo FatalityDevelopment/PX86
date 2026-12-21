@@ -9,14 +9,10 @@ namespace PX86.PS1Emulator.Memory
 {
     public partial class TLB
     {
-        unsafe private void MapRegion(uint vStart, uint size, uint[] backing, int ramType, uint pOffset = 0)
+        unsafe private void MapRegion(uint vStart, uint size, uint* backing, int ramType, uint pOffset = 0)
         {
             ulong v = vStart;
             ulong vEnd = (ulong)vStart + (ulong)size;
-
-            GCHandle handle = GCHandle.Alloc(backing, GCHandleType.Pinned);
-            pins.Add(handle);
-            uint* p32 = (uint*)handle.AddrOfPinnedObject();
 
             while (v < vEnd)
             {
@@ -30,15 +26,14 @@ namespace PX86.PS1Emulator.Memory
                 e.size = size + pOffset;
                 e.ramType = ramType;
 
-                e.mem32 = p32;
+                e.mem32 = backing;
 
                 e2.backing32 = backing;
-                e2.handle = handle;
 
                 v += 0x1000UL;              // next 4 KB page
             }
         }
-        private void Initialize_CPU_Table()
+        unsafe private void Initialize_CPU_Table()
         {
             for (uint mirror = 0; mirror < 0x00800000; mirror += RAM.SIZE_RAM)
             {
@@ -49,7 +44,8 @@ namespace PX86.PS1Emulator.Memory
 
             // Expansion Regions 1 and 3: no external ROM/RAM fitted.
             // Use physical addresses for hardware dispatch, without allocating expansion memory.
-            uint[] expansion = Array.Empty<uint>();
+            // The pointer only marks the pages as mapped; hardware dispatch never reads it.
+            uint* expansion = RAM.HW_REGS;
 
             MapRegion(0x1F000000u, 0x00800000u, expansion, RAM_TYPE_HW, 0x1F000000u);
             MapRegion(0x9F000000u, 0x00800000u, expansion, RAM_TYPE_HW, 0x1F000000u);

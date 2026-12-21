@@ -7,15 +7,12 @@ using System.Text;
 
 namespace PX86.PS2Emulator.Memory
 {
-    public partial class TLB
+    public unsafe partial class TLB
     {
-        unsafe private void MapRegion(uint vStart, uint size, uint[] backing, int ramType)
+        unsafe private void MapRegion(uint vStart, uint size, uint* backing, int ramType)
         {
             ulong v = vStart;
             ulong vEnd = (ulong)vStart + (ulong)size;
-
-            GCHandle handle = GCHandle.Alloc(backing, GCHandleType.Pinned);
-            uint* p32 = (uint*)handle.AddrOfPinnedObject();
 
             while (v < vEnd)
             {
@@ -23,33 +20,27 @@ namespace PX86.PS2Emulator.Memory
                 int idx = (int)(va >> 12);  // 4 KB page index
 
                 ref MapEntry e = ref table[idx];
-                ref MapEntry2 e2 = ref tableHandles[idx];
 
                 e.vBase = vStart;
                 e.size = size;
                 e.ramType = ramType;
 
-                e.mem32 = p32;
-
-                e2.backing32 = backing;
-                e2.handle = handle;
+                e.mem32 = backing;
 
                 v += 0x1000UL;              // next 4 KB page
             }
         }
+        // A region that keeps an array of its own.
+        unsafe private void MapRegion(uint vStart, uint size, uint[] backing, int ramType) =>
+            MapRegion(vStart, size, RAM.Pin(backing), ramType);
+
         unsafe private void MapIsolatedCache()
         {
-            GCHandle handle = GCHandle.Alloc(RAM.IOP_ISC, GCHandleType.Pinned);
-            uint* p32 = (uint*)handle.AddrOfPinnedObject();
-
             IsolatedCacheEntry.vBase = 0;
             IsolatedCacheEntry.size = RAM.SIZE_IOP_ISC;
             IsolatedCacheEntry.ramType = RAM_TYPE_ISOLATED_CACHE;
 
-            IsolatedCacheEntry.mem32 = p32;
-
-            IsolatedCacheHandle.backing32 = RAM.IOP_ISC;
-            IsolatedCacheHandle.handle = handle;
+            IsolatedCacheEntry.mem32 = RAM.IOP_ISC;
         }
 
         private void Initialize_EE_Table()

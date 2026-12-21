@@ -102,6 +102,10 @@ namespace PX86.GBAEmulator.CPU
                 // Bind the firmware's public and sound-driver entry points directly.
                 for (int service = 0; service < BiosEntry.Length; service++)
                     directRedirect[(BiosEntry[service] & ~1u) >> 1] = operations[service];
+                // Exception and dispatcher addresses a cartridge can reach by branching.
+                directRedirect[ResetVector >> 1] = HardReset;
+                directRedirect[IRQReturn >> 1] = IRQReturnService;
+                directRedirect[LegacyIRQReturn >> 1] = IRQReturnService;
                 directRedirect[0x1708 >> 1] = SoundDriverDummy;
                 directRedirect[0x170A >> 1] = SoundDriverFrequency;
                 directRedirect[0x23B0 >> 1] = MusicPlayerClear;

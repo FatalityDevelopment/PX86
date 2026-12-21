@@ -1,6 +1,6 @@
 namespace PX86.GCEmulator.Memory
 {
-    public static class RAM
+    public static unsafe class RAM
     {
         //========================================================================================================== Register Memory
         // GEKKO REGISTERS
@@ -48,7 +48,7 @@ namespace PX86.GCEmulator.Memory
         // Common EA: 0xC0000000 - 0xC17FFFFF, uncached SDK BAT mapping.
         // These effective-address mappings depend on guest BAT configuration.
         public const uint SIZE_MAIN_RAM = 0x01800000;
-        public static readonly uint[] MAIN_RAM = new uint[SIZE_MAIN_RAM / 4];
+        public static readonly uint* MAIN_RAM = (uint*)(UnifiedMemory.Base + MemoryLayout.MAIN_RAM);
         // Native Gekko FIFO gather uses the same hardware transport backing as CP.
         // The counter is a pinned single word shared by native x64 and CP.
         public static readonly uint[] GX_FIFO_GATHER_COUNT = new uint[1];
@@ -131,7 +131,7 @@ namespace PX86.GCEmulator.Memory
         // dcbz_l allocates a 32-byte zero line here; DMAU/DMAL transfer
         // data between this bank and external memory.
         public const uint SIZE_LOCKED_CACHE = 0x00004000;
-        public static readonly uint[] LOCKED_CACHE = new uint[SIZE_LOCKED_CACHE / 4];
+        public static readonly uint* LOCKED_CACHE = (uint*)(UnifiedMemory.Base + MemoryLayout.LOCKED_CACHE);
 
         //---------------------------------------------------------------------------------------------------------- AUDIO RAM
         // ARAM bus : 0x00000000 - 0x00FFFFFF (16 MiB).
@@ -140,14 +140,14 @@ namespace PX86.GCEmulator.Memory
         // CPU      : transferred through the DSP interface's ARAM DMA registers.
         // This is a separate bus; ARAM address zero does not alias main RAM zero.
         public const uint SIZE_ARAM = 0x01000000;
-        public static readonly uint[] ARAM = new uint[SIZE_ARAM / 4];
+        public static readonly uint* ARAM = (uint*)(UnifiedMemory.Base + MemoryLayout.ARAM);
 
         //---------------------------------------------------------------------------------------------------------- IPL ROM
         // Physical : 0xFFF00000 - 0xFFFFFFFF (upper 1 MiB CPU boot window).
         // EXI      : complete 2 MiB IPL image, selected through EXI channel 0/device 1.
         // CPU reset: 0xFFF00100. CPU and EXI views use the same ROM backing.
         public const uint SIZE_IPL = 0x00200000;
-        public static readonly uint[] IPL = new uint[SIZE_IPL / 4];
+        public static readonly uint* IPL = (uint*)(UnifiedMemory.Base + MemoryLayout.IPL);
 
         //---------------------------------------------------------------------------------------------------------- DSP INSTRUCTION RAM
         // DSP I bus: 0x0000 - 0x0FFF (4096 words, 8 KiB).
@@ -238,7 +238,7 @@ namespace PX86.GCEmulator.Memory
         // into this same backing, with destination units of 512 bytes.
         // Numeric uint words preserve the big-endian byte lanes used by MAIN_RAM.
         public const uint SIZE_GX_TMEM = 0x00100000;
-        public static readonly uint[] GX_TMEM = new uint[SIZE_GX_TMEM / 4];
+        public static readonly uint* GX_TMEM = (uint*)(UnifiedMemory.Base + MemoryLayout.GX_TMEM);
 
         //---------------------------------------------------------------------------------------------------------- EMBEDDED FRAMEBUFFER
         // Flipper EFB: 640 x 528 pixels, with separate color and depth planes.
@@ -253,8 +253,8 @@ namespace PX86.GCEmulator.Memory
         public const int EFB_WIDTH = 640;
         public const int EFB_HEIGHT = 528;
         public const int SIZE_EFB_PLANE = EFB_WIDTH * EFB_HEIGHT * 4;
-        public static readonly uint[] EFB_COLOR = new uint[EFB_WIDTH * EFB_HEIGHT];
-        public static readonly uint[] EFB_DEPTH = new uint[EFB_WIDTH * EFB_HEIGHT];
+        public static readonly uint* EFB_COLOR = (uint*)(UnifiedMemory.Base + MemoryLayout.EFB_COLOR);
+        public static readonly uint* EFB_DEPTH = (uint*)(UnifiedMemory.Base + MemoryLayout.EFB_DEPTH);
 
         //---------------------------------------------------------------------------------------------------------- CP VERTEX INPUT
         // Host-side CP payload storage; not mapped on the Gekko memory bus.
@@ -269,7 +269,8 @@ namespace PX86.GCEmulator.Memory
         public const int GX_VERTEX_RECORD_BYTES = 144;
         public const int GX_VERTEX_STATE_BYTES = 192;
         public const int GX_MAX_VERTICES = 65535;
-        public static readonly byte[] GX_VERTEX_RECORDS = new byte[GX_MAX_VERTICES * GX_VERTEX_STATE_BYTES];
+        public const int SIZE_GX_VERTEX_RECORDS = GX_MAX_VERTICES * GX_VERTEX_STATE_BYTES;
+        public static readonly byte* GX_VERTEX_RECORDS = UnifiedMemory.Base + MemoryLayout.GX_VERTEX_RECORDS;
 
         //---------------------------------------------------------------------------------------------------------- BATTERY-BACKED SRAM
         // EXI      : channel 0/device 1, SRAM command address 0x20000100.

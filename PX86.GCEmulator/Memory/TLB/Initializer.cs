@@ -38,30 +38,30 @@ namespace PX86.GCEmulator.Memory
         {
             // Register the physical backing views once. The access path selects
             // a map entry by page index rather than testing address ranges.
-            (uint Start, uint Size, uint[] Backing, int Type, uint BusOffset)[] regions =
+            hardwareRegistersPin = GCHandle.Alloc(RAM.HW_REGS, GCHandleType.Pinned);
+            (uint Start, uint Size, nint Backing, uint BackingBytes, int Type, uint BusOffset)[] regions =
             [
-                (0x00000000, RAM.SIZE_MAIN_RAM, RAM.MAIN_RAM, RAM_TYPE_CACHED, 0),
-                (0xFFF00000, 0x00100000, RAM.IPL, RAM_TYPE_CACHED, 0),
-                (0x0C000000, RAM.SIZE_HW_REGS, RAM.HW_REGS, RAM_TYPE_HW, 0),
-                (0x08000000, 0x04000000, RAM.EFB_COLOR, RAM_TYPE_HW, 0x08000000),
-                (0xE0000000, RAM.SIZE_LOCKED_CACHE, RAM.LOCKED_CACHE, RAM_TYPE_CACHED, 0)
+                (0x00000000, RAM.SIZE_MAIN_RAM, (nint)RAM.MAIN_RAM, RAM.SIZE_MAIN_RAM, RAM_TYPE_CACHED, 0),
+                (0xFFF00000, 0x00100000, (nint)RAM.IPL, RAM.SIZE_IPL, RAM_TYPE_CACHED, 0),
+                (0x0C000000, RAM.SIZE_HW_REGS, hardwareRegistersPin.AddrOfPinnedObject(), RAM.SIZE_HW_REGS, RAM_TYPE_HW, 0),
+                (0x08000000, 0x04000000, (nint)RAM.EFB_COLOR, RAM.SIZE_EFB_PLANE, RAM_TYPE_HW, 0x08000000),
+                (0xE0000000, RAM.SIZE_LOCKED_CACHE, (nint)RAM.LOCKED_CACHE, RAM.SIZE_LOCKED_CACHE, RAM_TYPE_CACHED, 0)
             ];
 
             for (int region = 0; region < regions.Length; region++)
             {
                 var mapping = regions[region];
-                GCHandle handle = GCHandle.Alloc(mapping.Backing, GCHandleType.Pinned);
-                tableHandles[region].backing32 = mapping.Backing;
-                tableHandles[region].handle = handle;
+                tableHandles[region].backing32 = (uint*)mapping.Backing;
+                tableHandles[region].words = mapping.BackingBytes / 4;
 
                 MapEntry entry = new MapEntry
                 {
                     vBase = mapping.Start - mapping.BusOffset,
-                    hostBias = (long)handle.AddrOfPinnedObject() - (mapping.Start - mapping.BusOffset),
+                    hostBias = (long)mapping.Backing - (mapping.Start - mapping.BusOffset),
                     pBase = mapping.Start - mapping.BusOffset,
                     ramType = (short)mapping.Type,
-                    mem32 = (uint*)handle.AddrOfPinnedObject(),
-                    flags = mapping.Backing == RAM.IPL ? 5u : 1u,
+                    mem32 = (uint*)mapping.Backing,
+                    flags = mapping.Backing == (nint)RAM.IPL ? 5u : 1u,
                     backingIndex = (short)region
                 };
 

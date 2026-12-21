@@ -47,21 +47,11 @@ namespace PX86.GCEmulator.Gekko
         private sealed class ScannerWorkspace
         {
             internal readonly Dictionary<uint, TLB.MapEntry> Pages = new();
-            internal readonly Dictionary<uint, Instruction> Retained = new();
+            internal readonly List<uint> Retained = new();
             internal readonly HashSet<uint> Queued = new();
             internal readonly Stack<uint> Pending = new();
             internal readonly List<uint> Returns = new();
             internal readonly Block Result = new();
-        }
-
-        private readonly struct Instruction
-        {
-            public readonly Assembly.ICacheEntry Decoded;
-            public readonly uint Word;
-            public readonly int Backing;
-            public readonly uint Index;
-            public Instruction(in Assembly.ICacheEntry decoded, uint word, int backing, uint index)
-            { Decoded = decoded; Word = word; Backing = backing; Index = index; }
         }
 
         // The EE/IOP scan ceiling limits *retained guest instructions*.
@@ -90,7 +80,7 @@ namespace PX86.GCEmulator.Gekko
             // around small bodies. Physical instruction owners still invalidate
             // every compiled head that includes changed source words.
 
-            Dictionary<uint, Instruction> retained = work.Retained;
+            List<uint> retained = work.Retained;
             HashSet<uint> queued = work.Queued;
             Stack<uint> pending = work.Pending;
             List<uint> returns = work.Returns;
@@ -103,9 +93,10 @@ namespace PX86.GCEmulator.Gekko
 
             void Queue(uint target, bool branchTarget = false, bool callTarget = false)
             {
-                if ((target & 3) != 0 || queued.Contains(target)) return;
+                if ((target & 3) != 0) return;
                 if (branchTarget && target != address)
                 {
+                    if (queued.Contains(target)) return;
                     if (!pages.TryGetValue(target >> 12, out TLB.MapEntry mapping))
                     {
                         int translation = cpu.tlb.Translate(target, false, true, out mapping, out _);
@@ -113,11 +104,16 @@ namespace PX86.GCEmulator.Gekko
                         if (translation != 0) return;
                         pages.Add(target >> 12, mapping);
                     }
+                    // A callee in another instruction mapping can be
+                    // replaced independently. Link to its own physical head
+                    // so replacing it only invalidates its own compiled code.
+                    if (callTarget && (mapping.backingIndex != firstMap.backingIndex ||
+                        mapping.vBase != firstMap.vBase)) return;
                     if ((uint)mapping.backingIndex < (uint)cpu.RegionCaches.Length)
                     {
-                        Assembly.ICacheEntry[] cache = cpu.RegionCaches[mapping.backingIndex];
+                        Assembly.ICacheEntry* cache = cpu.RegionCaches[mapping.backingIndex];
                         uint index = unchecked(target - mapping.vBase) >> 2;
-                        if (index < (uint)cache.Length)
+                        if (cache != null && index < cpu.tlb.tableHandles[mapping.backingIndex].words)
                         {
                             ref Assembly.ICacheEntry head = ref cache[index];
                             if (head.cacheValid != 0 && head.isBlockHead != 0 && head.isBlockJit != 0 &&
@@ -126,8 +122,7 @@ namespace PX86.GCEmulator.Gekko
                         }
                     }
                 }
-                queued.Add(target);
-                pending.Push(target);
+                if (queued.Add(target)) pending.Push(target);
             }
 
             while (pending.Count != 0 && retained.Count < maximumInstructions)
@@ -148,15 +143,15 @@ namespace PX86.GCEmulator.Gekko
                 uint offset = unchecked(pc - map.vBase);
                 var table = cpu.tlb.tableHandles[map.backingIndex];
                 uint indexInBacking = offset >> 2;
-                if (indexInBacking >= (uint)table.backing32.Length)
+                if (indexInBacking >= table.words)
                 {
                     if (pc == address) return Gekko.HardwareUnavailable;
                     continue;
                 }
                 uint raw = table.backing32[indexInBacking];
-                Assembly.ICacheEntry[] cache = cpu.RegionCaches[map.backingIndex];
-                if (indexInBacking >= (uint)cache.Length) continue;
-                Assembly.ICacheEntry op = cache[indexInBacking];
+                Assembly.ICacheEntry* cache = cpu.RegionCaches[map.backingIndex];
+                if (cache == null) continue;
+                ref Assembly.ICacheEntry op = ref cache[indexInBacking];
                 int opIndex = op.Index;
                 if (op.Width != 4 || op.Raw32 != raw)
                 {
@@ -170,8 +165,8 @@ namespace PX86.GCEmulator.Gekko
                         }
                         continue;
                     }
-                    op = default;
-                    if (Assembly.FetchRegs(raw, opIndex, &op) != 4)
+                    Assembly.ICacheEntry decodedOp = default;
+                    if (Assembly.FetchRegs(raw, opIndex, &decodedOp) != 4)
                     {
                         if (pc == address)
                         {
@@ -183,14 +178,12 @@ namespace PX86.GCEmulator.Gekko
                     // Share the CPU's decoded physical instruction, as EE does.
                     // FetchRegs clears Reserved0/1, which overlap the native head
                     // pointer; publish only the decoded prefix, preserving owners.
-                    fixed (Assembly.ICacheEntry* entry = &cache[indexInBacking])
-                    {
-                        long decodedBytes = (byte*)&entry->x86DelegatePtr - (byte*)entry;
-                        Buffer.MemoryCopy(&op, entry, decodedBytes, decodedBytes);
-                    }
+                    Assembly.ICacheEntry* entry = cache + indexInBacking;
+                    long decodedBytes = (byte*)&entry->x86DelegatePtr - (byte*)entry;
+                    Buffer.MemoryCopy(&decodedOp, entry, decodedBytes, decodedBytes);
                     cpu.RegionXCaches[map.backingIndex][indexInBacking].Exec = cpu.ExecTable[opIndex];
                 }
-                retained.Add(pc, new Instruction(in op, raw, map.backingIndex, indexInBacking));
+                retained.Add(pc);
                 if (X86ControlFlowRules.IsBranch(opIndex)) hasBranch = true;
 
                 if (opIndex == Assembly.OpIndexes.ASM_B)
@@ -205,7 +198,8 @@ namespace PX86.GCEmulator.Gekko
                     // Calls may retain a callee in either address direction.
                     // A backward non-call edge reuses a retained local target
                     // or chains to its head; it does not grow the CFG backwards.
-                    if (op.LK != 0 || target > pc) Queue(target, true, op.LK != 0);
+                    if (op.LK != 0 || target > pc)
+                        Queue(target, true, op.LK != 0);
                     continue;
                 }
                 if (opIndex == Assembly.OpIndexes.ASM_BC)
@@ -222,7 +216,10 @@ namespace PX86.GCEmulator.Gekko
                     if ((op.BO & 20) != 20) Queue(unchecked(pc + 4));
                     continue;
                 }
-                if (!X86ControlFlowRules.IsTerminalForCFG(in op, pc))
+                // DCBI and TLBSYNC retain a retirement boundary but cannot
+                // change the mapping of the following instruction.
+                if (opIndex is Assembly.OpIndexes.ASM_DCBI or Assembly.OpIndexes.ASM_TLBSYNC ||
+                    !X86ControlFlowRules.IsTerminalForCFG(in op, pc))
                     Queue(unchecked(pc + 4));
             }
             if (retained.Count == 0) return Gekko.HardwareUnavailable;
@@ -244,19 +241,28 @@ namespace PX86.GCEmulator.Gekko
                 result.PollingInstructions = new bool[capacity];
             }
             uint[] addresses = result.Addresses;
-            retained.Keys.CopyTo(addresses, 0);
+            retained.CopyTo(addresses, 0);
             Array.Sort(addresses, 0, count);
             var decoded = result.Instructions;
             uint[] words = result.SourceWords;
             int[] sourceBackings = result.SourceBackings;
             uint[] sourceIndices = result.SourceIndices;
-            for (int i = 0; i < count; i++)
+            // Discovery already filled the physical decode cache. Copy each
+            // entry directly to its sorted CFG slot, using one map per page.
+            for (int i = 0; i < count;)
             {
-                Instruction node = retained[addresses[i]];
-                decoded[i] = node.Decoded;
-                words[i] = node.Word;
-                sourceBackings[i] = node.Backing;
-                sourceIndices[i] = node.Index;
+                uint page = addresses[i] >> 12;
+                TLB.MapEntry map = pages[page];
+                var cache = cpu.RegionCaches[map.backingIndex];
+                do
+                {
+                    uint index = unchecked(addresses[i] - map.vBase) >> 2;
+                    decoded[i] = cache[index];
+                    words[i] = decoded[i].Raw32;
+                    sourceBackings[i] = map.backingIndex;
+                    sourceIndices[i] = index;
+                    i++;
+                } while (i < count && addresses[i] >> 12 == page);
             }
             // The EE/IOP wait-watcher allows a short backward loop of reads,
             // comparisons and logical instructions. Gekko also requires a
@@ -276,6 +282,7 @@ namespace PX86.GCEmulator.Gekko
                     branch.LK != 0 || (branch.Index == Assembly.OpIndexes.ASM_BC && (branch.BO & 4) == 0))
                     continue;
                 uint target = X86ControlFlowRules.DirectTarget(addresses[i], in branch);
+                if (target >= addresses[i]) continue;
                 int firstIndex = Array.BinarySearch(addresses, 0, count, target);
                 if (firstIndex < 0 || firstIndex >= i) continue;
                 bool valid = true;

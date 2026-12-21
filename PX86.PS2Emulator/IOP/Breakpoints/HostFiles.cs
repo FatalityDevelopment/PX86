@@ -9,7 +9,7 @@ namespace PX86.PS2Emulator.IOP
     {
         private void WriteIopFileBytes(uint address, ReadOnlySpan<byte> source)
         {
-            Span<byte> ram = MemoryMarshal.AsBytes(RAM.IOP.AsSpan());
+            Span<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
             while (!source.IsEmpty)
             {
                 int physical = (int)(address & 0x1FFFFF);

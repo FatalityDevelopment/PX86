@@ -31,6 +31,19 @@ namespace PX86.NDSEmulator.HWController
             y = (height - combinedHeight) / 2 + (horizontal ? 0 : position * (screenHeight + 1));
         }
 
+        // True over either rendered screen (the side panel opens from the margins around them).
+        public bool IsOverScreens(int clientX, int clientY)
+        {
+            if (stopped || dirty || width <= 0 || height <= 0) return false;
+            int orientation = Volatile.Read(ref screenOrientation), halfScale = Volatile.Read(ref outputHalfScale);
+            for (int screen = 0; screen < 2; screen++)
+            {
+                GetScreenBounds(width, height, orientation, halfScale, screen, out int left, out int top, out int destW, out int destH);
+                if (clientX >= left && clientY >= top && clientX < left + destW && clientY < top + destH) return true;
+            }
+            return false;
+        }
+
         public bool MapPointer(int clientX, int clientY, out int x, out int y)
         {
             x = y = -1;

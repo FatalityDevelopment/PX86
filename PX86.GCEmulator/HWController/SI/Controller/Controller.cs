@@ -21,6 +21,43 @@ namespace PX86.GCEmulator.HWController
             keyboard = new Keyboard(this);
         }
 
+        // Host pads in the four controller ports (Controllers input mode); the keyboard drives port 1 otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.GameCube.Console, PX86.Menus.ConsoleSettings.GameCube.Pad);
+        // Button bits for each layout control, in GameCube.Pad order; the sticks and triggers are analog.
+        private static readonly uint[] PadBits = [0x0100, 0x0200, 0x0400, 0x0800, 0x0010, 0x1000, 0x0008, 0x0004, 0x0001, 0x0002];
+        private const int StickUp = 10, StickDown = 11, StickLeft = 12, StickRight = 13;
+        private const int CUp = 14, CDown = 15, CLeft = 16, CRight = 17, TriggerL = 18, TriggerR = 19;
+
+        // Plugs each port as the input mode says and publishes the polled pads, in the
+        // same snapshot form the keyboard writes. Called where SI samples its ports.
+        internal static void SyncPads(Controller[] controllers)
+        {
+            bool active = Pads.Active;
+            for (int port = 0; port < controllers.Length; port++)
+                controllers[port].Connected = active ? Pads.Connected(port) : port == 0;
+            if (!active) return;
+            Pads.Poll();
+            for (int port = 0; port < controllers.Length; port++)
+                if (controllers[port].Connected) controllers[port].PublishPad(port);
+        }
+
+        private void PublishPad(int port)
+        {
+            ushort buttons = (ushort)Pads.Buttons(port, PadBits);
+            // The digital L/R switches close at the end of the analog travel.
+            if (Pads.Value(port, TriggerL) >= 0.95f) buttons |= 0x40;
+            if (Pads.Value(port, TriggerR) >= 0.95f) buttons |= 0x20;
+            ulong snapshot = ((ulong)buttons << 48) |
+                ((ulong)Pads.AxisByte(port, StickLeft, StickRight) << 40) | ((ulong)Pads.AxisByte(port, StickDown, StickUp) << 32) |
+                ((ulong)Pads.AxisByte(port, CLeft, CRight) << 24) | ((ulong)Pads.AxisByte(port, CDown, CUp) << 16) |
+                ((ulong)Pads.LevelByte(port, TriggerL) << 8) | Pads.LevelByte(port, TriggerR);
+            ulong previous = unchecked((ulong)Volatile.Read(ref State));
+            ulong newlyPressed = (snapshot & ~previous) & 0xFFFF000000000000UL;
+            if (newlyPressed != 0)
+                Interlocked.Or(ref PendingButtons, unchecked((long)newlyPressed));
+            Volatile.Write(ref State, unchecked((long)snapshot));
+        }
+
         public void Read(out uint high, out uint low)
         {
             // SI hardware polling is not the guest consuming a report. Keep

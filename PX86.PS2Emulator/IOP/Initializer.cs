@@ -50,7 +50,7 @@ namespace PX86.PS2Emulator.IOP
             runState->GlobalAddress = unchecked((int)0xBFC00000);
             runState->GlobalIndex = 0;
             runState->isBranching = 0;
-            runState->GlobalMaxIndex = RAM.IOP.Length - 1;
+            runState->GlobalMaxIndex = (int)(RAM.SIZE_IOP / 4) - 1;
             runState->PollingMode = false;
             runState->isInterrupted = false;
             runState->wasPolling = false;
@@ -62,7 +62,8 @@ namespace PX86.PS2Emulator.IOP
             execRAM = RAM.IOP;
             newRAM = RAM.IOP;
 
-            InitICache();
+            // The launch clears the caches; until then they are not this CPU's.
+            SelectCaches(RAM.ROM0);
             InitJITx86Pointers();
 
             JITx86_R3000A.InitializeIOP(this);
@@ -74,19 +75,17 @@ namespace PX86.PS2Emulator.IOP
             CloseIomanFiles();
             Position = unchecked((int)0xBFC00000);
 
-            // Reset runs with the CPU stopped. Retain the cache storage and its pins.
-            Array.Clear(IOP_ROM0_Cache);
-            Array.Clear(IOP_ROM0_XCache);
-            Array.Clear(IOP_RAM_Cache);
-            Array.Clear(IOP_RAM_XCache);
-            InitICache();
+            // Reset runs with the CPU stopped, after the launch cleared the caches.
+            // A cleared entry is an undecoded one the recompiler may compile.
+            JITx86_R3000A.ResetJitMetadata();
+            SelectCaches(RAM.ROM0);
 
             FlushRegisters();
 
             runState->GlobalAddress = unchecked((int)0xBFC00000);
             runState->GlobalIndex = 0;
             runState->isBranching = 0;
-            runState->GlobalMaxIndex = RAM.IOP.Length - 1;
+            runState->GlobalMaxIndex = (int)(RAM.SIZE_IOP / 4) - 1;
             runState->PollingMode = false;
             runState->isInterrupted = false;
             runState->wasPolling = false;
@@ -109,10 +108,6 @@ namespace PX86.PS2Emulator.IOP
                 _systemHaultPin = GCHandle.Alloc(_jitSystemHault, GCHandleType.Pinned);
             if (!_memMapTablePin.IsAllocated)
                 _memMapTablePin = GCHandle.Alloc(tlb.table, GCHandleType.Pinned);
-            if (!_iCacheRamPtr.IsAllocated)
-                _iCacheRamPtr = GCHandle.Alloc(IOP_RAM_Cache, GCHandleType.Pinned);
-            if (!_iCacheRomPtr.IsAllocated)
-                _iCacheRomPtr = GCHandle.Alloc(IOP_ROM0_Cache, GCHandleType.Pinned);
 
             uint* basePtr = (uint*)__iopHandle.AddrOfPinnedObject();
             uint* p = basePtr;
@@ -123,10 +118,6 @@ namespace PX86.PS2Emulator.IOP
 
 
             tlbMapTablePtr = (TLB.MapEntry*)_memMapTablePin.AddrOfPinnedObject();
-            ICacheRAMPtr = (ICacheEntry*)_iCacheRamPtr.AddrOfPinnedObject();
-            ICacheROM0Ptr = (ICacheEntry*)_iCacheRomPtr.AddrOfPinnedObject();
-
-            ICachePtr = ICacheROM0Ptr;
         }
 
         public void LinkHWController(HWController.HWController HW)

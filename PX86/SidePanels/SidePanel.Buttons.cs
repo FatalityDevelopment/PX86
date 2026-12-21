@@ -250,10 +250,14 @@ namespace PX86
             int centerCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Center).Count;
             int bottomCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Bottom).Count;
             int topStart = FullCaption ? CaptionIconTop : IconOnlyTop;
-            int topEnd = topStart + topCount * IconPitch;
-            int bottomStart = Math.Max(topEnd, panelHeight - FooterInset - bottomCount * IconPitch);
+            int available = panelHeight - FooterInset - topStart;
+            // Keep the capture controls accessible in a 480-line window too.
+            int pitch = Math.Clamp(available / Math.Max(1, displayedButtons.Count), 28, IconPitch);
+            int rowHeight = Math.Min(IconSize, pitch);
+            int topEnd = topStart + topCount * pitch;
+            int bottomStart = Math.Max(topEnd, panelHeight - FooterInset - bottomCount * pitch);
             int centerSpace = Math.Max(0, bottomStart - topEnd);
-            int centerStart = topEnd + Math.Max(0, (centerSpace - centerCount * IconPitch) / 2);
+            int centerStart = topEnd + Math.Max(0, (centerSpace - centerCount * pitch) / 2);
             int topIndex = 0;
             int centerIndex = 0;
             int bottomIndex = 0;
@@ -262,12 +266,12 @@ namespace PX86
             {
                 int y = button.Alignment switch
                 {
-                    Alignment.Top => topStart + topIndex++ * IconPitch,
-                    Alignment.Center => centerStart + centerIndex++ * IconPitch,
-                    _ => bottomStart + bottomIndex++ * IconPitch
+                    Alignment.Top => topStart + topIndex++ * pitch,
+                    Alignment.Center => centerStart + centerIndex++ * pitch,
+                    _ => bottomStart + bottomIndex++ * pitch
                 };
 
-                if (button.Alignment == Alignment.Center && y + IconSize > bottomStart)
+                if (button.Alignment == Alignment.Center && y + rowHeight > bottomStart)
                 {
                     y = panelHeight;
                 }
@@ -276,12 +280,12 @@ namespace PX86
                 // remain 32px and are centered beneath the short title.
                 if (FullCaption)
                 {
-                    button.Bounds = new RECT { left = ButtonHorizontalPadding, top = y, right = expandedWidth - ButtonHorizontalPadding, bottom = y + IconSize };
+                    button.Bounds = new RECT { left = ButtonHorizontalPadding, top = y, right = expandedWidth - ButtonHorizontalPadding, bottom = y + rowHeight };
                 }
                 else
                 {
                     int left = (expandedWidth - IconSize) / 2;
-                    button.Bounds = new RECT { left = left, top = y, right = left + IconSize, bottom = y + IconSize };
+                    button.Bounds = new RECT { left = left, top = y, right = left + IconSize, bottom = y + rowHeight };
                 }
             }
         }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Runtime.InteropServices;
 
 namespace PX86
@@ -63,20 +63,13 @@ namespace PX86
 
             UIVulkanCanvas commands = persistentCanvas;
             commands.Reset(surfaceWidth, surfaceHeight);
-            UIRasterCache.BeginArtworkFrame();
-            try
-            {
-                PaintPage(new UIRenderContext(commands, surfaceWidth, surfaceHeight));
-                renderer.Present(commands);
-            }
-            finally
-            {
-                UIRasterCache.EndArtworkFrame();
-            }
+            PaintPage(new UIRenderContext(commands, surfaceWidth, surfaceHeight));
+            renderer.Present(commands);
         }
 
         private void PaintPage(UIRenderContext canvas)
         {
+            navigator.Prepare(activePage, canvas);
             if (activePage.DrawFrame)
             {
                 canvas.Fill(new UIRect(92, 64, 456, 320), 0x00231B14u, 20);
@@ -88,10 +81,11 @@ namespace PX86
 
             for (int i = 0; i < controls.Count; i++)
             {
-                if (controls[i].Visible) controls[i].Draw(canvas, i == hoveredControl);
+                if (controls[i].Visible) controls[i].Draw(canvas, i == hoveredControl || navigator.IsFocused(controls[i]));
             }
 
             activePage.DrawOverlay(canvas);
+            navigator.Draw(canvas);
         }
 
         internal static void DrawHostText(IntPtr hdc, string text, int left, int top, int right, int bottom, int fontHeight, bool bold, uint color = 0x00F5F5F5, bool alignLeft = false, bool multiline = false, bool alignRight = false)

@@ -5,7 +5,9 @@ namespace PX86
 {
     public partial class SidePanel
     {
-        private bool shapedDockRight;
+        private bool shapedSquareLeft;
+        private bool borderless;
+        private bool Pinned => !borderless && Locked;
         private const int CollapsedWidth = 8;
         private const int IconOnlyExpandedWidth = 48;
         private const int MinimumCaptionWidth = 112;
@@ -35,7 +37,7 @@ namespace PX86
         private static int windowClassSerial;
 
         // Called by the GS host exclusively on its existing Win32 UI thread.
-        internal void Attach(IntPtr parentWindow, Action hostNotifier)
+        internal void Attach(IntPtr parentWindow, Action hostNotifier, bool borderless)
         {
             if (hwnd != IntPtr.Zero)
             {
@@ -47,6 +49,7 @@ namespace PX86
                 return;
             }
 
+            this.borderless = borderless;
             lock (stateLock)
             {
                 ThrowIfDisposed();
@@ -96,6 +99,15 @@ namespace PX86
             Sync();
         }
 
+        internal void SetBorderless(bool enabled)
+        {
+            if (borderless == enabled) return;
+            borderless = enabled;
+            GetCursorPos(out lastPointer);
+            SetExpanded(false);
+            Sync();
+        }
+
         // Snapshot model changes only on the UI thread. Do not do this from a draw or EE thread.
         internal void Sync()
         {
@@ -122,6 +134,11 @@ namespace PX86
             }
 
             bool wasPopupOpen = keepExpanded;
+            if (borderless && visible != nextVisible)
+            {
+                GetCursorPos(out lastPointer);
+                SetExpanded(false);
+            }
             visible = nextVisible;
             autoHide = nextAutoHide;
             keepExpanded = nextPopupOpen;
@@ -129,7 +146,7 @@ namespace PX86
 
             // Locking the panel keeps it expanded even when auto-hide is enabled.
             // Visibility is independent: Hide() still removes the entire panel.
-            if (Locked || !autoHide)
+            if (Pinned || (!borderless && !autoHide))
             {
                 SetExpanded(true);
             }
@@ -161,26 +178,20 @@ namespace PX86
                 return;
             }
 
-            if (!visible || owner == IntPtr.Zero || IsIconic(owner) || !GetClientRect(owner, out RECT client))
+            // In full screen the idle toolbar has no strip or hit target.
+            // The independent settings dialog must survive its timeout.
+            bool idle = borderless && !expanded;
+            POINT origin = default;
+            if (!visible || idle || owner == IntPtr.Zero || IsIconic(owner) ||
+                !GetClientRect(owner, out RECT client) || !ClientToScreen(owner, ref origin))
             {
-                ShowWindow(hwnd, SW_HIDE);
+                if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
                 HideVolumePopup();
-                if (linkPopup != IntPtr.Zero) ShowWindow(linkPopup, SW_HIDE);
+                if (idle && linkVisible) HideLinkPopup();
+                else if (linkPopup != IntPtr.Zero) ShowWindow(linkPopup, SW_HIDE);
                 HideStatePopupWindow();
-                HideSettingsOverlay();
-                ClearNativeTooltips();
-                return;
-            }
-
-            POINT origin = new POINT { x = client.left, y = client.top };
-
-            if (!ClientToScreen(owner, ref origin))
-            {
-                ShowWindow(hwnd, SW_HIDE);
-                HideVolumePopup();
-                if (linkPopup != IntPtr.Zero) ShowWindow(linkPopup, SW_HIDE);
-                HideStatePopupWindow();
-                HideSettingsOverlay();
+                if (idle && visible) DockSettingsOverlay();
+                else HideSettingsOverlay();
                 ClearNativeTooltips();
                 return;
             }
@@ -195,11 +206,11 @@ namespace PX86
             int width = expanded ? expandedWidth : CollapsedWidth;
             int height = Math.Max(1, client.bottom - client.top - BottomCornerClearance);
             int x = dockRight ? origin.x + client.right - client.left : origin.x - width;
+            if (borderless) x += dockRight ? -width : width;
             int y = origin.y;
             bool resized = width != dockedWidth || height != dockedHeight;
             bool moved = x != dockedX || y != dockedY;
 
-            // Its right edge is exactly the GS client-area left edge. No gap.
             if (moved || resized)
             {
                 SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -286,6 +297,12 @@ namespace PX86
             }
 
             expanded = value;
+            if (!value) shortcutOpen = false;
+            if (borderless)
+            {
+                if (value) lastInputTime = Environment.TickCount64;
+                else GetCursorPos(out lastPointer);
+            }
             outsideTicks = 0;
             hovered = -1;
             HideTooltip();
@@ -296,7 +313,8 @@ namespace PX86
         // Round the outer corners, and keep the edge against the host square.
         private void UpdateRoundedCorners(int width, int height)
         {
-            if (width == shapedWidth && height == shapedHeight && dockRight == shapedDockRight)
+            bool squareLeft = dockRight != borderless;
+            if (width == shapedWidth && height == shapedHeight && squareLeft == shapedSquareLeft)
             {
                 return;
             }
@@ -308,7 +326,7 @@ namespace PX86
                 return;
             }
 
-            IntPtr squareEdge = dockRight ? CreateRectRgn(0, 0, CornerRadius, height) : CreateRectRgn(width - CornerRadius, 0, width, height);
+            IntPtr squareEdge = squareLeft ? CreateRectRgn(0, 0, CornerRadius, height) : CreateRectRgn(width - CornerRadius, 0, width, height);
 
             if (squareEdge == IntPtr.Zero)
             {
@@ -328,7 +346,7 @@ namespace PX86
             // Windows owns the region after SetWindowRgn succeeds.
             shapedWidth = width;
             shapedHeight = height;
-            shapedDockRight = dockRight;
+            shapedSquareLeft = squareLeft;
         }
 
         // Called on the GS UI thread when the host is closing or replaces the panel.

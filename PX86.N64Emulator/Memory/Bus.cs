@@ -51,8 +51,8 @@ namespace PX86.N64Emulator.Memory
         {
             dpc.Reset();
             RAM.RDRAM.Clear();
-            Array.Clear(RAM.SP_DMEM);
-            Array.Clear(RAM.SP_IMEM);
+            new Span<byte>(RAM.SPDMEMPtr, (int)RAM.SPMemorySize).Clear();
+            new Span<byte>(RAM.SPIMEMPtr, (int)RAM.SPMemorySize).Clear();
             mi.Reset();
             pi.Reset();
             sp.Reset();

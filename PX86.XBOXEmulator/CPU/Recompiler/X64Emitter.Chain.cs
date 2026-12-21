@@ -86,7 +86,7 @@ namespace PX86.XBOXEmulator.CPU
 
         // Only the chain owns the host frame. Compiled instruction blocks are
         // direct JMP targets, and every cold handler resumes this same frame.
-        internal int EmitRunX86Chain(CPU.RuntimeState* state, int[] labels, nint recompile)
+        internal int EmitRunX86Chain(CPU.RuntimeState* state, int[] labels, nint recompile, nint emitSlow)
         {
             Emit(0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
                 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28);
@@ -100,6 +100,7 @@ namespace PX86.XBOXEmulator.CPU
             RR(0x01, 9, 10, 64);
             StateMem(0x89, 10, 160, true);
             StateI(14792, 0);
+            StateI(CPU.CallIdleOffset, 0); // a call-poll iteration never spans chain runs
             LoadRegisters();
             // Only a completed hardware read may resume an interior native
             // instruction. No guest lookup, decode or recompile on this edge.
@@ -162,14 +163,15 @@ namespace PX86.XBOXEmulator.CPU
             StateMem(0x8B, 10, 56, true);
             StateMem(0x8B, 13, 48, true);
             Patch(selected, Position);
-            Emit(0x4F, 0x8B, 0x14, 0xCA); // MOV R10,[R10+R9*8]
-            RR(0x85, 10, 10, 64);
+            Emit(0x47, 0x8B, 0x0C, 0xCA); // MOV R9D,[R10+R9*8] (JitCacheEntry.Head)
+            RR(0x85, 9, 9);
             int emptySlot = Jcc(4);
-            Emit(0x45, 0x39, 0x7A, 60); // CMP [head.virtualPC],R15D
+            Emit(0x4D, 0x01, 0xCA); // ADD R10,R9: the head, relative to its cache
+            Emit(0x45, 0x39, 0x7A, JitHead.VirtualPCOffset); // CMP [head.virtualPC],R15D
             int aliasMiss = Jcc(5);
-            Emit(0x45, 0x8B, 0x4A, 80); // head.EntryPrefix
+            Emit(0x45, 0x8B, 0x4A, JitHead.EntryPrefixOffset); // head.EntryPrefix
             Mov(13, 10, 64); // head
-            Emit(0x4D, 0x8B, 0x52, 40); // head.x86DelegatePtr
+            Emit(0x4D, 0x8B, 0x52, JitHead.DelegateOffset); // head.x86DelegatePtr
             RR(0x85, 10, 10, 64);
             int compileMiss = Jcc(4);
             RR(0x85, 9, 9); int prefixEntry = Jcc(5);
@@ -181,6 +183,7 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4D, 0x89, 0x51, 0x08); // MOV [R9+8],R10
             Emit(0x4D, 0x89, 0x69, 0x10); // MOV [R9+16],R13
             Emit(0x44, 0x8B, 0x6C, 0x24, 0x10); Emit(0x45, 0x89, 0x69, 0x04); // TLB entry -> [R9+4]
+            Emit(0x45, 0x8B, 0xAC, 0x24); U32((uint)CPU.LinkGenerationOffset); Emit(0x45, 0x89, 0x69, 0x18); // generation -> [R9+24]
             StateMem(0x8B, 13, 48, true);
             Emit(0x41, 0xFF, 0xE2); // JMP compiled head
             // The shared section exit charges its original static prefix.
@@ -287,8 +290,12 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4D, 0x01, 0x4C, 0x24, 0x60); // ADD QWORD PTR [R12+96],R9
             int refillFault = Jump();
 
-            EmitFastFill(labels, false);
-            EmitFastFill(labels, true);
+            EmitFastFill(labels, CPU.FastFillRead);
+            EmitFastFill(labels, CPU.FastFillWrite);
+            EmitFastFill(labels, CPU.FastMissRead);
+            EmitFastFill(labels, CPU.FastMissWrite);
+            EmitFastFill(labels, CPU.FastMissGroup);
+            EmitSlowEntry(labels, emitSlow, link, exits);
 
             // Probe the actual byte slots, only on writes to marked pages.
             // An allocated but invalidated slot is not published code.
@@ -337,13 +344,23 @@ namespace PX86.XBOXEmulator.CPU
             Mov(15, 9);
             int probe = Position;
             StateMem(0x8B, 10, 56, true);
-            Emit(0x4F, 0x8B, 0x14, 0xFA); // MOV R10,[R10+R15*8]
-            RR(0x85, 10, 10, 64);
+            Emit(0x4B, 0x83, 0x3C, 0xFA, 0x00); // CMP QWORD [R10+R15*8],0: no JIT cache entry
             int empty = Jcc(4);
-            Emit(0x49, 0x83, 0x7A, 0x28, 0x00); // x86DelegatePtr
-            int published = Jcc(5);
-            Emit(0x41, 0x83, 0x7A, 0x38, 0x00); // ownerCount
+            Emit(0x47, 0x8B, 0x54, 0xFA, JitCacheEntry.OwnersOffset); // MOV R10D,[R10+R15*8+Owners]
+            RR(0x85, 10, 10);
+            int noOwners = Jcc(4);
+            Emit(0x4D, 0x03, 0x94, 0x24); U32((uint)CPU.JitOwnersOffset); // ADD R10,[R12+JitOwners]
+            Emit(0x41, 0x83, 0x7A, OwnerList.CountOffset, 0x00); // CMP DWORD [list.Count],0
             int owned = Jcc(5);
+            Patch(noOwners, Position);
+            StateMem(0x8B, 10, 56, true);
+            Emit(0x47, 0x8B, 0x14, 0xFA); // MOV R10D,[R10+R15*8] (JitCacheEntry.Head)
+            RR(0x85, 10, 10);
+            int noHead = Jcc(4);
+            Emit(0x4D, 0x03, 0x54, 0x24, 56); // ADD R10,[R12+RAMCache]: the head
+            Emit(0x49, 0x83, 0x3A, 0x00); // CMP QWORD [head.x86DelegatePtr],0
+            int published = Jcc(5);
+            Patch(noHead, Position);
             Patch(empty, Position);
             Emit(0x41, 0xFF, 0xC7);
             Emit(0x44, 0x3B, 0x3C, 0x24);
@@ -461,6 +478,14 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             StateI(12816, (uint)CPU.GpuResultSync);
             exits.Add(Jump());
+            // An armed execution hook: the instruction at R15 has not run.
+            // Publish the retired prefix; the console services the hook and
+            // the chain resumes at whatever PC the service leaves.
+            labels[CPU.PCHook] = Position;
+            RR(0x29, 10, 14);
+            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
+            StateI(12816, (uint)CPU.PCHook);
+            exits.Add(Jump());
             labels[CPU.NativeMemoryUnavailable] = Position;
             StateMem(0x89, 9, 72);
             StateI(12820, CPU.NativeMemoryUnavailable);
@@ -523,18 +548,21 @@ namespace PX86.XBOXEmulator.CPU
             GroupI(4, 9, RAM.RAM_MASK);
             StateMem(0x8B, 10, 56, true);
             Patch(selected, Position);
-            Emit(0x4F, 0x8B, 0x14, 0xCA); // MOV R10,[R10+R9*8]
-            RR(0x85, 10, 10, 64); Patch(Jcc(4), link);
-            Emit(0x45, 0x39, 0x7A, 60); Patch(Jcc(5), link); // head.virtualPC
-            Emit(0x41, 0x83, 0x7A, 80, 0); Patch(Jcc(5), link); // head.EntryPrefix
+            Emit(0x47, 0x8B, 0x0C, 0xCA); // MOV R9D,[R10+R9*8] (JitCacheEntry.Head)
+            RR(0x85, 9, 9); Patch(Jcc(4), link);
+            Emit(0x4D, 0x01, 0xCA); // ADD R10,R9: the head, relative to its cache
+            Emit(0x45, 0x39, 0x7A, JitHead.VirtualPCOffset); Patch(Jcc(5), link); // head.virtualPC
+            Emit(0x41, 0x83, 0x7A, JitHead.EntryPrefixOffset, 0); Patch(Jcc(5), link); // head.EntryPrefix
             Mov(13, 10, 64);
-            Emit(0x4D, 0x8B, 0x52, 40); // head.x86DelegatePtr
+            Emit(0x4D, 0x8B, 0x52, JitHead.DelegateOffset); // head.x86DelegatePtr
             RR(0x85, 10, 10, 64); Patch(Jcc(4), link);
             Emit(0x4C, 0x8B, 0x4C, 0x24, 0x18); // MOV R9,[RSP+18h]
             Emit(0x4D, 0x89, 0x11); // MOV [R9],R10
             Emit(0x4D, 0x89, 0x69, 0x08); // MOV [R9+8],R13
             Emit(0x44, 0x8B, 0x6C, 0x24, 0x10); // MOV R13D,[RSP+10h]
             Emit(0x45, 0x89, 0x69, 0x10); // MOV [R9+16],R13D
+            Emit(0x45, 0x8B, 0xAC, 0x24); U32((uint)CPU.LinkGenerationOffset); // MOV R13D,[R12+linkGeneration]
+            Emit(0x45, 0x89, 0x69, 0x14); // MOV [R9+20],R13D: valid until an entry is withdrawn
             StateMem(0x8B, 13, 48, true);
             Emit(0x41, 0xFF, 0xE2); // JMP R10
         }
@@ -545,10 +573,17 @@ namespace PX86.XBOXEmulator.CPU
         // required permission, for plain RAM (writes: no compiled code and no
         // watched surface on the page) or, for reads, the flash window. Each
         // fill is logged; a full log fills nothing until it is compacted.
-        private void EmitFastFill(int[] labels, bool write)
+        // FastMiss variants: R10 = the instruction's SlowDescriptor. A missing
+        // translation is walked first (as this access, read or write), a filled
+        // entry restarts the instruction with its flags restored, and anything
+        // else enters the checked copy.
+        private void EmitFastFill(int[] labels, int service)
         {
-            labels[write ? CPU.FastFillWrite : CPU.FastFillRead] = Position;
+            bool write = service is not (CPU.FastFillRead or CPU.FastMissRead);
+            bool miss = service is CPU.FastMissRead or CPU.FastMissWrite or CPU.FastMissGroup;
+            labels[service] = Position;
             Emit(0x4C, 0x89, 0x54, 0x24, 0x20); // MOV [RSP+20h],R10
+            int lookup = Position;
             TestState(412, 0x80000000); int done0 = Jcc(4); // paging only
             Mov(15, 9); ShiftI(15, 5, 12); // R15D = linear page
             StateMem(0x8B, 10, 104, true);
@@ -558,7 +593,9 @@ namespace PX86.XBOXEmulator.CPU
             GroupI(7, 10, RAM.RAM_APERTURE); int ram = Jcc(2);
             Emit(0x45, 0x8D, 0xAA); U32(0x10000000); // LEA R13D,[R10+10000000h]
             GroupI(7, 13, RAM.RAM_APERTURE); int mirror = Jcc(2);
-            List<int> done = [done0, done1];
+            List<int> done = [done0];
+            int walk = -1;
+            if (miss && service != CPU.FastMissGroup) walk = done1; else done.Add(done1);
             int rom = -1;
             if (!write)
             {
@@ -593,6 +630,7 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x41, 0xFF, 0xC2); // INC R10D
             StateMem(0x89, 10, 14800);
             Emit(0x4F, 0x89, 0xAC, 0xFC); U32((uint)(write ? CPU.FastWriteOffset : CPU.FastReadOffset)); // MOV [R12+R15*8+table],R13
+            int filled = -1;
             if (write)
             {
                 // A surface watch may be armed concurrently: fence, then
@@ -601,13 +639,74 @@ namespace PX86.XBOXEmulator.CPU
                 Emit(0x4C, 0x8B, 0x7C, 0x24, 0x10);
                 StateMem(0x8B, 13, 112, true);
                 Emit(0x43, 0xF6, 0x44, 0x3D, 0x00, 0x1B);
-                done.Add(Jcc(4));
+                filled = Jcc(4);
                 Emit(0x4C, 0x8B, 0x7C, 0x24, 0x18);
                 Emit(0x4B, 0xC7, 0x84, 0xFC); U32(CPU.FastWriteOffset); U32(0); // MOV QWORD [R12+R15*8+table],0
             }
+            else if (miss) filled = Jump();
+            if (!miss)
+            {
+                if (filled >= 0) done.Add(filled);
+                foreach (int branch in done) Patch(branch, Position);
+                StateMem(0x8B, 13, 48, true);
+                Emit(0xFF, 0x64, 0x24, 0x20); // JMP [RSP+20h]
+                return;
+            }
             foreach (int branch in done) Patch(branch, Position);
+            int slow = Position;
             StateMem(0x8B, 13, 48, true);
-            Emit(0xFF, 0x64, 0x24, 0x20); // JMP [RSP+20h]
+            Emit(0x4C, 0x8B, 0x54, 0x24, 0x20); // MOV R10,[RSP+20h]
+            Emit(0x41, 0xFF, 0x22); // JMP [R10+Slow]
+            Patch(filled, Position);
+            StateMem(0x8B, 13, 48, true);
+            StateI(CPU.CallIdleOffset, 0); // this iteration was not all plain fast accesses: no call-poll skip
+            Emit(0x4C, 0x8B, 0x54, 0x24, 0x20); // MOV R10,[RSP+20h]
+            Emit(0x4D, 0x63, 0x4A, 0x08); // MOVSXD R9,DWORD [R10+Start]
+            Emit(0x4F, 0x8D, 0x54, 0x0A, 0x0C); // LEA R10,[R10+R9+12]
+            RestoreFlags();
+            Emit(0x41, 0xFF, 0xE2); // JMP R10
+            if (walk < 0) return;
+            Patch(walk, Position);
+            StateMem(0x89, 9, 72); StateI(124, write ? 1u : 0u);
+            EmitNativePageWalk();
+            Patch(Jcc(4), slow); // the checked copy delivers the fault
+            StateMem(0x8B, 9, 72);
+            Jump(lookup);
+        }
+
+        // R10 = SlowDescriptor of an instruction whose checked copy does not
+        // exist yet. The compiler emits it and the same frame enters it: no
+        // guest state has changed, and resident guest FP is put back.
+        private void EmitSlowEntry(int[] labels, nint emitSlow, int link, List<int> exits)
+        {
+            labels[CPU.SlowEmit] = Position;
+            StateMem(0x89, 10, CPU.SlowDescriptorOffset, true);
+            SaveRegisters();
+            StateMem(0x8B, 10, 14792); StateMem(0x89, 10, CPU.SlowFPOffset);
+            HostFP();
+            NativeCall(emitSlow);
+            StateMem(0x89, 0, 12728, true);
+            LoadRegisters();
+            TestState(44, 0x80000000); exits.Add(Jcc(5));
+            StateMem(0x8B, 10, 12728, true);
+            RR(0x85, 10, 10, 64); int reset = Jcc(4);
+            TestState(CPU.SlowFPOffset, 1); int integer = Jcc(4);
+            StateMem(0x8B, 10, 10104, true);
+            Emit(0x49, 0x0F, 0xAE, 0x02); // FXSAVE64 host
+            StateMem(0x8B, 10, 10112, true);
+            Emit(0x41, 0x0F, 0xAE, 0x0A); // FXRSTOR guest
+            StateI(14792, 1);
+            StateMem(0x8B, 10, 12728, true);
+            Patch(integer, Position);
+            Emit(0x41, 0xFF, 0xE2); // JMP R10
+            // The code arena was reset: retire the prefix, dispatch this PC.
+            Patch(reset, Position);
+            StateMem(0x8B, 10, CPU.SlowDescriptorOffset, true);
+            Emit(0x45, 0x8B, 0x7A, 0x10); // MOV R15D,[R10+PC]
+            Emit(0x45, 0x8B, 0x4A, 0x14); // MOV R9D,[R10+Retired]
+            RR(0x29, 9, 14);
+            Emit(0x4D, 0x01, 0x4C, 0x24, 0x60); // ADD [R12+96],R9
+            Jump(link);
         }
 
         // Calls only pre-emitted native x64 cold sections. These sections

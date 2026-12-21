@@ -15,6 +15,7 @@ namespace PX86
         private int hoveredControl = -1;
         private int windowThreadManagedId;
         private bool pointerCaptured;
+        private bool trackingPointer;
         private IntPtr arrowCursor;
         private IntPtr handCursor;
         private int wheelRemainder;
@@ -127,7 +128,9 @@ namespace PX86
 
         internal void Dock()
         {
-            if (hwnd == IntPtr.Zero || owner == IntPtr.Zero || !GetClientRect(owner, out RECT bounds))
+            // A minimized owner reports a 0x0 client and hides this owned popup;
+            // keep the docked size until WM_SIZE restores it.
+            if (hwnd == IntPtr.Zero || owner == IntPtr.Zero || IsIconic(owner) || !GetClientRect(owner, out RECT bounds))
             {
                 return;
             }
@@ -240,6 +243,8 @@ namespace PX86
                 ReleaseCapture();
                 activePage?.OnPointerCancel();
             }
+            navigator.PointerReleased();
+            trackingPointer = false; // The leave message goes elsewhere while a game is shown.
 
             if (displayedVisible && activePage != null)
             {
@@ -415,6 +420,8 @@ namespace PX86
                     return IntPtr.Zero;
 
                 case WM_MOUSELEAVE:
+                    trackingPointer = false;
+                    navigator.PointerLeft();
                     hoveredControl = -1;
                     activePage?.OnPointerHover(new UIRenderContext(IntPtr.Zero, surfaceWidth, surfaceHeight), -1, -1);
                     if (!exitActive)
@@ -437,7 +444,9 @@ namespace PX86
 
                         int x = (short)(lParam.ToInt64() & 0xFFFF);
                         int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+                        if (activePage != null) navigator.PointerPressed(activePage, x, y, surfaceWidth, surfaceHeight);
                         ActivateAt(x, y);
+                        if (!pointerCaptured) navigator.PointerReleased();
                     }
                     return IntPtr.Zero;
 
@@ -447,6 +456,7 @@ namespace PX86
                         int x = (short)(lParam.ToInt64() & 0xFFFF);
                         int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
                         pointerCaptured = false;
+                        navigator.PointerReleased();
                         ReleaseCapture();
                         // Include the mouse-up position even if no frame occurred
                         // between the last movement and releasing the button.
@@ -463,6 +473,7 @@ namespace PX86
                     if (pointerCaptured)
                     {
                         pointerCaptured = false;
+                        navigator.PointerReleased();
                         activePage?.OnPointerCancel();
                         PublishOverlay();
                     }
@@ -522,6 +533,10 @@ namespace PX86
 
             nextAnimationTicks = now + System.Diagnostics.Stopwatch.Frequency * activePage.AnimationMinimumDelayMs() / 1000;
 
+            // A selection can open a native dialog or leave this page.
+            PollMenuController();
+            if (!displayedVisible || activePage == null) return;
+
             if (uiVulkan != null && !uiVulkan.PresentationReady &&
                 !uiVulkan.ResumePresentation(surfaceWidth, surfaceHeight))
                 return;
@@ -565,6 +580,17 @@ namespace PX86
 
         private void UpdateHover(int x, int y)
         {
+            if (!trackingPointer)
+            {
+                TRACKMOUSEEVENT track = new TRACKMOUSEEVENT();
+                track.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<TRACKMOUSEEVENT>();
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = owner;
+                trackingPointer = TrackMouseEvent(ref track);
+            }
+            // A still mouse does not take the focus from the keyboard or controller.
+            if (!navigator.PointerMoved(x, y) && navigator.Active) return;
+
             int next = HitButton(x, y);
             bool pageHoverChanged = activePage?.OnPointerHover(new UIRenderContext(IntPtr.Zero, surfaceWidth, surfaceHeight), x, y) == true;
 
@@ -575,12 +601,6 @@ namespace PX86
 
             hoveredControl = next;
             PublishOverlay();
-
-            TRACKMOUSEEVENT track = new TRACKMOUSEEVENT();
-            track.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<TRACKMOUSEEVENT>();
-            track.dwFlags = TME_LEAVE;
-            track.hwndTrack = owner;
-            TrackMouseEvent(ref track);
         }
 
         private int HitButton(int x, int y)
@@ -606,9 +626,10 @@ namespace PX86
             return -1;
         }
 
-        internal bool HandleHostKeyDown(int key, bool controlDown)
+        internal bool HandleHostKeyDown(int key, bool controlDown, bool repeat, bool altDown)
         {
             if (!displayedVisible || exitActive || activePage == null) return false;
+            if (NavigateByKey(key, controlDown, repeat, altDown)) return true;
             if (!activePage.OnHostKeyDown(key, controlDown)) return false;
             RefreshPageAfterInput();
             return true;
@@ -625,6 +646,7 @@ namespace PX86
         internal bool HandleHostCharacter(char character)
         {
             if (!displayedVisible || exitActive || activePage == null) return false;
+            if (swallowCharacter) return true;
             if (!activePage.OnHostCharacter(character)) return false;
             RefreshPageAfterInput();
             return true;

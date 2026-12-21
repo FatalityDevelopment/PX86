@@ -22,7 +22,7 @@ namespace PX86.PS2Emulator.HWController
         private static bool TryReadInputDmaQword(uint address, out ulong lo, out ulong hi)
         {
             lo = hi = 0;
-            if (!Dmac.TryResolveDeviceMemory(4, address, out uint[]? memory, out uint offset, out _))
+            if (!Dmac.TryResolveDeviceMemory(4, address, out uint* memory, out uint offset, out _))
                 return false;
             if (memory != null)
             {
@@ -50,7 +50,7 @@ namespace PX86.PS2Emulator.HWController
 
                     while (x86StepRemaining != 0 && x86Remaining != 0)
                     {
-                        if (!Dmac.TryResolveDeviceMemory(4, x86Addr, out uint[]? memory, out uint offset, out uint availableBytes))
+                        if (!Dmac.TryResolveDeviceMemory(4, x86Addr, out uint* memory, out uint offset, out uint availableBytes))
                         {
                             x86Faulted = true;
                             break;
@@ -68,8 +68,7 @@ namespace PX86.PS2Emulator.HWController
 
                         if (memory != null)
                         {
-                            fixed (uint* memoryBase = memory)
-                                moved = X86DmaTo(state, (byte*)memoryBase + offset, chunk, x86StepRemaining);
+                            moved = X86DmaTo(state, (byte*)memory + offset, chunk, x86StepRemaining);
                         }
                         else
                         {
@@ -172,7 +171,7 @@ namespace PX86.PS2Emulator.HWController
 
                     while (x86StepRemaining != 0 && x86Remaining != 0)
                     {
-                        if (!Dmac.TryResolveDeviceMemory(3, x86Addr, out uint[]? memory, out uint offset, out uint availableBytes))
+                        if (!Dmac.TryResolveDeviceMemory(3, x86Addr, out uint* memory, out uint offset, out uint availableBytes))
                         {
                             x86Faulted = true;
                             break;
@@ -190,11 +189,10 @@ namespace PX86.PS2Emulator.HWController
 
                         if (memory != null)
                         {
-                            fixed (uint* memoryBase = memory)
-                                moved = X86DmaFrom(state, (byte*)memoryBase + offset, chunk, x86StepRemaining);
+                            moved = X86DmaFrom(state, (byte*)memory + offset, chunk, x86StepRemaining);
 
 
-                            if (moved != 0 && ReferenceEquals(memory, RAM.EE))
+                            if (moved != 0 && memory == RAM.EE)
                             {
                                 x86RamStart = Math.Min(x86RamStart, offset);
                                 uint end = offset + (moved << 4);
@@ -260,7 +258,7 @@ namespace PX86.PS2Emulator.HWController
 
             while (readsize != 0)
             {
-                if (!Dmac.TryResolveDeviceMemory(3, addr, out uint[]? memory, out uint offset, out _))
+                if (!Dmac.TryResolveDeviceMemory(3, addr, out uint* memory, out uint offset, out _))
                 {
                     faulted = true;
                     break;
@@ -274,7 +272,7 @@ namespace PX86.PS2Emulator.HWController
                     memory[(offset + 4u) >> 2] = (uint)(lo >> 32);
                     memory[(offset + 8u) >> 2] = (uint)hi;
                     memory[(offset + 12u) >> 2] = (uint)(hi >> 32);
-                    if (ReferenceEquals(memory, RAM.EE))
+                    if (memory == RAM.EE)
                     {
                         ramStart = Math.Min(ramStart, offset);
                         ramEnd = offset + 16u;

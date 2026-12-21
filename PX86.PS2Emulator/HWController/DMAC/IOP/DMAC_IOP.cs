@@ -27,59 +27,17 @@ namespace PX86.PS2Emulator.HWController
         public const uint CDVD_ABORT_COMPLETION_DELAY_TICKS = 1u;
         private readonly HWController hw;
         public static Dmac_IOP instance;
-        private static readonly Action<object> CompleteAtomicRequestCallback = CompleteAtomicRequestEvent;
-        private static readonly Action<int> TryStartNextRequestCallback = TryStartNextRequestEvent;
-
-        private static void CompleteAtomicRequestEvent(object state)
-        {
-            Dmac_IOP d = instance;
-            DmaRequest request = state as DmaRequest;
-            if (d == null || request == null)
-                return;
-
-            int channel = request.Channel;
-            if (d.activeRequests[channel] != request)
-                return;
-
-            d.CompleteActiveRequest(request);
-            d.StartNextRequestAfterCompletion(channel);
-        }
-
-        private static void TryStartNextRequestEvent(int channel)
-        {
-            instance?.TryStartNextRequest(channel);
-        }
 
 
-        internal sealed class DmaRequest
-        {
-            public ulong Sequence;
-            public int Channel;
-            public uint Madr;
-            public uint Bcr;
-            public uint Chcr;
-            public uint Tadr;
-            public bool Started;
-            public bool ForceCompleteOnly;
-            public bool CompletionScheduled;
-            public bool DeviceArmed;
-            public ulong RemainingBytes;
-        }
+        private static uint activePumpMask { get => S->ActivePumpMask; set => S->ActivePumpMask = value; }
+        private static uint pendingStartMask { get => S->PendingStartMask; set => S->PendingStartMask = value; }
+        private static ulong nextSequence { get => S->NextSequence; set => S->NextSequence = value; }
+        private static readonly Ints<ulong> dmaByteCredit = new Ints<ulong>(S->ByteCredit);
+        private static readonly ByteFlags completeInstant = new ByteFlags(S->CompleteInstant);
+        private static readonly Ints<int> completeDelay = new Ints<int>(S->CompleteDelay);
 
-        private readonly Queue<DmaRequest>[] pending = CreateQueues(13);
-        private readonly DmaRequest[] activeRequests = new DmaRequest[13];
-        private readonly Stack<DmaRequest> requestPool = new Stack<DmaRequest>(13 * 4);
-        private uint activePumpMask;
-        private uint pendingStartMask;
-        private readonly ulong[] dmaByteCredit = new ulong[13];
-        private ulong nextSequence;
-        private readonly bool[] completeInstant = new bool[13];
-        private readonly int[] completeDelay = new int[13];
-
-
-
-        private bool cdvdDmaActive;
-        private uint cdvdDmaMadr;
+        private static bool cdvdDmaActive { get => S->CdvdDmaActive != 0; set => S->CdvdDmaActive = value ? 1 : 0; }
+        private static uint cdvdDmaMadr { get => S->CdvdDmaMadr; set => S->CdvdDmaMadr = value; }
 
         public const uint CHCR_START = 0x01000000u;
 
@@ -93,45 +51,10 @@ namespace PX86.PS2Emulator.HWController
         public const uint DMA_ICR = 0x0F4;
         public const uint DMA_ICR2 = 0x574;
 
-        private static uint dmacEnable = 0x00000001u;
-        private static uint dmacInten = 0x00000001u;
-        private readonly bool[] dmaActive = new bool[13];
-        private readonly uint[] dmaGeneration = new uint[13];
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private DmaRequest RentRequest()
-        {
-            return requestPool.Count != 0 ? requestPool.Pop() : new DmaRequest();
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private void ReturnRequest(DmaRequest request)
-        {
-            if (request == null)
-                return;
-            request.Sequence = 0;
-            request.Channel = 0;
-            request.Madr = 0;
-            request.Bcr = 0;
-            request.Chcr = 0;
-            request.Tadr = 0;
-            request.Started = false;
-            request.ForceCompleteOnly = false;
-            request.CompletionScheduled = false;
-            request.DeviceArmed = false;
-            request.RemainingBytes = 0;
-            requestPool.Push(request);
-        }
-
-        private static Queue<DmaRequest>[] CreateQueues(int count)
-        {
-            Queue<DmaRequest>[] queues = new Queue<DmaRequest>[count];
-
-            for (int i = 0; i < queues.Length; i++)
-                queues[i] = new Queue<DmaRequest>(4);
-
-            return queues;
-        }
+        private static uint dmacEnable { get => S->DmacEnable; set => S->DmacEnable = value; }
+        private static uint dmacInten { get => S->DmacInten; set => S->DmacInten = value; }
+        private static readonly ByteFlags dmaActive = new ByteFlags(S->DmaActive);
+        private static readonly Ints<uint> dmaGeneration = new Ints<uint>(S->DmaGeneration);
 
         public Dmac_IOP(HWController HW)
         {
@@ -159,15 +82,19 @@ namespace PX86.PS2Emulator.HWController
                 dmaActive[i] = false;
                 dmaGeneration[i] = 0;
             }
-
-            // Avoid first-use GC pressure when several channels arm together.
-            for (int i = 0; i < 52; i++)
-                requestPool.Push(new DmaRequest());
+            dmacEnable = 1u;
+            dmacInten = 1u;
 
             RAM.IOP_HW_REGS[DMACEN >> 2] = dmacEnable;
             RAM.IOP_HW_REGS[DMACINTEN >> 2] = dmacInten;
 
             RegisterDefaultChannelHandlers();
+            IopDmacNative.Build(hw.iop);
+            // The native event kinds, named in save states by the managed callbacks.
+            HardwareEventScheduler.RegisterNativeAlias(IopDmacNative.CompleteEventKind, CompleteScheduledEvent);
+            HardwareEventScheduler.RegisterNativeAlias(IopDmacNative.AtomicResumeEventKind, atomicResumeEvent);
+            // SIF sits between the two DMACs: its native handshakes and channel handlers.
+            SifNative.Build();
         }
 
         public void Reset()
@@ -179,10 +106,10 @@ namespace PX86.PS2Emulator.HWController
             cdvdDmaActive = false;
             cdvdDmaMadr = 0;
 
-            Array.Clear(dmaActive);
-            Array.Clear(dmaGeneration);
-            Array.Clear(dmaByteCredit);
-            Array.Clear(atomicResumeScheduled);
+            dmaActive.Clear();
+            dmaGeneration.Clear();
+            dmaByteCredit.Clear();
+            atomicResumeScheduled.Clear();
 
             for (int i = 0; i < completeInstant.Length; i++)
             {

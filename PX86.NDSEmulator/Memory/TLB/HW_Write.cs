@@ -166,8 +166,12 @@ namespace PX86.NDSEmulator.Memory
                     mask &= bankMask;
                     uint* bankControl = (uint*)(mem8 + bankWord);
                     uint oldBankControl = *bankControl;
-                    *bankControl = (oldBankControl & ~mask) | (data & mask);
-                    if (*bankControl == oldBankControl) return 0;
+                    uint newBankControl = (oldBankControl & ~mask) | (data & mask);
+                    if (newBankControl == oldBankControl) return 0;
+                    // Queued display-capture lines are rendered with the mapping
+                    // they were displayed under.
+                    ppu.FlushCapture();
+                    *bankControl = newBankControl;
                     uint bankChanges = oldBankControl ^ *bankControl;
                     // Texture banks A-G are inaccessible to CPU/DMA while mapped
                     // for 3D. Invalidate on either end of a texture mapping change,

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Assembly = PX86.DSP16;
+using E = PX86.DSP16.ExtensionOpIndexes;
 using O = PX86.DSP16.OpIndexes;
 using ICacheEntry = PX86.DSP16.ICacheEntry;
 
@@ -21,6 +22,7 @@ namespace PX86.GCEmulator.DSP
         // compiler owner. Clear their contents between heads, retain capacity.
         // Runtime invalidation still uses only each instruction's owner list.
         private static readonly HashSet<int> visitedHeads = new(256);
+        private static readonly List<(int Site, int PreciseOffset)> productChecks = new(24);
         private const int CheckpointInterval = 32;
         // A conditional branch, call, return or IF tests SR status bits.
         private static bool ReadsStatus(ref ICacheEntry op) => op.Flags < 15 && op.Index is
@@ -192,7 +194,7 @@ namespace PX86.GCEmulator.DSP
             if (last < 0) return null;
             int mode = cpu.R[DSP.SR] & X64DspEmitter.ModeBits;
             bool wrap = cpu.R[8] == 0xFFFF && cpu.R[9] == 0xFFFF && cpu.R[10] == 0xFFFF && cpu.R[11] == 0xFFFF;
-            X64DspEmitter body = new(loopEmission) { WrapKnown = wrap, OmitHardwareLoopChecks = true, AggregateRetirement = true, backingBase = baseAddress,
+            X64DspEmitter body = new(loopEmission) { WrapKnown = wrap, OmitHardwareLoopChecks = true, AggregateRetirement = true,
                 LazyStatusHooks = true,
                
                 ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode };
@@ -215,7 +217,12 @@ namespace PX86.GCEmulator.DSP
             // The native back-edge re-enters the body: the mode must not change.
             if (body.ModeKnown != X64DspEmitter.ModeBits || body.ModeValue != mode) return null;
             if (wrap && !body.WrapKnown) return null;
-            body.EmitInlineLoopEnd(end, head, last + 1, bodyStart);
+            // A fully deferred iteration cannot touch the stack registers,
+            // change the interrupt masks or branch. A hardware access still
+            // exits at the following instruction boundary.
+            if (body.PendingRetirement != last + 1) return null;
+            ICacheEntry tail = ops[last].Op;
+            body.EmitInlineLoopEnd(end, bodyStart, HasConditionalMemoryBoundary(ref tail));
             body.FinalizeNativeLinks();
             ReadOnlySpan<byte> bodyCode = body.Code;
             X64DspEmitter gate = new();
@@ -223,6 +230,17 @@ namespace PX86.GCEmulator.DSP
             int other1 = gate.Jcc(5);
             gate.Cmp16ImmMemory(12, 12 * 2, headPc);
             int other2 = gate.Jcc(5);
+            // The body preserves all three loop stacks. Validate their
+            // depths and the initial trip count once per entry.
+            gate.Cmp16ImmMemory(12, 15 * 2, 0);
+            int empty = gate.Jcc(4);
+            gate.Load64(8, 3, OffsetStackDepth);
+            gate.Cmp8ZeroMemory(8, 0);
+            int noStart = gate.Jcc(4);
+            gate.Cmp8ZeroMemory(8, 2);
+            int noEnd = gate.Jcc(4);
+            gate.Cmp8ZeroMemory(8, 3);
+            int noCount = gate.Jcc(4);
             // The head's fast entry needs only its first checkpoint segment:
             // the first iteration must itself fit the slice here.
             gate.Load64(0, 13, JITx86_DSP.OffsetCycles);
@@ -235,7 +253,7 @@ namespace PX86.GCEmulator.DSP
             gateCode.CopyTo(result);
             bodyCode.CopyTo(result.AsSpan(gateLength));
             // Mismatch: the unchanged variants start right after this one.
-            foreach (int at in new[] { other1, other2, other3 })
+            foreach (int at in new[] { other1, other2, empty, noStart, noEnd, noCount, other3 })
             {
                 int relative = result.Length - (at + 4);
                 for (int b = 0; b < 4; b++) result[at + b] = (byte)(relative >> (b * 8));
@@ -441,17 +459,8 @@ namespace PX86.GCEmulator.DSP
             // Precise computes status eagerly but honors a record left by a
             // fast variant that continued here at a checkpoint.
             X64DspEmitter precise = new(preciseEmission) { LoopEnds = ends, LazyStatusHooks = true };
-            // Fast heads need not pay a hardware-loop check after every safe
-            // instruction. Unlike the old full-head eligibility test, this
-            // emitter keeps the guarded prefix even when later opcodes are
-            // branches, hardware-loop setup, or stack operations.
-            X64DspEmitter loopGuarded = new(guardedEmission)
-            {
-                ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode, WrapKnown = wrap,
-                OmitHardwareLoopChecks = true,
-                AggregateRetirement = true,
-                LazyStatusHooks = true
-            };
+            // Count removable hardware-loop checks before emitting the prefix.
+            int prefixLength = 0;
             bool prefixOpen = true;
             // When the first unsafe opcode is reached, finish the optimized
             // prefix and jump into the same checked fast suffix already
@@ -481,15 +490,17 @@ namespace PX86.GCEmulator.DSP
             // loop-specialized variant below.
             emittedOps.Clear();
             emittedFlagKills.Clear();
-            // A head entered inside code another head already covers (a slice
-            // that ran out mid-block resumes there) stays short: compiling
-            // the full 256-op window again from every resume point filled the
-            // code arena and recompiled everything (Paper Mario's audio).
-            int headLimit = state->ResumeKey == (backing << 16 | head) && cache[head].ownerCount != 0 ? 32 : 256;
+            // A new entry inside compiled code only needs a short prefix.
+            // For single-word streams align prefixes to the same checkpoint
+            // so different resume positions share the following native head.
+            int headLimit = cache[head].ownerCount == 0 ? 256 : CheckpointInterval - head % CheckpointInterval;
+            int productEnd = 0;
+            productChecks.Clear();
             fastCheckpoints.Clear();
             guardedCheckpoints.Clear();
             while (position < words.Length && instructions < headLimit)
             {
+                if (instructions != 0 && cache[position].cacheValid != 0) break;
                 // Every CheckpointInterval instructions the fast variants test
                 // the next segment against the slice and otherwise continue in
                 // the precise variant here, so a long head runs fast whenever
@@ -500,8 +511,6 @@ namespace PX86.GCEmulator.DSP
                     precise.cachedAccumulators = 0;
                     int preciseAt = precise.Length;
                     fastCheckpoints.Add((fast.EmitBudgetCheckpoint(CheckpointInterval), preciseAt));
-                    if (prefixOpen)
-                        guardedCheckpoints.Add((loopGuarded.EmitBudgetCheckpoint(CheckpointInterval), preciseAt));
                 }
                 // Do not unroll a guest cycle back-edge indefinitely. The
                 // native chain handles a repeated head and its cycle budget.
@@ -531,9 +540,10 @@ namespace PX86.GCEmulator.DSP
                 // This source PC is a native entry boundary for backward JMP
                 // edges. The PC/loop checks belonging to that guest word are
                 // included at the label, not skipped by the branch.
-                emittedLabels.Add(position, (fast.Length, precise.Length, instructions, fast.PendingRetirement,
-                    fast.ModeKnown << 16 | fast.ModeValue, fast.WrapKnown,
-                    fast.cachedAccumulators, precise.cachedAccumulators));
+                if (instructions >= productEnd)
+                    emittedLabels.Add(position, (fast.Length, precise.Length, instructions, fast.PendingRetirement,
+                        fast.ModeKnown << 16 | fast.ModeValue, fast.WrapKnown,
+                        fast.cachedAccumulators, precise.cachedAccumulators));
                 // A direct, unconditional same-bank JMP/CALL can continue in
                 // the native stream without making a one-instruction head.
                 // The guest branch still updates its architectural PC and
@@ -564,12 +574,13 @@ namespace PX86.GCEmulator.DSP
                 }
                 int width = widthWord >= 0 && widthWord < words.Length
                     ? Assembly.WidthTable[words[widthWord]] : 0;
-                fast.AheadWordWidth = precise.AheadWordWidth = loopGuarded.AheadWordWidth = width;
+                fast.AheadWordWidth = precise.AheadWordWidth = width;
                 if (prefixOpen && PreservesLoopEndpoint(ref op, inlineTarget))
                 {
                     int fetched = unchecked((ushort)(pc + op.Width - 1));
                     if (fetched < firstBoundary) firstBoundary = fetched;
                     if (fetched > lastBoundary) lastBoundary = fetched;
+                    prefixLength++;
                     if (ends == null || ends[fetched]) skippedChecks++;
                 }
                 else if (prefixOpen)
@@ -581,7 +592,6 @@ namespace PX86.GCEmulator.DSP
                     // The prefix joins the fast body here with nothing pending.
                     fast.FlushPendingRetirement();
                     checkedSuffixOffset = fast.Length;
-                    guardedPrefixExit = loopGuarded.EmitGuardedPrefixExit();
                 }
                 if (width != 0) ownedWords.Add(widthWord);
                 int nativeStart = trace != null ? fast.Length : 0;
@@ -613,7 +623,6 @@ namespace PX86.GCEmulator.DSP
                 precise.SetLocalJmpBackedge(localJmp &&
                     (localLabel.PreciseAccumulators & ~preciseAccumulators) == 0 ? localLabel.Precise : -1,
                     target, true, loopCycles);
-                loopGuarded.SetLocalJmpBackedge(-1, -1, false, 0);
                 // The native selector already observes host control and guest
                 // IRQ state at the first instruction. A straight-line native
                 // arithmetic predecessor cannot modify those conditions.
@@ -652,9 +661,10 @@ namespace PX86.GCEmulator.DSP
                     // until a full overwrite. Stop at any observer or edge.
                     // A checkpoint may continue in the precise variant, which
                     // can link out before the overwrite: stop there.
-                    for (int ahead = 1; !observeNext && ahead <= 8 && instructions + ahead < 256 &&
+                    for (int ahead = 1; !observeNext && ahead <= 8 && instructions + ahead < headLimit &&
                         (instructions + ahead) % CheckpointInterval != 0 &&
-                        (uint)next < (uint)words.Length && next != position && !visitedHeads.Contains(next); ahead++)
+                        (uint)next < (uint)words.Length && next != position &&
+                        cache[next].cacheValid == 0 && !visitedHeads.Contains(next); ahead++)
                     {
                         if (decodedGeneration[next] != compileGeneration)
                         {
@@ -698,27 +708,72 @@ namespace PX86.GCEmulator.DSP
                         next += nextOp.Width;
                     }
                 }
-                fast.NextOverwritesFlags = loopGuarded.NextOverwritesFlags = nextKills;
-                fast.FlagsEventLazy = loopGuarded.FlagsEventLazy = eventOnly;
+                fast.NextOverwritesFlags = nextKills;
+                fast.FlagsEventLazy = eventOnly;
                 bool record = !nextKills && !readerAhead;
-                fast.LazyStatusOk = loopGuarded.LazyStatusOk = record;
-                bool fastValid = fast.EmitDSPInstruction(ref op, pc, position, backing, true,
-                    observePreviousInstruction, conditionalMemoryBoundary, firstInstruction, inlineTarget, out bool branch);
+                fast.LazyStatusOk = record;
+                // Alternating AC0/AC1 product streams. Stay within the current
+                // budget proof and keep each word owned and individually
+                // executable in the precise body, including interior entries.
+                if (instructions >= productEnd && op.Index == O.ASM_LRRI && op.Reg0 is 28 or 29 &&
+                    op.Reg2 is 1 or 2 && fast.WrapKnown && fast.ModeKnown == X64DspEmitter.ModeBits &&
+                    (fast.ModeValue & 0x4000) != 0 && ends != null)
+                {
+                    int available = Math.Min(CheckpointInterval - instructions % CheckpointInterval,
+                        Math.Min(headLimit - instructions, words.Length - position));
+                    int count = 0;
+                    for (; count < available; count++)
+                    {
+                        int source = position + count;
+                        if (ends[pc + count]) break;
+                        if (count != 0 && (cache[source].cacheValid != 0 || visitedHeads.Contains(source))) break;
+                        if (decodedGeneration[source] != compileGeneration)
+                        {
+                            int id = Assembly.Fetch(words[source]);
+                            ICacheEntry decoded = default;
+                            if (id < 0 || Assembly.FetchRegs(words, source, id, &decoded) < 0) break;
+                            decodedWork[source] = decoded;
+                            decodedGeneration[source] = compileGeneration;
+                        }
+                        ref ICacheEntry part = ref decodedWork[source];
+                        int ac = (int)(op.Reg0 - 28) ^ ((count >> 2) & 1);
+                        bool matches = (count & 3) switch
+                        {
+                            0 => part.Index == O.ASM_LRRI && part.ExtIndex == 0 &&
+                                part.Reg0 == 28 + ac && part.Reg2 == op.Reg2,
+                            1 => part.Index == O.ASM_LSL16 && part.Reg0 == ac && part.ExtIndex == E.ASM_LS &&
+                                part.ExtReg0 == 26 && part.ExtReg1 == 31 - ac,
+                            2 => part.Index == O.ASM_MULXAC && part.Reg0 == ac && part.Reg1 == 26 &&
+                                part.Reg2 == 25 && (part.Flags & 3) == 2 && part.ExtIndex == E.ASM_S &&
+                                part.ExtReg1 == 29 - ac && part.ExtReg2 == 3,
+                            _ => part.Index == O.ASM_ASR16 && part.Reg0 == ac && part.ExtIndex == E.ASM_L &&
+                                part.ExtReg0 == 31 - ac && part.ExtReg2 == op.Reg2
+                        };
+                        if (!matches || part.Width != 1) break;
+                    }
+                    if (count >= 8)
+                    {
+                        precise.cachedAccumulators = 0;
+                        int groups = count / 4;
+                        fast.EmitProductStream(position, (int)op.Reg2, (int)op.Reg0 - 28, groups,
+                            observePreviousInstruction, conditionalMemoryBoundary, firstInstruction,
+                            productChecks, precise.Length);
+                        productEnd = instructions + groups * 4;
+                    }
+                }
+                bool branch = false;
+                bool fastValid = instructions < productEnd || fast.EmitDSPInstruction(ref op, pc, position, backing,
+                    true, observePreviousInstruction, conditionalMemoryBoundary, firstInstruction, inlineTarget, out branch);
                 bool preciseValid = precise.EmitDSPInstruction(ref op, pc, position, backing, false,
                     observePreviousInstruction, conditionalMemoryBoundary, firstInstruction, inlineTarget, out bool preciseBranch);
-                bool guardedBranch = branch;
-                bool guardedValid = true;
-                if (prefixOpen)
-                    guardedValid = loopGuarded.EmitDSPInstruction(ref op, pc, position, backing, true,
-                        observePreviousInstruction, conditionalMemoryBoundary, firstInstruction, inlineTarget, out guardedBranch);
-                if (!fastValid || !preciseValid || !guardedValid)
+                if (!fastValid || !preciseValid)
                 {
                     cpu.LastError = $"DSP native opcode unavailable (-2) at 0x{pc:X4}: " +
                         $"0x{words[position]:X4} ({Assembly.Instructions[index].Name}).";
                     state->Error = DSP.HardwareUnavailable;
                     return 0;
                 }
-                if (branch != preciseBranch || branch != guardedBranch)
+                if (branch != preciseBranch)
                 {
                     state->Error = DSP.HardwareUnavailable;
                     cpu.LastError = $"DSP native block variants disagree at 0x{pc:X4}.";
@@ -749,22 +804,58 @@ namespace PX86.GCEmulator.DSP
             {
                 fast.EmitNativeLink();
                 precise.EmitNativeLink();
-                // An incomplete optimized prefix already jumps into the
-                // checked fast suffix; only a complete prefix needs a link.
-                if (prefixOpen) loopGuarded.EmitNativeLink();
             }
             fast.FinalizeNativeLinks();
             precise.FinalizeNativeLinks();
-            loopGuarded.FinalizeNativeLinks();
             ReadOnlySpan<byte> fastCode = fast.Code;
             ReadOnlySpan<byte> preciseCode = precise.Code;
             // A single-instruction head can have identical fast and precise
             // bodies. Keep one copy; both selector entries address that body.
             bool sharedBody = fastCode.SequenceEqual(preciseCode);
-            ReadOnlySpan<byte> optimized = skippedChecks >= 3 ? loopGuarded.Code : default;
-            X64DspEmitter guard = new(guardEmission);
+            ReadOnlySpan<byte> optimized = default;
+            ReadOnlySpan<byte> gate = default;
             if (skippedChecks >= 3)
             {
+                // Emit only a prefix the entry gate can actually select. The
+                // decoded ops and status proofs already belong to this head.
+                X64DspEmitter loopGuarded = new(guardedEmission)
+                {
+                    ModeKnown = X64DspEmitter.ModeBits, ModeValue = mode, WrapKnown = wrap,
+                    OmitHardwareLoopChecks = true, AggregateRetirement = true, LazyStatusHooks = true
+                };
+                for (int i = 0; i < prefixLength; i++)
+                {
+                    var instruction = emittedOps[i];
+                    var flags = emittedFlagKills[i];
+                    loopGuarded.AheadWordWidth = instruction.Ahead;
+                    loopGuarded.SetLocalJmpBackedge(-1, -1, false, 0);
+                    loopGuarded.NextOverwritesFlags = flags.Kill;
+                    loopGuarded.FlagsEventLazy = flags.Lazy;
+                    loopGuarded.LazyStatusOk = flags.Record;
+                    if (!loopGuarded.EmitDSPInstruction(ref instruction.Op, instruction.Pc, instruction.Position,
+                        backing, true, instruction.Observe, instruction.Conditional, instruction.First,
+                        instruction.Inline, out bool terminal) || terminal != instruction.Branch)
+                    {
+                        state->Error = DSP.HardwareUnavailable;
+                        cpu.LastError = $"DSP native loop prefix disagrees at 0x{instruction.Pc:X4}.";
+                        return 0;
+                    }
+
+                    // Keep the fast body's exact segment boundaries, including
+                    // a checkpoint immediately before the checked suffix.
+                    if ((i + 1) % CheckpointInterval == 0 && guardedCheckpoints.Count < fastCheckpoints.Count)
+                    {
+                        int site = loopGuarded.EmitBudgetCheckpoint(CheckpointInterval);
+                        int preciseAt = fastCheckpoints[guardedCheckpoints.Count].PreciseOffset;
+                        guardedCheckpoints.Add((site, preciseAt));
+                    }
+                }
+                if (!prefixOpen) guardedPrefixExit = loopGuarded.EmitGuardedPrefixExit();
+                else if (!terminated) loopGuarded.EmitNativeLink();
+                loopGuarded.FinalizeNativeLinks();
+                optimized = loopGuarded.Code;
+
+                X64DspEmitter guard = new(guardEmission);
                 guard.Load16(0, 12, 14 * 2);
                 guard.CmpImm(0, firstBoundary);
                 int below = guard.Jcc(2);
@@ -775,8 +866,8 @@ namespace PX86.GCEmulator.DSP
                 guard.Patch(above, guard.Length);
                 guard.Inc64Memory(3, OffsetGuardedEntryCount);
                 guard.Patch(useChecked, guard.Length + optimized.Length);
+                gate = guard.Code;
             }
-            ReadOnlySpan<byte> gate = guard.Code;
             byte[]? loopCode = EmitLoopSpecializedHead(cpu, backing, head, emittedOps, emittedFlagKills);
 
             X64DspEmitter modeGate = new(modeEmission);
@@ -822,6 +913,7 @@ namespace PX86.GCEmulator.DSP
                 System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
                     code.Slice(source), target - source - 4);
             }
+            fastCheckpoints.AddRange(productChecks);
             foreach (var (site, at) in fastCheckpoints)
                 System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
                     code.Slice(fastOffset + site), preciseOffset + at - (fastOffset + site) - 4);
@@ -867,7 +959,7 @@ namespace PX86.GCEmulator.DSP
             }
             if (trace != null) WriteBlockTrace(backing, head, trace, fastCode,
                 skippedChecks >= 3 ? skippedChecks : 0,
-                skippedChecks >= 3 ? loopGuarded.Code.ToArray() : null,
+                skippedChecks >= 3 ? optimized.ToArray() : null,
                 code.Length,
                 Gekko.JITx86_Gekko.X64InstructionDecoder.CountInstructions(code, code.Length));
             return entry;

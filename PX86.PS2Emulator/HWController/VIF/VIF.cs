@@ -19,7 +19,8 @@ namespace PX86.PS2Emulator.HWController
         //  The two arguments are the modes of VU0 and VU1 respectively. A selected
         //  backend is never substituted with another backend.
         // ============================================================================
-        private int vu0Mode;
+        // Native so emitted VIF0 code can test it: SchedulerNative[6].
+        private unsafe int vu0Mode { get => SchedulerNative[6]; set => SchedulerNative[6] = value; }
         private unsafe int vu1Mode { get => SchedulerNative[2]; set => SchedulerNative[2] = value; }
 
         public int Vu0Mode => vu0Mode;
@@ -128,8 +129,8 @@ namespace PX86.PS2Emulator.HWController
         // UNPACK payload drain all run through these; the managed switches behind them
         // are the fallback for the cases a routine declines.
         internal unsafe void PublishNativeParser(int unit,
-            delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> parser,
-            delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int> openUnpack)
+            delegate* unmanaged<uint*, int, int, int, byte*, int> parser,
+            delegate* unmanaged<uint*, int, int, int, byte*, int> openUnpack)
         {
             if (unit == 0)
                 vif0.PublishNativeParser(parser, openUnpack);
@@ -242,6 +243,7 @@ namespace PX86.PS2Emulator.HWController
         {
             linkedVu0 = vu0;
             linkedVu1 = vu1;
+            DmacNative.ResetVu1Sync();
 
             // Everything the emitted gate reads is known once both cores are linked:
             // each unit's state block and each core's Running flag. The VIF gate itself
@@ -305,6 +307,24 @@ namespace PX86.PS2Emulator.HWController
             {
                 uint[] code = vu.CodeMem;
                 var icache = vu.VU_ICache;
+                if (code.Length == 0x1000 && wrap == 0xFFFu && icache.Length >= 0x800)
+                {
+                    // The same stores and invalidations as the loop below, run by run up to
+                    // the wrap: a block copy, then every pair the run reached.
+                    int done = 0;
+                    while (done < count)
+                    {
+                        uint at = index & 0xFFFu;
+                        int run = Math.Min(count - done, 0x1000 - (int)at);
+                        fixed (uint* dst = &code[at])
+                            Buffer.MemoryCopy(words + done, dst, run * 4L, run * 4L);
+                        for (int p = (int)(at >> 1), last = (int)((at + (uint)run - 1u) >> 1); p <= last; p++)
+                            icache[p].Valid = false;
+                        done += run;
+                        index = (at + (uint)run) & wrap;
+                    }
+                    return index;
+                }
                 for (int i = 0; i < count; i++)
                 {
                     if (index < (uint)code.Length)
@@ -719,6 +739,9 @@ namespace PX86.PS2Emulator.HWController
             instance = this;
             vif0 = new VifUnit(this, 0, VIF0_BASE, VIF0_FIFO, maxFqc: 8);
             vif1 = new VifUnit(this, 1, VIF1_BASE, VIF1_FIFO, maxFqc: 16);
+            // The GIF reads VIF1's GIF-wait cell natively; a GIF built first learns it here.
+            if (Gif.instance != null)
+                unsafe { Gif.instance.runState->Vif1GifWait = (ulong)Vif1GifWaitSlot; }
             Reset();
         }
 
@@ -763,8 +786,9 @@ namespace PX86.PS2Emulator.HWController
                 SchedulerSliceStart = unchecked(instance.hw.ee.CPr[9] - eeCycles);
                 InScheduler = true;
             }
-            vif0.CheckQueue(eeCycles);
-            // VIF1's pass is emitted (VIFx86CheckQueue); it declines only with VU1 on its thread.
+            // Both passes are emitted (VIFx86CheckQueue); VIF1's declines only with VU1 on its thread.
+            if (Vif0CheckQueueX86 == null || Vif0CheckQueueX86() == 0)
+                vif0.CheckQueue(eeCycles);
             if (Vif1CheckQueueX86 == null || Vif1CheckQueueX86() == 0)
                 vif1.CheckQueue(eeCycles);
             InScheduler = outerScheduler;
@@ -777,7 +801,8 @@ namespace PX86.PS2Emulator.HWController
         // What the emitted VIF launch reads of the VIF object, in native memory: [0]
         // InScheduler, [1] SchedulerSliceStart, [2] vu1Mode, [3] vu1ThreadEnabled,
         // [4] eeUploadUnit (-1: no EE micro upload in progress), [5] set while the emitted
-        // VIF1 MFIFO walk runs: the parser may run VU1's chain for a launch's catch-up.
+        // VIF1 MFIFO walk runs: the parser may run VU1's chain for a launch's catch-up,
+        // [6] vu0Mode.
         internal static unsafe readonly int* SchedulerNative = NewSchedulerNative();
 
         private static unsafe int* NewSchedulerNative()

@@ -34,6 +34,12 @@ namespace PX86.GCEmulator.HWController
         internal static readonly VertexFormat[] vertexFormats = new VertexFormat[8];
         internal static readonly VertexAttribute[] vertexAttributes = new VertexAttribute[8 * 23];
         public static uint VertexCount;
+
+        // Draw-local boundaries for adjacent triangle strips and fans.
+        // Only complete primitives enter this list. No FIFO or save-state data.
+        internal static readonly ushort[] StripLengths = new ushort[RAM.GX_MAX_VERTICES / 3];
+        internal static int StripCount;
+
         // GPU draw-state descriptor: one header and up to 23 ten-word attributes.
         // Kept outside the emulated CP register storage.
         public static void WriteVertexLayout(int slot, uint* output, uint arrayMapRoot)

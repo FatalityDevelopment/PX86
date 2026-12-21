@@ -193,6 +193,8 @@ namespace PX86.PS2Emulator.HWController
                             available = maxWords - processedWords;
                         int parsed = parseCommandsX86(deferredInputWords + deferredInputRead, 0, available, 0,
                             deferredInputSlots + deferredInputRead);
+                        if (PendingMpgCompletion[0] != 0)
+                            CompletePendingMpg();
                         if (parsed != 0)
                         {
                             deferredInputRead += parsed;
@@ -416,6 +418,8 @@ namespace PX86.PS2Emulator.HWController
                 parent.hw.ScheduleEvent(Dmac.VIF_DEFERRED_RESUME_DELAY_TICKS, ResumeDeferredInput);
             }
 
+            internal void ResumeDeferredInputFromNative() => ResumeDeferredInput();
+
             private void ResumeDeferredInput()
             {
                 // Same rule as CheckQueue: no DMA transfer may nest inside this processing
@@ -501,6 +505,8 @@ namespace PX86.PS2Emulator.HWController
                         int available = deferredInputCount - deferredInputRead;
                         int parsed = parseCommandsX86(deferredInputWords + deferredInputRead, 0, available, 0,
                             deferredInputSlots + deferredInputRead);
+                        if (PendingMpgCompletion[0] != 0)
+                            CompletePendingMpg();
                         if (parsed != 0)
                         {
                             deferredInputRead += parsed;

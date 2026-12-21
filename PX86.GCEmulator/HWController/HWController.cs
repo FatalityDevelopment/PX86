@@ -2,7 +2,7 @@ using Processor = PX86.GCEmulator.Gekko.Gekko;
 
 namespace PX86.GCEmulator.HWController
 {
-    public static partial class HWController
+    public static unsafe partial class HWController
     {
         public static Processor Gekko = null!;
         public static DSP.DSP Dsp = null!;
@@ -18,7 +18,7 @@ namespace PX86.GCEmulator.HWController
 
         public static void Reset()
         {
-            Array.Clear(Memory.RAM.ARAM);
+            new Span<uint>(Memory.RAM.ARAM, (int)Memory.RAM.SIZE_ARAM / 4).Clear();
             Array.Clear(Memory.RAM.DSP_IRAM);
             Array.Clear(Memory.RAM.DSP_DRAM);
             PI.Reset();

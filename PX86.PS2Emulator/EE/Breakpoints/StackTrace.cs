@@ -1,4 +1,5 @@
 using PX86;
+using PX86.PS2Emulator.Memory;
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -31,10 +32,10 @@ namespace PX86.PS2Emulator.EE
                 {
                     scan -= 4;
                     uint baseAddress = 0, offset = 0;
-                    uint[] backing = null!;
+                    uint* backing = null;
                     uint* memory = null;
                     if (tlb.TranslateAddress(scan, ref baseAddress, ref offset, ref backing, ref memory) != 0 ||
-                        backing == null || (offset & 3) != 0 || offset / 4 >= backing.Length)
+                        backing == null || (offset & 3) != 0 || offset / 4 >= RAM.Words(backing))
                         break;
 
                     uint instruction = backing[offset / 4];
@@ -64,7 +65,7 @@ namespace PX86.PS2Emulator.EE
                         if (savedAddress < 0 || savedAddress > uint.MaxValue ||
                             tlb.TranslateAddress((uint)savedAddress, ref baseAddress, ref offset,
                                 ref backing, ref memory) != 0 ||
-                            backing == null || (offset & 3) != 0 || offset / 4 >= backing.Length)
+                            backing == null || (offset & 3) != 0 || offset / 4 >= RAM.Words(backing))
                             break;
                         returnAddress = backing[offset / 4];
                     }

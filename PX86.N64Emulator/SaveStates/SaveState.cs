@@ -107,7 +107,7 @@ namespace PX86.N64Emulator.SaveStates
             catch (UnauthorizedAccessException) { return false; }
         }
 
-        private const int FormatVersion = 23;
+        private const int FormatVersion = 24;
         private const int CoverageBytes = 0x800000 / 2 * sizeof(uint);
         private static readonly byte[] FormatHeader = "PX86N64STATE"u8.ToArray();
 
@@ -173,6 +173,7 @@ namespace PX86.N64Emulator.SaveStates
                 if (!reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(bus.cartridge.ROM.AsSpan(0, bus.cartridge.ROMSize))))
                     return false;
                 // The archive and cartridge identity must validate before hardware state is changed.
+                if (!renderer.PrepareStateRestore()) return false;
                 cpu.ReadState(reader);
                 bus.ReadState(reader, version, out rspCyclesPending);
                 cpu.tlb.ConfigureRDRAM();

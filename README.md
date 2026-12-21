@@ -80,6 +80,14 @@ Open the in-game overlay for supported session controls and game, console, and s
   <a href="Screenshots/game_ps2_igmenu.png"><img src="Screenshots/game_ps2_igmenu.png" alt="PX86 in-game overlay with controls and settings" width="720"></a>
 </p>
 
+### Gameplay recording and streaming
+
+During gameplay, press **F10** to start or stop an MP4 recording. Press **F8** to start or stop a live stream. The windowed side panel also has **Record** and **Stream** buttons. Both outputs can run together and share one video and audio encoder.
+
+Open **System Settings → Gameplay** to change the recording folder, shortcuts, resolution (720p or 1080p), frame rate (30 or 60 fps) and video bitrate. Recordings default to the `Recordings` folder under the application directory. For live streaming, copy the RTMP or RTMPS server address and the separate stream key from your streaming dashboard, then apply the settings. Both fields are kept only for the current PX86 session. Leave them blank for local recording.
+
+PX86 uses Vulkan Video H.264 on the game renderer's device and encodes the game mix as 48 kHz stereo AAC-LC. Capture requires a compatible video encode queue and a readable presentation image. If unavailable, capture stays off and gameplay continues. Busy encoders skip capture frames. A slow stream can stop independently of a local recording.
+
 ### Debugging and performance monitoring
 
 PX86 includes runtime diagnostics and performance metrics to help inspect emulator behavior, track down problems, and monitor execution while games are running. The live performance display also showcases the speed PX86 can achieve when running demanding titles—not just whether a game starts, but how well it performs.
@@ -184,15 +192,17 @@ PX86 keeps system configuration, console data, and saved-game information organi
 
 Graphics options, input configuration, and storage features are exposed through the appropriate system, console, or game settings. Available options depend on the hardware being emulated and the current development stage.
 
-## PINE remote debugging
+## gRPC remote debugging
 
-**PINE** stands for **Protocol for Instrumentation of Emulators**. It is a general-purpose inter-process communication (IPC) protocol for emulator tooling. Its original specification and reference implementation were published by [GovanifY](https://github.com/GovanifY/pine).
+PX86 serves the [Console Debug Protocol v1](PX86/Grpc/Proto/consoledbg/v1) over unencrypted HTTP/2 on loopback. **System Settings → gRPC Socket** controls the single endpoint. The existing `debug_ipc_enabled` and `debug_ipc_port` values are retained. The UI default is off, with port `28011`.
 
-PX86 is developing a PINE-compatible socket interface so external applications, debuggers, and other tools can communicate with the emulator. Its design separates shared socket handling from each console's debugger backend, with future application-level commands intended to extend control to the PX86 interface itself.
+Use `-grpc-port 28011` or `PX86_GRPC_PORT=28011` to enable it for one process. Headless mode enables the socket automatically. With `-noui` alone the host is idle. Pass `-console` and `-game` to start a target.
 
-The PINE listener is **disabled by default**. When enabled using the default settings, it listens on **`127.0.0.1:28011`**. Its port and enabled state can be changed through PX86's settings. Command definitions and working command implementations are not the same thing: debugger support is still being developed.
+Connect to `127.0.0.1:28011` and call `consoledbg.v1.Target/Hello` with version `1.0`. Use `Target/Describe` for CPU, register, memory space and controller IDs. Poll `Session/Status` for run state and paused PCs. The [PX86 extension](PX86/Grpc/Proto/px86.proto) covers existing controls outside the shared schema, including audio mute, frame limiting and controller state.
 
-Because debugger access can eventually expose memory and application controls, the listener is local-only by default.
+Support follows the selected backend. PX86 implements unary calls only. Unsupported methods, including memory watches and read/write breakpoints, return `UNIMPLEMENTED`. A backend that only stores breakpoint records omits `breakpoints.exec`. Register values are little-endian and memory reads preserve guest byte order. Save and load report completion on the console thread. Restart acknowledges queuing.
+
+The HTTP/2 host uses the ASP.NET Core 10 shared framework. Run the independent loopback checks with `dotnet run --project Tests/Grpc -c Release`.
 
 ## Development status
 

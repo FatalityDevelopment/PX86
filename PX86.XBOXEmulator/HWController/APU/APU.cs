@@ -123,7 +123,7 @@ namespace PX86.XBOXEmulator.HWController
             switch (offset)
             {
                 case 0x1000: interruptStatus &= ~(value & ~1u); pic.SetInterrupt(PIC.IRQ.APU, IRQ); return 0;
-                case 0x200C: sampleCount = value & 0xFF; return 0;
+                case 0x200C: sampleCount = value; return 0;
                 case 0x1334:
                     // Front-end memory data uses the programmed physical address.
                     if (WriteRAM(registers[0x1324 / 4], value) < 0) return -2;
@@ -187,7 +187,9 @@ namespace PX86.XBOXEmulator.HWController
                     if (result != 0) { framePhase += frames * 2200000000; break; }
                     gp.StartFrame();
                     if ((epFrame++ & 7) == 0 && ep.Running) epFramePending = true;
-                    sampleCount = (sampleCount + 32) & 0xFF;
+                    // XGSCNT is the running 48 kHz sample clock (DirectSoundGetSampleTime),
+                    // a full 32-bit count; A/V sync and timed stream starts read it.
+                    sampleCount += 32;
                     frames--;
                 }
             }

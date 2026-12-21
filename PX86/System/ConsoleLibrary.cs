@@ -20,7 +20,8 @@ namespace PX86
         Dreamcast = 9,
         N64 = 10,
         GameBoyColor = 11,
-        NDS = 12
+        NDS = 12,
+        Saturn = 13
     }
 
     public class ConsoleLibrary
@@ -260,6 +261,12 @@ namespace PX86
                         existing.Enabled = registration.Enabled;
                         changed = true;
                     }
+                    if (string.IsNullOrEmpty(existing.FileExtensions) &&
+                        (registration.Type == (byte)PX86.Consoles.Saturn || registration.Type == (byte)PX86.Consoles.Dreamcast))
+                    {
+                        existing.FileExtensions = GetDefaultFileExtensions(registration.Type);
+                        changed = true;
+                    }
                     updated.Add(existing);
                 }
                 else
@@ -429,6 +436,14 @@ namespace PX86
                 extensions = string.Join(";", filters);
             }
 
+            if (type == (byte)PX86.Consoles.PS1 || type == (byte)PX86.Consoles.Saturn || type == (byte)PX86.Consoles.Dreamcast)
+            {
+                if (string.IsNullOrWhiteSpace(extensions)) extensions = GetDefaultFileExtensions(type);
+                var filters = new List<string>(extensions.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                if (!filters.Exists(e => e.Equals(".chd", StringComparison.OrdinalIgnoreCase))) filters.Add(".chd");
+                extensions = string.Join(";", filters);
+            }
+
             entry = new ConsoleEntry
             {
                 ConsoleType = type,
@@ -466,7 +481,7 @@ namespace PX86
         {
             return (PX86.Consoles)consoleType switch
             {
-                PX86.Consoles.PS1 => ".iso;.cue;.img;.exe",
+                PX86.Consoles.PS1 => ".iso;.cue;.img;.exe;.chd",
                 PX86.Consoles.PS2 => ".iso;.bin;.img;.elf",
                 PX86.Consoles.Xbox => ".iso;.xiso;.xbe",
                 PX86.Consoles.GameCube => ".iso;.gcm;.dol",
@@ -477,6 +492,9 @@ namespace PX86
                 PX86.Consoles.NES => ".nes",
                 PX86.Consoles.N64 => ".n64;.z64;.v64",
                 PX86.Consoles.NDS => ".nds",
+                PX86.Consoles.Sega => ".md;.gen;.bin",
+                PX86.Consoles.Saturn => ".cue;.iso;.chd",
+                PX86.Consoles.Dreamcast => ".gdi;.cue;.iso;.chd;.elf",
                 _ => string.Empty
             };
         }
@@ -499,6 +517,7 @@ namespace PX86
                 0x07 => 0x00C25752u, // Nintendo - red
                 0x08 => 0x003E78C7u, // SEGA - blue
                 0x09 => 0x00D7833Au, // Dreamcast - orange
+                0x0D => 0x004C69B7u, // Saturn - blue
                 _ => 0x00B8C4D0u  // Default - silver
             };
         }

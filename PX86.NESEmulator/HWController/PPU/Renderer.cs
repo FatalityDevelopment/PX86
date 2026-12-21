@@ -12,6 +12,7 @@ namespace PX86.NESEmulator.HWController
     // PPU timing, native-resolution rendering and Vulkan presentation belong here.
     public sealed unsafe partial class PPUVulkan : IDisposable
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         private const int FrameCount = 2;
         private const int NativeWidth = 256;
         private const int NativeHeight = 240;
@@ -481,7 +482,7 @@ namespace PX86.NESEmulator.HWController
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions,
             };
-            VkResult createDevice = instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device);
+            VkResult createDevice = gameplayCapture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device);
             if (createDevice != VkResult.Success)
             {
                 ErrorContext = $"vkCreateDevice failed: {createDevice}.";
@@ -538,8 +539,7 @@ namespace PX86.NESEmulator.HWController
         {
             instanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
             // The compute output is rendered at 256x240 and blitted into the window.
-            // Swapchain images are transfer destinations only; no render pass or
-            // transfer reads are performed on them.
+            // Rendering needs only TransferDst. PX86 adds TransferSrc for capture when supported.
             VkImageUsageFlags required = VkImageUsageFlags.TransferDst;
             if ((caps.supportedUsageFlags & required) != required)
             {
@@ -620,7 +620,7 @@ namespace PX86.NESEmulator.HWController
                 imageColorSpace = chosen.colorSpace,
                 imageExtent = extent,
                 imageArrayLayers = 1,
-                imageUsage = required,
+                imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -802,7 +802,7 @@ namespace PX86.NESEmulator.HWController
                 signalSemaphoreInfoCount = 2,
                 pSignalSemaphoreInfos = signals,
             };
-            VkResult submitCommands = api.vkQueueSubmit2(queue, submit, VkFence.Null);
+            VkResult submitCommands = gameplayCapture.Submit(api, queue, submit, VkFence.Null);
             if (submitCommands != VkResult.Success)
             {
                 ErrorContext = $"vkQueueSubmit2 for Nintendo NES frame failed: {submitCommands}.";
@@ -874,6 +874,7 @@ namespace PX86.NESEmulator.HWController
                 if (timeline != VkSemaphore.Null)
                     api.vkDestroySemaphore(timeline);
 
+                gameplayCapture.Dispose();
                 api.vkDestroyDevice();
                 device = VkDevice.Null;
             }

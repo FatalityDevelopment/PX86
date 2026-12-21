@@ -10,36 +10,48 @@ namespace PX86.NDSEmulator.ARM9
             public delegate* managed<ARM9, ref ICacheEntry, int> Exec;
         }
 
-        public ICacheEntry[][] RegionCaches = null!;
-        public XCacheEntry[][] RegionXCaches = null!;
+        public ICacheEntry*[] RegionCaches = null!;
+        public XCacheEntry*[] RegionXCaches = null!;
         public int CacheCounter, RecacheCounter;
         public bool[][] DecodedPages = null!;
 
-        public readonly ICacheEntry[] ARM9_RAM_Cache = new ICacheEntry[RAM.SIZE_MAIN_RAM / 2];
-        public readonly XCacheEntry[] ARM9_RAM_XCache = new XCacheEntry[RAM.SIZE_MAIN_RAM / 2];
-        public readonly ICacheEntry[] ARM9_SHARED_WRAM_Cache = new ICacheEntry[RAM.SIZE_SHARED_WRAM / 2];
-        public readonly XCacheEntry[] ARM9_SHARED_WRAM_XCache = new XCacheEntry[RAM.SIZE_SHARED_WRAM / 2];
-        public readonly ICacheEntry[] ARM9_BIOS9_Cache = new ICacheEntry[RAM.SIZE_ARM9_BIOS / 2];
-        public readonly XCacheEntry[] ARM9_BIOS9_XCache = new XCacheEntry[RAM.SIZE_ARM9_BIOS / 2];
-
-        public readonly ICacheEntry[] ARM9_ITCM_Cache = new ICacheEntry[RAM.SIZE_ITCM / 2];
-        public readonly XCacheEntry[] ARM9_ITCM_XCache = new XCacheEntry[RAM.SIZE_ITCM / 2];
+        // This processor's entries in UnifiedMemory: one per halfword of each region.
+        public static readonly ICacheEntry* ARM9_RAM_Cache = (ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ARM9_ICACHE);
+        public static readonly XCacheEntry* ARM9_RAM_XCache = (XCacheEntry*)(UnifiedMemory.Base + MemoryLayout.ARM9_XCACHE);
+        public static readonly ICacheEntry* ARM9_SHARED_WRAM_Cache = ARM9_RAM_Cache + RAM.SIZE_MAIN_RAM / 2;
+        public static readonly XCacheEntry* ARM9_SHARED_WRAM_XCache = ARM9_RAM_XCache + RAM.SIZE_MAIN_RAM / 2;
+        public static readonly ICacheEntry* ARM9_BIOS9_Cache = ARM9_SHARED_WRAM_Cache + RAM.SIZE_SHARED_WRAM / 2;
+        public static readonly XCacheEntry* ARM9_BIOS9_XCache = ARM9_SHARED_WRAM_XCache + RAM.SIZE_SHARED_WRAM / 2;
+        public static readonly ICacheEntry* ARM9_ITCM_Cache = ARM9_BIOS9_Cache + RAM.SIZE_ARM9_BIOS / 2;
+        public static readonly XCacheEntry* ARM9_ITCM_XCache = ARM9_BIOS9_XCache + RAM.SIZE_ARM9_BIOS / 2;
+        private static readonly int[] RegionEntries =
+        [
+            RAM.SIZE_MAIN_RAM / 2, RAM.SIZE_SHARED_WRAM / 2, 0, RAM.SIZE_ARM9_BIOS / 2, 0, 0, 0, RAM.SIZE_ITCM / 2, 0
+        ];
 
         private void InitICache()
         {
-            RegionCaches = [ARM9_RAM_Cache, ARM9_SHARED_WRAM_Cache, [], ARM9_BIOS9_Cache, [], [], [], ARM9_ITCM_Cache, []];
-            RegionXCaches = [ARM9_RAM_XCache, ARM9_SHARED_WRAM_XCache, [], ARM9_BIOS9_XCache, [], [], [], ARM9_ITCM_XCache, []];
-            DecodedPages = new bool[RegionCaches.Length][];
-            for (int i = 0; i < RegionCaches.Length; i++)
-                DecodedPages[i] = new bool[(RegionCaches[i].Length + 2047) >> 11];
+            RegionCaches = [ARM9_RAM_Cache, ARM9_SHARED_WRAM_Cache, null, ARM9_BIOS9_Cache, null, null, null, ARM9_ITCM_Cache, null];
+            RegionXCaches = [ARM9_RAM_XCache, ARM9_SHARED_WRAM_XCache, null, ARM9_BIOS9_XCache, null, null, null, ARM9_ITCM_XCache, null];
+            DecodedPages = new bool[RegionEntries.Length][];
+            for (int i = 0; i < RegionEntries.Length; i++)
+                DecodedPages[i] = new bool[(RegionEntries[i] + 2047) >> 11];
+        }
+
+        private void ClearICache()
+        {
+            new Span<ICacheEntry>(ARM9_RAM_Cache, MemoryLayout.ARM9_ICACHE_ENTRIES).Clear();
+            new Span<XCacheEntry>(ARM9_RAM_XCache, MemoryLayout.ARM9_ICACHE_ENTRIES).Clear();
+            foreach (bool[] pages in DecodedPages) Array.Clear(pages);
+            CacheCounter = RecacheCounter = 0;
         }
 
         public void InvalidateICacheWrite(int region, int offset)
         {
             if (!DecodedPages[region][offset >> 12]) return;
             int index = (offset & ~3) >> 1;
-            ICacheEntry[] instructions = RegionCaches[region];
-            XCacheEntry[] execution = RegionXCaches[region];
+            ICacheEntry* instructions = RegionCaches[region];
+            XCacheEntry* execution = RegionXCaches[region];
             // Preserve the decoded operands of a currently executing store.
             instructions[index].Width = 0;
             instructions[index + 1].Width = 0;

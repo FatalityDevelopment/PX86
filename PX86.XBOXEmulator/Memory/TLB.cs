@@ -11,7 +11,6 @@ namespace PX86.XBOXEmulator.Memory
         // The 4 KiB translation table lives in the CPU state allocation, so
         // emitted code reaches every entry at a fixed offset from R12.
         private uint* tlb;
-        private GCHandle flashPin;
         private Processor.RuntimeState* runState;
 
         internal TLB(Processor cpu) => this.cpu = cpu;
@@ -19,10 +18,9 @@ namespace PX86.XBOXEmulator.Memory
         internal void Init(Processor.RuntimeState* state)
         {
             runState = state;
-            flashPin = GCHandle.Alloc(ram.Flash, GCHandleType.Pinned);
             tlb = (uint*)((byte*)state + Processor.TLBOffset);
             state->MainRAM = ram.MainAddress;
-            state->FlashBacking = flashPin.AddrOfPinnedObject();
+            state->FlashBacking = (nint)(UnifiedMemory.Base + MemoryLayout.FLASH);
             state->TLB = (nint)tlb;
         }
 
@@ -35,6 +33,7 @@ namespace PX86.XBOXEmulator.Memory
         internal void InvalidateTranslations()
         {
             NativeMemory.Clear(tlb, (nuint)(4 << 20));
+            NativeMemory.Clear((byte*)runState + Processor.TLBChunksOffset, 128);
             JITx86_x86ia32.FastClearAll();
             JITx86_x86ia32.InvalidateTranslationBlocks();
         }
@@ -58,7 +57,6 @@ namespace PX86.XBOXEmulator.Memory
         public void Dispose()
         {
             tlb = null;
-            if (flashPin.IsAllocated) flashPin.Free();
             runState = null;
         }
 
@@ -181,10 +179,15 @@ namespace PX86.XBOXEmulator.Memory
                 return Load(address, source, data.Length);
         }
 
+        // Device DMA into RAM (IDE, APU, USB). A pending GPU result or a line an
+        // unpublished GPU batch still reads completes first, as for a CPU store:
+        // the deferred GPU must not see data written after its guest-time point.
+        internal static Func<uint, int, int>? DeviceWrite;
         internal int Load(uint address, byte* source, int length)
         {
             if (length < 0 || (ulong)address + (uint)length > RAM.SIZE_RAM) return Processor.HardwareUnavailable;
             if (length == 0) return 0;
+            if (DeviceWrite != null && DeviceWrite(address, length) < 0) return Processor.HardwareUnavailable;
             fixed (byte* destination = ram.MainRAM)
                 NativeDMA.Copy(source, destination + address, (nuint)length);
             JITx86_x86ia32.InvalidateRange(address, length);
@@ -205,7 +208,20 @@ namespace PX86.XBOXEmulator.Memory
         internal int ReadDebug(uint linear, out byte value)
         {
             value = 0;
-            uint physical = linear;
+            if (DebugPhysical(linear, out uint physical) < 0) return -2;
+            // A debugger must never acknowledge a guest interrupt by reading MMIO.
+            if (physical >= RAM.RAM_APERTURE && physical is not (>= 0xF0000000 and < 0xF8000000) &&
+                (physical < RAM.FLASH_BASE || !ram.ROMReady)) return -2;
+            int result = Read(physical, 8, out uint data);
+            value = (byte)data;
+            return result;
+        }
+
+        // The active translation of a linear address, without changing the
+        // TLB, page-table A/D bits, CR2 or LastError.
+        internal int DebugPhysical(uint linear, out uint physical)
+        {
+            physical = linear;
             if (cpu.Paging)
             {
                 uint cached = tlb[linear >> 12];
@@ -228,12 +244,7 @@ namespace PX86.XBOXEmulator.Memory
                     }
                 }
             }
-            // A debugger must never acknowledge a guest interrupt by reading MMIO.
-            if (physical >= RAM.RAM_APERTURE && physical is not (>= 0xF0000000 and < 0xF8000000) &&
-                (physical < RAM.FLASH_BASE || !ram.ROMReady)) return -2;
-            int result = Read(physical, 8, out uint data);
-            value = (byte)data;
-            return result;
+            return 0;
         }
 
         // Non-mutating page-table inspection for exception diagnostics.
@@ -336,6 +347,7 @@ namespace PX86.XBOXEmulator.Memory
                 JITx86_x86ia32.InvalidateTranslationBlocks(page, 1);
             }
             tlb[page] = (physical & 0xFFFFF000) | 1u | (write ? 4u : 0) | (large ? 8u : 0);
+            ((uint*)((byte*)runState + Processor.TLBChunksOffset))[page >> 15] |= 1u << (int)((page >> 10) & 31);
             return 0;
         }
     }

@@ -69,10 +69,10 @@ namespace PX86.PS1Emulator.CPU
         {
             string errDetails = "{CPU ERROR}\r\n";
 
-            if ((uint)runState->GlobalIndex < (uint)execRAM.Length)
+            if ((uint)runState->GlobalIndex < (uint)ExecWords(execRAM))
                 errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8}={execRAM[runState->GlobalIndex]:X8}=>{R3000A.Disassemble(execRAM[runState->GlobalIndex])}\r\n";
             else
-                errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8} (GlobalIndex {runState->GlobalIndex} out of execRAM bounds [{execRAM.Length}])\r\n";
+                errDetails += $"vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8} (GlobalIndex {runState->GlobalIndex} out of execRAM bounds [{ExecWords(execRAM)}])\r\n";
 
             errDetails += "Exception: ";
             switch (code)

@@ -5,7 +5,7 @@ using System;
 
 namespace PX86.PS2Emulator.HWController.SIO2
 {
-    internal sealed class Sio2ByteFifo
+    internal sealed unsafe class Sio2ByteFifo
     {
         private const int InitialCapacity = 256;
         private const uint IopRamBytes = 0x00200000u;

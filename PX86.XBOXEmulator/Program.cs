@@ -64,7 +64,7 @@ namespace PX86.XBOXEmulator
             hw = new HWController.HWController(cpu.memory.ram, cpu);
             renderer = new XboxVulkan(gs, hw.gpu);
             renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("XBOX", 100, renderer.Init) < 0)
             {
                 error = renderer.ErrorContext;
                 renderer.Dispose(); hw.Dispose(); cpu.Dispose(); return;
@@ -271,7 +271,10 @@ namespace PX86.XBOXEmulator
                     error = "Xbox direct XBE loading is not implemented.";
                     return HardwareUnavailable;
                 }
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+                cpu.ReapplyBreakpoints();
                 hw.smbus.smc.ShortAnimation = fast;
+                ResetDirectLaunch(fast);
                 SetFpsLimit(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
                 string? biosPath = Settings.GetString("bios_file", ConsoleName);
                 string? mcpxPath = Settings.GetString("mcpx_rom_file", ConsoleName);
@@ -314,6 +317,7 @@ namespace PX86.XBOXEmulator
                     hddPath = Path.Combine("Devices", "Consoles", ConsoleName, "HDD");
                 }
                 if (!Path.IsPathRooted(hddPath)) hddPath = Path.Combine(AppContext.BaseDirectory, hddPath);
+                SaveStates.CacheStore.RemoveUnused(Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "SaveStates"));
                 hw.ide.LogicalDVDCompatibility = Settings.GetString("logical_dvd_compatibility", ConsoleName) != "0";
                 if (hw.ide.Attach(hddPath, mountedDiscPath, eeprom, hw.pci.Revision, folderMode) < 0)
                 { error = hw.ide.LastError; return HardwareUnavailable; }
@@ -366,6 +370,21 @@ namespace PX86.XBOXEmulator
         }
 
         // IA-32 -> GP -> EP -> SystemAdvance -> GPU. Fixed guest slices.
+        private int PauseEmulator()
+        {
+            renderer.Stop();
+            GameConsole.Audio.Stop();
+            paused = true;
+            SavePersistentState(true);
+            // Capture the stopped CPU once, on the Pause command or a pausing breakpoint.
+            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions} EFLAGS={cpu.EFLAGS:X8}\n" +
+                $"EAX={cpu.GPr[0]:X8} ECX={cpu.GPr[1]:X8} EDX={cpu.GPr[2]:X8} EBX={cpu.GPr[3]:X8} ESP={cpu.GPr[4]:X8} EBP={cpu.GPr[5]:X8} ESI={cpu.GPr[6]:X8} EDI={cpu.GPr[7]:X8}\n" +
+                $"CR0={cpu.CR0:X8} CR3={cpu.CR3:X8} CR4={cpu.CR4:X8} VBS={hw.gpu.VBlankStartCount} SMBus={hw.smbus.CompletedTransfers}/{hw.smbus.FailedTransfers}");
+            ReadDebugState();
+            return 0;
+        }
+
         private int RunEmulator()
         {
             long target = limitFPS ? Stopwatch.GetTimestamp() : 0, remainder = 0, throttleCycles = 0;
@@ -384,17 +403,7 @@ namespace PX86.XBOXEmulator
                     case CrossThreadCMD.CMD.None: break;
                     case CrossThreadCMD.CMD.Pause:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        renderer.Stop();
-                        GameConsole.Audio.Stop();
-                        paused = true;
-                        SavePersistentState(true);
-                        // Capture the stopped CPU once, on the existing Pause command.
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                            $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions} EFLAGS={cpu.EFLAGS:X8}\n" +
-                            $"EAX={cpu.GPr[0]:X8} ECX={cpu.GPr[1]:X8} EDX={cpu.GPr[2]:X8} EBX={cpu.GPr[3]:X8} ESP={cpu.GPr[4]:X8} EBP={cpu.GPr[5]:X8} ESI={cpu.GPr[6]:X8} EDI={cpu.GPr[7]:X8}\n" +
-                            $"CR0={cpu.CR0:X8} CR3={cpu.CR3:X8} CR4={cpu.CR4:X8} VBS={hw.gpu.VBlankStartCount} SMBus={hw.smbus.CompletedTransfers}/{hw.smbus.FailedTransfers}");
-                        ReadDebugState();
-                        return 0;
+                        return PauseEmulator();
                     case CrossThreadCMD.CMD.Stop:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         Stop(); CrossThreadCMD.SendUI("stop"); return 0;
@@ -482,8 +491,11 @@ namespace PX86.XBOXEmulator
                 bool timed = SystemMetrics.BeginSlice();
                 long phase = timed ? Stopwatch.GetTimestamp() : 0;
                 ulong doubleFaults = cpu.ExceptionCounts[8];
+                if (launchStage != LaunchStage.Off) PollDirectLaunch();
+                if (cpu.BreakpointRequestsPending) cpu.ApplyBreakpointRequests();
                 int cycles = cpu.RunSlice(CpuSliceCycles, hw);
                 if (timed) SystemMetrics.Mark(ref SystemMetrics.Cpu, cycles, phase);
+                if (cycles == Processor.BreakPointOperation) return PauseEmulator();
                 if (cycles < 0)
                 {
                     if (cpu.runState->NativeFailure != 0)
@@ -613,7 +625,9 @@ namespace PX86.XBOXEmulator
                             {
                                 // Pacing waits are host time only. GPU barriers are
                                 // resolved inside the slice, so nothing is serviced here.
-                                Thread.SpinWait(16);
+                                // Sleep (high-resolution timer, short chunks) until about
+                                // 1 ms before the target; spin only the remainder.
+                                if (!PacingSleep(waitTarget - Stopwatch.GetTimestamp())) Thread.SpinWait(16);
                             }
                         }
                     }
@@ -698,7 +712,7 @@ namespace PX86.XBOXEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.Xbox, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.Xbox, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.Xbox, PX86.Menus.ConsoleSettings.Xbox.Console, "Console-02.png",
                 new PX86.Menus.ConsoleSettings.Xbox(),
                 [

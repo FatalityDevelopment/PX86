@@ -20,8 +20,6 @@ namespace PX86.PS2Emulator.IOP
 
         public bool EnableBreakpoints = false;
 
-        public byte[] iopBreakPoints = new byte[524288];
-
         public MemoryWatcher[] memWatch = new MemoryWatcher[0];
         public MemoryRangeWatcher memRangeWatch;
 

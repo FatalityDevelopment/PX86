@@ -44,22 +44,37 @@ namespace PX86.GBAEmulator.CPU
 
         private unsafe sealed partial class NoBios
         {
+            // Same 31-byte record as before IRQ frames moved onto the IRQ stack. Kind 2 carries the
+            // wait address; kinds 0/1 are older states (1 = ISR in flight with its frame stored here).
+            private const byte StateKind = 2;
+
             internal void DumpState(BinaryWriter writer)
             {
                 writer.Write(WaitMask);
-                writer.Write(IRQActive);
-                writer.Write(hleIRQReturn);
-                writer.Write(hleIRQStatus);
-                foreach (uint value in hleIRQSaved) writer.Write(value);
+                writer.Write(StateKind);
+                writer.Write(WaitAddress);
+                for (int i = 0; i < 6; i++) writer.Write(0u);
             }
 
             internal void LoadState(BinaryReader reader)
             {
                 WaitMask = reader.ReadUInt16();
-                IRQActive = reader.ReadBoolean();
-                hleIRQReturn = reader.ReadUInt32();
-                hleIRQStatus = reader.ReadUInt32();
-                for (int i = 0; i < hleIRQSaved.Length; i++) hleIRQSaved[i] = reader.ReadUInt32();
+                byte kind = reader.ReadByte();
+                uint address = reader.ReadUInt32();
+                uint status = reader.ReadUInt32();
+                Span<uint> saved = stackalloc uint[5];
+                for (int i = 0; i < saved.Length; i++) saved[i] = reader.ReadUInt32();
+
+                if (kind == StateKind)
+                {
+                    WaitAddress = address;
+                    return;
+                }
+
+                // Older states waited at the IRQ return address, or at PC when no ISR was running.
+                WaitAddress = WaitMask == 0 ? NotWaiting : kind == 1 ? address : cpu.runState->Address;
+                if (kind == 1)
+                    ConvertLegacyIRQ(address, status, saved);
             }
         }
 

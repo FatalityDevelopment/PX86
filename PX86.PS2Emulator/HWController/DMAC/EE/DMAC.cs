@@ -29,8 +29,6 @@ namespace PX86.PS2Emulator.HWController
 
         private static readonly Action ResumeIpuFromCallback = ResumeIpuFromEvent;
         private static readonly Action ResumeIpuToCallback = ResumeIpuToEvent;
-        private static readonly Action<object> CompleteAtomicRequestCallback = CompleteAtomicRequestEvent;
-        private static readonly Action<int> TryStartNextRequestCallback = TryStartNextRequestEvent;
 
         // Hardware DMAC arbitrates active channels in small bus slices. Channel 2 (GIF)
         // previously walked its ENTIRE source chain in one activation ("full enqueue"),
@@ -46,43 +44,14 @@ namespace PX86.PS2Emulator.HWController
         // 48616. Arbitration was never the bottleneck. PS2_GIFSLICE=1 to re-enable.
         private const uint GIF_SLICE_RESUME_TICKS = 1;
 
-        private static void ResumeIpuFromEvent()
-        {
-            ipu3ResumeScheduled = false;
-            ipuPumpWant3 = true;
-            PumpIpu();
-        }
+        // The IPU channels' fallback re-polls: native event kinds; these are their names in
+        // a save state (and what an event of that name runs).
+        private static void ResumeIpuFromEvent() => ((delegate* unmanaged<ulong, void>)DmacNative.IpuFromEventEntry)(0);
 
-        private static void ResumeIpuToEvent()
-        {
-            ipu4ResumeScheduled = false;
-            ipuPumpWant4 = true;
-            PumpIpu();
-        }
+        private static void ResumeIpuToEvent() => ((delegate* unmanaged<ulong, void>)DmacNative.IpuToEventEntry)(0);
 
 
 
-
-
-        private static void CompleteAtomicRequestEvent(object state)
-        {
-            Dmac d = instance;
-            DmaRequest request = state as DmaRequest;
-            if (d == null || request == null)
-                return;
-
-            int channel = request.Channel;
-            if (d.activeRequests[channel] != request)
-                return;
-
-            d.CompleteActiveRequest(request);
-            d.StartNextRequestAfterCompletion(channel);
-        }
-
-        private static void TryStartNextRequestEvent(int channel)
-        {
-            instance?.TryStartNextRequest(channel);
-        }
 
 
         // A request's state, in native memory so the emitted VIF1 MFIFO walk reads and
@@ -115,10 +84,29 @@ namespace PX86.PS2Emulator.HWController
             [System.Runtime.InteropServices.FieldOffset(0x58)] public uint VifChainTagAddr;
         }
 
-        internal sealed unsafe class DmaRequest
+        // A channel's request: a handle on the channel's block in DmacState. The EE DMAC has
+        // no per-channel command FIFO (QueueDMA refuses a start while one is active or
+        // queued), so each channel owns exactly one block; the handle carries the sequence it
+        // was taken at, so a handle to a request that has since ended compares unequal to
+        // the channel's next one.
+        internal readonly unsafe struct DmaRequest : IEquatable<DmaRequest>
         {
-            internal readonly DmaRequestNative* N =
-                (DmaRequestNative*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(DmaRequestNative));
+            internal readonly DmaRequestNative* N;
+            private readonly ulong taken;
+
+            internal DmaRequest(DmaRequestNative* n)
+            {
+                N = n;
+                taken = n != null ? n->Sequence : 0;
+            }
+
+            public bool IsNull => N == null;
+
+            public bool Equals(DmaRequest other) => N == other.N && taken == other.taken;
+            public override bool Equals(object obj) => obj is DmaRequest other && Equals(other);
+            public override int GetHashCode() => ((nint)N).GetHashCode() ^ taken.GetHashCode();
+            public static bool operator ==(DmaRequest a, DmaRequest b) => a.Equals(b);
+            public static bool operator !=(DmaRequest a, DmaRequest b) => !a.Equals(b);
 
             public ulong Sequence { get => N->Sequence; set => N->Sequence = value; }
             public int Channel { get => N->Channel; set => N->Channel = value; }
@@ -135,12 +123,11 @@ namespace PX86.PS2Emulator.HWController
             // Set for the whole duration of a channel handler that walks a cursor the
             // handler itself writes back only at the end (VIF's chain walk, the IPU
             // channels' MADR/QWC accounting). A device can wake its own channel from
-            // inside that walk -- HardwareEventScheduler dispatches a 0-tick Schedule
-            // in-line -- and a second entry would restart the transfer from the stale
-            // registers the first entry has not committed yet. ResumeChannel refuses
-            // to re-enter while this is set.
-            public bool HandlerExecuting { get => N->HandlerExecuting != 0; set => N->HandlerExecuting = value ? 1 : 0; }
-            public bool VifChainResume { get => N->VifChainResume != 0; set => N->VifChainResume = value ? 1 : 0; }
+            // inside that walk -- a 0-tick event runs in-line -- and a second entry would
+            // restart the transfer from the stale registers the first entry has not
+            // committed yet. ResumeChannel refuses to re-enter while this is set.
+            public bool HandlerExecuting { get => N != null && N->HandlerExecuting != 0; set => N->HandlerExecuting = value ? 1 : 0; }
+            public bool VifChainResume { get => N != null && N->VifChainResume != 0; set => N->VifChainResume = value ? 1 : 0; }
             public bool VifChainMfifoResume { get => N->VifChainMfifoResume != 0; set => N->VifChainMfifoResume = value ? 1 : 0; }
             public bool VifChainSkipTte { get => N->VifChainSkipTte != 0; set => N->VifChainSkipTte = value ? 1 : 0; }
             public bool VifChainPlainPayloadResume { get => N->VifChainPlainPayloadResume != 0; set => N->VifChainPlainPayloadResume = value ? 1 : 0; }
@@ -151,8 +138,63 @@ namespace PX86.PS2Emulator.HWController
             public uint VifChainTagAddr { get => N->VifChainTagAddr; set => N->VifChainTagAddr = value; }
         }
 
-        private readonly PendingQueueTable pending = new PendingQueueTable();
-        private readonly ActiveRequestTable activeRequests = new ActiveRequestTable();
+        // The DMAC's whole state but its registers (HW_REGS) and DmacRuntimeState: blittable,
+        // shared by the managed DMAC and emitted code, saved as it stands.
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        internal unsafe struct DmacState
+        {
+            public fixed byte Blocks[10 * 0x60];        // DmaRequestNative per channel
+            public uint ActiveMask;                     // the channel's block is its active request
+            public uint PendingMask;                    // ... a queued start
+            public uint ActivePumpMask;
+            public uint PendingStartMask;
+            public int StallControl;
+            public int StallDrain;
+            public ulong NextSequence;
+            public ulong LastPumpBudgetBytes;
+            public fixed ulong ByteCredit[10];
+            public fixed int CompletionDelay[10];
+            public fixed uint TerminalResumeChcr[10];
+            public fixed uint TerminalResumeTadr[10];
+            public fixed byte ScheduledCompletion[10];
+            public fixed byte DmaActive[10];
+            public fixed byte TerminalResumeRetired[10];
+            public fixed byte AtomicResumeScheduled[10];
+            public byte Ipu3ResumeScheduled;
+            public byte Ipu4ResumeScheduled;
+            public byte IpuPumpActive;
+            public byte IpuPumpWant3;
+            public byte IpuPumpWant4;
+            public byte GifDrainWait;
+            public byte GifDmaAwaitingPath3Retirement;
+            public byte GifDmaFinishAfterRetirement;
+        }
+
+        internal static readonly DmacState* S =
+            (DmacState*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(DmacState));
+
+        private static DmaRequestNative* Block(int channel) => (DmaRequestNative*)S->Blocks + channel;
+
+        // Typed views of DmacState's per-channel arrays, so the call sites index them as before.
+        internal readonly unsafe struct FlagView
+        {
+            private readonly byte* p;
+            internal FlagView(byte* p) => this.p = p;
+            public bool this[int i] { get => p[i] != 0; set => p[i] = (byte)(value ? 1 : 0); }
+            public int Length => 10;
+            public void Clear() => System.Runtime.InteropServices.NativeMemory.Clear(p, 10);
+            internal byte* Pointer => p;
+        }
+
+        internal readonly unsafe struct View<T> where T : unmanaged
+        {
+            private readonly T* p;
+            internal View(T* p) => this.p = p;
+            public ref T this[int i] => ref p[i];
+            public int Length => 10;
+            public void Clear() => System.Runtime.InteropServices.NativeMemory.Clear(p, (nuint)(10 * sizeof(T)));
+            internal T* Pointer => p;
+        }
 
         // The DMAC state the emitted VIF1 MFIFO walk reads and writes: each channel's active
         // request (its native block), the MFIFO drain channel, D_ENABLE, the last VIF1
@@ -181,68 +223,70 @@ namespace PX86.PS2Emulator.HWController
             [System.Runtime.InteropServices.FieldOffset(0x118)] public ulong VifGifOd2Count;
         }
 
-        // pending[channel]: the requests queued behind the active one, with each queue's
-        // count in DmacRuntimeState.PendingCount (the walk's tag latch updates queued
-        // requests too, so it hands a channel with any queued back to managed code).
-        internal sealed class PendingQueue
+        // pending[channel]: a start queued behind the channel (while the DMAC is disabled),
+        // the channel's block with its PendingMask bit; its count also in
+        // DmacRuntimeState.PendingCount (the emitted walk reads it).
+        internal readonly struct PendingQueue
         {
-            private readonly Queue<DmaRequest> queue = new Queue<DmaRequest>(4);
             private readonly int channel;
             public PendingQueue(int channel) => this.channel = channel;
-            public int Count => Native->PendingCount[channel];
+            public int Count => (int)((S->PendingMask >> channel) & 1u);
             public void Enqueue(DmaRequest request)
             {
-                queue.Enqueue(request);
-                Native->PendingCount[channel] = queue.Count;
+                S->PendingMask |= 1u << channel;
+                Native->PendingCount[channel] = 1;
             }
             public DmaRequest Dequeue()
             {
-                DmaRequest request = queue.Dequeue();
-                Native->PendingCount[channel] = queue.Count;
-                return request;
+                S->PendingMask &= ~(1u << channel);
+                Native->PendingCount[channel] = 0;
+                return new DmaRequest(Block(channel));
             }
-            public Queue<DmaRequest>.Enumerator GetEnumerator() => queue.GetEnumerator();
+            public DmaRequest Peek() => new DmaRequest(Block(channel));
         }
 
-        internal sealed class PendingQueueTable
+        internal readonly struct PendingQueueTable
         {
-            private readonly PendingQueue[] queues = new PendingQueue[10];
-            public PendingQueueTable()
-            {
-                for (int i = 0; i < queues.Length; i++)
-                    queues[i] = new PendingQueue(i);
-            }
-            public PendingQueue this[int channel] => queues[channel];
+            public PendingQueue this[int channel] => new PendingQueue(channel);
         }
 
         internal static readonly DmacRuntimeState* Native =
             (DmacRuntimeState*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(DmacRuntimeState));
 
-        // activeRequests[channel], with each assignment publishing the request's native
-        // block in DmacRuntimeState.Active.
-        internal sealed class ActiveRequestTable
+        // activeRequests[channel]: the channel's block while its ActiveMask bit is set, each
+        // assignment also publishing it in DmacRuntimeState.Active (the emitted walk's view).
+        internal readonly struct ActiveRequestTable
         {
-            private readonly DmaRequest[] requests = new DmaRequest[10];
-            public int Length => requests.Length;
+            public int Length => 10;
             public DmaRequest this[int channel]
             {
-                get => requests[channel];
+                get => (S->ActiveMask & (1u << channel)) != 0 ? new DmaRequest(Block(channel)) : default;
                 set
                 {
-                    requests[channel] = value;
-                    Native->Active[channel] = value != null ? (ulong)value.N : 0;
+                    if (value.IsNull)
+                    {
+                        S->ActiveMask &= ~(1u << channel);
+                        Native->Active[channel] = 0;
+                    }
+                    else
+                    {
+                        S->ActiveMask |= 1u << channel;
+                        Native->Active[channel] = (ulong)value.N;
+                    }
                 }
             }
         }
-        private readonly Stack<DmaRequest> requestPool = new Stack<DmaRequest>(10 * 4);
-        private const uint PumpableChannelMask = (1u << 7) | (1u << 8) | (1u << 9);
-        private uint activePumpMask;
-        private uint pendingStartMask;
 
-        private readonly ulong[] dmaByteCredit = GC.AllocateArray<ulong>(10, pinned: true);
-        private ulong nextSequence;
-        private readonly bool[] scheduledCompletion = GC.AllocateArray<bool>(10, pinned: true);
-        private readonly int[] completionDelay = new int[10];
+        private readonly PendingQueueTable pending = new PendingQueueTable();
+        private readonly ActiveRequestTable activeRequests = new ActiveRequestTable();
+        private const uint PumpableChannelMask = (1u << 7) | (1u << 8) | (1u << 9);
+        private uint activePumpMask { get => S->ActivePumpMask; set => S->ActivePumpMask = value; }
+        private uint pendingStartMask { get => S->PendingStartMask; set => S->PendingStartMask = value; }
+
+        private View<ulong> dmaByteCredit = new View<ulong>(S->ByteCredit);
+        private ulong nextSequence { get => S->NextSequence; set => S->NextSequence = value; }
+        private FlagView scheduledCompletion = new FlagView(S->ScheduledCompletion);
+        private View<int> completionDelay = new View<int>(S->CompletionDelay);
 
 
 
@@ -288,20 +332,20 @@ namespace PX86.PS2Emulator.HWController
         internal static bool DeviceTransfersEnabled => instance != null && !instance.DmaGloballyDisabled;
 
         // The VIF1 channel handler is walking the chain right now (see ExecuteQueuedVu).
-        internal static bool Vif1HandlerExecuting => instance != null && instance.activeRequests[1] is { HandlerExecuting: true };
+        internal static bool Vif1HandlerExecuting => instance != null && instance.activeRequests[1].HandlerExecuting;
 
         private int mfifoDrainChannel { get => Native->MfifoDrainChannel; set => Native->MfifoDrainChannel = value; }
-        private int stallControl;
-        private int stallDrain;
+        private int stallControl { get => S->StallControl; set => S->StallControl = value; }
+        private int stallDrain { get => S->StallDrain; set => S->StallDrain = value; }
 
-        private readonly bool[] dmaActive = GC.AllocateArray<bool>(10, pinned: true);
+        private FlagView dmaActive = new FlagView(S->DmaActive);
 
         // CHCR[31:16] contains the most recently consumed source-chain tag.
         // After an END/REFE tag with QWC=0, repeated low-half STR writes can
         // otherwise re-arm a "new" DMA using the old terminal tag and stale TADR.
-        private readonly bool[] terminalResumeRetired = GC.AllocateArray<bool>(10, pinned: true);
-        private readonly uint[] terminalResumeChcr = new uint[10];
-        private readonly uint[] terminalResumeTadr = new uint[10];
+        private FlagView terminalResumeRetired = new FlagView(S->TerminalResumeRetired);
+        private View<uint> terminalResumeChcr = new View<uint>(S->TerminalResumeChcr);
+        private View<uint> terminalResumeTadr = new View<uint>(S->TerminalResumeTadr);
         private static ulong* qwordsToDeviceCount => Native->QwordsToDevice;
         private ulong maxVifGifAllAtOnceTransferBytes { get => Native->MaxVifGifAllAtOnceBytes; set => Native->MaxVifGifAllAtOnceBytes = value; }
         private ulong vifGifOverBudgetTransferCount { get => Native->VifGifOverBudgetCount; set => Native->VifGifOverBudgetCount = value; }
@@ -314,63 +358,45 @@ namespace PX86.PS2Emulator.HWController
         // Sized for the largest transfer one DMA request can carry (QWC is 16 bits), once,
         // so the copy path never allocates.
         private ulong[] dmaQwordCopyBuffer = new ulong[0x10000 * 2];
-        private readonly uint[] dmaDiscardBuffer = new uint[1024];
+        private readonly uint[] dmaDiscardBuffer = GC.AllocateArray<uint>(1024, pinned: true);
         private const ulong DiagnosticEeDmaPumpBudgetBytes = 2048ul * 8ul;
-        private ulong lastEeDmaPumpBudgetBytes = DiagnosticEeDmaPumpBudgetBytes;
+        private ulong lastEeDmaPumpBudgetBytes { get => S->LastPumpBudgetBytes; set => S->LastPumpBudgetBytes = value; }
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private DmaRequest RentRequest()
+        // The channel's block, cleared, for a new request.
+        private static DmaRequest TakeBlock(int channel)
         {
-            return requestPool.Count != 0 ? requestPool.Pop() : new DmaRequest();
+            System.Runtime.InteropServices.NativeMemory.Clear(Block(channel), (nuint)sizeof(DmaRequestNative));
+            return new DmaRequest(Block(channel));
         }
 
+        // A request that left its channel: its block cleared.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private void ReturnRequest(DmaRequest request)
         {
-            if (request == null)
+            if (request.IsNull)
                 return;
-            request.Sequence = 0;
-            request.Channel = 0;
-            request.Madr = 0;
-            request.Qwc = 0;
-            request.Chcr = 0;
-            request.Tadr = 0;
-            request.Sadr = 0;
-            request.Started = false;
-            request.ForceCompleteOnly = false;
-            request.CompletionScheduled = false;
-            request.DeviceArmed = false;
-            request.ChainTerminalAfterPayload = false;
-            request.HandlerExecuting = false;
-            request.VifChainResume = false;
-            request.VifChainMfifoResume = false;
-            request.VifChainSkipTte = false;
-            request.VifChainPlainPayloadResume = false;
-            request.VifChainPayloadResume = false;
-            request.VifChainDone = false;
-            request.VifChainResumeScheduled = false;
-            request.VifChainChcr = 0;
-            request.VifChainTagAddr = 0;
-            requestPool.Push(request);
+            System.Runtime.InteropServices.NativeMemory.Clear(request.N, (nuint)sizeof(DmaRequestNative));
         }
 
         // The per-channel flags the emitted SPR kick writes (all pinned for the instance's life).
         internal void PublishChannelFlags(out byte* active, out byte* terminalRetired, out byte* atomicResume,
             out ulong* byteCredit, out byte* scheduled)
         {
-            active = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref dmaActive[0]);
-            terminalRetired = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref terminalResumeRetired[0]);
-            atomicResume = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref atomicResumeScheduled[0]);
-            byteCredit = (ulong*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref dmaByteCredit[0]);
-            scheduled = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref scheduledCompletion[0]);
+            active = S->DmaActive;
+            terminalRetired = S->TerminalResumeRetired;
+            atomicResume = S->AtomicResumeScheduled;
+            byteCredit = S->ByteCredit;
+            scheduled = S->ScheduledCompletion;
         }
 
         public Dmac(HWController HW)
         {
             hw = HW;
             instance = this;
+            System.Runtime.InteropServices.NativeMemory.Clear(S, (nuint)sizeof(DmacState));
             for (int i = 0; i < activeRequests.Length; i++)
-                activeRequests[i] = null;
+                activeRequests[i] = default;
+            lastEeDmaPumpBudgetBytes = DiagnosticEeDmaPumpBudgetBytes;
             mfifoDrainChannel = -1;
             atomicResumeEvent = AtomicResumeEvent;
             enable = DMAC_ENABLE_RESET;
@@ -390,11 +416,15 @@ namespace PX86.PS2Emulator.HWController
             for (int i = 0; i < dmaActive.Length; i++)
                 dmaActive[i] = false;
 
-            // Avoid first-use GC pressure when several channels arm together.
-            for (int i = 0; i < 40; i++)
-                requestPool.Push(new DmaRequest());
-
             RegisterDefaultChannelHandlers();
+            DmacNative.Build();
+            DmacNative.BuildSprChannels();
+            // The native DMAC's event kinds, named in save states by the managed callbacks.
+            HardwareEventScheduler.RegisterNativeAlias(DmacNative.CompleteEventKind, CompleteScheduledEvent);
+            HardwareEventScheduler.RegisterNativeAlias(DmacNative.AtomicResumeEventKind, atomicResumeEvent);
+            DmacNative.BuildIpuChannels();
+            HardwareEventScheduler.RegisterNativeActionAlias(DmacNative.IpuFromEventKind, ResumeIpuFromCallback);
+            HardwareEventScheduler.RegisterNativeActionAlias(DmacNative.IpuToEventKind, ResumeIpuToCallback);
         }
 
         public void Reset()
@@ -412,12 +442,12 @@ namespace PX86.PS2Emulator.HWController
             gifDmaAwaitingPath3Retirement = false;
             gifDmaFinishAfterRetirement = false;
 
-            Array.Clear(dmaActive);
-            Array.Clear(dmaByteCredit);
-            Array.Clear(atomicResumeScheduled);
-            Array.Clear(terminalResumeRetired);
-            Array.Clear(terminalResumeChcr);
-            Array.Clear(terminalResumeTadr);
+            dmaActive.Clear();
+            dmaByteCredit.Clear();
+            atomicResumeScheduled.Clear();
+            terminalResumeRetired.Clear();
+            terminalResumeChcr.Clear();
+            terminalResumeTadr.Clear();
             System.Runtime.InteropServices.NativeMemory.Clear(qwordsToDeviceCount, 10 * sizeof(ulong));
             maxVifGifAllAtOnceTransferBytes = 0;
             vifGifOverBudgetTransferCount = 0;
@@ -485,34 +515,17 @@ namespace PX86.PS2Emulator.HWController
         private readonly ChannelMode[] channelMode = new ChannelMode[10];
         private readonly ChannelHandler[] handlers = new ChannelHandler[10];
         // Pinned: the emitted SPR kick (SprKickX86) leaves its channel's flags at rest.
-        private readonly bool[] atomicResumeScheduled = GC.AllocateArray<bool>(10, pinned: true);
+        private FlagView atomicResumeScheduled = new FlagView(S->AtomicResumeScheduled);
 
         public void SetChannelMode(int channel, ChannelMode mode) => channelMode[channel] = mode;
         internal void SetHandler(int channel, ChannelHandler handler) => handlers[channel] = handler;
 
-        private void ScheduleAtomicResume(int channel)
-        {
-            DmaRequest request = activeRequests[channel];
-            if (request == null || request.CompletionScheduled || atomicResumeScheduled[channel])
-                return;
-            atomicResumeScheduled[channel] = true;
-            // The request is identified by its sequence -- unique per request, and reset
-            // when a pooled request is returned -- so the event carries (sequence, channel)
-            // as its state through a delegate built once, instead of a closure per retry.
-            hw.ScheduleEvent(1u, atomicResumeEvent, (request.Sequence << 4) | (uint)channel);
-        }
+        private void ScheduleAtomicResume(int channel) => DmacNative.ScheduleAtomicResume(channel);
 
         private readonly Action<ulong> atomicResumeEvent;
 
-        private void AtomicResumeEvent(ulong state)
-        {
-            int channel = (int)(state & 0xFu);
-            DmaRequest request = activeRequests[channel];
-            if (request == null || request.Sequence != state >> 4 || request.CompletionScheduled)
-                return;
-            atomicResumeScheduled[channel] = false;
-            ResumeChannel(channel);
-        }
+        // The native DMAC's atomic-resume event kind; this is its name in save states.
+        private void AtomicResumeEvent(ulong state) => DmacNative.AtomicResumeEvent(state);
 
         // The emitted VIF1 MFIFO walk (VIFx86Walk), published by VIFx86.Initialize: channel 1's
         // handler for the MFIFO drain, run by ResumeChannel below.
@@ -560,24 +573,60 @@ namespace PX86.PS2Emulator.HWController
         internal static readonly nint NativeVif1ResumeAfterWalkEntry =
             (nint)(delegate* unmanaged[Cdecl]<int, ulong, void>)&NativeVif1ResumeAfterWalk;
 
-        public void ResumeChannel(int channel)
+        public void ResumeChannel(int channel) => DmacNative.Resume(channel);
+
+        // The native DMAC's channel resume after its emitted part declined: the managed
+        // handler, its completion, a bus error's abort.
+        internal void RunHandlerOnlyFromNative(int channel)
         {
-            if (DmaGloballyDisabled)
-                return;
-
             DmaRequest request = activeRequests[channel];
-            if (request == null || request.CompletionScheduled || request.HandlerExecuting)
-                return;
-
-            uint chcr = RAM.HW_REGS[(GetChannelBase(channel) + CHCR) >> 2];
-            if ((chcr & CHCR_START) == 0)
-                return;
-
             ChannelHandler handler = handlers[channel];
             if (handler == null)
                 return;
+            ulong budget = ulong.MaxValue;
+            byte traceChannel = DmaTrace.CurrentChannel;
+            DmaTrace.CurrentChannel = (byte)channel;
+            try
+            {
+                if (handler(request, ref budget))
+                    CompleteDMA(channel);
+            }
+            catch (DmaBusErrorException)
+            {
+                AbortBusError(channel);
+            }
+            DmaTrace.CurrentChannel = traceChannel;
+        }
+
+        // The native DMAC runs a managed device's handler: a start (the handler, its
+        // completion, a bus error's abort), or a resume (VIF1's emitted walk first, as
+        // ResumeChannel always ran it).
+        internal void RunHandlerFromNative(int channel, bool resume)
+        {
+            DmaRequest request = activeRequests[channel];
+            ChannelHandler handler = handlers[channel];
+            if (handler == null)
+            {
+                if (!resume)
+                    throw new InvalidOperationException($"EE DMA{channel} has no handler registered -- call SetHandler({channel}, ...) first.");
+                return;
+            }
 
             ulong budget = ulong.MaxValue;
+            if (!resume)
+            {
+                try
+                {
+                    if (handler(request, ref budget))
+                        CompleteDMA(channel);
+                }
+                catch (DmaBusErrorException)
+                {
+                    AbortBusError(channel);
+                }
+                return;
+            }
+
             ulong beforeDirect = channel == 1 ? hw.vif.Vif1DirectQwordCount : 0;
             byte traceChannel = DmaTrace.CurrentChannel;
             DmaTrace.CurrentChannel = (byte)channel;
@@ -602,7 +651,6 @@ namespace PX86.PS2Emulator.HWController
                 AbortBusError(channel);
             }
             DmaTrace.CurrentChannel = traceChannel;
-            // No implicit retry here either -- see the matching note in StartRequest.
         }
 
     }

@@ -185,10 +185,61 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x47, 0x39, 0x7c, mapSib, 24);                         // cmp [map+r9+flags],r15d
             int tagMiss = Near(0x85);
             if (store) Bytes(0x43, 0x2b, 0x54, mapSib, 0x00);            // sub edx,[map+r9+vBase]
+            Span<int> laneMisses = stackalloc int[n];
+            laneMisses.Clear();
             for (int k = 0; k < n; k++)
             {
                 ref readonly Assembly.ICacheEntry op = ref ops[first + k];
                 groupOffsets[k] = k == 0 ? groupOffsets[0] : length;
+                // Two adjacent float PSQ loads share the exponent check.
+                // A special lane joins the existing cold path at this pair,
+                // after any earlier loads have already committed.
+                if (op.Index == Assembly.OpIndexes.ASM_PSQ_L && k + 1 < n &&
+                    ops[first + k + 1].Index == op.Index && ops[first + k + 1].W == op.W &&
+                    GroupDisplacement(in ops[first + k + 1]) == GroupDisplacement(in op) + (op.W == 0 ? 8 : 4) &&
+                    System.Runtime.Intrinsics.X86.Avx.IsSupported)
+                {
+                    if (op.W == 0) Bytes(0x41, 0x0f, 0x10);          // movups xmm0,[RAM]
+                    else Bytes(0xf3, 0x41, 0x0f, 0x7e);              // movq xmm0,[RAM]
+                    GroupRamOperand(GroupDisplacement(in op) - floor);
+                    if (fpRunActive)
+                    {
+                        EmitRunLaneCheck(gqrFails, paired: true);
+                        laneMisses[k] = gqrFails[^1];
+                        gqrFails.RemoveAt(gqrFails.Count - 1);
+                    }
+                    Bytes(0x0f, 0x5a, 0xc8);                         // cvtps2pd xmm1,xmm0
+                    if (op.W != 0)
+                    {
+                        Bytes(0x66, 0x0f, 0x28, 0xc1);               // movapd xmm0,xmm1
+                        Bytes(0x66, 0x0f, 0x14, 0x0d); RipConstant(QuantScaleConstant(0));
+                    }
+                    Bytes(0x66, 0x0f, 0x11, 0x89); Dword(128 + op.Rd * 16);
+                    groupOffsets[++k] = length;
+                    if (op.W == 0)
+                    {
+                        Bytes(0x0f, 0x12, 0xc0);                     // movhlps xmm0,xmm0
+                        Bytes(0x0f, 0x5a, 0xc0);                     // cvtps2pd xmm0,xmm0
+                    }
+                    else
+                    {
+                        Bytes(0x66, 0x0f, 0x15, 0x05); RipConstant(QuantScaleConstant(0));
+                    }
+                    Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + ops[first + k].Rd * 16);
+                    continue;
+                }
+                // Repeated STFS from one FPR leave the same converted
+                // word in EAX on both the normal and underflow paths.
+                // The group header also preserves an adjacent rounded
+                // single in XMM3. Misses still convert each store in order.
+                if (op.Index == Assembly.OpIndexes.ASM_STFS &&
+                    (k == 0 ? singleStoreFpr == op.Rd && singleStorePc == pcs[first] :
+                     ops[first + k - 1].Index == op.Index && ops[first + k - 1].Rd == op.Rd))
+                {
+                    if (k == 0) Bytes(0x66, 0x0f, 0x7e, 0xd8); // movd eax,xmm3
+                    Bytes(0x41, 0x89); GroupRamOperand(op.Displacement - floor);
+                    continue;
+                }
                 EmitGroupMemberAccess(in op, GroupDisplacement(in op) - floor, ra, floor, store,
                     pcs[first + k], retiredBefore + k);
             }
@@ -213,7 +264,7 @@ namespace PX86.GCEmulator.Gekko
                     // a store reads its FPR itself.
                     groupOps.Add((GroupDisplacement(in op), op.Rd, false,
                         SlowMetadata(pcs[first + k], retiredBefore + k, op.GQR | (op.W != 0 ? 8 : 0), op.Rd, store, false, ra),
-                        store ? HandlerQuantizedStore : HandlerQuantizedLoad));
+                        store ? HandlerQuantizedStore : HandlerQuantizedLoad, laneMisses[k]));
                     continue;
                 }
                 int bits = op.Index switch
@@ -226,15 +277,16 @@ namespace PX86.GCEmulator.Gekko
                 };
                 groupOps.Add((op.Displacement, op.Rd, op.Index == Assembly.OpIndexes.ASM_STFS,
                     SlowMetadata(pcs[first + k], retiredBefore + k, bits, op.Rd, store, false, ra),
-                    fp ? HandlerFloatingMemory : HandlerIntegerMemory));
+                    fp ? HandlerFloatingMemory : HandlerIntegerMemory, 0));
             }
             var captured = groupOps.ToArray();
             gqrFails.Add(outside);
             gqrFails.Add(tagMiss);
             DeferStub(gqrFails, () =>
             {
-                foreach (var (displacement, rd, single, metadata, handler) in captured)
+                foreach (var (displacement, rd, single, metadata, handler, laneMiss) in captured)
                 {
+                    if (laneMiss != 0) Patch(laneMiss, length);
                     if (single) EmitStoreSingleBits(rd);                 // EAX: the converted single
                     Bytes(0x8b, 0x51, (byte)(ra * 4));                   // mov edx,[GPR RA]
                     EmitAddEdx(displacement);
@@ -253,7 +305,7 @@ namespace PX86.GCEmulator.Gekko
             comparisonCrInEdx = false;
         }
 
-        private readonly List<(int Displacement, int Rd, bool Single, ulong Metadata, int Handler)> groupFallback = new(MaxMemoryGroup);
+        private readonly List<(int Displacement, int Rd, bool Single, ulong Metadata, int Handler, int LaneMiss)> groupFallback = new(MaxMemoryGroup);
 
         // One member's data move, the translation in R10 (and, adjacent
         // groups, EDX): [r10+rdx+offset], or [r10+offset] in a slot group.
@@ -320,7 +372,7 @@ namespace PX86.GCEmulator.Gekko
         // ---- Slot groups ----
         // Same-base D-form accesses separated only by register-only
         // instructions (no other memory access, branch, exception return or
-        // MMU/GQR/HID2 write). The first member validates the whole span once
+        // MMU/HID2 write). The first member validates the whole span once
         // (alignment, one page, exact map tag; the write map when any member
         // stores) and leaves the host address of base + floor in
         // RuntimeState.GroupSlot, or 0 when it failed; every member then
@@ -403,6 +455,7 @@ namespace PX86.GCEmulator.Gekko
             int low = headDisplacement & ~3, high = headDisplacement + size;
             // (Every false return leaves members empty: the caller tests it.)
             bool separated = false, wider = size > 1;
+            uint changedGqrs = 0;
             members.Add(first);
             for (int j = first + 1; j <= last && members.Count < MaxMemoryGroup; j++)
             {
@@ -410,6 +463,7 @@ namespace PX86.GCEmulator.Gekko
                 int width = GroupAccess(in op, out bool isStore);
                 if (width != 0 && op.Ra == ra)
                 {
+                    if (IsPairedAccess(in op) && (changedGqrs & (1u << op.GQR)) != 0) break;
                     int displacement = GroupDisplacement(in op);
                     int nextLow = System.Math.Min(low, displacement & ~3);
                     int nextHigh = System.Math.Max(high, displacement + width);
@@ -420,6 +474,13 @@ namespace PX86.GCEmulator.Gekko
                     anyStore |= isStore;
                     wider |= width > 1;
                     if (!isStore && op.Rd == ra && !IsFloatingAccess(in op)) break;   // later code sees a new base
+                    continue;
+                }
+                // A GQR restore does not change the mapping. Only a later
+                // PSQ using that GQR needs a new type check.
+                if (op.Index == Assembly.OpIndexes.ASM_MTSPR && op.SPR is >= 912 and <= 919)
+                {
+                    changedGqrs |= 1u << (op.SPR - 912);
                     continue;
                 }
                 if (!IsRegisterOnly(in op) || (JITx86_Gekko.GprWrites(in op) & (1u << ra)) != 0) break;
@@ -523,7 +584,23 @@ namespace PX86.GCEmulator.Gekko
                 cold = Near(0x84);                                        // jz: the slow handler
             }
             slotMode = true;
-            EmitGroupMemberAccess(in op, GroupDisplacement(in op) - floor, ra, floor, store, pc, retiredBefore);
+            // Integer-to-double conversions often write the low word just
+            // before LFD. Read the two words separately on that path so the
+            // dword store can forward. The slot covers both words or neither.
+            if (op.Index == Assembly.OpIndexes.ASM_LFD && headFails == null &&
+                ops[j - 1].Index == Assembly.OpIndexes.ASM_STW && ops[j - 1].Ra == ra &&
+                ops[j - 1].Displacement == op.Displacement + 4)
+            {
+                int offset = op.Displacement - floor;
+                Bytes(0x41, 0x8b); GroupRamOperand(offset);              // mov eax,[r10+offset]
+                Bytes(0x48, 0xc1, 0xe0, 32);                            // shl rax,32
+                Bytes(0x49, 0x89, 0xc3);                                // mov r11,rax
+                Bytes(0x41, 0x8b); GroupRamOperand(offset + 4);
+                Bytes(0x4c, 0x09, 0xd8);                                // or rax,r11
+                Bytes(0x48, 0x89, 0x81); Dword(128 + op.Rd * 16);
+            }
+            else
+                EmitGroupMemberAccess(in op, GroupDisplacement(in op) - floor, ra, floor, store, pc, retiredBefore);
             slotMode = false;
             int done = length;
             bool single = op.Index == Assembly.OpIndexes.ASM_STFS;
@@ -653,15 +730,8 @@ namespace PX86.GCEmulator.Gekko
             List<int> laneFails = new();
             if (!one)
             {
-                Bytes(0x49, 0x8b); GroupRamOperand(offset);              // mov rax,[r10+rdx+d]
-                if (fpRunActive)
-                {
-                    EmitRunLaneCheck(laneFails);
-                    Bytes(0x48, 0xc1, 0xc8, 32);                         // ror rax,32: second lane
-                    EmitRunLaneCheck(laneFails);
-                    Bytes(0x48, 0xc1, 0xc8, 32);                         // ror rax,32
-                }
-                Bytes(0x66, 0x48, 0x0f, 0x6e, 0xc0);                     // movq xmm0,rax
+                Bytes(0xf3, 0x41, 0x0f, 0x7e); GroupRamOperand(offset); // movq xmm0,[RAM]
+                if (fpRunActive) EmitRunLaneCheck(laneFails, paired: true);
                 Bytes(0x0f, 0x5a, 0xc0);                                 // cvtps2pd xmm0,xmm0
                 Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);               // movupd [FPR],xmm0
             }
@@ -690,22 +760,35 @@ namespace PX86.GCEmulator.Gekko
 
         // EAX = single bits of the double at [FPR offset] as a float-typed
         // PSQ_ST lane stores them (EmitSingleFtzFromRax), with group-safe
-        // scratch: R8, R9, R11 (R10/EDX hold the group's backing).
+        // scratch: R9 and R11 (R8 holds update EA, R10/EDX the mapped address).
         private void EmitGroupSingleBits(int fprOffset)
         {
             Bytes(0x48, 0x8b, 0x81); Dword(fprOffset);                  // mov rax,[FPR lane]
+            if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+            {
+                // PSQ_ST keeps the same bits as STFS but flushes a small
+                // nonzero magnitude to signed zero. Signed zeros wrap past
+                // the unsigned limit and already have the right bits.
+                Bytes(0x4c, 0x8d, 0x4c, 0x00, 0xff); // lea r9,[rax+rax-1]
+                Bytes(0xc4, 0xe2, 0xfa, 0xf5, 0x05); RipConstant(SingleExtractMask);
+                Bytes(0x4c, 0x3b, 0x0d); RipConstant(SingleUnderflowLimit);
+                int normal = ShortJump(0x73);
+                Imm(0x25, unchecked((int)0x80000000));
+                PatchShort(normal, length);
+                return;
+            }
             Bytes(0x4c, 0x8d, 0x0c, 0x00);                                // lea r9,[rax+rax]
             Bytes(0x49, 0xc1, 0xe9, 53);                                  // shr r9,53: exponent
             Bytes(0x49, 0x89, 0xc3);                                      // mov r11,rax
             Bytes(0x49, 0xc1, 0xeb, 29);                                  // shr r11,29
             Bytes(0x41, 0x81, 0xe3); Dword(0x3fffffff);                   // and r11d,0x3fffffff
             Bytes(0x48, 0xc1, 0xe8, 32);                                  // shr rax,32
-            Bytes(0x41, 0x89, 0xc0);                                      // mov r8d,eax
             Bytes(0x25); Dword(unchecked((int)0xc0000000));               // and eax,0xc0000000
             Bytes(0x44, 0x09, 0xd8);                                      // or eax,r11d
-            Bytes(0x41, 0x81, 0xe0); Dword(unchecked((int)0x80000000));   // and r8d,sign
+            Bytes(0x41, 0x89, 0xc3);                                      // mov r11d,eax
+            Bytes(0x41, 0x81, 0xe3); Dword(unchecked((int)0x80000000));   // and r11d,sign
             Bytes(0x41, 0x81, 0xf9); Dword(896);                          // cmp r9d,896
-            Bytes(0x41, 0x0f, 0x46, 0xc0);                                // cmovbe eax,r8d: flush to zero
+            Bytes(0x41, 0x0f, 0x46, 0xc3);                                // cmovbe eax,r11d: flush to zero
         }
 
         // STFS inside a group: the direct single conversion of
@@ -715,16 +798,25 @@ namespace PX86.GCEmulator.Gekko
         {
             bool slot = slotMode;
             Bytes(0x48, 0x8b, 0x81); Dword(128 + rs * 16);               // mov rax,[FPR]
-            Bytes(0x4c, 0x8d, 0x0c, 0x00);                                // lea r9,[rax+rax]
-            Bytes(0x49, 0xc1, 0xe9, 53);                                  // shr r9,53
-            Bytes(0x41, 0x81, 0xf9); Dword(896);                          // cmp r9d,896
-            int cold = Near(0x86);                                        // jbe
-            Bytes(0x49, 0x89, 0xc3);                                      // mov r11,rax
-            Bytes(0x49, 0xc1, 0xeb, 29);                                  // shr r11,29
-            Bytes(0x41, 0x81, 0xe3); Dword(0x3fffffff);                   // and r11d,0x3fffffff
-            Bytes(0x48, 0xc1, 0xe8, 32);                                  // shr rax,32
-            Bytes(0x25); Dword(unchecked((int)0xc0000000));               // and eax,0xc0000000
-            Bytes(0x44, 0x09, 0xd8);                                      // or eax,r11d
+            // Bias the unsigned magnitude by -1. Both signed zeros wrap
+            // above the limit and use the ordinary bit extraction.
+            Bytes(0x4c, 0x8d, 0x4c, 0x00, 0xff);        // lea r9,[rax+rax-1]
+            Bytes(0x4c, 0x3b, 0x0d); RipConstant(SingleUnderflowLimit);
+            int cold = Near(0x82);                      // nonzero exponent < 897
+            if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+            {
+                // Pack bits 63:62 and 58:29 directly, with no FP rounding.
+                Bytes(0xc4, 0xe2, 0xfa, 0xf5, 0x05); RipConstant(SingleExtractMask); // pext rax,rax,[mask]
+            }
+            else
+            {
+                Bytes(0x49, 0x89, 0xc3);                                      // mov r11,rax
+                Bytes(0x49, 0xc1, 0xeb, 29);                                  // shr r11,29
+                Bytes(0x41, 0x81, 0xe3); Dword(0x3fffffff);                   // and r11d,0x3fffffff
+                Bytes(0x48, 0xc1, 0xe8, 32);                                  // shr rax,32
+                Bytes(0x25); Dword(unchecked((int)0xc0000000));               // and eax,0xc0000000
+                Bytes(0x44, 0x09, 0xd8);                                      // or eax,r11d
+            }
             int storeAt = length;
             Bytes(0x41, 0x89); GroupRamOperand(offset);                  // mov [r10+rdx+d],eax
             DeferStub(cold, () =>

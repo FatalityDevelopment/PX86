@@ -33,11 +33,12 @@ namespace PX86.XBOXEmulator.HWController
         // reads it back and the console writes it at publication.
         internal const int ReportCapacity = 256;
         private int reportCount;
+        private List<uint> openReports = new(16); // record addresses of the batch being decoded
         private SurfaceTransfer[] surfaceTransfers = new SurfaceTransfer[SurfaceTransferCapacity];
         private int surfaceTransferCount;
         // Decoded batches in flight. Fence-heavy titles end ~14 batches per
         // frame (one per release); with 4 the guest waited on the host GPU at
-        // every handoff (50 Cent ~150 ms/s), 6 hides that latency.
+        // every handoff (up to ~150 ms/s), 6 hides that latency.
         internal const int SurfaceSlots = 6;
         private int submittedSurfaceCount;
         // Keep distinct target rectangles, not one bounding interval covering
@@ -49,7 +50,8 @@ namespace PX86.XBOXEmulator.HWController
         private readonly uint[] surfaceWriteMin = new uint[SurfaceSlots + 1];
         private readonly uint[] surfaceWriteMax = new uint[SurfaceSlots + 1];
         internal ReadOnlySpan<SurfaceWrite> PendingSurfaceWrites => surfaceWrites.AsSpan(SurfaceSlots * SurfaceWriteCapacity, surfaceWriteCounts[SurfaceSlots]);
-        private bool SurfaceWorkPending => surfaceTransferCount != 0 || submittedSurfaceCount != 0 || pendingReleases.Count != 0;
+        private bool SurfaceWorkPending => surfaceTransferCount != 0 || submittedSurfaceCount != 0 || pendingReleases.Count != 0 ||
+            openSegmentsDone < openSegments.Count;
         internal bool SurfaceBlocked { get; private set; }
         internal int SurfaceBarrierMethod { get; private set; }
         private bool WaitForSurfaceWork(int reason)
@@ -66,7 +68,23 @@ namespace PX86.XBOXEmulator.HWController
         internal Func<ulong, int>? SynchronizeOutstanding;
         // Console: guest access to a page with a pending result. The renderer
         // either lets it proceed (release pages) or completes the GPU work.
-        internal Func<uint, int>? ObserveResult;
+        // Arguments: RAM offset, access width in bytes (0 = unknown).
+        internal Func<uint, int, int>? ObserveResult;
+        // Guest access to a page whose pending results are only console-written
+        // releases of the open batch: those are written to RAM at their modeled
+        // completion (fence segments, or the batch's handoff), so the access
+        // needs no handoff. The guard only learns that a release is watched,
+        // which matters for report batches; the open batch here has none.
+        internal bool ObserveOpenRelease(uint address)
+        {
+            lock (fifoLock)
+            {
+                uint page = (address & PX86.XBOXEmulator.Memory.RAM.RAM_MASK) >> 12;
+                if (gpuResultSequence[page] != HandoffSequence + 1 || gpuResultWritten[page] != 0 || reportCount != 0) return false;
+                PX86.XBOXEmulator.CPU.JITx86_x86ia32.ClearGpuResultPage(page);
+                return true;
+            }
+        }
         internal bool ReleasePageInOpenBatch(uint address)
         {
             uint page = (address & PX86.XBOXEmulator.Memory.RAM.RAM_MASK) >> 12;
@@ -134,43 +152,112 @@ namespace PX86.XBOXEmulator.HWController
         // completion without waiting for the host GPU: every GPU-written page
         // of that batch stays guarded until the batch itself is published
         // (full ring, guest access to such a page, renderer sync), all of which
-        // are guest-time points as well. Reports are GPU results: a due batch
-        // carrying one is published in full, in order, once the guest observes it.
+        // are guest-time points as well. Reports are GPU results too: from the
+        // batch's completion on, a guest access to a record waits for the host
+        // GPU (DueReport); before it, the access sees the previous record.
         // Returns 0 (nothing due), 1 (releases written) or 2 (publish the
         // oldest batch after the host GPU retired it).
         internal int PublishDue()
         {
-            if (OldestBatch is not { } oldest || oldest.Due > GuestCycles) return 0;
-            if (notifierCompletion) return 2;
+            if (notifierCompletion && OldestBatch is { } oldest && oldest.Due <= GuestCycles) return 2;
             if (releaseScanDue > GuestCycles && !fifoAcquireWait) return 0;
             lock (fifoLock)
             {
-                bool wrote = false;
+                bool wrote = false, blocked = false;
                 releaseScanDue = ulong.MaxValue;
                 for (int i = 0, index = batchPublish; i < SurfaceSlots; i++, index = (index + 1) % SurfaceSlots)
                 {
                     DecodedBatch batch = Batches[index];
                     if (Volatile.Read(ref batch.State) == 0) break;
                     if (batch.ReleasesDone) continue;
-                    if (batch.Due > GuestCycles) { releaseScanDue = batch.Due; break; }
-                    if (batch.ReportCount != 0)
-                    {
-                        // Ordered behind GPU results: wait only for an observer.
-                        for (int j = i, k = index; j < SurfaceSlots; j++, k = (k + 1) % SurfaceSlots)
+                    // Fence segments come first in command order.
+                    if (WriteDueSegments(batch.Segments, ref batch.SegmentsDone, ref wrote)) { blocked = true; break; }
+                    if (batch.Due > GuestCycles) { releaseScanDue = Math.Min(releaseScanDue, batch.Due); blocked = true; break; }
+                    foreach (uint address in batch.ReportTargets)
+                        for (uint page = address >> 12; page <= (address + 15) >> 12; page++)
                         {
-                            DecodedBatch later = Batches[k];
-                            if (Volatile.Read(ref later.State) == 0 || later.Due > GuestCycles) break;
-                            if (later.Watched || fifoAcquireWait) { releaseScanDue = 0; return 2; }
+                            dueReportSequence[page] = batch.Sequence;
+                            // An earlier access may have withdrawn the guard.
+                            PX86.XBOXEmulator.CPU.JITx86_x86ia32.SetGpuResultPages(page, 1);
                         }
-                        break;
-                    }
                     WriteReleases(batch.Releases);
                     batch.ReleasesDone = true;
                     wrote = true;
                 }
+                // The open batch's segments follow every handed-off batch.
+                if (!blocked) WriteDueSegments(openSegments, ref openSegmentsDone, ref wrote);
                 if (!wrote) return 0;
                 ScheduleFIFO();
                 return 1;
+            }
+        }
+
+        // Per page: the newest batch that completed in guest time and whose
+        // reports there the host GPU has not delivered yet (0 = none).
+        private readonly ulong[] dueReportSequence = new ulong[PX86.XBOXEmulator.Memory.RAM.SIZE_RAM >> 12];
+        internal ulong DueReport(uint address) =>
+            dueReportSequence[(address & PX86.XBOXEmulator.Memory.RAM.RAM_MASK) >> 12];
+        private void ClearDueReports(DecodedBatch batch)
+        {
+            foreach (uint address in batch.ReportTargets)
+                for (uint page = address >> 12; page <= (address + 15) >> 12; page++)
+                    if (dueReportSequence[page] <= batch.Sequence) dueReportSequence[page] = 0;
+            batch.ReportTargets.Clear();
+        }
+
+        // Fence segments: the decoder ran dry with releases pending and more
+        // GPU work may follow in the same batch. The releases complete at the
+        // time a handoff here would have given them (same completion model),
+        // written by the console, while the batch stays open: batches end only
+        // at VBlank, capacity, observation or a sync. Every GPU-written page
+        // and GPU source stays guarded until the batch itself is published.
+        private List<(ulong Due, List<(uint Address, uint Value)> Releases)> openSegments = new(64);
+        private int openSegmentsDone, segmentTransferStart;
+        // Traps and fence segments keep a batch open only while it is small and
+        // reads no vertex array from guest RAM (large arrays are not copied into
+        // the batch; a title rewrites them after its fence, and every such store
+        // would wait for the host GPU to run the batch). Otherwise they hand off
+        // as batch boundaries, as before.
+        internal const int OpenBatchTransfers = 256;
+        private bool openVertexSources;
+        private bool KeepBatchOpen => surfaceTransferCount < OpenBatchTransfers && !openVertexSources;
+        private readonly Stack<List<(uint Address, uint Value)>> releaseListPool = new();
+        private List<(uint Address, uint Value)> RentReleaseList() => releaseListPool.Count != 0 ? releaseListPool.Pop() : new(16);
+        private void RecycleSegments(List<(ulong Due, List<(uint Address, uint Value)> Releases)> segments)
+        {
+            foreach (var (_, list) in segments) { list.Clear(); releaseListPool.Push(list); }
+            segments.Clear();
+        }
+        // Returns true while a segment is not yet due (releaseScanDue updated).
+        private bool WriteDueSegments(List<(ulong Due, List<(uint Address, uint Value)> Releases)> segments, ref int done, ref bool wrote)
+        {
+            for (; done < segments.Count; done++)
+            {
+                if (segments[done].Due > GuestCycles) { releaseScanDue = Math.Min(releaseScanDue, segments[done].Due); return true; }
+                WriteReleases(segments[done].Releases);
+                wrote = true;
+            }
+            return false;
+        }
+        private void WriteAllSegments(List<(ulong Due, List<(uint Address, uint Value)> Releases)> segments, ref int done)
+        {
+            for (; done < segments.Count; done++) WriteReleases(segments[done].Releases);
+        }
+        // Console, decoder idle with releases pending: close a segment instead
+        // of handing the batch off. False: the caller hands off as before
+        // (no GPU work yet, a report or a submission notify in the batch).
+        internal bool CloseReleaseSegment()
+        {
+            lock (fifoLock)
+            {
+                if (pendingReleases.Count == 0 || surfaceTransferCount == 0 || !KeepBatchOpen ||
+                    reportCount != 0 || graphNotifySubmissionPending) return false;
+                ulong due = lastDue = Math.Max(GuestCycles, lastDue) + BatchCycles + (ulong)(surfaceTransferCount - segmentTransferStart) * TransferCycles;
+                openSegments.Add((due, pendingReleases));
+                pendingReleases = RentReleaseList();
+                segmentTransferStart = surfaceTransferCount;
+                if (releaseScanDue > due) releaseScanDue = due;
+                return true;
             }
         }
 
@@ -211,11 +298,14 @@ namespace PX86.XBOXEmulator.HWController
             ulong sequence = deferred ? ulong.MaxValue : HandoffSequence + 1; // the batch now being decoded
             deferredResults |= deferred;
             uint page = first;
-            while (page <= last && gpuResultSequence[page] == sequence && gpuResultWritten[page] >= (gpuWritten ? 1 : 0)) page++;
+            while (page <= last && (gpuResultSequence[page] == sequence || gpuResultSequence[page] == ulong.MaxValue) &&
+                gpuResultWritten[page] >= (gpuWritten ? 1 : 0)) page++;
             if (page > last) return;
+            // A page holding a deferred result keeps it: observing it publishes
+            // every batch, this one included.
             for (page = first; page <= last; page++)
             {
-                gpuResultSequence[page] = sequence;
+                if (gpuResultSequence[page] != ulong.MaxValue) gpuResultSequence[page] = sequence;
                 if (gpuWritten) gpuResultWritten[page] = 1;
             }
             gpuResultRanges.Add((first, last, sequence));
@@ -257,8 +347,16 @@ namespace PX86.XBOXEmulator.HWController
             }
             if (SurfaceRange(in surface, width, height, out uint start, out uint length) != 0) return;
             // The GPU writes this range back to UMA when the batch executes:
-            // guest access before publication completes the batch first.
-            TrackGpuResult(start, length, deferred: true);
+            // guest access before publication completes the batch first. A
+            // surface the guest has read before is resolved at the end of the
+            // batch writing it, so it is that batch's ordinary result (a read
+            // waits for the batch only); others stay deferred to an observation.
+            if (ObservedSurface(start, length))
+            {
+                TrackGpuResult(start, length);
+                observedWrites.Add((start, start + length));
+            }
+            else TrackGpuResult(start, length, deferred: true);
             surfaceWrites[baseIndex + count] = new SurfaceWrite(surface, width, height, start, start + length);
             surfaceWriteCounts[SurfaceSlots] = count + 1;
             surfaceWriteMin[SurfaceSlots] = count == 0 ? start : Math.Min(surfaceWriteMin[SurfaceSlots], start);
@@ -299,7 +397,8 @@ namespace PX86.XBOXEmulator.HWController
                 {
                     int entry = start + 16 + i * 4;
                     // Snapshotted streams (bit 31) are in the draw data.
-                    if (words[entry + 3] != 0 && (words[entry + 1] & 0x80000000u) == 0) TrackGpuSource(words[entry + 1], words[entry + 3]);
+                    if (words[entry + 3] != 0 && (words[entry + 1] & 0x80000000u) == 0)
+                    { TrackGpuSource(words[entry + 1], words[entry + 3]); openVertexSources = true; }
                 }
             for (int i = 0; i < 4; i++)
             {
@@ -614,7 +713,12 @@ namespace PX86.XBOXEmulator.HWController
             internal ulong Sequence, Due;
             internal bool Watched; // the guest read a page this batch releases
             internal bool ReleasesDone; // releases written at the modeled completion
+            internal List<(ulong Due, List<(uint Address, uint Value)> Releases)> Segments = new(64);
+            // Observed render targets this batch writes: resolved at its end.
+            internal List<(uint Start, uint End)> ObservedWrites = new(16);
+            internal int SegmentsDone;
             internal int ReportCount;
+            internal List<uint> ReportTargets = new(16);
             // 0 free, 1 decoded (worker owns), 2 submitted, 3 GPU retired, 4 discarded by Stop.
             internal int State;
             internal readonly List<(uint Start, uint End)> Writeback = new(64);
@@ -636,6 +740,20 @@ namespace PX86.XBOXEmulator.HWController
         internal ulong HandoffSequence { get; private set; }
         internal bool SurfaceWorkOutstanding { get { lock (fifoLock) return SurfaceWorkPending; } }
         internal bool DMAWritePending => Volatile.Read(ref dmaWords) != 0;
+        // Pages of render targets the guest has read (a deferred result it observed).
+        private readonly byte[] observedSurfacePages = new byte[PX86.XBOXEmulator.Memory.RAM.SIZE_RAM >> 12];
+        private List<(uint Start, uint End)> observedWrites = new(16);
+        internal void ObserveSurfacePage(uint address) =>
+            observedSurfacePages[(address & PX86.XBOXEmulator.Memory.RAM.RAM_MASK) >> 12] = 1;
+        // A page of the range was observed. Pages it shares with a deferred
+        // result of another surface stay deferred (TrackGpuResult).
+        private bool ObservedSurface(uint start, uint length)
+        {
+            uint first = start >> 12, last = (uint)Math.Min(((ulong)start + length - 1) >> 12, (ulong)(observedSurfacePages.Length - 1));
+            for (uint page = first; page <= last; page++)
+                if (observedSurfacePages[page] != 0) return true;
+            return false;
+        }
         internal DecodedBatch? OldestBatch => Volatile.Read(ref Batches[batchPublish].State) != 0 ? Batches[batchPublish] : null;
 
         // Console: pass the decoded packets to the worker by swapping storage.
@@ -695,8 +813,18 @@ namespace PX86.XBOXEmulator.HWController
                 drawConstantsOffset = drawProgramOffset = -1;
                 batch.Samples = 0; batch.ResetSamples = false; batch.Writeback.Clear(); batch.Watched = false;
                 batch.Reports.Clear(); batch.ReportCount = reportCount; reportCount = 0;
+                batch.ReportTargets.Clear(); (openReports, batch.ReportTargets) = (batch.ReportTargets, openReports);
                 batch.Sequence = ++HandoffSequence;
-                batch.Due = lastDue = Math.Max(GuestCycles, lastDue) + BatchCycles + (ulong)batch.TransferCount * TransferCycles;
+                // The batch takes its fence segments; their time is already charged.
+                RecycleSegments(batch.Segments);
+                (openSegments, batch.Segments) = (batch.Segments, openSegments);
+                batch.SegmentsDone = openSegmentsDone; openSegmentsDone = 0;
+                batch.ObservedWrites.Clear();
+                (observedWrites, batch.ObservedWrites) = (batch.ObservedWrites, observedWrites);
+                int unsegmented = batch.TransferCount - segmentTransferStart;
+                segmentTransferStart = 0; openVertexSources = false;
+                batch.Due = lastDue = batch.Segments.Count != 0 && unsegmented == 0 ? Math.Max(GuestCycles, lastDue) :
+                    Math.Max(GuestCycles, lastDue) + BatchCycles + (ulong)unsegmented * TransferCycles;
                 batch.ReleasesDone = false;
                 if (releaseScanDue > batch.Due) releaseScanDue = batch.Due;
                 Volatile.Write(ref batch.State, 1);
@@ -733,6 +861,9 @@ namespace PX86.XBOXEmulator.HWController
                     foreach (var report in batch.Reports) ram.NotifyDMAWrite(report.Address, 16);
                 }
                 batch.Reports.Clear();
+                ClearDueReports(batch);
+                WriteAllSegments(batch.Segments, ref batch.SegmentsDone);
+                RecycleSegments(batch.Segments); batch.SegmentsDone = 0;
                 WriteReleases(batch.Releases);
                 surfaceWriteCounts[index] = 0;
                 submittedSurfaceCount--;
@@ -749,12 +880,15 @@ namespace PX86.XBOXEmulator.HWController
 
         private void ResetBatches()
         {
-            foreach (DecodedBatch batch in Batches) { batch.State = 0; batch.TransferCount = batch.DrawWords = batch.WriteCount = 0; batch.Writeback.Clear(); batch.Releases.Clear(); batch.Reports.Clear(); }
-            reportCount = 0;
+            foreach (DecodedBatch batch in Batches) { batch.State = 0; batch.TransferCount = batch.DrawWords = batch.WriteCount = 0; batch.Writeback.Clear(); batch.Releases.Clear(); batch.Reports.Clear(); ClearDueReports(batch); RecycleSegments(batch.Segments); batch.SegmentsDone = 0; }
+            RecycleSegments(openSegments); openSegmentsDone = segmentTransferStart = 0;
+            reportCount = 0; openReports.Clear();
             pendingReleases.Clear();
             batchHandoff = batchPublish = BatchExecute = 0;
             HandoffSequence = 0;
-            lastDue = 0; GuestCycles = 0; releaseScanDue = ulong.MaxValue;
+            lastDue = 0; GuestCycles = 0; releaseScanDue = ulong.MaxValue; openVertexSources = false;
+            foreach (DecodedBatch batch in Batches) batch.ObservedWrites.Clear();
+            observedWrites.Clear();
             PublishGpuResults(ulong.MaxValue);
             PublishGpuSources(ulong.MaxValue);
             Array.Clear(gpuSourceRecent);
@@ -766,8 +900,9 @@ namespace PX86.XBOXEmulator.HWController
         {
             lock (fifoLock)
             {
-                surfaceTransferCount = 0; reportCount = 0;
+                surfaceTransferCount = 0; reportCount = 0; openReports.Clear();
                 pendingReleases.Clear();
+                RecycleSegments(openSegments); openSegmentsDone = segmentTransferStart = 0;
                 surfaceWriteCounts[SurfaceSlots] = 0;
                 surfaceWriteMax[SurfaceSlots] = 0;
                 kelvinDrawWords = 0;
@@ -780,7 +915,9 @@ namespace PX86.XBOXEmulator.HWController
         {
             lock (fifoLock)
             {
-                surfaceTransferCount = 0; reportCount = 0;
+                surfaceTransferCount = 0; reportCount = 0; openReports.Clear();
+                WriteAllSegments(openSegments, ref openSegmentsDone);
+                RecycleSegments(openSegments); openSegmentsDone = segmentTransferStart = 0;
                 WriteReleases(pendingReleases);
                 PublishGpuResults(ulong.MaxValue);
                 PublishGpuSources(ulong.MaxValue);

@@ -381,6 +381,9 @@ namespace PX86
             if (string.IsNullOrWhiteSpace(name)) return [];
             string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(name)));
             string directory = StateDirectory(console, hash);
+            // Most library titles have never been played. Avoid probing ten
+            // individual state files and Slots.cfg in a nonexistent directory.
+            if (!Directory.Exists(directory)) return [];
             string[] names = ReadSlotNames(directory);
             List<(int Slot, string Name)> slots = new();
             for (int i = 0; i < StateCount; i++)
@@ -548,9 +551,10 @@ namespace PX86
 
             // The popup stays inside the GS client area, next to the toolbar
             // on either the left or right edge.
-            int width = Math.Min(StatePopupWidth, Math.Max(1, client.right - client.left));
+            int inset = borderless ? expandedWidth : 0;
+            int width = Math.Min(StatePopupWidth, Math.Max(1, client.right - client.left - inset));
             int height = Math.Min(StatePopupHeight, Math.Max(1, client.bottom - client.top));
-            int x = dockRight ? origin.x + client.right - client.left - width : origin.x;
+            int x = dockRight ? origin.x + client.right - client.left - width - inset : origin.x + inset;
             if (x != stateDockX || origin.y != stateDockY || width != stateDockWidth || height != stateDockHeight)
             {
                 SetWindowPos(statePopupHwnd, hwnd, x, origin.y, width, height, SWP_NOACTIVATE);

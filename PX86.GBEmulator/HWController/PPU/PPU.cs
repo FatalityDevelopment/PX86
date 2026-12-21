@@ -2,7 +2,7 @@ using PX86.GBEmulator.Memory;
 
 namespace PX86.GBEmulator.HWController
 {
-    public sealed partial class PPU
+    public sealed unsafe partial class PPU
     {
         public const int ScreenWidth = 160, ScreenHeight = 144, FrameCycles = 70224;
         public const int GPUBytes = 0x4180;
@@ -44,7 +44,7 @@ namespace PX86.GBEmulator.HWController
             dirtyWordCount = 0;
             commandCount = 0;
             commands[commandCount++] = new GPUCommand(uint.MaxValue, 0);
-            for (int i = 0; i < bus.ram.Palette.Length; i++)
+            for (int i = 0; i < Memory.RAM.SIZE_Palette; i++)
                 RecordWrite(0x40A0 + i, bus.ram.Palette[i]);
             UpdateSTAT();
         }
@@ -214,6 +214,7 @@ namespace PX86.GBEmulator.HWController
                     Mode = 1;
                     bus.InterruptFlags |= 1;
                     Frames++;
+                    bus.controllers.SyncPads();
                     bus.controllers.CheckEdge();
                     if (FrameReady != null) FrameReady(); else commandCount = 0;
                 }

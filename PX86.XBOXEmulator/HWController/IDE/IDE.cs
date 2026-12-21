@@ -200,7 +200,7 @@ namespace PX86.XBOXEmulator.HWController
             // A failed folder writeback must not discard its pending sector data.
             if (folderDisk != null)
             {
-                if (flush && !FlushMedia(durable || !drives[0].WriteCache)) return -2;
+                if (flush && !FlushMedia(durable || !drives[0].WriteCache, closing: true)) return -2;
                 folderDisk.Dispose(); folderDisk = null;
             }
             int result = 0;
@@ -220,6 +220,10 @@ namespace PX86.XBOXEmulator.HWController
         }
         public void Reset(bool cold = true)
         {
+            if (cold && folderDisk != null)
+                try { folderDisk.AttachCaches(); }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+                { LastError = "Xbox FATX cache remount failed: " + failure.Message; }
             ram.RestoreLogicalDVD();
             logicalDVDResult = "not requested";
             selected = transferDrive = position = length = remaining = sectors = operation = 0;
@@ -474,10 +478,10 @@ namespace PX86.XBOXEmulator.HWController
             }
             return drives[0].WriteCache || FlushMedia();
         }
-        private bool FlushMedia(bool durable = true)
+        private bool FlushMedia(bool durable = true, bool closing = false)
         {
             if (folderDisk == null) return hddHandle == 0 || FlushFileBuffers(hddHandle) != 0 || MediaError();
-            try { folderDisk.Flush(durable); return true; }
+            try { folderDisk.Flush(durable, closing); return true; }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             { LastError = "Xbox FATX writeback failed: " + failure.Message; return false; }
         }

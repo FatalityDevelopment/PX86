@@ -2,7 +2,7 @@ using PX86.NESEmulator.Memory;
 
 namespace PX86.NESEmulator.HWController
 {
-    public sealed partial class PPU
+    public sealed unsafe partial class PPU
     {
         public const int ScreenWidth = 256;
         public const int ScreenHeight = 240;

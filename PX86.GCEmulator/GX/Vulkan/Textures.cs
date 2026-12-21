@@ -49,6 +49,7 @@ namespace PX86.GCEmulator.GX
         // RAM page write stamps select source ranges requiring validation.
         // Replaced images remain alive until their submitted draws have completed.
         private readonly Dictionary<TextureKey, TextureImage> textures = new();
+        private TextureImage? fallbackTexture;
         private readonly Dictionary<(uint Mode, uint Lod, int Levels), VkSampler> textureSamplers = new();
         private readonly List<TextureImage> retiredTextures = new();
         private readonly List<TextureScratch> completedTextureScratch = new();
@@ -68,58 +69,47 @@ namespace PX86.GCEmulator.GX
         private const long TextureBudget = 256L * 1024 * 1024;
         private ulong textureUsageSerial;
         private ulong boundAdvance = ulong.MaxValue, boundStateRevision, boundSourceRevision, boundRamEpoch;
-        private readonly VkDescriptorImageInfo[] boundTextureImages = new VkDescriptorImageInfo[8];
         // Texture descriptor sets written in the current batch, by content.
-        private const int TextureSetCacheEntries = 16;
+        private const int TextureSetCacheBits = 8;
+        private const int TextureSetCacheEntries = 1 << TextureSetCacheBits;
         private readonly VkDescriptorSet[] textureSetCache = new VkDescriptorSet[TextureSetCacheEntries];
         private readonly VkDescriptorImageInfo[] textureSetCacheImages = new VkDescriptorImageInfo[TextureSetCacheEntries * 8];
-        private int textureSetCacheCount, textureSetCacheNext;
+
         private int FindTextureSet(VkDescriptorImageInfo* images)
         {
-            for (int entry = 0; entry < textureSetCacheCount; entry++)
+            // Handles can be aligned. Use the high bits of the product to
+            // select a slot, then verify every binding before reusing it.
+            ulong key = 0;
+            for (int i = 0; i < 8; i++)
+                key = unchecked((key ^ images[i].imageView.Handle ^ (images[i].sampler.Handle << 1)) * 0x9E3779B97F4A7C15UL);
+            int entry = (int)(key >> (64 - TextureSetCacheBits));
+            if (textureSetCache[entry].IsNull) return ~entry;
+            for (int i = 0; i < 8; i++)
             {
-                int i = 0;
-                for (; i < 8; i++)
-                {
-                    ref VkDescriptorImageInfo cached = ref textureSetCacheImages[entry * 8 + i];
-                    if (cached.imageView != images[i].imageView || cached.sampler != images[i].sampler) break;
-                }
-                if (i == 8) return entry;
+                ref VkDescriptorImageInfo cached = ref textureSetCacheImages[entry * 8 + i];
+                if (cached.imageView != images[i].imageView || cached.sampler != images[i].sampler) return ~entry;
             }
-            return -1;
+            return entry;
         }
         // Only RAM pages used by the currently bound textures can invalidate
         // their immutable Vulkan images. FIFO writes to unrelated pages must
         // not force a texture rebinding and a new GPU register snapshot.
-        private readonly int[] textureDependencyPages = new int[RAM.GX_RAM_PAGE_COUNT];
+        // Automatic mip levels form one contiguous RAM span per texture
+        // unit. Retain the exact page stamps in guest page order so a
+        // whole span can be copied and compared together.
+        private readonly (int First, int Count)[] textureDependencies = new (int, int)[8];
         private readonly ulong[] textureDependencyStamps = new ulong[RAM.GX_RAM_PAGE_COUNT];
-        private readonly int[] textureDependencyGeneration = new int[RAM.GX_RAM_PAGE_COUNT];
-        private int textureDependencyCount, textureGeneration;
-
-        private void BeginTextureDependencies()
-        {
-            textureDependencyCount = 0;
-            if (++textureGeneration == int.MaxValue)
-            {
-                Array.Clear(textureDependencyGeneration);
-                textureGeneration = 1;
-            }
-        }
-
-        private void RecordTextureDependency(int page)
-        {
-            if (textureDependencyGeneration[page] == textureGeneration) return;
-            textureDependencyGeneration[page] = textureGeneration;
-            textureDependencyPages[textureDependencyCount] = page;
-            textureDependencyStamps[textureDependencyCount++] = RAM.GX_RAM_PAGE_STAMP[page];
-        }
+        private int textureDependencyCount;
 
         private bool TextureSourcesUnchanged()
         {
             if (boundRamEpoch == RAM.GX_RAM_WRITE_EPOCH) return true;
             for (int i = 0; i < textureDependencyCount; i++)
-                if (RAM.GX_RAM_PAGE_STAMP[textureDependencyPages[i]] != textureDependencyStamps[i])
-                    return false;
+            {
+                (int first, int count) = textureDependencies[i];
+                if (!RAM.GX_RAM_PAGE_STAMP.AsSpan(first, count).SequenceEqual(
+                    textureDependencyStamps.AsSpan(first, count))) return false;
+            }
             // The write epoch changed, but no texture source did.
             boundRamEpoch = RAM.GX_RAM_WRITE_EPOCH;
             return true;
@@ -236,7 +226,7 @@ namespace PX86.GCEmulator.GX
                 if ((order & 64) != 0) used |= 1u << (int)(order & 7);
             }
             uint indirectStages = Math.Min((RAM.GX_BP_REGS[0] >> 16) & 7u, 4u);
-            for (uint stage = 0; stage < stages; stage++)
+            for (uint stage = 0; indirectStages != 0 && stage < stages; stage++)
             {
                 uint control = RAM.GX_BP_REGS[0x10 + stage];
                 uint index = control & 3u;
@@ -257,7 +247,7 @@ namespace PX86.GCEmulator.GX
                 int reclaimed = ReclaimTextures(used);
                 if (reclaimed < 0) return reclaimed;
             }
-            BeginTextureDependencies();
+            textureDependencyCount = 0;
             ulong usage = ++textureUsageSerial;
             Span<int> starts = stackalloc int[11];
             Span<int> sizes = stackalloc int[11];
@@ -265,14 +255,16 @@ namespace PX86.GCEmulator.GX
             Span<int> oddSources = stackalloc int[11];
             var imageInfos = stackalloc VkDescriptorImageInfo[8];
             var copies = stackalloc VkBufferImageCopy[11];
-            TextureImage? fallback = null;
-            for (int unit = -1; unit < 8; unit++)
+            // Unused texture units always bind the same 1x1 image. It lives
+            // until ReleaseTextures and needs one reference per draw batch.
+            if (fallbackTexture != null) MarkTextureReference(fallbackTexture);
+            for (int unit = fallbackTexture == null ? -1 : 0; unit < 8; unit++)
             {
                 if (unit >= 0 && (used & (1u << unit)) == 0)
                 {
                     imageInfos[unit] = new VkDescriptorImageInfo
                     {
-                        imageView = fallback!.View, sampler = fallback.Sampler, imageLayout = VkImageLayout.ShaderReadOnlyOptimal
+                        imageView = fallbackTexture!.View, sampler = fallbackTexture.Sampler, imageLayout = VkImageLayout.ShaderReadOnlyOptimal
                     };
                     continue;
                 }
@@ -284,6 +276,48 @@ namespace PX86.GCEmulator.GX
                 // does not select source bytes; rotating those cache regions
                 // must not allocate another Vulkan image for the same texture.
                 if ((key.Even & 0x200000) == 0) key.Even = key.Odd = 0;
+                textures.TryGetValue(key, out TextureImage? texture);
+                // Automatic mip levels occupy one contiguous span. A matching
+                // image already owns its validated size and sampler. Check
+                // the contributing pages once before rebuilding level ranges.
+                if (unit >= 0 && texture != null && texture.Source.Length != 0)
+                {
+                    int start = (int)(key.Address & 0x1FFFFF) * 32;
+                    int bytes = texture.Source.Length * 4;
+                    int first = start >> 12;
+                    int count = ((start + bytes - 1) >> 12) - first + 1;
+                    ReadOnlySpan<ulong> stamps = RAM.GX_RAM_PAGE_STAMP.AsSpan(first, count);
+                    // Every new write advances the epoch. No contributing
+                    // page may be newer than the image's validated stamp.
+                    bool current = !stamps.ContainsAnyExceptInRange(0UL, texture.MainRamStamp);
+                    if (current && texture.PaletteSource.Length != 0 &&
+                        texture.TmemRevision != HWController.PE.TextureSourceRevision)
+                    {
+                        int palette = (int)(key.Palette & 1023) * 128;
+                        current = new Span<uint>(RAM.GX_TMEM + palette, texture.PaletteSource.Length)
+                            .SequenceEqual(texture.PaletteSource);
+                        if (current) texture.TmemRevision = HWController.PE.TextureSourceRevision;
+                    }
+                    if (current && RAM.GpuPendingCopies != 0)
+                    {
+                        // Partial coverage still requires the normal resolve.
+                        sources[0] = start;
+                        sizes[0] = bytes;
+                        current = CoveringPendingCopy(sources[..1], sizes[..1]) != -2;
+                    }
+                    if (current)
+                    {
+                        textureDependencies[textureDependencyCount++] = (first, count);
+                        stamps.CopyTo(textureDependencyStamps.AsSpan(first, count));
+                        texture.LastUsed = usage;
+                        MarkTextureReference(texture);
+                        imageInfos[unit] = new VkDescriptorImageInfo
+                        {
+                            imageView = texture.View, sampler = texture.Sampler, imageLayout = VkImageLayout.ShaderReadOnlyOptimal
+                        };
+                        continue;
+                    }
+                }
                 int width = unit < 0 ? 1 : (int)(key.Image & 1023) + 1;
                 int height = unit < 0 ? 1 : (int)(key.Image >> 10 & 1023) + 1;
                 int format = unit < 0 ? 6 : (int)(key.Image >> 20 & 15);
@@ -303,10 +337,11 @@ namespace PX86.GCEmulator.GX
                 }
                 bool manual = (key.Even & 0x200000) != 0;
                 bool split = manual && format == 6;
-                uint[] backing = manual ? RAM.GX_TMEM : RAM.MAIN_RAM;
+                uint* backing = manual ? RAM.GX_TMEM : RAM.MAIN_RAM;
+                int backingWords = (int)(manual ? RAM.SIZE_GX_TMEM : RAM.SIZE_MAIN_RAM) / 4;
                 int source = manual ? (int)(key.Even & 32767) * 32 : (int)(key.Address & 0x1FFFFF) * 32;
                 int odd = (int)(key.Odd & 32767) * 32;
-                int rawBytes = 0, decodedBytes = 0;
+                int rawBytes = 0;
                 for (int level = 0; level < levels; level++)
                 {
                     int w = Math.Max(1, width >> level), h = Math.Max(1, height >> level);
@@ -315,7 +350,7 @@ namespace PX86.GCEmulator.GX
                     sources[level] = manual && !split && (level & 1) != 0 ? odd : source;
                     oddSources[level] = odd;
                     int sourceBytes = split ? bytes / 2 : bytes;
-                    if (unit >= 0 && ((ulong)sources[level] + (uint)sourceBytes > (ulong)backing.Length * 4 ||
+                    if (unit >= 0 && ((ulong)sources[level] + (uint)sourceBytes > (ulong)backingWords * 4 ||
                         (split && (ulong)odd + (uint)sourceBytes > RAM.SIZE_GX_TMEM)))
                     {
                         ErrorContext = $"GX texture {unit} level {level} exceeds its {(manual ? "TMEM" : "main RAM")} backing.";
@@ -325,13 +360,6 @@ namespace PX86.GCEmulator.GX
                     else if (manual && (level & 1) != 0) odd += bytes;
                     else source += bytes;
                     rawBytes += bytes;
-                    copies[level] = new VkBufferImageCopy
-                    {
-                        bufferOffset = (ulong)decodedBytes,
-                        imageSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, (uint)level, 0, 1),
-                        imageExtent = new VkExtent3D((uint)w, (uint)h, 1)
-                    };
-                    decodedBytes += w * h * 4;
                 }
                 int paletteBytes = format switch { 8 => 32, 9 => 512, 10 => 32768, _ => 0 };
                 int paletteAddress = (int)(key.Palette & 1023) * 512;
@@ -360,24 +388,18 @@ namespace PX86.GCEmulator.GX
                 }
                 if (!manual && unit >= 0)
                 {
-                    for (int level = 0; level < levels; level++)
-                    {
-                        int firstPage = sources[level] >> 12;
-                        int lastPage = (sources[level] + sizes[level] - 1) >> 12;
-                        for (int page = firstPage; page <= lastPage; page++)
-                        {
-                            RecordTextureDependency(page);
-                            if (RAM.GX_RAM_PAGE_STAMP[page] > sourceStamp)
-                                sourceStamp = RAM.GX_RAM_PAGE_STAMP[page];
-                        }
-                    }
+                    int first = sources[0] >> 12;
+                    int count = ((sources[0] + rawBytes - 1) >> 12) - first + 1;
+                    ReadOnlySpan<ulong> stamps = RAM.GX_RAM_PAGE_STAMP.AsSpan(first, count);
+                    foreach (ulong stamp in stamps) sourceStamp = Math.Max(sourceStamp, stamp);
+                    textureDependencies[textureDependencyCount++] = (first, count);
+                    stamps.CopyTo(textureDependencyStamps.AsSpan(first, count));
                 }
                 bool needsTmem = manual || paletteBytes != 0;
                 ulong tmemRevision = needsTmem ? HWController.PE.TextureSourceRevision : 0;
-                textures.TryGetValue(key, out TextureImage? texture);
                 bool tmemMatches = texture != null && (texture.TmemRevision == tmemRevision ||
                     (!manual && unit >= 0 && paletteBytes != 0 && texture.PaletteSource.Length == paletteBytes / 4 &&
-                     RAM.GX_TMEM.AsSpan(paletteAddress / 4, paletteBytes / 4).SequenceEqual(texture.PaletteSource)));
+                     new Span<uint>(RAM.GX_TMEM + paletteAddress / 4, paletteBytes / 4).SequenceEqual(texture.PaletteSource)));
                 if (tmemMatches) texture!.TmemRevision = tmemRevision;
                 bool matches = tmemMatches && texture!.MainRamStamp == sourceStamp;
                 if (!matches && texture != null && !manual && unit >= 0 && slotCopy < 0 &&
@@ -392,7 +414,7 @@ namespace PX86.GCEmulator.GX
                             if (RAM.GX_RAM_PAGE_STAMP[page] <= texture.MainRamStamp) continue;
                             int first = Math.Max(start, page * RAM.GX_RAM_PAGE_SIZE);
                             int last = Math.Min(end, (page + 1) * RAM.GX_RAM_PAGE_SIZE);
-                            if (!RAM.MAIN_RAM.AsSpan(first / 4, (last - first) / 4).SequenceEqual(
+                            if (!new Span<uint>(RAM.MAIN_RAM + first / 4, (last - first) / 4).SequenceEqual(
                                 texture.Source.AsSpan((starts[level] + first - start) / 4, (last - first) / 4)))
                             {
                                 matches = false;
@@ -404,6 +426,19 @@ namespace PX86.GCEmulator.GX
                 }
                 if (!matches)
                 {
+                    // Only a decode needs Vulkan transfer regions.
+                    int decodedBytes = 0;
+                    for (int level = 0; level < levels; level++)
+                    {
+                        int w = Math.Max(1, width >> level), h = Math.Max(1, height >> level);
+                        copies[level] = new VkBufferImageCopy
+                        {
+                            bufferOffset = (ulong)decodedBytes,
+                            imageSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, (uint)level, 0, 1),
+                            imageExtent = new VkExtent3D((uint)w, (uint)h, 1)
+                        };
+                        decodedBytes += w * h * 4;
+                    }
                     if (SystemMetrics.Enabled) SystemMetrics.GxNewTextures++;
                     if (texture != null) retiredTextures.Add(texture);
                     TextureImage? recycled = RentRetiredImage(width, height, levels);
@@ -429,7 +464,7 @@ namespace PX86.GCEmulator.GX
                             if (slotCopy >= 0)
                                 AddPendingFill(slotCopy, texture.Source, starts[level], (uint)sources[level], sizes[level]);
                             else
-                                RAM.MAIN_RAM.AsSpan(sources[level] / 4, sizes[level] / 4).CopyTo(
+                                new Span<uint>(RAM.MAIN_RAM + sources[level] / 4, sizes[level] / 4).CopyTo(
                                     texture.Source.AsSpan(starts[level] / 4));
                         }
                     int paletteSnapshot = !manual && unit >= 0 ? paletteBytes : 0;
@@ -437,7 +472,7 @@ namespace PX86.GCEmulator.GX
                     if (texture.PaletteSource.Length != paletteSnapshot / 4)
                         texture.PaletteSource = paletteSnapshot == 0 ? [] : new uint[paletteSnapshot / 4];
                     if (paletteSnapshot != 0)
-                        RAM.GX_TMEM.AsSpan(paletteAddress / 4, paletteSnapshot / 4).CopyTo(texture.PaletteSource);
+                        new Span<uint>(RAM.GX_TMEM + paletteAddress / 4, paletteSnapshot / 4).CopyTo(texture.PaletteSource);
                     texture.Bytes += paletteSnapshot;
                     textures[key] = texture;
                     VkResult result;
@@ -530,24 +565,22 @@ namespace PX86.GCEmulator.GX
                     }
                     else
                     {
-                        fixed (uint* raw = backing)
-                        fixed (uint* tmem = RAM.GX_TMEM)
+                        uint* raw = backing;
+                        uint* tmem = RAM.GX_TMEM;
+                        for (int level = 0; level < levels && slotCopy < 0; level++)
                         {
-                            for (int level = 0; level < levels && slotCopy < 0; level++)
-                            {
-                                int words = sizes[level] / 4;
-                                if (split) words /= 2;
-                                Buffer.MemoryCopy(raw + sources[level] / 4, upload + starts[level] / 4,
-                                    rawBytes + paletteBytes - starts[level], words * 4L);
-                                if (split)
-                                    Buffer.MemoryCopy(raw + oddSources[level] / 4,
-                                        upload + starts[level] / 4 + words,
-                                        rawBytes + paletteBytes - starts[level] - words * 4, words * 4L);
-                            }
-                            if (paletteBytes != 0)
-                                Buffer.MemoryCopy(tmem + paletteAddress / 4, upload + rawBytes / 4,
-                                    paletteBytes, paletteBytes);
+                            int words = sizes[level] / 4;
+                            if (split) words /= 2;
+                            Buffer.MemoryCopy(raw + sources[level] / 4, upload + starts[level] / 4,
+                                rawBytes + paletteBytes - starts[level], words * 4L);
+                            if (split)
+                                Buffer.MemoryCopy(raw + oddSources[level] / 4,
+                                    upload + starts[level] / 4 + words,
+                                    rawBytes + paletteBytes - starts[level] - words * 4, words * 4L);
                         }
+                        if (paletteBytes != 0)
+                            Buffer.MemoryCopy(tmem + paletteAddress / 4, upload + rawBytes / 4,
+                                paletteBytes, paletteBytes);
                     }
 
                     if (scratch == null)
@@ -590,7 +623,7 @@ namespace PX86.GCEmulator.GX
                 }
                 texture!.LastUsed = usage;
                 MarkTextureReference(texture);
-                if (unit < 0) fallback = texture;
+                if (unit < 0) fallbackTexture = texture;
                 else imageInfos[unit] = new VkDescriptorImageInfo
                 {
                     imageView = texture!.View, sampler = texture.Sampler, imageLayout = VkImageLayout.ShaderReadOnlyOptimal
@@ -610,13 +643,10 @@ namespace PX86.GCEmulator.GX
                     descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = imageInfos
                 };
                 api.vkUpdateDescriptorSets(1, &write, 0, null);
-                int entry = textureSetCacheNext;
-                textureSetCacheNext = (entry + 1) % TextureSetCacheEntries;
-                textureSetCacheCount = Math.Min(textureSetCacheCount + 1, TextureSetCacheEntries);
+                int entry = ~cached;
                 textureSetCache[entry] = drawTextureSet;
                 for (int i = 0; i < 8; i++) textureSetCacheImages[entry * 8 + i] = imageInfos[i];
             }
-            for (int i = 0; i < 8; i++) boundTextureImages[i] = imageInfos[i];
             boundAdvance = textureUsageSerial;
             boundStateRevision = HWController.PE.TextureStateRevision;
             boundSourceRevision = HWController.PE.TextureSourceRevision;
@@ -761,7 +791,7 @@ namespace PX86.GCEmulator.GX
         private void ReleaseTextures()
         {
             boundAdvance = ulong.MaxValue;
-            textureSetCacheCount = textureSetCacheNext = 0;    // images may be gone
+            Array.Clear(textureSetCache);    // images may be gone
             foreach (TextureImage texture in textures.Values) DestroyTexture(texture, false);
             foreach (TextureImage texture in retiredTextures) DestroyTexture(texture, false);
             foreach (TextureScratch scratch in completedTextureScratch) FreeTextureScratch(scratch);
@@ -775,6 +805,7 @@ namespace PX86.GCEmulator.GX
             foreach (VkSampler sampler in textureSamplers.Values) api.vkDestroySampler(sampler);
             textureSamplers.Clear();
             textures.Clear();
+            fallbackTexture = null;
             retiredTextures.Clear();
             textureBytes = 0;
             decodeJobs.Clear();

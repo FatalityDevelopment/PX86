@@ -13,7 +13,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         [StructLayout(LayoutKind.Sequential)]
         private struct IopChainContext
         {
-            public ICacheEntry* ICachePtr;
+            public JitICacheEntry* ICachePtr;
             public int ICacheCount;
             public int* GlobalIndexPtr;
             public uint* BaseAddressPtr;
@@ -30,9 +30,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             public uint* IntcStatPtr;
             public uint* IntcMaskPtr;
             public uint* IntcCtrlPtr;
-            public ICacheEntry* RamICachePtr;
+            public JitICacheEntry* RamICachePtr;
             public int RamICacheCount;
-            public ICacheEntry* RomICachePtr;
+            public JitICacheEntry* RomICachePtr;
             public int RomICacheCount;
             public IntPtr RecompilePtr;
             public IntPtr PendingDelayCode;
@@ -130,15 +130,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private const int RunStateRecacheCounter = 0x30;
         private const int RunStateRedirectAddress = 0x34;
 
-        private static int EntryCacheValidOffset() { ICacheEntry e = default; return (int)((byte*)&e.cacheValid - (byte*)&e); }
-        private static int EntryCanJitOffset() { ICacheEntry e = default; return (int)((byte*)&e.canJIT - (byte*)&e); }
-        private static int EntryBlockHeadOffset() { ICacheEntry e = default; return (int)((byte*)&e.isBlockHead - (byte*)&e); }
-        private static int EntryBlockJitOffset() { ICacheEntry e = default; return (int)((byte*)&e.isBlockJit - (byte*)&e); }
-        private static int EntryPollingOffset() { ICacheEntry e = default; return (int)((byte*)&e.isPolling - (byte*)&e); }
-        private static int EntryDelegateOffset() { ICacheEntry e = default; return (int)((byte*)&e.x86DelegatePtr - (byte*)&e); }
+        private static int EntryCacheValidOffset() { JitICacheEntry e = default; return (int)((byte*)&e.cacheValid - (byte*)&e); }
+        private static int EntryCantJitOffset() { JitICacheEntry e = default; return (int)((byte*)&e.cantJIT - (byte*)&e); }
+        private static int EntryBlockHeadOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isBlockHead - (byte*)&e); }
+        private static int EntryBlockJitOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isBlockJit - (byte*)&e); }
+        private static int EntryPollingOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isPolling - (byte*)&e); }
+        private static int EntryDelegateOffset() { JitICacheEntry e = default; return (int)((byte*)&e.x86DelegatePtr - (byte*)&e); }
 
         private static readonly int EntryCacheValid = EntryCacheValidOffset();
-        private static readonly int EntryCanJit = EntryCanJitOffset();
+        private static readonly int EntryCantJit = EntryCantJitOffset();
         private static readonly int EntryIsBlockHead = EntryBlockHeadOffset();
         private static readonly int EntryIsBlockJit = EntryBlockJitOffset();
         private static readonly int EntryIsPolling = EntryPollingOffset();
@@ -149,7 +149,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private const int ChainCountStartRsp = 692;  // dword
         private const int ChainCycleLimitRsp = 696;  // qword
         private const int ChainInterruptModeRsp = 704; // dword: 0 normal, 1 entry-parked
-        private const int ChainFrameBytes = 712;     // 8 mod 16
+        private const int ChainEntrySspRsp = 712;    // qword: shadow-stack pointer at entry (X64Emitter.EmitSaveShadowStack)
+        private const int ChainFrameBytes = 728;     // 8 mod 16
 
         private const int IopIntcStatIndex = (0x1070 & 0x0FFF) >> 2;
         private const int IopIntcMaskIndex = (0x1074 & 0x0FFF) >> 2;
@@ -171,8 +172,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (_iopChain != null) _retiredIopChainContexts.Add((IntPtr)_iopChain);
 
             _iopChain = (IopChainContext*)NativeMemory.AllocZeroed((nuint)sizeof(IopChainContext));
-            _iopChain->ICachePtr = cpu.ICachePtr;
-            _iopChain->ICacheCount = cpu.ICache.Length;
+            _iopChain->ICachePtr = cpu.JitICache;
+            _iopChain->ICacheCount = global::PX86.PS2Emulator.IOP.IOP.Entries(cpu.JitICache);
             // RuntimeState is the authoritative execution state for both the
             // managed runner and the native chain. Do not maintain private PC/base
             // mirrors: callbacks, generated blocks, and the dispatcher must all
@@ -192,7 +193,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // emitted blocks use these CPU-owned pinned slots as the authoritative state.
             cpu.runState->GlobalNewIndex = cpu.runState->GlobalIndex;
             cpu.runState->NewBaseAddress = cpu.runState->BaseAddress;
-            cpu.runState->NewRam = (byte)(ReferenceEquals(cpu.execRAM, RAM.IOP) ? 1 : 0);
+            cpu.runState->NewRam = (byte)(cpu.execRAM == RAM.IOP ? 1 : 0);
             _iopChain->GPrPtr = cpu.GPrPtr;
             _iopChain->HIloSAPtr = cpu.HIloSAPtr;
             _iopChain->CPrPtr = cpu.CPrPtr;
@@ -200,10 +201,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             _iopChain->IntcStatPtr = _iopHwRegsPtr + IopIntcStatIndex;
             _iopChain->IntcMaskPtr = _iopHwRegsPtr + IopIntcMaskIndex;
             _iopChain->IntcCtrlPtr = _iopHwRegsPtr + IopIntcCtrlIndex;
-            _iopChain->RamICachePtr = cpu.ICacheRAMPtr;
-            _iopChain->RamICacheCount = cpu.IOP_RAM_Cache.Length;
-            _iopChain->RomICachePtr = cpu.ICacheROM0Ptr;
-            _iopChain->RomICacheCount = cpu.IOP_ROM0_Cache.Length;
+            _iopChain->RamICachePtr = cpu.IOP_RAM_JitCache;
+            _iopChain->RamICacheCount = global::PX86.PS2Emulator.IOP.IOP.Entries(cpu.IOP_RAM_JitCache);
+            _iopChain->RomICachePtr = cpu.IOP_ROM0_JitCache;
+            _iopChain->RomICacheCount = global::PX86.PS2Emulator.IOP.IOP.Entries(cpu.IOP_ROM0_JitCache);
             _iopChain->RecompilePtr = (IntPtr)(delegate* unmanaged[Cdecl]<int>)&IopChainRecompile;
 
             X64Emitter chainCode = EmitRunX86Chain((nint)_iopChain,
@@ -251,6 +252,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.Push(X64Reg.R14); x.RecordUnwindPush(X64Reg.R14);
             x.Push(X64Reg.R15); x.RecordUnwindPush(X64Reg.R15);
             x.SubRspImm32(ChainFrameBytes); x.RecordUnwindStackAllocation(ChainFrameBytes);
+            x.EmitSaveShadowStack(X64Reg.RSP, ChainEntrySspRsp);
 
             // Permanent IOP chain ABI, matching the registers used by compiled blocks:
             //   RBX=GPr, R12=HI/LO/SA, R13=CPr, R14=RuntimeState, RBP=TLB map,
@@ -306,7 +308,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.Movsxd64FromMem32(X64Reg.R9, X64Reg.R14, RunStateGlobalIndex);
             x.Mov64(X64Reg.RDI, X64Reg.RSI, CtxICache);
             x.MovReg64Reg64(X64Reg.R10, X64Reg.R9);
-            if (ICacheEntrySize == 64) x.Shl64Imm(X64Reg.R10, 6);
+            if (ICacheEntryShift >= 0) x.Shl64Imm(X64Reg.R10, (byte)ICacheEntryShift);
             else x.Imul64RegImm32(X64Reg.R10, ICacheEntrySize);
             x.Add64RegReg(X64Reg.RDI, X64Reg.R10);
             x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, EntryIsPolling);
@@ -335,13 +337,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             x.Mov64(X64Reg.RDI, X64Reg.RSI, CtxICache);
             x.MovReg64Reg64(X64Reg.R10, X64Reg.R9);
-            if (ICacheEntrySize == 64) x.Shl64Imm(X64Reg.R10, 6);
+            if (ICacheEntryShift >= 0) x.Shl64Imm(X64Reg.R10, (byte)ICacheEntryShift);
             else x.Imul64RegImm32(X64Reg.R10, ICacheEntrySize);
             x.Add64RegReg(X64Reg.RDI, X64Reg.R10);
 
             // cacheValid is the freshness authority. A non-zero x86DelegatePtr is
             // the publication authority for a compiled block head, so the hot entry
-            // path does not retest canJIT/isBlockJit/isBlockHead. Invalidation may
+            // path does not retest cantJIT/isBlockJit/isBlockHead. Invalidation may
             // leave an old pointer resident, but cacheValid is cleared first.
             x.Movzx32FromMem8(X64Reg.RAX, X64Reg.RDI, EntryCacheValid);
             x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
@@ -649,6 +651,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             LoadPtr(x, X64Reg.RAX, CtxInstructionsRan);
             x.MovMem64(X64Reg.RAX, 0, X64Reg.RDX);
             x.MovReg32Reg32(X64Reg.RAX, X64Reg.R8);
+            x.EmitRestoreShadowStack(X64Reg.RSP, ChainEntrySspRsp);
             x.AddRspImm32(ChainFrameBytes);
             x.Pop(X64Reg.R15); x.Pop(X64Reg.R14); x.Pop(X64Reg.R13); x.Pop(X64Reg.R12);
             x.Pop(X64Reg.RDI); x.Pop(X64Reg.RSI); x.Pop(X64Reg.RBP); x.Pop(X64Reg.RBX);
@@ -837,7 +840,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 SyncNativeStateAfterCallback();
                 return _iopChain->PendingDelayCode != IntPtr.Zero ? 2 : 0;
             }
-            int result = RecompileChain(_iop, _iop.ICache, _iop.XCache, index,
+            int result = RecompileChain(_iop, index,
                 DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet,
                 _iopChainLinkPtr, _iopNormalChainLinkPtr, _iopStaticBranchChainLinkPtr) != IntPtr.Zero ? 1 : 0;
             SyncNativeStateAfterCallback();
@@ -852,26 +855,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (ram == 1)
             {
                 cpu.execRAM = RAM.IOP;
-                cpu.ICache = cpu.IOP_RAM_Cache;
-                cpu.XCache = cpu.IOP_RAM_XCache;
-                cpu.ICachePtr = cpu.ICacheRAMPtr;
-                _iopChain->ICachePtr = cpu.ICacheRAMPtr;
-                _iopChain->ICacheCount = cpu.IOP_RAM_Cache.Length;
+                cpu.SelectCaches(RAM.IOP);
+                _iopChain->ICachePtr = cpu.JitICache;
+                _iopChain->ICacheCount = global::PX86.PS2Emulator.IOP.IOP.Entries(cpu.JitICache);
             }
             else
             {
                 cpu.execRAM = RAM.ROM0;
-                cpu.ICache = cpu.IOP_ROM0_Cache;
-                cpu.XCache = cpu.IOP_ROM0_XCache;
-                cpu.ICachePtr = cpu.ICacheROM0Ptr;
-                _iopChain->ICachePtr = cpu.ICacheROM0Ptr;
-                _iopChain->ICacheCount = cpu.IOP_ROM0_Cache.Length;
+                cpu.SelectCaches(RAM.ROM0);
+                _iopChain->ICachePtr = cpu.JitICache;
+                _iopChain->ICacheCount = global::PX86.PS2Emulator.IOP.IOP.Entries(cpu.JitICache);
             }
         }
 
         private static void SyncNativeStateAfterCallback()
         {
-            *_iopChain->ActiveRamPtr = (byte)(ReferenceEquals(_iop.execRAM, RAM.IOP) ? 1 : 0);
+            *_iopChain->ActiveRamPtr = (byte)(_iop.execRAM == RAM.IOP ? 1 : 0);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

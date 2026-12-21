@@ -99,6 +99,10 @@ namespace PX86.PS2Emulator.EE
             public IndexBuffer TraceEvents = new IndexBuffer();
             public IndexBuffer InlineDepthEvents = new IndexBuffer();
             public IndexBuffer OwnedIndices = new IndexBuffer();
+            // The routine words a through-call polling loop marked by this block rests on
+            // (X86BlockScanner.TryMarkPollingLoop): the block owns them, so rewriting the
+            // routine recompiles the block and the loop is proven again.
+            public IndexBuffer PollCalleeIndices = new IndexBuffer();
             public IndexBuffer InlineBranches = new IndexBuffer();
             public IndexBuffer ElidedAlwaysTakenBranches = new IndexBuffer();
             public IndexBuffer RegisterJumpDelayExits = new IndexBuffer();
@@ -119,7 +123,7 @@ namespace PX86.PS2Emulator.EE
             public void Reset()
             {
                 OrderedIndices.Clear(); ScannedIndices.Clear(); TraceEvents.Clear();
-                InlineDepthEvents.Clear(); OwnedIndices.Clear(); InlineBranches.Clear();
+                InlineDepthEvents.Clear(); OwnedIndices.Clear(); InlineBranches.Clear(); PollCalleeIndices.Clear();
                 ElidedAlwaysTakenBranches.Clear(); RegisterJumpDelayExits.Clear();
                 InlineReturnJumps.Clear(); InlineReturnDelays.Clear();
                 ForcedNextKeys.Clear(); ForcedNextValues.Clear();

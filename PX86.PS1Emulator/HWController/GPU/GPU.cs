@@ -4,7 +4,7 @@ using Processor = PX86.PS1Emulator.CPU.CPU;
 
 namespace PX86.PS1Emulator.HWController
 {
-    public sealed partial class GPU
+    public sealed unsafe partial class GPU
     {
         private readonly PS1Vulkan renderer;
         public uint Status, DisplayStart, HorizontalRange, VerticalRange;
@@ -96,7 +96,11 @@ namespace PX86.PS1Emulator.HWController
             Frames = TimingFields = 0;
             DotClocks = HBlanks = 0;
             packetCount = packetLength = uploadWords = uploadCount = uploadPixels = uploadStart = downloadIndex = 0;
+            uploadWidth = uploadHeight = 0;
+            uploadDestination = 0;
+            Array.Clear(packet);
             polyline = gouraudLine = lineColorPending = false;
+            lineVertex = lineColor = nextLineColor = lineCommand = 0;
             textureDisableAllowed = false;
             upload = download = Array.Empty<uint>();
             downloadPending = downloadIssued = false;

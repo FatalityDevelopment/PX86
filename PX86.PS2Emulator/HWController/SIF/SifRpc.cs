@@ -7,9 +7,14 @@ using System.IO;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal sealed class SifRpc
+    internal sealed unsafe class SifRpc
     {
-        public static bool EnableSifRpcLogger = false;
+        // Native, so the emitted SIF tees packets to the observer only while it is on.
+        public static unsafe bool EnableSifRpcLogger
+        {
+            get => SifNative.State->RpcLogger != 0;
+            set => SifNative.State->RpcLogger = value ? 1 : 0;
+        }
 
         public static bool ShowRpcConsoleOutput = false;
         public static bool ShowCdvdRpcConsoleOutput = false;

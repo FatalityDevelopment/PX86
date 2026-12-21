@@ -351,7 +351,7 @@ namespace PX86.PS2Emulator.IOP
             }
 
             int count = 0;
-            Span<byte> ram = MemoryMarshal.AsBytes(RAM.IOP.AsSpan());
+            Span<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
             try
             {
                 while (count < size)
@@ -390,7 +390,7 @@ namespace PX86.PS2Emulator.IOP
             {
                 if (!file.Stream.CanWrite) { GPr[2].s32 = -1; return 1; }
                 int count = 0;
-                ReadOnlySpan<byte> ram = MemoryMarshal.AsBytes(RAM.IOP.AsSpan());
+                ReadOnlySpan<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
                 try
                 {
                     if ((file.Flags & 0x100) != 0) file.Stream.Seek(0, SeekOrigin.End);
@@ -918,20 +918,17 @@ namespace PX86.PS2Emulator.IOP
             {
                 get
                 {
-                    fixed (uint* basePtr = RAM.IOP)
+                    string ret = "";
+
+                    byte* b = (byte*)RAM.IOP + name;
+                    int i = 0;
+                    while (b[i] != 0)
                     {
-                        string ret = "";
-
-                        byte* b = (byte*)basePtr + name;
-                        int i = 0;
-                        while (b[i] != 0)
-                        {
-                            ret += (char)b[i];
-                            i++;
-                        }
-
-                        return ret;
+                        ret += (char)b[i];
+                        i++;
                     }
+
+                    return ret;
                 }
             }
 
@@ -1043,7 +1040,7 @@ namespace PX86.PS2Emulator.IOP
         public string ReadIOPString(uint addr, int max = 256)
         {
             if (max <= 0) return string.Empty;
-            ReadOnlySpan<byte> ram = MemoryMarshal.AsBytes(RAM.IOP.AsSpan());
+            ReadOnlySpan<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
             int start = (int)(addr & 0x1FFFFF);
             max = Math.Min(max, ram.Length);
             ReadOnlySpan<byte> first = ram.Slice(start, Math.Min(max, ram.Length - start));

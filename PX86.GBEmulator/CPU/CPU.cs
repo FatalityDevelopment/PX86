@@ -40,7 +40,7 @@ namespace PX86.GBEmulator.CPU
             registerPin = GCHandle.Alloc(bus.ram.CPU_REGISTERS, GCHandleType.Pinned);
             GPr = (byte*)registerPin.AddrOfPinnedObject();
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
-            decodeCache = (SM83.ICacheEntry*)NativeMemory.AllocZeroed((nuint)(0x8000 + 0x7f), (nuint)sizeof(SM83.ICacheEntry));
+            decodeCache = (SM83.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
             InitializeExecTable();
         }
 
@@ -68,7 +68,6 @@ namespace PX86.GBEmulator.CPU
             if (registerPin.IsAllocated)
                 registerPin.Free();
             GPr = null;
-            if (decodeCache != null) NativeMemory.Free(decodeCache);
             if (runState != null) NativeMemory.Free(runState);
             decodeCache = null;
             runState = null;

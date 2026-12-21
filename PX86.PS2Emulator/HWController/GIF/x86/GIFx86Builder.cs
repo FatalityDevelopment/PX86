@@ -74,6 +74,13 @@ namespace PX86.PS2Emulator.HWController
                 _publish2 = BuildPathPublish(2);
             *Path2PublishCell = (ulong)_publish2;
             gif.PublishPath2X86 = (delegate* unmanaged[Cdecl]<int, ulong*, int, int>)_publish2;
+            BuildDrain();
+            if (!_path3Built)
+            {
+                BuildPath3();
+                DmacNative.BuildGifChannel();
+            }
+            BuildRegisters();
             if (_built)
                 return;
 

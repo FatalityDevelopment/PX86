@@ -1,3 +1,4 @@
+using PX86.Input;
 using System;
 using System.Collections.Generic;
 
@@ -32,6 +33,21 @@ namespace PX86.Menus.ConsoleSettings
         """;
 
         private bool customizeKeys;
+
+        // The handheld's built-in buttons, as one port. The touch screen stays on the mouse.
+        public static readonly ControllerLayout Pad = new("Built-in Controls", 1,
+            new PadControl("A", "a", "Buttons", "B"),
+            new PadControl("B", "b", "Buttons", "A"),
+            new PadControl("X", "x", "Buttons", "Y"),
+            new PadControl("Y", "y", "Buttons", "X"),
+            new PadControl("L", "l", "Buttons", "LB"),
+            new PadControl("R", "r", "Buttons", "RB"),
+            new PadControl("Select", "select", "Buttons", "Back"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up"),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down"),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left"),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right"));
 
         private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
         private static string[] RenderSizes()
@@ -93,10 +109,12 @@ namespace PX86.Menus.ConsoleSettings
             Note("Automatic identifies backup hardware from the four-character ROM header code. Unknown devices require manual selection. Manual selection overrides detection on restart. Each device type and capacity has its own RomData file. Save states restore their recorded hardware.");
 
             Section("Controller");
+
+            InputMode(Pad);
             Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
-                captionWhen: () => customizeKeys ? "Close" : "Customize");
-            Heading("Controller Layout", () => customizeKeys);
-            PositionedBindings(() => customizeKeys, 238,
+                captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
+            Heading("Controller Layout", () => customizeKeys && KeyboardMode);
+            PositionedBindings(() => customizeKeys && KeyboardMode, 238,
                 ("L", "key_l", 65, 5),
                 ("R", "key_r", 327, 5),
                 ("Select", "key_select", 152, 43),
@@ -110,6 +128,8 @@ namespace PX86.Menus.ConsoleSettings
                 ("A", "key_a", 339, 125),
                 ("B", "key_b", 300, 165));
 
+
+            ControllerPortRows();
             Section("Graphics");
             ScreenLayout("screen_orientation", "Screen Orientation", ScreenOrientations[0], ScreenOrientations,
                 [(false, false), (true, false), (true, true), (false, true)]);

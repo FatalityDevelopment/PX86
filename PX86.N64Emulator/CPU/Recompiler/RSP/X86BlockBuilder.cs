@@ -34,36 +34,6 @@ namespace PX86.N64Emulator
 
         internal static class X86BlockBuilder
         {
-            // A run of NOPs retires at once (the RSP has no interrupts).
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void FlushNopCount(X64Emitter x, X64RegPlan p, ref int pendingNops, int firstNop)
-            {
-                if (pendingNops == 0)
-                    return;
-                if (pendingNops == 1 && !(p.StageTracking && p.StageS0Known))
-                {
-                    x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
-                    x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
-                }
-                else
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage1, pendingNops == 1 ? unchecked((int)p.StageS0) : 0);
-                x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
-                x.Add64Imm(p.Count, pendingNops);
-                if (pendingNops == 1)
-                {
-                    p.StageS1Known = p.StageTracking && p.StageS0Known;
-                    p.StageS1 = p.StageS0;
-                }
-                else
-                {
-                    p.StageS1Known = p.StageTracking;
-                    p.StageS1 = 0;
-                }
-                p.StageS0Known = p.StageTracking;
-                p.StageS0 = 0;
-                pendingNops = 0;
-            }
-
             private sealed class ArrayIndexSet
             {
                 private int _min;
@@ -228,6 +198,7 @@ namespace PX86.N64Emulator
             [ThreadStatic] private static ArrayIndexSet _retained;
             [ThreadStatic] private static ArrayIndexSet _consumedDelays;
             [ThreadStatic] private static ArrayIndexSet _jumpTargets;
+            [ThreadStatic] private static ArrayIndexSet _mergePoints;
             [ThreadStatic] private static ArrayIndexMap _labels;
             [ThreadStatic] private static List<BranchPatch> _patches;
 
@@ -294,6 +265,15 @@ namespace PX86.N64Emulator
                 patches.Clear();
                 ArrayIndexSet jumpTargets = _jumpTargets ??= new ArrayIndexSet();
                 jumpTargets.Reset(minIndex, maxIndex);
+                jumpTargets.Add(startIndex);
+                ArrayIndexSet mergePoints = _mergePoints ??= new ArrayIndexSet();
+                mergePoints.Reset(minIndex, maxIndex);
+
+                void AddTarget(int index)
+                {
+                    jumpTargets.Add(index);
+                    mergePoints.Add(index);
+                }
 
                 for (int n = 0; n < indices.Length; n++)
                 {
@@ -303,15 +283,17 @@ namespace PX86.N64Emulator
 
                     if (shape.IsInlineBranch(idx) || shape.IsElidedAlwaysTakenBranch(idx))
                     {
-                        jumpTargets.Add(idx + 2);
-                        jumpTargets.Add(IsConditionalBranch(ref cache[idx])
+                        // Fallthrough needs a fresh register plan. Only a taken
+                        // edge to an odd word requires single issue at its target.
+                        mergePoints.Add(idx + 2);
+                        AddTarget(IsConditionalBranch(ref cache[idx])
                             ? GetBranchTargetIndexForBlock(ref cache[idx], idx)
                             : GetJumpTargetIndexForBlock(cache, ref cache[idx], idx));
                     }
                     if (shape.TryGetForcedNext(idx, out int forcedNext))
-                        jumpTargets.Add(forcedNext);
+                        AddTarget(forcedNext);
                     if (shape.TryGetTerminalControlTargetAfterDelay(idx, out int terminalTarget))
-                        jumpTargets.Add(terminalTarget);
+                        AddTarget(terminalTarget);
 
                     if ((shape.IsInlineBranch(idx) || shape.IsElidedAlwaysTakenBranch(idx)) &&
                         n + 1 < indices.Length && indices[n + 1] == idx + 1)
@@ -323,8 +305,6 @@ namespace PX86.N64Emulator
                         consumedDelays.Add(idx + 1);
                 }
 
-                int pendingNops = 0;
-                int firstNop = 0;
                 for (int pos = 0; pos < indices.Length; pos++)
                 {
                     int index = indices[pos];
@@ -335,9 +315,6 @@ namespace PX86.N64Emulator
                     }
 
                     bool isNop = cache[index].Width == 4 && cache[index].Raw32 == 0;
-                    // A target must not execute the COUNT credit for NOPs preceding it.
-                    if (!isNop || jumpTargets.Contains(index) || shape.IsInlineReturnDelay(index))
-                        FlushNopCount(x, p, ref pendingNops, firstNop);
 
                     if (!consumedDelays.Contains(index))
                         labels[index] = x.Position;
@@ -350,12 +327,25 @@ namespace PX86.N64Emulator
                     // so start that instruction with no predecessor assumptions.
                     bool constMergePoint =
                         pos == 0 ||
-                        (jumpTargets.Contains(index) && index != startIndex) ||
+                        (mergePoints.Contains(index) && index != startIndex) ||
                         (pos > 0 && indices[pos - 1] + 1 != index);
                     if (constMergePoint)
                     {
                         p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
+                    }
+
+                    // Issue in order within a straight-line path only. A delay
+                    // slot and an unaligned branch target must issue alone.
+                    if (p.PairEnd != index)
+                    {
+                        p.PairEnd = -1;
+                        if (((index & 1) == 0 || !jumpTargets.Contains(index)) &&
+                            pos + 1 < indices.Length && indices[pos + 1] == index + 1 &&
+                            !mergePoints.Contains(index + 1) && !shape.IsInlineReturnDelay(index) &&
+                            !(shape.IsVerticalBranchBlock && index + 1 == shape.VerticalBranchIndex) &&
+                            RSP.Issue.CanPair(op, cache[index + 1]))
+                            p.PairEnd = index + 1;
                     }
 
                     if (!isNop && op.Index != OpIndexes.ASM_ADDU &&
@@ -433,9 +423,7 @@ namespace PX86.N64Emulator
                     if (isNop)
                     {
                         p.HotAluGpr = 0;
-                        if (pendingNops == 0)
-                            firstNop = index;
-                        pendingNops++;
+                        X86BlockEmitter.EmitRetireCount(x, p);
                     }
                     else if (!set.TryEmit(x, p, ref op))
                     {
@@ -463,7 +451,6 @@ namespace PX86.N64Emulator
                     // leave through the dispatcher, which settles it.
                     if (!isNop && IsBlockEndingInstruction(ref op))
                     {
-                        FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitNormalBlockExitBlock(x, p, index, 0);
                         p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
@@ -478,7 +465,6 @@ namespace PX86.N64Emulator
 
                     if (verticalBodyEnd)
                     {
-                        FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitVerticalBlockExitBlock(x, p, index, 0);
                         p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
@@ -496,7 +482,6 @@ namespace PX86.N64Emulator
                                (nextIndex != index + 1 && !gapIsElidedTerminalReturn);
                     if (gap)
                     {
-                        FlushNopCount(x, p, ref pendingNops, firstNop);
                         X86BlockEmitter.EmitNormalBlockExitBlock(x, p, index, 0);
                         p.ClearAllConstGpr(); p.ForgetStage(); p.StageTracking = true;
                         p.HotAluGpr = 0;
@@ -834,12 +819,7 @@ namespace PX86.N64Emulator
                     delay.Width != 4 ||
                     IsControlFlow(delay.Index);
                 if (taken && !terminated)
-                {
-                    x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
-                    x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
-                    x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
-                    x.Add64Imm(p.Count, 1);
-                }
+                    X86BlockEmitter.EmitIssue(x, p, default);
                 return true;
             }
 

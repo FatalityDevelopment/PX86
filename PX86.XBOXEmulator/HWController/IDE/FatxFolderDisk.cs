@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using PX86.XBOXEmulator.SaveStates;
 
 namespace PX86.XBOXEmulator.HWController;
 
@@ -27,15 +28,7 @@ internal sealed class FatxFolderDisk : IDisposable
         var opened = new List<Partition>();
         try
         {
-            string configPath = Path.Combine(root, ".px86-config");
-            if (File.Exists(configPath))
-            {
-                CheckLink(configPath);
-                using var input = File.OpenRead(configPath);
-                if (input.Length != config.Length) throw new IOException("Invalid Xbox HDD configuration area.");
-                input.ReadExactly(config);
-            }
-            else { "BRFR"u8.CopyTo(config.AsSpan(0x600)); configDirty = true; }
+            ReadConfig();
             // Retail kernel's fixed layout, 512-byte sectors, 16 KiB clusters.
             opened.Add(new(root, "X", 0x00080000, 0x2EE00000));
             opened.Add(new(root, "Y", 0x2EE80000, 0x2EE00000));
@@ -51,6 +44,32 @@ internal sealed class FatxFolderDisk : IDisposable
             throw;
         }
     }
+    private void ReadConfig()
+    {
+        string configPath = Path.Combine(root, ".px86-config");
+        Array.Clear(config); configDirty = false;
+        if (File.Exists(configPath))
+        {
+            CheckLink(configPath);
+            using var input = File.OpenRead(configPath);
+            if (input.Length != config.Length) throw new IOException("Invalid Xbox HDD configuration area.");
+            input.ReadExactly(config);
+        }
+        else { "BRFR"u8.CopyTo(config.AsSpan(0x600)); configDirty = true; }
+    }
+    // A loaded save state uses the cache partitions as they were when it was
+    // saved; the folder belongs to whichever titles ran since, as recorded in
+    // the kernel's table in the configuration area. Neither is published from
+    // such a session, and a cold reset mounts the folder again.
+    private bool detached;
+    internal void DetachCaches() => detached = true;
+    internal void AttachCaches()
+    {
+        if (!detached) return;
+        ReadConfig();
+        foreach (var p in partitions) if (p.Utility) p.Import();
+        detached = false;
+    }
     private static void CheckLink(string path)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
@@ -60,12 +79,23 @@ internal sealed class FatxFolderDisk : IDisposable
     {
         if (offset < 0 || offset > Length - bytes.Length || (offset & 511) != 0 || (bytes.Length & 511) != 0)
             throw new IOException("Invalid Xbox HDD read range.");
+        // Whole runs per region (config, one partition); partitions split them
+        // at their own metadata and cluster boundaries.
         while (!bytes.IsEmpty)
         {
-            if (offset < config.Length) config.AsSpan((int)offset, 512).CopyTo(bytes);
+            int run = 512;
+            if (offset < config.Length)
+            {
+                run = (int)Math.Min(bytes.Length, config.Length - offset);
+                config.AsSpan((int)offset, run).CopyTo(bytes);
+            }
             else foreach (var p in partitions)
-                if (offset >= p.Offset && offset < p.Offset + p.Size) { p.Read(offset - p.Offset, bytes[..512]); break; }
-            offset += 512; bytes = bytes[512..];
+                if (offset >= p.Offset && offset < p.Offset + p.Size)
+                {
+                    run = (int)Math.Min(bytes.Length, p.Offset + p.Size - offset);
+                    p.ReadRun(offset - p.Offset, bytes[..run]); break;
+                }
+            offset += run; bytes = bytes[run..];
         }
     }
     internal void Write(long offset, ReadOnlySpan<byte> bytes)
@@ -74,22 +104,41 @@ internal sealed class FatxFolderDisk : IDisposable
             throw new IOException("Invalid Xbox HDD write range.");
         while (!bytes.IsEmpty)
         {
+            int run = 512;
             if (offset < config.Length)
             {
-                Span<byte> destination = config.AsSpan((int)offset, 512);
-                if (!bytes[..512].SequenceEqual(destination)) { bytes[..512].CopyTo(destination); configDirty = true; }
+                run = (int)Math.Min(bytes.Length, config.Length - offset);
+                Span<byte> destination = config.AsSpan((int)offset, run);
+                if (!bytes[..run].SequenceEqual(destination)) { bytes[..run].CopyTo(destination); configDirty = true; }
             }
             else foreach (var p in partitions)
-                if (offset >= p.Offset && offset < p.Offset + p.Size) { p.Write(offset - p.Offset, bytes[..512]); break; }
-            offset += 512; bytes = bytes[512..];
+                if (offset >= p.Offset && offset < p.Offset + p.Size)
+                {
+                    run = (int)Math.Min(bytes.Length, p.Offset + p.Size - offset);
+                    p.WriteRun(offset - p.Offset, bytes[..run]); break;
+                }
+            offset += run; bytes = bytes[run..];
         }
     }
-    internal void Flush(bool durable = true)
+    // closing: the console is done with the disk. Until then the cache partitions
+    // and the kernel's table of their owners stay in this session, together: a
+    // guest flush publishes only C and E, never hundreds of megabytes of cache.
+    internal void Flush(bool durable = true, bool closing = false)
     {
         // Validate all changed filesystems before any host directory is replaced.
-        foreach (var p in partitions) p.Prepare();
+        // X, Y and Z are title utility caches: a title rebuilds them when they
+        // are invalid. One the guest left inconsistent (a save state restores
+        // the guest's cached allocation, not the host folder it was taken
+        // from) keeps its last valid host contents; its writes stay pending
+        // in this session and are never published as files.
+        foreach (var p in partitions)
+        {
+            if (p.Utility && (!closing || detached)) continue;
+            try { p.Prepare(); }
+            catch (IOException) when (p.Utility) { }
+        }
         foreach (var p in partitions) p.Commit(durable);
-        if (configDirty)
+        if (configDirty && closing && !detached)
         {
             string path = Path.Combine(root, ".px86-config"), temp = path + ".new";
             if (File.Exists(temp)) CheckLink(temp);
@@ -99,6 +148,35 @@ internal sealed class FatxFolderDisk : IDisposable
             configDirty = false;
         }
     }
+    // Save states restore the title's memory, including what it cached and
+    // where. The cache partitions it has used are therefore part of the state:
+    // another title, or a later level, replaces them. C and E are persistent
+    // storage and are never rolled back.
+    internal void SaveCaches(BinaryWriter w, CacheStore store)
+    {
+        foreach (var p in partitions) if (p.Utility) p.SaveCache(w, store);
+        store.Flush();
+    }
+    // Validates a whole record; the returned action mounts it.
+    internal Action ReadCaches(BinaryReader r, CacheStore store)
+    {
+        Action mount = () => { };
+        foreach (var p in partitions) if (p.Utility) mount += p.ReadCache(r, store);
+        return mount;
+    }
+    internal void MountedCaches(HashSet<UInt128> live) { foreach (var p in partitions) p.MountedCache(live); }
+    // The cluster hashes of a record, for CacheStore.Compact.
+    internal static void CacheHashes(BinaryReader r, HashSet<UInt128> live)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            if (!r.ReadBoolean()) continue;
+            r.ReadInt32();
+            SkipBytes(r, r.ReadInt32()); SkipBytes(r, r.ReadInt32());
+            for (int count = r.ReadInt32(); count > 0; count--) { r.ReadInt32(); live.Add(ReadHash(r)); }
+        }
+    }
+    private static UInt128 ReadHash(BinaryReader r) { ulong low = r.ReadUInt64(); return new UInt128(r.ReadUInt64(), low); }
     // Versions 2-6 embedded a folder-disk snapshot between IDE and APU state.
     // Consume that obsolete field without changing the mounted persistent media.
     internal void SkipLegacyState(BinaryReader r, int version)
@@ -125,7 +203,19 @@ internal sealed class FatxFolderDisk : IDisposable
     public void Dispose()
     {
         foreach (var p in partitions) p.Dispose();
+        foreach (CacheStore store in cacheStores) store.Dispose();
         folderLock.Dispose();
+    }
+    // The open store of a title's state folder. Each stays open: the mounted partitions may
+    // still read clusters out of the previous title's.
+    private readonly List<CacheStore> cacheStores = new();
+    internal CacheStore Store(string folder)
+    {
+        foreach (CacheStore store in cacheStores)
+            if (string.Equals(store.Folder, folder, StringComparison.OrdinalIgnoreCase)) return store;
+        var next = new CacheStore(folder);
+        cacheStores.Add(next);
+        return next;
     }
 
     private sealed class Partition : IDisposable
@@ -135,7 +225,7 @@ internal sealed class FatxFolderDisk : IDisposable
         private readonly string path, staging, backup, geometryPath, letter;
         // Geometry follows the partition's own FATX header: the kernel formats
         // with 16 KiB clusters, a title may format its utility partition with
-        // others (Halo 2: 64 KiB). Remembered next to the folder for the next run.
+        // others (e.g. 64 KiB). Remembered next to the folder for the next run.
         private int ClusterSize = DefaultClusterSize, fatWidth, clusterCount, dataStart;
         private byte[] metadata = Array.Empty<byte>(), tail = Array.Empty<byte>(), clusterBuffer = Array.Empty<byte>();
         private uint endOfChain;
@@ -144,6 +234,11 @@ internal sealed class FatxFolderDisk : IDisposable
         private readonly Dictionary<int, byte[]> directories = new();
         private readonly Dictionary<int, (string Name, long Position, int Count)> sources = new();
         private readonly Dictionary<int, long> dirtyClusters = new();
+        // Clusters whose current content a save state's store holds: read from
+        // there when nothing else backs them (a loaded state), and not stored
+        // again by the next save.
+        private readonly Dictionary<int, CacheStore.Chunk> stored = new();
+        private bool used; // the guest read or wrote file data here
         private readonly Stack<long> freeScratch = new();
         private FileStream? scratch;
         private SafeFileHandle? readHandle;
@@ -173,14 +268,23 @@ internal sealed class FatxFolderDisk : IDisposable
                 Directory.CreateDirectory(Path.Combine(path, "UDATA"));
                 Directory.CreateDirectory(Path.Combine(path, "TDATA"));
             }
-            int stored = DefaultClusterSize;
+            Import();
+        }
+        // Mounts the host folder's contents, dropping anything in this session.
+        internal void Import()
+        {
+            int cluster = DefaultClusterSize;
             if (File.Exists(geometryPath))
             {
                 CheckLink(geometryPath);
-                if (!int.TryParse(File.ReadAllText(geometryPath).Trim(), out stored) || !ValidClusterSize(stored))
+                if (!int.TryParse(File.ReadAllText(geometryPath).Trim(), out cluster) || !ValidClusterSize(cluster))
                     throw new IOException("Invalid Xbox HDD cluster size record: " + geometryPath);
             }
-            Layout(stored);
+            CloseRead();
+            directories.Clear(); sources.Clear(); dirtyClusters.Clear(); freeScratch.Clear(); stored.Clear();
+            scratch?.SetLength(0);
+            nextCluster = 1; prepared = null; changed = used = false;
+            Layout(cluster);
             "FATX"u8.CopyTo(metadata);
             U32(metadata.AsSpan(4), 0x50583800u | (uint)letter[0]);
             U32(metadata.AsSpan(8), (uint)ClusterSize / 512);
@@ -219,7 +323,7 @@ internal sealed class FatxFolderDisk : IDisposable
             }
             if (tail.Length != 0) written.Add((dataStart + (long)clusterCount * ClusterSize, tail.ToArray()));
             CloseRead();
-            directories.Clear(); sources.Clear(); dirtyClusters.Clear(); freeScratch.Clear();
+            directories.Clear(); sources.Clear(); dirtyClusters.Clear(); freeScratch.Clear(); stored.Clear();
             scratch?.SetLength(0);
             nextCluster = 1;
             Layout(cluster);
@@ -355,17 +459,110 @@ internal sealed class FatxFolderDisk : IDisposable
             { scratch!.Position = record + within; scratch.ReadExactly(bytes); return; }
             if (directories.TryGetValue(cluster, out byte[]? directory))
             { directory.AsSpan(within, bytes.Length).CopyTo(bytes); return; }
-            bytes.Clear();
-            if (sources.TryGetValue(cluster, out var file) && within < file.Count)
-                ReadHost(file.Name, file.Position + within, bytes[..Math.Min(file.Count - within, bytes.Length)]);
+            if (sources.TryGetValue(cluster, out var file))
+            {
+                bytes.Clear();
+                if (within < file.Count) ReadHost(file.Name, file.Position + within, bytes[..Math.Min(file.Count - within, bytes.Length)]);
+            }
+            else if (stored.TryGetValue(cluster, out CacheStore.Chunk? chunk)) chunk.Store.Read(chunk, within, bytes);
+            else bytes.Clear();
         }
+        internal void SaveCache(BinaryWriter w, CacheStore store)
+        {
+            w.Write(used);
+            if (!used) return;
+            w.Write(ClusterSize);
+            w.Write(metadata.Length); w.Write(metadata);
+            w.Write(tail.Length); w.Write(tail);
+            var clusters = new List<int>();
+            for (int n = 1; n <= clusterCount; n++)
+                if (dirtyClusters.ContainsKey(n) || (Fat(n) != 0 || stored.ContainsKey(n)) &&
+                    (directories.ContainsKey(n) || sources.ContainsKey(n) || stored.ContainsKey(n))) clusters.Add(n);
+            w.Write(clusters.Count);
+            foreach (int n in clusters)
+            {
+                if (!stored.TryGetValue(n, out CacheStore.Chunk? chunk) || chunk.Store != store)
+                {
+                    ReadCluster(n, 0, clusterBuffer);
+                    stored[n] = chunk = store.Add(clusterBuffer);
+                }
+                w.Write(n); w.Write((ulong)chunk.Hash); w.Write((ulong)(chunk.Hash >> 64));
+            }
+        }
+        internal Action ReadCache(BinaryReader r, CacheStore store)
+        {
+            if (!r.ReadBoolean()) return () => used = false;
+            int cluster = r.ReadInt32();
+            if (!ValidClusterSize(cluster)) throw new InvalidDataException("Invalid Xbox cache partition in save state.");
+            byte[] savedMetadata = ReadBlock(r), savedTail = ReadBlock(r);
+            int count = r.ReadInt32();
+            if (count < 0 || count > Size / cluster) throw new InvalidDataException("Invalid Xbox cache partition in save state.");
+            var clusters = new List<(int, CacheStore.Chunk)>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int n = r.ReadInt32();
+                if (store.Find(ReadHash(r)) is not CacheStore.Chunk chunk || chunk.Length != cluster || n < 1 || n > Size / cluster)
+                    throw new InvalidDataException("The save state's Xbox cache data (Cache files beside the slots) is missing or damaged.");
+                clusters.Add((n, chunk));
+            }
+            return () =>
+            {
+                CloseRead();
+                directories.Clear(); sources.Clear(); dirtyClusters.Clear(); freeScratch.Clear(); stored.Clear();
+                scratch?.SetLength(0);
+                Layout(cluster);
+                savedMetadata.AsSpan(0, Math.Min(metadata.Length, savedMetadata.Length)).CopyTo(metadata);
+                savedTail.AsSpan(0, Math.Min(tail.Length, savedTail.Length)).CopyTo(tail);
+                foreach (var (n, chunk) in clusters) stored[n] = chunk;
+                prepared = null; used = changed = true;
+            };
+        }
+        private static byte[] ReadBlock(BinaryReader r)
+        {
+            int size = r.ReadInt32();
+            if (size is < 0 or > 1 << 26) throw new InvalidDataException("Invalid Xbox cache partition in save state.");
+            byte[] block = new byte[size];
+            r.BaseStream.ReadExactly(block);
+            return block;
+        }
+        internal void MountedCache(HashSet<UInt128> live) { foreach (CacheStore.Chunk chunk in stored.Values) live.Add(chunk.Hash); }
         internal void Read(long offset, Span<byte> bytes)
         {
             if (offset < dataStart) { metadata.AsSpan((int)offset, bytes.Length).CopyTo(bytes); return; }
             long relative = offset - dataStart;
             int cluster = (int)(relative / ClusterSize) + 1, within = (int)(relative % ClusterSize);
             if (cluster > clusterCount) { tail.AsSpan(within, bytes.Length).CopyTo(bytes); return; }
+            used = true;
             ReadCluster(cluster, within, bytes);
+        }
+        // Sector-aligned run: split where Read/Write handle one region (the
+        // metadata area, one cluster, or the tail past the last cluster).
+        private int RunLength(long offset, int length)
+        {
+            if (offset < dataStart) return (int)Math.Min(length, dataStart - offset);
+            long relative = offset - dataStart;
+            if (relative / ClusterSize + 1 > clusterCount) return length;
+            return (int)Math.Min(length, ClusterSize - relative % ClusterSize);
+        }
+        internal void ReadRun(long offset, Span<byte> bytes)
+        {
+            while (!bytes.IsEmpty)
+            {
+                int run = RunLength(offset, bytes.Length);
+                Read(offset, bytes[..run]);
+                offset += run; bytes = bytes[run..];
+            }
+        }
+        internal void WriteRun(long offset, ReadOnlySpan<byte> bytes)
+        {
+            while (!bytes.IsEmpty)
+            {
+                // Sector 0 alone: a new FATX header can reformat (cluster size)
+                // before the following sectors are placed.
+                int run = offset == 0 ? 512 : RunLength(offset, bytes.Length);
+                Write(offset, bytes[..run]);
+                offset += run; bytes = bytes[run..];
+            }
         }
         internal void Write(long offset, ReadOnlySpan<byte> bytes)
         {
@@ -389,12 +586,14 @@ internal sealed class FatxFolderDisk : IDisposable
             long relative = offset - dataStart;
             int cluster = (int)(relative / ClusterSize) + 1, within = (int)(relative % ClusterSize);
             if (cluster > clusterCount) { bytes.CopyTo(tail.AsSpan(within, bytes.Length)); return; }
+            used = true;
             if (!dirtyClusters.TryGetValue(cluster, out long record))
             {
                 ReadCluster(cluster, 0, clusterBuffer);
                 if (bytes.SequenceEqual(clusterBuffer.AsSpan(within, bytes.Length))) return;
                 record = StoreCluster(cluster);
             }
+            stored.Remove(cluster);
             scratch!.Position = record + within; scratch.Write(bytes);
             changed = true;
         }
@@ -602,6 +801,7 @@ internal sealed class FatxFolderDisk : IDisposable
             Attributes(current.Attributes, entry.Directory) != (entry.Attributes & 0x37) ||
             Timestamp(current.Created) != entry.Created || Timestamp(current.Write) != entry.Modified ||
             Timestamp(current.Accessed) != entry.Accessed;
+        internal bool Utility => letter is "X" or "Y" or "Z";
         internal void Commit(bool durable)
         {
             if (prepared == null) return;

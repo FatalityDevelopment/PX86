@@ -13,15 +13,6 @@ namespace PX86.PS2Emulator.EE
 {
     public partial class EE
     {
-        public byte getBreakPoint(uint Address)
-        {
-            return eeBreakPoints[Address / 4];
-        }
-        public void setBreakPoint(uint Address, byte Value)
-        {
-            eeBreakPoints[Address / 4] = Value;
-        }
-
         public void addMemoryWatch(uint Address, bool isRead, bool isWrite, bool stopExec, bool logIt)
         {
             int index = -1;

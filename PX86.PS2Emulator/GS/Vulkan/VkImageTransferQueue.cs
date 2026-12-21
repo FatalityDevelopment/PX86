@@ -168,7 +168,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 staging.Clear();
                 System.Runtime.InteropServices.CollectionsMarshal.SetCount(staging, staging.Capacity);
                 fixed (ulong* p = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(staging))
-                    PX86.PS2Emulator.Memory.PageRelease.Clear(p, (nuint)staging.Count * sizeof(ulong));
+                    PageRelease.Clear(p, (nuint)staging.Count * sizeof(ulong));
                 staging.Clear();
             }
         }

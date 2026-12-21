@@ -4,7 +4,7 @@ namespace PX86.PS1Emulator.HWController
 {
     // Three 16-bit root counters. The PS2 IOP's additional three counters and
     // COUNT coupling do not exist in the PlayStation.
-    public sealed partial class Timers
+    public sealed unsafe partial class Timers
     {
         private readonly GPU gpu;
         public Timers(GPU gpu)

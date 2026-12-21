@@ -16,7 +16,7 @@ namespace PX86.GCEmulator.Gekko
             bool runActive = fpRunActive, runUnknown = fpRunUnknown, runFprf = fpRunFprf, fprfKnown = fprfPendingKnown;
             bool fpEnabled = fpSectionEnabled, pairedEnabled = pairedSectionEnabled, pseChecked = pseSectionChecked;
             uint psqChecked = psqProven;
-            bool feChecked = feGuarded;
+            bool feChecked = feGuarded, supervisor = supervisorChecked;
             bool comparisonCr = comparisonCrInEdx;
             int previousEax = eaxResult;
             bool previousCr0 = cr0ResultInEax;
@@ -55,6 +55,8 @@ namespace PX86.GCEmulator.Gekko
                 comparisonCrInEdx = (op.Rd & 1) == 0 && op.Index is
                     Assembly.OpIndexes.ASM_CMP or Assembly.OpIndexes.ASM_CMPI or
                     Assembly.OpIndexes.ASM_CMPL or Assembly.OpIndexes.ASM_CMPLI;
+                if (!JITx86_Gekko.FpTrapChecks && op.Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU)
+                    comparisonCrInEdx = true;
                 int destination = -1;
                 bool known = false;
                 uint value = 0;
@@ -106,6 +108,7 @@ namespace PX86.GCEmulator.Gekko
             fpSectionEnabled = fpEnabled; pairedSectionEnabled = pairedEnabled; pseSectionChecked = pseChecked;
             psqProven = psqChecked;
             feGuarded = feChecked;
+            supervisorChecked = supervisor;
             comparisonCrInEdx = comparisonCr;
             eaxSource = -1;
             eaxResult = previousEax;

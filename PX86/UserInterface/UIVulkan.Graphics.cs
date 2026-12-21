@@ -146,8 +146,10 @@ namespace PX86
         private readonly UIBitmap[] previousAtlasTextures = new UIBitmap[4096];
         private readonly int[] previousAtlasVersions = new int[4096];
         private int previousAtlasCount;
-        private int atlasRevision = 1;
-        private readonly int[] slotAtlasRevision = new int[FrameCount];
+        private long atlasRevision = 1;
+        private readonly long[] slotAtlasRevision = new long[FrameCount];
+        private readonly long[] atlasRowRevisions = new long[UIVulkanCanvas.TextureAtlasHeight];
+        private readonly long[,] uploadedRowRevisions = new long[FrameCount, UIVulkanCanvas.TextureAtlasHeight];
 
         private void PrepareAtlas(UIVulkanCanvas canvas, out int usedRows)
         {
@@ -164,7 +166,8 @@ namespace PX86
                     }
                 }
             }
-            canvas.PackAtlas(atlasPixels, out usedRows, same);
+            if (!same) atlasRevision++;
+            canvas.PackAtlas(atlasPixels, atlasRowRevisions, atlasRevision, out usedRows, same);
             if (!same)
             {
                 int oldAtlasCount = previousAtlasCount;
@@ -175,7 +178,6 @@ namespace PX86
                     previousAtlasTextures[i] = canvas.Textures[i];
                     previousAtlasVersions[i] = canvas.Textures[i].Revision;
                 }
-                atlasRevision++;
             }
         }
 
@@ -402,6 +404,7 @@ namespace PX86
             if (device == VkDevice.Null) return;
             DestroyPresentationTargets();
             Array.Clear(slotAtlasRevision);
+            Array.Clear(uploadedRowRevisions);
             for (int i = 0; i < FrameCount; i++)
             {
                 if (atlasViews[i] != VkImageView.Null) api.vkDestroyImageView(atlasViews[i]);
@@ -481,6 +484,9 @@ namespace PX86
         {
             if (canvas.Width != width || canvas.Height != height || swapchainDirty)
             {
+                // A hidden or minimized overlay has no presentable extent; the next
+                // resize repaints once the surface matches the client again.
+                if (!SurfaceMatches(canvas.Width, canvas.Height)) { swapchainDirty = true; return; }
                 Check(api.vkDeviceWaitIdle(), "vkDeviceWaitIdle(UI resize)");
                 CreateSwapchain(canvas.Width, canvas.Height);
             }
@@ -515,21 +521,54 @@ namespace PX86
 
             if (slotAtlasRevision[slot] != atlasRevision)
             {
-                int bytes = checked(UIVulkanCanvas.TextureAtlasWidth * rows * 4);
+                long previousRevision = slotAtlasRevision[slot];
+                bool initialize = previousRevision == 0;
+                const int rowBytes = UIVulkanCanvas.TextureAtlasWidth * sizeof(int);
+                bool uploading = false;
+                int row = 0;
                 fixed (int* source = atlasPixels)
-                    Buffer.MemoryCopy(source, uploadPixels[slot].ToPointer(), (long)uploadCapacity, bytes);
-                ImageBarrier(cmd, atlasImages[slot], VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
-                    VkPipelineStageFlags2.None, VkAccessFlags2.None,
-                    VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
-                var copy = new VkBufferImageCopy
                 {
-                    imageSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
-                    imageExtent = new VkExtent3D(UIVulkanCanvas.TextureAtlasWidth, (uint)rows, 1),
-                };
-                api.vkCmdCopyBufferToImage(cmd, uploadBuffers[slot], atlasImages[slot], VkImageLayout.TransferDstOptimal, 1, &copy);
-                ImageBarrier(cmd, atlasImages[slot], VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal,
-                    VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
-                    VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
+                    while (row < rows)
+                    {
+                        if (!initialize && atlasRowRevisions[row] == uploadedRowRevisions[slot, row])
+                        {
+                            row++;
+                            continue;
+                        }
+                        int first = row++;
+                        while (row < rows && (initialize || atlasRowRevisions[row] != uploadedRowRevisions[slot, row])) row++;
+                        if (!uploading)
+                        {
+                            // This slot's preceding GPU work has completed.
+                            // Preserve all unmodified rows in its existing image.
+                            ImageBarrier(cmd, atlasImages[slot],
+                                initialize ? VkImageLayout.Undefined : VkImageLayout.ShaderReadOnlyOptimal,
+                                VkImageLayout.TransferDstOptimal,
+                                initialize ? VkPipelineStageFlags2.None : VkPipelineStageFlags2.FragmentShader,
+                                initialize ? VkAccessFlags2.None : VkAccessFlags2.ShaderSampledRead,
+                                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
+                            uploading = true;
+                        }
+                        int offset = first * rowBytes;
+                        int bytes = (row - first) * rowBytes;
+                        Buffer.MemoryCopy((byte*)source + offset, (byte*)uploadPixels[slot].ToPointer() + offset,
+                            (long)uploadCapacity - offset, bytes);
+                        var copy = new VkBufferImageCopy
+                        {
+                            bufferOffset = (ulong)offset,
+                            imageSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
+                            imageOffset = new VkOffset3D(0, first, 0),
+                            imageExtent = new VkExtent3D(UIVulkanCanvas.TextureAtlasWidth, (uint)(row - first), 1),
+                        };
+                        api.vkCmdCopyBufferToImage(cmd, uploadBuffers[slot], atlasImages[slot], VkImageLayout.TransferDstOptimal, 1, &copy);
+                        for (int uploaded = first; uploaded < row; uploaded++)
+                            uploadedRowRevisions[slot, uploaded] = atlasRowRevisions[uploaded];
+                    }
+                }
+                if (uploading)
+                    ImageBarrier(cmd, atlasImages[slot], VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal,
+                        VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
+                        VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
                 slotAtlasRevision[slot] = atlasRevision;
             }
             ImageBarrier(cmd, swapchainImages[imageIndex], VkImageLayout.Undefined, VkImageLayout.ColorAttachmentOptimal,

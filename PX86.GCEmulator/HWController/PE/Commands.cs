@@ -7,20 +7,39 @@ namespace PX86.GCEmulator.HWController
         public static int WriteBP(uint command)
         {
             uint address = command >> 24;
-            uint mask = RAM.GX_BP_REGS[0xFE];
-            uint value = (RAM.GX_BP_REGS[address] & ~mask) | (command & mask);
-            // An unchanged ordinary BP latch cannot affect draw state.
-            // Still consume the one-shot BP mask. Exclude all commands with
-            // independent hardware side effects, including copy, token,
-            // finish, bounding-box, texture DMA, and TEV bank writes.
-            if (value == RAM.GX_BP_REGS[address] && address != 0xFE &&
-                address is not (0x45 or 0x47 or 0x48 or 0x52 or
-                    0x55 or 0x56 or 0x57 or 0x63 or 0x65) &&
-                address is not (>= 0xE0 and <= 0xE7))
+            ref uint latch = ref RAM.GX_BP_REGS[address];
+            ref uint mask = ref RAM.GX_BP_REGS[0xFE];
+            uint value = (latch & ~mask) | (command & mask);
+
+            // Only the command registers and TEV banks have side effects
+            // beyond updating the latch. Consume the BP mask exactly once.
+            if (address == 0xFE)
             {
-                RAM.GX_BP_REGS[0xFE] = 0x00FFFFFF;
+                mask = value;
                 return 0;
             }
+            if (address is not (>= 0x43 and <= 0x65) && address is not (>= 0xE0 and <= 0xE7))
+            {
+                mask = 0x00FFFFFF;
+                if (latch == value) return 0;
+                // The shader sees the full BP latch. Only stage counts,
+                // texture selectors and sampler/image state affect bindings.
+                uint changed = value ^ latch;
+                latch = value;
+                RenderStateRevision++;
+                bool bindingChanged = address switch
+                {
+                    0x00 => (changed & 0x073C00) != 0,                 // TEV and indirect counts
+                    >= 0x10 and <= 0x1F => (changed & 0x783) != 0,  // indirect stage and matrix
+                    0x27 => (changed & 0x1C71C7) != 0,               // four indirect maps
+                    >= 0x28 and <= 0x2F => (changed & 0x047047) != 0, // two maps and enables
+                    >= 0x80 and <= 0x9B or >= 0xA0 and <= 0xBB => true,
+                    _ => false
+                };
+                if (bindingChanged) TextureStateRevision++;
+                return 0;
+            }
+
             // Complete command side effects before committing the BP latch and
             // consuming its one-shot mask. A failed transfer cannot signal finish.
             switch (address)
@@ -63,19 +82,12 @@ namespace PX86.GCEmulator.HWController
                     break;
                 }
             }
-            bool textureBindingChanged = value != RAM.GX_BP_REGS[address] &&
-                (address == 0x00 || address == 0x27 || address is >= 0x10 and <= 0x1F or >= 0x28 and <= 0x2F or >= 0x80 and <= 0xBF);
-            // Copy/finish/token/bounding-box/texture-DMA control registers
-            // have their own side effects above. They are not sampled by the
-            // GPU draw shader. Updating their latch must not force a full
-            // per-draw XF/BP/TEV snapshot and descriptor rebinding.
-            if (value != RAM.GX_BP_REGS[address] &&
-                address is not (0x45 or 0x47 or 0x48 or 0x52 or
-                    0x55 or 0x56 or 0x57 or 0x63 or 0x65 or 0xFE))
+            // Commands that only signal or transfer do not change draw state.
+            if (value != latch && address is not (0x45 or 0x47 or 0x48 or 0x52 or
+                0x55 or 0x56 or 0x57 or 0x63 or 0x65))
                 RenderStateRevision++;
-            RAM.GX_BP_REGS[address] = value;
-            if (textureBindingChanged) TextureStateRevision++;
-            if (address != 0xFE) RAM.GX_BP_REGS[0xFE] = 0x00FFFFFF;
+            latch = value;
+            mask = 0x00FFFFFF;
             switch (address)
             {
                 case 0xE0: case 0xE1: case 0xE2: case 0xE3:

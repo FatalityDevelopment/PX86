@@ -4,7 +4,7 @@ using ARM7Processor = PX86.NDSEmulator.ARM7.ARM7;
 
 namespace PX86.NDSEmulator.HWController
 {
-    public sealed partial class HWController
+    public sealed unsafe partial class HWController
     {
         public readonly ARM9Processor arm9;
         public readonly ARM7Processor arm7;
@@ -64,6 +64,7 @@ namespace PX86.NDSEmulator.HWController
                 LastError = $"ARM9 PC={arm9.Position:X8}: NDS geometry command={ppu.geometry.ErrorCommand:X2} GXSTAT={ppu.geometry.Status:X8} RAM_COUNT={ppu.geometry.RAMCount:X8}; {ppu.geometry.ErrorContext}";
                 return result;
             }
+            if (vblank) controller.SyncPads();
             controller.Advance(arm9.cpuio, arm7.cpuio);
             arm7.rtc.Advance(cycles, arm7.cpuio);
             arm7.wifi.Advance(cycles);

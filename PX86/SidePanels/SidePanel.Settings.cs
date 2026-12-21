@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Runtime.InteropServices;
 using System.Buffers;
 using System.Threading;
@@ -228,7 +228,6 @@ namespace PX86
                 FillRect(settingsPaintDc, ref full, backgroundBrush);
                 if (GdipCreateFromHDC(settingsPaintDc, out IntPtr graphics) == 0)
                 {
-                    UIRasterCache.BeginArtworkFrame();
                     try
                     {
                         UIVulkanCanvas commands = liveOverlay == 0 ? settingsUI.BuildInGameSettingsFrame(width, height, settingsTab, settingsHovered, settingsPressed) : BuildLiveOverlay(width, height);
@@ -236,7 +235,6 @@ namespace PX86
                     }
                     finally
                     {
-                        UIRasterCache.EndArtworkFrame();
                         GdipDeleteGraphics(graphics);
                     }
                 }
@@ -353,20 +351,19 @@ namespace PX86
                     int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
                     UIRenderContext canvas = new(IntPtr.Zero, settingsWidth, settingsHeight);
                     int hovered = settingsUI.HitInGameSettingsControl(canvas, x, y);
-                    if (hovered != settingsHovered)
+                    bool dragging = GetCapture() == settingsWindow;
+                    bool regionChanged = !dragging && settingsUI.InGameSettingsHover(canvas, settingsTab, hovered < 0 ? x : -1, y);
+                    if (hovered != settingsHovered || regionChanged)
                     {
                         settingsHovered = hovered;
                         InvalidateRect(settingsWindow, IntPtr.Zero, false);
-                        if (hovered >= 0)
+                        SettingsMouseTracking tracking = new()
                         {
-                            SettingsMouseTracking tracking = new()
-                            {
-                                Size = (uint)Marshal.SizeOf<SettingsMouseTracking>(),
-                                Flags = TME_LEAVE_SETTINGS,
-                                Window = settingsWindow
-                            };
-                            TrackSettingsMouse(ref tracking);
-                        }
+                            Size = (uint)Marshal.SizeOf<SettingsMouseTracking>(),
+                            Flags = TME_LEAVE_SETTINGS,
+                            Window = settingsWindow
+                        };
+                        TrackSettingsMouse(ref tracking);
                     }
                     if (GetCapture() == settingsWindow && settingsPressed < 0)
                     {
@@ -376,7 +373,8 @@ namespace PX86
                     return IntPtr.Zero;
                 }
                 case WM_MOUSELEAVE:
-                    if (settingsOpen && settingsHovered >= 0)
+                    bool regionLeft = settingsUI?.InGameSettingsHover(new UIRenderContext(IntPtr.Zero, settingsWidth, settingsHeight), settingsTab, -1, -1) == true;
+                    if (settingsOpen && (settingsHovered >= 0 || regionLeft))
                     {
                         settingsHovered = -1;
                         InvalidateRect(settingsWindow, IntPtr.Zero, false);
@@ -419,11 +417,14 @@ namespace PX86
                         }
                     }
                     else settingsUI.InGameSettingsPointerUp(canvas, settingsTab, x, y);
+                    if (settingsOpen) settingsUI.InGameSettingsHover(canvas, settingsTab, settingsHovered < 0 ? x : -1, y);
                     if (settingsOpen) InvalidateRect(settingsWindow, IntPtr.Zero, false);
                     return IntPtr.Zero;
                 }
                 case WM_MOUSEWHEEL_SETTINGS:
                     settingsUI?.InGameSettingsWheel(settingsTab, (short)((wParam.ToInt64() >> 16) & 0xFFFF) / 120);
+                    // The content moved under the pointer; the next mouse move finds its region.
+                    settingsUI?.InGameSettingsHover(new UIRenderContext(IntPtr.Zero, settingsWidth, settingsHeight), settingsTab, -1, -1);
                     InvalidateRect(settingsWindow, IntPtr.Zero, false);
                     return IntPtr.Zero;
                 case WM_KEYDOWN_SETTINGS:

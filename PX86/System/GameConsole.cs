@@ -1,20 +1,29 @@
 using System;
-using PX86.PINE;
+using PX86.Grpc;
 
 namespace PX86
 {
     public static class GameConsole
     {
-        private static (Consoles Type, IConsoleBackend Backend, bool Ready)[] backends = [];
+        private static (Consoles Type, Func<IConsoleBackend> Create, IConsoleBackend Backend, bool Ready)[] backends = [];
+        private static int launched = -1; // the console whose game ran last
 
         public static volatile IConsoleBackend ActiveConsole = null!;
-        public static IPINE? ActivePINE => ActiveConsole?.PINE;
+        public static GrpcAdapter? ActiveGrpc => ActiveConsole?.Grpc;
         public static Consoles ActiveType { get; private set; }
         public static SidePanel SidePanel = null!;
         public static readonly AudioSystem Audio = new AudioSystem();
+        public static readonly GameplayRecorder Recorder = new();
         public static readonly GameLink Link = new GameLink();
 
-        public static void RegisterBackend(Consoles type, IConsoleBackend emulator)
+        // memoryBytes: the console's section of UnifiedMemory (its MemoryLayout.TOTAL).
+        public static void RegisterBackend(Consoles type, Func<IConsoleBackend> create, nuint memoryBytes)
+        {
+            UnifiedMemory.Require(memoryBytes);
+            RegisterBackend(type, create);
+        }
+
+        public static void RegisterBackend(Consoles type, Func<IConsoleBackend> create)
         {
             for (int i = 0; i < backends.Length; i++)
             {
@@ -23,7 +32,7 @@ namespace PX86
             }
 
             Array.Resize(ref backends, backends.Length + 1);
-            backends[^1] = (type, emulator, false);
+            backends[^1] = (type, create, create(), false);
 
         }
 
@@ -42,16 +51,6 @@ namespace PX86
             }
         }
 
-        public static void RegisterPINECallback(Action<byte, byte, byte[]> callback)
-        {
-            for (int i = 0; i < backends.Length; i++)
-            {
-                IPINE? pine = backends[i].Backend.PINE;
-                if (pine != null)
-                    pine.PINECallback = callback;
-            }
-        }
-
         // Registration is cheap: hardware is allocated only when explicitly allowed
         // at startup or when a console is actually launched.
         public static (Consoles Type, string Name)[] RegisteredConsoles()
@@ -66,6 +65,9 @@ namespace PX86
             return result;
         }
 
+        internal static IEnumerable<GrpcAdapter> GrpcAdapters =>
+            backends.Select(entry => entry.Backend.Grpc).OfType<GrpcAdapter>();
+
         public static string PreInitKey(Consoles type) => "preinit_console_" + (byte)type;
 
         public static bool EnsureInitialized(Consoles type)
@@ -76,6 +78,7 @@ namespace PX86
                 if (backends[i].Ready) return true;
 
                 IConsoleBackend backend = backends[i].Backend;
+                UnifiedMemory.Commit();
                 backend.Init();
                 // Init() has no return value. A constructed side panel and no
                 // reported error indicate that this backend finished initialization.
@@ -97,6 +100,7 @@ namespace PX86
         public static bool Initialize(Consoles? required = null)
         {
             if (backends.Length == 0) return false;
+            UnifiedMemory.Allocate();
             bool success = true;
             Dictionary<string, string> configured = Settings.GetAllValues();
             for (int i = 0; i < backends.Length; i++)
@@ -109,9 +113,43 @@ namespace PX86
             return success;
         }
 
+        // A console closed: its memory goes back to the system -- the unified block's pages, and
+        // what the managed heap no longer uses. Compacting moves the consoles' fixed arrays, which
+        // writes every page of them, including those no game has touched: it only pays after a
+        // whole console went (shutDown).
+        public static void ReleaseMemory(bool shutDown = false)
+        {
+            UnifiedMemory.Release();
+            GC.Collect(2, shutDown ? GCCollectionMode.Aggressive : GCCollectionMode.Forced, blocking: true, compacting: shutDown);
+        }
+
+        // A game is about to launch on this console. When the last one ran on another, that
+        // console shuts down completely and starts over as newly registered: a new instance,
+        // initialized again when next needed. Returns whether one was shut down.
+        public static bool ShutDownPrevious(Consoles type)
+        {
+            int next = Array.FindIndex(backends, x => x.Type == type);
+            int previous = launched;
+            launched = next;
+            if (previous < 0 || previous == next || !backends[previous].Ready) return false;
+
+            IConsoleBackend old = backends[previous].Backend;
+            UnifiedMemory.Commit();
+            old.TearDown();
+            IConsoleBackend fresh = backends[previous].Create();
+            backends[previous].Backend = fresh;
+            backends[previous].Ready = false;
+            return true;
+        }
+
+        public static bool IsInitialized(Consoles type) =>
+            Array.Exists(backends, x => x.Type == type && x.Ready);
+
         public static void TearDown()
         {
+            Recorder.Stop(wait: true);
             Audio.Stop();
+            UnifiedMemory.Commit();
             Link.Dispose();
             for (int i = 0; i < backends.Length; i++)
                 if (backends[i].Ready) backends[i].Backend.TearDown();
@@ -146,7 +184,7 @@ namespace PX86
     public interface IConsoleBackend
     {
         SidePanel SidePanel { get; }
-        IPINE? PINE => null;
+        GrpcAdapter? Grpc => null;
         IConsoleDebugger? DebuggerWindow => null;
         void Init();
         bool LoadGame(string romFile);
@@ -164,6 +202,8 @@ namespace PX86
         int GetSelectedSaveStateSlot(string gameFile);
         bool SelectSaveStateSlot(string gameFile, int slot);
         bool PrepareState(int slot);
+        // Called on the console owner thread, including while its game loop is paused.
+        bool TransferState(string path, bool save) => false;
         int Start();
         int Restart();
         // The running console receives committed settings directly from Apply.
@@ -175,7 +215,7 @@ namespace PX86
         void TearDown();
     }
 
-    // The in-process debugger reads the same emulator Debugger backing used by PINE.
+    // The in-process debugger reads the same emulator Debugger backing used by gRPC.
     // Memory offsets are relative to the named backing, not CPU bus addresses.
     public interface IConsoleDebugger
     {

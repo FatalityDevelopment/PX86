@@ -97,7 +97,7 @@ namespace PX86.PS2Emulator.HWController
             uint byteCount = checked(halfwords << 1);
             NativeHelpers.CopyWrapped(
                 NativeHelpers.IopRamPtr,
-                checked((uint)RAM.IOP.Length << 2),
+                RAM.SIZE_IOP,
                 madr & 0x001FFFFFu,
                 (nuint)SPU_RAM8,
                 SPU_RAM_MASK + 1u,
@@ -151,7 +151,7 @@ namespace PX86.PS2Emulator.HWController
 
                 NativeHelpers.CopyWrapped(
                     NativeHelpers.IopRamPtr,
-                    checked((uint)RAM.IOP.Length << 2),
+                    RAM.SIZE_IOP,
                     pendingMadr & 0x001FFFFFu,
                     (nuint)SPU_RAM8,
                     SPU_RAM_MASK + 1u,
@@ -350,7 +350,7 @@ namespace PX86.PS2Emulator.HWController
                 SPU_RAM_MASK + 1u,
                 (tsa << 1) & SPU_RAM_MASK,
                 NativeHelpers.IopRamPtr,
-                checked((uint)RAM.IOP.Length << 2),
+                RAM.SIZE_IOP,
                 iopWriteBase,
                 byteCount);
             InvalidateIopRamWrite(iopWriteBase, byteCount);

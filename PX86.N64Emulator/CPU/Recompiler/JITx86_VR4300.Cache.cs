@@ -22,12 +22,12 @@ namespace PX86.N64Emulator
         // word's decoded entry is valid. The emitted store path tests it and takes the
         // invalidation footer only for a word that holds decoded code.
         internal static readonly byte* CodeValid =
-            (byte*)NativeMemory.AllocZeroed((nuint)CPU.CodeICacheEntries);
+            UnifiedMemory.Base + MemoryLayout.VR4300_CODE_VALID;
 
         // Each code-cache head's pooled place, plus one (0 = none): XCacheEntry.PoolSlot's
         // counterpart (the VR4300 entry has no room for it).
         internal static readonly int* PoolSlots =
-            (int*)NativeMemory.AllocZeroed((nuint)CPU.CodeICacheEntries, sizeof(int));
+            (int*)(UnifiedMemory.Base + MemoryLayout.VR4300_POOL_SLOTS);
         // The pending-delay stub's place, plus one.
         private static int _pendingDelaySlot;
 

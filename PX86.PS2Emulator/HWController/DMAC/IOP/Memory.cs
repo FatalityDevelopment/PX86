@@ -35,20 +35,8 @@ namespace PX86.PS2Emulator.HWController
         {
             if (byteCount == 0)
                 return;
-
-            const uint ramBytes = 0x00200000u;
-            uint startByte = addr & (ramBytes - 1u);
-            uint firstBytes = Math.Min(byteCount, ramBytes - startByte);
-            int start = (int)(startByte >> 2);
-            int words = (int)((firstBytes + 3u) >> 2);
-            instance.hw.iop.InvalidateICacheWriteRange(start, words, RAM.IOP);
-
-            uint remaining = byteCount - firstBytes;
-            if (remaining != 0)
-            {
-                words = (int)((remaining + 3u) >> 2);
-                instance.hw.iop.InvalidateICacheWriteRange(0, words, RAM.IOP);
-            }
+            IopInvalidateNative.Build(instance.hw.iop);
+            IopInvalidateNative.Invalidate(addr, byteCount);
         }
 
         private static void WriteIop32(uint addr, uint value)

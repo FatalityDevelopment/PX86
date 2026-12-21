@@ -21,7 +21,6 @@ namespace PX86.SNESEmulator.SMP
 
         public void Dispose()
         {
-            if (decodeCache != null) NativeMemory.Free(decodeCache);
             decodeCache = null;
             if (runState != null)
             {

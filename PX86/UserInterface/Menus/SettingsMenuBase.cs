@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using PX86.Menus.ConsoleSettings;
 
 namespace PX86.Menus
@@ -53,6 +54,17 @@ namespace PX86.Menus
         public override bool OnHostKeyDown(int key, bool controlDown) => selectedPage?.OnSettingsKeyDown(key, controlDown) ?? false;
         public override bool OnHostKeyUp(int key) => selectedPage?.OnSettingsKeyUp(key) ?? false;
         public override bool OnHostCharacter(char character) => selectedPage?.OnSettingsCharacter(character) ?? false;
+
+        internal override void CollectTargets(List<UITarget> targets) => selectedPage?.CollectSettingsTargets(targets);
+        internal override int NavigationLayer => selectedPage?.SettingsNavigationLayer ?? 0;
+        internal override bool NavigationModal => selectedPage?.SettingsNavigationLayer > 0;
+        internal override (object Owner, int Part)? DefaultFocus => selectedPage?.SettingsDefaultFocus;
+        internal override (object Owner, int Part)? TakeFocusRequest() => selectedPage?.TakeSettingsFocusRequest();
+        internal override void OnNavigationFocus(object owner, int part) => selectedPage?.OnSettingsNavigationFocus(owner, part);
+        internal override bool OnNavigate(UITarget focus, NavigationCommand command) => selectedPage?.OnSettingsNavigate(focus, command) ?? false;
+        internal override void OnNavigateBack(object? owner) => backButton.Click();
+        internal override bool HasTextFocus => selectedPage?.HasSettingsTextFocus ?? false;
+        internal override bool HasInputCapture => selectedPage?.HasSettingsInputCapture ?? false;
 
         public override bool WantsAnimation() => true;
         public override int AnimationMinimumDelayMs() => 16;

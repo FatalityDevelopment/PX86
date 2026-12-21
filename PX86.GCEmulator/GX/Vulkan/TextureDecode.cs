@@ -206,7 +206,7 @@ namespace PX86.GCEmulator.GX
             };
             result = api.vkCreateDescriptorPool(in pool, out textureDecodePool);
             if (result != VkResult.Success) { ErrorContext = $"GX texture decode descriptor pool: {result}."; return -2; }
-            if (CopyShader.Compile(TextureDecodeSource, out byte[] bytecode, out string error) < 0)
+            if (CopyShader.Compile(TextureDecodeSource, "texture_decode", out byte[] bytecode, out string error) < 0)
             {
                 ErrorContext = error;
                 return -2;
@@ -229,6 +229,7 @@ namespace PX86.GCEmulator.GX
                     stage = stage, layout = textureDecodePipelineLayout
                 };
                 result = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out textureDecodePipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (result != VkResult.Success) { ErrorContext = $"GX texture decode pipeline: {result}."; return -2; }
             }

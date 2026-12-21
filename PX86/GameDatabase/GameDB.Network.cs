@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -9,6 +9,7 @@ using System.Net.Http.Json;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,6 +30,7 @@ namespace PX86.GameDatabase
         private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
         private const int MaximumArtworkSize = 8 * 1024 * 1024;
         private const int MaximumBatchBytes = 128 * 1024 * 1024;
+        private const int MaximumBatchRequestBytes = 256 * 1024;
 
         private sealed class ServerGame
         {
@@ -57,7 +59,8 @@ namespace PX86.GameDatabase
             {
                 Consoles.PS1 => "PS1", Consoles.PS2 => "PS2", Consoles.Xbox => "XBOX",
                 Consoles.GameCube => "GC", Consoles.GameBoy => "GB", Consoles.GameBoyColor => "GBC", Consoles.GBA => "GBA",
-                Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64", Consoles.NDS => "NDS",
+                Consoles.SNES => "SNES", Consoles.NES => "NES", Consoles.N64 => "N64", Consoles.NDS => "NDS", Consoles.Sega => "GENESIS",
+                Consoles.Saturn => "SATURN", Consoles.Dreamcast => "DREAMCAST",
                 _ => string.Empty
             };
         }
@@ -88,22 +91,75 @@ namespace PX86.GameDatabase
             return result.ToString();
         }
 
-        private static object RequestFor(GameInfo game) => new
+        private static object RequestFor(GameInfo game)
         {
-            console = GameConsoleName(game),
-            region = game.Region,
-            serial = game.Serial,
-            title = game.Title,
-            lookupName = ImportLookupName(game.FilePath),
-            hashes = game.Hashes
-        };
+            string console = GameConsoleName(game);
+            string region = game.Region.Trim().ToUpperInvariant();
+            string serial = game.Serial.Trim();
+
+            // Genesis cartridge headers contain country codes and padded product numbers,
+            // not the canonical region and serial fields accepted by GameDB.
+            if (console == "GENESIS")
+            {
+                serial = serial.Replace(" ", string.Empty);
+                region = region switch
+                {
+                    "J" or "1" or "JAP" or "JPN" => "JAPAN",
+                    "U" or "4" => "USA",
+                    "E" or "8" or "EUR" => "EUROPE",
+                    _ => region
+                };
+            }
+
+            // The server accepts optional hints. Do not send unsupported or ambiguous
+            // region codes, or invalid serials, which invalidate the entire batch.
+            if (region is not ("USA" or "WORLD" or "JAPAN" or "EUROPE" or "KOREA" or "AUSTRALIA" or "ASIA"))
+                region = string.Empty;
+            if (serial.Length > 48 || serial.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
+                serial = string.Empty;
+
+            return new
+            {
+                console,
+                region,
+                serial,
+                title = game.Title,
+                lookupName = ImportLookupName(game.FilePath),
+                hashes = game.Hashes
+            };
+        }
+
+        // Disc identity belongs to the local media when GameDB returns only the base title.
+        // Accept compact and separated markers, without requiring a space before "disc".
+        private static readonly Regex DiscNumber = new(@"disc[\s._\-:#(\[]*([0-9]+)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static string ResolvedTitle(GameInfo local, ServerGame? match)
+        {
+            if (match == null || string.IsNullOrWhiteSpace(match.Title)) return local.Title;
+
+            string title = match.Title;
+            bool modified = title.EndsWith(" (M)", StringComparison.Ordinal);
+            if (!DiscNumber.IsMatch(title))
+            {
+                Match disc = DiscNumber.Match(Path.GetFileNameWithoutExtension(local.FilePath));
+                if (disc.Success)
+                {
+                    if (modified) title = title[..^4];
+                    string number = disc.Groups[1].Value.TrimStart('0');
+                    if (number.Length == 0) number = "0";
+                    title = $"{title.TrimEnd()} (Disc {number})";
+                    if (modified) title += " (M)";
+                }
+            }
+            if (match.Modded && !modified) title = title.TrimEnd() + " (M)";
+            return title;
+        }
 
         private static GameInfo ApplyGame(GameInfo local, ServerGame? match, byte[] artwork) => new()
         {
             ConsoleType = local.ConsoleType, Console = local.Console, MediaType = local.MediaType, FilePath = local.FilePath,
-            Title = string.IsNullOrWhiteSpace(match?.Title) ? local.Title :
-                match.Modded && !match.Title.EndsWith(" (M)", StringComparison.Ordinal)
-                    ? match.Title.TrimEnd() + " (M)" : match.Title,
+            Title = ResolvedTitle(local, match),
             LookupTitle = local.LookupTitle,
             Serial = local.Serial, Region = string.IsNullOrWhiteSpace(match?.Region) ? local.Region : match.Region,
             Hash = local.Hash, Hashes = local.Hashes, DatabaseId = match?.Id ?? 0,
@@ -153,7 +209,7 @@ namespace PX86.GameDatabase
 
             foreach (GameLibrary.GameEntry entry in entries)
             {
-                if (entry.MediaType == 1 || (entry.Artwork?.Length ?? 0) > 0 || entry.ArtworkLength > 0 ||
+                if (entry.MediaType == 1 || entry.ArtworkLength > 0 ||
                     string.IsNullOrWhiteSpace(entry.Name) || string.IsNullOrWhiteSpace(entry.FilePath))
                     continue;
 
@@ -175,135 +231,164 @@ namespace PX86.GameDatabase
 
         private static async Task<bool> ResolveGameBatchAsync(List<GameInfo> games, int offset, int count, CancellationToken token, Action<double, string>? progress = null)
         {
-            object[] items = games.Skip(offset).Take(count).Select(RequestFor).ToArray();
+            int first = offset;
+            int total = count;
+            int end = offset + count;
+            Action<double, string>? reportProgress = progress;
             try
             {
-                progress?.Invoke(0, $"Requesting {count} games from GameDB...");
-                for (int attempt = 0; attempt < 3; attempt++)
+                while (offset < end)
                 {
-                    token.ThrowIfCancellationRequested();
-                    using HttpRequestMessage request = new(HttpMethod.Post, "api/games/batch")
+                    count = end - offset;
+                    object[] items = games.Skip(offset).Take(count).Select(RequestFor).ToArray();
+                    byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new { items, artwork = true }, JsonOptions);
+                    while (payload.Length > MaximumBatchRequestBytes && count > 1)
                     {
-                        Content = JsonContent.Create(new { items, artwork = true }, options: JsonOptions)
-                    };
-                    using HttpResponseMessage response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-                    if ((response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) && attempt < 2)
-                    {
-                        TimeSpan delay = response.Headers.RetryAfter?.Delta ??
-                            (response.Headers.RetryAfter?.Date is DateTimeOffset retryDate
-                                ? retryDate - DateTimeOffset.UtcNow : TimeSpan.FromSeconds(attempt == 0 ? 2 : 4));
-                        delay = TimeSpan.FromSeconds(Math.Clamp(delay.TotalSeconds, 1, 65));
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                            $"GameDB batch temporarily unavailable (HTTP {(int)response.StatusCode}); retrying in {Math.Ceiling(delay.TotalSeconds):0} seconds (attempt {attempt + 2}/3).");
-                        progress?.Invoke(0, $"Waiting for GameDB ({Math.Ceiling(delay.TotalSeconds):0}s)...");
-                        await Task.Delay(delay, token).ConfigureAwait(false);
-                        continue;
+                        count /= 2;
+                        items = items.Take(count).ToArray();
+                        payload = JsonSerializer.SerializeToUtf8Bytes(new { items, artwork = true }, JsonOptions);
                     }
-                    if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaximumBatchBytes)
+                    if (payload.Length > MaximumBatchRequestBytes)
                     {
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                            $"GameDB batch lookup failed: HTTP {(int)response.StatusCode} ({response.StatusCode}), " +
-                            $"content length {response.Content.Headers.ContentLength?.ToString() ?? "unknown"}.");
+                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, "GameDB batch request exceeds the server body limit.");
                         return false;
                     }
 
-                    await using Stream body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                    using MemoryStream data = new();
-                    byte[] buffer = new byte[65536];
-                    long responseSize = response.Content.Headers.ContentLength.GetValueOrDefault();
-                    int lastReportedPercent = -1;
-                    int read;
-                    while ((read = await body.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                    int completed = offset - first;
+                    int current = count;
+                    progress = reportProgress == null ? null : (fraction, stage) =>
+                        reportProgress((completed + current * fraction) / total, stage);
+                    progress?.Invoke(0, $"Requesting {count} games from GameDB...");
+                    for (int attempt = 0; attempt < 3; attempt++)
                     {
-                        if (data.Length + read > MaximumBatchBytes) return false;
-                        data.Write(buffer, 0, read);
-                        if (responseSize > 0)
+                        token.ThrowIfCancellationRequested();
+                        using HttpRequestMessage request = new(HttpMethod.Post, "api/games/batch")
                         {
-                            int received = (int)Math.Min(100, 100 * data.Length / responseSize);
-                            if (received != lastReportedPercent)
-                            {
-                                lastReportedPercent = received;
-                                progress?.Invoke(0.65 * received / 100, $"Downloading artwork ({received}%)");
-                            }
-                        }
-                    }
-
-                    progress?.Invoke(0.65, "Processing downloaded artwork...");
-                    data.Position = 0;
-                    using ZipArchive zip = new(data, ZipArchiveMode.Read, leaveOpen: true);
-                    ZipArchiveEntry? manifest = zip.GetEntry("manifest.json");
-                    if (manifest == null || manifest.Length > 512 * 1024)
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, "GameDB batch response has no valid manifest.json.");
-                        return false;
-                    }
-                    await using Stream jsonStream = manifest.Open();
-                    List<ServerBatchMatch>? matches = await JsonSerializer.DeserializeAsync<List<ServerBatchMatch>>(jsonStream, JsonOptions, token).ConfigureAwait(false);
-                    if (matches == null || matches.Count != count)
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                            $"GameDB batch manifest mismatch: expected {count} entries, got {matches?.Count ?? 0}.");
-                        return false;
-                    }
-
-                    int matchedCount = 0;
-                    int artworkCount = 0;
-                    int matchedWithoutArtwork = 0;
-                    int processed = 0;
-                    foreach (ServerBatchMatch match in matches)
-                    {
-                        processed++;
-                        if (match.Index < 0 || match.Index >= count || match.Game == null)
+                            Content = new ByteArrayContent(payload)
+                        };
+                        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+                        using HttpResponseMessage response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                        if ((response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) && attempt < 2)
                         {
-                            progress?.Invoke(0.65 + 0.35 * processed / matches.Count, $"Processing covers ({processed}/{matches.Count})");
+                            TimeSpan delay = response.Headers.RetryAfter?.Delta ??
+                                (response.Headers.RetryAfter?.Date is DateTimeOffset retryDate
+                                    ? retryDate - DateTimeOffset.UtcNow : TimeSpan.FromSeconds(attempt == 0 ? 2 : 4));
+                            delay = TimeSpan.FromSeconds(Math.Clamp(delay.TotalSeconds, 1, 65));
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                                $"GameDB batch temporarily unavailable (HTTP {(int)response.StatusCode}); retrying in {Math.Ceiling(delay.TotalSeconds):0} seconds (attempt {attempt + 2}/3).");
+                            progress?.Invoke(0, $"Waiting for GameDB ({Math.Ceiling(delay.TotalSeconds):0}s)...");
+                            await Task.Delay(delay, token).ConfigureAwait(false);
                             continue;
                         }
-                        GameInfo local = games[offset + match.Index];
-                        if (!MatchesConsole(GameConsoleName(local), match.Game)) continue;
-                        matchedCount++;
-
-                        byte[] artwork = [];
-                        if (match.ArtworkFile == $"artwork/{match.Index}.bin")
+                        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaximumBatchBytes)
                         {
-                            ZipArchiveEntry? image = zip.GetEntry(match.ArtworkFile);
-                            if (image != null && image.Length <= MaximumArtworkSize)
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                                $"GameDB batch lookup failed: HTTP {(int)response.StatusCode} ({response.StatusCode}), " +
+                                $"content length {response.Content.Headers.ContentLength?.ToString() ?? "unknown"}; " +
+                                $"request {count} items, {payload.Length} bytes.");
+                            return false;
+                        }
+
+                        await using Stream body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                        using MemoryStream data = new();
+                        byte[] buffer = new byte[65536];
+                        long responseSize = response.Content.Headers.ContentLength.GetValueOrDefault();
+                        int lastReportedPercent = -1;
+                        int read;
+                        while ((read = await body.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                        {
+                            if (data.Length + read > MaximumBatchBytes) return false;
+                            data.Write(buffer, 0, read);
+                            if (responseSize > 0)
                             {
-                                await using Stream imageStream = image.Open();
-                                using MemoryStream bytes = new();
-                                await imageStream.CopyToAsync(bytes, token).ConfigureAwait(false);
-                                if (bytes.Length <= MaximumArtworkSize) artwork = bytes.ToArray();
+                                int received = (int)Math.Min(100, 100 * data.Length / responseSize);
+                                if (received != lastReportedPercent)
+                                {
+                                    lastReportedPercent = received;
+                                    progress?.Invoke(0.65 * received / 100, $"Downloading artwork ({received}%)");
+                                }
                             }
                         }
-                        if (artwork.Length > 0)
-                            artworkCount++;
-                        else if (match.Game.HasArtwork)
-                            matchedWithoutArtwork++;
 
-                        games[offset + match.Index] = ApplyGame(local, match.Game, artwork);
-                        progress?.Invoke(0.65 + 0.35 * processed / matches.Count, $"Processing covers ({processed}/{matches.Count})");
-                    }
+                        progress?.Invoke(0.65, "Processing downloaded artwork...");
+                        data.Position = 0;
+                        using ZipArchive zip = new(data, ZipArchiveMode.Read, leaveOpen: true);
+                        ZipArchiveEntry? manifest = zip.GetEntry("manifest.json");
+                        if (manifest == null || manifest.Length > 512 * 1024)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, "GameDB batch response has no valid manifest.json.");
+                            return false;
+                        }
+                        await using Stream jsonStream = manifest.Open();
+                        List<ServerBatchMatch>? matches = await JsonSerializer.DeserializeAsync<List<ServerBatchMatch>>(jsonStream, JsonOptions, token).ConfigureAwait(false);
+                        if (matches == null || matches.Count != count)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                                $"GameDB batch manifest mismatch: expected {count} entries, got {matches?.Count ?? 0}.");
+                            return false;
+                        }
 
-                    ConsoleOutput.PrintLine(ConsoleColor.Gray,
-                        $"GameDB: {matchedCount}/{count} matched; {artworkCount} covers received; " +
-                        $"{matchedWithoutArtwork} matched covers missing from batch; {count - matchedCount} unmatched.");
-                    if (matchedCount < count)
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"GameDB endpoint: {Client.BaseAddress}");
-                        int reported = 0;
+                        int matchedCount = 0;
+                        int artworkCount = 0;
+                        int matchedWithoutArtwork = 0;
+                        int processed = 0;
                         foreach (ServerBatchMatch match in matches)
                         {
-                            if (match.Game != null || match.Index < 0 || match.Index >= count)
+                            processed++;
+                            if (match.Index < 0 || match.Index >= count || match.Game == null)
+                            {
+                                progress?.Invoke(0.65 + 0.35 * processed / matches.Count, $"Processing covers ({processed}/{matches.Count})");
                                 continue;
-                            GameInfo missing = games[offset + match.Index];
-                            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                                $"GameDB unmatched: {missing.Console} | {missing.Title} | lookupName={ImportLookupName(missing.FilePath)} | serial={missing.Serial} | SHA256={missing.Hash}");
-                            if (++reported == 5)
-                                break;
+                            }
+                            GameInfo local = games[offset + match.Index];
+                            if (!MatchesConsole(GameConsoleName(local), match.Game)) continue;
+                            matchedCount++;
+
+                            byte[] artwork = [];
+                            if (match.ArtworkFile == $"artwork/{match.Index}.bin")
+                            {
+                                ZipArchiveEntry? image = zip.GetEntry(match.ArtworkFile);
+                                if (image != null && image.Length <= MaximumArtworkSize)
+                                {
+                                    await using Stream imageStream = image.Open();
+                                    using MemoryStream bytes = new();
+                                    await imageStream.CopyToAsync(bytes, token).ConfigureAwait(false);
+                                    if (bytes.Length <= MaximumArtworkSize) artwork = bytes.ToArray();
+                                }
+                            }
+                            if (artwork.Length > 0)
+                                artworkCount++;
+                            else if (match.Game.HasArtwork)
+                                matchedWithoutArtwork++;
+
+                            games[offset + match.Index] = ApplyGame(local, match.Game, artwork);
+                            progress?.Invoke(0.65 + 0.35 * processed / matches.Count, $"Processing covers ({processed}/{matches.Count})");
                         }
+
+                        ConsoleOutput.PrintLine(ConsoleColor.Gray,
+                            $"GameDB: {matchedCount}/{count} matched; {artworkCount} covers received; " +
+                            $"{matchedWithoutArtwork} matched covers missing from batch; {count - matchedCount} unmatched.");
+                        if (matchedCount < count)
+                        {
+                            ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"GameDB endpoint: {Client.BaseAddress}");
+                            int reported = 0;
+                            foreach (ServerBatchMatch match in matches)
+                            {
+                                if (match.Game != null || match.Index < 0 || match.Index >= count)
+                                    continue;
+                                GameInfo missing = games[offset + match.Index];
+                                ConsoleOutput.PrintLine(ConsoleColor.Yellow,
+                                    $"GameDB unmatched: {missing.Console} | {missing.Title} | lookupName={ImportLookupName(missing.FilePath)} | serial={missing.Serial} | SHA256={missing.Hash}");
+                                if (++reported == 5)
+                                    break;
+                            }
+                        }
+                        progress?.Invoke(1, $"Processed {count} games");
+                        break;
                     }
-                    progress?.Invoke(1, $"Processed {count} games");
-                    return true;
+                    offset += count;
                 }
+                return true;
             }
             catch (HttpRequestException ex) { ConsoleOutput.PrintLine(ConsoleColor.Yellow, "GameDB request failed: " + ex.Message); }
             catch (TaskCanceledException ex) { ConsoleOutput.PrintLine(ConsoleColor.Yellow, "GameDB request timed out or was canceled: " + ex.Message); }
@@ -328,6 +413,9 @@ namespace PX86.GameDatabase
                 "NES" => (byte)Consoles.NES,
                 "N64" => (byte)10,
                 "NDS" => (byte)Consoles.NDS,
+                "GENESIS" => (byte)Consoles.Sega,
+                "SATURN" => (byte)Consoles.Saturn,
+                "DREAMCAST" => (byte)Consoles.Dreamcast,
                 _ => null
             };
         }

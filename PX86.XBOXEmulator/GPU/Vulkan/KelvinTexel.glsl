@@ -17,7 +17,7 @@
             uint morton3(uvec3 p,uvec3 bits) {
                 if(bits.z==0u) return morton(p.x,p.y,bits.x,bits.y);
                 uint index=0u,bit=0u;
-                for(uint i=0u;i<max(max(bits.x,bits.y),bits.z);i++) {
+                [[dont_unroll]] for(uint i=0u;i<max(max(bits.x,bits.y),bits.z);i++) {
                     for(uint axis=0u;axis<3u;axis++) {
                         if(i<bits[axis]) { index|=((p[axis]>>i)&1u)<<bit; bit++; }
                     }
@@ -103,7 +103,7 @@
                 uint w=d(entry+12u),h=d(entry+13u),z=d(entry+14u);
                 t.pitch=d(entry+3u); t.type=d(entry+4u); t.bytes=d(entry+7u);
                 t.address=d(entry)+face*d(entry+11u);
-                for(uint l=0u;l<level;l++) {
+                [[dont_unroll]] for(uint l=0u;l<level;l++) {
                     t.address+=t.bytes>=8u?((w+3u)/4u)*((h+3u)/4u)*z*t.bytes:w*h*z*t.bytes;
                     w=max(1u,w/2u); h=max(1u,h/2u); z=max(1u,z/2u);
                 }

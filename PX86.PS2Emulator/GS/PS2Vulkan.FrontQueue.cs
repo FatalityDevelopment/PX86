@@ -36,6 +36,12 @@ namespace PX86.PS2Emulator.GS
         internal static readonly byte* FrontQueueData = (byte*)NativeMemory.AlignedAlloc(FrontQueueBytes, 64);
         internal static readonly long* FrontQueuePositions = (long*)NativeMemory.AlignedAlloc(128, 64);
         internal static readonly long* FrontWakeCells = (long*)NativeMemory.AlignedAlloc(64, 64);
+        // A parked worker is woken for queued records once this many bytes have come in since
+        // it parked ([4] = the tail it parked at), as GPU jobs wake it per GpuWakeBatch: a wake
+        // per record made it park and wake for every short gap between the EE's packets, a
+        // SetEvent each time. Everything that waits for the worker wakes it at once (SyncFront,
+        // the present wait, a full queue), and the park itself times out.
+        internal const int FrontWakeBatchBytes = 256 << 10;
         // Read by the emitted publish: nonzero while the worker consumes the queue.
         internal static readonly int* FrontQueueLive = (int*)NativeMemory.AlignedAlloc(64, 64);
         // A GIFtag's GS side not queued yet: bit 0 BeginGifTag, bit 1 PRE PRIM, bits 8-18 the
@@ -83,9 +89,13 @@ namespace PX86.PS2Emulator.GS
         private long frontQueueReserveTail;
 
         // Set on the worker while it runs a record: the renderer's "on the worker, inside a
-        // job" shortcuts do not apply to front-end work (it still enqueues behind the jobs
-        // ahead of it, and a wait for them runs them).
+        // job" shortcuts do not apply to front-end work; the GPU jobs a record produces run
+        // at once behind the ones ahead of them (VkHardwareRenderer.RunFromFront), and a wait
+        // for them runs them.
         internal static bool InFrontRecord;
+        // Inside a queued present, which runs under the producer's MXCSR: GPU jobs queued
+        // there go through the job ring (to run under the worker's own), not straight away.
+        internal static bool InFrontPresent;
 
         private void StartFrontQueue()
         {
@@ -258,8 +268,9 @@ namespace PX86.PS2Emulator.GS
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void FrontCommit()
         {
-            Volatile.Write(ref frontQueueIndex[0], frontQueueReserveTail);
-            vkRenderer.WakeGpuWorker();
+            long tail = frontQueueReserveTail;
+            Volatile.Write(ref frontQueueIndex[0], tail);
+            vkRenderer.WakeGpuWorkerForFront(tail);
         }
 
         // The worker: run the oldest record. False when none waits. The empty test on its own:

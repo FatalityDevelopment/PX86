@@ -2,7 +2,7 @@ using PX86.N64Emulator.Memory;
 
 namespace PX86.N64Emulator.Debugger
 {
-    // Raw reads return guest byte order, independent of the PINE wire encoding.
+    // Raw reads return bytes in guest order.
     public static unsafe class Debugger
     {
         internal static readonly object BreakPointLock = new();
@@ -132,6 +132,6 @@ namespace PX86.N64Emulator.Debugger
         // Live reads are not coherent CPU/RSP/GPU snapshots. Cartridge/save/PIF,
         // MMIO, translated virtual addresses and 64-bit addresses need owner access.
         // Managed breakpoints still need CPU installers; frame advance needs a
-        // frame-boundary stop. PINE steps only while Program is paused.
+        // frame-boundary stop. Remote control steps only while Program is paused.
     }
 }

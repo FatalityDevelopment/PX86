@@ -11,28 +11,35 @@ namespace PX86.GCEmulator.Gekko
 
         // Most STFS values have a normal exponent and need only the direct
         // bit-field conversion. The emulator's less common small-exponent
-        // (subnormal / underflow / signed zero) paths are preserved verbatim
+        // (subnormal / underflow) paths are preserved verbatim
         // in one native cold section shared by every STFS within the block.
         // This is not a host callback and uses the same source FPR bits.
         private readonly List<int> storeSingleColdEdges = new();
         private void EmitStoreSingleBits(int source)
         {
             Bytes(0x48, 0x8b, 0x81); Dword(128 + source * 16); // mov rax,[FPR]
-            Bytes(0x4c, 0x8d, 0x0c, 0x00);              // lea r9,[rax+rax]: drop the sign
-            Bytes(0x49, 0xc1, 0xe9, 53);                // shr r9,53: exponent
-            Bytes(0x41, 0x81, 0xf9); Dword(896);       // cmp r9d,896
-            int cold = Near(0x86);                    // jbe: possible denormal/zero
-
-            // Normal exponent: sign and exponent MSB, then the next 30 bits.
-            Bytes(0x49, 0x89, 0xc2);                   // mov r10,rax
-            Bytes(0x49, 0xc1, 0xea, 29);               // shr r10,29
-            Bytes(0x41, 0x81, 0xe2); Dword(0x3fffffff); // and r10d,0x3fffffff
-            Bytes(0x48, 0xc1, 0xe8, 32);               // shr rax,32
-            Bytes(0x25); Dword(unchecked((int)0xc0000000)); // and eax,0xc0000000
-            Bytes(0x44, 0x09, 0xd0);                   // or eax,r10d
+            // Bias the unsigned magnitude by -1. Both signed zeros wrap
+            // above the limit and use the ordinary bit extraction.
+            Bytes(0x4c, 0x8d, 0x4c, 0x00, 0xff);        // lea r9,[rax+rax-1]
+            Bytes(0x4c, 0x3b, 0x0d); RipConstant(SingleUnderflowLimit);
+            int cold = Near(0x82);                      // nonzero exponent < 897
+            if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+            {
+                // Pack bits 63:62 and 58:29 directly, with no FP rounding.
+                Bytes(0xc4, 0xe2, 0xfa, 0xf5, 0x05); RipConstant(SingleExtractMask); // pext rax,rax,[mask]
+            }
+            else
+            {
+                Bytes(0x49, 0x89, 0xc2);                   // mov r10,rax
+                Bytes(0x49, 0xc1, 0xea, 29);               // shr r10,29
+                Bytes(0x41, 0x81, 0xe2); Dword(0x3fffffff); // and r10d,0x3fffffff
+                Bytes(0x48, 0xc1, 0xe8, 32);               // shr rax,32
+                Bytes(0x25); Dword(unchecked((int)0xc0000000)); // and eax,0xc0000000
+                Bytes(0x44, 0x09, 0xd0);                   // or eax,r10d
+            }
             int done = length;
 
-            // The rare path keeps RAX (FPR word) and R9D (exponent); the
+            // The rare path keeps RAX (FPR word) and R9 (biased magnitude); the
             // shared handler returns through ColdContinuation with EAX.
             DeferStub(cold, () =>
             {
@@ -46,12 +53,8 @@ namespace PX86.GCEmulator.Gekko
         private void EmitStoreSingleHandler()
         {
 
-            // Original non-normal conversion. If the absolute input is zero,
-            // use the original common formula to preserve signed zero.
-            Bytes(0x49, 0x89, 0xc2);                   // mov r10,rax
-            Bytes(0x49, 0xd1, 0xe2);                   // shl r10,1
-            Bytes(0x4d, 0x85, 0xd2);                   // test r10,r10
-            int zero = Near(0x84);
+            Bytes(0x49, 0xff, 0xc1);                   // undo the magnitude bias
+            Bytes(0x49, 0xc1, 0xe9, 53);               // r9d = exponent
             Bytes(0x41, 0x81, 0xf9); Dword(874);
             int tiny = Near(0x82);
             Bytes(0x49, 0x89, 0xc2);
@@ -72,17 +75,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x49, 0xc1, 0xea, 32);
             Bytes(0x41, 0x81, 0xe2); Dword(unchecked((int)0x80000000));
             Bytes(0x44, 0x89, 0xd0);
-            int tinyDone = LongJump();
-            Patch(zero, length);
-            Bytes(0x49, 0x89, 0xc2);
-            Bytes(0x49, 0xc1, 0xea, 32);
-            Bytes(0x41, 0x81, 0xe2); Dword(unchecked((int)0xc0000000));
-            Bytes(0x49, 0x89, 0xc3);
-            Bytes(0x49, 0xc1, 0xeb, 29);
-            Bytes(0x41, 0x81, 0xe3); Dword(0x3fffffff);
-            Bytes(0x45, 0x09, 0xda);
-            Bytes(0x44, 0x89, 0xd0);
-            Patch(converted, length); Patch(tinyDone, length);
+            Patch(converted, length);
             RestoreRegisterBank(); // the underflow path uses ECX as a shift count
             Bytes(0x4c, 0x8b, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
             Bytes(0x41, 0xff, 0xe2);                  // jmp r10: resume same STFS
@@ -147,7 +140,12 @@ namespace PX86.GCEmulator.Gekko
             }
             if (!store && bits == 32) EmitPseGuard(pc, retiredBefore);
             // STFS: EAX = architected single conversion of FRS (no MXCSR).
-            if (store && bits == 32) EmitStoreSingleBits(op.Rd);
+            if (store && bits == 32)
+            {
+                if (singleStoreFpr == op.Rd && singleStorePc == pc)
+                    Bytes(0x66, 0x0f, 0x7e, 0xd8); // movd eax,xmm3
+                else EmitStoreSingleBits(op.Rd);
+            }
             bool knownAddress = (op.Ra == 0 || (constantGprs & (1u << op.Ra)) != 0) &&
                 (!indexed || (constantGprs & (1u << op.Rb)) != 0);
             uint address = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) +

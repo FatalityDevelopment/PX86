@@ -24,7 +24,7 @@ namespace PX86.PS2Emulator.EE
 
             while (cyclesRan < cycles)
             {
-                if ((uint)runState->GlobalIndex >= execRAM.Length)
+                if ((uint)runState->GlobalIndex >= RAM.Words(execRAM))
                 {
                     var exc = EXC_AddressError_LoadFetch;
                     if (breakOnException) return exc;
@@ -57,7 +57,7 @@ namespace PX86.PS2Emulator.EE
                 ref var icache = ref ICache[runState->GlobalIndex];
                 ref var xcache = ref XCache[runState->GlobalIndex];
                 
-                if (icache.breakPointOpType > 0)
+                if (BreakpointCount != 0 && Breakpoints[runState->GlobalIndex].OpType > 0)
                 {
                     ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {Position:X8}");
                     int brt = HandleBreakpoint();
@@ -181,26 +181,17 @@ namespace PX86.PS2Emulator.EE
                             if (newRAM == RAM.EE)
                             {
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to EE RAM.");
-                                ICache = EE_RAM_Cache;
-                                XCache = EE_RAM_XCache;
-                                ICachePtr = ICacheRAMPtr;
-                                runState->ICachePtr = (IntPtr)ICacheRAMPtr;
+                                SelectCaches(RAM.EE);
                             }
                             else if (newRAM == RAM.ROM0)
                             {
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
-                                ICache = EE_ROM0_Cache;
-                                XCache = EE_ROM0_XCache;
-                                ICachePtr = ICacheROM0Ptr;
-                                runState->ICachePtr = (IntPtr)ICacheROM0Ptr;
+                                SelectCaches(RAM.ROM0);
                             }
                             else if (newRAM == RAM.EE_EXPANSION_RAM)
                             {
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM.");
-                                ICache = EE_EXPANSION_Cache;
-                                XCache = EE_EXPANSION_XCache;
-                                ICachePtr = ICacheExpansionPtr;
-                                runState->ICachePtr = (IntPtr)ICacheExpansionPtr;
+                                SelectCaches(RAM.EE_EXPANSION_RAM);
                             }
                             else
                             {
@@ -233,6 +224,14 @@ namespace PX86.PS2Emulator.EE
             return cyclesRan;
         }
 
+        private void AdvanceMacroFlags(int macro)
+        {
+            VectorUnit0.AdvanceFlagCycle(
+                macro == global::PX86.OpIndexes.ASM_MACRO_VDIV ||
+                macro == global::PX86.OpIndexes.ASM_MACRO_VSQRT ? 7 :
+                macro == global::PX86.OpIndexes.ASM_MACRO_VRSQRT ? 13 : 1);
+        }
+
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if (runState == null)
@@ -248,12 +247,16 @@ namespace PX86.PS2Emulator.EE
 
             isReadOrWrite = false;
 
-            if ((uint)runState->GlobalIndex >= execRAM.Length)
+            if ((uint)runState->GlobalIndex >= RAM.Words(execRAM))
             {
                 var exc = EXC_AddressError_LoadFetch;
                 if (breakOnException) return exc;
                 return ProcessException(exc);
             }
+
+            // A debugger step consumes the breakpoint's one-time resume at this PC.
+            if (BreakpointCount != 0)
+                Breakpoints[runState->GlobalIndex].Resume = 0;
 
             ref uint raw32 = ref execRAM[runState->GlobalIndex];
 
@@ -275,12 +278,23 @@ namespace PX86.PS2Emulator.EE
                     sRec.Reset();
                 }
             }
-            ref var icache = ref ICache[runState->GlobalIndex];
-            ref var xcache = ref XCache[runState->GlobalIndex];
-
-
-            if (raw32 > 0)
+            if (!InterpreterCachesLive)
             {
+                rt = JITx86.ExecuteFallback(this, runState->GlobalIndex, false, out int macro);
+                if (macro >= 0)
+                {
+                    if (rt == VU.VU0.VU0.MacroInterlockPending)
+                        return 0;
+                    AdvanceMacroFlags(macro);
+                }
+                if (rt < 0)
+                    return breakOnException ? rt : ProcessException(rt);
+            }
+            else if (raw32 > 0)
+            {
+                ref var icache = ref ICache[runState->GlobalIndex];
+                ref var xcache = ref XCache[runState->GlobalIndex];
+
                 if (icache.u32 != raw32)
                 {
                     icache.iIndex = runState->GlobalIndex;
@@ -318,13 +332,7 @@ namespace PX86.PS2Emulator.EE
                     rt = VectorUnit0.MacroTable[icache.MacroIndex](this, VectorUnit0, ref icache);
                     if (rt == PX86.PS2Emulator.VU.VU0.VU0.MacroInterlockPending)
                         return 0;
-                    // See the other MacroTable dispatch site above for why this is needed,
-                    // and for why VDIV/VSQRT/VRSQRT get their real 7/7/13-cycle cost here.
-                    int macroIdx2 = icache.MacroIndex;
-                    VectorUnit0.AdvanceFlagCycle(
-                        macroIdx2 == global::PX86.OpIndexes.ASM_MACRO_VDIV ||
-                        macroIdx2 == global::PX86.OpIndexes.ASM_MACRO_VSQRT ? 7 :
-                        macroIdx2 == global::PX86.OpIndexes.ASM_MACRO_VRSQRT ? 13 : 1);
+                    AdvanceMacroFlags(icache.MacroIndex);
                     macroCounter++;
                 }
                 else
@@ -381,26 +389,17 @@ namespace PX86.PS2Emulator.EE
                         if (newRAM == RAM.EE)
                         {
                             ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to EE RAM.");
-                            ICache = EE_RAM_Cache;
-                            XCache = EE_RAM_XCache;
-                            ICachePtr = ICacheRAMPtr;
-                            runState->ICachePtr = (IntPtr)ICacheRAMPtr;
+                            SelectCaches(RAM.EE);
                         }
                         else if (newRAM == RAM.ROM0)
                         {
                             ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
-                            ICache = EE_ROM0_Cache;
-                            XCache = EE_ROM0_XCache;
-                            ICachePtr = ICacheROM0Ptr;
-                            runState->ICachePtr = (IntPtr)ICacheROM0Ptr;
+                            SelectCaches(RAM.ROM0);
                         }
                         else if (newRAM == RAM.EE_EXPANSION_RAM)
                         {
                             ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM.");
-                            ICache = EE_EXPANSION_Cache;
-                            XCache = EE_EXPANSION_XCache;
-                            ICachePtr = ICacheExpansionPtr;
-                            runState->ICachePtr = (IntPtr)ICacheExpansionPtr;
+                            SelectCaches(RAM.EE_EXPANSION_RAM);
                         }
                         else
                         {

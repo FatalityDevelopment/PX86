@@ -59,11 +59,20 @@ namespace PX86.XBOXEmulator.CPU
 
         internal static int Init(CPU processor)
         {
+            // cold.c (LINKGEN) and the emitted chain share this state offset.
+            if (CPU.LinkGenerationOffset != 0x14C4080) return Error("Xbox native link generation offset differs from the native cold code.");
+            // cold.c reads the JIT cache layout at these fixed offsets (its JIT cache comment).
+            if (CPU.JitHeadsOffset != 15120 || CPU.JitOwnersOffset != 15128 || sizeof(JitCacheEntry) != 8 ||
+                sizeof(JitHead) != JitHead.Size || JitHead.Size != 32 || JitHead.DelegateOffset != 0 || JitHead.RecoveryKeyOffset != 8 ||
+                JitHead.X86CountOffset != 20 || JitHead.CacheValidOffset != 28 || JitHead.GenerationOffset != 31 ||
+                OwnerList.RefsOffset != 8 || CPU.NullHeadOffset != CPU.LinkNullOffset)
+                return Error("Xbox JIT cache layout differs from the native cold code.");
             cpu = processor;
             state = processor.runState;
             committedCode = 0;
             used = firstBlock = 0;
             cpu.InitICache();
+            ResetJitPools();
             codePages = (byte*)NativeMemory.AllocZeroed(1 << 20);
             state->CodePages = (nint)codePages;
             // Same reserved/committed arena model as the EE. A large virtual
@@ -76,7 +85,7 @@ namespace PX86.XBOXEmulator.CPU
             state->RecoveryBase = arena + TailOffset;
             if (NativeCold.Init() < 0) return Error("Xbox native cold chain initialization failed.");
             X64Emitter emitter = new(0);
-            link = emitter.EmitRunX86Chain(state, labels, (nint)(delegate* unmanaged<nint>)&Recompile);
+            link = emitter.EmitRunX86Chain(state, labels, (nint)(delegate* unmanaged<nint>)&Recompile, (nint)(delegate* unmanaged<nint>)&EmitSlow);
             if (!Publish(emitter, 0))
                 return Error("Xbox native chain publication failed.");
             firstBlock = used = Align(emitter.Length);
@@ -95,6 +104,8 @@ namespace PX86.XBOXEmulator.CPU
             cpu.RunX86Chain = (delegate* unmanaged<int, int>)arena;
             return 0;
         }
+
+        internal static nint NativeAddress(int position) => arena + position;
 
         private static int Error(string message, int result = CPU.HardwareUnavailable)
         {
@@ -115,19 +126,11 @@ namespace PX86.XBOXEmulator.CPU
                 committedCode = next;
             }
             Marshal.Copy(emitter.Code, 0, arena + offset, emitter.Length);
+            emitter.ReturnBuffer();
             return FlushInstructionCache((nint)(-1), arena + offset, (nuint)emitter.Length) != 0;
         }
 
-        private static void AssemblyCacheFree(PX86.x86ia32.ICacheEntry** slot)
-        {
-            for (int i = 0; i < 4096; i++)
-            {
-                if (slot[i] == null)
-                    continue;
-                NativeMemory.Free(slot[i]);
-                slot[i] = null;
-            }
-        }
+        private static void AssemblyCacheFree(JitCacheEntry* slot) => new Span<ulong>(slot, 4096).Clear();
 
         internal static void Invalidate()
         {
@@ -143,10 +146,10 @@ namespace PX86.XBOXEmulator.CPU
                 uint physical = page << 12;
                 bool rom = physical >= RAM.FLASH_BASE;
                 int offset = (int)(rom ? physical - RAM.FLASH_BASE : physical);
-                AssemblyCacheFree(rom ? cpu.romInstructionPointer + offset : cpu.ramInstructionPointer + offset);
+                AssemblyCacheFree(rom ? cpu.ROM_JitCache + offset : cpu.RAM_JitCache + offset);
                 AndPageFlags(page, 0xFE);
             }
-            owners.ReleaseAll();
+            ResetJitPools(); // every entry was just unlinked
             sharedSections.Clear();
             ClearTailCode();
             dependencies.Clear(); ClearNativeDependencies(); state->ContextValid = 0;
@@ -175,7 +178,6 @@ namespace PX86.XBOXEmulator.CPU
                 codePages = null;
             }
             NativeCold.Dispose();
-            owners.Dispose();
             cpu.DisposeICache();
             cpu = null!;
             state = null;

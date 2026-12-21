@@ -814,7 +814,7 @@ namespace PX86.PS2Emulator
         //   PX86_PS2_FRAMEDUMP     "v1,v2,...": VBlank counts (since the first VBlank of this
         //                          process) after which the next present's swapchain image is
         //                          written to <PX86_PS2_DUMPPREFIX or dumps/frame>_<v>.ppm
-        //   PX86_PS2_PADSCRIPT     "v:button:value,...": PINE pad button index (0 Up .. 15 R3)
+        //   PX86_PS2_PADSCRIPT     "v:button:value,...": Pad button index (0 Up .. 15 R3)
         //   PX86_PS2_PROFILE_AT    VBlank count that starts the native profile
         //   PX86_PS2_EXIT_AFTER    VBlank count that ends the process (after pending dumps)
         //   PX86_PS2_SETSIZE       "vblank=render_size;...": a live Render Size change

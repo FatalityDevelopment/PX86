@@ -39,12 +39,6 @@ namespace PX86.GCEmulator.Gekko
         {
             JITx86_Gekko.DisposeChain();
             tlb.Dispose();
-            if (ramInstructionPin.IsAllocated) ramInstructionPin.Free();
-            if (romInstructionPin.IsAllocated) romInstructionPin.Free();
-            if (lockedInstructionPin.IsAllocated) lockedInstructionPin.Free();
-            if (ramExecutionPin.IsAllocated) ramExecutionPin.Free();
-            if (romExecutionPin.IsAllocated) romExecutionPin.Free();
-            if (lockedExecutionPin.IsAllocated) lockedExecutionPin.Free();
             selectedCodePointer = null;
             selectedInstructionPointer = null;
             selectedExecutionPointer = null;

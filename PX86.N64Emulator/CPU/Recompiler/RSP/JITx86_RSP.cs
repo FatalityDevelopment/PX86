@@ -41,8 +41,7 @@ namespace PX86.N64Emulator
         internal static readonly int StateDividerResult = StateOffset(nameof(RSP.RspState.DividerResult));
         internal static readonly int StatePC = StateOffset(nameof(RSP.RspState.PC));
         internal static readonly int StateStatus = StateOffset(nameof(RSP.RspState.Status));
-        internal static readonly int StateScalarStage0 = StateOffset(nameof(RSP.RspState.ScalarStage0));
-        internal static readonly int StateScalarStage1 = StateOffset(nameof(RSP.RspState.ScalarStage1));
+        internal static readonly int Stage = StateOffset(nameof(RSP.RspState.Stages));
         internal static readonly int StateStop = StateOffset(nameof(RSP.RspState.Stop));
         internal static readonly int ICachePCOffset = (int)Marshal.OffsetOf<ICacheEntry>(nameof(ICacheEntry.PC));
 
@@ -295,10 +294,7 @@ namespace PX86.N64Emulator
             p.EmittingDelaySlot = false;
             if (IsControlFlowWithDelaySlot(ref op))
                 return IntPtr.Zero;
-            x.Mov32(X64Reg.R8, X64Reg.R14, StateScalarStage0);
-            x.MovMem32(X64Reg.R14, StateScalarStage1, X64Reg.R8);
-            x.MovMem32Imm32(X64Reg.R14, StateScalarStage0, 0);
-            x.Add64Imm(p.Count, 1);
+            X86BlockEmitter.EmitIssue(x, p, default);
             x.Mov32(X64Reg.RAX, X64Reg.RSP, ChainPendingTargetRsp);
             x.MovMem32(p.IsBranchingBase, StatePC, X64Reg.RAX);
             X86BlockEmitter.EmitReturnBlock(x, p, 0);

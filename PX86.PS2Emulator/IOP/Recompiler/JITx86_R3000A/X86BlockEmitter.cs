@@ -481,7 +481,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 x.Push(X64Reg.RCX);
 
-                long ramCacheBase = _iop != null ? (long)_iop.ICacheRAMPtr : 0;
+                long ramCacheBase = _iop != null ? (long)_iop.IOP_RAM_JitCache : 0;
                 if (ramCacheBase == 0)
                 {
                     x.Pop(X64Reg.RCX);
@@ -498,7 +498,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovReg64Imm64(X64Reg.R10, ramCacheBase);
                 x.MovReg32Reg32(X64Reg.RAX, X64Reg.RCX);
                 x.Movsxd32To64(X64Reg.RAX, X64Reg.RAX);
-                if (ICacheEntrySize == 64) x.Shl64Imm(X64Reg.RAX, 6);
+                if (ICacheEntryShift >= 0) x.Shl64Imm(X64Reg.RAX, (byte)ICacheEntryShift);
                 else x.Imul64RegImm32(X64Reg.RAX, ICacheEntrySize);
                 x.Add64RegReg(X64Reg.RAX, X64Reg.R10);
 
@@ -515,7 +515,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 int loop = x.Position;
                 x.Mov32(X64Reg.RAX, X64Reg.R11, 0);
                 x.Movsxd32To64(X64Reg.RAX, X64Reg.RAX);
-                if (ICacheEntrySize == 64) x.Shl64Imm(X64Reg.RAX, 6);
+                if (ICacheEntryShift >= 0) x.Shl64Imm(X64Reg.RAX, (byte)ICacheEntryShift);
                 else x.Imul64RegImm32(X64Reg.RAX, ICacheEntrySize);
                 x.Add64RegReg(X64Reg.RAX, X64Reg.R10);
 
@@ -528,7 +528,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (_nativeIopRamCacheValid != 0)
                 {
                     x.Mov32(X64Reg.RCX, X64Reg.R11, 0);
-                    x.Cmp32Imm(X64Reg.RCX, PX86.PS2Emulator.Memory.RAM.IOP.Length);
+                    x.Cmp32Imm(X64Reg.RCX, (int)(PX86.PS2Emulator.Memory.RAM.SIZE_IOP / 4));
                     int ownerOutsideRam = x.JaeRel32Placeholder();
                     x.MovReg64Imm64(X64Reg.RAX, unchecked((long)_nativeIopRamCacheValid));
                     x.MovMem8Imm8BaseIndex(X64Reg.RAX, X64Reg.RCX, 0);

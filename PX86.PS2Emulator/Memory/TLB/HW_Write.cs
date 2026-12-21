@@ -356,28 +356,7 @@ namespace PX86.PS2Emulator.Memory
                                 _ => -1
                             };
 
-                            uint old = mem32[wordAddr >> 2];
-                            bool oldStart = (old & Dmac.CHCR_START) != 0;
-                            bool newStart = (u32 & Dmac.CHCR_START) != 0;
-
-                            if (oldStart)
-                            {
-                                if (!newStart && channel >= 0)
-                                {
-                                    mem32[wordAddr >> 2] = old & ~Dmac.CHCR_START;
-                                    Dmac.CancelChannelOnSoftwareClear(channel);
-                                }
-                                break;
-                            }
-
-                            mem32[wordAddr >> 2] = u32;
-
-                            if (oldStart && !newStart && channel >= 0)
-                                Dmac.CancelChannelOnSoftwareClear(channel);
-
-                            if (!oldStart && newStart && channel >= 0)
-                                Dmac.TriggerDMA(channel);
-
+                            Dmac.WriteChannelControl(channel, u32);
                             break;
                         }
 
@@ -442,16 +421,7 @@ namespace PX86.PS2Emulator.Memory
                     //---------------------------------------------------------------------- DMAC
                     case 0xE000: // D_CTRL
                         {
-                            bool wasDisabled = (mem32[wordAddr >> 2] & 1u) == 0;
-                            mem32[wordAddr >> 2] = u32;
-
-                            uint mfifoDrain = (u32 >> 2) & 0x3;
-                            uint stallCtrl = (u32 >> 4) & 0x3;
-                            uint stallDrain = (u32 >> 6) & 0x3;
-
-                            Dmac.SetMfifoDrain((int)mfifoDrain);
-                            Dmac.SetStallControl((int)stallCtrl, (int)stallDrain);
-                            Dmac.NotifyControlChanged(wasDisabled);
+                            Dmac.WriteControl(u32);
 
                             break;
                         }
@@ -463,9 +433,7 @@ namespace PX86.PS2Emulator.Memory
 
                     case 0xE020: // D_PCR
                         {
-                            mem32[wordAddr >> 2] = u32;
-
-                            Dmac.CheckInterrupt();
+                            Dmac.WritePriorityControl(u32);
 
                             break;
                         }

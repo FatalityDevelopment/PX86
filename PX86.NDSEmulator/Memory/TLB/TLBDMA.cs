@@ -145,20 +145,20 @@ namespace PX86.NDSEmulator.Memory
                 case MAIN_RAM: case SHARED_WRAM:
                     if (arm9.DecodedPages[region][offset >> 12])
                     {
-                        Array.Clear(arm9.RegionCaches[region], first, entries);
-                        Array.Clear(arm9.RegionXCaches[region], first, entries);
+                        new Span<ARM946ES.ICacheEntry>(arm9.RegionCaches[region] + first, entries).Clear();
+                        new Span<ARM9.ARM9.XCacheEntry>(arm9.RegionXCaches[region] + first, entries).Clear();
                     }
                     if (arm7.DecodedPages[region][offset >> 12])
                     {
-                        Array.Clear(arm7.RegionCaches[region], first, entries);
-                        Array.Clear(arm7.RegionXCaches[region], first, entries);
+                        new Span<ARM7TDMI.ICacheEntry>(arm7.RegionCaches[region] + first, entries).Clear();
+                        new Span<ARM7.ARM7.XCacheEntry>(arm7.RegionXCaches[region] + first, entries).Clear();
                     }
                     break;
                 case ARM7_WRAM:
                     if (arm7.DecodedPages[region][offset >> 12])
                     {
-                        Array.Clear(arm7.RegionCaches[region], first, entries);
-                        Array.Clear(arm7.RegionXCaches[region], first, entries);
+                        new Span<ARM7TDMI.ICacheEntry>(arm7.RegionCaches[region] + first, entries).Clear();
+                        new Span<ARM7.ARM7.XCacheEntry>(arm7.RegionXCaches[region] + first, entries).Clear();
                     }
                     break;
             }

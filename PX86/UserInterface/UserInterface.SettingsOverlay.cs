@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using PX86.Menus.ConsoleSettings;
 
 namespace PX86
@@ -24,12 +26,40 @@ namespace PX86
         private readonly UIVulkanCanvas settingsOverlayCanvas = new(640, 448) { NeutralColors = true };
         internal UIVulkanCanvas SettingsOverlayCanvas => settingsOverlayCanvas;
 
+        private readonly List<UITarget> overlayTargets = new();
+        private UITarget? overlayHover;
+
+        private SettingsPage? OverlayPage(int tab) => tab == SettingsTabConsole ? overlayConsolePage :
+            overlayDnsOpen ? appSettings.DnsPage : appSettings.Page;
+
+        // Returns true when the highlighted region changed. A negative position clears it.
+        internal bool InGameSettingsHover(UIRenderContext canvas, int tab, int x, int y)
+        {
+            UITarget? next = null;
+            if (settingsOverlayOpen && x >= 0 && y >= 0)
+            {
+                overlayTargets.Clear();
+                if (tab != SettingsTabGame) OverlayPage(tab)?.CollectSettingsTargets(overlayTargets);
+                else if (gameEditorOpen) mainMenu.CollectOverlayTargets(overlayTargets);
+                for (int i = overlayTargets.Count - 1; i >= 0 && next == null; i--)
+                {
+                    UITarget target = overlayTargets[i];
+                    if ((target.Use & UITargetUse.Pointer) != 0 && canvas.HitTest(target.Bounds, x, y) &&
+                        (target.Clip is not { } clip || canvas.HitTest(clip, x, y))) next = target;
+                }
+            }
+            bool changed = next is { } now ? !now.Is(overlayHover?.Id) || now.Bounds.Y != overlayHover?.Bounds.Y : overlayHover != null;
+            overlayHover = next;
+            return changed;
+        }
+
         // The controls below are the same instances used by the main-menu pages.
         // Their settings data lives independently of whichever window draws them.
         internal void OpenInGameSettings(string consoleName)
         {
             if (settingsOverlayOpen) return;
             settingsOverlayOpen = true;
+            overlayHover = null;
             overlayDnsOpen = false;
             appSettings.OverlayDNSRequested = OpenOverlayDNS;
             string? activeFile;
@@ -49,6 +79,7 @@ namespace PX86
 
         internal void InGameSettingsTabChanged(int tab)
         {
+            overlayHover = null;
             if (tab == SettingsTabSystem || !overlayDnsOpen) return;
             overlayDnsOpen = false;
             appSettings.DnsPage.OnSelected();
@@ -73,6 +104,7 @@ namespace PX86
             if (gameEditorOpen && !mainMenu.ApplyOverlayGameSettings()) return false;
             if (overlayConsolePage != null && !overlayConsolePage.ApplyOverlaySettings()) return false;
             if (!appSettings.Page.Apply()) return false;
+            UnifiedMemory.Commit();
             GameConsole.ActiveConsole?.ApplyMetricsSettings();
             if (overlayConsolePage != null)
             {
@@ -153,6 +185,7 @@ namespace PX86
                     page.DrawSettingsOverlay(canvas);
                 }
             }
+            if (overlayHover is { } hover) canvas.DrawHighlight(hover.Bounds, hover.Clip, 1, false);
             // Both tabs share Apply and Cancel, not separate autosave buttons.
             canvas.Fill(new UIRect(19, 415, 604, 26), 0x00231B14);
             canvas.DrawLine(22, 413, 618, 413, 0x0066503A);

@@ -189,6 +189,7 @@ namespace PX86.NDSEmulator.HWController
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = scalePipelineLayout };
                 VkResult built = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out scalePipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (built != VkResult.Success)
                 {

@@ -58,6 +58,13 @@ namespace PX86.GameDatabase
                 headerTitle = ReadTitle(header, 0, 12);
                 region = NintendoRegion(serial);
             }
+            else if (length >= 0x200 && header.AsSpan(0x100, 4).SequenceEqual("SEGA"u8))
+            {
+                console = "GENESIS";
+                serial = ReadTitle(header, 0x180, 14);
+                headerTitle = ReadTitle(header, 0x150, 48);
+                region = ReadTitle(header, 0x1F0, 16);
+            }
             else if (header.AsSpan(0, 4).SequenceEqual("NES\x1A"u8))
             {
                 console = "NES";

@@ -59,7 +59,6 @@ namespace PX86.SNESEmulator.Memory
             return result;
         }
 
-        private GCHandle wramPin;
         private GCHandle romPin;
         private GCHandle sramPin;
 
@@ -69,7 +68,6 @@ namespace PX86.SNESEmulator.Memory
             dsp = new DSP(ports);
             gsu = new GSUProcessor(this);
             dmac = new DMAC(this);
-            wramPin = GCHandle.Alloc(RAM.WRAM, GCHandleType.Pinned);
             InitializeMap();
         }
 
@@ -122,7 +120,7 @@ namespace PX86.SNESEmulator.Memory
             if (sramPin.IsAllocated)
                 sramPin.Free();
 
-            byte* wram = (byte*)wramPin.AddrOfPinnedObject();
+            byte* wram = RAM.WRAM;
             MapRegion(0x7E0000, RAM.SIZE_WRAM, wram, RAM.SIZE_WRAM, 0, RAM_TYPE_WRAM);
 
             for (int bank = 0; bank < 0x40; bank++)
@@ -1068,11 +1066,11 @@ namespace PX86.SNESEmulator.Memory
         {
             SynchronizeVideo = null;
             DMAAccessDepth = 0;
-            Array.Clear(RAM.WRAM);
-            Array.Clear(RAM.ARAM);
-            Array.Clear(RAM.VRAM);
-            Array.Clear(RAM.CGRAM);
-            Array.Clear(RAM.OAM);
+            new Span<byte>(RAM.WRAM, RAM.SIZE_WRAM).Clear();
+            new Span<byte>(RAM.ARAM, RAM.SIZE_ARAM).Clear();
+            new Span<byte>(RAM.VRAM, RAM.SIZE_VRAM).Clear();
+            new Span<byte>(RAM.CGRAM, RAM.SIZE_CGRAM).Clear();
+            new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
 
             OpenBus = 0;
             wramPortAddress = 0;
@@ -1133,8 +1131,6 @@ namespace PX86.SNESEmulator.Memory
             if (sramPin.IsAllocated)
                 sramPin.Free();
 
-            if (wramPin.IsAllocated)
-                wramPin.Free();
 
             Array.Clear(table);
         }

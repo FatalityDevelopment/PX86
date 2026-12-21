@@ -425,7 +425,7 @@ namespace PX86.PS2Emulator.VU.VU0
         // ---- park prediction ---------------------------------------------------------
         // TouchDistance stops at every branch: past it VU0 "may touch anything". A VU0
         // finishing a job right before the spin it waits in for the EE's next go therefore
-        // forced a sync on every transfer of the next job's inputs (Ratchet: ~4M/s). Per pair,
+        // forced a sync on every transfer of the next job's inputs (~4M/s). Per pair,
         // when the straight line from it reaches a conditional VI branch whose fall-through
         // is a spin testing the same VIs (and nothing on the way writes those VIs), the
         // branch and the spin decide on the VI values VU0 holds now. ParkCond is that
@@ -578,7 +578,7 @@ namespace PX86.PS2Emulator.VU.VU0
         // One backward pass: a pair's line ends at the first event or branch at or after it
         // (q), and what [p, q) touches and which VIs it writes accumulate as p walks down.
         // (Per pair it rescanned its whole line, every fact re-checked against its words:
-        // ~25k ParkFacts per full upload, 1.4% of the emulation thread in Ratchet.)
+        // ~25k ParkFacts per full upload, 1.4% of the emulation thread.)
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void RefreshParkInfo(int from, int to)
         {
@@ -711,6 +711,7 @@ namespace PX86.PS2Emulator.VU.VU0
             for (int i = 0; i <= PairIndexMask; i++)
                 _smartV2Rows[i].Owner = -1;
             vu.SmartV2_Table = _smartV2Rows;
+            PX86.PS2Emulator.HWController.VIFx86.VuSyncContext.Vu0RowsCell[0] = (long)_smartV2Rows;
             // Near VU0's registers: the EE's macro gate reads a row off that one base register.
             TouchDistance = (byte*)VU0.AllocNear(vu.v0registers, (nuint)((PairIndexMask + 2) * TouchDistanceStride));
             _touchKeep = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * TouchDistanceStride));
@@ -1780,6 +1781,7 @@ namespace PX86.PS2Emulator.VU.VU0
             _vu.SmartV2RunX86Chain = (delegate* unmanaged<int>)(baseAddress + runEntry);
             _vu.SmartV2RunX86Pairs = (delegate* unmanaged<uint, int>)(baseAddress + budgetEntry);
             _vu.SmartV2SyncX86 = (delegate* unmanaged<int>)(baseAddress + syncEntry);
+            PX86.PS2Emulator.HWController.VIFx86.VuSyncContext.Vu0SmartV2SyncCell[0] = (long)(baseAddress + syncEntry);
             _vu.SmartV2FinishX86 = (delegate* unmanaged<int>)(baseAddress + finishEntry);
             _vu.SmartV2WaitX86 = (delegate* unmanaged<int>)(baseAddress + waitEntry);
             SmartV2ChainEntry = baseAddress + runEntry;

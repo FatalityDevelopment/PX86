@@ -19,10 +19,9 @@ namespace PX86.GCEmulator.Gekko
     // JIT or its callbacks reads or writes those bits.
     //
     // Run invariants:
-    //  * A run lives inside one straight-line CFG section. Every section end
-    //    closes it explicitly (EndFpRun). Any other exit to the chain link
-    //    (faults, code-write exits, hardware boundaries) is closed by the link,
-    //    which tests RuntimeState.FpRun.
+    //  * Runs can cross branches and block links. A single fall-through
+    //    retains the known mode. At a join the runtime FpRun byte decides
+    //    whether the run is open. The chain closes it before a host exit.
     //  * Every call from emitted code into managed code goes through CallHost,
     //    which runs the callee with the host MXCSR and restores the run's MXCSR
     //    (mode and accumulated flags) afterwards.
@@ -70,8 +69,8 @@ namespace PX86.GCEmulator.Gekko
 
         // Out-of-line code emitted after every CFG section (cold path bodies
         // that belong to one instruction). Edge = rel32 patched to the body.
-        private readonly List<(int[] Edges, Action Body)> deferredStubs = new();
-        // Fixed metadata for ordinary memory exits. Emission needs no closure,
+        private readonly List<(int First, int[]? Edges, Action Body)> deferredStubs = new();
+        // Fixed metadata for memory and comparison exits. Emission needs no closure,
         // delegate, edge array or per-access collection for these common sites.
         // Reload: the block's cached GPR when the op's fast path writes it
         // (through EBP) and its slow path (the handler) only writes the bank:
@@ -81,15 +80,17 @@ namespace PX86.GCEmulator.Gekko
         // Set by an op whose emitted paths all leave EBP equal to the bank
         // (X86BlockCompiler then emits no reload after it); cleared per op.
         internal bool CachedGprSynced;
-        private void DeferStub(int edge, Action body) => deferredStubs.Add((new[] { edge }, body));
-        private void DeferStub(List<int> edges, Action body) => deferredStubs.Add((edges.ToArray(), body));
+        private void DeferStub(int edge, Action body) => deferredStubs.Add((edge, null, body));
+        private void DeferStub(List<int> edges, Action body) => deferredStubs.Add((edges[0], edges.Count == 1 ? null : edges.ToArray(), body));
         public void FinishDeferredStubs()
         {
             // A body may defer further stubs; process until none remain.
             for (int i = 0; i < deferredStubs.Count; i++)
             {
-                foreach (int edge in deferredStubs[i].Edges) Patch(edge, length);
-                deferredStubs[i].Body();
+                var stub = deferredStubs[i];
+                if (stub.Edges == null) Patch(stub.First, length);
+                else foreach (int edge in stub.Edges) Patch(edge, length);
+                stub.Body();
             }
             deferredStubs.Clear();
             foreach (var stub in deferredMemory)
@@ -116,7 +117,7 @@ namespace PX86.GCEmulator.Gekko
                 loadSingleColdEdges, fpMergeColdEdges })
                 list.RemoveAll(edge => edge >= start);
             fpTrapStubs.RemoveAll(stub => stub.Edge >= start);
-            deferredStubs.RemoveAll(stub => stub.Edges[0] >= start);
+            deferredStubs.RemoveAll(stub => stub.First >= start);
             deferredMemory.RemoveAll(stub => stub.First >= start || stub.Second >= start || stub.Third >= start);
             handlerJumps.RemoveAll(jump => jump.At >= start);
             slowRecords.RemoveAll(record => record.DispAt >= start);
@@ -211,7 +212,10 @@ namespace PX86.GCEmulator.Gekko
             LdmxcsrRbx(HostMxcsrOffset);
             Patch(outside, length);
             Bytes(0x48, 0xb8); Qword(function);
+            // Hardware callbacks observe the same retired prefix as native links.
+            Bytes(0x48, 0x89); RbxOperand(7, JITx86_Gekko.Layout.Cycles);
             Bytes(0xff, 0xd0);
+            Bytes(0x48, 0x8b); RbxOperand(7, JITx86_Gekko.Layout.Cycles);
             Byte(0x80); RbxOperand(7, FpRunOffset); Byte(0);
             int outsideAfter = Near(0x84);
             LdmxcsrRbx(MxcsrSavedOffset);
@@ -338,33 +342,37 @@ namespace PX86.GCEmulator.Gekko
             if (fpRunActive) fpRunFprf = false;
         }
 
-        // For an FP compare, which replaces FPCC and keeps C: when the pending
-        // FPRF is known, a normal value (C = 0) needs only C cleared; zero,
-        // subnormal, infinity and NaN merge their full class out of line.
-        // Otherwise as EmitMaterializeFprf. Clobbers EDX, R8, R9, R10, flags.
+        // FCMP replaces FPCC and preserves only C from the last result.
+        // R8D carries the rest of FPSCR through the compare, including the
+        // unordered path. No intermediate classification is written back.
         private void EmitMaterializeFprfForCompare()
         {
-            if (!fprfPendingKnown) { EmitMaterializeFprf(); return; }
-            Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
-            Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset); // mov r10,[rbx+FprfValue]
-            Bytes(0x4d, 0x89, 0xd0);                       // mov r8,r10
-            Bytes(0x49, 0xc1, 0xe8, 52);                   // shr r8,52
-            Bytes(0x41, 0x81, 0xe0); Dword(0x7ff);         // and r8d,0x7ff: exponent
-            Bytes(0x41, 0xff, 0xc8);                       // dec r8d
-            Bytes(0x41, 0x81, 0xf8); Dword(0x7fd);         // cmp r8d,0x7fd
-            int exceptional = Near(0x87);                  // ja: 0 or 0x7ff
-            Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(unchecked((int)~0x00010000u)); // C = 0
-            int resume = length;
-            DeferStub(exceptional, () =>
+            Bytes(0x44, 0x8b, 0x81); Dword(1202 * 4); // mov r8d,[FPSCR]
+            Bytes(0x41, 0x81, 0xe0); Dword(~0xF000);
+            int none = -1;
+            if (!fprfPendingKnown)
             {
-                Bytes(0x4c, 0x8d, 0x0d); int merge = length; Dword(0); // r9 = merge
-                JumpToHandler(HandlerFpClass);
-                Patch(merge, length);
-                Bytes(0xc1, 0xe2, 12);                     // FPRF field offset
-                Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(unchecked((int)~0x0001F000u));
-                Bytes(0x09, 0x91); Dword(1202 * 4);        // or [FPSCR],edx
-                int back = LongJump(); Patch(back, resume);
-            });
+                Byte(0x80); RbxOperand(7, FprfPendingOffset); Byte(0);
+                none = ShortJump(0x74);
+            }
+            Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
+            Bytes(0x41, 0x81, 0xe0); Dword(~0x10000);   // clear C
+            Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);
+            Bytes(0x4d, 0x85, 0xd2);                    // test r10,r10
+            int positiveZero = ShortJump(0x74);
+            // After dropping the sign, C is set for NaN or a zero exponent
+            // (negative zero and either sign of a subnormal).
+            Bytes(0x4d, 0x01, 0xd2);                    // shl r10,1
+            Bytes(0x49, 0xb9); Qword(unchecked((long)0xFFE0000000000000UL));
+            Bytes(0x4d, 0x39, 0xca);                    // cmp r10,infinity << 1
+            int nan = ShortJump(0x77);
+            Bytes(0x49, 0xc1, 0xea, 53);                // shr r10,53
+            int ordinary = ShortJump(0x75);
+            PatchShort(nan, length);
+            Bytes(0x41, 0x81, 0xc8); Dword(0x10000);
+            PatchShort(ordinary, length);
+            PatchShort(positiveZero, length);
+            if (none >= 0) PatchShort(none, length);
             fprfPendingKnown = false;
         }
 
@@ -476,12 +484,12 @@ namespace PX86.GCEmulator.Gekko
             Patch(none, length);
         }
 
-        // Chain-link closing of a run left open by a mid-section exit. EAX is
-        // the successor PC and is preserved through [rbx+PC]. RCX is set to the
-        // register bank. Emitted once in the chain code.
+        // The dispatcher has published PC. Restore host MXCSR before
+        // ChainSelect, ChainRecompile or ChainFinish sees guest state.
         internal void EmitChainFpFlush()
         {
-            Bytes(0x89, 0x83); Dword(JITx86_Gekko.PCOffset);   // mov [rbx+PC],eax
+            Byte(0x80); RbxOperand(7, FpRunOffset); Byte(0);
+            int closed = Near(0x84);
             RestoreRegisterBank();
             StmxcsrRbx(MxcsrScratchOffset);
             LdmxcsrRbx(HostMxcsrOffset);
@@ -490,13 +498,8 @@ namespace PX86.GCEmulator.Gekko
             int noFlags = Near(0x84);
             EmitMergeScratchFlags();
             Patch(noFlags, length);
-            Byte(0x80); RbxOperand(7, FprfPendingOffset); Byte(0);
-            int noFprf = Near(0x84);
-            Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
-            Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);
-            EmitFpClassifyBitsFull();
-            Patch(noFprf, length);
-            Bytes(0x8b, 0x83); Dword(JITx86_Gekko.PCOffset);   // mov eax,[rbx+PC]
+            Patch(closed, length);
+            EmitChainFprfMaterialize();
         }
 
         // Chain entry: host MXCSR and the guest MXCSR for FPSCR.RN/NI, exactly

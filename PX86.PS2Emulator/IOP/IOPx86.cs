@@ -35,7 +35,7 @@ namespace PX86.PS2Emulator.IOP
         {
             if (runState->systemHault && runState->BreakOnException)
             {
-                ConsoleOutput.PrintLine(ConsoleColor.Red, $"IOP Critical Error: System Halted. pc={Position:X8} ram={execRAM[runState->GlobalIndex]:X8} cache={ICache[runState->GlobalIndex].u32:X8}");
+                ConsoleOutput.PrintLine(ConsoleColor.Red, $"IOP Critical Error: System Halted. pc={Position:X8} ram={execRAM[runState->GlobalIndex]:X8}");
                 return CriticalError;
             }
 
@@ -57,7 +57,7 @@ namespace PX86.PS2Emulator.IOP
 
             if (runState->PollingMode && !runState->isInterrupted)
             {
-                runState->PollingMode = ICache[runState->GlobalIndex].isPolling;
+                runState->PollingMode = JitICache[runState->GlobalIndex].isPolling;
                 cycles = 1;
             }
 
@@ -82,11 +82,11 @@ namespace PX86.PS2Emulator.IOP
                     }
                 }
 
-                ref var icache = ref ICache[runState->GlobalIndex];
+                ref JitICacheEntry icache = ref JitICache[runState->GlobalIndex];
 
                 if (doJump == 0 && (!icache.cacheValid || !icache.isBlockJit || !icache.isBlockHead || icache.x86DelegatePtr == IntPtr.Zero))
                 {
-                    if (JITx86_R3000A.Recompile(this, ICache, XCache, runState->GlobalIndex) != null)
+                    if (JITx86_R3000A.Recompile(this, runState->GlobalIndex) != null)
                         runState->recacheCounter++;
                 }
 
@@ -131,7 +131,7 @@ namespace PX86.PS2Emulator.IOP
                         JITx86_R3000A.TraceAppend($"JITx86 Returned At:{Position:X8}");
                 }
 
-                if (doJump != 0 && icache.Index == global::PX86.R3000A.OpIndexes.ASM_SYSCALL)
+                if (doJump != 0 && R3000A.Fetch(execRAM[runState->GlobalIndex]) == global::PX86.R3000A.OpIndexes.ASM_SYSCALL)
                     doJump = 0;
                 if ((doJump == 2 || runState->isBranching == 5) && runState->NewRam == 2)
                 {
@@ -188,9 +188,7 @@ namespace PX86.PS2Emulator.IOP
                             {
                                 if (runState->NewRam == 1) //RAM.IOP)
                                 {
-                                    ICache = IOP_RAM_Cache;
-                                    XCache = IOP_RAM_XCache;
-                                    ICachePtr = ICacheRAMPtr;
+                                    SelectCaches(RAM.IOP);
                                     if (counter > 0)
                                     {
                                         ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to IOP RAM, ICache swapped.");
@@ -204,9 +202,7 @@ namespace PX86.PS2Emulator.IOP
                                 }
                                 else if (runState->NewRam == 0) //RAM.ROM0)
                                 {
-                                    ICache = IOP_ROM0_Cache;
-                                    XCache = IOP_ROM0_XCache;
-                                    ICachePtr = ICacheROM0Ptr;
+                                    SelectCaches(RAM.ROM0);
                                     if (counter > 0)
                                     {
                                         ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to ROM0, ICache swapped.");
@@ -234,9 +230,6 @@ namespace PX86.PS2Emulator.IOP
                     case 1:
                         if (!runState->isInterrupted)
                         {
-                            if (!icache.isPolling)
-                                DetectPollingLoop();
-
                             runState->PollingMode = icache.isPolling;
                         }
 
@@ -251,9 +244,7 @@ namespace PX86.PS2Emulator.IOP
                         {
                             if (newRAM == RAM.IOP)
                             {
-                                ICache = IOP_RAM_Cache;
-                                XCache = IOP_RAM_XCache;
-                                ICachePtr = ICacheRAMPtr;
+                                SelectCaches(RAM.IOP);
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to IOP RAM, ICache swapped.");
                                 JITx86_R3000A.SetTracePath("dumps/IOP_JITx86_trace_RAM.txt");
                                 if (x86_ExecLogger)
@@ -261,9 +252,7 @@ namespace PX86.PS2Emulator.IOP
                             }
                             else if (newRAM == RAM.ROM0)
                             {
-                                ICache = IOP_ROM0_Cache;
-                                XCache = IOP_ROM0_XCache;
-                                ICachePtr = ICacheROM0Ptr;
+                                SelectCaches(RAM.ROM0);
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"IOP moved to ROM0, ICache swapped.");
                                 JITx86_R3000A.SetTracePath("dumps/IOP_JITx86_trace_ROM0.txt");
                                 if (x86_ExecLogger)

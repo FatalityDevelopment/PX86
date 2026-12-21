@@ -18,7 +18,7 @@ namespace PX86.PS1Emulator.CPU
                 if (runState->GlobalMaxIndex >= 0 && (uint)runState->GlobalIndex > (uint)runState->GlobalMaxIndex)
                 {
                     uint nextBase = 0, offset = 0;
-                    uint[] backing = execRAM;
+                    uint* backing = execRAM;
                     if (tlb.TranslateAddress(unchecked((uint)Position), ref nextBase, ref offset, ref backing) == 0)
                     {
                         execRAM = backing;
@@ -26,7 +26,7 @@ namespace PX86.PS1Emulator.CPU
                         XCache = backing == RAM.MainRAM ? CPU_RAM_XCache : CPU_ROM0_XCache;
                         runState->BaseAddress = nextBase;
                         runState->GlobalIndex = (int)(offset >> 2);
-                        runState->GlobalMaxIndex = backing.Length - 1;
+                        runState->GlobalMaxIndex = ExecWords(backing) - 1;
                         runState->OldRam = (byte)(backing == RAM.MainRAM ? 1 : 0);
                     }
                 }
@@ -58,15 +58,19 @@ namespace PX86.PS1Emulator.CPU
                 ref ICacheEntry icache = ref ICache[runState->GlobalIndex];
                 ref XCacheEntry xcache = ref XCache[runState->GlobalIndex];
 
-                if (EnableBreakpoints && icache.breakPointOpType == 1)
+                if (EnableBreakpoints)
                 {
-                    if (icache.breakPointResume == 0)
+                    ref BreakpointEntry breakpoint = ref (ICache == CPU_RAM_Cache ? CPU_RAM_Breakpoints : CPU_ROM0_Breakpoints)[runState->GlobalIndex];
+                    if (breakpoint.OpType == 1)
                     {
-                        icache.breakPointResume = 1;
-                        runState->isParked = true;
-                        break;
+                        if (breakpoint.Resume == 0)
+                        {
+                            breakpoint.Resume = 1;
+                            runState->isParked = true;
+                            break;
+                        }
+                        breakpoint.Resume = 0;
                     }
-                    icache.breakPointResume = 0;
                 }
 
                 int rt = 0;
@@ -159,7 +163,7 @@ namespace PX86.PS1Emulator.CPU
                             PollingCounter++;
                         }
                     }
-                    if ((uint)target >= (uint)execRAM.Length)
+                    if ((uint)target >= (uint)ExecWords(execRAM))
                     {
                         uint address = unchecked(runState->BaseAddress + (uint)(target * 4));
                         Position = unchecked((int)address);
@@ -193,7 +197,7 @@ namespace PX86.PS1Emulator.CPU
                     execRAM = newRAM;
                     runState->BaseAddress = runState->NewBaseAddress;
                     runState->GlobalIndex = runState->GlobalNewIndex;
-                    runState->GlobalMaxIndex = execRAM.Length - 1;
+                    runState->GlobalMaxIndex = ExecWords(execRAM) - 1;
                     runState->OldRam = runState->NewRam;
                     runState->PollingMode = false;
                 }

@@ -22,5 +22,23 @@ namespace PX86.N64Emulator.HWController
             State = buttons | ((byte)analogX << 16) | ((byte)analogY << 24);
         }
         public void Reset() => State = 0;
+
+        // Host pads in the four controller ports (Controllers input mode); the keyboard drives port 1 otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.Nintendo64.Console, PX86.Menus.ConsoleSettings.Nintendo64.Pad);
+        // Button bits for each layout control, in Nintendo64.Pad order (the stick directions have none).
+        private static readonly uint[] PadBits = [A, B, Z, Start, L, R, CUp, CDown, CLeft, CRight, Up, Down, Left, Right];
+        private const int StickUp = 14, StickDown = 15, StickLeft = 16, StickRight = 17;
+
+        public bool PortConnected(int port) => Pads.Active ? Pads.Connected(port) : port == 0;
+
+        // A port's state in the State layout. The stick reaches 80 units, as the keyboard's does.
+        public int PortState(int port)
+        {
+            if (!Pads.Active) return port == 0 ? State : 0;
+            Pads.Poll();
+            int x = (int)MathF.Round(Pads.Axis(port, StickLeft, StickRight) * 80f);
+            int y = (int)MathF.Round(Pads.Axis(port, StickDown, StickUp) * 80f);
+            return (int)Pads.Buttons(port, PadBits) | ((byte)(sbyte)x << 16) | ((byte)(sbyte)y << 24);
+        }
     }
 }

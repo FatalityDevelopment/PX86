@@ -29,8 +29,8 @@ namespace PX86.PS1Emulator.CPU
 
         //=============================================================== CPU Positioning
 
-        public uint[] newRAM;
-        public uint[] execRAM;
+        public uint* newRAM;
+        public uint* execRAM;
 
         public int irqAcc = 0;
         public const int irqCycles = 32;
@@ -97,7 +97,7 @@ namespace PX86.PS1Emulator.CPU
                 XCache = execRAM == RAM.MainRAM ? CPU_RAM_XCache : CPU_ROM0_XCache;
                 runState->GlobalAddress = value;
                 runState->GlobalIndex = (int)(gi >> 2);
-                runState->GlobalMaxIndex = execRAM.Length - 1;
+                runState->GlobalMaxIndex = ExecWords(execRAM) - 1;
                 newRAM = execRAM;
                 runState->OldRam = runState->NewRam = (byte)(execRAM == RAM.MainRAM ? 1 : 0);
                 runState->GlobalNewIndex = runState->GlobalIndex;

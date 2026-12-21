@@ -1,3 +1,4 @@
+using System.Numerics;
 using Assembly = PX86.Gekko;
 
 namespace PX86.GCEmulator.Gekko
@@ -124,31 +125,22 @@ namespace PX86.GCEmulator.Gekko
         // The block's cached GPR: the most read guest register, counting
         // instructions inside a local loop four times, less its writes (each
         // write also stores the bank). None below a minimum benefit.
-        internal static int ChooseCachedGpr(X86BlockScanner.Block scan, int span)
+        internal static int ChooseCachedGpr(X86BlockScanner.Block scan, ReadOnlySpan<byte> weights)
         {
             int* score = stackalloc int[32];
             for (int r = 0; r < 32; r++) score[r] = 0;
-            int* weight = stackalloc int[span];
-            for (int i = 0; i < span; i++) weight[i] = 1;
-            for (int i = 0; i < span; i++)
-            {
-                ref readonly Assembly.ICacheEntry op = ref scan.Instructions[i];
-                if (op.Index is not (Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC)) continue;
-                int target = scan.IndexOf(X86ControlFlowRules.DirectTarget(scan.Addresses[i], in op));
-                if (target < 0 || target > i) continue;
-                for (int j = target; j <= i; j++) weight[j] = 4;
-            }
-            for (int i = 0; i < span; i++)
+            for (int i = 0; i < weights.Length; i++)
             {
                 if (!scan.Retained[i]) continue;
                 ref readonly Assembly.ICacheEntry op = ref scan.Instructions[i];
                 uint reads = GprReads(in op), writes = GprWrites(in op);
                 if (writes == uint.MaxValue) writes = 0;   // unclassified: no ranking signal
-                for (int r = 0; r < 32; r++)
-                {
-                    if ((reads & (1u << r)) != 0) score[r] += 2 * weight[i];
-                    if ((writes & (1u << r)) != 0) score[r] -= weight[i];
-                }
+                // Only score registers present in the decoded operand masks.
+                int weight = weights[i];
+                for (; reads != 0; reads &= reads - 1)
+                    score[BitOperations.TrailingZeroCount(reads)] += 2 * weight;
+                for (; writes != 0; writes &= writes - 1)
+                    score[BitOperations.TrailingZeroCount(writes)] -= weight;
             }
             int best = -1, bestScore = 5;
             for (int r = 0; r < 32; r++)

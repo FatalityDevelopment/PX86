@@ -28,13 +28,6 @@ namespace PX86.PS2Emulator.Memory
             // store's own backing choice defaulted). Lives in the entry's padding.
             [FieldOffset(20)] public byte* icache;
         }
-        [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        public unsafe struct MapEntry2
-        {
-            // Backing array
-            public uint[] backing32;
-            public GCHandle handle;   // keeps the array pinned
-        }
 
         // Single source of truth for R3000A cache-isolation state (SR bit 16).
         // The backing int is pinned so the IOP x86 JIT reads and writes it
@@ -59,8 +52,6 @@ namespace PX86.PS2Emulator.Memory
         }
 
         public MapEntry[] table;
-        public MapEntry2[] tableHandles;
         public MapEntry IsolatedCacheEntry;
-        public MapEntry2 IsolatedCacheHandle;
     }
 }

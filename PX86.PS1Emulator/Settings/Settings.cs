@@ -1,3 +1,5 @@
+using PX86.Input;
+
 namespace PX86.Menus.ConsoleSettings
 {
     public sealed class Playstation1 : ConsoleSettingsPage
@@ -111,6 +113,34 @@ namespace PX86.Menus.ConsoleSettings
 
         private bool customizeKeys, customizeKeys2;
 
+        // Two controller ports, each with an analog controller.
+        public static readonly ControllerLayout Pad = new("DualShock", 2,
+            new PadControl("Cross", "cross", "Buttons", "A", true),
+            new PadControl("Circle", "circle", "Buttons", "B", true),
+            new PadControl("Square", "square", "Buttons", "X", true),
+            new PadControl("Triangle", "triangle", "Buttons", "Y", true),
+            new PadControl("L1", "l1", "Buttons", "LB", true),
+            new PadControl("R1", "r1", "Buttons", "RB", true),
+            new PadControl("L2", "l2", "Buttons", "LT", true),
+            new PadControl("R2", "r2", "Buttons", "RT", true),
+            new PadControl("Select", "select", "Buttons", "Back"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("L3", "l3", "Buttons", "LS Click"),
+            new PadControl("R3", "r3", "Buttons", "RS Click"),
+            new PadControl("Analog", "analog", "Buttons", ""),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up", true),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down", true),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left", true),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right", true),
+            new PadControl("Up", "left_stick_up", "Left Stick", "LS Up", true),
+            new PadControl("Down", "left_stick_down", "Left Stick", "LS Down", true),
+            new PadControl("Left", "left_stick_left", "Left Stick", "LS Left", true),
+            new PadControl("Right", "left_stick_right", "Left Stick", "LS Right", true),
+            new PadControl("Up", "right_stick_up", "Right Stick", "RS Up", true),
+            new PadControl("Down", "right_stick_down", "Right Stick", "RS Down", true),
+            new PadControl("Left", "right_stick_left", "Right Stick", "RS Left", true),
+            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true));
+
         public Playstation1() : base(Console, "Playstation 1 Settings")
         {
             const int paneWidth = 456;
@@ -131,8 +161,9 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
 
             Section("Controller");
+            InputMode(Pad);
             Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
-                captionWhen: () => customizeKeys ? "Close" : "Customize");
+                captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
             Choice("controller_layout", "Controller Layout", "Analog ON", ["Analog ON", "Analog OFF"], visible: ShowKeys);
             PositionedBindings(ShowAnalogKeys, 240,
                 ("L2", "key_l2", shoulderLeft, 5), ("R2", "key_r2", shoulderRight, 5),
@@ -170,11 +201,14 @@ namespace PX86.Menus.ConsoleSettings
                 ("Down", "key_left_stick_down", leftStickCenter, 80), ("Down", "key_right_stick_down", rightStickCenter, 80));
             DualStickPartials("key_left_stick_partial", "left_stick_partial_level",
                 "key_right_stick_partial", "right_stick_partial_level", ShowAnalogKeys);
+            ControllerPortRows();
 
+            // Keyboard player 2. In Controllers mode both ports are set under Controller.
             Section("Controller 2");
-            Toggle("controller2_enabled", "Connected", false);
+            Note("Controller ports are set in the Controller section.", () => ControllersMode);
+            Toggle("controller2_enabled", "Connected", false, visible: () => KeyboardMode);
             Button("Keybindings", "Customize", () => customizeKeys2 = !customizeKeys2,
-                captionWhen: () => customizeKeys2 ? "Close" : "Customize");
+                captionWhen: () => customizeKeys2 ? "Close" : "Customize", visible: () => KeyboardMode);
             Choice("p2_controller_layout", "Controller Layout", "Analog ON", ["Analog ON", "Analog OFF"], visible: ShowKeys2);
             PositionedBindings(ShowAnalogKeys2, 240,
                 ("L2", "p2_key_l2", shoulderLeft, 5), ("R2", "p2_key_r2", shoulderRight, 5),
@@ -272,11 +306,11 @@ namespace PX86.Menus.ConsoleSettings
             return 0;
         }
 
-        private bool ShowKeys() => customizeKeys;
+        private bool ShowKeys() => customizeKeys && KeyboardMode;
         private bool ShowAnalogKeys() => ShowKeys() && Is("controller_layout", "Analog ON");
         private bool ShowDigitalKeys() => ShowKeys() && !Is("controller_layout", "Analog ON");
 
-        private bool ShowKeys2() => customizeKeys2;
+        private bool ShowKeys2() => customizeKeys2 && KeyboardMode;
         private bool ShowAnalogKeys2() => ShowKeys2() && Is("p2_controller_layout", "Analog ON");
         private bool ShowDigitalKeys2() => ShowKeys2() && !Is("p2_controller_layout", "Analog ON");
 

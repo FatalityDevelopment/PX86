@@ -17,7 +17,7 @@ namespace PX86.PS1Emulator.CPU
             int targetIndex = runState->GlobalNewIndex;
             if (targetIndex < 0 || branchIndex <= targetIndex ||
                 branchIndex - targetIndex > WAIT_MAX_LOOP_DISTANCE ||
-                (uint)delayIndex >= (uint)ICache.Length)
+                (uint)delayIndex >= (uint)ExecWords(execRAM))
                 return;
 
             // As on EE, reject any register dependency carried from one

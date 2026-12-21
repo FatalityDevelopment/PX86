@@ -19,7 +19,7 @@ public sealed unsafe partial class AC97
     internal void LoadState(BinaryReader r)
     {
         // Host output only: the monitor refills from the APU's next writes.
-        ResetMonitor(); ringStart = ringEnd = 0;
+        ResetMonitor(); ResetLevel(); ringStart = ringEnd = 0;
         StateData.Read(r, codec);
         control = StateData.ReadValue<uint>(r);
         sticky = StateData.ReadValue<uint>(r);

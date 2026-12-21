@@ -9,7 +9,43 @@ public sealed unsafe partial class DSP
 {
     private static partial class JITx86_DSP56300
     {
-        private readonly record struct DecodedOp(ICacheEntry Op, uint PC, uint End, bool ControlsPC, bool Hardware);
+        private enum InlineKind : byte { None, Jump, Call, Return, Branch }
+        private readonly record struct InlinePlan(InlineKind Kind, uint Target);
+        // Next: the P address execution continues at after this instruction
+        // in its trace (a branch's fallthrough, a jump or call target, the
+        // predicted return address).
+        private readonly record struct DecodedOp(ICacheEntry Op, uint PC, uint End, bool ControlsPC, bool Hardware, InlinePlan Inline, uint Next);
+        private readonly record struct Exit(int Count, uint PC, uint End, int Jump, uint Next);
+        private const int TraceLimit = 48, InlineDepth = 4;
+
+        // A trace follows static control flow: an unconditional direct jump
+        // or call continues at its target (not one already in the trace, so
+        // loops are never unrolled), a return whose caller is in the trace
+        // continues at the predicted address after checking the popped PC,
+        // and a direct conditional branch leaves through a side exit when
+        // taken. Every instruction still retires exactly as it would alone.
+        private static InlinePlan PlanInline(in ICacheEntry o, uint pc, Stack<uint> returns, HashSet<uint> seen)
+        {
+            uint target;
+            switch (o.Index)
+            {
+                case O.ASM_BRA: case O.ASM_BSR: case O.ASM_BCC:
+                    if (o.Form % 3 == 2) return default;
+                    target = (pc + o.Reg0) & 0xffffff; break;
+                case O.ASM_JMP: case O.ASM_JSR: case O.ASM_JCC:
+                    if (o.Form == 1) return default;
+                    target = o.Reg0; break;
+                case O.ASM_RTS:
+                    return returns.Count != 0 ? new(InlineKind.Return, returns.Peek()) : default;
+                default:
+                    return default;
+            }
+            if (target >= 4096) return default;
+            if (o.Index is O.ASM_BCC or O.ASM_JCC) return new(InlineKind.Branch, target);
+            if (seen.Contains(target)) return default;
+            if (o.Index is O.ASM_BSR or O.ASM_JSR) return returns.Count < InlineDepth ? new(InlineKind.Call, target) : default;
+            return new(InlineKind.Jump, target);
+        }
 
         // One persistent CFG entry per P-memory address. Active REP/DO
         // endpoints are handled by native retirement, never by recompilation.
@@ -21,46 +57,70 @@ public sealed unsafe partial class DSP
             if (head >= 4096) return ErrorAtPC(dsp, "P-memory address unavailable");
             X64DSPEmitter e = new(dsp.used);
             List<DecodedOp> decoded = new();
-            List<(int Count,uint PC,uint End,int Jump)> edges = new();
+            List<Exit> edges = new(), sideExits = new();
             uint pc=head;
+            byte[] liveOut=CCRLiveOut(dsp);
+            bool[] loopEnds=PossibleLoopEnds(dsp);
+            bool programFacts=false;
+            var returns = new Stack<uint>();
+            var seen = new HashSet<uint>();
             // Prefer the live hardware loop endpoint when building its body.
             // This is a compile-time boundary only: the normal entry guard
             // remains authoritative when LA/REP changes on a later execution.
             uint repeat = dsp.runState.RepeatRemaining != 0 ? dsp.runState.RepeatAddress : uint.MaxValue;
             uint loopEnd = (dsp.Reg[SR] & 0x8000) != 0 ? dsp.Reg[LA] : uint.MaxValue;
             bool inlineRepeat = false;
-            while(pc<4096)
+            while(pc<4096 && decoded.Count<TraceLimit)
             {
+                // Each P address appears once in a trace (the entry guard
+                // checks REP and DO endpoints against its address range).
+                if(seen.Contains(pc))break;
                 ICacheEntry op=default;
                 int decode=PX86.DSP56300.Decode(dsp.pp[pc],pc+1<4096?dsp.pp[pc+1]:0,ref op);
                 if(decode<0 || op.Width<1 || pc+(uint)op.Width>4096)
                 { if(decoded.Count==0)return ErrorAtPC(dsp, "decode unavailable"); break; }
                 uint end=pc+(uint)op.Width-1;
+                seen.Add(pc);
+                InlinePlan plan=PlanInline(op,pc,returns,seen);
                 var mark=e.Mark();
-                OpEmitter emit=new(dsp,e,op,pc,-10000-decoded.Count,decoded.Count==0);
+                e.DeadCCR=~liveOut[pc]&AllCCR;
+                OpEmitter emit=new(dsp,e,op,pc,-10000-decoded.Count,decoded.Count==0){Inline=plan};
                 if(!emit.Emit())
                 {
                     e.Rollback(mark);
                     if(decoded.Count==0)return ErrorAtPC(dsp, $"unimplemented emitter index={op.Index} form={op.Form} extension={(op.Width==2?dsp.pp[pc+1]:0):X6}");
                     break;
                 }
-                decoded.Add(new(op,pc,end,emit.ControlsPC,emit.MayTouchHardware));
+                uint next=end+1;
+                if(plan.Kind is InlineKind.Jump or InlineKind.Call) next=plan.Target;
+                if(plan.Kind==InlineKind.Call) returns.Push(end+1);
+                if(plan.Kind==InlineKind.Return) next=returns.Pop();
+                if(emit.SideExit>=0) sideExits.Add(new(decoded.Count+1,pc,end,emit.SideExit,plan.Kind==InlineKind.Branch?plan.Target:uint.MaxValue));
+                decoded.Add(new(op,pc,end,emit.ControlsPC,emit.MayTouchHardware,plan,next));
                 inlineRepeat = decoded.Count == 1 && pc == repeat && !emit.Terminal &&
                     !emit.ControlsPC && !emit.MayTouchHardware;
                 bool loopBoundary = pc == repeat || end == loopEnd;
-                pc=end+1;
+                pc=next;
                 if(emit.Terminal || loopBoundary || end==4095) break;
-                if(emit.MayTouchHardware){e.CheckEvent();edges.Add((decoded.Count,end-(uint)op.Width+1,end,e.Jcc(5)));}
+                if(emit.MayTouchHardware){e.CheckEvent();edges.Add(new(decoded.Count,decoded[^1].PC,end,e.Jcc(5),next));}
             }
             if(decoded.Count==0)return ErrorAtPC(dsp, "empty native block");
             DecodedOp last=decoded[^1]; int count=decoded.Count;
             bool hardware=false;
             foreach(DecodedOp d in decoded) hardware|=d.Hardware||d.Op.Index is O.ASM_STOP or O.ASM_WAIT;
+            long entries=(long)(nint)dsp.entries;
             if(!last.ControlsPC)e.SetPC((int)pc);
+            var selfSites=new List<int>();
             if (inlineRepeat)
                 e.RetireRepeat((int)last.PC, (int)last.End, dsp.used, dsp.tail, dsp.dispatch);
-            else e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware);
-            EmitEdges(dsp, e,decoded,edges,-10000);
+            else
+            {
+                // A guarded trace (count > 1) is never entered with an active REP.
+                programFacts|=!loopEnds[last.End];
+                selfSites.Add(e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware,last.ControlsPC?-1:(int)pc,entries,(int)head,
+                    repeatPossible:count==1,loopPossible:loopEnds[last.End]));
+            }
+            programFacts|=EmitEdges(dsp,e,decoded,edges,sideExits,hardware,-10000,loopEnds,repeatPossible:count==1);
 
             // Native precise path handles an early loop endpoint or short budget.
             // Constant prefix counts are
@@ -68,53 +128,86 @@ public sealed unsafe partial class DSP
             int precise=e.Here;
             if(count>1)
             {
-                edges.Clear();
+                e.InvalidateAccumulators();
+                edges.Clear(); sideExits.Clear();
                 for(int i=0;i<count;i++)
                 {
                     if(i!=0)
                     {
                         e.Budget(i); DecodedOp previous=decoded[i-1];
-                        edges.Add((i,previous.PC,previous.End,e.Jcc(14))); // JLE
+                        edges.Add(new(i,previous.PC,previous.End,e.Jcc(14),decoded[i].PC)); // JLE
                     }
                     DecodedOp current=decoded[i];
-                    OpEmitter emit=new(dsp,e,current.Op,current.PC,-20000-i,i==0);
+                    e.DeadCCR=~liveOut[current.PC]&AllCCR;
+                    OpEmitter emit=new(dsp,e,current.Op,current.PC,-20000-i,i==0){Inline=current.Inline};
                     if(!emit.Emit())return Error(dsp, "inconsistent precise emitter");
+                    if(emit.SideExit>=0) sideExits.Add(new(i+1,current.PC,current.End,emit.SideExit,current.Inline.Kind==InlineKind.Branch?current.Inline.Target:uint.MaxValue));
                     if(i!=count-1)
                     {
-                        if(current.Hardware) {e.CheckEvent();edges.Add((i+1,current.PC,current.End,e.Jcc(5)));}
+                        if(current.Hardware) {e.CheckEvent();edges.Add(new(i+1,current.PC,current.End,e.Jcc(5),current.Next));}
                         e.LoopBoundary((int)current.PC,(int)current.End);
-                        edges.Add((i+1,current.PC,current.End,e.Jcc(5)));
+                        edges.Add(new(i+1,current.PC,current.End,e.Jcc(5),current.Next));
                     }
                 }
                 if(!last.ControlsPC)e.SetPC((int)pc);
-                e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware);
-                EmitEdges(dsp, e,decoded,edges,-20000);
+                programFacts|=!loopEnds[last.End];
+                selfSites.Add(e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware,last.ControlsPC?-1:(int)pc,entries,(int)head,
+                    loopPossible:loopEnds[last.End]));
+                programFacts|=EmitEdges(dsp,e,decoded,edges,sideExits,hardware,-20000,loopEnds,repeatPossible:true);
             }
             int entry=e.Here;
+            foreach(int site in selfSites) if(site>=0) e.Patch(site,entry);
+            // Dead condition codes were taken from this program version.
+            // Dead condition codes and possible loop ends: this program version.
+            if(e.DeadFlagsUsed||programFacts)e.ProgramVersion(dsp.nativeContext->ProgramVersion,dsp.miss);
             if(count>1)
             {
-                e.Guard((int)head,(int)last.PC,precise);
+                // An active REP target or DO endpoint inside the trace's address
+                // range takes the precise path; one at the last instruction's
+                // end is retired by its exit, as for a straight block.
+                uint low=uint.MaxValue, high=0;
+                foreach(DecodedOp d in decoded){low=Math.Min(low,d.PC);high=Math.Max(high,d.End);}
+                uint earlyEnd=last.End==high?last.PC:high+1;
+                e.Guard((int)low,(int)earlyEnd,precise);
                 e.Budget(count); e.Patch(e.Jcc(12),precise); // JL
             }
             e.Jump(dsp.used);
             if(!Publish(dsp, e)) return Error(dsp, "block publication or arena exhaustion");
             // Every decoded word owns the actual native entry. Writes unpublish
             // the entry itself; normal dispatch has no extra validity guard.
-            for(uint word=head;word<=last.End;word++)
-            {
-                Owner* node=(Owner*)NativeMemory.Alloc((nuint)sizeof(Owner));
-                node->Next=dsp.owners[word]; node->Entry=dsp.entries+head; node->Code=dsp.arena+entry;
-                dsp.owners[word]=node; dsp.allocations.Add((nint)node);
-            }
+            var owned=new HashSet<uint>();
+            foreach(DecodedOp d in decoded)
+                for(uint word=d.PC;word<=d.End;word++)
+                {
+                    if(!owned.Add(word))continue;
+                    Owner* node=(Owner*)NativeMemory.Alloc((nuint)sizeof(Owner));
+                    node->Next=dsp.owners[word]; node->Entry=dsp.entries+head; node->Code=dsp.arena+entry;
+                    dsp.owners[word]=node; dsp.allocations.Add((nint)node);
+                }
             dsp.entries[head]=dsp.arena+entry;
             return 0;
         }
-        private static void EmitEdges(DSP dsp, X64DSPEmitter e,List<DecodedOp> decoded,List<(int Count,uint PC,uint End,int Jump)> edges,int faultBase)
+        // Edges leave after Count instructions at the trace's next PC; side
+        // exits leave a taken branch (at its static target, linked) or a
+        // mispredicted return (PC already popped).
+        // Returns whether a side exit relied on the possible loop ends.
+        private static bool EmitEdges(DSP dsp, X64DSPEmitter e,List<DecodedOp> decoded,List<Exit> edges,List<Exit> sideExits,bool hardware,int faultBase,bool[] loopEnds,bool repeatPossible)
         {
+            bool facts=false;
             foreach(var edge in edges)
-            {e.Patch(edge.Jump);e.SetPC((int)edge.End+1);e.Retire(edge.Count,(int)edge.PC,(int)edge.End,dsp.tail);}
+            {e.Patch(edge.Jump);e.SetPC((int)edge.Next);e.Retire(edge.Count,(int)edge.PC,(int)edge.End,dsp.tail);}
+            foreach(var exit in sideExits)
+            {
+                e.Patch(exit.Jump);
+                int target=exit.Next==uint.MaxValue?-1:(int)exit.Next;
+                if(target>=0)e.SetPC(target);
+                facts|=!loopEnds[exit.End];
+                e.RetireLinked(exit.Count,(int)exit.PC,(int)exit.End,dsp.tail,dsp.dispatch,hardware,target,(long)(nint)dsp.entries,
+                    repeatPossible:repeatPossible,loopPossible:loopEnds[exit.End]);
+            }
             for(int i=0;i<decoded.Count;i++)
                 if(e.Resolve(faultBase-i,e.Here))e.Fault(i,(int)decoded[i].PC,dsp.exit);
+            return facts;
         }
 
         private sealed class OpEmitter
@@ -127,6 +220,10 @@ public sealed unsafe partial class DSP
             private readonly bool first;
             private int Next => (int)(pc+(uint)o.Width);
             public bool Terminal, ControlsPC, MayTouchHardware;
+            public InlinePlan Inline;
+            public int SideExit=-1;
+            // Writes LA, SP or the stack directly: loops the static flow does not show.
+            public bool Hazard;
             private int Dest => (int)(o.Reg0&1);
             private bool Parallel => (o.Form&128)!=0;
             private static readonly uint[] XRegs=[X0,X1,A,B],YRegs=[Y0,Y1,A,B];
@@ -147,6 +244,7 @@ public sealed unsafe partial class DSP
             private bool WriteReg(uint r)
             {
                 if(!IsRegister(r))return false;
+                if(r is LA or SP or SSH or SSL)Hazard=true;
                 if(r is A or B){e.WordToAcc();SetAcc((int)r-A);}
                 else if(r is SSH or SSL){e.WriteStack(r==SSH?1:0,fault);Terminal=true;}
                 else if(r==SP){e.WriteSP();Terminal=true;}
@@ -335,6 +433,9 @@ public sealed unsafe partial class DSP
                 }
                 else if(o.Form==1){if(Address(o.Reg0)!=0)return false;}
                 else e.Imm((int)o.Reg0);
+                if(Inline.Kind==InlineKind.Jump)return true;
+                if(Inline.Kind==InlineKind.Call){e.Push(Next,fault);return true;}
+                if(Inline.Kind==InlineKind.Branch){Condition(o.Reg1);SideExit=e.Jcc(5);return true;}
                 e.Save(32);e.SetPC(Next);
                 int skip=-1;if(conditional){Condition(o.Reg1);skip=e.Jcc(4);}
                 if(call)e.Push(Next,fault);e.Load(32);e.PCFromA();if(skip>=0)e.Patch(skip);
@@ -451,7 +552,10 @@ public sealed unsafe partial class DSP
                     case O.ASM_BCHG:case O.ASM_BCLR:case O.ASM_BSET:case O.ASM_BTST:
                     case O.ASM_BRCLR:case O.ASM_BRSET:case O.ASM_BSCLR:case O.ASM_BSSET:
                     case O.ASM_JCLR:case O.ASM_JSET:case O.ASM_JSCLR:case O.ASM_JSSET:return Bits();
-                    case O.ASM_RTS:case O.ASM_RTI:e.Pop(o.Index==O.ASM_RTI?1:0,fault);Terminal=ControlsPC=true;return true;
+                    case O.ASM_RTS:case O.ASM_RTI:
+                        e.Pop(o.Index==O.ASM_RTI?1:0,fault);
+                        if(Inline.Kind==InlineKind.Return){e.ComparePC((int)Inline.Target);SideExit=e.Jcc(5);return true;}
+                        Terminal=ControlsPC=true;return true;
                     case O.ASM_DO:case O.ASM_DOR:
                         if(o.Form==4)e.ReadReg(LC*4);else if(!LoopCount())return false;
                         e.SetPC(Next);e.LoopCount(o.Form==4?0x10000:0,(int)(o.Index==O.ASM_DOR?(pc+o.Reg1)&0xffffff:o.Reg1),Next,fault);Terminal=ControlsPC=true;return true;
@@ -519,7 +623,15 @@ public sealed unsafe partial class DSP
                 if(read){e.Load(valueSlot);return WriteReg(reg);}
                 e.Load(addressSlot);return MemoryWrite(space,valueSlot);
             }
+            // An instruction that executes part of itself conditionally (Tcc,
+            // MAX, IFcc) leaves the accumulator copies unknown at its end.
             public bool Emit()
+            {
+                bool ok=EmitBody();
+                if(o.Index is O.ASM_TCC or O.ASM_MAX or O.ASM_MAXM||Parallel&&(o.Form&127) is 11 or 12)e.InvalidateAccumulators();
+                return ok;
+            }
+            private bool EmitBody()
             {
                 if(!Parallel||o.Form==128)return Primary();
                 uint move=o.Reg1;

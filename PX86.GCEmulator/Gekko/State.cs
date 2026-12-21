@@ -13,7 +13,7 @@ namespace PX86.GCEmulator.Gekko
         }
         private static readonly int ArchitecturalStateSize = GetArchitecturalStateSize();
         public static readonly int SavedStateSize = RAM.CPU_REGISTERS_GEKKO.Length * 4 +
-            RAM.MAIN_RAM.Length * 4 + RAM.LOCKED_CACHE.Length * 4 + ArchitecturalStateSize + 1;
+            (int)RAM.SIZE_MAIN_RAM + (int)RAM.SIZE_LOCKED_CACHE + ArchitecturalStateSize + 1;
 
         // Gekko owns its register backing, execution state, and main RAM, as EE
         // does in PS2. ROM is immutable media; decoded instructions and translated
@@ -28,10 +28,10 @@ namespace PX86.GCEmulator.Gekko
             int offset = 0;
             MemoryMarshal.AsBytes(RAM.CPU_REGISTERS_GEKKO.AsSpan()).CopyTo(data.AsSpan(offset));
             offset += RAM.CPU_REGISTERS_GEKKO.Length * 4;
-            MemoryMarshal.AsBytes(RAM.MAIN_RAM.AsSpan()).CopyTo(data.AsSpan(offset));
-            offset += RAM.MAIN_RAM.Length * 4;
-            MemoryMarshal.AsBytes(RAM.LOCKED_CACHE.AsSpan()).CopyTo(data.AsSpan(offset));
-            offset += RAM.LOCKED_CACHE.Length * 4;
+            new Span<byte>(RAM.MAIN_RAM, (int)RAM.SIZE_MAIN_RAM).CopyTo(data.AsSpan(offset));
+            offset += (int)RAM.SIZE_MAIN_RAM;
+            new Span<byte>(RAM.LOCKED_CACHE, (int)RAM.SIZE_LOCKED_CACHE).CopyTo(data.AsSpan(offset));
+            offset += (int)RAM.SIZE_LOCKED_CACHE;
             MemoryMarshal.AsBytes(state.AsSpan()).Slice(0, ArchitecturalStateSize).CopyTo(data.AsSpan(offset));
             offset += ArchitecturalStateSize;
             data[offset] = InterruptPending ? (byte)1 : (byte)0;
@@ -58,12 +58,12 @@ namespace PX86.GCEmulator.Gekko
             data.AsSpan(offset, RAM.CPU_REGISTERS_GEKKO.Length * 4).CopyTo(
                 MemoryMarshal.AsBytes(RAM.CPU_REGISTERS_GEKKO.AsSpan()));
             offset += RAM.CPU_REGISTERS_GEKKO.Length * 4;
-            data.AsSpan(offset, RAM.MAIN_RAM.Length * 4).CopyTo(
-                MemoryMarshal.AsBytes(RAM.MAIN_RAM.AsSpan()));
+            data.AsSpan(offset, (int)RAM.SIZE_MAIN_RAM).CopyTo(
+                new Span<byte>(RAM.MAIN_RAM, (int)RAM.SIZE_MAIN_RAM));
             RAM.MarkGXMainRamWrite(0, RAM.SIZE_MAIN_RAM);
-            offset += RAM.MAIN_RAM.Length * 4;
-            data.AsSpan(offset, RAM.LOCKED_CACHE.Length * 4).CopyTo(
-                MemoryMarshal.AsBytes(RAM.LOCKED_CACHE.AsSpan()));
+            offset += (int)RAM.SIZE_MAIN_RAM;
+            data.AsSpan(offset, (int)RAM.SIZE_LOCKED_CACHE).CopyTo(
+                new Span<byte>(RAM.LOCKED_CACHE, (int)RAM.SIZE_LOCKED_CACHE));
             *runState = restored;
             InterruptPending = data[^1] != 0;
 

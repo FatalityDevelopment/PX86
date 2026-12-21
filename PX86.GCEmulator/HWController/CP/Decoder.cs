@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.Intrinsics;
 using PX86.GCEmulator.Memory;
 
 namespace PX86.GCEmulator.HWController
@@ -74,7 +76,14 @@ namespace PX86.GCEmulator.HWController
                     packet.Bytes = 4;
                     switch (value)
                     {
-                        case 0x00: case 0x44: case 0x48:
+                        case 0x00:
+                            // Padding ends at the next nonzero opcode or the
+                            // current bus span. A partial payload never enters here.
+                            int next = new ReadOnlySpan<byte>(data + position, length - position).IndexOfAnyExcept((byte)0);
+                            position = next < 0 ? length : position + next;
+                            packet.Bytes = 0;
+                            continue;
+                        case 0x44: case 0x48:
                             packet.Bytes = 0;
                             continue;
                         case 0x08:
@@ -212,32 +221,30 @@ namespace PX86.GCEmulator.HWController
                         consumed = position;
                         return Gekko.Gekko.HardwareUnavailable;
                     }
-                    // A run of complete list primitives has one unchanged CP/XF/BP
-                    // state and one RAM view. Append adjacent records before draw
-                    // preparation; never cross a command, partial packet or burst.
+                    // Adjacent complete packets share GX state and the same
+                    // RAM view. Stop at a different command or a split packet.
                     int drawEnd = position;
                     uint firstDrawVertices = VertexCount;
-                    uint drawPrimitive = packet.Address;
-                    uint primitiveSize = (packet.Address & 0xF8) switch
+                    uint primitive = packet.Address & 0xF8;
+                    uint primitiveSize = primitive switch
                     {
                         0x80 or 0x88 => 4,
-                        0x90 => 3,
+                        0x90 or 0x98 or 0xA0 => 3,
                         0xA8 => 2,
                         0xB8 => 1,
-                        0x98 or 0xA0 when VertexCount == 3 => 3,
                         _ => 0
                     };
-                    bool singleTriangle = (packet.Address & 0xF8) is 0x98 or 0xA0;
-                    int mergedDraws = 0, mergedCalls = 0;
-                    if (primitiveSize != 0 && VertexCount != 0)
+                    bool stripOrFan = primitive is 0x98 or 0xA0;
+                    int mergedDraws = 0, strips = 0;
+                    if (primitiveSize != 0 && VertexCount >= primitiveSize)
                     {
-                        while (VertexCount % primitiveSize == 0 && length - position >= 3 &&
-                            data[position] == packet.Address)
+                        while (length - position >= 3 && data[position] == packet.Address &&
+                            (stripOrFan || VertexCount % primitiveSize == 0))
                         {
                             int records = (data[position + 1] << 8) | data[position + 2];
-                            if (records == 0 || (singleTriangle && records != 3) ||
+                            if (records == 0 || (stripOrFan && records < 3) ||
                                 records > RAM.GX_MAX_VERTICES - VertexCount ||
-                                records > (length - position - 3) / stride) break;
+                                records * stride > length - position - 3) break;
                             uint firstVertex = VertexCount;
                             result = LoadVertices(slot, data + position + 3, records);
                             if (result < 0)
@@ -247,14 +254,26 @@ namespace PX86.GCEmulator.HWController
                                 return result;
                             }
                             position += 3 + records * stride;
-                            mergedCalls++;
-                            if (VertexCount - firstVertex >= primitiveSize) mergedDraws++;
+                            uint captured = VertexCount - firstVertex;
+                            if (stripOrFan)
+                            {
+                                // Restart at each original boundary after removing
+                                // position sentinels. Short strips have no triangle.
+                                if (captured < 3)
+                                {
+                                    VertexCount = firstVertex;
+                                    continue;
+                                }
+                                if (strips == 0) StripLengths[strips++] = (ushort)firstDrawVertices;
+                                StripLengths[strips++] = (ushort)captured;
+                            }
+                            if (captured >= primitiveSize) mergedDraws++;
                         }
-                        // Separate three-vertex strips/fans are independent triangles.
-                        if (mergedCalls != 0 && singleTriangle) drawPrimitive = 0x90u | (packet.Address & 7);
                     }
                     long drawStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    result = HWController.gx.Draw(drawPrimitive, VertexCount);
+                    StripCount = strips;
+                    result = HWController.gx.Draw(packet.Address, VertexCount);
+                    StripCount = 0;
                     if (result >= 0 && mergedDraws != 0)
                     {
                         HWController.gx.DrawCount += (ulong)mergedDraws;
@@ -416,11 +435,21 @@ namespace PX86.GCEmulator.HWController
                         RAM.ResolveGpuWrites((uint)address, count * 4);
                         if ((address & 3) == 0)
                         {
-                            // XF indexed arrays already contain numeric guest
-                            // uint words. Aligned transfers need only one host
-                            // load per XF word; no CPU byte-format conversion.
+                            // Both arrays hold numeric guest words. Compare four
+                            // at a time, retaining one revision per changed word.
                             int source = (int)(address >> 2);
-                            for (uint i = 0; i < count; i++)
+                            uint i = 0;
+                            ref uint input = ref RAM.MAIN_RAM[source];
+                            ref uint output = ref RAM.GX_XF_REGS[target];
+                            for (; i + 4 <= count; i += 4)
+                            {
+                                Vector128<uint> words = Vector128.LoadUnsafe(ref input, i);
+                                Vector128<uint> old = Vector128.LoadUnsafe(ref output, i);
+                                uint same = Vector128.Equals(old, words).ExtractMostSignificantBits();
+                                XFRevision += (uint)BitOperations.PopCount(same ^ 15);
+                                words.StoreUnsafe(ref output, i);
+                            }
+                            for (; i < count; i++)
                             {
                                 uint word = RAM.MAIN_RAM[source + (int)i];
                                 if (RAM.GX_XF_REGS[target + i] != word) XFRevision++;

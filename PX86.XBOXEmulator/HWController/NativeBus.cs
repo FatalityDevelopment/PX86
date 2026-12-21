@@ -5,6 +5,23 @@ namespace PX86.XBOXEmulator.HWController;
 
 public sealed partial class HWController
 {
+    // Console-owned handler of the JIT execution hook (CPU.PCHook).
+    internal Func<Processor, int>? PCHookService;
+    // Device writes to RAM observe deferred GPU work at page/line precision.
+    private int ObserveDeviceWrite(uint address, int length)
+    {
+        uint end = address + (uint)length;
+        for (uint at = address; at < end;)
+        {
+            uint next = Math.Min((at | 0xFFFu) + 1, end);
+            int width = (int)(next - at);
+            if ((gpu.GpuResultSequence(at) != 0 && JITx86_x86ia32.GpuLinesMarked(false, at, width) ||
+                 gpu.GpuSourceSequence(at) != 0 && JITx86_x86ia32.GpuLinesMarked(true, at, width)) &&
+                (gpu.ObserveResult?.Invoke(at, width) ?? 0) < 0) return -2;
+            at = next;
+        }
+        return 0;
+    }
     // Called by the console scheduler only after RunX86Chain returned an actual
     // external bus request. No guest execution, exception entry, decode, mode
     // change, cache-miss dispatch, or TLB refill is performed here.
@@ -16,9 +33,14 @@ public sealed partial class HWController
         int result;
         switch (request)
         {
+            case Processor.PCHook:
+                // The hooked instruction has not run; the service may complete it.
+                if (PCHookService == null) { JITx86_x86ia32.DisarmHook(); result = 0; }
+                else result = PCHookService(cpu);
+                break;
             case Processor.GpuResultSync:
                 // The instruction reruns after the pending GPU result is published.
-                result = gpu.ObserveResult?.Invoke(s->BusAddress) ?? 0;
+                result = gpu.ObserveResult?.Invoke(s->BusAddress, s->BusWidth / 8) ?? 0;
                 break;
             case Processor.BusRead:
                 if ((pci.GPUCommand & 2) != 0) gpu.SynchronizeTimer(s->BusAddress - pci.GPUBase, elapsed);
@@ -164,9 +186,11 @@ public sealed partial class HWController
         if (ram)
         {
             uint offset = physical & Memory.RAM.RAM_MASK;
-            // A pending GPU result (or a store to an unpublished GPU source) completes first.
-            if ((gpu.GpuResultSequence(offset) != 0 || write && gpu.GpuSourceSequence(offset) != 0) &&
-                (gpu.ObserveResult?.Invoke(offset) ?? 0) < 0) return false;
+            // A pending GPU result line (or a store to an unpublished GPU source
+            // line) completes first, with the same line precision as the chain.
+            if ((gpu.GpuResultSequence(offset) != 0 && JITx86_x86ia32.GpuLinesMarked(false, offset, width) ||
+                 write && gpu.GpuSourceSequence(offset) != 0 && JITx86_x86ia32.GpuLinesMarked(true, offset, width)) &&
+                (gpu.ObserveResult?.Invoke(offset, width) ?? 0) < 0) return false;
             byte* at = (byte*)s->MainRAM + offset;
             if (!write) { value = width == 1 ? *at : width == 2 ? *(ushort*)at : *(uint*)at; return true; }
             if (width == 1) *at = (byte)value; else if (width == 2) *(ushort*)at = (ushort)value; else *(uint*)at = value;

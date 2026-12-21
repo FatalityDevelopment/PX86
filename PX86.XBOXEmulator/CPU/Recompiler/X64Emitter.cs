@@ -8,13 +8,23 @@ namespace PX86.XBOXEmulator.CPU
         // Guest EAX,ECX,EDX,EBX,EBP,ESI,EDI keep their native encoding.
         // Guest ESP = R8D. R9 = effective address, R10 = scratch, R11 = flags.
         // R12 = state, R13 = RAM, R14D = quota, R15D = guest byte PC.
-        internal byte[] Code = new byte[4096];
+        internal byte[] Code;
+        // Blocks compile one at a time on the console thread: the block emitter
+        // keeps the grown buffer of the previous block (ReturnBuffer), so a burst
+        // of new code neither regrows nor allocates it per block.
+        private static byte[]? blockBuffer;
+        internal void ReturnBuffer() => blockBuffer = Code;
         internal int Length;
         private readonly int origin, dispatcher;
         private readonly int[]? service;
         private readonly CPU? cpu;
         internal X64Emitter(int origin, int dispatcher = 0, int[]? service = null, CPU? cpu = null)
-        { this.origin = origin; this.dispatcher = dispatcher; this.service = service; this.cpu = cpu; }
+        {
+            this.origin = origin; this.dispatcher = dispatcher; this.service = service; this.cpu = cpu;
+            byte[]? kept = cpu != null ? blockBuffer : null;
+            if (kept != null) blockBuffer = null; // a second live emitter gets its own
+            Code = kept ?? new byte[cpu != null ? 65536 : 4096];
+        }
         internal int Position => origin + Length;
         internal void Emit(params ReadOnlySpan<byte> bytes)
         {
@@ -28,7 +38,12 @@ namespace PX86.XBOXEmulator.CPU
             if (Length == Code.Length) Array.Resize(ref Code, Code.Length * 2);
             Code[Length++] = value;
         }
-        private void U32(uint v) { for (int i = 0; i < 4; i++) Byte((byte)(v >> (8 * i))); }
+        private void U32(uint v)
+        {
+            if (Length + 4 > Code.Length) Array.Resize(ref Code, Code.Length * 2);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Code.AsSpan(Length, 4), v);
+            Length += 4;
+        }
         private void Imm(uint v, int bytes) { for (int i = 0; i < bytes; i++) Byte((byte)(v >> (8 * i))); }
         private void Rex(bool w, int r, int x, int b)
         {
@@ -102,7 +117,7 @@ namespace PX86.XBOXEmulator.CPU
             if (target == r11SyncedAt) r11SyncedAt = -1; // another path joins here
             if (cpu != null) relocations.Add((at, target, relax));
             uint v = unchecked((uint)(target - at - 4));
-            for (int i = 0; i < 4; i++) Code[at - origin + i] = (byte)(v >> (8 * i));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Code.AsSpan(at - origin, 4), v);
         }
         private bool tailBlock, splitBlock;
         internal bool HasSectionSuccessor;
@@ -123,6 +138,13 @@ namespace PX86.XBOXEmulator.CPU
             }
             // Last, so the host flags describe the remaining quota.
             GroupI(5, 14, (uint)count);
+        }
+        // A hooked head: leave before the instruction executes (nothing retired).
+        internal void HookExit(uint pc)
+        {
+            MovI(15, pc);
+            MovI(10, 0);
+            Exit(CPU.PCHook);
         }
         private void Exit(int status)
         {
@@ -160,6 +182,11 @@ namespace PX86.XBOXEmulator.CPU
                     return;
                 }
                 if (!fallthrough && !repeat && pushReturn == null && IdleSkip(next))
+                {
+                    CFGEdge(next, index, false);
+                    return;
+                }
+                if (!fallthrough && !repeat && pushReturn == null && CallIdleSkip(next))
                 {
                     CFGEdge(next, index, false);
                     return;
@@ -241,10 +268,11 @@ namespace PX86.XBOXEmulator.CPU
             tailBlock = tail; splitBlock = split; fpChecked = 0; fpActivationEmitted = false;
             // The chain and inline CFG edges own the execution budget.
             // Never regenerate a block because the current slice is ending.
-            // Packed guest flags enter host RFLAGS only if read before being
-            // overwritten in this section.
-            if (flagsLive) RestoreFlags();
-            flagsInR11 = false;
+            // Every section entry holds the packed guest flags in R11. Live
+            // flags stay there (host RFLAGS stale) until an instruction needs
+            // them in RFLAGS (FlagsBefore), so a section that starts with
+            // memory operands does not restore and then save them again.
+            flagsInR11 = flagsLive;
         }
         internal void EndBlock(uint next, int count) => Finish(next, count);
 
@@ -292,6 +320,7 @@ namespace PX86.XBOXEmulator.CPU
         }
         private void CheckMemory(uint pc, int width, int retired, bool write = false, bool preserve = false)
         {
+            StateI(CPU.CallIdleOffset, 0); // not a plain fast RAM access: no call-poll skip
             if (splitBlock) { SplitData(pc, width, retired, write, preserve); return; }
             if (cpu!.FirmwareMode) StateMem(0x8B, 13, 48, true);
             SaveFlags();

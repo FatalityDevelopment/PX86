@@ -528,6 +528,49 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         public void Ret() => U8(0xC3);
 
+        // CET shadow stack. RDSSPQ r64 (F3 REX.W 0F 1E /1) reads the shadow-stack pointer and
+        // INCSSPQ r64 (F3 REX.W 0F AE /5) pops the low byte of r64 entries off it. Where shadow
+        // stacks are not enabled both are no-ops: RDSSP leaves its register as it was.
+        public void Rdsspq(X64Reg r) { U8(0xF3); U8((byte)(0x48 | ((int)r >> 3))); U8(0x0F); U8(0x1E); U8((byte)(0xC8 | ((int)r & 7))); }
+        public void Incsspq(X64Reg r) { U8(0xF3); U8((byte)(0x48 | ((int)r >> 3))); U8(0x0F); U8(0xAE); U8((byte)(0xE8 | ((int)r & 7))); }
+
+        // A frame entered by CALL that can be left from below its own level (native frames
+        // discarded by resetting RSP, return addresses dropped) leaves their entries on the
+        // shadow stack, and its RET then returns past a mismatched entry: with shadow stacks
+        // on, that is a control-protection fault the kernel resolves on every such return.
+        // Saves the shadow-stack pointer at entry (0 where they are off); clobbers RAX.
+        public void EmitSaveShadowStack(X64Reg baseReg, int disp)
+        {
+            Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
+            Rdsspq(X64Reg.RAX);
+            MovMem64(baseReg, disp, X64Reg.RAX);
+        }
+
+        // Before the frame's RET: pops whatever was left above the entry's shadow-stack
+        // pointer, so the RET matches. Clobbers RCX and RDX.
+        public void EmitRestoreShadowStack(X64Reg baseReg, int disp)
+        {
+            Xor32RegReg(X64Reg.RCX, X64Reg.RCX);
+            Rdsspq(X64Reg.RCX);
+            Test64RegReg(X64Reg.RCX, X64Reg.RCX);
+            int off = JzRel32Placeholder();
+            Mov64(X64Reg.RDX, baseReg, disp);
+            Sub64RegReg(X64Reg.RDX, X64Reg.RCX);
+            int balanced = JbeRel32Placeholder();
+            Shr64Imm(X64Reg.RDX, 3);
+            int loop = Position;
+            MovReg32Imm32(X64Reg.RCX, 255);
+            Cmp64RegReg(X64Reg.RDX, X64Reg.RCX);
+            int full = JaeRel32Placeholder();
+            MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            PatchRel32(full, Position);
+            Incsspq(X64Reg.RCX);
+            Sub64RegReg(X64Reg.RDX, X64Reg.RCX);
+            PatchRel32(JnzRel32Placeholder(), loop);
+            PatchRel32(off, Position);
+            PatchRel32(balanced, Position);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void CallReg(X64Reg target)
         {

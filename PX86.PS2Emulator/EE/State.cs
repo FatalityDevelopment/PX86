@@ -77,9 +77,9 @@ namespace PX86.PS2Emulator.EE
             byte[] data = new byte[
                 (RAM.CPU_REGISTERS_EE.Length * 4)
                 + 4
-                + (RAM.EE.Length * 4)
-                + (RAM.EE_SCRATCHPAD.Length * 4)
-                + (RAM.EE_EXPANSION_RAM.Length * 4)
+                + ((int)RAM.SIZE_EE)
+                + ((int)RAM.SIZE_EE_SCRATCHPAD)
+                + ((int)RAM.SIZE_EE_EXPANSION_RAM)
                 + (RAM.HLE_RAM.Length * 4)
                 + SavedRuntimeStateSize
                 + (TLB.Length * 16)];
@@ -94,15 +94,15 @@ namespace PX86.PS2Emulator.EE
             WriteUInt32(data, ref offset, unchecked((uint)Position));
 
             // EE main RAM.
-            for (int i = 0; i < RAM.EE.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_EE / 4); i++)
                 WriteUInt32(data, ref offset, RAM.EE[i]);
 
             // EE scratchpad.
-            for (int i = 0; i < RAM.EE_SCRATCHPAD.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_EE_SCRATCHPAD / 4); i++)
                 WriteUInt32(data, ref offset, RAM.EE_SCRATCHPAD[i]);
 
             // Expansion and HLE RAM.
-            foreach (uint value in RAM.EE_EXPANSION_RAM)
+            foreach (uint value in new ReadOnlySpan<uint>(RAM.EE_EXPANSION_RAM, (int)(RAM.SIZE_EE_EXPANSION_RAM / 4)))
                 WriteUInt32(data, ref offset, value);
             foreach (uint value in RAM.HLE_RAM)
                 WriteUInt32(data, ref offset, value);
@@ -133,15 +133,15 @@ namespace PX86.PS2Emulator.EE
             int savedPosition = unchecked((int)ReadUInt32(stateData, ref offset));
 
             // EE main RAM.
-            for (int i = 0; i < RAM.EE.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_EE / 4); i++)
                 RAM.EE[i] = ReadUInt32(stateData, ref offset);
 
             // EE scratchpad.
-            for (int i = 0; i < RAM.EE_SCRATCHPAD.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_EE_SCRATCHPAD / 4); i++)
                 RAM.EE_SCRATCHPAD[i] = ReadUInt32(stateData, ref offset);
 
             // Expansion and HLE RAM.
-            for (int i = 0; i < RAM.EE_EXPANSION_RAM.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_EE_EXPANSION_RAM / 4); i++)
                 RAM.EE_EXPANSION_RAM[i] = ReadUInt32(stateData, ref offset);
             for (int i = 0; i < RAM.HLE_RAM.Length; i++)
                 RAM.HLE_RAM[i] = ReadUInt32(stateData, ref offset);
@@ -150,6 +150,8 @@ namespace PX86.PS2Emulator.EE
             Position = savedPosition;
 
             // RAM was replaced directly, so discard its old decoded/JIT cache.
+            ResetCache(EE_RAM_JitCache, EE_RAM_JitXCache);
+            ResetCache(EE_EXPANSION_JitCache, EE_EXPANSION_JitXCache);
             ResetCache(EE_RAM_Cache, EE_RAM_XCache);
             ResetCache(EE_EXPANSION_Cache, EE_EXPANSION_XCache);
 

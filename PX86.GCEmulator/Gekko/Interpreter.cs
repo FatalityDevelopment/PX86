@@ -55,19 +55,19 @@ namespace PX86.GCEmulator.Gekko
                     execRAM = tlb.tableHandles[mapping.backingIndex].backing32;
                     ICache = RegionCaches[mapping.backingIndex];
                     XCache = RegionXCaches[mapping.backingIndex];
-                    selectedCodePointer = (uint*)tlb.tableHandles[mapping.backingIndex].handle.AddrOfPinnedObject();
-                    selectedCodeLength = (uint)execRAM.Length;
+                    selectedCodePointer = execRAM;
+                    selectedCodeLength = tlb.tableHandles[mapping.backingIndex].words;
                     selectedInstructionPointer = mapping.backingIndex switch
                     {
-                        0 => ramInstructionPointer,
-                        1 => romInstructionPointer,
-                        _ => lockedInstructionPointer
+                        0 => GEKKO_RAM_Cache,
+                        1 => GEKKO_ROM_Cache,
+                        _ => GEKKO_LOCKED_Cache
                     };
                     selectedExecutionPointer = mapping.backingIndex switch
                     {
-                        0 => ramExecutionPointer,
-                        1 => romExecutionPointer,
-                        _ => lockedExecutionPointer
+                        0 => GEKKO_RAM_XCache,
+                        1 => GEKKO_ROM_XCache,
+                        _ => GEKKO_LOCKED_XCache
                     };
                     runState->BaseAddress = mapping.vBase;
                     runState->GlobalIndex = (address - mapping.vBase) >> 2;

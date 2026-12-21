@@ -16,8 +16,6 @@ namespace PX86.PS1Emulator.HWController
         private int noiseTimer;
         private ushort noiseLevel;
 
-        private GCHandle regsHandle;
-        private GCHandle ramHandle;
         private GCHandle voiceHandle;
         private uint* HW_REGS32;
         private ushort* SPU_RAM16;
@@ -25,19 +23,15 @@ namespace PX86.PS1Emulator.HWController
 
         public void Init()
         {
-            regsHandle = GCHandle.Alloc(RAM.HW_REGS, GCHandleType.Pinned);
-            ramHandle = GCHandle.Alloc(RAM.SPU_RAM, GCHandleType.Pinned);
             voiceHandle = GCHandle.Alloc(voices, GCHandleType.Pinned);
-            HW_REGS32 = (uint*)regsHandle.AddrOfPinnedObject();
-            SPU_RAM16 = (ushort*)ramHandle.AddrOfPinnedObject();
+            HW_REGS32 = RAM.HW_REGS;
+            SPU_RAM16 = RAM.SPU_RAM;
             VoiceStates = (Voice*)voiceHandle.AddrOfPinnedObject();
         }
 
         public void Dispose()
         {
             voiceHandle.Free();
-            ramHandle.Free();
-            regsHandle.Free();
             VoiceStates = null;
             SPU_RAM16 = null;
             HW_REGS32 = null;
@@ -48,7 +42,7 @@ namespace PX86.PS1Emulator.HWController
 
         public void Reset()
         {
-            Array.Clear(RAM.SPU_RAM);
+            new Span<ushort>(RAM.SPU_RAM, (RAM.SIZE_SPU_RAM / 2)).Clear();
             Array.Clear(voices);
             Array.Clear(volumeCounters);
             noiseTimer = 0;

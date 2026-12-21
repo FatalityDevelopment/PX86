@@ -3,11 +3,12 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using PX86;
+using PX86.PS2Emulator.Memory;
 using PX86.PS2Emulator.HWController;
 
 namespace PX86.PS2Emulator
 {
-    public sealed class ELF
+    public sealed unsafe class ELF
     {
         public readonly struct LoadSegment
         {
@@ -202,12 +203,12 @@ namespace PX86.PS2Emulator
 
         // Preserve the original loader's behavior: copy file bytes only. In particular,
         // do NOT silently clear the remaining PT_LOAD memory size during a live BIOS boot.
-        public bool Load(uint[] eeRam)
+        public bool Load(uint* eeRam)
         {
             if (eeRam == null)
                 return false;
 
-            Span<byte> memory = MemoryMarshal.AsBytes(eeRam.AsSpan());
+            Span<byte> memory = RAM.Bytes(eeRam, RAM.SIZE_EE);
             foreach (LoadSegment segment in segments)
             {
                 if ((ulong)segment.PhysicalAddress + segment.MemorySize > (ulong)memory.Length ||

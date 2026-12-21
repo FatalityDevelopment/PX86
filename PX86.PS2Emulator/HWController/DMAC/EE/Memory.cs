@@ -34,7 +34,7 @@ namespace PX86.PS2Emulator.HWController
         // Device callbacks can run under another channel's dispatch. Report the
         // owning EE channel explicitly rather than unwinding into that caller.
         internal static bool TryResolveDeviceMemory(int channel, uint address,
-            out uint[]? memory, out uint offset, out uint availableBytes)
+            out uint* memory, out uint offset, out uint availableBytes)
         {
             offset = address & 0x1FFFFFFCu;
             if ((address & DmaSprBit) != 0 || (offset >= 0x10000000u && offset < 0x10004000u))
@@ -178,11 +178,14 @@ namespace PX86.PS2Emulator.HWController
             RAM.HW_REGS[reg] = latched;
 
             DmaRequest active = activeRequests[channel];
-            if (active != null)
+            if (!active.IsNull)
                 active.Chcr = (active.Chcr & 0x0000FFFFu) | (tagLow & 0xFFFF0000u);
 
-            foreach (DmaRequest queued in pending[channel])
+            if (pending[channel].Count != 0)
+            {
+                DmaRequest queued = pending[channel].Peek();
                 queued.Chcr = (queued.Chcr & 0x0000FFFFu) | (tagLow & 0xFFFF0000u);
+            }
         }
 
     }

@@ -15,7 +15,7 @@ namespace PX86.GBAEmulator.CPU
             CPSR = (uint*)(GPr + 20);
             banked = CPSR + 1;
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
-            decodeCache = (ARM7TDMI.ICacheEntry*)NativeMemory.AllocZeroed((nuint)CacheEntries, (nuint)sizeof(ARM7TDMI.ICacheEntry));
+            decodeCache = (ARM7TDMI.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
             InitializeExecTable();
         }
 
@@ -49,6 +49,7 @@ namespace PX86.GBAEmulator.CPU
             runState->GlobalIndex = NoCache;
             bus.ppu.ResetRegisters();
             bus.Registers[0x300] = 1;
+            bus.BIOSLatch = NoBios.LatchBoot;
             return 0;
         }
     }

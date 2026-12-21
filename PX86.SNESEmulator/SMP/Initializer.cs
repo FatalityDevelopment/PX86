@@ -17,7 +17,7 @@ namespace PX86.SNESEmulator.SMP
             P = registers + 0x10;
             runState = (RuntimeState*)Marshal.AllocHGlobal(sizeof(RuntimeState));
             *runState = default;
-            decodeCache = (SPC700.ICacheEntry*)NativeMemory.AllocZeroed((nuint)0x10000, (nuint)sizeof(SPC700.ICacheEntry));
+            decodeCache = (SPC700.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.SMP_ICACHE);
             InitializeExecTable();
             Reset();
         }

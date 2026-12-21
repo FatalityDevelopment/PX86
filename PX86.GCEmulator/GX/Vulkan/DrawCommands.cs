@@ -42,6 +42,7 @@ namespace PX86.GCEmulator.GX
                 // other primitive expansions use index patterns uploaded once
                 // at initialization, with no host index generation per draw.
                 int indexCount;
+                int strips = HWController.CP.StripCount;
                 uint topology = 0;
                 bool indexed = true;
                 uint firstIndex = 0;
@@ -56,11 +57,11 @@ namespace PX86.GCEmulator.GX
                         indexCount = (int)(vertexCount / 3 * 3);
                         break;
                     case 0x98:
-                        indexCount = vertexCount > 2 ? (int)((vertexCount - 2) * 3) : 0;
+                        indexCount = vertexCount > 2 ? ((int)vertexCount - 2 * Math.Max(1, strips)) * 3 : 0;
                         firstIndex = drawIndexStarts[1];
                         break;
                     case 0xA0:
-                        indexCount = vertexCount > 2 ? (int)((vertexCount - 2) * 3) : 0;
+                        indexCount = vertexCount > 2 ? ((int)vertexCount - 2 * Math.Max(1, strips)) * 3 : 0;
                         firstIndex = drawIndexStarts[2];
                         break;
                     case 0xA8:
@@ -158,7 +159,7 @@ namespace PX86.GCEmulator.GX
                     // Only blend state, EFB alpha storage and host topology select
                     // a pipeline. Unchanged inputs retain the previous selection.
                     uint pipelineState = (RAM.GX_BP_REGS[0x41] & 0xFFFF) |
-                        (topology << 16) | (format == 1 ? 1u << 18 : 0);
+                        (topology << 16) | (format == 1 ? 1u << 18 : 0) | ((RAM.GX_BP_REGS[0x42] & 0x100) << 11);
                     if (pipeline == VkPipeline.Null || pipelineState != lastPipelineState)
                     {
                         long pipelineStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -174,12 +175,6 @@ namespace PX86.GCEmulator.GX
                         drawStateTex == HWController.PE.TextureStateRevision &&
                         drawStateTMEM == HWController.PE.TextureSourceRevision &&
                         drawStateFormat == formatSlot;
-                    // Texture changes rewrite images the pending (not yet recorded)
-                    // indirect draws may sample: those draws are recorded first.
-                    // A change of any other state is only another state slot.
-                    bool textureChange = !drawStateValid ||
-                        drawStateTex != HWController.PE.TextureStateRevision ||
-                        drawStateTMEM != HWController.PE.TextureSourceRevision;
                     if (sameState && drawStateRAM != RAM.GX_RAM_WRITE_EPOCH)
                     {
                         // The FIFO itself is stored in guest main RAM. Its bursts
@@ -189,7 +184,6 @@ namespace PX86.GCEmulator.GX
                         if (!TextureSourcesUnchanged())
                         {
                             sameState = false;
-                            textureChange = true;
                         }
                         else
                         {
@@ -209,9 +203,11 @@ namespace PX86.GCEmulator.GX
                             }
                         }
                     }
+                    // Images and descriptor sets are immutable while referenced.
+                    // A BP texture write can resolve to the same bindings. Record
+                    // the old run at the actual descriptor change below.
                     if (multiDrawIndirect && indirectCount != 0 &&
-                        ((!sameState && textureChange) || indirectPipeline != pipeline || indirectIndexed != indexed ||
-                         indirectCount >= indirectRunLimit))
+                        (indirectPipeline != pipeline || indirectIndexed != indexed || indirectCount >= indirectRunLimit))
                         EmitPendingDraws();
                     if (SystemMetrics.Enabled)
                     {
@@ -286,6 +282,29 @@ namespace PX86.GCEmulator.GX
                         EmitPendingDraws();
                         api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Graphics, pipeline);
                         drawLastPipeline = pipeline;
+                        // A dual-source pipeline's static blend state leaves the
+                        // dynamic blend state to be set again after it.
+                        if ((lastPipelineKey & DualSourceKey) != 0) drawLastBlend = uint.MaxValue;
+                    }
+                    if (dynamicBlend && (lastPipelineKey & DualSourceKey) == 0 &&
+                        (!drawGraphicsStateValid || drawLastBlend != (uint)lastPipelineKey))
+                    {
+                        EmitPendingDraws();
+                        VkBool32 enabled = drawBlend.blendEnable;
+                        VkColorComponentFlags mask = drawBlend.colorWriteMask;
+                        var equation = new VkColorBlendEquationEXT
+                        {
+                            srcColorBlendFactor = drawBlend.srcColorBlendFactor,
+                            dstColorBlendFactor = drawBlend.dstColorBlendFactor,
+                            colorBlendOp = drawBlend.colorBlendOp,
+                            srcAlphaBlendFactor = drawBlend.srcAlphaBlendFactor,
+                            dstAlphaBlendFactor = drawBlend.dstAlphaBlendFactor,
+                            alphaBlendOp = drawBlend.alphaBlendOp
+                        };
+                        api.vkCmdSetColorBlendEnableEXT(drawCommand, 0, 1, &enabled);
+                        api.vkCmdSetColorBlendEquationEXT(drawCommand, 0, 1, &equation);
+                        api.vkCmdSetColorWriteMaskEXT(drawCommand, 0, 1, &mask);
+                        drawLastBlend = (uint)lastPipelineKey;
                     }
                     if (!drawGraphicsStateValid)
                     {
@@ -364,13 +383,12 @@ namespace PX86.GCEmulator.GX
                 }
                 // Different VAT slots can have different capture strides. Align
                 // this draw's start so baseVertex still identifies a whole record.
-                int vertexOffset = (vertexBytesUsed + recordBytes - 1) / recordBytes * recordBytes;
-                fixed (byte* vertexSource = RAM.GX_VERTEX_RECORDS)
-                    Buffer.MemoryCopy(vertexSource, (byte*)drawMapped[0] + vertexOffset, vertexBytes, vertexBytes);
+                int baseVertex = (vertexBytesUsed + recordBytes - 1) / recordBytes;
+                int vertexOffset = baseVertex * recordBytes;
+                Buffer.MemoryCopy(RAM.GX_VERTEX_RECORDS, (byte*)drawMapped[0] + vertexOffset, vertexBytes, vertexBytes);
 
                 // Vulkan adds baseVertex before the shader applies this VAT's
                 // packed stride. Attribute decoding remains on the GPU.
-                int baseVertex = vertexOffset / recordBytes;
                 if (expandMode != 0)
                 {
                     EmitPendingDraws();
@@ -410,26 +428,41 @@ namespace PX86.GCEmulator.GX
                         uint* indices = (uint*)drawMapped[1] + start;
                         uint first = (uint)baseVertex;
                         int at = 0;
-                        if (expansion == 0x98)
-                            for (uint vertex = 2; vertex < vertexCount; vertex++)
-                            {
-                                indices[at++] = first + vertex - 2 + (vertex & 1);
-                                indices[at++] = first + vertex - 1 - (vertex & 1);
-                                indices[at++] = first + vertex;
-                            }
-                        else if (expansion == 0xA0)
-                            for (uint vertex = 2; vertex < vertexCount; vertex++)
-                            {
-                                indices[at++] = first;
-                                indices[at++] = first + vertex - 1;
-                                indices[at++] = first + vertex;
-                            }
-                        else
+                        if (expansion == 0xB0)
+                        {
                             for (uint vertex = 1; vertex < vertexCount; vertex++)
                             {
                                 indices[at++] = first + vertex - 1;
                                 indices[at++] = first + vertex;
                             }
+                        }
+                        else
+                        {
+                            int strip = 0;
+                            do
+                            {
+                                uint count = strips == 0 ? vertexCount : HWController.CP.StripLengths[strip];
+                                if (expansion == 0x98)
+                                {
+                                    for (uint vertex = 2; vertex < count; vertex++)
+                                    {
+                                        indices[at++] = first + vertex - 2 + (vertex & 1);
+                                        indices[at++] = first + vertex - 1 - (vertex & 1);
+                                        indices[at++] = first + vertex;
+                                    }
+                                }
+                                else
+                                {
+                                    for (uint vertex = 2; vertex < count; vertex++)
+                                    {
+                                        indices[at++] = first;
+                                        indices[at++] = first + vertex - 1;
+                                        indices[at++] = first + vertex;
+                                    }
+                                }
+                                first += count;
+                            } while (++strip < strips);
+                        }
                         dynamicIndexUsed += indexCount;
                         // The command is tracked CPU-side: the indirect buffer is
                         // GPU-mapped memory and is only ever written.
@@ -514,13 +547,25 @@ namespace PX86.GCEmulator.GX
                         lastCommand3 = indexed ? (uint)baseVertex : 0;
                     }
                 }
+                else if (strips != 0)
+                {
+                    // Adapters without indirect drawing reuse the fixed pattern
+                    // from its start for every strip in the captured records.
+                    for (int strip = 0; strip < strips; strip++)
+                    {
+                        int count = HWController.CP.StripLengths[strip];
+                        api.vkCmdDrawIndexed(drawCommand, (uint)((count - 2) * 3), 1, firstIndex,
+                            baseVertex, (uint)drawCurrentStateSlot << 2);
+                        baseVertex += count;
+                    }
+                }
                 else if (indexed)
                     api.vkCmdDrawIndexed(drawCommand, (uint)indexCount, 1, firstIndex, baseVertex, (uint)drawCurrentStateSlot << 2);
                 else
                     api.vkCmdDraw(drawCommand, (uint)indexCount, 1, (uint)baseVertex, (uint)drawCurrentStateSlot << 2);
                 vertexBytesUsed = vertexOffset + vertexBytes;
                 DrawCount++;
-                copyResultValid = false;
+                NoteEfbDraw(formatSlot, vertexCount, recordBytes, topology == 0 && expandMode == 0);
                 gpuEfbDirty = true;
                 EfbReadRequired = true;
                 // A full partial-command array finishes this batch through the

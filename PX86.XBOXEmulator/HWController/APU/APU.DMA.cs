@@ -269,6 +269,44 @@ namespace PX86.XBOXEmulator.HWController
                     if (!output && TransferDSPBuffer(table, max, buffer, fifoReg, baseAddress,
                         length, end, ref cursor, data, byteCount, false) < 0) return -2;
                     int position = 0;
+                    // One contiguous run of plain DSP memory: the same conversion
+                    // without a checked access per word.
+                    bool contiguous = !interleave ? stride == 1 : channels == 1;
+                    uint* span = contiguous ? dsp.DataSpan(space, dspAddress & 0xFFFFFF, (uint)samples * (format == 3 ? 2u : 1u)) : null;
+                    if (span != null)
+                    {
+                        int total = (int)samples;
+                        if (output)
+                        {
+                            for (int i = 0; i < total; i++)
+                            {
+                                uint word = format == 3 ? span[2 * i] : span[i];
+                                uint packed = format switch
+                                {
+                                    0 => (uint)Math.Clamp(((int)(word << 8) >> 8) + 0x808000, 0, 0xFFFFFF) >> 16,
+                                    1 => word >> 8, 2 => word << 8, 3 => (word >> 16) | (span[2 * i + 1] << 8), _ => word
+                                };
+                                switch (size)
+                                {
+                                    case 1: data[i] = (byte)packed; break;
+                                    case 2: ((ushort*)data)[i] = (ushort)packed; break;
+                                    default: ((uint*)data)[i] = packed; break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < total; i++)
+                            {
+                                uint packed = size switch { 1 => data[i], 2 => ((ushort*)data)[i], _ => ((uint*)data)[i] };
+                                uint word = format switch { 0 => (packed ^ 0x80) << 16, 1 => packed << 8,
+                                    2 => packed >> 8, 3 => (packed & 255) << 16, _ => packed & 0xFFFFFF };
+                                if (format == 3) { span[2 * i] = word & 0xFFFFFF; span[2 * i + 1] = (packed >> 8) & 0xFFFFFF; }
+                                else span[i] = word & 0xFFFFFF;
+                            }
+                        }
+                        blocks = 0; // the general loop below has nothing left
+                    }
                     for (uint b = 0; b < blocks; b++) for (uint ch = 0; ch < channels; ch++)
                     {
                         uint address = dspAddress + (interleave ? b + ch * stride : b * stride);

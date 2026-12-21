@@ -74,7 +74,7 @@ namespace PX86.PS2Emulator.HWController
                 + 4 + core0State.Length
                 + 4 + core1State.Length
                 + (RAM.SPU2_REGS.Length * 4)
-                + (RAM.SPU2_RAM.Length * 4) + 0x84 + 0x50 + 2 * 0x460];
+                + ((int)RAM.SIZE_SPU2_RAM) + 0x84 + 0x50 + 2 * 0x460];
 
             int offset = 0;
 
@@ -127,7 +127,7 @@ namespace PX86.PS2Emulator.HWController
             for (int i = 0; i < RAM.SPU2_REGS.Length; i++)
                 SPU2StateIO.WriteUInt32(data, ref offset, RAM.SPU2_REGS[i]);
 
-            for (int i = 0; i < RAM.SPU2_RAM.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_SPU2_RAM / 4); i++)
                 SPU2StateIO.WriteUInt32(data, ref offset, RAM.SPU2_RAM[i]);
 
             // Persist native logical state, including event latches and reverb rings.
@@ -205,7 +205,7 @@ namespace PX86.PS2Emulator.HWController
             for (int i = 0; i < RAM.SPU2_REGS.Length; i++)
                 RAM.SPU2_REGS[i] = SPU2StateIO.ReadUInt32(stateData, ref offset);
 
-            for (int i = 0; i < RAM.SPU2_RAM.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_SPU2_RAM / 4); i++)
                 RAM.SPU2_RAM[i] = SPU2StateIO.ReadUInt32(stateData, ref offset);
 
             stateData.AsSpan(offset, 0x84).CopyTo(new System.Span<byte>(RuntimeState, 0x84));

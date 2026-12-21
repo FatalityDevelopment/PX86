@@ -12,8 +12,9 @@ namespace PX86.NDSEmulator.HWController
                 LastError = "Nintendo DS Fast Boot requires a cartridge and firmware.";
                 return -2;
             }
-            fixed (byte* rom = cartridge.ROM, ram = RAM.MainRAM, wram = RAM.SharedWRAM, privateRAM = RAM.ARM7_WRAM)
-            fixed (byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS)
+            byte* ram = RAM.MainRAM, wram = RAM.SharedWRAM, privateRAM = RAM.ARM7_WRAM;
+            byte* r9 = RAM.ARM9_HW_REGS, r7 = RAM.ARM7_HW_REGS;
+            fixed (byte* rom = cartridge.ROM)
             {
                 uint* arm9Header = (uint*)(rom + 0x20);
                 uint* arm7Header = (uint*)(rom + 0x30);

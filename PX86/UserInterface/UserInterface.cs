@@ -15,6 +15,7 @@ namespace PX86
         // The UI owns the native window for its entire lifetime. Console
         // renderers borrow Handle; stopping a console never destroys the HWND.
         public readonly Window window;
+        internal void DisplayModeToggled(bool borderless) => appSettings.Page.SaveDisplayMode(borderless);
         private readonly MainMenu mainMenu;
         private readonly SystemSettingsMenu consoleSettings;
         private readonly ApplicationSettingsMenu appSettings;
@@ -75,10 +76,11 @@ namespace PX86
             consoleSettings = new SystemSettingsMenu(mainMenu, () => Show("MainMenu"));
             Register(consoleSettings);
             mainMenu.SystemSettingsRequested = ShowConsoleSettings;
-            appSettings = new ApplicationSettingsMenu(mainMenu, () => Show("MainMenu"), (width, height) => window.SetClientSize(width, height));
+            window = new Window(true, width, height, borderless: ApplicationSettingsPage.SavedBorderless);
+            appSettings = new ApplicationSettingsMenu(mainMenu, () => Show("MainMenu"), window.SetDisplayMode);
             Register(appSettings);
             mainMenu.ApplicationSettingsRequested = () => Show(appSettings.Name);
-            window = new Window(true, width, height);
+            mainMenu.ExitRequested = window.RequestClose;
             window.SetUserInterface(this);
         }
 

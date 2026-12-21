@@ -360,7 +360,9 @@ namespace PX86
         {
             string patterns = console switch
             {
-                Consoles.PS1 => "*.cue;*.bin;*.iso;*.img",
+                Consoles.PS1 => "*.cue;*.bin;*.iso;*.img;*.chd",
+                Consoles.Saturn => "*.cue;*.iso;*.chd",
+                Consoles.Dreamcast => "*.gdi;*.cue;*.iso;*.chd",
                 Consoles.Xbox => "*.iso;*.xiso",
                 _ => "*.iso;*.bin;*.img"
             };
@@ -512,6 +514,9 @@ namespace PX86
 
         [DllImport("user32.dll")]
         private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hwnd);
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);

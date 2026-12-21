@@ -18,7 +18,7 @@ namespace PX86.PS2Emulator.HWController
     //
     //  It stops, returning the index of the word it did not take, at anything it does not
     //  own: a command with the I bit, the VU- or GIF-synchronised commands VIFx86VuSync
-    //  does not take (FLUSHE, MPG, and the rest under its conditions), MSKPATH3, NOP with a queued VU start, a masked UNPACK,
+    //  does not take (MPG, and the rest under its conditions), MSKPATH3, NOP with a queued VU start, a masked UNPACK,
     //  an UNPACK whose format, cycle or mode has no direct kernel, and any command whose
     //  payload runs past the end of the transfer. The managed parser takes that word, so
     //  every boundary keeps the exact behaviour it had.
@@ -64,8 +64,6 @@ namespace PX86.PS2Emulator.HWController
         private const int SpillPayloadPtr = 128;  // 8 bytes
         private const int SpillDstVector = 140;
         private const int SpillConsumed = 144;    // source vectors consumed (V3 W rule)
-        private const int SpillPhase = 148;       // write cycle
-        private const int SpillDstOffset = 152;   // destination vectors advanced
         private const int SpillSrcOffset = 156;   // source bytes consumed
         private const int SpillIndex = 160;       // output vector
         private const int SpillLanes = 164;       // 16 bytes: x, y, z, w
@@ -78,6 +76,8 @@ namespace PX86.PS2Emulator.HWController
         private const int SpillSaveR15 = 216;
         private const int SpillOpenUnpack = 224;  // entered with the UNPACK already open (ParseOpenUnpack)
         private const int SpillRetryHeld = 228;   // entered with a held VU-synchronised command (RetryHeld)
+        private const int SpillIBit = 236;        // the word index of a command with the I bit taken here, -1 none
+        private const int SpillIBitPayload = 240; // that command opens a payload
         private const int SpillPlain = 232;       // generic UNPACK: every lane code 0 and MODE 0 (plain stores)
 
         // How an owned UNPACK is written.
@@ -166,6 +166,7 @@ namespace PX86.PS2Emulator.HWController
             var toLoop = new System.Collections.Generic.List<int>();
             x.MovMem32Imm32(RBP, SpillOpenUnpack, 0);
             x.MovMem32Imm32(RBP, SpillRetryHeld, 0);
+            x.MovMem32Imm32(RBP, SpillIBit, -1);
 
             // Entry: nothing may be open or latched.
             x.Mov32(RAX, RBX, St.PendingCommandWords);
@@ -182,13 +183,28 @@ namespace PX86.PS2Emulator.HWController
             x.Cmp32Imm(RAX, 0);
             exits.Add(x.JnzRel32Placeholder());
 
+            // A command with the I bit taken: its tail before the next word (see EmitIBitTail).
+            var iBitTailCalls = new System.Collections.Generic.List<int>();
+            var iBitSites = new System.Collections.Generic.List<int>();
             int loop = x.Position;
+            x.CmpMem32Imm8(RBP, SpillIBit, -1);
+            int noIBitTail = x.JeRel32Placeholder();
+            x.Xor32RegReg(RDX, RDX);
+            x.Cmp32RegReg(RDI, R12);
+            int notAtEnd = x.JlRel32Placeholder();
+            x.MovReg32Imm32(RDX, 1);
+            x.PatchRel32(notAtEnd, x.Position);
+            iBitTailCalls.Add(x.CallRel32Placeholder());
+            x.Test32RegReg(RAX, RAX);
+            exits.Add(x.JnzRel32Placeholder());                          // stalled: the rest waits
+            x.PatchRel32(noIBitTail, x.Position);
             Label(x, "dispatch");
             x.Cmp32RegReg(RDI, R12);
             exits.Add(x.JgeRel32Placeholder());
             x.Mov32BaseIndexScale4Disp32(RAX, RSI, RDI, 0);             // EAX = command
             x.Test32Imm(RAX, unchecked((int)0x80000000u));
-            exits.Add(x.JnzRel32Placeholder());                          // I bit: managed
+            iBitSites.Add(x.JnzRel32Placeholder());                      // I bit: noted, then as without
+            int afterIBit = x.Position;
             x.MovReg32Reg32(RCX, RAX);
             x.Shr32Imm(RCX, 24);
             x.And32Imm(RCX, 0x7F);                                       // ECX = CMD
@@ -219,6 +235,11 @@ namespace PX86.PS2Emulator.HWController
                 dispatchCases.Add((lo, hi, jge));
                 return jge;
             }
+            // Invalid VIFcodes (and the three invalid UNPACK formats) first: their entries win.
+            var toInvalid = new System.Collections.Generic.List<int>();
+            for (int c = 0; c < 0x80; c++)
+                if (!IsValidVifCode(c))
+                    toInvalid.Add(Case(c));
             int toUnpack = Case(0x60, 0x7F);
             int toStcycl = Case(0x01);
             int toStmod = Case(0x05);
@@ -230,14 +251,16 @@ namespace PX86.PS2Emulator.HWController
             int toOffset = Case(0x02);
             int toItop = Case(0x04);
             int toMark = Case(0x07);
-            int toDirect = -1, toDirectHl = -1;
+            int toDirect = -1, toDirectHl = -1, toMskpath3 = -1;
             if (id == 1)
             {
+                toMskpath3 = Case(0x06);
                 toDirect = Case(0x50);
                 toDirectHl = Case(0x51);
             }
             var toVuSync = new System.Collections.Generic.List<int>();
-            bool vuSync = id == 1 && VuSyncContext.Available;
+            bool vuSync = id == 1 && VuSyncContext.Available
+                || id == 0 && VuSyncContext.Vu0Available;
             if (vuSync)
             {
                 toVuSync.Add(Case(0x14));   // MSCAL
@@ -245,7 +268,9 @@ namespace PX86.PS2Emulator.HWController
                 toVuSync.Add(Case(0x17));   // MSCNT
                 toVuSync.Add(Case(0x13));   // FLUSHA
                 toVuSync.Add(Case(0x11));   // FLUSH
+                toVuSync.Add(Case(0x10));   // FLUSHE
             }
+            int toMpg = vuSync ? Case(0x4A) : -1;
             int dispatchDefault = x.Position;
             exits.Add(x.JmpRel32Placeholder());
             int vuSyncBlock = -1;
@@ -254,7 +279,19 @@ namespace PX86.PS2Emulator.HWController
                 foreach (int j in toVuSync) x.PatchRel32(j, x.Position);
                 vuSyncBlock = x.Position;
                 Label(x, "vu sync");
-                EmitVuSync(x, exits, (nint)state);
+                if (id == 0)
+                    EmitVuSyncVu0(x, exits);
+                else
+                    EmitVuSync(x, exits, (nint)state);
+            }
+            if (toMpg >= 0)
+            {
+                x.PatchRel32(toMpg, x.Position);
+                Label(x, "mpg");
+                if (id == 0)
+                    EmitMpgVu0(x, exits);
+                else
+                    EmitMpg(x, exits);
             }
 
             // ---- STCYCL ----
@@ -265,6 +302,39 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(RBX, St.Cycle, RDX);
             x.Add32Imm(RDI, 1);
             toLoop.Add(x.JmpRel32Placeholder());
+
+            // ---- MSKPATH3 (VIF1): M3P, and an unmask's wake-ups ----
+            if (toMskpath3 >= 0)
+            {
+                x.PatchRel32(toMskpath3, x.Position);
+                EmitDecode(x);
+                EmitMskpath3(x);
+                x.Add32Imm(RDI, 1);
+                // An unmask woke DMA (VIF1's own may have run): the caller takes it from here.
+                x.Test32RegReg(RAX, RAX);
+                exits.Add(x.JnzRel32Placeholder());
+                toLoop.Add(x.JmpRel32Placeholder());
+            }
+
+            // ---- an invalid VIFcode: ER1 and the force-break stall, unless VIF_ERR.ME1 masks
+            // them; never the I bit's stall; the unit as ProcessCommand leaves it ----
+            foreach (int j in toInvalid) x.PatchRel32(j, x.Position);
+            {
+                EmitDecode(x);
+                x.MovMem32Imm32(RBP, SpillIBit, -1);
+                x.Add32Imm(RDI, 1);
+                x.Mov32(RDX, RBX, Off(nameof(VifRuntimeState.Err)));
+                x.Test32Imm(RDX, 4);
+                toLoop.Add(x.JnzRel32Placeholder());
+                x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.StatErr1)), 1);
+                x.MovMem32Imm32(RBX, St.StalledForceBreak, 1);
+                // Idle: WAIT while stalled with retained input.
+                x.Mov32(RDX, RBX, St.DeferredInputRead);
+                x.Cmp32(RDX, RBX, Off(nameof(VifRuntimeState.DeferredInputCount)));
+                exits.Add(x.JgeRel32Placeholder());
+                x.MovMem32Imm32(RBX, St.Vps, 1);
+                exits.Add(x.JmpRel32Placeholder());
+            }
 
             // ---- STMOD ----
             x.PatchRel32(toStmod, x.Position);
@@ -960,11 +1030,56 @@ namespace PX86.PS2Emulator.HWController
             Label(x, "exit");
             foreach (int j in exits)
                 x.PatchRel32(j, exit);
+            // A command with the I bit that this call took (the index is past it): its tail,
+            // as at the transfer's end. One it did not take is the managed parser's, whole.
+            {
+                x.CmpMem32Imm8(RBP, SpillIBit, -1);
+                int none = x.JeRel32Placeholder();
+                x.Cmp32(RDI, RBP, SpillIBit);
+                int notTaken = x.JleRel32Placeholder();
+                x.MovReg32Imm32(RDX, 1);
+                iBitTailCalls.Add(x.CallRel32Placeholder());
+                int tailDone = x.JmpRel32Placeholder();
+                x.PatchRel32(notTaken, x.Position);
+                x.MovMem32Imm32(RBP, SpillIBit, -1);
+                x.PatchRel32(none, x.Position);
+                x.PatchRel32(tailDone, x.Position);
+            }
             x.MovReg32Reg32(RAX, RDI);
             x.Add64Imm(X64Reg.RSP, FrameBytes);
             x.Pop(R15); x.Pop(R14); x.Pop(R13); x.Pop(R12);
             x.Pop(RDI); x.Pop(RSI); x.Pop(RBP); x.Pop(RBX);
             x.Ret();
+
+            // ---- the I bit: with VIF_ERR.MII clear, the command's index noted and whether it
+            // opens a payload; the command then runs as it would without ----
+            foreach (int j in iBitSites) x.PatchRel32(j, x.Position);
+            {
+                x.Mov32(RDX, RBX, Off(nameof(VifRuntimeState.Err)));
+                x.Test32Imm(RDX, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), afterIBit);
+                x.MovMem32(RBP, SpillIBit, RDI);
+                x.MovReg32Reg32(RCX, RAX);
+                x.Shr32Imm(RCX, 24);
+                x.And32Imm(RCX, 0x7F);
+                x.MovReg32Imm32(RDX, 1);
+                var payload = new System.Collections.Generic.List<int>();
+                foreach (int c in new[] { 0x20, 0x30, 0x31, 0x4A, 0x50, 0x51 })
+                {
+                    x.Cmp32Imm(RCX, c);
+                    payload.Add(x.JeRel32Placeholder());
+                }
+                x.Cmp32Imm(RCX, 0x60);
+                payload.Add(x.JaeRel32Placeholder());
+                x.Xor32RegReg(RDX, RDX);
+                foreach (int j in payload) x.PatchRel32(j, x.Position);
+                x.MovMem32(RBP, SpillIBitPayload, RDX);
+                x.PatchRel32(x.JmpRel32Placeholder(), afterIBit);
+            }
+            int iBitTail = x.Position;
+            Label(x, "i bit");
+            EmitIBitTail(x, id);
+            foreach (int c in iBitTailCalls) x.PatchRel32(c, iBitTail);
 
             // ---- ParseOpenUnpack: the same routine, entered with an UNPACK the managed parser
             // opened (its header was the last word of an earlier transfer, the TTE words of a
@@ -992,6 +1107,7 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(R14, dataBase);
             x.MovMem32Imm32(RBP, SpillOpenUnpack, 1);
             x.MovMem32Imm32(RBP, SpillRetryHeld, 0);
+            x.MovMem32Imm32(RBP, SpillIBit, -1);
             x.CmpMem64Imm8(RBP, SpillSlots, 0);
             openExits.Add(x.JnzRel32Placeholder());
             // Exactly the open state DirectLoop's whole-payload branch takes.
@@ -1028,7 +1144,7 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(j, exit);
 
             // ---- RetryHeld(uint command): CheckQueueCore's retry of a held MSCAL / MSCALF /
-            // MSCNT / FLUSHA -- ProcessCommand on it, without ProcessWord's slot writes.
+            // MSCNT / FLUSH / FLUSHA / FLUSHE -- ProcessCommand on it, without ProcessWord's slot writes.
             // Returns 1 when it ran here (taken or latched again), 0 with the unit untouched.
             int retryEntry = x.Position;
             Label(x, "retry held");
@@ -1041,6 +1157,7 @@ namespace PX86.PS2Emulator.HWController
             x.Xor32RegReg(RDI, RDI);
             x.MovMem32Imm32(RBP, SpillOpenUnpack, 0);
             x.MovMem32Imm32(RBP, SpillRetryHeld, 1);
+            x.MovMem32Imm32(RBP, SpillIBit, -1);
             x.MovReg32Reg32(RAX, RCX);
             if (vuSyncBlock >= 0)
             {
@@ -1050,7 +1167,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Shr32Imm(RCX, 24);
                 x.And32Imm(RCX, 0x7F);
                 var retryOwned = new System.Collections.Generic.List<int>();
-                foreach (int cmd in new[] { 0x14, 0x15, 0x17, 0x13, 0x11 })
+                foreach (int cmd in new[] { 0x14, 0x15, 0x17, 0x13, 0x11, 0x10 })
                 {
                     x.Cmp32Imm(RCX, cmd);
                     retryOwned.Add(x.JeRel32Placeholder());
@@ -1100,6 +1217,162 @@ namespace PX86.PS2Emulator.HWController
         // Fill (CL < WL) through the widened path: formats whose components are whole words
         // (S-32, V2-32, V3-32), so a fill slot past the payload reads a zero vector; V4-32 reads
         // its payload in place and is left to the generic decoder. ECX = the command.
+        // Gif.SetVifPath3Masked(IMM bit 15), EAX the command (EAX on return: 1 when an unmask
+        // woke DMA): M3P and the STAT commit; an
+        // unmask starts the waiting PATH3 DMA (under the GIF's inline-drain guard), drains one
+        // qword when the GIF is idle and no drain is running, and resumes VIF1's DMA.
+        // SchedulerNative[5] is clear across those, as across every call out of the walk.
+        private static void EmitMskpath3(X64Emitter x)
+        {
+            int g(string n) => (int)System.Runtime.InteropServices.Marshal.OffsetOf<GifRuntimeState>(n);
+            int m3p = g(nameof(GifRuntimeState.Path3MaskedByVif));
+            int inline = g(nameof(GifRuntimeState.InlineDrainInProgress));
+            int active = g(nameof(GifRuntimeState.ActivePath));
+            long sched = (long)Vif.SchedulerNative;
+            var done = new System.Collections.Generic.List<int>();
+            x.MovReg64Imm64(R10, (long)GIFx86.CurrentState);
+            x.Mov64(R10, R10, 0);
+            x.Test64RegReg(R10, R10); done.Add(x.JzRel32Placeholder());
+            x.Xor32RegReg(R9, R9);
+            x.Test32Imm(RAX, 0x8000);
+            int unmasking = x.JzRel32Placeholder();
+            x.MovReg32Imm32(R9, 1);
+            x.PatchRel32(unmasking, x.Position);
+            x.Mov32(R8, R10, m3p);                                   // was masked
+            x.MovMem32(R10, m3p, R9);
+            x.Xor32RegReg(RAX, RAX);
+            x.Test32RegReg(R9, R9);
+            int noUnmask = x.JnzRel32Placeholder();
+            x.Test32RegReg(R8, R8);
+            int noUnmask2 = x.JzRel32Placeholder();
+            x.MovReg32Imm32(RAX, 1);
+            x.PatchRel32(noUnmask, x.Position);
+            x.PatchRel32(noUnmask2, x.Position);
+            x.Push(RAX);                                             // [rsp+40]: an unmask
+            x.Push(RAX);                                             // [rsp+32]: the drain guard
+            x.SubRspImm32(32);
+            x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 6));     // CommitStat
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.CmpMem32Imm8(X64Reg.RSP, 40, 0);
+            int noWake = x.JzRel32Placeholder();
+            x.MovReg64Imm64(R11, sched);
+            x.Mov32(RAX, R11, 20);
+            x.MovMem32(X64Reg.RSP, 44, RAX);                         // SchedulerNative[5]
+            x.MovMem32Imm32(R11, 20, 0);
+            x.MovReg64Imm64(R10, (long)GIFx86.CurrentState);
+            x.Mov64(R10, R10, 0);
+            x.Mov32(RAX, R10, inline);
+            x.MovMem32(X64Reg.RSP, 32, RAX);
+            x.MovMem32Imm32(R10, inline, 1);
+            x.MovReg32Imm32(RCX, 2);
+            x.MovReg64Imm64(RAX, DmacNative.ResumeEntry);
+            x.CallReg(RAX);
+            x.MovReg64Imm64(R10, (long)GIFx86.CurrentState);
+            x.Mov64(R10, R10, 0);
+            x.Mov32(RAX, X64Reg.RSP, 32);
+            x.MovMem32(R10, inline, RAX);
+            x.Test32RegReg(RAX, RAX);
+            int noDrain = x.JnzRel32Placeholder();
+            x.CmpMem32Imm8(R10, active, 0);
+            int noDrain2 = x.JnzRel32Placeholder();
+            x.MovReg32Imm32(RCX, 1);
+            x.MovReg64Imm64(RAX, (long)(GIFx86.Path3Cells + 5));     // DrainInline(1)
+            x.Mov64(RAX, RAX, 0);
+            x.CallReg(RAX);
+            x.PatchRel32(noDrain, x.Position);
+            x.PatchRel32(noDrain2, x.Position);
+            x.MovReg32Imm32(RCX, 1);
+            x.MovReg64Imm64(RAX, DmacNative.ResumeEntry);
+            x.CallReg(RAX);
+            x.Mov32(RAX, X64Reg.RSP, 44);
+            x.MovReg64Imm64(R11, sched);
+            x.MovMem32(R11, 20, RAX);
+            x.PatchRel32(noWake, x.Position);
+            x.Mov32(RAX, X64Reg.RSP, 40);                             // EAX: an unmask woke DMA
+            x.AddRspImm32(48);
+            int out1 = x.JmpRel32Placeholder();
+            foreach (int j in done) x.PatchRel32(j, x.Position);
+            x.Xor32RegReg(RAX, RAX);
+            x.PatchRel32(out1, x.Position);
+        }
+
+        // ProcessCommand's command set: the decoded commands and the UNPACK formats.
+        private static bool IsValidVifCode(int c) =>
+            c <= 0x07 || c == 0x10 || c == 0x11 || c == 0x13 || c == 0x14 || c == 0x15 || c == 0x17 ||
+            c == 0x20 || c == 0x30 || c == 0x31 || c == 0x4A || c == 0x50 || c == 0x51 ||
+            (c >= 0x60 && c != 0x67 && c != 0x77 && c != 0x7B);
+
+        // ProcessCommand's tail for a command with the I bit this parser took (EDX 1: at the
+        // transfer's end, or leaving): PendingInterruptStall, unless the command latched as
+        // waiting (it returns first); a command with no payload latches it now, and the VPS
+        // rule for an idle unit follows; a payload command latches when the next word comes
+        // (the loop top: ProcessWord's latch for it), or keeps it pending at the end.
+        // EAX = a stall now holds. RBP the frame, RBX the unit; volatile registers.
+        private static void EmitIBitTail(X64Emitter x, int id)
+        {
+            var ret0 = new System.Collections.Generic.List<int>();
+            x.SubRspImm32(40);
+            x.MovMem32Imm32(RBP, SpillIBit, -1);
+            x.CmpMem32Imm8(RBX, St.WaitingExecCommandValid, 0); ret0.Add(x.JnzRel32Placeholder());
+            x.MovMem32Imm32(RBX, St.PendingInterruptStall, 1);
+            x.CmpMem32Imm8(RBP, SpillIBitPayload, 0);
+            int noPayload = x.JzRel32Placeholder();
+            x.Test32RegReg(RDX, RDX); ret0.Add(x.JnzRel32Placeholder());   // at the end: pending
+            EmitLatchInterrupt(x, id);
+            int stalledOut = x.JmpRel32Placeholder();
+            x.PatchRel32(noPayload, x.Position);
+            x.CmpMem32Imm8(RBX, St.PendingCommandWords, 0); ret0.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(RBX, St.PendingDirect, 0); ret0.Add(x.JnzRel32Placeholder());
+            EmitLatchInterrupt(x, id);
+            // Idle: WAIT while stalled with retained input, else IDLE.
+            x.Xor32RegReg(RCX, RCX);
+            x.Mov32(RAX, RBX, St.DeferredInputRead);
+            x.Cmp32(RAX, RBX, Off(nameof(VifRuntimeState.DeferredInputCount)));
+            int noRetained = x.JgeRel32Placeholder();
+            x.Mov32(RAX, RBX, St.StalledStop);
+            x.Or32(RAX, RBX, St.StalledForceBreak);
+            x.Or32(RAX, RBX, St.StalledInterrupt);
+            x.Test32RegReg(RAX, RAX);
+            int notStalled = x.JzRel32Placeholder();
+            x.MovReg32Imm32(RCX, 1);
+            x.PatchRel32(noRetained, x.Position);
+            x.PatchRel32(notStalled, x.Position);
+            x.MovMem32(RBX, St.Vps, RCX);
+            x.PatchRel32(stalledOut, x.Position);
+            x.Mov32(RAX, RBX, St.StalledStop);
+            x.Or32(RAX, RBX, St.StalledForceBreak);
+            x.Or32(RAX, RBX, St.StalledInterrupt);
+            int done = x.JmpRel32Placeholder();
+            foreach (int j in ret0) x.PatchRel32(j, x.Position);
+            x.Xor32RegReg(RAX, RAX);
+            x.PatchRel32(done, x.Position);
+            x.AddRspImm32(40);
+            x.Ret();
+        }
+
+        // LatchPendingInterrupt: INT and its latch; MARK's I bit raises the VIF interrupt
+        // without stalling, any other command's stalls the unit (VIS, the DMA held, VPS WAIT).
+        private static void EmitLatchInterrupt(X64Emitter x, int id)
+        {
+            x.MovMem32Imm32(RBX, St.PendingInterruptStall, 0);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.InterruptDetected)), 1);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.InterruptLatchedThisInput)), 1);
+            x.Mov32(RAX, RBX, St.Code);
+            x.Shr32Imm(RAX, 24);
+            x.And32Imm(RAX, 0x7F);
+            x.Cmp32Imm(RAX, 7);
+            int mark = x.JeRel32Placeholder();
+            x.MovMem32Imm32(RBX, St.StalledInterrupt, 1);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DmaCompletionPendingFlag)), 1);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DmaSourceChainPause)), 1);
+            x.MovMem32Imm32(RBX, St.Vps, 1);
+            x.PatchRel32(mark, x.Position);
+            x.MovReg32Imm32(RCX, 1 << (id == 0 ? 4 : 5));
+            x.MovReg64Imm64(RAX, IntcNative.RaiseEntry);
+            x.CallReg(RAX);
+        }
+
         private static void EmitWidenedFillFormatCheck(X64Emitter x, System.Collections.Generic.List<int> toGeneric,
             System.Collections.Generic.List<int> toWidened)
         {
@@ -1416,15 +1689,19 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(noFill, x.Position);
 
             // RCX = the widened vectors. R8D vector, R9D vectors, R10D destination word base.
-            // Skip mode (CL > WL): the destination vector is SpillDstOffset, stepped by one a
-            // vector and by CL - WL more after every WL (SpillPhase the write cycle).
+            // Skip mode (CL > WL): the destination vector steps by one a vector and by CL - WL
+            // more after every WL. R11D is the write cycle, and each wrap moves the word base
+            // R10D on by (CL - WL) * 4: the destination stays R8D * 4 + R10D, all in registers.
             bool skip = false;
+            void SkipWrap()
+            {
+                x.Mov32(RAX, RBP, SpillSkip);
+                x.Shl32Imm(RAX, 2);
+                x.Add32RegReg(R10, RAX);
+            }
             void Destination()
             {
-                if (skip)
-                    x.Mov32(RDX, RBP, SpillDstOffset);
-                else
-                    x.MovReg32Reg32(RDX, R8);
+                x.MovReg32Reg32(RDX, R8);
                 x.Shl32Imm(RDX, 2);
                 x.Add32RegReg(RDX, R10);
                 x.And32Imm(RDX, dataWordMask);
@@ -1435,24 +1712,19 @@ namespace PX86.PS2Emulator.HWController
             {
                 if (!skip)
                     return;
-                x.MovMem32Imm32(RBP, SpillDstOffset, 0);
-                x.MovMem32Imm32(RBP, SpillPhase, 0);
+                x.Xor32RegReg(R11, R11);
             }
-            void Next(int top)
+            // masked: the loop body keeps the write cycle itself (and wraps the base there).
+            void Next(int top, bool masked = false)
             {
-                if (skip)
+                if (skip && !masked)
                 {
-                    x.Mov32(RAX, RBP, SpillDstOffset);
-                    x.Add32Imm(RAX, 1);
-                    x.Mov32(RDX, RBP, SpillPhase);
-                    x.Add32Imm(RDX, 1);
-                    x.Cmp32(RDX, RBP, SpillWl);
+                    x.Add32Imm(R11, 1);
+                    x.Cmp32(R11, RBP, SpillWl);
                     int inCycle = x.JbRel32Placeholder();
-                    x.Xor32RegReg(RDX, RDX);
-                    x.Add32(RAX, RBP, SpillSkip);
+                    x.Xor32RegReg(R11, R11);
+                    SkipWrap();
                     x.PatchRel32(inCycle, x.Position);
-                    x.MovMem32(RBP, SpillPhase, RDX);
-                    x.MovMem32(RBP, SpillDstOffset, RAX);
                 }
                 x.Add64Imm(RCX, 16);
                 x.Add32Imm(R8, 1);
@@ -1592,8 +1864,9 @@ namespace PX86.PS2Emulator.HWController
                 x.Cmp32(R11, RBP, SpillWl);
                 int cycleOn = x.JbRel32Placeholder();
                 x.Xor32RegReg(R11, R11);
+                if (skip) SkipWrap();
                 x.PatchRel32(cycleOn, x.Position);
-                Next(maskTop);
+                Next(maskTop, true);
                 written.Add(x.JmpRel32Placeholder());
             }
         }

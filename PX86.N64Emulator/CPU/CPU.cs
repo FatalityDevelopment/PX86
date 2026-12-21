@@ -45,7 +45,7 @@ namespace PX86.N64Emulator
         // (the code-valid map's and the owner lists') addresses either.
         public const int CodeICacheEntries = RDRAMICacheEntries + SPICacheEntries;
         internal readonly VR4300.ICacheEntry* CodeICache =
-            (VR4300.ICacheEntry*)NativeMemory.AllocZeroed((nuint)CodeICacheEntries, (nuint)sizeof(VR4300.ICacheEntry));
+            (VR4300.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.VR4300_ICACHE);
         internal VR4300.ICacheEntry* RDRAMICache => CodeICache;
         internal VR4300.ICacheEntry* SPICache => CodeICache + RDRAMICacheEntries;
         internal readonly VR4300.ICacheEntry** ICachePages;

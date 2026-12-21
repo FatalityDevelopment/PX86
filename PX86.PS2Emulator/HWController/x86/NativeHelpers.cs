@@ -10,10 +10,6 @@ namespace PX86.PS2Emulator.HWController.X86
 {
     internal static unsafe class NativeHelpers
     {
-        private static readonly GCHandle eeRamHandle;
-        private static readonly GCHandle eeScratchpadHandle;
-        private static readonly GCHandle iopRamHandle;
-
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void> copy;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void> move;
         // EE RAM DMA destination: native copy chained into the native code-cache InvalidateRange.
@@ -22,6 +18,8 @@ namespace PX86.PS2Emulator.HWController.X86
         // The two copiers as native entry points, for emitted callers (SprKickX86).
         internal static long CopyRoutine => (long)copy;
         internal static long CopyToEeRoutine => (long)copyToEe;
+        internal static long MoveRoutine => (long)move;
+        internal static long InvalidateEeRangeRoutine => (long)invalidateEeRange;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ulong, nuint, ulong> fillSequence;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, void> zeroFill;
         private static readonly nint[] vifUnpackV1 = new nint[6];
@@ -54,16 +52,9 @@ namespace PX86.PS2Emulator.HWController.X86
 
         static NativeHelpers()
         {
-            // These are long-lived emulator backing stores. Pin once so every DMA
-            // can pass stable raw bases directly to generated x86 without a per-copy
-            // fixed/pin operation.
-            eeRamHandle = GCHandle.Alloc(RAM.EE, GCHandleType.Pinned);
-            eeScratchpadHandle = GCHandle.Alloc(RAM.EE_SCRATCHPAD, GCHandleType.Pinned);
-            iopRamHandle = GCHandle.Alloc(RAM.IOP, GCHandleType.Pinned);
-
-            EeRamPtr = (nuint)eeRamHandle.AddrOfPinnedObject();
-            EeScratchpadPtr = (nuint)eeScratchpadHandle.AddrOfPinnedObject();
-            IopRamPtr = (nuint)iopRamHandle.AddrOfPinnedObject();
+            EeRamPtr = (nuint)RAM.EE;
+            EeScratchpadPtr = (nuint)RAM.EE_SCRATCHPAD;
+            IopRamPtr = (nuint)RAM.IOP;
 
             copy = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void>)
                 NativeBuilder.BuildMemoryCopy();
@@ -245,8 +236,8 @@ namespace PX86.PS2Emulator.HWController.X86
             return DmaTrace.SrcHost;
         }
 
-        // ICacheEntry* of the EE main-RAM code cache (pinned for the process lifetime).
-        private static nuint EeRamCodeCache => (nuint)PX86.PS2Emulator.HWController.HWController.instance.ee.ICacheRAMPtr;
+        // JitICacheEntry* of the EE main-RAM code cache (pinned for the process lifetime).
+        private static nuint EeRamCodeCache => (nuint)PX86.PS2Emulator.HWController.HWController.instance.ee.EE_RAM_JitCache;
 
         // DMA copy into EE main RAM: native copy, then native->native InvalidateRange over
         // exactly the words written -- one bulk range per copy.
@@ -310,6 +301,38 @@ namespace PX86.PS2Emulator.HWController.X86
                 DmaTrace.WatchWrite(dstAddr, size, srcAddr, SourceKind(srcMemPtr), file, line);
         }
 
+        // Between a RAM region and a managed array.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void CopyUnmanaged<TDestination>(
+            uint* source,
+            uint sourceByteOffset,
+            TDestination[] destination,
+            uint destinationByteOffset,
+            uint size,
+            [CallerFilePath] string file = "",
+            [CallerLineNumber] int line = 0)
+            where TDestination : unmanaged
+        {
+            fixed (TDestination* destinationPtr = destination)
+                Copy((nuint)source, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size, file, line);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void CopyUnmanaged<TSource>(
+            TSource[] source,
+            uint sourceByteOffset,
+            uint* destination,
+            uint destinationByteOffset,
+            uint size,
+            [CallerFilePath] string file = "",
+            [CallerLineNumber] int line = 0)
+            where TSource : unmanaged
+        {
+            fixed (TSource* sourcePtr = source)
+                Copy((nuint)sourcePtr, sourceByteOffset, (nuint)destination, destinationByteOffset, size, file, line);
+        }
+
+        // Between managed arrays, neither of them emulated RAM.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void CopyUnmanaged<TSource, TDestination>(
             TSource[] source,
@@ -328,17 +351,6 @@ namespace PX86.PS2Emulator.HWController.X86
                 copy((nuint)sourcePtr, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size);
             }
 
-            if (ReferenceEquals(destination, RAM.EE) || DmaTrace.WatchesArray((object)destination as uint[]))
-            {
-                byte kind = ReferenceEquals(source, RAM.EE) ? DmaTrace.SrcEe
-                          : ReferenceEquals(source, RAM.EE_SCRATCHPAD) ? DmaTrace.SrcSpr
-                          : ReferenceEquals(source, RAM.IOP) ? DmaTrace.SrcIop
-                          : DmaTrace.SrcHost;
-                if (ReferenceEquals(destination, RAM.EE))
-                    DmaTrace.Record(destinationByteOffset, size, sourceByteOffset, kind, file, line);
-                if (DmaTrace.WatchesArray((object)destination as uint[]))
-                    DmaTrace.WatchWrite(destinationByteOffset, size, sourceByteOffset, kind, file, line);
-            }
         }
 
 
@@ -460,6 +472,14 @@ namespace PX86.PS2Emulator.HWController.X86
                 remaining -= chunk;
                 offset = 0;
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ulong FillSequence(ulong* destination, int elementOffset, ulong firstValue, int elementCount)
+        {
+            if (elementCount <= 0)
+                return firstValue;
+            return fillSequence((nuint)destination, (nuint)(elementOffset * sizeof(ulong)), firstValue, (nuint)elementCount);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

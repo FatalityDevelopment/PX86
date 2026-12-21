@@ -1,3 +1,5 @@
+using PX86.Input;
+
 ﻿using System;
 namespace PX86.Menus.ConsoleSettings
 {
@@ -39,6 +41,27 @@ namespace PX86.Menus.ConsoleSettings
         """;
 
         private bool customizeKeys;
+
+        // Four controller ports, each with a standard controller.
+        public static readonly ControllerLayout Pad = new("N64 Controller", 4,
+            new PadControl("A", "a", "Buttons", "A"),
+            new PadControl("B", "b", "Buttons", "X"),
+            new PadControl("Z", "z", "Buttons", "LT"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("L", "l", "Buttons", "LB"),
+            new PadControl("R", "r", "Buttons", "RB"),
+            new PadControl("C-Up", "c_up", "C Buttons", "RS Up"),
+            new PadControl("C-Down", "c_down", "C Buttons", "RS Down"),
+            new PadControl("C-Left", "c_left", "C Buttons", "RS Left"),
+            new PadControl("C-Right", "c_right", "C Buttons", "RS Right"),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up"),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down"),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left"),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right"),
+            new PadControl("Up", "analog_up", "Analog Stick", "LS Up", true),
+            new PadControl("Down", "analog_down", "Analog Stick", "LS Down", true),
+            new PadControl("Left", "analog_left", "Analog Stick", "LS Left", true),
+            new PadControl("Right", "analog_right", "Analog Stick", "LS Right", true));
         private readonly Func<(int Width, int Height)> nativeSize;
 
         private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
@@ -85,10 +108,11 @@ namespace PX86.Menus.ConsoleSettings
         {
             this.nativeSize = nativeSize;
             Section("Controller");
+            InputMode(Pad);
             Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys,
-                captionWhen: () => customizeKeys ? "Close" : "Customize");
-            Heading("Controller Layout", () => customizeKeys);
-            PositionedBindings(() => customizeKeys, 370,
+                captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
+            Heading("Controller Layout", () => customizeKeys && KeyboardMode);
+            PositionedBindings(() => customizeKeys && KeyboardMode, 370,
                 ("L", "key_l", 55, 5),
                 ("R", "key_r", 365, 5),
                 ("Start", "key_start", 211, 45),
@@ -107,8 +131,9 @@ namespace PX86.Menus.ConsoleSettings
                 ("Stick Right", "key_analog_right", 255, 285),
                 ("Stick Down", "key_analog_down", 190, 325),
                 ("Z", "key_z", 365, 285));
-            Slider("analog_input_level", "Analog Stick Input", 100, visible: () => customizeKeys);
-            PartialStick("key_analog_partial", "analog_partial_level", () => customizeKeys);
+            Slider("analog_input_level", "Analog Stick Input", 100, visible: () => customizeKeys && KeyboardMode);
+            PartialStick("key_analog_partial", "analog_partial_level", () => customizeKeys && KeyboardMode);
+            ControllerPortRows();
             Section("Hardware");
             Toggle("expansion_pak_enabled", "Expansion Pak (8 MB)", true);
             Dropdown("controller_1_pak", "Controller 1 Accessory", "None", ["None", "Controller Pak"]);

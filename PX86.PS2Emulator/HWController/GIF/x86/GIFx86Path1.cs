@@ -23,13 +23,12 @@ namespace PX86.PS2Emulator.HWController
     //    - before anything is done (the conditions under which XgkickPath1Staged would
     //      queue the batch, a VU1 worker thread, a disabled path): the whole call is
     //      NativeXgkickPublish's;
-    //    - at a run boundary (an IMAGE run, an A+D run holding SIGNAL/FINISH/LABEL, a
-    //      per-register PACKED run, a GS call off the direct Vulkan path, an IMAGE
-    //      transfer in flight, leftovers, other paths queued): the rest is
-    //      Gif.ContinueStagedPath1's, from that qword, with the state exactly as the
-    //      managed walk would have left it there;
-    //    - after the tail, a FINISH/PATH3 interrupt, the VIF1 wake-up or the end of
-    //      the transfer retiring PATH1: Gif.FinishStagedPath1/EndPath1XgkickTransfer.
+    //  At a run boundary (an IMAGE run, an A+D run holding SIGNAL/FINISH/LABEL, a per-
+    //  register PACKED run, a GS call off the direct Vulkan path, an IMAGE transfer in
+    //  flight, leftovers, other paths queued) the rest is ContinueStagedPath1, emitted: the
+    //  drain's step entry for the tag and the runs, the PATH1 ring for what is left, its
+    //  tail or the full drain. After the tail, FinishStagedPath1 and EndPath1XgkickTransfer
+    //  are emitted too; only the GS's own FinishIrq is a call out.
     //
     //  Stat commits inside the batch are deferred exactly as BeginStatCommitBatch defers
     //  them; the one commit at the end is CommitStat's.
@@ -89,14 +88,16 @@ namespace PX86.PS2Emulator.HWController
             internal static readonly int Path2TransferEndPending = G(nameof(GifRuntimeState.Path2TransferEndPending));
             internal static readonly int Path3DrainWake = G(nameof(GifRuntimeState.Path3DrainWake));
             internal static readonly int RetiredTotal = G(nameof(GifRuntimeState.RetiredTotal));
-            internal static int PathCount => BuildPath == 1 ? Path1Count : Path2Count;
-            internal static int PathQueued => BuildPath == 1 ? Path1Queued : Path2Queued;
-            internal static int PathStagedPending => BuildPath == 1 ? Path1StagedPending : Path2StagedPending;
-            internal static int ExpectingTag => P(BuildPath, nameof(GifPathNative.ExpectingTag));
+            internal static int PathCount => BuildPath == 1 ? Path1Count : BuildPath == 2 ? Path2Count : Path3Count;
+            internal static int PathQueued => BuildPath == 1 ? Path1Queued : BuildPath == 2 ? Path2Queued : Path3Queued;
+            internal static int PathStagedPending => BuildPath == 1 ? Path1StagedPending :
+                BuildPath == 2 ? Path2StagedPending : throw new InvalidOperationException("PATH3 has no staged input");
+            // PATH3's ExpectingTag/Eop live in GifRuntimeState (GifPathState.BindFlags).
+            internal static int ExpectingTag => BuildPath == 3 ? Path3ExpectingTag : P(BuildPath, nameof(GifPathNative.ExpectingTag));
             internal static int Nloop => P(BuildPath, nameof(GifPathNative.Nloop));
             internal static int Regs => P(BuildPath, nameof(GifPathNative.Regs));
             internal static int Format => P(BuildPath, nameof(GifPathNative.Format));
-            internal static int Eop => P(BuildPath, nameof(GifPathNative.Eop));
+            internal static int Eop => BuildPath == 3 ? Path3Eop : P(BuildPath, nameof(GifPathNative.Eop));
             internal static int RegIndex => P(BuildPath, nameof(GifPathNative.RegIndex));
             internal static int RegsConsumedInLoop => P(BuildPath, nameof(GifPathNative.RegsConsumedInLoop));
             internal static int SingleReg => P(BuildPath, nameof(GifPathNative.SingleReg));
@@ -185,10 +186,6 @@ namespace PX86.PS2Emulator.HWController
             Mark(x, "precheck");
 
             long managedPublish = (long)(delegate* unmanaged[Cdecl]<int, ulong*, void>)&PX86.PS2Emulator.VU.VU1.VU1_JITx86.NativeXgkickPublish;
-            long resume = (long)(delegate* unmanaged[Cdecl]<int, ulong*, int, int, void>)&PX86.PS2Emulator.VU.VU1.VU1_JITx86.NativeXgkickPublishResume;
-            long finish = (long)(delegate* unmanaged[Cdecl]<int, void>)&PX86.PS2Emulator.VU.VU1.VU1_JITx86.NativeXgkickPublishFinish;
-            long path2Resume = (long)(delegate* unmanaged[Cdecl]<ulong*, int, int, int, void>)&Gif.NativePath2Resume;
-            long path2Finish = (long)(delegate* unmanaged[Cdecl]<int, int, int, void>)&Gif.NativePath2Finish;
 
             // ---- before anything is touched: what XgkickPath1Staged would queue, and
             // what only managed code can do, is NativeXgkickPublish's whole call. RCX and
@@ -410,7 +407,8 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RAX, R15, P1.SingleReg);
             x.Cmp32Imm(RAX, RegAd);
             int singleAd = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, RegNop); toHandover.Add(x.JeRel32Placeholder());  // per-qword NOPs
+            x.Cmp32Imm(RAX, RegNop);
+            int singleNop = x.JeRel32Placeholder();
             // Any other register: WritePackedRegisterQwords(available, DecodedRegs, 1, 0).
             EmitGate(x, toHandover);
             EmitRunWords(x);
@@ -426,7 +424,20 @@ namespace PX86.PS2Emulator.HWController
             EmitBarrierScan(x, toHandover);
             EmitGate(x, toHandover);
             EmitAdRun(x, callRunFront);
+            int singleTail2 = x.JmpRel32Placeholder();
+            // NOP: the per-qword walk (WriteQword128 -> ConsumePackedQword) writes no register,
+            // only counts the loops down; its FIFO count goes up and back down each qword,
+            // except that at capacity the first qword's increment is refused and its decrement
+            // is not. Its per-qword stat commits are the batch's one commit.
+            x.PatchRel32(singleNop, x.Position);
+            x.CmpMem32Imm8(R15, P1.FifoQwc, 16);                          // FIFO_QWC_CAPACITY
+            int nopFifoBelow = x.JlRel32Placeholder();
+            x.Mov32(RAX, R15, P1.FifoQwc);
+            x.Sub32Imm(RAX, 1);
+            x.MovMem32(R15, P1.FifoQwc, RAX);
+            x.PatchRel32(nopFifoBelow, x.Position);
             x.PatchRel32(singleTail, x.Position);
+            x.PatchRel32(singleTail2, x.Position);
             x.Mov32(RAX, R15, P1.Nloop);
             x.Sub32RegReg(RAX, RBP);
             x.MovMem32(R15, P1.Nloop, RAX);
@@ -756,6 +767,109 @@ namespace PX86.PS2Emulator.HWController
                 x.CmpMem32Imm8(R15, P1.Path2Count, 0); toHandover.Add(x.JnzRel32Placeholder());
                 x.CmpMem32Imm8(R15, P1.Path3Count, 0); toHandover.Add(x.JnzRel32Placeholder());
 
+                // ---- FinishStagedPath1, TryFinishEndedPath1Xgkick, EndPath1XgkickTransfer ----
+                // (R15 the GIF, R14 the GS front, RDI VU1's state, RSI the flags: 1 processed,
+                // 2 the transfer ends, 4 the tag step pending.)
+                void ResumeVif1IfParked()
+                {
+                    x.Mov64(RAX, R15, P1.Vif1GifWait);
+                    x.Test64RegReg(RAX, RAX);
+                    int unknown = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(RAX, 0, 0);
+                    int notParked = x.JzRel32Placeholder();
+                    x.MovReg32Imm32(RCX, 1);
+                    x.MovReg64Imm64(RAX, DmacNative.ResumeEntry);
+                    x.CallReg(RAX);
+                    x.PatchRel32(unknown, x.Position);
+                    x.PatchRel32(notParked, x.Position);
+                }
+                void FinishStagedPath1()
+                {
+                    x.CmpMem32Imm8(R15, P1.Path3FinishAfterDrain, 0);
+                    int noP3 = x.JzRel32Placeholder();
+                    x.MovMem32Imm32(R15, P1.Path3FinishAfterDrain, 0);
+                    int callIrq = x.JmpRel32Placeholder();
+                    x.PatchRel32(noP3, x.Position);
+                    x.Test32Imm(RSI, 1);
+                    int noIrq = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0);
+                    int noIrq2 = x.JzRel32Placeholder();
+                    x.PatchRel32(callIrq, x.Position);
+                    x.MovReg64Imm64(RAX, (long)(delegate* unmanaged<void>)&GsFinishIrq);
+                    x.CallReg(RAX);
+                    x.PatchRel32(noIrq, x.Position);
+                    x.PatchRel32(noIrq2, x.Position);
+                    x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0);
+                    int noWake = x.JzRel32Placeholder();
+                    x.MovMem32Imm32(R15, P1.Vif1ResumePending, 0);
+                    ResumeVif1IfParked();
+                    x.PatchRel32(noWake, x.Position);
+                }
+                // Jumps to `taken` when it settled PATH1 (returned true), else falls through.
+                void TryFinishEndedPath1(List<int> taken)
+                {
+                    var no = new List<int>();
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 1); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.SignalStalled, 0); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.Path1StagedPending, 0); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.Path1Count, 0); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.PendingPath1Publications, 0); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(RDI, P1.VEnabled, 0); no.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.ExpectingTag, 0);
+                    int trunc = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R15, P1.Nloop, 0);
+                    int trunc2 = x.JnzRel32Placeholder();
+                    x.CmpMem32Imm8(R15, P1.Eop, 0);
+                    int trunc3 = x.JzRel32Placeholder();
+                    EmitClearActivePath1(x);                                 // ClearActivePathIfComplete(1)
+                    taken.Add(x.JmpRel32Placeholder());
+                    x.PatchRel32(trunc, x.Position);
+                    x.PatchRel32(trunc2, x.Position);
+                    x.PatchRel32(trunc3, x.Position);
+                    // The producer ended with no input left: the parser's unfinished tail goes.
+                    x.MovMem32Imm32(R15, P1.DecodeKeyValid, 0);
+                    x.MovMem32Imm32(R15, P1.ExpectingTag, 1);
+                    x.MovMem32Imm32(R15, P1.Nloop, 0);
+                    x.MovMem32Imm32(R15, P1.Regs, 0);
+                    x.MovMem32Imm32(R15, P1.Format, 0);
+                    x.MovMem32Imm32(R15, P1.Eop, 0);
+                    x.MovMem64Imm32(R15, P1.RegList, 0);
+                    x.MovMem32Imm32(R15, P1.RegIndex, 0);
+                    x.MovMem32Imm32(R15, P1.RegsConsumedInLoop, 0);
+                    x.MovMem32Imm32(R15, P1.SingleReg, 0);
+                    x.MovMem32Imm32(R15, P1.BatchablePackedPattern, 0);
+                    x.MovMem32Imm32(R15, P1.AllAdPattern, 0);
+                    x.MovMem32Imm32(R15, P1.Cnt, 0);
+                    x.MovMem32Imm32(R15, P1.ActivePath, 0);
+                    x.MovMem32Imm32(R15, P1.Path1Queued, 0);
+                    x.MovMem32Imm32(R15, P1.Vif1ResumePending, 1);
+                    EmitQueuedFlag(x, P1.Path1Count, P1.Path1Queued);
+                    EmitQueuedFlag(x, P1.Path2Count, P1.Path2Queued);
+                    EmitQueuedFlag(x, P1.Path3Count, P1.Path3Queued);
+                    EmitCommitStatMaybeBatched(x);
+                    taken.Add(x.JmpRel32Placeholder());
+                    foreach (int j in no) x.PatchRel32(j, x.Position);
+                }
+                void EndPath1XgkickTransfer()
+                {
+                    var settled = new List<int>();
+                    TryFinishEndedPath1(settled);
+                    int notSettled = x.JmpRel32Placeholder();
+                    foreach (int j in settled) x.PatchRel32(j, x.Position);
+                    ResumeVif1IfParked();
+                    x.PatchRel32(notSettled, x.Position);
+                }
+                // The XGKICK shim's tail around either: XgkickCountPending cleared, the end of
+                // the transfer when this batch is its last.
+                void XgkickTail()
+                {
+                    x.MovMem32Imm32(RDI, P1.VCountPending, 0);
+                    x.Test32Imm(RSI, 2);
+                    int notEnd = x.JzRel32Placeholder();
+                    EndPath1XgkickTransfer();
+                    x.PatchRel32(notEnd, x.Position);
+                }
+
                 // ---- the tail, nothing else queued ----
                 // activePath == 1 && !XgkickActive: TryFinishEndedPath1Xgkick.
                 var skipFinish = new List<int>();
@@ -845,9 +959,8 @@ namespace PX86.PS2Emulator.HWController
                 x.CmpMem32Imm8(R15, P1.PendingPath1Publications, 0); noFinish.Add(x.JnzRel32Placeholder());
                 x.CmpMem32Imm8(RDI, P1.VEnabled, 0); noFinish.Add(x.JnzRel32Placeholder());
                 foreach (int j in callFinish) x.PatchRel32(j, x.Position);
-                x.MovReg32Reg32(RCX, RSI);
-                x.MovReg64Imm64(RAX, finish);
-                x.CallReg(RAX);
+                FinishStagedPath1();
+                XgkickTail();
                 int toEpilogue = x.JmpRel32Placeholder();
                 foreach (int j in noFinish) x.PatchRel32(j, x.Position);
                 x.MovMem32Imm32(RDI, P1.VCountPending, 0);
@@ -868,12 +981,120 @@ namespace PX86.PS2Emulator.HWController
                     x.MovMem32(RDI, P1.VPublishTaken, R12);
                     x.PatchRel32(notShort, x.Position);
                 }
-                x.MovReg32Reg32(RCX, R12);
-                x.MovReg64Reg64(RDX, R13);
-                x.MovReg32Reg32(R8, RBX);
-                x.MovReg32Reg32(R9, RSI);
-                x.MovReg64Imm64(RAX, resume);
-                x.CallReg(RAX);
+                // ContinueStagedPath1: an idle GIF takes the tag first; PATH1 owning it walks a
+                // run; the rest waits in the ring. Nothing else queued: the ring drain's tail for
+                // an emptied PATH1; else the full drain arbitrates the rest.
+                {
+                    x.Test32Imm(RSI, 4);
+                    int noTag = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 0);
+                    int noTag2 = x.JnzRel32Placeholder();
+                    x.MovReg32Reg32(RAX, R12);
+                    x.Sub32Imm(RAX, 1);
+                    x.MovMem32(R15, P1.Path1StagedPending, RAX);
+                    x.MovReg32Imm32(RCX, 1);
+                    x.MovReg64Reg64(RDX, R13);
+                    x.MovReg32Imm32(R8, 1);
+                    x.MovReg32Imm32(R9, 1);                                  // WriteFifo128ForPath
+                    x.MovReg64Imm64(RAX, (long)StepCell);
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.MovReg32Imm32(RBX, 1);
+                    x.Or32Imm(RSI, 1);
+                    x.PatchRel32(noTag, x.Position);
+                    x.PatchRel32(noTag2, x.Position);
+                    var noRun = new List<int>();
+                    x.Cmp32RegReg(RBX, R12); noRun.Add(x.JgeRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 1); noRun.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.Stopped, 0); noRun.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); noRun.Add(x.JnzRel32Placeholder());
+                    x.MovReg32Reg32(R8, R12);
+                    x.Sub32RegReg(R8, RBX);
+                    x.MovMem32(R15, P1.Path1StagedPending, R8);
+                    x.MovReg32Reg32(RDX, RBX);
+                    x.Shl64Imm(RDX, 4);
+                    x.Add64RegReg(RDX, R13);
+                    x.MovReg32Imm32(RCX, 1);
+                    x.Xor32RegReg(R9, R9);                                   // DrainOneRun
+                    x.MovReg64Imm64(RAX, (long)StepCell);
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.Test32RegReg(RAX, RAX); noRun.Add(x.JzRel32Placeholder());
+                    x.Add32RegReg(RBX, RAX);
+                    x.Or32Imm(RSI, 1);
+                    foreach (int j in noRun) x.PatchRel32(j, x.Position);
+                    x.MovMem32Imm32(R15, P1.Path1StagedPending, 0);
+                    x.Cmp32RegReg(RBX, R12);
+                    int noLeft = x.JgeRel32Placeholder();
+                    x.MovReg32Reg32(RDX, R12);
+                    x.Sub32RegReg(RDX, RBX);
+                    x.MovReg32Reg32(RCX, RBX);
+                    x.Shl64Imm(RCX, 4);
+                    x.Add64RegReg(RCX, R13);
+                    x.MovReg64Imm64(RAX, (long)(Path3Cells + 10));          // Path1RawEnqueue
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.PatchRel32(noLeft, x.Position);
+                    x.Mov32(RAX, R15, P1.Path1Count);
+                    x.Or32(RAX, R15, P1.Path2Count);
+                    x.Or32(RAX, R15, P1.Path3Count);
+                    int others = x.JnzRel32Placeholder();
+                    // Nothing else queued.
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 1);
+                    int noTry = x.JnzRel32Placeholder();
+                    x.CmpMem32Imm8(RDI, P1.VEnabled, 0);
+                    int noTry2 = x.JnzRel32Placeholder();
+                    var tried = new List<int>();
+                    TryFinishEndedPath1(tried);
+                    foreach (int j in tried) x.PatchRel32(j, x.Position);
+                    x.PatchRel32(noTry, x.Position);
+                    x.PatchRel32(noTry2, x.Position);
+                    EmitQueuedFlag(x, P1.Path1Count, P1.Path1Queued);
+                    EmitQueuedFlag(x, P1.Path2Count, P1.Path2Queued);
+                    EmitQueuedFlag(x, P1.Path3Count, P1.Path3Queued);
+                    {
+                        int savedBuild = P1.BuildPath;
+                        var released = new List<int>();
+                        for (int p = 1; p <= 3; p++)
+                        {
+                            P1.BuildPath = p;
+                            x.CmpMem32Imm8(R15, P1.ActivePath, (sbyte)p);
+                            int notThis = x.JnzRel32Placeholder();
+                            x.CmpMem32Imm8(R15, P1.Nloop, 0);
+                            released.Add(x.JnzRel32Placeholder());
+                            x.CmpMem32Imm8(R15, P1.Eop, 0);
+                            released.Add(x.JzRel32Placeholder());
+                            x.MovMem32Imm32(R15, P1.ActivePath, 0);
+                            released.Add(x.JmpRel32Placeholder());
+                            x.PatchRel32(notThis, x.Position);
+                        }
+                        foreach (int j in released) x.PatchRel32(j, x.Position);
+                        P1.BuildPath = savedBuild;
+                    }
+                    EmitCommitStatMaybeBatched(x);
+                    EmitEndStatBatch(x);
+                    x.MovMem32Imm32(R15, P1.InlineDrainInProgress, 0);
+                    FinishStagedPath1();
+                    int continued = x.JmpRel32Placeholder();
+                    // Other work waits: the full drain arbitrates it.
+                    x.PatchRel32(others, x.Position);
+                    EmitEndStatBatch(x);
+                    x.MovMem32Imm32(R15, P1.InlineDrainInProgress, 0);
+                    x.MovReg32Imm32(RCX, int.MaxValue);
+                    x.MovReg64Imm64(RAX, (long)(Path3Cells + 5));           // DrainInline
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.Test32Imm(RSI, 1);
+                    int noIrq = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0);
+                    int noIrq2 = x.JzRel32Placeholder();
+                    x.MovReg64Imm64(RAX, (long)(delegate* unmanaged<void>)&GsFinishIrq);
+                    x.CallReg(RAX);
+                    x.PatchRel32(noIrq, x.Position);
+                    x.PatchRel32(noIrq2, x.Position);
+                    x.PatchRel32(continued, x.Position);
+                    XgkickTail();
+                }
 
                 foreach (int j in toEpilogues) x.PatchRel32(j, x.Position);
                 // The GIF's PATH1 admission as it now stands, for VU1's drain (which cleared its
@@ -931,6 +1152,7 @@ namespace PX86.PS2Emulator.HWController
                 x.MovMem32Imm32(R15, P1.Path2StagedPending, 0);
 
                 // ---- AdvanceQueuedPathsCore's tail, as Path2StagedFrom runs it ----
+                int tailEntry = x.Position;
                 EmitQueuedFlag(x, P1.Path1Count, P1.Path1Queued);
                 EmitQueuedFlag(x, P1.Path2Count, P1.Path2Queued);
                 EmitQueuedFlag(x, P1.Path3Count, P1.Path3Queued);
@@ -948,31 +1170,51 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(noSettle, x.Position);
                 x.PatchRel32(noSettle2, x.Position);
                 x.PatchRel32(noSettle3, x.Position);
-                // A finished packet releases the GIF (only PATH2 can own it here).
-                x.CmpMem32Imm8(R15, P1.ActivePath, 2);
-                int noRelease = x.JnzRel32Placeholder();
-                x.CmpMem32Imm8(R15, P1.Nloop, 0);
-                int noRelease2 = x.JnzRel32Placeholder();
-                x.CmpMem32Imm8(R15, P1.Eop, 0);
-                int noRelease3 = x.JzRel32Placeholder();
-                x.MovMem32Imm32(R15, P1.ActivePath, 0);
-                x.PatchRel32(noRelease, x.Position);
-                x.PatchRel32(noRelease2, x.Position);
-                x.PatchRel32(noRelease3, x.Position);
+                // A finished packet releases the GIF (whichever path owns it).
+                {
+                    int savedBuild = P1.BuildPath;
+                    var released = new List<int>();
+                    for (int p = 1; p <= 3; p++)
+                    {
+                        P1.BuildPath = p;
+                        x.CmpMem32Imm8(R15, P1.ActivePath, (sbyte)p);
+                        int notThis = x.JnzRel32Placeholder();
+                        x.CmpMem32Imm8(R15, P1.Nloop, 0);
+                        released.Add(x.JnzRel32Placeholder());
+                        x.CmpMem32Imm8(R15, P1.Eop, 0);
+                        released.Add(x.JzRel32Placeholder());
+                        x.MovMem32Imm32(R15, P1.ActivePath, 0);
+                        released.Add(x.JmpRel32Placeholder());
+                        x.PatchRel32(notThis, x.Position);
+                    }
+                    foreach (int j in released) x.PatchRel32(j, x.Position);
+                    P1.BuildPath = savedBuild;
+                }
                 Mark(x, "commit");
                 x.MovMem32Imm32(R15, P1.StatCommitBatchDepth, 0);
                 x.MovMem32Imm32(R15, P1.StatCommitPending, 0);
                 EmitCommitStat(x);
-                // FinishIrq when it has something to resolve: managed, with the rest of the tail.
-                var managedTail = new List<int>();
-                x.CmpMem32Imm8(R15, P1.Path3FinishAfterDrain, 0);
-                int noP3Finish = x.JzRel32Placeholder();
-                x.CmpMem32Imm8(R15, P1.Path3Count, 0); managedTail.Add(x.JzRel32Placeholder());
-                x.PatchRel32(noP3Finish, x.Position);
-                x.Test32Imm(RSI, 1);
-                int notProcessed = x.JzRel32Placeholder();
-                x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0); managedTail.Add(x.JnzRel32Placeholder());
-                x.PatchRel32(notProcessed, x.Position);
+                // FinishIrq when it has something to resolve (the GS's own).
+                {
+                    var finishIrq = new List<int>();
+                    x.CmpMem32Imm8(R15, P1.Path3FinishAfterDrain, 0);
+                    int noP3Finish = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R15, P1.Path3Count, 0);
+                    int p3Busy = x.JnzRel32Placeholder();
+                    x.MovMem32Imm32(R15, P1.Path3FinishAfterDrain, 0);
+                    finishIrq.Add(x.JmpRel32Placeholder());
+                    x.PatchRel32(noP3Finish, x.Position);
+                    x.PatchRel32(p3Busy, x.Position);
+                    x.Test32Imm(RSI, 1);
+                    int notProcessed = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(R14, P1.FGsFinishPending, 0);
+                    int noFinish = x.JzRel32Placeholder();
+                    foreach (int j in finishIrq) x.PatchRel32(j, x.Position);
+                    x.MovReg64Imm64(RAX, (long)(delegate* unmanaged<void>)&GsFinishIrq);
+                    x.CallReg(RAX);
+                    x.PatchRel32(notProcessed, x.Position);
+                    x.PatchRel32(noFinish, x.Position);
+                }
                 // Admission credit returned: VIF1 may be parked on the GIF window.
                 x.Cmp32Imm(RBX, 0);
                 int noneTaken = x.JzRel32Placeholder();
@@ -988,56 +1230,100 @@ namespace PX86.PS2Emulator.HWController
                 x.Add64RegReg(RCX, RAX);
                 x.MovMem64(R15, P1.RetiredTotal, RCX);
                 x.MovMem32Imm32(R15, P1.InlineDrainInProgress, 0);
-                // ResumeDrainedDma: managed only for a parked VIF1 or a PATH3 DMA to wake.
-                x.CmpMem32Imm8(R15, P1.Path3DrainWake, 0);
-                int noP3Wake = x.JzRel32Placeholder();
-                x.CmpMem32Imm8(R15, P1.Path3Count, 0);
-                int resumeManaged = x.JzRel32Placeholder();
-                x.PatchRel32(noP3Wake, x.Position);
-                x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0);
-                var p2Done = new List<int> { x.JzRel32Placeholder() };
-                x.Mov64(RAX, R15, P1.Vif1GifWait);
-                x.Test64RegReg(RAX, RAX);
-                int waitUnknown = x.JzRel32Placeholder();
-                x.CmpMem32Imm8(RAX, 0, 0);
-                int parked = x.JnzRel32Placeholder();
-                x.MovMem32Imm32(R15, P1.Vif1ResumePending, 0);
-                p2Done.Add(x.JmpRel32Placeholder());
-                // Managed: ResumeDrainedDma alone (mode 1), or the whole rest from FinishIrq (mode 0).
-                x.PatchRel32(resumeManaged, x.Position);
-                x.PatchRel32(waitUnknown, x.Position);
-                x.PatchRel32(parked, x.Position);
-                x.MovReg32Imm32(RCX, 1);
-                x.Xor32RegReg(RDX, RDX);
-                x.Xor32RegReg(R8, R8);
-                x.MovReg64Imm64(RAX, path2Finish);
-                x.CallReg(RAX);
-                p2Done.Add(x.JmpRel32Placeholder());
-                foreach (int j in managedTail) x.PatchRel32(j, x.Position);
-                x.Xor32RegReg(RCX, RCX);
-                x.MovReg32Reg32(RDX, RSI);
-                x.And32Imm(RDX, 1);
-                x.MovReg32Reg32(R8, RBX);
-                x.MovReg64Imm64(RAX, path2Finish);
-                x.CallReg(RAX);
-                p2Done.Add(x.JmpRel32Placeholder());
+                // ResumeDrainedDma: a parked VIF1 (its GIF-wait cell; unknown, there is no VIF1),
+                // then a PATH3 DMA held until PATH3 took everything it queued.
+                var p2Done = new List<int>();
+                {
+                    x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0);
+                    int noVif = x.JzRel32Placeholder();
+                    x.MovMem32Imm32(R15, P1.Vif1ResumePending, 0);
+                    x.Mov64(RAX, R15, P1.Vif1GifWait);
+                    x.Test64RegReg(RAX, RAX);
+                    int unknown = x.JzRel32Placeholder();
+                    x.CmpMem32Imm8(RAX, 0, 0);
+                    int notParked = x.JzRel32Placeholder();
+                    x.MovReg32Imm32(RCX, 1);
+                    x.MovReg64Imm64(RAX, DmacNative.ResumeEntry);
+                    x.CallReg(RAX);
+                    x.PatchRel32(noVif, x.Position);
+                    x.PatchRel32(unknown, x.Position);
+                    x.PatchRel32(notParked, x.Position);
+                    x.CmpMem32Imm8(R15, P1.Path3DrainWake, 0);
+                    p2Done.Add(x.JzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.Path3Count, 0);
+                    p2Done.Add(x.JnzRel32Placeholder());
+                    x.MovMem32Imm32(R15, P1.Path3DrainWake, 0);
+                    x.MovReg32Imm32(RCX, 2);
+                    x.MovReg64Imm64(RAX, DmacNative.ResumeEntry);            // Dmac.ResumeGifPath3
+                    x.CallReg(RAX);
+                    p2Done.Add(x.JmpRel32Placeholder());
+                }
 
-                // ---- hand the rest to Path2StagedFrom ----
+                // ---- Path2StagedFrom from a run boundary ----
+                // While qwords are left and the GIF neither stopped nor yields: an idle GIF takes
+                // the next tag (the arbitration step), PATH2 owning it walks a run; anything else
+                // owning it ends the walk. The rest waits in the ring, then the same tail.
                 Mark(x, "handover");
                 foreach (int j in handover2) x.PatchRel32(j, x.Position);
                 foreach (int j in toHandoverTag) x.PatchRel32(j, x.Position);
                 foreach (int j in toHandover) x.PatchRel32(j, x.Position);
-                x.MovReg64Reg64(RCX, R13);
-                x.MovReg32Reg32(RDX, R12);
-                x.MovReg32Reg32(R8, RBX);
-                x.MovReg32Reg32(R9, RSI);
-                x.And32Imm(R9, 1);                               // processed
-                x.Test32Imm(RSI, 0x100);
-                int notHl2 = x.JzRel32Placeholder();
-                x.Or32Imm(R9, 2);                                // DIRECTHL
-                x.PatchRel32(notHl2, x.Position);
-                x.MovReg64Imm64(RAX, path2Resume);
-                x.CallReg(RAX);
+                {
+                    var staged = new List<int>();
+                    int stagedLoop = x.Position;
+                    x.Cmp32RegReg(RBX, R12);
+                    staged.Add(x.JgeRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.Stopped, 0); staged.Add(x.JnzRel32Placeholder());
+                    x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); staged.Add(x.JnzRel32Placeholder());
+                    x.MovReg32Reg32(RAX, R12);
+                    x.Sub32RegReg(RAX, RBX);                                 // qwords left
+                    x.MovReg32Reg32(RDX, RBX);
+                    x.Shl64Imm(RDX, 4);
+                    x.Add64RegReg(RDX, R13);                                 // their words
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 0);
+                    int owned = x.JnzRel32Placeholder();
+                    x.Sub32Imm(RAX, 1);
+                    x.MovMem32(R15, P1.Path2StagedPending, RAX);
+                    x.MovReg32Imm32(RCX, 2);
+                    x.MovReg32Imm32(R8, 1);
+                    x.MovReg32Imm32(R9, 1);                                  // WriteFifo128ForPath
+                    x.MovReg64Imm64(RAX, (long)StepCell);
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.Add32Imm(RBX, 1);
+                    x.Or32Imm(RSI, 1);
+                    x.PatchRel32(x.JmpRel32Placeholder(), stagedLoop);
+                    x.PatchRel32(owned, x.Position);
+                    x.CmpMem32Imm8(R15, P1.ActivePath, 2);
+                    staged.Add(x.JnzRel32Placeholder());
+                    x.MovMem32(R15, P1.Path2StagedPending, RAX);
+                    x.MovReg32Imm32(RCX, 2);
+                    x.MovReg32Reg32(R8, RAX);
+                    x.Xor32RegReg(R9, R9);                                   // DrainOneRun
+                    x.MovReg64Imm64(RAX, (long)StepCell);
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.Test32RegReg(RAX, RAX);
+                    staged.Add(x.JzRel32Placeholder());
+                    x.Add32RegReg(RBX, RAX);
+                    x.Or32Imm(RSI, 1);
+                    x.PatchRel32(x.JmpRel32Placeholder(), stagedLoop);
+                    foreach (int j in staged) x.PatchRel32(j, x.Position);
+                    x.MovMem32Imm32(R15, P1.Path2StagedPending, 0);
+                    x.Cmp32RegReg(RBX, R12);
+                    x.PatchRel32(x.JgeRel32Placeholder(), tailEntry);
+                    x.MovReg32Reg32(RDX, R12);
+                    x.Sub32RegReg(RDX, RBX);
+                    x.MovReg32Reg32(RCX, RBX);
+                    x.Shl64Imm(RCX, 4);
+                    x.Add64RegReg(RCX, R13);
+                    x.MovReg32Reg32(R8, RSI);
+                    x.Shr32Imm(R8, 8);
+                    x.And32Imm(R8, 1);                                       // DIRECTHL
+                    x.MovReg64Imm64(RAX, (long)(Path3Cells + 9));           // Path2RawEnqueue
+                    x.Mov64(RAX, RAX, 0);
+                    x.CallReg(RAX);
+                    x.PatchRel32(x.JmpRel32Placeholder(), tailEntry);
+                }
 
                 foreach (int j in p2Done) x.PatchRel32(j, x.Position);
                 x.MovReg32Imm32(RAX, 1);
@@ -1246,6 +1532,11 @@ namespace PX86.PS2Emulator.HWController
         // CompletePathPayload(1) at NLOOP 0.
         private static void EmitCompletePath1(X64Emitter x)
         {
+            if (P1.BuildPath == 3)
+            {
+                EmitCompletePath3(x);
+                return;
+            }
             x.MovMem32Imm32(R15, P1.ExpectingTag, 1);
             x.MovMem32Imm32(R15, P1.Cnt, 0);
             x.CmpMem32Imm8(R15, P1.Eop, 0);
@@ -1267,11 +1558,41 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(done, x.Position);
         }
 
+        // CompletePathPayload(3) at NLOOP 0: without EOP PATH3 keeps the GIF, except at an
+        // IMAGE tag a waiting PATH1/2 may interrupt under IMT.
+        private static void EmitCompletePath3(X64Emitter x)
+        {
+            x.MovMem32Imm32(R15, P1.ExpectingTag, 1);
+            x.MovMem32Imm32(R15, P1.Cnt, 0);
+            x.MovMem32Imm32(R15, P1.P3cnt, 0);
+            x.CmpMem32Imm8(R15, P1.Eop, 0);
+            int eop = x.JnzRel32Placeholder();
+            var keep = new List<int>();
+            x.MovReg32Imm32(R8, 3);
+            x.CmpMem32Imm8(R15, P1.Format, 2); keep.Add(x.JnzRel32Placeholder());
+            x.Mov32(RAX, R15, P1.Mode);
+            x.Test32Imm(RAX, 4); keep.Add(x.JzRel32Placeholder());
+            x.CmpMem32Imm8(R15, P1.Path1Count, 0);
+            int release = x.JnzRel32Placeholder();
+            EmitCanDrainPath2Head(x, keep);
+            Here(x, release);
+            x.Xor32RegReg(R8, R8);
+            Here(x, keep);
+            x.MovMem32(R15, P1.ActivePath, R8);
+            EmitQueuedFlag(x, P1.Path3Count, P1.Path3Queued);
+            int done = x.JmpRel32Placeholder();
+            x.PatchRel32(eop, x.Position);
+            EmitClearActivePath1(x);
+            x.PatchRel32(done, x.Position);
+        }
+
         // ClearActivePathIfComplete(1), NLOOP known 0.
         private static void EmitClearActivePath1(X64Emitter x)
         {
             x.MovMem32Imm32(R15, P1.ExpectingTag, 1);
             x.MovMem32Imm32(R15, P1.Cnt, 0);
+            if (P1.BuildPath == 3)
+                x.MovMem32Imm32(R15, P1.P3cnt, 0);
             x.CmpMem32Imm8(R15, P1.ActivePath, (sbyte)P1.BuildPath);
             int notOwner = x.JnzRel32Placeholder();
             x.MovMem32Imm32(R15, P1.ActivePath, 0);
@@ -1415,7 +1736,7 @@ namespace PX86.PS2Emulator.HWController
         // WriteFifo128ForPath(tag qword at EBX, PATH1): WriteQword128 -> CaptureTagWords,
         // DecodeGifTag (register list decode, BeginGifTag, PRE PRIM), the FIFO count, and
         // the payload completed at once for NLOOP 0. Volatile registers only.
-        private static void EmitTagSubroutine(X64Emitter x, List<int> callRunFront)
+        private static void EmitTagSubroutine(X64Emitter x, List<int> callRunFront, bool liveCheck = false)
         {
             x.SubRspImm32(40);
             x.MovReg64Reg64(RAX, RBX);
@@ -1559,6 +1880,15 @@ namespace PX86.PS2Emulator.HWController
                 x.Or32Imm(RAX, 2);                              // PRE PRIM
                 x.PatchRel32(noPreQ, x.Position);
                 x.PatchRel32(noPreQ2, x.Position);
+                var notLive = new List<int>();
+                if (liveCheck)
+                {
+                    // No front queue (or no GS): the GS takes the tag now.
+                    x.MovReg64Imm64(R10, (long)Gs.FrontQueueLive);
+                    x.CmpMem32Imm8(R10, 0, 0); notLive.Add(x.JeRel32Placeholder());
+                    x.MovReg64Imm64(R10, (long)DrainDummy);
+                    x.Cmp64RegReg(R14, R10); notLive.Add(x.JeRel32Placeholder());
+                }
                 x.MovReg64Imm64(R10, (long)Gs.FrontPendingTag);
                 x.CmpMem64Imm8(R10, 0, 0);
                 int nonePending = x.JeRel32Placeholder();
@@ -1568,6 +1898,19 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Imm64(R10, (long)Gs.FrontPendingTag);
                 x.PatchRel32(nonePending, x.Position);
                 x.MovMem64(R10, 0, RAX);
+                if (liveCheck)
+                {
+                    int queued = x.JmpRel32Placeholder();
+                    foreach (int j in notLive) x.PatchRel32(j, x.Position);
+                    x.Push(R8); x.Push(RCX); x.Push(R9); x.Push(RAX);
+                    x.SubRspImm32(32);
+                    x.MovReg64Reg64(RCX, RAX);
+                    x.MovReg64Imm64(RAX, (long)(delegate* unmanaged<long, void>)&GsBeginTag);
+                    x.CallReg(RAX);
+                    x.AddRspImm32(32);
+                    x.Pop(RAX); x.Pop(R9); x.Pop(RCX); x.Pop(R8);
+                    x.PatchRel32(queued, x.Position);
+                }
                 x.PatchRel32(noPayloadQ, x.Position);
             }
             Mark(x, "tag end");
@@ -1676,13 +2019,33 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(posted, x.Position);
         }
 
-        // [RSP+96] becomes the tail; the worker woken if parked.
+        // [RSP+96] becomes the tail; a parked worker is woken once Gs.FrontWakeBatchBytes have
+        // come in since it parked (cell [4] = its tail then), as the managed FrontCommit.
         private static void EmitFrontCommit(X64Emitter x)
         {
             x.MovReg64Imm64(R10, (long)Gs.FrontQueuePositions);
             x.Mov64(RCX, X64Reg.RSP, 96);
             x.MovMem64(R10, 0, RCX);
-            EmitFrontWake(x);
+            x.MovReg64Imm64(RAX, (long)Gs.FrontWakeCells);
+            x.Mov64(RDX, RAX, 8);
+            x.Test64RegReg(RDX, RDX);
+            int none = x.JzRel32Placeholder();
+            x.CmpMem8Imm8(RDX, 0, 0);
+            int awake = x.JeRel32Placeholder();
+            x.Sub64(RCX, RAX, 32);
+            x.Cmp64Imm(RCX, Gs.FrontWakeBatchBytes);
+            int below = x.JlRel32Placeholder();
+            x.MovReg32Imm32(RDX, 1);
+            x.Code.Add(0x87); x.Code.Add(0x50); x.Code.Add(0x18);   // xchg [rax+24], edx
+            x.Test32Imm(RDX, 1);
+            int posted = x.JnzRel32Placeholder();
+            x.Mov64(RCX, RAX, 0);
+            x.Mov64(RAX, RAX, 16);
+            x.CallReg(RAX);
+            x.PatchRel32(none, x.Position);
+            x.PatchRel32(awake, x.Position);
+            x.PatchRel32(below, x.Position);
+            x.PatchRel32(posted, x.Position);
         }
 
         // RunFront's contract (ECX mode, RDX words, R8D qwords, R9 register list, R10D its

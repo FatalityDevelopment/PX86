@@ -24,7 +24,6 @@ namespace PX86.PS2Emulator.HWController
         internal ushort* REGS16;
         internal byte* REGS8;
 
-        private GCHandle spuHandle;
         private GCHandle iopHwRegsHandle;
         internal uint* IOP_HW_REGS32;
 
@@ -179,8 +178,7 @@ namespace PX86.PS2Emulator.HWController
             // Pin every backing that emitted x64 addresses before building native code.
             // The native routines bake these stable process-lifetime addresses directly;
             // there is no managed pointer lookup or thunk in the hot path.
-            spuHandle = GCHandle.Alloc(RAM.SPU2_RAM, GCHandleType.Pinned);
-            SPU_RAM8 = (byte*)spuHandle.AddrOfPinnedObject();
+            SPU_RAM8 = (byte*)RAM.SPU2_RAM;
 
             regsHandle = GCHandle.Alloc(RAM.SPU2_REGS, GCHandleType.Pinned);
             REGS16 = (ushort*)regsHandle.AddrOfPinnedObject();
@@ -195,6 +193,7 @@ namespace PX86.PS2Emulator.HWController
             // Build after RAM/REGS/voice identities are stable so all native helpers can
             // use direct addresses and native->native CALLs only.
             SPU2x86.Initialize(this, SPU2Voice.GaussTable);
+            InstallRegisterModule();
 
 
             Reset();
@@ -237,7 +236,7 @@ namespace PX86.PS2Emulator.HWController
         public void Reset()
         {
             Array.Clear(RAM.SPU2_REGS, 0, RAM.SPU2_REGS.Length);
-            Array.Clear(RAM.SPU2_RAM, 0, RAM.SPU2_RAM.Length);
+            RAM.Bytes(RAM.SPU2_RAM, RAM.SIZE_SPU2_RAM).Clear();
             System.Runtime.InteropServices.NativeMemory.Clear(
                 RuntimeState, (nuint)sizeof(Spu2RuntimeState));
 
@@ -395,9 +394,11 @@ namespace PX86.PS2Emulator.HWController
             // all generated frames, DSP/mixing, PCM queue production and plain-DMA timer
             // advancement remain in emitted x64 until RET.
             runningNative = true;
-            uint events = AdvanceNativeX86(cycles);
-            if (events != 0)
-                ConsumeX86Events(events);
+            // The register module's advance entry delivers the SPU IRQ events itself and
+            // returns the DMA completions, which the IOP DMAC schedules.
+            uint events = AdvanceFullX86(cycles);
+            if ((events & Spu2RuntimeState.EventDma4Complete) != 0) ScheduleDmaComplete(4);
+            if ((events & Spu2RuntimeState.EventDma7Complete) != 0) ScheduleDmaComplete(7);
             PumpAudio();
         }
 
@@ -564,9 +565,6 @@ namespace PX86.PS2Emulator.HWController
                 return;
             disposed = true;
 
-
-            if (spuHandle.IsAllocated)
-                spuHandle.Free();
 
             if (regsHandle.IsAllocated)
                 regsHandle.Free();

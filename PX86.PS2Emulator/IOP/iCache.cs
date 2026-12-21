@@ -10,83 +10,127 @@ using System.Text;
 
 namespace PX86.PS2Emulator.IOP
 {
-    public partial class IOP
+    public unsafe partial class IOP
     {
+        // As the EE's (EE/iCache.cs): the interpreter's decoded instructions and handlers, the
+        // recompiler's per-word state, and the breakpoints, each in a cache of its own.
         public unsafe struct XCacheEntry
         {
             public delegate*<IOP, ref ICacheEntry, int> Exec;
         }
 
-        public ICacheEntry[] ICache;
-        public XCacheEntry[] XCache;
-
-        public ICacheEntry[] IOP_RAM_Cache  = new ICacheEntry[RAM.SIZE_IOP  / 4];
-        public ICacheEntry[] IOP_ROM0_Cache = new ICacheEntry[RAM.SIZE_ROM0 / 4];
-
-        public XCacheEntry[] IOP_RAM_XCache = new XCacheEntry[RAM.SIZE_IOP / 4];
-        public XCacheEntry[] IOP_ROM0_XCache = new XCacheEntry[RAM.SIZE_ROM0 / 4];
-
-        public unsafe void InitICache()
+        // Emitted code reads these through the offsets in JITx86_R3000A.
+        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        public unsafe struct JitICacheEntry
         {
-            // Reset the JIT owner lists and valid map (IOP.Reset clears the arrays first).
-            // 1. Bulk zero-out all arrays using high-speed hardware clear first.
-            // This allows us to delete all manual assignments to 0, false, null, and IntPtr.Zero below.
-
-            // 2. Loop 1: Initialize IOP ROM0 Cache (No internal branches)
-            fixed (ICacheEntry* pROM0 = IOP_ROM0_Cache)
-            {
-                for (int i = 0; i < IOP_ROM0_Cache.Length; i++)
-                {
-                    pROM0[i].iIndex = i;
-                    pROM0[i].canJIT = true;
-
-                }
-            }
-
-            // 3. Loop 2: Initialize IOP RAM Cache (No internal branches, completely isolated)
-            fixed (ICacheEntry* pRAM = IOP_RAM_Cache)
-            {
-                for (int i = 0; i < IOP_RAM_Cache.Length; i++)
-                {
-                    pRAM[i].iIndex = i;
-                    pRAM[i].canJIT = true;
-
-                }
-            }
-
-            PX86.PS2Emulator.IOP.Recompiler.JITx86_R3000A.ResetJitMetadata();
-
-            ICache = IOP_ROM0_Cache;
-            XCache = IOP_ROM0_XCache;
+            [FieldOffset(0)] public int* blockOwners;
+            [FieldOffset(8)] public IntPtr x86DelegatePtr;
+            [FieldOffset(16)] public int ownerCount;
+            [FieldOffset(20)] public bool cacheValid;
+            [FieldOffset(21)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
+            [FieldOffset(22)] public bool isBlockHead;
+            [FieldOffset(23)] public bool isBlockJit;
+            [FieldOffset(24)] public bool isPolling;
         }
 
-        public unsafe void ResetCache(ICacheEntry[] iCache, XCacheEntry[] xCache)
+        public struct BreakpointEntry
         {
-            for (int i = 0; i < iCache.Length; i++)
+            public byte OpType;
+            public byte Flags;
+            public byte Resume;
+        }
+
+        // The caches of the memory being executed, switched together (SelectCaches).
+        public ICacheEntry* ICache;
+        public XCacheEntry* XCache;
+        public JitICacheEntry* JitICache;
+        public BreakpointEntry* Breakpoints;
+        // Words with a breakpoint set: while there are none, nothing reads the breakpoint cache.
+        internal int BreakpointCount;
+        // The interpreter's caches, one allocation: every region's decoded entries, then their
+        // handlers. Null while the IOP is recompiled.
+        private static byte* interpreterBlock;
+        private static readonly nuint InterpreterICacheBytes = (nuint)MemoryLayout.IOP_ICACHE_ENTRIES * (nuint)sizeof(ICacheEntry);
+        internal bool InterpreterCachesLive => interpreterBlock != null;
+
+        // As the EE's: the interpreter's caches exist only while the IOP interprets.
+        internal void SetInterpreterCaches(bool interpreting)
+        {
+            if (interpreting == (interpreterBlock != null))
+                return;
+            if (interpreting)
+                interpreterBlock = InterpreterCacheMemory.Allocate(InterpreterICacheBytes + (nuint)MemoryLayout.IOP_ICACHE_ENTRIES * (nuint)sizeof(XCacheEntry));
+            else
             {
-                ref var icache = ref iCache[i];
-
-                icache.cacheValid = false;
-                icache.iIndex = i;
-                icache.canJIT = true;
-                icache.u32 = 0;
-                icache.Index = -1;
-                icache.isPolling = false;
-                Recompiler.JITx86_R3000A.IopOwners.Free(icache.blockOwners);
-                icache.blockOwners = null;
-                icache.ownerCount = 0;
-
-                icache.isBlockHead = false;
-                icache.isBlockJit = false;
+                InterpreterCacheMemory.Free(interpreterBlock);
+                interpreterBlock = null;
             }
-            Array.Clear(xCache);
+            ICacheEntry* decoded = (ICacheEntry*)interpreterBlock;
+            XCacheEntry* handlers = interpreterBlock != null ? (XCacheEntry*)(interpreterBlock + InterpreterICacheBytes) : null;
+            IOP_RAM_Cache = decoded;
+            IOP_ROM0_Cache = decoded != null ? decoded + RAM.SIZE_IOP / 4 : null;
+            IOP_RAM_XCache = handlers;
+            IOP_ROM0_XCache = handlers != null ? handlers + RAM.SIZE_IOP / 4 : null;
+            if (execRAM == null || !SelectCaches(execRAM))
+            {
+                ICache = null;
+                XCache = null;
+            }
+        }
+
+        private static T* Section<T>(uint section, uint firstWord) where T : unmanaged => (T*)(UnifiedMemory.Base + section) + firstWord;
+
+        public ICacheEntry* IOP_RAM_Cache;
+        public ICacheEntry* IOP_ROM0_Cache;
+        public XCacheEntry* IOP_RAM_XCache;
+        public XCacheEntry* IOP_ROM0_XCache;
+        public JitICacheEntry* IOP_RAM_JitCache = Section<JitICacheEntry>(MemoryLayout.IOP_JIT_ICACHE, 0);
+        public JitICacheEntry* IOP_ROM0_JitCache = Section<JitICacheEntry>(MemoryLayout.IOP_JIT_ICACHE, RAM.SIZE_IOP / 4);
+        public BreakpointEntry* IOP_RAM_Breakpoints = Section<BreakpointEntry>(MemoryLayout.IOP_BREAKPOINTS, 0);
+        public BreakpointEntry* IOP_ROM0_Breakpoints = Section<BreakpointEntry>(MemoryLayout.IOP_BREAKPOINTS, RAM.SIZE_IOP / 4);
+
+        internal bool SelectCaches(uint* ram)
+        {
+            if (ram == RAM.IOP)
+            {
+                ICache = IOP_RAM_Cache; XCache = IOP_RAM_XCache; JitICache = IOP_RAM_JitCache; Breakpoints = IOP_RAM_Breakpoints;
+            }
+            else if (ram == RAM.ROM0)
+            {
+                ICache = IOP_ROM0_Cache; XCache = IOP_ROM0_XCache; JitICache = IOP_ROM0_JitCache; Breakpoints = IOP_ROM0_Breakpoints;
+            }
+            else
+                return false;
+            return true;
+        }
+
+        private static int RegionEntries<T>(T* cache, T* ram) where T : unmanaged =>
+            cache == null ? 0 : (int)((cache == ram ? RAM.SIZE_IOP : RAM.SIZE_ROM0) / 4);
+        internal static int Entries(ICacheEntry* cache) => RegionEntries(cache, (ICacheEntry*)interpreterBlock);
+        internal static int Entries(XCacheEntry* cache) => RegionEntries(cache, interpreterBlock != null ? (XCacheEntry*)(interpreterBlock + InterpreterICacheBytes) : null);
+        internal static int Entries(JitICacheEntry* cache) => RegionEntries(cache, (JitICacheEntry*)(UnifiedMemory.Base + MemoryLayout.IOP_JIT_ICACHE));
+
+        // Empty entries are zero, as at launch: the pages go back until code is decoded again.
+        public unsafe void ResetCache(JitICacheEntry* iCache)
+        {
+            int count = Entries(iCache);
+            for (int i = 0; i < count; i++)
+                Recompiler.JITx86_R3000A.IopOwners.Free(iCache[i].blockOwners);
+            UnifiedMemory.Clear(iCache, (nuint)count * (nuint)sizeof(JitICacheEntry));
+        }
+        public unsafe void ResetCache(ICacheEntry* iCache, XCacheEntry* xCache)
+        {
+            if (iCache == null) return;
+            int count = Entries(iCache);
+            UnifiedMemory.Clear(iCache, (nuint)count * (nuint)sizeof(ICacheEntry));
+            UnifiedMemory.Clear(xCache, (nuint)count * (nuint)sizeof(XCacheEntry));
         }
 
         // Write-invalidation always targets the cache that owns the WRITTEN memory,
         // never the currently-executing memory. Stores only ever hit IOP RAM (ROM0 is
         // read-only), so the default backing is RAM.IOP — not execRAM, which would
         // wrongly invalidate the ROM0 cache whenever a ROM0/BIOS block writes RAM.
-        public void InvalidateICacheWrite(int index, uint[] backing = null)
+        public void InvalidateICacheWrite(int index, uint* backing = null)
         {
             if (backing == null)
                 backing = RAM.IOP;
@@ -94,7 +138,7 @@ namespace PX86.PS2Emulator.IOP
             JITx86_R3000A.InvalidateOverlappingBlocksForWrite(this, backing, index, 1);
         }
 
-        public void InvalidateICacheWriteRange(int start, int wordCount, uint[] backing = null)
+        public void InvalidateICacheWriteRange(int start, int wordCount, uint* backing = null)
         {
             if (wordCount <= 0)
                 return;

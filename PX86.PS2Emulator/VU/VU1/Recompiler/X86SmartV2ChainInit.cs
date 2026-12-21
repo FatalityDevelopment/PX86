@@ -684,6 +684,44 @@ namespace PX86.PS2Emulator.VU.VU1
             EmitCallRoutine(x, SmartMaterializeSlot);
             x.PatchRel32(x.JmpRel32Placeholder(), dispatch);
 
+            // SmartCrossJump -- the way compiled code reaches SmartToDispatch. When the run
+            // carries on into a published entry (budget left, VU1 running and not stalled, no
+            // resume pending, the row filled), dispatch would only flush the cached registers
+            // (the target's entry loads its own), set TPC, clear BranchDelaySlotActive and jump
+            // to the row: done here. Materializing the rest -- Q/P ageing, the VI backup, the
+            // flag clock, the XGKICK credit, the event -- is only for leaving the run; in it
+            // they are all kept lazily against now, the same either way. Anything else goes
+            // the whole way, with nothing touched.
+            int smartCrossJump = x.Position;
+            {
+                var full = new List<int>(6);
+                x.Test64RegReg(R10, R10);
+                full.Add(x.JleRel32Placeholder());
+                x.CmpMem32Imm8(Reg.State, St.Running, 0);
+                full.Add(x.JzRel32Placeholder());
+                x.CmpMem32Imm8(Reg.State, St.Stalled, 0);
+                full.Add(x.JnzRel32Placeholder());
+                x.CmpMem64Imm8(Reg.State, St.SmartResume, 0);
+                full.Add(x.JnzRel32Placeholder());
+                x.Mov32(RAX, Reg.Vu, Vu.Position);
+                x.Shr32Imm(RAX, 1);
+                x.And32Imm(RAX, PairIndexMask);
+                x.MovReg64Imm64(R11, (long)_smartV2Rows);
+                x.MovReg64Reg64(R8, RAX);
+                x.Shl64Imm(R8, 5);
+                x.Add64RegReg(R11, R8);
+                x.Mov64(R11, R11, 0);
+                x.Test64RegReg(R11, R11);
+                full.Add(x.JzRel32Placeholder());
+                x.MovMem32(Reg.Vu, Vu.TPC, RAX);
+                x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
+                EmitSmartV2CacheFlush(x);
+                EmitSmartNow(x);                     // R13 = now, as on every way into an entry
+                x.JmpReg(R11);
+                foreach (int f in full) x.PatchRel32(f, x.Position);
+                x.PatchRel32(x.JmpRel32Placeholder(), smartToDispatch);
+            }
+
             // SmartMaterialize -- R13 = now. Everything outside smartVU reads the
             // pipeline countdowns, flagCycle and the credit from memory, so they are
             // brought up to now before anything else looks.
@@ -956,11 +994,11 @@ namespace PX86.PS2Emulator.VU.VU1
             JITx86ExecutableMemory.NameRegionLabels(baseAddress, "smartV2 chain",
                 ["syncEntry", "runEntry", "budgetEntry", "sharedEntry", "dispatch", "stopBlock", "xgkickBlock",
                  "interruptBlock", "exitBlock", "teardown", "syncIdleReturn", "smartEvent", "smartXgkick", "gifFull",
-                 "leave", "smartToDispatch", "smartMaterialize", "smartAge", "smartWaitQ", "smartWaitP", "commitQ",
+                 "leave", "smartToDispatch", "smartCrossJump", "smartMaterialize", "smartAge", "smartWaitQ", "smartWaitP", "commitQ",
                  "xgkickDrain", "finishEntry", "table"],
                 [syncEntry, runEntry, budgetEntry, sharedEntry, dispatch, stopBlock, xgkickBlock,
                  interruptBlock, exitBlock, teardown, syncIdleReturn, smartEvent, smartXgkick, gifFull,
-                 leave, smartToDispatch, smartMaterialize, smartAge, smartWaitQ, smartWaitP, commitQ,
+                 leave, smartToDispatch, smartCrossJump, smartMaterialize, smartAge, smartWaitQ, smartWaitP, commitQ,
                  xgkickDrain, finishEntry, table]);
 
             SmartV2ChainEntry = baseAddress + runEntry;
@@ -987,7 +1025,7 @@ namespace PX86.PS2Emulator.VU.VU1
             *(long*)(baseAddress + table + SmartWaitQSlot) = baseAddress + smartWaitQ;
             *(long*)(baseAddress + table + SmartWaitPSlot) = baseAddress + smartWaitP;
             *(long*)(baseAddress + table + SmartMaterializeSlot) = baseAddress + smartMaterialize;
-            *(long*)(baseAddress + table + SmartToDispatchSlot) = baseAddress + smartToDispatch;
+            *(long*)(baseAddress + table + SmartToDispatchSlot) = baseAddress + smartCrossJump;
 
             *(long*)(baseAddress + syncEeCountImm) = EeSyncCounterAddress();
             *(long*)(baseAddress + eeCountImm) = EeSyncCounterAddress();
@@ -998,6 +1036,8 @@ namespace PX86.PS2Emulator.VU.VU1
             _vu.SmartV2RunX86Pairs = (delegate* unmanaged<uint, int>)(baseAddress + budgetEntry);
             _vu.SmartV2RunX86WorkerPairs = (delegate* unmanaged<uint, int>)(baseAddress + workerEntry);
             _vu.SmartV2SyncX86 = (delegate* unmanaged<int>)(baseAddress + syncEntry);
+            // The emitted VIF1 parser's FLUSH brings VU1 level through it.
+            PX86.PS2Emulator.HWController.VIFx86.VuSyncContext.Vu1SmartV2SyncCell[0] = (long)(baseAddress + syncEntry);
             _vu.SmartV2FinishX86 = (delegate* unmanaged<int>)(baseAddress + finishEntry);
         }
 

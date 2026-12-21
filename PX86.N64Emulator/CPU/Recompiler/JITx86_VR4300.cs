@@ -13,7 +13,7 @@ namespace PX86.N64Emulator
     {
         public static bool EnableTraceLog = false;
 
-        private static CPU _cpu = null!;
+        internal static CPU _cpu = null!;
 
         // RuntimeState is the authoritative execution state of the chain and the
         // interpreter alike; compiled code addresses its fields directly.
@@ -105,8 +105,9 @@ namespace PX86.N64Emulator
             _mapTableHandle = GCHandle.Alloc(cpu.tlb.table, GCHandleType.Pinned);
             MapTablePtr = (long)_mapTableHandle.AddrOfPinnedObject();
             // The FPU registers are addressed from RBX (the GPRs), so both stay pinned.
-            if (!_fprHandle.IsAllocated)
-                _fprHandle = GCHandle.Alloc(cpu.FPU_REGISTERS, GCHandleType.Pinned);
+            if (_fprHandle.IsAllocated)
+                _fprHandle.Free();
+            _fprHandle = GCHandle.Alloc(cpu.FPU_REGISTERS, GCHandleType.Pinned);
             long fprDelta = (long)_fprHandle.AddrOfPinnedObject() - (long)cpu.GPr;
             if (fprDelta != (int)fprDelta || Math.Abs(fprDelta) > 0x3fffffff)
                 throw new InvalidOperationException("VR4300 x86 init: the FPU registers are not within reach of the GPR base.");

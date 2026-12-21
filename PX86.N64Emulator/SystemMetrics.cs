@@ -40,7 +40,7 @@ namespace PX86.N64Emulator
         private static double cpuMax, rspMax, rdpMax;
         private static string lastGpuDispatchSample = "";
 
-        private static CPU? cpu;
+        internal static CPU? cpu;
         private static HWController.SP? sp;
         private static HWController.DPC? dpc;
 
@@ -93,7 +93,8 @@ namespace PX86.N64Emulator
         }
 
         /// <summary>The window's text for the last <paramref name="seconds"/>; starts the next window.</summary>
-        internal static string Build(double seconds, double vbs, double fps, ulong frame, bool limitFps)
+        internal static string Build(double seconds, double vbs, double fps, ulong frame, bool limitFps,
+            double presents, double fullSyncs)
         {
             long rdpCommands = dpc != null ? dpc.Commands - rdpCommandsSeen : 0;
             if (dpc != null) rdpCommandsSeen = dpc.Commands;
@@ -135,8 +136,9 @@ namespace PX86.N64Emulator
             string text = string.Join('\n',
                 $"FPS Limiter: {(limitFps ? "ON" : "OFF")}",
                 $"VBS {vbs,6:0.0}",
-                $"FPS {fps,6:0.0}",
+                $"FPS {fps,6:0.0}  (guest scanout changes)",
                 $"FRAME  {frame}",
+                $"Vulkan presents {presents:0.0}/s | RDP full syncs {fullSyncs:0.0}/s",
                 "",
                 $"RECOMP CPU {Math.Min(JITx86_VR4300.CompiledBlocks, 99999L)} |  RSP {Math.Min(JITx86_RSP.CompiledBlocks, 99999L)}",
                 $"CPU {"RUN",-7} {cpuRate,7:0.00} / {cpuMax,7:0.00} MIPS",

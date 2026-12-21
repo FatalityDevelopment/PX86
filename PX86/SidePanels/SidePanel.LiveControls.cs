@@ -80,7 +80,10 @@ namespace PX86
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
             if (GameConsole.ActiveType == Consoles.Xbox) return ext is ".iso" or ".xiso";
-            return ext is ".iso" or ".bin" or ".img" || (GameConsole.ActiveType == Consoles.PS1 && ext == ".cue");
+            if (GameConsole.ActiveType == Consoles.PS1) return ext is ".iso" or ".bin" or ".img" or ".cue" or ".chd";
+            if (GameConsole.ActiveType == Consoles.Saturn) return ext is ".iso" or ".cue" or ".chd";
+            if (GameConsole.ActiveType == Consoles.Dreamcast) return ext is ".iso" or ".cue" or ".gdi" or ".chd";
+            return ext is ".iso" or ".bin" or ".img";
         }
 
         private string SelectedDisc => settingsTab == 0 ?

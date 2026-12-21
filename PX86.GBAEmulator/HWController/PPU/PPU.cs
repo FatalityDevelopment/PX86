@@ -93,9 +93,9 @@ namespace PX86.GBAEmulator.HWController
                     Buffer.BlockCopy(bus.Registers, 0, FrameState, offset, 0x60);
                     Buffer.BlockCopy(ReferenceX, 0, FrameState, offset + 0x60, 8);
                     Buffer.BlockCopy(ReferenceY, 0, FrameState, offset + 0x68, 8);
-                    Buffer.BlockCopy(RAM.Palette, 0, FrameState, offset + 0x80, 0x400);
-                    Buffer.BlockCopy(RAM.OAM, 0, FrameState, offset + 0x480, 0x400);
-                    Buffer.BlockCopy(RAM.VRAM, 0, FrameState, offset + 0x880, 0x18000);
+                    new ReadOnlySpan<byte>(RAM.Palette, 0x400).CopyTo(FrameState.AsSpan(offset + 0x80));
+                    new ReadOnlySpan<byte>(RAM.OAM, 0x400).CopyTo(FrameState.AsSpan(offset + 0x480));
+                    new ReadOnlySpan<byte>(RAM.VRAM, 0x18000).CopyTo(FrameState.AsSpan(offset + 0x880));
 
                     for (int i = 0; i < 2; i++)
                     {
@@ -138,6 +138,7 @@ namespace PX86.GBAEmulator.HWController
                     WriteReference(0x2c);
                     WriteReference(0x38);
                     WriteReference(0x3c);
+                    bus.controllers.SyncPads();
                     bus.controllers.CheckIRQ();
                     if (bus.cpuio.Pending != 0)
                         cpu.runState->Stopped = false;

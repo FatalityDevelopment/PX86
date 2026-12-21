@@ -5,8 +5,8 @@ namespace PX86.XBOXEmulator.HWController
     // Emulated, the ACI read position and the APU write position keep the
     // phase the guest driver gave them at stream start, and a driver that
     // starts the ACI at the ring base while the EP's first output arrives a
-    // few blocks later (Halo: cursor 0x600, first EP output after ~546
-    // frames) leaves the reader ahead of the writer for good: every 256-frame
+    // few blocks later (e.g. a 0x600-byte cursor lead, first EP output
+    // ~546 frames in) leaves the reader ahead of the writer for good: every 256-frame
     // EP block then lands partly on samples already played, which sounds as
     // loud static until the game restarts the stream. The host therefore hears
     // the bytes the APU writes into the ring, in write order, through a short

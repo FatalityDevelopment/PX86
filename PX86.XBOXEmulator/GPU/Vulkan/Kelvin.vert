@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "Kelvin.glsl"
             layout(location=0) out vec4 primary;
             layout(location=1) out vec4 secondary;

@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System.Diagnostics;
 using PX86.GBCEmulator.Memory;
@@ -9,7 +9,7 @@ namespace PX86.GBCEmulator
 {
     public unsafe sealed partial class Program : IConsoleBackend, IConsoleDebugger
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -28,8 +28,18 @@ namespace PX86.GBCEmulator
         public string ErrorMessageString = string.Empty;
         internal string loadedGameFile = string.Empty;
 
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, cpu, bus);
+            if (!SaveStates.SaveState.Load(path, cpu, bus)) return false;
+            renderer.Reset();
+            GameConsole.Audio.Clear();
+            return true;
+        }
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -95,7 +105,7 @@ namespace PX86.GBCEmulator
             renderer = new PPUVulkan(gs, bus.ppu);
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy Color"));
             renderer.SetOutputSize(Settings.GetString("output_size", "GameBoy Color"));
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("GBC", 2, renderer.Init) < 0)
             {
                 string context = renderer.ErrorContext;
                 ErrorMessageString = "GBC Vulkan initialization failed: " +
@@ -203,6 +213,7 @@ namespace PX86.GBCEmulator
             }
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bus.Reset(false);
                 cpu.Reset(false);
                 renderer.Reset();
@@ -276,11 +287,11 @@ namespace PX86.GBCEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         try
                         {
-                            System.IO.File.WriteAllBytes(commandFile, bus.ram.WRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), bus.ram.VRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), bus.ram.OAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".HRAM.bin"), bus.ram.HRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), bus.ram.Palette);
+                            System.IO.File.WriteAllBytes(commandFile, new ReadOnlySpan<byte>(bus.ram.WRAM, Memory.RAM.SIZE_WRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), new ReadOnlySpan<byte>(bus.ram.VRAM, Memory.RAM.SIZE_VRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), new ReadOnlySpan<byte>(bus.ram.OAM, Memory.RAM.SIZE_OAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".HRAM.bin"), new ReadOnlySpan<byte>(bus.ram.HRAM, Memory.RAM.SIZE_HRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), new ReadOnlySpan<byte>(bus.ram.Palette, Memory.RAM.SIZE_Palette));
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC memory dump saved: " + commandFile + " (and component files).");
                         }
                         catch (System.IO.IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC memory dump failed: " + ex.Message + " (" + commandFile + ")"); }
@@ -291,7 +302,7 @@ namespace PX86.GBCEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC state saved: " + commandFile);
@@ -306,10 +317,8 @@ namespace PX86.GBCEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Load(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, false))
                         {
-                            renderer.Reset();
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBC state loaded: " + commandFile);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC state load failed: " + commandFile);
@@ -434,7 +443,7 @@ namespace PX86.GBCEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.GameBoyColor, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.GameBoyColor, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GameBoyColor, "GameBoy Color", "Console-11.png", new PX86.Menus.ConsoleSettings.GameBoyColor(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),

@@ -260,6 +260,20 @@ namespace PX86.GCEmulator.DSP
                     writeResult = op.Index != O.ASM_TSTPROD;
                     break;
                 }
+                case O.ASM_LSL16:
+                    // Only AC.m[7:0] and AC.l survive a 40-bit left shift
+                    // by one word. Build the signed result directly.
+                    Load8(10, 12, (30 + d) * 2, signed: true);
+                    ShlImm(10, 32, true);
+                    GuestRead(11, 28 + d);
+                    ShlImm(11, 16, true);
+                    Or64(10, 11);
+                    break;
+                case O.ASM_ASR16:
+                    // LoadAC64 already sign extends the 40-bit operand.
+                    LoadAC64(d, 10);
+                    SarImm(10, 16, true);
+                    break;
                 case O.ASM_NEG:
                 case O.ASM_ABS:
                 case O.ASM_CLRL:
@@ -267,9 +281,7 @@ namespace PX86.GCEmulator.DSP
                 case O.ASM_ASL:
                 case O.ASM_LSR:
                 case O.ASM_ASR:
-                case O.ASM_LSL16:
                 case O.ASM_LSR16:
-                case O.ASM_ASR16:
                 {
                     LoadAC64(d, 8);
                     Mov64(10, 8);
@@ -285,10 +297,10 @@ namespace PX86.GCEmulator.DSP
                     {
                         int shift = op.Index switch
                         {
-                            O.ASM_LSL16 or O.ASM_LSR16 or O.ASM_ASR16 => 16,
+                            O.ASM_LSR16 => 16,
                             _ => op.Immediate & 63
                         };
-                        if (op.Index is O.ASM_LSL or O.ASM_ASL or O.ASM_LSL16)
+                        if (op.Index is O.ASM_LSL or O.ASM_ASL)
                             ShlImm(10, shift, true);
                         else if (op.Index is O.ASM_LSR or O.ASM_LSR16)
                         {
@@ -305,7 +317,7 @@ namespace PX86.GCEmulator.DSP
             }
             if (writeResult) StoreDSPAccumulator(d);
             SetDSPAccumulatorFlags(carry);
-            if (op.Index == O.ASM_ADDPAXZ)
+            if (op.Index == O.ASM_ADDPAXZ && !flagsDead)
             {
                 // ADDPAXZ is a rounded product plus AX.h, but the carry bit
                 // compares the *unrounded* 40-bit product with the final

@@ -15,7 +15,7 @@ namespace PX86.GBAEmulator.Memory
         private ushort SioControl => ReadRegister16(0x128);
         private byte SioMode => (byte)((ReadRegister16(0x134) & 0x8000) != 0 ? 3 : (SioControl >> 12) & 3);
 
-        private void ResetSerial()
+        internal void ResetSerial()
         {
             sioCycles = 0;
             sioLocal = sioRemote = 0;

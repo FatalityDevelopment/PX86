@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace PX86
 {
@@ -144,6 +144,13 @@ namespace PX86
             if (!gpu.IsVisible(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top)) return false;
             return DrawBitmap(UIRasterCache.Artwork(artwork), bounds, alpha);
         }
+        internal bool DrawLibraryArtwork(GameLibrary.ArtworkData artwork, UIRect bounds, float alpha = 1.0f)
+        {
+            if (gpu == null || alpha <= 0) return false;
+            var r = GetBounds(bounds);
+            if (!gpu.IsVisible(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top)) return false;
+            return DrawBitmap(UIRasterCache.Artwork(artwork), bounds, alpha);
+        }
         internal bool DrawArtworkSlot(UIBitmap bitmap, UIRect bounds, float alpha = 1.0f) => DrawBitmap(bitmap, bounds, alpha);
 
         public bool DrawPixels(int[] pixels, int width, int height, UIRect bounds)
@@ -185,6 +192,17 @@ namespace PX86
             var r = GetBounds(new UIRect(x - radius, y - radius, radius * 2, radius * 2));
             gpu.Add(UIShape.Ring, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, DisplayColor(color),
                 Math.Max(1, thickness * Math.Min(scaleX, scaleY)));
+        }
+
+        // The selected row's tint without its accent bar, and fainter: an even wash, no outline.
+        internal void DrawHighlight(UIRect bounds, UIRect? clip, float strength, bool focused)
+        {
+            if (gpu == null || strength <= 0) return;
+            int saved = clip is { } area ? PushClip(area) : 0;
+            var r = GetBounds(bounds);
+            gpu.Add(UIShape.Rectangle, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, DisplayColor(0x00EFB06A),
+                2 * Math.Min(scaleX, scaleY), (focused ? 0.16f : 0.09f) * strength);
+            if (clip != null) PopClip(saved);
         }
 
         public void DrawButton(string caption, UIRect bounds, bool hovered, bool enabled)

@@ -10,39 +10,33 @@ namespace PX86
 {
     public static partial class R3000A
     {
-        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        // One decoded instruction (see R5900.ICacheEntry): the interpreter's, or the
+        // recompiler's own while it compiles.
+        [StructLayout(LayoutKind.Explicit, Size = 40)]
         public unsafe struct ICacheEntry
         {
             [FieldOffset(0)] public int iIndex;
-            [FieldOffset(4)] public bool cacheValid;
-            [FieldOffset(5)] public bool canJIT;
-            [FieldOffset(6)] public bool isBlockHead;
-            [FieldOffset(7)] public bool isBlockJit;
-            [FieldOffset(8)] public bool isPolling;
-            [FieldOffset(9)] public byte breakPointOpType;
-            [FieldOffset(10)] public byte breakPointFlags;
-            [FieldOffset(11)] public byte breakPointResume;
+            [FieldOffset(4)] public uint u32;
+            [FieldOffset(4)] public uint Raw32;
+            [FieldOffset(4)] public byte Raw8;
+            [FieldOffset(8)] public short Index;
+            // The interpreter's polling loops.
+            [FieldOffset(10)] public bool isPolling;
+            // An interpreter that decodes in place marks the entry decoded.
+            [FieldOffset(11)] public bool cacheValid;
             [FieldOffset(12)] public int pollStart;
-
-            [FieldOffset(16)] public int* blockOwners;
-            [FieldOffset(24)] public int ownerCount;
-            [FieldOffset(28)] public int pollEnd;
-            [FieldOffset(32)] public uint u32;
-            [FieldOffset(32)] public uint Raw32;
-            [FieldOffset(32)] public byte Raw8;
-            [FieldOffset(36)] public short Index;
-            [FieldOffset(38)] public byte Rs;
-            [FieldOffset(39)] public byte Rt;
-            [FieldOffset(40)] public byte Rd;
-            [FieldOffset(41)] public byte Sa;
-            [FieldOffset(42)] public byte Fs;
-            [FieldOffset(43)] public byte Ft;
-            [FieldOffset(44)] public byte Fd;
-            [FieldOffset(46)] public short Imm;
-            [FieldOffset(46)] public ushort uImm;
-            [FieldOffset(48)] public int bTarget;
-            [FieldOffset(52)] public int iTarget;
-            [FieldOffset(56)] public IntPtr x86DelegatePtr;
+            [FieldOffset(16)] public int pollEnd;
+            [FieldOffset(20)] public byte Rs;
+            [FieldOffset(21)] public byte Rt;
+            [FieldOffset(22)] public byte Rd;
+            [FieldOffset(23)] public byte Sa;
+            [FieldOffset(24)] public byte Fs;
+            [FieldOffset(25)] public byte Ft;
+            [FieldOffset(26)] public byte Fd;
+            [FieldOffset(28)] public short Imm;
+            [FieldOffset(28)] public ushort uImm;
+            [FieldOffset(32)] public int bTarget;
+            [FieldOffset(36)] public int iTarget;
         }
         public struct AssemblyStruct
         {

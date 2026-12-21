@@ -15,7 +15,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             private const int WaitMaxLoopDistance = 12;
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public static X86BlockShape Build(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int start, int maxInstructions, X86InstructionSet instructionSet, bool traceEnabled)
+            public static X86BlockShape Build(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int start, int maxInstructions, X86InstructionSet instructionSet, bool traceEnabled)
             {
                 int blockLimit = maxInstructions > 0 ? maxInstructions : DefaultLinearScanLimit;
                 int setCapacity = blockLimit > 4 ? blockLimit : 4;
@@ -41,7 +41,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 int stopIndex = -1;
                 string stopReason = null;
 
-                if ((uint)start < (uint)cache.Length && EnsureDecoded(ee, cache, xcache, start))
+                if ((uint)start < (uint)cache.Count && EnsureDecoded(ee, cache, start))
                 {
                     ref ICacheEntry startOp = ref cache[start];
                     if (!CanRetainDecoded(instructionSet, ref startOp))
@@ -50,11 +50,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (IsConditionalBranch(ref startOp))
                     {
                         int startTarget = GetBranchTargetIndexForBlock(ref startOp, start);
-                        if (startTarget < start && (uint)startTarget < (uint)cache.Length)
+                        if (startTarget < start && (uint)startTarget < (uint)cache.Count)
                         {
                             int delayIndex = start + 1;
                             int fallthrough = start + 2;
-                            bool inlineDelay = CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet);
+                            bool inlineDelay = CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet);
 
                             MarkScanned(cache, scanned, start);
 
@@ -69,20 +69,20 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                                 bool alwaysTaken = IsAlwaysTakenConditionalBranch(ref startOp);
 
-                                ScanLinearSection(ee, cache, xcache, startTarget, start - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, start, instructionSet, ref stopIndex, ref stopReason);
+                                ScanLinearSection(ee, cache, startTarget, start - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, start, instructionSet, ref stopIndex, ref stopReason);
                                 TraceRecordIndex(traceEvents, start);
                                 TraceRecordIndex(traceEvents, delayIndex);
 
                                 bool targetBodyInline = included.Contains(startTarget);
                                 if (targetBodyInline && alwaysTaken)
-                                    ScanForwardTargetsFromRetainedRange(ee, cache, xcache, startTarget, start - 1, start + blockLimit - 1, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, start, instructionSet, ref stopIndex, ref stopReason);
+                                    ScanForwardTargetsFromRetainedRange(ee, cache, startTarget, start - 1, start + blockLimit - 1, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, start, instructionSet, ref stopIndex, ref stopReason);
 
                                 if (targetBodyInline)
                                 {
                                     isVerticalBranchBlock = true;
                                     verticalTargetIndex = startTarget;
                                     verticalBranchIndex = start;
-                                    TryMarkPollingLoop(ee, cache, xcache, startTarget, start, delayIndex);
+                                    TryMarkPollingLoop(ee, cache, startTarget, start, delayIndex);
 
                                     if (alwaysTaken)
                                     {
@@ -102,30 +102,30 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                                 if (!alwaysTaken)
                                 {
                                     TraceRecordSkip(traceEvents, fallthrough);
-                                    ScanLinearSection(ee, cache, xcache, fallthrough, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, start, instructionSet, ref stopIndex, ref stopReason);
+                                    ScanLinearSection(ee, cache, fallthrough, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, start, instructionSet, ref stopIndex, ref stopReason);
                                 }
                             }
                             else
                             {
                                 TraceRecordIndex(traceEvents, start);
-                                if ((uint)delayIndex < (uint)cache.Length)
+                                if ((uint)delayIndex < (uint)cache.Count)
                                 {
-                                    EnsureDecoded(ee, cache, xcache, delayIndex);
+                                    EnsureDecoded(ee, cache, delayIndex);
                                     MarkScanned(cache, scanned, delayIndex);
                                     TraceRecordIndex(traceEvents, delayIndex);
                                 }
 
-                                MarkBounceWithDelaySlot(ee, cache, xcache, start);
+                                MarkBounceWithDelaySlot(ee, cache, start);
                             }
                         }
                         else
                         {
-                            ScanLinearSection(ee, cache, xcache, start, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, true, start, instructionSet, ref stopIndex, ref stopReason);
+                            ScanLinearSection(ee, cache, start, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, true, start, instructionSet, ref stopIndex, ref stopReason);
                         }
                     }
                     else
                     {
-                        ScanLinearSection(ee, cache, xcache, start, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, true, start, instructionSet, ref stopIndex, ref stopReason);
+                        ScanLinearSection(ee, cache, start, start + blockLimit - 1, blockLimit, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, true, start, instructionSet, ref stopIndex, ref stopReason);
                     }
                 }
 
@@ -156,7 +156,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void ScanLinearSection(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int sectionStart, int sectionEnd, int blockLimit, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, bool allowImmediateJumpAtSectionStart, int blockStart, X86InstructionSet instructionSet, ref int stopIndex, ref string stopReason)
+            private static void ScanLinearSection(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int sectionStart, int sectionEnd, int blockLimit, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, bool allowImmediateJumpAtSectionStart, int blockStart, X86InstructionSet instructionSet, ref int stopIndex, ref string stopReason)
             {
                 int cursor = sectionStart;
                 int hardEnd = Math.Min(sectionEnd, sectionStart + blockLimit - 1);
@@ -164,10 +164,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 while (true)
                 {
-                    if ((uint)cursor >= (uint)cache.Length)
+                    if ((uint)cursor >= (uint)cache.Count)
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "cache end");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -175,7 +175,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (cursor > hardEnd)
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "scan limit");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -183,15 +183,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (included.Contains(cursor))
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "path join");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
 
-                    if (!EnsureDecoded(ee, cache, xcache, cursor))
+                    if (!EnsureDecoded(ee, cache, cursor))
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "decode failed");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -203,8 +203,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (!CanRetainDecoded(instructionSet, ref op))
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "cannot jit");
-                        MarkBounce(cache, xcache, cursor);
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        MarkBounce(cache, cursor);
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -218,23 +218,23 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         if (target == cursor + 1)
                         {
                             SetStop(ref stopIndex, ref stopReason, cursor, "branch targets delay slot");
-                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                                 continue;
                             break;
                         }
 
-                        if (!CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet))
+                        if (!CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet))
                         {
-                            if ((uint)delayIndex < (uint)cache.Length)
+                            if ((uint)delayIndex < (uint)cache.Count)
                             {
-                                EnsureDecoded(ee, cache, xcache, delayIndex);
+                                EnsureDecoded(ee, cache, delayIndex);
                                 MarkScanned(cache, scanned, delayIndex);
                                 TraceRecordIndex(traceEvents, delayIndex);
                             }
 
                             SetStop(ref stopIndex, ref stopReason, cursor, "delay slot cannot jit");
-                            MarkBounceWithDelaySlot(ee, cache, xcache, cursor);
-                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                            MarkBounceWithDelaySlot(ee, cache, cursor);
+                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                                 continue;
                             break;
                         }
@@ -252,17 +252,17 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         inlineBranches.Add(cursor);
                         if (delayIndex > maxIndex) maxIndex = delayIndex;
                         if (terminalUpTakenEdge)
-                            TryMarkPollingLoop(ee, cache, xcache, target, cursor, delayIndex);
+                            TryMarkPollingLoop(ee, cache, target, cursor, delayIndex);
 
                         if (!terminalUpTakenEdge && !targetIsExistingBlockHead)
-                            AddPendingForwardTarget(ref pendingForwardTargets, target, delayIndex + 1, hardEnd, cache.Length);
+                            AddPendingForwardTarget(ref pendingForwardTargets, target, delayIndex + 1, hardEnd, cache.Count);
 
                         if (alwaysTaken)
                         {
                             inlineBranches.Remove(cursor);
                             elidedAlwaysTakenBranches.Add(cursor);
 
-                            if (!terminalUpTakenEdge && !targetIsExistingBlockHead && target > delayIndex && target <= hardEnd && (uint)target < (uint)cache.Length)
+                            if (!terminalUpTakenEdge && !targetIsExistingBlockHead && target > delayIndex && target <= hardEnd && (uint)target < (uint)cache.Count)
                             {
                                 forcedNextByIndex.Set(delayIndex, target);
                                 TraceRecordSkip(traceEvents, target);
@@ -272,7 +272,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                             terminalControlTargetByDelay.Set(delayIndex, target);
 
-                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                            if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                                 continue;
                             SetStop(ref stopIndex, ref stopReason, cursor, "terminal branch");
                             break;
@@ -290,7 +290,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         bool directJal = IsDirectJal(ref op);
                         bool targetIsExistingBlockHead = !directJal && IsExistingCompiledBlockHeadTarget(cache, target, blockStart);
 
-                        bool inlineDelay = (uint)delayIndex < (uint)cache.Length && CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet);
+                        bool inlineDelay = (uint)delayIndex < (uint)cache.Count && CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet);
                         if (inlineDelay)
                         {
                             MarkScanned(cache, scanned, delayIndex);
@@ -303,15 +303,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                             if (delayIndex > maxIndex) maxIndex = delayIndex;
 
                             if (directJal &&
-                                (uint)target < (uint)cache.Length &&
-                                TryInlineFullJalCall(ee, cache, xcache, target, returnIndex, blockLimit, hardEnd, included, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, 1))
+                                (uint)target < (uint)cache.Count &&
+                                TryInlineFullJalCall(ee, cache, target, returnIndex, blockLimit, hardEnd, included, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, 1))
                             {
                                 forcedNextByIndex.Set(delayIndex, target);
                                 cursor = returnIndex;
                                 continue;
                             }
 
-                            if (!directJal && !targetIsExistingBlockHead && target > delayIndex && target <= hardEnd && (uint)target < (uint)cache.Length)
+                            if (!directJal && !targetIsExistingBlockHead && target > delayIndex && target <= hardEnd && (uint)target < (uint)cache.Count)
                             {
                                 forcedNextByIndex.Set(delayIndex, target);
                                 TraceRecordSkip(traceEvents, target);
@@ -323,19 +323,19 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         }
                         else
                         {
-                            if ((uint)delayIndex < (uint)cache.Length)
+                            if ((uint)delayIndex < (uint)cache.Count)
                             {
-                                EnsureDecoded(ee, cache, xcache, delayIndex);
+                                EnsureDecoded(ee, cache, delayIndex);
                                 MarkScanned(cache, scanned, delayIndex);
                                 TraceRecordIndex(traceEvents, delayIndex);
                             }
 
                             SetStop(ref stopIndex, ref stopReason, cursor, "delay slot cannot jit");
-                            MarkBounceWithDelaySlot(ee, cache, xcache, cursor);
+                            MarkBounceWithDelaySlot(ee, cache, cursor);
                         }
 
                         SetStop(ref stopIndex, ref stopReason, cursor, directJal ? "terminal jal" : "terminal jump");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -348,7 +348,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         owned.Add(cursor);
                         if (cursor > maxIndex) maxIndex = cursor;
                         SetStop(ref stopIndex, ref stopReason, cursor, "terminal system");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -356,7 +356,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (IsRegisterJump(ref op))
                     {
                         int delayIndex = cursor + 1;
-                        if ((uint)delayIndex < (uint)cache.Length && CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet))
+                        if ((uint)delayIndex < (uint)cache.Count && CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet))
                         {
                             MarkScanned(cache, scanned, delayIndex);
                             TraceRecordIndex(traceEvents, delayIndex);
@@ -369,19 +369,19 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         }
                         else
                         {
-                            if ((uint)delayIndex < (uint)cache.Length)
+                            if ((uint)delayIndex < (uint)cache.Count)
                             {
-                                EnsureDecoded(ee, cache, xcache, delayIndex);
+                                EnsureDecoded(ee, cache, delayIndex);
                                 MarkScanned(cache, scanned, delayIndex);
                                 TraceRecordIndex(traceEvents, delayIndex);
                             }
 
                             SetStop(ref stopIndex, ref stopReason, cursor, "delay slot cannot jit");
-                            MarkBounceWithDelaySlot(ee, cache, xcache, cursor);
+                            MarkBounceWithDelaySlot(ee, cache, cursor);
                         }
 
                         SetStop(ref stopIndex, ref stopReason, cursor, "terminal register jump");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -389,7 +389,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (IsControlFlowWithDelaySlot(ref op) || IsTerminalSystemControl(op.Index) || !CanEmitMiddleInstruction(instructionSet, ref op))
                     {
                         SetStop(ref stopIndex, ref stopReason, cursor, "not retained");
-                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Length, traceEvents, out cursor))
+                        if (TryPopNextPendingForwardTarget(pendingForwardTargets, included, scanned, hardEnd, cache.Count, traceEvents, out cursor))
                             continue;
                         break;
                     }
@@ -402,16 +402,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static bool TryInlineFullJalCall(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth)
+            private static bool TryInlineFullJalCall(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth)
             {
                 int callMin = target - blockLimit - 2;
                 int callMax = target + blockLimit + 2;
                 IndexSet inlineCallStack = new IndexSet(MaxInlineJalDepth + 1, callMin, callMax);
-                return TryInlineFullJalCall(ee, cache, xcache, target, returnIndex, blockLimit, hardEnd, blockIncluded, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, inlineDepth, inlineCallStack);
+                return TryInlineFullJalCall(ee, cache, target, returnIndex, blockLimit, hardEnd, blockIncluded, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, inlineDepth, inlineCallStack);
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static bool TryInlineFullJalCall(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth, IndexSet inlineCallStack)
+            private static bool TryInlineFullJalCall(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth, IndexSet inlineCallStack)
             {
                 // A callee body may be emitted only once per block. The block-global
                 // included set must be consulted in addition to the enclosing inline
@@ -425,16 +425,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     return false;
 
                 inlineCallStack.Add(target);
-                bool result = InlineFullJalCallBody(ee, cache, xcache, target, returnIndex, blockLimit, hardEnd, blockIncluded, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, inlineDepth, inlineCallStack);
+                bool result = InlineFullJalCallBody(ee, cache, target, returnIndex, blockLimit, hardEnd, blockIncluded, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, blockStart, instructionSet, inlineDepth, inlineCallStack);
                 inlineCallStack.Remove(target);
                 return result;
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static bool InlineFullJalCallBody(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth, IndexSet inlineCallStack)
+            private static bool InlineFullJalCallBody(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int target, int returnIndex, int blockLimit, int hardEnd, IndexSet blockIncluded, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, int inlineDepth, IndexSet inlineCallStack)
             {
                 int localLimit = blockLimit > 4 ? blockLimit : 4;
-                int localHardEnd = Math.Min(cache.Length - 1, target + localLimit - 1);
+                int localHardEnd = Math.Min(cache.Count - 1, target + localLimit - 1);
                 int markMin = target - localLimit - 2;
                 int markMax = target + localLimit + 2;
                 IndexSet localIncluded = new IndexSet(localLimit, markMin, markMax);
@@ -455,7 +455,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 while (true)
                 {
-                    if ((uint)cursor >= (uint)cache.Length || cursor > localHardEnd)
+                    if ((uint)cursor >= (uint)cache.Count || cursor > localHardEnd)
                         return false;
 
                     // Reject overlap with anything already retained anywhere in the
@@ -466,7 +466,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         (blockIncluded != included && blockIncluded.Contains(cursor)))
                         return false;
 
-                    if (!EnsureDecoded(ee, cache, xcache, cursor))
+                    if (!EnsureDecoded(ee, cache, cursor))
                         return false;
 
                     ref ICacheEntry op = ref cache[cursor];
@@ -484,7 +484,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                         int delayIndex = cursor + 1;
                         int fallthrough = cursor + 2;
-                        if ((uint)delayIndex >= (uint)cache.Length || !CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet))
+                        if ((uint)delayIndex >= (uint)cache.Count || !CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet))
                             return false;
 
                         MarkScanned(cache, localScanned, delayIndex);
@@ -499,14 +499,14 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         bool alwaysTaken = IsAlwaysTakenConditionalBranch(ref op);
                         bool targetIsExistingBlockHead = IsExistingCompiledBlockHeadTarget(cache, branchTarget, blockStart);
                         if (!targetIsExistingBlockHead)
-                            AddPendingForwardTarget(ref pendingForwardTargets, branchTarget, delayIndex + 1, localHardEnd, cache.Length);
+                            AddPendingForwardTarget(ref pendingForwardTargets, branchTarget, delayIndex + 1, localHardEnd, cache.Count);
 
                         if (alwaysTaken)
                         {
                             localInlineBranches.Remove(cursor);
                             localElidedAlwaysTakenBranches.Add(cursor);
                             localForcedNextByIndex.Set(delayIndex, branchTarget);
-                            if (!targetIsExistingBlockHead && branchTarget > delayIndex && branchTarget <= localHardEnd && (uint)branchTarget < (uint)cache.Length)
+                            if (!targetIsExistingBlockHead && branchTarget > delayIndex && branchTarget <= localHardEnd && (uint)branchTarget < (uint)cache.Count)
                             {
                                 TraceRecordSkip(localTraceEvents, branchTarget);
                                 cursor = branchTarget;
@@ -527,7 +527,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         if (localIncluded.Contains(nestedTarget))
                             return false;
 
-                        if ((uint)delayIndex >= (uint)cache.Length || !CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet))
+                        if ((uint)delayIndex >= (uint)cache.Count || !CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet))
                             return false;
 
                         MarkScanned(cache, localScanned, delayIndex);
@@ -539,7 +539,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         localElidedAlwaysTakenBranches.Add(cursor);
                         if (delayIndex > localMaxIndex) localMaxIndex = delayIndex;
 
-                        if (!TryInlineFullJalCall(ee, cache, xcache, nestedTarget, nestedReturnIndex, blockLimit, localHardEnd, blockIncluded, localIncluded, localScanned, localOwned, localInlineBranches, localElidedAlwaysTakenBranches, localRegisterJumpDelayExits, localInlineReturnJumps, localInlineReturnDelays, localForcedNextByIndex, localTerminalControlTargetByDelay, localTraceEvents, ref localMaxIndex, blockStart, instructionSet, inlineDepth + 1, inlineCallStack))
+                        if (!TryInlineFullJalCall(ee, cache, nestedTarget, nestedReturnIndex, blockLimit, localHardEnd, blockIncluded, localIncluded, localScanned, localOwned, localInlineBranches, localElidedAlwaysTakenBranches, localRegisterJumpDelayExits, localInlineReturnJumps, localInlineReturnDelays, localForcedNextByIndex, localTerminalControlTargetByDelay, localTraceEvents, ref localMaxIndex, blockStart, instructionSet, inlineDepth + 1, inlineCallStack))
                             return false;
 
                         localForcedNextByIndex.Set(delayIndex, nestedTarget);
@@ -556,7 +556,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                             return false;
 
                         int delayIndex = cursor + 1;
-                        if ((uint)delayIndex >= (uint)cache.Length || !CanInlineBranchDelaySlot(ee, cache, xcache, delayIndex, instructionSet))
+                        if ((uint)delayIndex >= (uint)cache.Count || !CanInlineBranchDelaySlot(ee, cache, delayIndex, instructionSet))
                             return false;
 
                         MarkScanned(cache, localScanned, delayIndex);
@@ -645,9 +645,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static bool CanInlineBranchDelaySlot(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int delayIndex, X86InstructionSet instructionSet)
+            private static bool CanInlineBranchDelaySlot(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int delayIndex, X86InstructionSet instructionSet)
             {
-                if ((uint)delayIndex >= (uint)cache.Length || !EnsureDecoded(ee, cache, xcache, delayIndex))
+                if ((uint)delayIndex >= (uint)cache.Count || !EnsureDecoded(ee, cache, delayIndex))
                     return false;
 
                 ref ICacheEntry delay = ref cache[delayIndex];
@@ -664,26 +664,24 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void MarkScanned(ICacheEntry[] cache, IndexSet scanned, int index)
+            private static void MarkScanned(IopDecodedOps cache, IndexSet scanned, int index)
             {
                 scanned.Add(index);
 
-                if (cache == null || (uint)index >= (uint)cache.Length)
+                if (cache == null || (uint)index >= (uint)cache.Count)
                     return;
-                
-                cache[index].isPolling = false;
-                cache[index].pollStart = 0;
-                cache[index].pollEnd = 0;
+
+                cache.Jit[index].isPolling = false;
                 
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void TryMarkPollingLoop(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int targetIndex, int branchIndex, int delayIndex)
+            private static void TryMarkPollingLoop(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int targetIndex, int branchIndex, int delayIndex)
             {
                 if (ee == null || cache == null ||
-                    (uint)targetIndex >= (uint)cache.Length ||
-                    (uint)branchIndex >= (uint)cache.Length ||
-                    (uint)delayIndex >= (uint)cache.Length)
+                    (uint)targetIndex >= (uint)cache.Count ||
+                    (uint)branchIndex >= (uint)cache.Count ||
+                    (uint)delayIndex >= (uint)cache.Count)
                     return;
 
                 if (targetIndex >= branchIndex)
@@ -695,7 +693,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 for (int i = targetIndex; i <= delayIndex; i++)
                 {
-                    if (!EnsureDecoded(ee, cache, xcache, i))
+                    if (!EnsureDecoded(ee, cache, i))
                         return;
 
                     if (i == branchIndex)
@@ -733,9 +731,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 for (int i = targetIndex; i <= delayIndex; i++)
                 {
-                    cache[i].isPolling = true;
-                    cache[i].pollStart = targetIndex;
-                    cache[i].pollEnd = delayIndex;
+                    cache.Jit[i].isPolling = true;
                 }
             }
 
@@ -781,7 +777,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void ScanForwardTargetsFromRetainedRange(PX86.PS2Emulator.IOP.IOP ee, ICacheEntry[] cache, XCacheEntry[] xcache, int rangeStart, int rangeEnd, int sectionEnd, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, ref int stopIndex, ref string stopReason)
+            private static void ScanForwardTargetsFromRetainedRange(PX86.PS2Emulator.IOP.IOP ee, IopDecodedOps cache, int rangeStart, int rangeEnd, int sectionEnd, IndexSet included, IndexSet scanned, IndexSet owned, IndexSet inlineBranches, IndexSet elidedAlwaysTakenBranches, IndexSet registerJumpDelayExits, IndexSet inlineReturnJumps, IndexSet inlineReturnDelays, IndexMap forcedNextByIndex, IndexMap terminalControlTargetByDelay, List<int> traceEvents, ref int maxIndex, int blockStart, X86InstructionSet instructionSet, ref int stopIndex, ref string stopReason)
             {
                 if (sectionEnd < rangeStart)
                     return;
@@ -798,10 +794,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     for (int n = 0; n < snapshot.Length; n++)
                     {
                         int index = snapshot[n];
-                        if (index < rangeStart || index > rangeEnd || (uint)index >= (uint)cache.Length)
+                        if (index < rangeStart || index > rangeEnd || (uint)index >= (uint)cache.Count)
                             continue;
 
-                        if (!EnsureDecoded(ee, cache, xcache, index))
+                        if (!EnsureDecoded(ee, cache, index))
                             continue;
 
                         ref ICacheEntry op = ref cache[index];
@@ -809,7 +805,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                             continue;
 
                         int target = GetBranchTargetIndexForBlock(ref op, index);
-                        if (target <= index + 1 || target > sectionEnd || (uint)target >= (uint)cache.Length)
+                        if (target <= index + 1 || target > sectionEnd || (uint)target >= (uint)cache.Count)
                             continue;
 
                         if (IsExistingCompiledBlockHeadTarget(cache, target, blockStart) || included.Contains(target))
@@ -817,7 +813,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                         int oldCount = included.Count;
                         TraceRecordSkip(traceEvents, target);
-                        ScanLinearSection(ee, cache, xcache, target, sectionEnd, sectionEnd - target + 1, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, blockStart, instructionSet, ref stopIndex, ref stopReason);
+                        ScanLinearSection(ee, cache, target, sectionEnd, sectionEnd - target + 1, included, scanned, owned, inlineBranches, elidedAlwaysTakenBranches, registerJumpDelayExits, inlineReturnJumps, inlineReturnDelays, forcedNextByIndex, terminalControlTargetByDelay, traceEvents, ref maxIndex, false, blockStart, instructionSet, ref stopIndex, ref stopReason);
                         if (included.Count != oldCount)
                             changed = true;
                     }

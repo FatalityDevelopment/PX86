@@ -49,7 +49,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
         // and re-walking KeyboardPad's button map 6x per poll, every frame, per pad.
         private PadSnapshot cachedPollSnapshot;
 
-        // Host input is latched once per serial transaction. PINE setters never touch the FIFO.
+        // Host input is latched once per serial transaction. Remote setters never touch the FIFO.
         private readonly object inputLock = new();
         private readonly byte[] inputPressures = new byte[16];
         private readonly byte[] pollPressures = new byte[16];
@@ -75,7 +75,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             if (pressures.Length < 16)
                 throw new ArgumentException("Sixteen pressure bytes are required.", nameof(pressures));
 
-            PadSnapshot keyboard = KeyboardPad.GetSnapshot();
+            PadSnapshot keyboard = Pads.Active ? PadInput() : KeyboardPad.GetSnapshot();
             lock (inputLock)
             {
                 ushort buttons = keyboard.ButtonBits;
@@ -83,7 +83,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
                 {
                     ushort mask = (ushort)InputButtons[i];
                     byte pressure = (inputButtonMask & mask) != 0
-                        ? inputPressures[i] : (buttons & mask) == 0 ? (byte)255 : (byte)0;
+                        ? inputPressures[i] : Pads.Active ? padPressures[i] : (buttons & mask) == 0 ? (byte)255 : (byte)0;
                     bool pressed = (inputButtonMask & mask) != 0
                         ? (inputPressedButtons & mask) != 0 : (buttons & mask) == 0;
                     if (pressed) buttons &= (ushort)~mask;
@@ -97,8 +97,57 @@ namespace PX86.PS2Emulator.HWController.SIO2
                     (inputAxisMask & 2) != 0 ? inputAxes[1] : keyboard.LeftY,
                     (inputAxisMask & 4) != 0 ? inputAxes[2] : keyboard.RightX,
                     (inputAxisMask & 8) != 0 ? inputAxes[3] : keyboard.RightY,
-                    unchecked(keyboard.AnalogToggleSequence + inputAnalogSequence));
+                    // A pad's toggles stay counted after a switch back to the keyboard, so the mode does not flip.
+                    unchecked(keyboard.AnalogToggleSequence + inputAnalogSequence + (Pads.Active ? 0 : padAnalogSequence)));
             }
+        }
+
+        // Host pads in the two controller ports (Controllers input mode); the keyboard drives port 1 otherwise.
+        // A port's pad is in its first slot; multitap slots stay empty.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.Playstation2.Console, PX86.Menus.ConsoleSettings.Playstation2.Pad);
+        // Playstation2.Pad control for each InputButtons entry.
+        private static ReadOnlySpan<byte> PadControls => [13, 16, 14, 15, 3, 1, 0, 2, 8, 9, 4, 6, 5, 7, 10, 11];
+        private const int PadAnalog = 12, LeftUp = 17, LeftDown = 18, LeftLeft = 19, LeftRight = 20, RightUp = 21, RightDown = 22, RightLeft = 23, RightRight = 24;
+        private readonly byte[] padPressures = new byte[16];
+        private ulong padAnalogSequence;
+        private bool padAnalogHeld, padsDriven;
+
+        private int PadPort => portIndex / 4;
+
+        // Plugs this slot as the input mode says; called at the start of each transaction.
+        private void SyncInserted()
+        {
+            if (Pads.Active)
+            {
+                padsDriven = true;
+                Inserted = portIndex % 4 == 0 && Pads.Connected(PadPort);
+            }
+            else if (padsDriven)
+            {
+                padsDriven = false;
+                Inserted = defaultInserted;
+            }
+        }
+
+        // The port's host pad as a snapshot, with button pressures from the pad's analog levels.
+        private PadSnapshot PadInput()
+        {
+            int port = PadPort;
+            Pads.Poll();
+            ushort buttons = 0xFFFF;
+            for (int i = 0; i < 16; i++)
+            {
+                int control = PadControls[i];
+                padPressures[i] = Pads.LevelByte(port, control);
+                if (Pads.IsPressed(port, control)) buttons &= (ushort)~(ushort)InputButtons[i];
+            }
+            bool analog = Pads.IsPressed(port, PadAnalog);
+            if (analog && !padAnalogHeld) padAnalogSequence++;
+            padAnalogHeld = analog;
+            return new PadSnapshot(buttons,
+                Pads.AxisByte(port, LeftLeft, LeftRight), Pads.AxisByte(port, LeftUp, LeftDown),
+                Pads.AxisByte(port, RightLeft, RightRight), Pads.AxisByte(port, RightUp, RightDown),
+                unchecked(KeyboardPad.AnalogToggleSequence + padAnalogSequence));
         }
 
         public bool SetInputButton(int index, float value)
@@ -156,23 +205,26 @@ namespace PX86.PS2Emulator.HWController.SIO2
             }
         }
 
-        public bool SetInputState(byte leftX, byte leftY, byte rightX, byte rightY, ReadOnlySpan<byte> pressures)
+        public bool SetInputState(byte leftX, byte leftY, byte rightX, byte rightY, ReadOnlySpan<byte> pressures, uint mask = uint.MaxValue)
         {
             if (pressures.Length != 16)
                 return false;
             lock (inputLock)
             {
                 pressures.CopyTo(inputPressures);
-                inputButtonMask = ushort.MaxValue;
+                inputButtonMask = 0;
                 inputPressedButtons = 0;
                 for (int i = 0; i < 16; i++)
-                    if (pressures[i] != 0)
-                        inputPressedButtons |= (ushort)InputButtons[i];
+                {
+                    if ((mask & (1u << i)) == 0) continue;
+                    inputButtonMask |= (ushort)InputButtons[i];
+                    if (pressures[i] != 0) inputPressedButtons |= (ushort)InputButtons[i];
+                }
                 inputAxes[0] = leftX;
                 inputAxes[1] = leftY;
                 inputAxes[2] = rightX;
                 inputAxes[3] = rightY;
-                inputAxisMask = 15;
+                inputAxisMask = (byte)((mask >> 16) & 15);
                 inputPressureModifier = false;
                 Array.Clear(inputDirections);
             }
@@ -188,7 +240,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             lastAnalogToggleSequence = KeyboardPad.AnalogToggleSequence;
         }
 
-        public void Reset()
+        internal void ReleaseInput()
         {
             lock (inputLock)
             {
@@ -201,6 +253,11 @@ namespace PX86.PS2Emulator.HWController.SIO2
                 Array.Clear(inputDirections);
                 Array.Clear(inputPressures);
             }
+        }
+
+        public void Reset()
+        {
+            ReleaseInput();
             Inserted = defaultInserted;
             FullReset();
         }
@@ -233,6 +290,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
 
         public void Process(Sio2 sio2, int port, int commandLength, int dmaBlockSize, Queue<byte> input, Sio2ByteFifo output)
         {
+            SyncInserted();
             if (!Inserted)
             {
                 sio2.MarkMissingDevice(port);

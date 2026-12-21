@@ -5,7 +5,7 @@ using PX86.PS2Emulator.Memory;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal static partial class Ohci
+    internal static unsafe partial class Ohci
     {
         private static readonly Action<ulong> frameEvent = OnFrameEvent;
         private static ulong eventGeneration, frameCycles;
@@ -213,7 +213,7 @@ namespace PX86.PS2Emulator.HWController
             uint second = end & ~4095u;
             if (!ValidMemory(cbp, first) || (first < packet.Length && !ValidMemory(second, packet.Length - first))) return false;
             if (!copy) return true;
-            Span<byte> ram = MemoryMarshal.AsBytes(RAM.IOP.AsSpan());
+            Span<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
             if (write)
             {
                 packet[..first].CopyTo(ram.Slice((int)cbp, first));

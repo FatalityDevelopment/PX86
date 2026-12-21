@@ -715,7 +715,7 @@ namespace PX86.PS2Emulator.EE
                         for (int k = 0; k < eeCount; k++)
                         {
                             int index = eeAttributionIndices[atStart + k];
-                            string word = inRam && (uint)index < (uint)PX86.PS2Emulator.Memory.RAM.EE.Length
+                            string word = inRam && (uint)index < (uint)(int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE / 4)
                                 ? PX86.PS2Emulator.Memory.RAM.EE[index].ToString("X8") : "--------";
                             int at = eeAttributionOffsets[atStart + k];
                             sb.AppendLine($"  {((uint)index << 2) | eeBase:X8}  {word}  x64 +0x{at:X}");
@@ -1155,7 +1155,9 @@ namespace PX86.PS2Emulator.EE
                 private const int CommitStep = 8 * 1024 * 1024;
                 private readonly long size;
                 private IntPtr reserved;
-                private long used;
+                // Native, so emitted code can test the room left (the smartV2 catalog's).
+                private readonly unsafe long* usedCell = (long*)NativeMemory.AllocZeroed(8);
+                private unsafe long used { get => *usedCell; set => *usedCell = value; }
                 private long committed;
 
                 public ResettableArena(long size)
@@ -1165,6 +1167,8 @@ namespace PX86.PS2Emulator.EE
 
                 public long Free => size - used;
                 public long Used => used;
+                public long Size => size;
+                public unsafe long* UsedAddress => usedCell;
 
                 public void Reset()
                 {

@@ -18,22 +18,8 @@ namespace PX86.PS2Emulator.HWController
             // flip any channel's mode independently with SetChannelMode, no handler
             // changes required either way.
 
-            // MDEC_IN (ch0): not device-emulated, completes instantly.
-            SetHandler(0, (DmaRequest request, ref ulong byteBudget) => ScheduleComplete(0, -1));
-            SetChannelMode(0, ChannelMode.Atomic);
-
-            // MDEC_OUT (ch1): zero-fills the destination, completes instantly.
-            SetHandler(1, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                AtomicZeroFillToIop(1);
-                ScheduleComplete(1, -1);
-            });
-            SetChannelMode(1, ChannelMode.Atomic);
-
-            // GPU (ch2): not device-emulated, completes instantly.
-            SetHandler(2, (DmaRequest request, ref ulong byteBudget) => ScheduleComplete(2, -1));
-            SetChannelMode(2, ChannelMode.Atomic);
-
+            // MDEC (ch0, ch1), GPU (ch2), PIO (ch5) and OTC (ch6) are the native DMAC's own
+            // (IopDmacNative's emitted handlers); the device channels register here.
             // CDVD -> IOP RAM (ch3): gated on sector data availability.
             SetHandler(3, (DmaRequest request, ref ulong byteBudget) =>
             {
@@ -62,22 +48,6 @@ namespace PX86.PS2Emulator.HWController
                     RAM.IOP_HW_REGS[(baseOffset + 0x8) >> 2]);
             });
             SetChannelMode(4, ChannelMode.Atomic);
-
-            // PIO (ch5): no backend, completes instantly.
-            SetHandler(5, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                byteBudget = byteBudget > 4ul ? byteBudget - 4ul : 0ul;
-                MarkRequestComplete(request.Channel, 0);
-            });
-            SetChannelMode(5, ChannelMode.Atomic);
-
-            // OTC (ch6): scratchpad tag-clear.
-            SetHandler(6, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                if (PumpOtcClear(request, ref byteBudget))
-                    MarkRequestComplete(request.Channel, 0);
-            });
-            SetChannelMode(6, ChannelMode.Atomic);
 
             // SPU2 core1 (ch7): device owns completion.
             SetHandler(7, (DmaRequest request, ref ulong byteBudget) =>
@@ -120,30 +90,7 @@ namespace PX86.PS2Emulator.HWController
             });
             SetChannelMode(8, ChannelMode.Atomic);
 
-            // SIF0 IOP side (ch9): END/EOT owns completion (see UsesEdgeTriggeredWake
-            // -- StartIop() re-arms handshake state on every call).
-            SetHandler(9, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                uint baseOffset = GetChannelBase(9);
-                request.DeviceArmed = true;
-                Sif.instance.Sif0.StartIop(
-                    RAM.IOP_HW_REGS[(baseOffset + 0x0) >> 2],
-                    RAM.IOP_HW_REGS[(baseOffset + 0x4) >> 2],
-                    RAM.IOP_HW_REGS[(baseOffset + 0x8) >> 2]);
-            });
-            SetChannelMode(9, ChannelMode.Atomic);
-
-            // SIF1 IOP side (ch10): same ownership model as SIF0.
-            SetHandler(10, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                uint baseOffset = GetChannelBase(10);
-                request.DeviceArmed = true;
-                Sif.instance.Sif1.StartIop(
-                    RAM.IOP_HW_REGS[(baseOffset + 0x0) >> 2],
-                    RAM.IOP_HW_REGS[(baseOffset + 0x4) >> 2],
-                    RAM.IOP_HW_REGS[(baseOffset + 0x8) >> 2]);
-            });
-            SetChannelMode(10, ChannelMode.Atomic);
+            // SIF0 (ch9) / SIF1 (ch10) IOP sides are SIF's own native handlers (SifNative).
 
             // SIO2_IN (ch11) / SIO2_OUT (ch12): byte-chunk transfer.
             SetHandler(11, (DmaRequest request, ref ulong byteBudget) => PumpSio2Chunk(request, isChannel11: true, ref byteBudget));
@@ -185,6 +132,37 @@ namespace PX86.PS2Emulator.HWController
                 MarkRequestComplete(channel, -1);
         }
 
+        // A device channel's handler, from the native DMAC (its atomic run or the pump).
+        internal void RunDeviceHandlerFromNative(int channel, ulong* budget)
+        {
+            ChannelHandler handler = handlers[channel];
+            if (handler == null)
+                return;
+            ulong b = *budget;
+            byte traceChannel = DmaTrace.CurrentChannel;
+            DmaTrace.CurrentChannel = (byte)(DmaTrace.IopChannelBase | channel);
+            handler(Active(channel), ref b);
+            DmaTrace.CurrentChannel = traceChannel;
+            *budget = b;
+        }
+
+        internal void Spu2InterruptFromNative(int core) => hw.spu2.Spu2DmaInterrupt(core);
+
+        // A SIF channel armed again while its endpoint still owns the transfer: resumed.
+        internal static bool SifIopResumeFromNative(int channel)
+        {
+            Sif sif = Sif.instance;
+            if (sif == null)
+                return false;
+            if (channel == 9 ? !sif.Sif0.IopEndpointBusy : !sif.Sif1.IopEndpointBusy)
+                return false;
+            if (channel == 9)
+                sif.Sif0.ResumeIop();
+            else
+                sif.Sif1.ResumeIop();
+            return true;
+        }
+
         public void Tick()
         {
             Advance();
@@ -212,7 +190,7 @@ namespace PX86.PS2Emulator.HWController
 
         private readonly ChannelMode[] channelMode = new ChannelMode[13];
         private readonly ChannelHandler[] handlers = new ChannelHandler[13];
-        private readonly bool[] atomicResumeScheduled = new bool[13];
+        private static readonly ByteFlags atomicResumeScheduled = new ByteFlags(S->AtomicResumeScheduled);
 
         public void SetChannelMode(int channel, ChannelMode mode) => channelMode[channel] = mode;
         internal void SetHandler(int channel, ChannelHandler handler) => handlers[channel] = handler;
@@ -240,7 +218,6 @@ namespace PX86.PS2Emulator.HWController
         // a STATX busy bit that can never clear (observed as a "rmreset" boot
         // hang -- ~205k unbroken BeginSpuDma prints, zero EndSpuDma, once ADMA
         // engaged).
-        private static bool UsesEdgeTriggeredWake(int channel) => channel == 4 || channel == 7 || channel == 9 || channel == 10;
 
         // Runs a channel's handler with an effectively unbounded Atomic budget and,
         // if it didn't complete (request.CompletionScheduled still false -- a
@@ -249,121 +226,18 @@ namespace PX86.PS2Emulator.HWController
         // come back around to it. IOP handlers have no bool-return completion
         // protocol, so this closes over the request directly rather than checking
         // a return value.
-        private void RunChannelAtomic(int channel, DmaRequest request)
-        {
-            ChannelHandler handler = handlers[channel];
-            if (handler == null)
-                return;
 
-            ulong sequence = request.Sequence;
-            ulong budget = ulong.MaxValue;
-            byte traceChannel = DmaTrace.CurrentChannel;
-            DmaTrace.CurrentChannel = (byte)(DmaTrace.IopChannelBase | channel);
-            handler(request, ref budget);
-            DmaTrace.CurrentChannel = traceChannel;
-            if (activeRequests[channel] == request && request.Sequence == sequence &&
-                !request.CompletionScheduled && !UsesEdgeTriggeredWake(channel))
-                ScheduleAtomicResume(channel, request);
-        }
-
-        private void ScheduleAtomicResume(int channel, DmaRequest request)
-        {
-            if (atomicResumeScheduled[channel])
-                return;
-            atomicResumeScheduled[channel] = true;
-            // (sequence, channel) as the event state through a delegate built once --
-            // the sequence is unique per request -- instead of a closure per retry.
-            hw.ScheduleEvent(1u, atomicResumeEvent, (request.Sequence << 4) | (uint)channel);
-        }
 
         private readonly Action<ulong> atomicResumeEvent;
 
-        private void AtomicResumeEvent(ulong state)
-        {
-            int channel = (int)(state & 0xFu);
-            DmaRequest request = activeRequests[channel];
-            if (request == null || request.Sequence != state >> 4 || request.CompletionScheduled)
-                return;
-            atomicResumeScheduled[channel] = false;
-            RunChannelAtomic(channel, request);
-        }
+        // The atomic retry's managed name, for save states written before it was native.
+        private void AtomicResumeEvent(ulong state) =>
+            ((delegate* unmanaged<ulong, void>)IopDmacNative.AtomicEventEntry)(state);
 
         public bool HasPumpWork => pendingStartMask != 0 || activePumpMask != 0;
 
-        public void Advance()
-        {
-            AdvancePendingStarts();
+        public void Advance() => IopDmacNative.Advance();
 
-            uint runnableMask = activePumpMask;
-            if (runnableMask == 0)
-                return;
-
-            // CDVD consumes no bus bandwidth until a sector is actually ready. Keep
-            // the request armed, but exclude it from this tick's budget split.
-            if ((runnableMask & (1u << 3)) != 0 && !Cdvd.HasNDataOutStatic())
-                runnableMask &= ~(1u << 3);
-
-            if (runnableMask == 0)
-                return;
-
-            ulong remainingBudget = TICK_BANDWIDTH_BYTES;
-            int remainingChannels = BitOperations.PopCount(runnableMask);
-
-            while (runnableMask != 0)
-            {
-                int channel = BitOperations.TrailingZeroCount(runnableMask);
-                uint channelBit = 1u << channel;
-                runnableMask &= ~channelBit;
-
-                DmaRequest request = activeRequests[channel];
-                if (request == null || request.CompletionScheduled)
-                {
-                    activePumpMask &= ~channelBit;
-                    remainingChannels--;
-                    continue;
-                }
-
-                if (remainingChannels <= 0)
-                    break;
-
-                ulong localBudget = remainingBudget == 0
-                    ? 0
-                    : (remainingBudget + (ulong)remainingChannels - 1ul) / (ulong)remainingChannels;
-                localBudget = RoundUpToBusWidth(localBudget);
-
-                // Divide the remaining IOP DMA budget across the remaining live
-                // channels at service time. Completed/short transfers hand their
-                // unused share to later channels in the same tick; nothing is banked
-                // across SystemAdvance calls.
-                ulong credit = localBudget;
-                ulong before = credit;
-                PumpActiveRequest(request, ref credit);
-                ulong consumed = before - credit;
-                dmaByteCredit[channel] = 0;
-
-                if (consumed <= remainingBudget)
-                    remainingBudget -= consumed;
-                else
-                    remainingBudget = 0;
-
-                if (activeRequests[channel] != request || request.CompletionScheduled)
-                {
-                    activePumpMask &= ~channelBit;
-                    dmaByteCredit[channel] = 0;
-                }
-
-                remainingChannels--;
-            }
-        }
-
-        private static ulong RoundUpToBusWidth(ulong bytes)
-        {
-            if (bytes == 0)
-                return 0;
-
-            const ulong busWidthBytes = 4ul;
-            return (bytes + (busWidthBytes - 1ul)) & ~(busWidthBytes - 1ul);
-        }
 
     }
 }

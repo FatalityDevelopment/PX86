@@ -3,7 +3,7 @@ using System;
 
 namespace PX86.PS2Emulator.GS
 {
-    internal sealed class GSVram
+    internal sealed unsafe class GSVram
     {
         private const uint VramMaskBytes = 0x003FFFFF; // 4MB GS local memory
         private const uint VramMaskWords = 0x000FFFFF;

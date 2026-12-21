@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System;
 using System.Diagnostics;
@@ -13,7 +13,7 @@ namespace PX86.SNESEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -50,8 +50,17 @@ namespace PX86.SNESEmulator
         {
             return ErrorMessageString;
         }
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, scpu, smp, bus, renderer);
+            if (!SaveStates.SaveState.Load(path, scpu, smp, bus, renderer)) return false;
+            GameConsole.Audio.Clear();
+            return true;
+        }
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -80,7 +89,7 @@ namespace PX86.SNESEmulator
             renderer = new PPUVulkan(gs, bus.ppu, bus, scpu);
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Super Nintendo"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Super Nintendo"));
-            int result = renderer.Init();
+            int result = ShaderBuild.Of("SNES", 2, renderer.Init);
             if (result != 0)
             {
                 ErrorMessageString = $"SNES Vulkan initialization failed (code {result}): {renderer.ErrorContext}\r\n" + scpu.GetExceptionDetails(result);
@@ -226,6 +235,7 @@ namespace PX86.SNESEmulator
 
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bus.dmac.Reset();
                 bus.gsu.Reset();
                 bus.cpuio.Reset();
@@ -322,11 +332,11 @@ namespace PX86.SNESEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         try
                         {
-                            System.IO.File.WriteAllBytes(commandFile, RAM.WRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".ARAM.bin"), RAM.ARAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), RAM.VRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".CGRAM.bin"), RAM.CGRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), RAM.OAM);
+                            System.IO.File.WriteAllBytes(commandFile, new ReadOnlySpan<byte>(RAM.WRAM, RAM.SIZE_WRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".ARAM.bin"), new ReadOnlySpan<byte>(RAM.ARAM, RAM.SIZE_ARAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), new ReadOnlySpan<byte>(RAM.VRAM, RAM.SIZE_VRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".CGRAM.bin"), new ReadOnlySpan<byte>(RAM.CGRAM, RAM.SIZE_CGRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), new ReadOnlySpan<byte>(RAM.OAM, RAM.SIZE_OAM));
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "SNES memory dump saved: " + commandFile + " (and component files).");
                         }
                         catch (System.IO.IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "SNES memory dump failed: " + ex.Message + " (" + commandFile + ")"); }
@@ -337,7 +347,7 @@ namespace PX86.SNESEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(commandFile, scpu, smp, bus, renderer))
+                        if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "SNES state saved: " + commandFile);
@@ -350,9 +360,8 @@ namespace PX86.SNESEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Load(commandFile, scpu, smp, bus, renderer))
+                        if (CrossThreadCMD.TransferState(this, commandFile, false))
                         {
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "SNES state loaded: " + commandFile);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "SNES state load failed: " + commandFile);
@@ -562,7 +571,7 @@ namespace PX86.SNESEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.SNES, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.SNES, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.SNES, "Super Nintendo", "Console-06.png", new PX86.Menus.ConsoleSettings.SuperNintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),

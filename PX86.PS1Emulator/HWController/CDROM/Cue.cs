@@ -45,24 +45,31 @@ namespace PX86.PS1Emulator.HWController
             }
         }
 
-        private void ReadDiscSector(int lba)
+        private int ReadDiscSector(int lba)
         {
+            if (chd != null)
+            {
+                int result = chd.ReadRawSector(lba, incomingSector);
+                if (result < 0) LastError = chd.Error;
+                return result;
+            }
             if (cue == null)
             {
                 disc!.Position = (long)lba * sectorSize;
                 disc.ReadExactly(incomingSector, 0, sectorSize);
-                return;
+                return 0;
             }
             var track = cue.TrackAt(lba);
             if (lba < track.FileStart || lba >= track.FileEnd)
             {
                 Array.Clear(incomingSector);
                 if (!track.Audio) incomingSector[15] = track.Mode == "MODE2/2352" ? (byte)2 : (byte)1;
-                return;
+                return 0;
             }
             var stream = trackFiles[track.Path];
             stream.Position = (long)(track.Index0 + lba - track.FileStart) * 2352;
             stream.ReadExactly(incomingSector);
+            return 0;
         }
 
         private void QueueCDDA()

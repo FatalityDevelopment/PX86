@@ -32,9 +32,14 @@ namespace PX86
 
         public bool LinkPhysicalShift(Action<string, bool>? callback) => window.LinkPhysicalShift(callback);
 
-        public void LinkGameCursor(Func<int, int, bool>? callback, bool crosshair = false)
+        // Register only while the game uses the mouse. The hit test selects
+        // where to draw its reticle, which can be smaller than the window.
+        // gameArea covers the whole rendered game image (default: the reticle
+        // area); pointer motion outside it reveals the full-screen side panel.
+        public void LinkGameCursor(Func<int, int, bool>? callback, bool stylus = false, Func<int, int, bool>? gameArea = null)
         {
-            window.GameCursorCrosshair = crosshair;
+            window.GameCursorStylus = stylus;
+            window.OnGameArea = callback == null ? null : gameArea ?? callback;
             window.OnGameCursor = callback;
         }
 

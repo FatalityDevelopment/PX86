@@ -41,14 +41,14 @@ namespace PX86.PS2Emulator.EE
                 branchIndex = runState->GlobalIndex;
                 delayIndex = runState->GlobalIndex + 1;
 
-                if ((uint)delayIndex >= (uint)ICache.Length)
+                if ((uint)delayIndex >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(ICache))
                     return;
             }
 
             int targetIndex = runState->GlobalNewIndex;
 
-            if ((uint)branchIndex >= (uint)ICache.Length ||
-                (uint)targetIndex >= (uint)ICache.Length)
+            if ((uint)branchIndex >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(ICache) ||
+                (uint)targetIndex >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(ICache))
                 return;
 
             if (targetIndex >= branchIndex)
@@ -106,7 +106,10 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            if (PollingLoopCarriesGprState(ICache, targetIndex, branchIndex, delayIndex))
+            uint* loop = stackalloc uint[WAIT_MAX_LOOP_DISTANCE + 2];
+            for (int i = targetIndex; i <= delayIndex; i++)
+                loop[i - targetIndex] = ICache[i].u32;
+            if (PollingLoopCarriesGprState(new ReadOnlySpan<uint>(loop, delayIndex - targetIndex + 1), branchIndex - targetIndex))
                 return;
 
             for (int i = targetIndex; i <= delayIndex; i++)
@@ -117,19 +120,18 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
-        // A load-only loop can still do real work: GTA's list searches repeatedly
-        // execute lw a1, 16(a1). Parking that loop advances a whole scheduler slice
+        // A load-only loop can still do real work: a linked-list search repeatedly
+        // executes lw a1, 16(a1). Parking that loop advances a whole scheduler slice
         // per node instead of its instruction cycles. Only park when every GPR read
         // either stays invariant or has been replaced earlier in this iteration.
-        internal static bool PollingLoopCarriesGprState(R5900.ICacheEntry[] cache,
-            int start, int branch, int end)
+        internal static bool PollingLoopCarriesGprState(ReadOnlySpan<uint> words, int branch)
         {
             uint defined = 1; // zero never carries state
             uint readBeforeDefined = 0;
             uint written = 0;
-            for (int i = start; i <= end; i++)
+            for (int i = 0; i < words.Length; i++)
             {
-                uint word = cache[i].u32;
+                uint word = words[i];
                 uint rs = 1u << (int)((word >> 21) & 31);
                 uint rt = 1u << (int)((word >> 16) & 31);
                 uint rd = 1u << (int)((word >> 11) & 31);
@@ -174,7 +176,7 @@ namespace PX86.PS2Emulator.EE
                 written |= writes & ~1u;
                 // A likely exit branch annuls its delay slot on the continuing path.
                 // Such a slot cannot initialize a register used later in the loop.
-                uint previous = i > start ? cache[i - 1].u32 : 0;
+                uint previous = i > 0 ? words[i - 1] : 0;
                 uint op = previous >> 26;
                 bool annulled = i - 1 != branch &&
                     ((op >= 0x14 && op <= 0x17) ||
@@ -210,53 +212,24 @@ namespace PX86.PS2Emulator.EE
 
         public void DebugShowAllPollingRanges()
         {
-            bool inRange = false;
-            ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"Detected EE ROM0 Polling Ranges:");
-            for (int i = 0; i < EE_ROM0_Cache.Length; i++)
+            ShowPollingRanges("ROM0", EE_ROM0_Cache, EE_ROM0_JitCache);
+            ShowPollingRanges("RAM", EE_RAM_Cache, EE_RAM_JitCache);
+        }
+
+        // The loops the interpreter or the recompiler, whichever runs, found in one memory.
+        private void ShowPollingRanges(string name, R5900.ICacheEntry* interpreter, JitICacheEntry* jit)
+        {
+            ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"Detected EE {name} Polling Ranges:");
+            int entries = Entries(jit), first = -1;
+            for (int i = 0; i <= entries; i++)
             {
-                ref var cache = ref EE_ROM0_Cache[i];
-
-                if (cache.cacheValid && cache.isPolling)
+                bool polling = i < entries && (InterpreterCachesLive ? interpreter[i].isPolling : jit[i].cacheValid && jit[i].isPolling);
+                if (polling && first < 0)
+                    first = i;
+                else if (!polling && first >= 0)
                 {
-                    if (!inRange)
-                    {
-                        ConsoleOutput.Print(ConsoleColor.Cyan, $"    {cache.iAddress:X8} -> ");
-                        inRange = true;
-                    }
-                }
-                else
-                {
-                    if (inRange)
-                    {
-                        ref var cache1 = ref EE_RAM_Cache[i - 1];
-
-                        ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"{cache1.iAddress:X8}");
-                        inRange = false;
-                    }
-                }
-            }
-            ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"Detected EE RAM Polling Ranges:");
-            for (int i = 0; i < EE_RAM_Cache.Length; i++)
-            {
-                ref var cache = ref EE_RAM_Cache[i];
-
-                if (cache.cacheValid && cache.isPolling)
-                {
-                    if (!inRange)
-                    {
-                        ConsoleOutput.Print(ConsoleColor.Cyan, $"    {cache.iAddress:X8} -> ");
-                        inRange = true;
-                    }
-                }
-                else
-                {
-                    if (inRange)
-                    {
-                        ref var cache1 = ref EE_RAM_Cache[i - 1];
-
-                        ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"{cache1.iAddress:X8}");
-                        inRange = false;
-                    }
+                    ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"    {first << 2:X8} -> {(i - 1) << 2:X8}");
+                    first = -1;
                 }
             }
         }

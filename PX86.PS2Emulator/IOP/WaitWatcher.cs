@@ -38,7 +38,7 @@ namespace PX86.PS2Emulator.IOP
                 branchIndex = runState->GlobalIndex;
                 delayIndex = runState->GlobalIndex + 1;
 
-                if ((uint)delayIndex >= (uint)ICache.Length)
+                if ((uint)delayIndex >= (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(ICache))
                     return;
             }
 

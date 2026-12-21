@@ -10,7 +10,7 @@ namespace PX86.NDSEmulator.SaveStates
 {
     // Same archive convention as the PS2 emulator: one verified binary entry per hardware owner.
     // Only emulator state is stored; native Vulkan and WASAPI resources remain owned by the host.
-    public static class SaveState
+    public static unsafe class SaveState
     {
 
         private const int FormatVersion = 2;
@@ -21,17 +21,17 @@ namespace PX86.NDSEmulator.SaveStates
             switch (section)
             {
                 case "memory":
-                    StateData.Write(w, RAM.MainRAM);
-                    StateData.Write(w, RAM.SharedWRAM);
-                    StateData.Write(w, RAM.ARM7_WRAM);
-                    StateData.Write(w, RAM.WifiRAM);
-                    StateData.Write(w, RAM.VRAM);
-                    StateData.Write(w, RAM.Palette);
-                    StateData.Write(w, RAM.OAM);
-                    StateData.Write(w, RAM.ITCM);
-                    StateData.Write(w, RAM.DTCM);
-                    StateData.Write(w, RAM.ARM9_HW_REGS);
-                    StateData.Write(w, RAM.ARM7_HW_REGS);
+                    StateData.Write(w, RAM.MainRAM, RAM.SIZE_MAIN_RAM);
+                    StateData.Write(w, RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM);
+                    StateData.Write(w, RAM.ARM7_WRAM, RAM.SIZE_ARM7_WRAM);
+                    StateData.Write(w, RAM.WifiRAM, RAM.SIZE_WIFI_RAM);
+                    StateData.Write(w, RAM.VRAM, RAM.SIZE_VRAM);
+                    StateData.Write(w, RAM.Palette, RAM.SIZE_PALETTE);
+                    StateData.Write(w, RAM.OAM, RAM.SIZE_OAM);
+                    StateData.Write(w, RAM.ITCM, RAM.SIZE_ITCM);
+                    StateData.Write(w, RAM.DTCM, RAM.SIZE_DTCM);
+                    StateData.Write(w, RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS);
+                    StateData.Write(w, RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS);
                     StateData.Write(w, RAM.ARM9_REGISTERS);
                     StateData.Write(w, RAM.ARM7_REGISTERS);
                     break;
@@ -89,17 +89,17 @@ namespace PX86.NDSEmulator.SaveStates
             switch (section)
             {
                 case "memory":
-                    StateData.Read(r, RAM.MainRAM);
-                    StateData.Read(r, RAM.SharedWRAM);
-                    StateData.Read(r, RAM.ARM7_WRAM);
-                    StateData.Read(r, RAM.WifiRAM);
-                    StateData.Read(r, RAM.VRAM);
-                    StateData.Read(r, RAM.Palette);
-                    StateData.Read(r, RAM.OAM);
-                    StateData.Read(r, RAM.ITCM);
-                    StateData.Read(r, RAM.DTCM);
-                    StateData.Read(r, RAM.ARM9_HW_REGS);
-                    StateData.Read(r, RAM.ARM7_HW_REGS);
+                    StateData.Read(r, RAM.MainRAM, RAM.SIZE_MAIN_RAM);
+                    StateData.Read(r, RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM);
+                    StateData.Read(r, RAM.ARM7_WRAM, RAM.SIZE_ARM7_WRAM);
+                    StateData.Read(r, RAM.WifiRAM, RAM.SIZE_WIFI_RAM);
+                    StateData.Read(r, RAM.VRAM, RAM.SIZE_VRAM);
+                    StateData.Read(r, RAM.Palette, RAM.SIZE_PALETTE);
+                    StateData.Read(r, RAM.OAM, RAM.SIZE_OAM);
+                    StateData.Read(r, RAM.ITCM, RAM.SIZE_ITCM);
+                    StateData.Read(r, RAM.DTCM, RAM.SIZE_DTCM);
+                    StateData.Read(r, RAM.ARM9_HW_REGS, RAM.SIZE_ARM9_HW_REGS);
+                    StateData.Read(r, RAM.ARM7_HW_REGS, RAM.SIZE_ARM7_HW_REGS);
                     StateData.Read(r, RAM.ARM9_REGISTERS);
                     StateData.Read(r, RAM.ARM7_REGISTERS);
                     break;
@@ -133,6 +133,8 @@ namespace PX86.NDSEmulator.SaveStates
         public static bool Save(string path, Hardware hw)
         {
             string temporary = path + ".tmp";
+            // Queued display-capture lines belong in the saved VRAM.
+            if (hw.ppu.FlushCapture() < 0) return false;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
@@ -143,9 +145,9 @@ namespace PX86.NDSEmulator.SaveStates
                     Span<byte> identity = stackalloc byte[32];
                     SHA256.HashData(hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize), identity);
                     WriteEntry(zip, "rom", identity);
-                    SHA256.HashData(RAM.ARM9_BIOS, identity);
+                    SHA256.HashData(new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS), identity);
                     WriteEntry(zip, "bios9", identity);
-                    SHA256.HashData(RAM.ARM7_BIOS, identity);
+                    SHA256.HashData(new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS), identity);
                     WriteEntry(zip, "bios7", identity);
                     foreach (string section in Sections)
                     {
@@ -177,8 +179,8 @@ namespace PX86.NDSEmulator.SaveStates
                     using (var reader = new BinaryReader(format.Open())) version = reader.ReadInt32();
                     if (version != 1 && version != FormatVersion) return false;
                     if (!MatchesIdentity(zip, "rom", hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize)) ||
-                        !MatchesIdentity(zip, "bios9", RAM.ARM9_BIOS) ||
-                        !MatchesIdentity(zip, "bios7", RAM.ARM7_BIOS)) return false;
+                        !MatchesIdentity(zip, "bios9", new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS)) ||
+                        !MatchesIdentity(zip, "bios7", new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS))) return false;
                     for (int i = 0; i < Sections.Length; i++)
                     {
                         original[i] = Dump(Sections[i], hw);

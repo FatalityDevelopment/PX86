@@ -4,12 +4,12 @@ namespace PX86.XBOXEmulator.GPU
 {
     public sealed unsafe partial class XboxVulkan
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         private int CreateSwapchain()
         {
             instanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
             // The NV2A linear framebuffer is transferred and blitted into the window.
-            // Swapchain images are transfer destinations only; no render pass or
-            // transfer reads are performed on them.
+            // Rendering needs only TransferDst. PX86 adds TransferSrc for capture when supported.
             VkImageUsageFlags required = VkImageUsageFlags.TransferDst;
             if ((caps.supportedUsageFlags & required) != required)
             {
@@ -90,7 +90,7 @@ namespace PX86.XBOXEmulator.GPU
                 imageColorSpace = chosen.colorSpace,
                 imageExtent = extent,
                 imageArrayLayers = 1,
-                imageUsage = required,
+                imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -250,7 +250,7 @@ namespace PX86.XBOXEmulator.GPU
                 signalSemaphoreInfoCount = 2,
                 pSignalSemaphoreInfos = signals,
             };
-            VkResult submitCommands = api.vkQueueSubmit2(queue, submit, VkFence.Null);
+            VkResult submitCommands = gameplayCapture.Submit(api, queue, submit, VkFence.Null);
             if (submitCommands != VkResult.Success)
             {
                 ErrorContext = $"vkQueueSubmit2 for Xbox NV2A frame failed: {submitCommands}.";
@@ -309,6 +309,7 @@ namespace PX86.XBOXEmulator.GPU
                     if (acquireSemaphores[i] != VkSemaphore.Null) api.vkDestroySemaphore(acquireSemaphores[i]);
                 }
                 if (timeline != VkSemaphore.Null) api.vkDestroySemaphore(timeline);
+                gameplayCapture.Dispose();
                 api.vkDestroyDevice(); device = VkDevice.Null;
             }
             if (instance != VkInstance.Null)

@@ -57,17 +57,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool IsExistingCompiledBlockHeadTarget(ICacheEntry[] cache, int target, int currentStart)
+        private static bool IsExistingCompiledBlockHeadTarget(IopDecodedOps cache, int target, int currentStart)
         {
-            if (cache == null || (uint)target >= (uint)cache.Length || target == currentStart)
+            if (cache == null || (uint)target >= (uint)cache.Count || target == currentStart)
                 return false;
 
-            if (_xcache == null || (uint)target >= (uint)_xcache.Length)
-                return false;
-
-            return cache[target].cacheValid &&
-                   cache[target].isBlockHead &&
-                   cache[target].isBlockJit;
+            ref JitICacheEntry head = ref cache.Jit[target];
+            return head.cacheValid && head.isBlockHead && head.isBlockJit;
         }
     }
 }

@@ -7,7 +7,7 @@ using System.Runtime.CompilerServices;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal sealed partial class Vif
+    internal sealed unsafe partial class Vif
     {
         public bool DmaVif0(uint madr, uint qwc, uint chcr)
         {

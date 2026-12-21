@@ -2,7 +2,7 @@ using PX86.SNESEmulator.Memory;
 
 namespace PX86.SNESEmulator.HWController
 {
-    public sealed partial class PPU
+    public sealed unsafe partial class PPU
     {
         public readonly byte[] Registers = new byte[0x34];
         public byte Brightness;

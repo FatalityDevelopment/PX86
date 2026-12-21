@@ -1,3 +1,4 @@
+using PX86.Input;
 using System;
 using System.Collections.Generic;
 
@@ -27,6 +28,19 @@ namespace PX86.Menus.ConsoleSettings
         """;
 
         private bool customizeKeys;
+
+        // The handheld's built-in controls, as one port.
+        public static readonly ControllerLayout Pad = new("Built-in Controls", 1,
+            new PadControl("A", "a", "Buttons", "B"),
+            new PadControl("B", "b", "Buttons", "A"),
+            new PadControl("L", "l", "Buttons", "LB"),
+            new PadControl("R", "r", "Buttons", "RB"),
+            new PadControl("Select", "select", "Buttons", "Back"),
+            new PadControl("Start", "start", "Buttons", "Start"),
+            new PadControl("Up", "dpad_up", "D-Pad", "D-Pad Up"),
+            new PadControl("Down", "dpad_down", "D-Pad", "D-Pad Down"),
+            new PadControl("Left", "dpad_left", "D-Pad", "D-Pad Left"),
+            new PadControl("Right", "dpad_right", "D-Pad", "D-Pad Right"));
 
         private static readonly string[] RenderSizes =
         [
@@ -58,9 +72,11 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("bios_file", "BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
 
             Section("Controller");
-            Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys, captionWhen: () => customizeKeys ? "Close" : "Customize");
-            Heading("Controller Layout", () => customizeKeys);
-            PositionedBindings(() => customizeKeys, 218,
+
+            InputMode(Pad);
+            Button("Keybindings", "Customize", () => customizeKeys = !customizeKeys, captionWhen: () => customizeKeys ? "Close" : "Customize", visible: () => KeyboardMode);
+            Heading("Controller Layout", () => customizeKeys && KeyboardMode);
+            PositionedBindings(() => customizeKeys && KeyboardMode, 218,
                 ("L", "key_l", 65, 5),
                 ("R", "key_r", 327, 5),
                 ("Select", "key_select", 152, 43),
@@ -72,6 +88,8 @@ namespace PX86.Menus.ConsoleSettings
                 ("A", "key_a", 300, 85),
                 ("B", "key_b", 261, 125));
 
+
+            ControllerPortRows();
             Section("Graphics");
             Dropdown("render_size", "Render Size", "240x160 (1x)", RenderSizes);
             Note("Render Size: GBA PPU resolution (affine BGs and rotated sprites benefit)");

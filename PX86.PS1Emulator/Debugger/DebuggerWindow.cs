@@ -22,11 +22,11 @@ namespace PX86.PS1Emulator
 
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
-            ("Main RAM", 0x00000000u, RAM.MainRAM.Length * 4, 0),
-            ("Scratchpad", 0x1F800000u, RAM.SCRATCHPAD.Length * 4, 0),
-            ("HW Registers", 0x1F801000u, RAM.HW_REGS.Length * 4, 0),
-            ("ROM0", 0x1FC00000u, RAM.ROM0.Length * 4, 0),
-            ("SPU RAM", 0x00000000u, RAM.SPU_RAM.Length * 2, 0),
+            ("Main RAM", 0x00000000u, (int)RAM.SIZE_RAM, 0),
+            ("Scratchpad", 0x1F800000u, (int)RAM.SIZE_SCRATCHPAD, 0),
+            ("HW Registers", 0x1F801000u, (int)RAM.SIZE_HW_REGS, 0),
+            ("ROM0", 0x1FC00000u, (int)RAM.SIZE_ROM0, 0),
+            ("SPU RAM", 0x00000000u, RAM.SIZE_SPU_RAM, 0),
             ("R3000A Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 4, 0),
             ("GTE Registers", 0x00000000u, RAM.GTE_REGISTERS.Length * 4, 0)
         ];
@@ -44,53 +44,45 @@ namespace PX86.PS1Emulator
                 if (address + (ulong)done > uint.MaxValue)
                     break;
                 uint baseAddress = 0, offset = 0;
-                uint[] backing = null!;
+                uint* backing = null;
                 if (cpu.tlb.TranslateAddress((uint)(address + (ulong)done), ref baseAddress, ref offset, ref backing) < 0)
                     break;
-                Buffer.BlockCopy(backing, (int)offset, data, done, 4);
+                new ReadOnlySpan<byte>((byte*)backing + offset, 4).CopyTo(data.AsSpan(done));
             }
             if (done != data.Length)
                 Array.Resize(ref data, done);
             return data;
         }
 
+        // Indexes of IConsoleDebugger.MemoryRegions.
+        private static Span<byte> DebuggerRegion(int region) => region switch
+        {
+            0 => new(RAM.MainRAM, (int)RAM.SIZE_RAM),
+            1 => new(RAM.SCRATCHPAD, (int)RAM.SIZE_SCRATCHPAD),
+            2 => new(RAM.HW_REGS, (int)RAM.SIZE_HW_REGS),
+            3 => new(RAM.ROM0, (int)RAM.SIZE_ROM0),
+            4 => new(RAM.SPU_RAM, RAM.SIZE_SPU_RAM),
+            5 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.CPU_REGISTERS.AsSpan()),
+            6 => System.Runtime.InteropServices.MemoryMarshal.AsBytes(RAM.GTE_REGISTERS.AsSpan()),
+            _ => []
+        };
+
         byte[] IConsoleDebugger.ReadMemory(int region, uint offset, int length)
         {
             if (!initialized || length < 1 || length > 4096)
                 return [];
-            Array? backing = region switch
-            {
-                0 => RAM.MainRAM,
-                1 => RAM.SCRATCHPAD,
-                2 => RAM.HW_REGS,
-                3 => RAM.ROM0,
-                4 => RAM.SPU_RAM,
-                5 => RAM.CPU_REGISTERS,
-                6 => RAM.GTE_REGISTERS,
-                _ => null
-            };
-            if (backing == null || (ulong)offset + (uint)length > (ulong)Buffer.ByteLength(backing))
-                return [];
-            byte[] data = new byte[length];
-            Buffer.BlockCopy(backing, (int)offset, data, 0, length);
-            return data;
+            Span<byte> backing = DebuggerRegion(region);
+            return (ulong)offset + (uint)length > (ulong)backing.Length ? [] : backing.Slice((int)offset, length).ToArray();
         }
 
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             if (!initialized || !paused || data.Length == 0 || data.Length > 4096)
                 return false;
-            Array? backing = region switch
-            {
-                0 => RAM.MainRAM,
-                1 => RAM.SCRATCHPAD,
-                3 => RAM.ROM0,
-                4 => RAM.SPU_RAM,
-                _ => null
-            };
-            if (backing == null || (ulong)offset + (uint)data.Length > (ulong)Buffer.ByteLength(backing))
+            Span<byte> backing = region is 0 or 1 or 3 or 4 ? DebuggerRegion(region) : [];
+            if ((ulong)offset + (uint)data.Length > (ulong)backing.Length)
                 return false;
-            Buffer.BlockCopy(data, 0, backing, (int)offset, data.Length);
+            data.CopyTo(backing[(int)offset..]);
             if (region == 0)
             {
                 for (int i = (int)(offset >> 2); i <= (int)((offset + (uint)data.Length - 1) >> 2); i++)
@@ -99,7 +91,7 @@ namespace PX86.PS1Emulator
             if (region == 3)
             {
                 for (int i = (int)(offset >> 2); i <= (int)((offset + (uint)data.Length - 1) >> 2); i++)
-                    cpu.CPU_ROM0_Cache[i].cacheValid = false;
+                    CPU.CPU.CPU_ROM0_Cache[i].cacheValid = false;
             }
             return true;
         }
@@ -132,7 +124,7 @@ namespace PX86.PS1Emulator
             {
                 case "pc":
                     uint baseAddress = 0, offset = 0;
-                    uint[] backing = null!;
+                    uint* backing = null;
                     if (cpu.tlb.TranslateAddress(number, ref baseAddress, ref offset, ref backing) < 0)
                         return false;
                     cpu.Position = (int)number;

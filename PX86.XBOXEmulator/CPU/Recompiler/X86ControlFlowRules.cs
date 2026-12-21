@@ -145,7 +145,9 @@ namespace PX86.XBOXEmulator.CPU
                 Assembly.ICacheEntry op = decoded[path[n]].Instruction;
                 if (op.Index != Op.ASM_JCC) continue;
                 uint exit = stayTaken[n] ? cpu.NextPC(instructionPC[path[n]], op.Length) : cpu.BranchPC(instructionPC[path[n]], op);
-                foreach (int other in path) if (instructionPC[other] == exit) return null;
+                // A second edge to the head is another back edge, not a path
+                // join: the probe leaves at any branch that deviates.
+                foreach (int other in path) if (instructionPC[other] == exit && other != path[0]) return null;
             }
             return path;
         }
@@ -217,6 +219,7 @@ namespace PX86.XBOXEmulator.CPU
                         if (code is 0x88 or 0x89 && !memory) { reads |= reg; writes = rm; }
                         else if (code is 0x8A or 0x8B) { reads |= rm; writes = reg; }
                         else if (code is >= 0xB0 and <= 0xBF) writes = 1u << (code < 0xB8 ? code & 3 : code & 7);
+                        else if (code is 0xA0 or 0xA1 && memory) writes = 1; // AL/EAX from an absolute address
                         else return null;
                         break;
                     case Op.ASM_MOVZX when op.OperandSize == 32:
@@ -241,6 +244,7 @@ namespace PX86.XBOXEmulator.CPU
 
         private static uint AddressRegisters(in Assembly.ICacheEntry op)
         {
+            if (op.HasModRM == 0) return 0; // moffs: absolute address
             if (op.HasSIB != 0)
                 return (op.Mod == 0 && op.SIBBase == 5 ? 0u : 1u << op.SIBBase) | (op.SIBIndex == 4 ? 0u : 1u << op.SIBIndex);
             return op.Mod == 0 && op.Rm == 5 ? 0u : 1u << op.Rm;

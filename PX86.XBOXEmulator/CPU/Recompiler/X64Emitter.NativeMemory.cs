@@ -137,7 +137,11 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0xEB, 0x03); // jmp    226 <page_done>
             // page_fail
             Emit(0x45, 0x31, 0xD2); // xor    r10d,r10d
-            // page_done
+            // page_done: mark the walked address's TLB chunk (also after a
+            // failed walk, which is only conservative).
+            Emit(0x45, 0x8B, 0x7C, 0x24, 0x48); // mov    r15d,DWORD PTR [r12+0x48]
+            Emit(0x41, 0xC1, 0xEF, 0x16); // shr    r15d,22
+            Emit(0x45, 0x0F, 0xAB, 0xBC, 0x24); U32(CPU.TLBChunksOffset); // bts    DWORD PTR [r12+chunks],r15d
             Emit(0x44, 0x8B, 0x3C, 0x24); // mov    r15d,DWORD PTR [rsp]
             Emit(0x45, 0x85, 0xD2); // test   r10d,r10d
         }
@@ -155,78 +159,101 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x44, 0x89, 0x7C, 0x24, 0x04); // mov    DWORD PTR [rsp+0x4],r15d
             Emit(0x4C, 0x89, 0x4C, 0x24, 0x08); // mov    QWORD PTR [rsp+0x8],r9
             // write_next
+            int writeNext = Position;
             Emit(0x83, 0x7C, 0x24, 0x04, 0x00); // cmp    DWORD PTR [rsp+0x4],0x0
-            Emit(0x0F, 0x8E, 0x08, 0x01, 0x00, 0x00); // jle    12b <write_done>
+            int writeDone = Jcc(0xE); // jle    write_done
             Emit(0x4C, 0x8B, 0x4C, 0x24, 0x08); // mov    r9,QWORD PTR [rsp+0x8]
             Emit(0x83, 0x7C, 0x24, 0x1C, 0x00); // cmp    DWORD PTR [rsp+0x1c],0x0
-            Emit(0x74, 0x11); // je     40 <write_contiguous>
+            int contiguous = Jcc(4); // je     write_contiguous
             Emit(0x45, 0x8B, 0x39); // mov    r15d,DWORD PTR [r9]
             Emit(0x49, 0x83, 0xC1, 0x04); // add    r9,0x4
             Emit(0x4C, 0x89, 0x4C, 0x24, 0x08); // mov    QWORD PTR [rsp+0x8],r9
             Emit(0x45, 0x89, 0xF9); // mov    r9d,r15d
-            Emit(0xEB, 0x09); // jmp    49 <write_lookup>
+            int lookup = Jump(); // jmp    write_lookup
             // write_contiguous
+            Patch(contiguous, Position);
             Emit(0x45, 0x8D, 0x51, 0x01); // lea    r10d,[r9+0x1]
             Emit(0x4C, 0x89, 0x54, 0x24, 0x08); // mov    QWORD PTR [rsp+0x8],r10
             // write_lookup
+            Patch(lookup, Position);
             Emit(0xFF, 0x4C, 0x24, 0x04); // dec    DWORD PTR [rsp+0x4]
             Emit(0x41, 0x81, 0xF9, 0x00, 0x00, 0x00, 0x04); // cmp    r9d,0x4000000
-            Emit(0x73, 0xC2); // jae    18 <write_next>
+            Patch(Jcc(3), writeNext); // jae    write_next
             Emit(0x4D, 0x8B, 0x54, 0x24, 0x70); // mov    r10,QWORD PTR [r12+0x70]
             Emit(0x45, 0x89, 0xCF); // mov    r15d,r9d
             Emit(0x41, 0xC1, 0xEF, 0x0C); // shr    r15d,0xc
             Emit(0x43, 0xF6, 0x04, 0x3A, 0x02); // test   BYTE PTR [r10+r15*1],0x2
-            Emit(0x74, 0x0C); // je     75 <write_check_code>
+            int checkCode = Jcc(4); // je     write_check_code
             Emit(0xF0, 0x43, 0x80, 0x0C, 0x3A, 0x04); // lock or BYTE PTR [r10+r15*1],0x4
             Emit(0xF0, 0x43, 0x80, 0x24, 0x3A, 0xFD); // lock and BYTE PTR [r10+r15*1],0xfd
             // write_check_code
+            Patch(checkCode, Position);
             Emit(0x43, 0xF6, 0x04, 0x3A, 0x01); // test   BYTE PTR [r10+r15*1],0x1
-            Emit(0x74, 0x9C); // je     18 <write_next>
-            Emit(0x4D, 0x8B, 0x6C, 0x24, 0x38); // mov    r13,QWORD PTR [r12+0x38]
-            Emit(0x4F, 0x8B, 0x54, 0xCD, 0x00); // mov    r10,QWORD PTR [r13+r9*8+0x0]
+            Patch(Jcc(4), writeNext); // je     write_next
+            Emit(0x4D, 0x8B, 0x6C, 0x24, 0x38); // mov    r13,QWORD PTR [r12+0x38] (RAM JIT cache)
+            Emit(0x4F, 0x8B, 0x54, 0xCD, 0x00); // mov    r10,QWORD PTR [r13+r9*8+0x0] (JitCacheEntry)
             Emit(0x4D, 0x85, 0xD2); // test   r10,r10
-            Emit(0x74, 0x8D); // je     18 <write_next>
-            Emit(0x4C, 0x89, 0x54, 0x24, 0x10); // mov    QWORD PTR [rsp+0x10],r10
-            Emit(0x41, 0xC6, 0x42, 0x44, 0x00); // mov    BYTE PTR [r10+0x44],0x0
-            Emit(0x41, 0xC7, 0x42, 0x40, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r10+0x40],0x0
-            Emit(0x49, 0xC7, 0x42, 0x28, 0x00, 0x00, 0x00, 0x00); // mov    QWORD PTR [r10+0x28],0x0
-            Emit(0x4D, 0x8B, 0x4A, 0x30); // mov    r9,QWORD PTR [r10+0x30]
-            Emit(0x4D, 0x85, 0xC9); // test   r9,r9
-            Emit(0x74, 0x6B); // je     119 <write_clear>
-            Emit(0x45, 0x8B, 0x7A, 0x38); // mov    r15d,DWORD PTR [r10+0x38]
-            Emit(0x45, 0x3B, 0x79, 0xF8); // cmp    r15d,DWORD PTR [r9-0x8]
-            Emit(0x45, 0x0F, 0x4F, 0x79, 0xF8); // cmovg  r15d,DWORD PTR [r9-0x8]
+            Patch(Jcc(4), writeNext); // je     write_next
+            // A block starting at this byte: withdraw it.
+            Emit(0x45, 0x89, 0xD7); // mov    r15d,r10d (JitCacheEntry.Head)
+            Emit(0x45, 0x85, 0xFF); // test   r15d,r15d
+            int owners = Jcc(4); // je     write_owners
+            Emit(0x4D, 0x01, 0xEF); // add    r15,r13: the head
+            Emit(0x41, 0xC6, 0x47, JitHead.CacheValidOffset, 0x00); // mov    BYTE PTR [r15+cacheValid],0x0
+            Emit(0x49, 0x83, 0x7F, JitHead.DelegateOffset, 0x00); // cmp    QWORD PTR [r15+x86DelegatePtr],0x0
+            int unpublished = Jcc(4); // je     write_owners (not published)
+            Emit(0x41, 0xC7, 0x47, JitHead.X86CountOffset, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r15+x86Count],0x0
+            Emit(0x41, 0xFF, 0x84, 0x24); U32((uint)CPU.LinkGenerationOffset); // inc DWORD PTR [r12+linkGeneration]
+            Emit(0x49, 0xC7, 0x47, JitHead.DelegateOffset, 0x00, 0x00, 0x00, 0x00); // mov    QWORD PTR [r15+x86DelegatePtr],0x0
+            // write_owners: withdraw every live head whose block holds this byte.
+            Patch(owners, Position); Patch(unpublished, Position);
+            Emit(0x49, 0xC1, 0xEA, 0x20); // shr    r10,0x20 (JitCacheEntry.Owners)
+            Patch(Jcc(4), writeNext); // je     write_next
+            Emit(0x4D, 0x8B, 0x8C, 0x24); U32((uint)CPU.JitOwnersOffset); // mov    r9,QWORD PTR [r12+JitOwners]
+            Emit(0x4D, 0x01, 0xD1); // add    r9,r10: the head-owner list
+            Emit(0x4C, 0x89, 0x4C, 0x24, 0x10); // mov    QWORD PTR [rsp+0x10],r9
+            Emit(0x45, 0x8B, 0x79, OwnerList.CountOffset); // mov    r15d,DWORD PTR [r9+Count]
+            Emit(0x45, 0x3B, 0x79, OwnerList.CapacityOffset); // cmp    r15d,DWORD PTR [r9+Capacity]
+            Emit(0x45, 0x0F, 0x4F, 0x79, OwnerList.CapacityOffset); // cmovg  r15d,DWORD PTR [r9+Capacity]
             Emit(0x44, 0x89, 0x7C, 0x24, 0x18); // mov    DWORD PTR [rsp+0x18],r15d
+            Emit(0x49, 0x83, 0xC1, OwnerList.RefsOffset); // add    r9,Refs
             // write_owner
+            int writeOwner = Position;
             Emit(0x83, 0x7C, 0x24, 0x18, 0x00); // cmp    DWORD PTR [rsp+0x18],0x0
-            Emit(0x7E, 0x52); // jle    119 <write_clear>
-            Emit(0x4D, 0x8B, 0x11); // mov    r10,QWORD PTR [r9]
-            Emit(0x4D, 0x8B, 0x79, 0x08); // mov    r15,QWORD PTR [r9+0x8]
-            Emit(0x4D, 0x85, 0xD2); // test   r10,r10
-            Emit(0x74, 0x3C); // je     10f <write_advance>
-            Emit(0x4D, 0x85, 0xFF); // test   r15,r15
-            Emit(0x74, 0x37); // je     10f <write_advance>
-            Emit(0x4D, 0x3B, 0x7A, 0x28); // cmp    r15,QWORD PTR [r10+0x28]
-            Emit(0x75, 0x31); // jne    10f <write_advance>
-            Emit(0x41, 0x80, 0x7A, 0x44, 0x00); // cmp    BYTE PTR [r10+0x44],0x0
-            Emit(0x74, 0x2A); // je     10f <write_advance>
-            Emit(0x41, 0x80, 0x7A, 0x45, 0x00); // cmp    BYTE PTR [r10+0x45],0x0
-            Emit(0x74, 0x23); // je     10f <write_advance>
-            Emit(0x41, 0x80, 0x7A, 0x46, 0x00); // cmp    BYTE PTR [r10+0x46],0x0
-            Emit(0x74, 0x1C); // je     10f <write_advance>
-            Emit(0x41, 0x83, 0x7A, 0x40, 0x00); // cmp    DWORD PTR [r10+0x40],0x0
-            Emit(0x74, 0x15); // je     10f <write_advance>
-            Emit(0x41, 0xC6, 0x42, 0x44, 0x00); // mov    BYTE PTR [r10+0x44],0x0
-            Emit(0x41, 0xC7, 0x42, 0x40, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r10+0x40],0x0
-            Emit(0x49, 0xC7, 0x42, 0x28, 0x00, 0x00, 0x00, 0x00); // mov    QWORD PTR [r10+0x28],0x0
+            int writeClear = Jcc(0xE); // jle    write_clear
+            Emit(0x45, 0x8B, 0x11); // mov    r10d,DWORD PTR [r9] (reference)
+            Emit(0x45, 0x89, 0xD7); // mov    r15d,r10d
+            Emit(0x41, 0xC1, 0xEF, 0x08); // shr    r15d,0x8 (head index)
+            Emit(0x49, 0xC1, 0xE7, 0x05); // shl    r15,0x5 (JitHead.Size)
+            Emit(0x4D, 0x03, 0xBC, 0x24); U32((uint)CPU.JitHeadsOffset); // add    r15,QWORD PTR [r12+JitHeads]
+            Emit(0x45, 0x3A, 0x57, JitHead.GenerationOffset); // cmp    r10b,BYTE PTR [r15+Generation]
+            int advance1 = Jcc(5); // jne    write_advance
+            Emit(0x41, 0x80, 0x7F, JitHead.CacheValidOffset, 0x00); // cmp    BYTE PTR [r15+cacheValid],0x0
+            int advance2 = Jcc(4);
+            Emit(0x41, 0x80, 0x7F, JitHead.IsBlockHeadOffset, 0x00); // cmp    BYTE PTR [r15+isBlockHead],0x0
+            int advance3 = Jcc(4);
+            Emit(0x41, 0x80, 0x7F, JitHead.IsBlockJitOffset, 0x00); // cmp    BYTE PTR [r15+isBlockJit],0x0
+            int advance4 = Jcc(4);
+            Emit(0x41, 0x83, 0x7F, JitHead.X86CountOffset, 0x00); // cmp    DWORD PTR [r15+x86Count],0x0
+            int advance5 = Jcc(4);
+            Emit(0x49, 0x83, 0x7F, JitHead.DelegateOffset, 0x00); // cmp    QWORD PTR [r15+x86DelegatePtr],0x0
+            int advance6 = Jcc(4);
+            Emit(0x41, 0xC6, 0x47, JitHead.CacheValidOffset, 0x00); // mov    BYTE PTR [r15+cacheValid],0x0
+            Emit(0x41, 0xC7, 0x47, JitHead.X86CountOffset, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r15+x86Count],0x0
+            Emit(0x41, 0xFF, 0x84, 0x24); U32((uint)CPU.LinkGenerationOffset); // inc DWORD PTR [r12+linkGeneration]
+            Emit(0x49, 0xC7, 0x47, JitHead.DelegateOffset, 0x00, 0x00, 0x00, 0x00); // mov    QWORD PTR [r15+x86DelegatePtr],0x0
             // write_advance
-            Emit(0x49, 0x83, 0xC1, 0x10); // add    r9,0x10
+            Patch(advance1, Position); Patch(advance2, Position); Patch(advance3, Position);
+            Patch(advance4, Position); Patch(advance5, Position); Patch(advance6, Position);
+            Emit(0x49, 0x83, 0xC1, 0x04); // add    r9,0x4
             Emit(0xFF, 0x4C, 0x24, 0x18); // dec    DWORD PTR [rsp+0x18]
-            Emit(0xEB, 0xA7); // jmp    c0 <write_owner>
+            Jump(writeOwner); // jmp    write_owner
             // write_clear
+            Patch(writeClear, Position);
             Emit(0x4C, 0x8B, 0x54, 0x24, 0x10); // mov    r10,QWORD PTR [rsp+0x10]
-            Emit(0x41, 0xC7, 0x42, 0x38, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r10+0x38],0x0
-            Emit(0xE9, 0xED, 0xFE, 0xFF, 0xFF); // jmp    18 <write_next>
+            Emit(0x41, 0xC7, 0x42, OwnerList.CountOffset, 0x00, 0x00, 0x00, 0x00); // mov    DWORD PTR [r10+Count],0x0
+            Jump(writeNext); // jmp    write_next
+            Patch(writeDone, Position);
             // write_done
             Emit(0x44, 0x8B, 0x3C, 0x24); // mov    r15d,DWORD PTR [rsp]
             Emit(0x4D, 0x8B, 0x6C, 0x24, 0x30); // mov    r13,QWORD PTR [r12+0x30]

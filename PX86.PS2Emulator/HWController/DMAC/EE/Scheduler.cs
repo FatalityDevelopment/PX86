@@ -13,86 +13,8 @@ namespace PX86.PS2Emulator.HWController
     {
         public bool HasPumpWork => pendingStartMask != 0 || activePumpMask != 0;
 
-        public void Advance()
-        {
-            if (DmaGloballyDisabled)
-                return;
-
-            AdvancePendingStarts();
-
-            uint runnableMask = activePumpMask;
-            if (runnableMask == 0)
-                return;
-
-            // EE DMAC budget is shared by the DMAC, not duplicated per channel.
-            // Keep the legacy pump rate: eeCycles * 8 bytes total, split across
-            // currently pumping channels.
-            // If a channel completes before spending its allocation, the leftover
-            // carries forward into the next active channel in this advance.
-            const ulong tickByteBudget = TICK_BANDWIDTH_BYTES;
-            if (tickByteBudget == 0)
-                return;
-            lastEeDmaPumpBudgetBytes = tickByteBudget;
-
-            int remainingChannels = System.Numerics.BitOperations.PopCount(runnableMask);
-            ulong remainingBudget = tickByteBudget;
-
-            while (runnableMask != 0)
-            {
-                int channel = System.Numerics.BitOperations.TrailingZeroCount(runnableMask);
-                uint channelBit = 1u << channel;
-                runnableMask &= ~channelBit;
-
-                DmaRequest request = activeRequests[channel];
-                if (request == null || request.CompletionScheduled)
-                {
-                    activePumpMask &= ~channelBit;
-                    dmaByteCredit[channel] = 0;
-                    remainingChannels--;
-                    continue;
-                }
-
-                if (remainingChannels <= 0)
-                    break;
-
-                ulong localBudget = remainingBudget == 0
-                    ? 0
-                    : (remainingBudget + (ulong)remainingChannels - 1ul) / (ulong)remainingChannels;
-                localBudget = RoundUpToBusWidth(localBudget);
-
-                // Divide the remaining bus budget across the remaining live channels
-                // at the moment each channel is serviced. If one finishes early, its
-                // unused share naturally stays in remainingBudget for the rest of
-                // this same DMA tick instead of being lost or banked for a later tick.
-                ulong channelBudget = localBudget;
-                ulong beforeTotal = channelBudget;
-                PumpActiveRequest(request, ref channelBudget);
-
-                ulong consumedThisCall = beforeTotal >= channelBudget ? beforeTotal - channelBudget : 0ul;
-                if (consumedThisCall >= remainingBudget)
-                    remainingBudget = 0;
-                else
-                    remainingBudget -= consumedThisCall;
-
-                dmaByteCredit[channel] = 0;
-                if (activeRequests[channel] != request || request.CompletionScheduled)
-                {
-                    activePumpMask &= ~channelBit;
-                    dmaByteCredit[channel] = 0;
-                }
-
-                remainingChannels--;
-            }
-        }
-
-        private static ulong RoundUpToBusWidth(ulong bytes)
-        {
-            if (bytes == 0)
-                return 0;
-
-            const ulong busWidthBytes = 16ul;
-            return (bytes + (busWidthBytes - 1ul)) & ~(busWidthBytes - 1ul);
-        }
+        // The pending-start sweep (every channel is atomic: nothing is pumped).
+        public void Advance() => DmacNative.Advance();
 
         public static uint ReadEnable()
         {
@@ -104,28 +26,7 @@ namespace PX86.PS2Emulator.HWController
             if (instance == null)
                 return;
 
-            bool wasSuspended = (instance.enable & 0x10000u) != 0;
-            instance.enable = value;
-            RAM.HW_REGS[0xF520 >> 2] = value;
-            NotifyControlChanged(wasSuspended);
-        }
-
-        public static void NotifyControlChanged(bool resume)
-        {
-            CheckInterrupt();
-            if (!resume || instance == null || instance.DmaGloballyDisabled)
-                return;
-
-            for (int channel = 0; channel < 10; channel++)
-            {
-                DmaRequest request = instance.activeRequests[channel];
-                if (request == null)
-                    instance.TryStartNextRequest(channel);
-                else if (!request.CompletionScheduled && instance.channelMode[channel] == ChannelMode.Atomic)
-                {
-                    instance.ResumeChannel(channel);
-                }
-            }
+            DmacNative.WriteEnable(value);
         }
 
         public static void SetCompletionMode(int channel, bool scheduled, int delay = DEFAULT_COMPLETION_DELAY_TICKS)
@@ -145,14 +46,7 @@ namespace PX86.PS2Emulator.HWController
             if (instance == null)
                 return;
 
-            int delay = 0;
-            // IPU's inline FIFO pump keeps its pre-deferral completion policy,
-            // including when a state restores the experimental delayed settings.
-            if (channel != 3 && channel != 4 &&
-                (uint)channel < instance.scheduledCompletion.Length && instance.scheduledCompletion[channel])
-                delay = instance.completionDelay[channel] > 0 ? instance.completionDelay[channel] : 0;
-
-            instance.MarkRequestComplete(channel, delay);
+            DmacNative.Finish(channel);
         }
 
         public static void ScheduleCompleteStatic(int channel, int delay = DEFAULT_COMPLETION_DELAY_TICKS)
@@ -160,7 +54,7 @@ namespace PX86.PS2Emulator.HWController
             if (instance == null)
                 return;
 
-            instance.MarkRequestComplete(channel, delay > 0 ? delay : 0);
+            DmacNative.MarkComplete(channel, delay > 0 ? delay : 0);
         }
 
         public static bool ShouldStallSif1(uint madr, uint qwc, uint chcr, int freeQwords)
@@ -221,7 +115,7 @@ namespace PX86.PS2Emulator.HWController
                 return;
 
             DmaRequest request = d.activeRequests[channel];
-            if (request == null || request.CompletionScheduled)
+            if (request.IsNull || request.CompletionScheduled)
                 return;
 
             uint chcr = RAM.HW_REGS[(GetChannelBase(channel) + CHCR) >> 2];
@@ -252,63 +146,46 @@ namespace PX86.PS2Emulator.HWController
 
         public static void WriteStat(uint value, uint pc)
         {
-            uint stat = RAM.HW_REGS[0xE010 >> 2];
-
-            uint clearFlags = value & 0x0000FFFFu;
-            uint toggleMask = value & 0xFFFF0000u;
-
-            stat &= ~clearFlags;
-            stat ^= toggleMask;
-
-            RAM.HW_REGS[0xE010 >> 2] = stat;
-            CheckInterrupt();
+            if (instance != null)
+                DmacNative.WriteStat(value);
         }
 
 
         public static void CancelChannelOnSoftwareClear(int channel)
         {
-            instance?.CancelChannel(channel, "CHCR.STR clear");
+            if (instance != null)
+                DmacNative.Cancel(channel);
         }
 
         // Channel 2's payload is all in the PATH3 queue and D2 is waiting for the GIF
         // to take it before it ends.
-        private bool gifDrainWait;
+        private bool gifDrainWait { get => S->GifDrainWait != 0; set => S->GifDrainWait = (byte)(value ? 1 : 0); }
 
-        private void CancelChannel(int channel, string reason)
+        private void CancelChannel(int channel, string reason) => DmacNative.Cancel(channel);
+
+        // The channel and control register writes (HW_Write_EE): the native DMAC's.
+        public static void WriteChannelControl(int channel, uint value)
         {
-            if (channel == 2)
-                gifDrainWait = false;
-            if ((uint)channel >= activeRequests.Length)
-                return;
+            if (instance != null)
+                DmacNative.WriteChcr(channel, value);
+        }
 
-            atomicResumeScheduled[channel] = false;
-            activePumpMask &= ~(1u << channel);
-            DmaRequest active = activeRequests[channel];
-            if (active != null)
-            {
-                //ConsoleOutput.PrintLine(ConsoleColor.DarkYellow, $"EE DMA{channel} canceled by {reason} seq={active.Sequence}");
-                activeRequests[channel] = null;
-                ReturnRequest(active);
-                dmaActive[channel] = false;
-                dmaByteCredit[channel] = 0;
-            }
+        public static void WriteControl(uint value)
+        {
+            if (instance != null)
+                DmacNative.WriteCtrl(value);
+        }
 
-            int queuedCount = pending[channel].Count;
-            while (pending[channel].Count != 0)
-                ReturnRequest(pending[channel].Dequeue());
-
-            if (active != null || queuedCount != 0)
-            {
-                pendingStartMask &= ~(1u << channel);
-
-                uint baseOffset = GetChannelBase(channel);
-                RAM.HW_REGS[(baseOffset + CHCR) >> 2] &= ~CHCR_START;
-            }
+        public static void WritePriorityControl(uint value)
+        {
+            if (instance != null)
+                DmacNative.WritePcr(value);
         }
 
         public static void TriggerDMA(int channel)
         {
-            instance?.QueueDMA(channel);
+            if (instance != null)
+                DmacNative.Queue(channel);
         }
 
 
@@ -376,186 +253,6 @@ namespace PX86.PS2Emulator.HWController
 
             return count <= 0 ? 1 : count;
         }
-
-        private void QueueDMA(int channel)
-        {
-            uint baseOffset = GetChannelBase(channel);
-
-            uint chcr = RAM.HW_REGS[(baseOffset + CHCR) >> 2];
-            if ((chcr & CHCR_START) == 0)
-                return;
-
-            DmaRequest req = RentRequest();
-            req.Sequence = ++nextSequence;
-            req.Channel = channel;
-
-            req.Chcr = chcr;
-            req.Madr = RAM.HW_REGS[(baseOffset + MADR) >> 2];
-            req.Qwc = RAM.HW_REGS[(baseOffset + QWC) >> 2];
-            req.Tadr = RAM.HW_REGS[(baseOffset + TADR) >> 2];
-            req.Sadr = RAM.HW_REGS[(baseOffset + SADR) >> 2];
-
-
-            // The EE DMAC does not have a per-channel command FIFO.  Each channel
-            // has one visible register set (CHCR/MADR/QWC/TADR/SADR), and a STR
-            // write while the channel is already active is not a second independent
-            // DMA packet to execute later.  Queueing those writes is what made VIF1
-            // later walk stale CPU code addresses such as TADR=0x80002290.
-            //
-            // An already-armed channel must finish or be explicitly cancelled.
-            if (activeRequests[channel] != null || pending[channel].Count != 0)
-            {
-                ReturnRequest(req);
-                return;
-            }
-
-            // Apply the start-time underflow once, to the live channel. Software
-            // may still replace QWC while a suspended start is waiting to run.
-            if (IsNormalModeZeroQwcStart(req.Chcr, req.Qwc))
-                RAM.HW_REGS[(baseOffset + QWC) >> 2] = req.Qwc = 0x10000u;
-
-            terminalResumeRetired[channel] = false;
-
-            pending[channel].Enqueue(req);
-            TryStartNextRequest(channel);
-            //ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-            //    $"EE DMA{channel} queued seq={req.Sequence}: MADR=0x{req.Madr:X8}, QWC={req.Qwc}, S_ADDR=0x{req.Sadr:X8}, CHCR=0x{req.Chcr:X8} pending={pending[channel].Count}");
-        }
-
-        private void StartNextRequestAfterCompletion(int channel)
-        {
-            if ((uint)channel >= activeRequests.Length)
-                return;
-
-            if (pending[channel].Count == 0)
-                return;
-
-            // Completion is visible now: CHCR.STR is clear and D_STAT/INTC have
-            // been raised. Re-arming the same channel inside this same completion
-            // stack rewrites CHCR/TADR before software can observe that edge.
-            pendingStartMask |= 1u << channel;
-        }
-
-        private void AdvancePendingStarts()
-        {
-            uint mask = pendingStartMask;
-            if (mask == 0)
-                return;
-
-            pendingStartMask = 0;
-            while (mask != 0)
-            {
-                int channel = System.Numerics.BitOperations.TrailingZeroCount(mask);
-                mask &= ~(1u << channel);
-                TryStartNextRequest(channel);
-            }
-        }
-
-        private void TryStartNextRequest(int channel)
-        {
-            if ((uint)channel >= activeRequests.Length)
-                return;
-
-            if (DmaGloballyDisabled || activeRequests[channel] != null || pending[channel].Count == 0)
-                return;
-
-            DmaRequest next = pending[channel].Dequeue();
-            activeRequests[channel] = next;
-            StartRequest(next);
-        }
-        private void StartRequest(DmaRequest request)
-        {
-            int channel = request.Channel;
-            uint baseOffset = GetChannelBase(channel);
-            // A queued start owns a wakeup, not a second register bank. Capture
-            // live registers now; replaying the queued snapshot can write to an
-            // old destination after software reprograms a suspended channel.
-            uint chcr = request.Chcr = RAM.HW_REGS[(baseOffset + CHCR) >> 2];
-            uint madr = request.Madr = RAM.HW_REGS[(baseOffset + MADR) >> 2];
-            uint qwc = request.Qwc = RAM.HW_REGS[(baseOffset + QWC) >> 2];
-            uint sadr = request.Sadr = RAM.HW_REGS[(baseOffset + SADR) >> 2];
-            uint tadr = request.Tadr = RAM.HW_REGS[(baseOffset + TADR) >> 2];
-
-            if ((chcr & CHCR_START) == 0)
-            {
-                activeRequests[channel] = null;
-                ReturnRequest(request);
-                StartNextRequestAfterCompletion(channel);
-                return;
-            }
-
-
-            request.Started = true;
-            dmaActive[channel] = true;
-            terminalResumeRetired[channel] = false;
-
-            if (request.ForceCompleteOnly)
-            {
-                MarkRequestComplete(channel, 0);
-                return;
-            }
-
-            if (channelMode[channel] == ChannelMode.Pumped)
-            {
-                activePumpMask |= 1u << channel;
-                return; // Advance()'s pump loop takes it from here.
-            }
-
-            ChannelHandler startHandler = handlers[channel]
-                ?? throw new InvalidOperationException($"EE DMA{channel} has no handler registered -- call SetHandler({channel}, ...) first.");
-            ulong startBudget = ulong.MaxValue;
-            try
-            {
-                if (startHandler(request, ref startBudget))
-                    CompleteDMA(channel);
-            }
-            catch (DmaBusErrorException)
-            {
-                AbortBusError(channel);
-            }
-            // No implicit retry here: whether/how an incomplete Atomic channel gets
-            // resumed is entirely up to that channel's own handler (e.g. ch2 self-
-            // schedules only while PATH3 can accept more; ch3/4 self-schedule via
-            // their IPU FIFO-backpressure delay; ch0/1/5/6 never self-schedule at
-            // all, matching the old per-channel dispatcher exactly -- there is no
-            // generic "every non-edge channel gets a blind 1-tick retry" rule.
-        }
-
-        private void PumpActiveRequest(DmaRequest request, ref ulong byteBudget)
-        {
-            if (byteBudget == 0 || request == null)
-                return;
-
-            int channel = request.Channel;
-
-            if ((request.Chcr & CHCR_START) == 0)
-            {
-                MarkRequestComplete(channel, 0);
-                return;
-            }
-
-            if (request.ForceCompleteOnly)
-            {
-                MarkRequestComplete(channel, 0);
-                return;
-            }
-
-            ChannelHandler handler = handlers[channel]
-                ?? throw new InvalidOperationException($"EE DMA{channel} has no handler registered -- call SetHandler({channel}, ...) first.");
-            byte traceChannel = DmaTrace.CurrentChannel;
-            DmaTrace.CurrentChannel = (byte)channel;
-            try
-            {
-                if (handler(request, ref byteBudget))
-                    FinishDMA(channel);
-            }
-            catch (DmaBusErrorException)
-            {
-                AbortBusError(channel);
-            }
-            DmaTrace.CurrentChannel = traceChannel;
-        }
-
 
     }
 }

@@ -1,6 +1,6 @@
 namespace PX86.GBCEmulator.Memory
 {
-    public sealed partial class Bus
+    public sealed unsafe partial class Bus
     {
         private byte ReadRegister(int offset)
         {

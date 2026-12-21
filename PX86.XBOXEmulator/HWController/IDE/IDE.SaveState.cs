@@ -117,7 +117,23 @@ public sealed partial class IDE
         dvdResponse = StateData.ReadValue<uint>(r);
         foreach (Drive d in drives) d.LoadState(r);
         if (version < 7) folderDisk?.SkipLegacyState(r, version);
+        folderDisk?.DetachCaches();
         LastError = string.Empty;
+    }
+    // The HDD cache partitions the title uses (FatxFolderDisk.SaveCaches), kept
+    // in the store of its state folder. A raw disk image has no such record.
+    internal bool SaveCaches(BinaryWriter w, string folder)
+    {
+        if (folderDisk == null) return false;
+        folderDisk.SaveCaches(w, folderDisk.Store(folder));
+        return true;
+    }
+    internal Action? ReadCaches(BinaryReader r, string folder) => folderDisk?.ReadCaches(r, folderDisk.Store(folder));
+    internal void CompactCaches(string folder, HashSet<UInt128> live)
+    {
+        if (folderDisk == null) return;
+        folderDisk.MountedCaches(live);
+        folderDisk.Store(folder).Compact(live);
     }
     internal void SaveMediaIdentity(BinaryWriter w)
     {

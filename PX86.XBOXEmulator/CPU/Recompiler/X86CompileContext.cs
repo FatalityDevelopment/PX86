@@ -67,7 +67,7 @@ namespace PX86.XBOXEmulator.CPU
             state->DependencyCount = 0;
         }
 
-        private static void RegisterDependencies(Assembly.ICacheEntry* head, nint entry, uint pc, X64Emitter emitter)
+        private static void RegisterDependencies(JitHead* head, nint entry, uint pc, X64Emitter emitter)
         {
             // Inline edges may enter other linear pages without dispatching.
             // Retain those dependencies separately from the physical byte owners.

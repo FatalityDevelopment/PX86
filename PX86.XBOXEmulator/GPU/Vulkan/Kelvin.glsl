@@ -41,7 +41,7 @@
                     return index|(extra<<(2u*sharedBits));
                 }
                 uint index=0u,bit=0u;
-                for(uint i=0u;i<max(lx,ly);i++) {
+                [[dont_unroll]] for(uint i=0u;i<max(lx,ly);i++) {
                     if(i<lx) { index|=((x>>i)&1u)<<bit; bit++; }
                     if(i<ly) { index|=((y>>i)&1u)<<bit; bit++; }
                 }

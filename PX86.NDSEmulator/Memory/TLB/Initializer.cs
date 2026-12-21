@@ -20,13 +20,18 @@ namespace PX86.NDSEmulator.Memory
 
         private void InitializeTable()
         {
-            byte[][] backing = [RAM.MainRAM, RAM.SharedWRAM, RAM.ARM7_WRAM, RAM.ARM9_BIOS,
-                RAM.ARM7_BIOS, RAM.ARM9_HW_REGS, RAM.ARM7_HW_REGS, RAM.ITCM, RAM.DTCM, RAM.VRAM, RAM.Palette, RAM.OAM];
-            for (int i = 0; i < backing.Length; i++)
-            {
-                pins[i] = GCHandle.Alloc(backing[i], GCHandleType.Pinned);
-                pointers[i] = (byte*)pins[i].AddrOfPinnedObject();
-            }
+            pointers[MAIN_RAM] = RAM.MainRAM;
+            pointers[SHARED_WRAM] = RAM.SharedWRAM;
+            pointers[ARM7_WRAM] = RAM.ARM7_WRAM;
+            pointers[ARM9_BIOS] = RAM.ARM9_BIOS;
+            pointers[ARM7_BIOS] = RAM.ARM7_BIOS;
+            pointers[ARM9_HW] = RAM.ARM9_HW_REGS;
+            pointers[ARM7_HW] = RAM.ARM7_HW_REGS;
+            pointers[ITCM] = RAM.ITCM;
+            pointers[DTCM] = RAM.DTCM;
+            pointers[VRAM] = RAM.VRAM;
+            pointers[PALETTE] = RAM.Palette;
+            pointers[OAM] = RAM.OAM;
 
             if (cpu == 0) Initialize_ARM9_Table();
             else Initialize_ARM7_Table();

@@ -1,0 +1,28 @@
+namespace PX86.XBOXEmulator.Memory
+{
+    // The console's section of UnifiedMemory: byte offsets, each block after the last.
+    // Main RAM is not here: it is the NV2A's unified memory, allocated by Vulkan.
+    public static unsafe class MemoryLayout
+    {
+        public const int FLASH = 0;
+
+        // JIT cache: one 8-byte JitCacheEntry per byte of main RAM, then of the flash window.
+        public const int RAM_JIT_CACHE = (FLASH + RAM.FLASH_SIZE + 63) & ~63;
+        public const int ROM_JIT_CACHE = RAM_JIT_CACHE + RAM.SIZE_RAM * 8;
+
+        // Breakpoint cache: one 2-byte BreakpointEntry per executable byte, read only by
+        // the recompiler.
+        public const int RAM_BREAKPOINTS = ROM_JIT_CACHE + RAM.FLASH_SIZE * 8;
+        public const int ROM_BREAKPOINTS = RAM_BREAKPOINTS + RAM.SIZE_RAM * 2;
+
+        // Block heads: one 32-byte JitHead per byte a block (or recovery entry) starts at.
+        public const int JIT_HEADS = (ROM_BREAKPOINTS + RAM.FLASH_SIZE * 2 + 63) & ~63;
+        public const int JIT_HEAD_CAPACITY = 1 << 20;
+
+        // Head-owner lists: per compiled byte, the heads of the blocks holding it.
+        public const int JIT_OWNERS = JIT_HEADS + JIT_HEAD_CAPACITY * 32;
+        public const int JIT_OWNER_BYTES = 128 << 20;
+
+        public const nuint TOTAL = JIT_OWNERS + JIT_OWNER_BYTES;
+    }
+}

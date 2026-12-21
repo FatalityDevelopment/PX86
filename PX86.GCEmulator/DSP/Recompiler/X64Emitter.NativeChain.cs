@@ -5,7 +5,7 @@ namespace PX86.GCEmulator.DSP
     public sealed unsafe partial class X64DspEmitter
     {
         // RBX = pinned host chain state, R12 = DSP registers, R13 = DSP
-        // RuntimeState, R14 = DSP data map, R15 = system HW register bank,
+        // RuntimeState, R14 = pinned DSP data RAM, R15 = system HW register bank,
         // RDI = DSP IRAM iCache, RSI = DSP IROM iCache, RBP = hardware stacks.
         // Blocks JMP into/out of this ONE frame; they never call a managed
         // per-instruction dispatch or construct a second ABI frame.
@@ -19,6 +19,8 @@ namespace PX86.GCEmulator.DSP
             Mov64(3, 1); // RBX=ChainState* (Win64 RCX)
             Load64(12, 3, JITx86_DSP.OffsetRegisters);
             Load64(13, 3, JITx86_DSP.OffsetRuntime);
+            // R14 is nonvolatile across Win64 callbacks. DMA changes the
+            // contents of the pinned RAM, never its location in the map.
             Load64(14, 3, JITx86_DSP.OffsetDataMap);
             Load64(14, 14, 12); // R14 = pinned DSP data RAM (dataMap[0].mem16)
             Load64(15, 3, JITx86_DSP.OffsetHWRegisters);
@@ -78,7 +80,6 @@ namespace PX86.GCEmulator.DSP
             Mov64(1, 3); // RCX = ChainState*
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<nint, int>)&JITx86_DSP.ServiceInterrupt);
             CallReg(0);
-            ReloadDataRamBase();
             Test32(0, 0);
             int failedService = Jcc(8); // JS
             int serviced = Jmp(); Patch(serviced, dispatch);
@@ -156,7 +157,6 @@ namespace PX86.GCEmulator.DSP
             Mov64(1, 3);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<nint, nint>)&JITx86_DSP.CompileHead);
             CallReg(0);
-            ReloadDataRamBase();
             Test64(0);
             int compileFailed = Jcc(4);
             int compiled = Jmp(); Patch(compiled, dispatch);
@@ -243,11 +243,6 @@ namespace PX86.GCEmulator.DSP
             Patch(failedService, exit);
             Patch(compileFailed, exit);
             EmitChainPendingStatus(); // SR is complete outside the chain
-            Load16(0, 13, JITx86_DSP.OffsetGlobalIndex);
-            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
-            ShlImm(1, 16);
-            Or32(0, 1);
-            Store32(3, JITx86_DSP.OffsetResumeKey, 0);
             Load64(0, 13, JITx86_DSP.OffsetCycles);
             Load64(1, 3, JITx86_DSP.OffsetSliceStart);
             Sub64(0, 1);

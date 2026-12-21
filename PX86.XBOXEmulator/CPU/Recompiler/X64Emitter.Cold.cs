@@ -130,23 +130,34 @@ namespace PX86.XBOXEmulator.CPU
             GuardLines[] guards = coldGuardLines.ToArray(); coldGuardLines.Clear();
             foreach (GuardLines guard in guards)
             {
+                var hits = new List<int>(4);
                 // A wide operand (FXSAVE and the like) may span inner lines: exit.
-                if (guard.Width > 64) { coldFaults.Add(new(guard.Branch, guard.PC, guard.Retired, CPU.GpuResultSync)); continue; }
-                Patch(guard.Branch, Position);
-                for (int end = 0; end < (guard.Width > 1 ? 2 : 1); end++)
+                if (guard.Width > 64) hits.Add(guard.Branch);
+                else
                 {
-                    if (end == 0) Emit(0x45, 0x89, 0xCF); // MOV R15D,R9D
-                    else { Emit(0x45, 0x8D, 0x79, (byte)(guard.Width - 1)); } // LEA R15D,[R9+width-1]
-                    Emit(0x41, 0xC1, 0xEF, 0x06); // SHR R15D,6
-                    Emit(0x45, 0x0F, 0xA3, 0xBC, 0x24); U32(CPU.GpuResultLinesOffset); // BT [R12+lines],R15D
-                    coldFaults.Add(new(Jcc(2), guard.PC, guard.Retired, CPU.GpuResultSync));
-                    if (guard.Write)
+                    Patch(guard.Branch, Position);
+                    for (int end = 0; end < (guard.Width > 1 ? 2 : 1); end++)
                     {
-                        Emit(0x45, 0x0F, 0xA3, 0xBC, 0x24); U32(CPU.GpuSourceLinesOffset);
-                        coldFaults.Add(new(Jcc(2), guard.PC, guard.Retired, CPU.GpuResultSync));
+                        if (end == 0) Emit(0x45, 0x89, 0xCF); // MOV R15D,R9D
+                        else { Emit(0x45, 0x8D, 0x79, (byte)(guard.Width - 1)); } // LEA R15D,[R9+width-1]
+                        Emit(0x41, 0xC1, 0xEF, 0x06); // SHR R15D,6
+                        Emit(0x45, 0x0F, 0xA3, 0xBC, 0x24); U32(CPU.GpuResultLinesOffset); // BT [R12+lines],R15D
+                        hits.Add(Jcc(2));
+                        if (guard.Write)
+                        {
+                            Emit(0x45, 0x0F, 0xA3, 0xBC, 0x24); U32(CPU.GpuSourceLinesOffset);
+                            hits.Add(Jcc(2));
+                        }
                     }
+                    Jump(guard.Resume);
                 }
-                Jump(guard.Resume);
+                // The exit carries the operand width (BusWidth, bits) so the
+                // console can tell a pending-result line from a GPU-source line.
+                foreach (int hit in hits) Patch(hit, Position);
+                StateI(664, (uint)(guard.Width * 8));
+                MovI(15, guard.PC);
+                MovI(10, (uint)guard.Retired);
+                Exit(CPU.GpuResultSync);
             }
         }
 
@@ -160,6 +171,7 @@ namespace PX86.XBOXEmulator.CPU
             // Out-of-line checked copies may register further cold exits.
             while (coldFast.Count + coldFaults.Count + coldRefills.Count + coldBus.Count + coldStringReads.Count + coldBudget.Count + coldLinks.Count + coldGuardLines.Count != 0)
                 EmitColdPass(emitted);
+            EmitSlowDescriptors();
             EmitLinkCells();
         }
 
@@ -201,7 +213,7 @@ namespace PX86.XBOXEmulator.CPU
             }
             foreach (BusOperand operand in bus) EmitColdBus(in operand);
             foreach (StringReadOperand operand in strings) EmitColdStringRead(in operand);
-            (int Branch, uint PC, int Cell)[] links = coldLinks.ToArray(); coldLinks.Clear();
+            (int Branch, uint PC, int Cell, int Revalidate)[] links = coldLinks.ToArray(); coldLinks.Clear();
             foreach (var link in links) EmitColdLink(link);
             (int Branch, uint PC)[] budget = coldBudget.ToArray(); coldBudget.Clear();
             foreach (var (branch, pc) in budget)
@@ -221,65 +233,94 @@ namespace PX86.XBOXEmulator.CPU
         // Shared chain targets are fixed; only locations within this block move.
         // A conservative one-pass shortening decision is enough: removing bytes
         // can only reduce the distance between internal branch and target.
+        // Locations are unique per relocation, so a bitmap of them (bit = block
+        // position of the rel32 field) gives both their order and, through its
+        // running population count, how many lie before any position: no
+        // comparison sort and no table over every byte of the block.
+        private static ulong[] relocationBits = [];
+        private static int[] relocationRank = [], relocationAt = [], relocationRemoved = [];
+        private static (int At, int Target, bool Relax)[] relocationOrder = [];
         internal void CompactBranches()
         {
-            if (relocations.Count == 0) return;
-            relocations.Sort(static (a, b) => a.At.CompareTo(b.At));
             int count = relocations.Count;
-            int[] removed = new int[count + 1];
-            byte[] shorten = new byte[count];
-            for (int i = 0; i < count; i++)
+            if (count == 0) return;
+            int words = (Length >> 6) + 1;
+            if (relocationBits.Length < words)
+            { relocationBits = new ulong[words * 2]; relocationRank = new int[words * 2]; relocationAt = new int[words * 2 * 64]; }
+            if (relocationOrder.Length < count) { relocationOrder = new (int, int, bool)[count * 2]; relocationRemoved = new int[count * 2 + 1]; }
+            ulong[] bits = relocationBits; int[] rank = relocationRank, index = relocationAt, removed = relocationRemoved;
+            (int At, int Target, bool Relax)[] ordered = relocationOrder;
+            Array.Clear(bits, 0, words);
+            var pending = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(relocations);
+            for (int i = 0; i < pending.Length; i++)
             {
-                var (at, target, relax) = relocations[i];
-                int pos = at - origin;
-                int distance = target - at - 4;
-                if (relax && target >= origin && target <= origin + Length && distance is >= -128 and <= 127)
-                {
-                    // A jump to the next instruction is removed outright.
-                    if (Code[pos - 1] == 0xE9) shorten[i] = distance == 0 ? (byte)5 : (byte)3;
-                    else if (pos >= 2 && Code[pos - 2] == 0x0F && Code[pos - 1] is >= 0x80 and <= 0x8F) shorten[i] = 4;
-                }
-                removed[i + 1] = removed[i] + shorten[i];
+                int pos = pending[i].At - origin;
+                bits[pos >> 6] |= 1ul << pos;
+                index[pos] = i;
             }
-            if (removed[count] == 0) return;
+            // Visit in order; removed[n] is the total shortening of the first n.
+            byte[] code = Code;
+            int n = 0;
+            removed[0] = 0;
+            for (int word = 0; word < words; word++)
+            {
+                rank[word] = n;
+                for (ulong left = bits[word]; left != 0; left &= left - 1)
+                {
+                    int pos = (word << 6) + System.Numerics.BitOperations.TrailingZeroCount(left);
+                    var relocation = pending[index[pos]];
+                    ordered[n] = relocation;
+                    int distance = relocation.Target - relocation.At - 4, shorten = 0;
+                    if (relocation.Relax && relocation.Target >= origin && relocation.Target <= origin + Length && distance is >= -128 and <= 127)
+                    {
+                        // A jump to the next instruction is removed outright.
+                        if (code[pos - 1] == 0xE9) shorten = distance == 0 ? 5 : 3;
+                        else if (pos >= 2 && code[pos - 2] == 0x0F && code[pos - 1] is >= 0x80 and <= 0x8F) shorten = 4;
+                    }
+                    removed[n + 1] = removed[n] + shorten;
+                    n++;
+                }
+            }
+            if (removed[n] == 0) return;
+            int length = Length;
             int Map(int address)
             {
-                if (address < origin || address > origin + Length) return address;
-                int lo = 0, hi = count;
-                while (lo < hi)
-                {
-                    int mid = (lo + hi) >> 1;
-                    if (relocations[mid].At + 4 <= address) lo = mid + 1; else hi = mid;
-                }
-                return address - removed[lo];
+                int pos = address - origin;
+                if (pos < 0 || pos > length) return address;
+                // Every field that ends at or before this position moved it.
+                pos -= 4;
+                if (pos < 0) return address;
+                int before = rank[pos >> 6] + System.Numerics.BitOperations.PopCount(bits[pos >> 6] & (ulong.MaxValue >> (63 - (pos & 63))));
+                return address - removed[before];
             }
             int source = 0, dest = 0;
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < n; i++)
             {
-                var (at, target, _) = relocations[i];
+                var (at, target, _) = ordered[i];
                 int pos = at - origin;
-                int shrink = shorten[i];
+                int shrink = removed[i + 1] - removed[i];
                 int start = pos - (shrink is 3 or 5 ? 1 : shrink == 4 ? 2 : 0);
-                byte opcode = Code[pos - 1];
-                Array.Copy(Code, source, Code, dest, start - source); dest += start - source;
+                byte opcode = code[pos - 1];
+                if (dest != source) code.AsSpan(source, start - source).CopyTo(code.AsSpan(dest));
+                dest += start - source;
                 if (shrink == 5) { }
                 else if (shrink != 0)
                 {
-                    Code[dest++] = shrink == 3 ? (byte)0xEB : (byte)(0x70 | (opcode & 15));
+                    code[dest++] = shrink == 3 ? (byte)0xEB : (byte)(0x70 | (opcode & 15));
                     int relative = Map(target) - (origin + dest + 1);
-                    Code[dest++] = unchecked((byte)relative);
+                    code[dest++] = unchecked((byte)relative);
                 }
                 else
                 {
-                    uint relative = unchecked((uint)(Map(target) - (origin + dest + 4)));
-                    for (int b = 0; b < 4; b++) Code[dest++] = (byte)(relative >> (b * 8));
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(dest, 4), Map(target) - (origin + dest + 4));
+                    dest += 4;
                 }
                 source = pos + 4;
             }
-            Array.Copy(Code, source, Code, dest, Length - source);
+            code.AsSpan(source, length - source).CopyTo(code.AsSpan(dest));
             for (int i = 0; i < cfgCount; i++)
                 if (cfgPrefixes[i] >= 0) cfgLabels[i] = Map(cfgLabels[i]);
-            Length = dest + Length - source;
+            Length = dest + length - source;
         }
     }
 }

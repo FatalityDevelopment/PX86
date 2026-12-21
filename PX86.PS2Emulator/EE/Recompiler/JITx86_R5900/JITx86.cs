@@ -1,4 +1,5 @@
 using PX86;
+using PX86.PS2Emulator.Memory;
 using MacroAsm = global::PX86.MacroAsm;
 using System;
 using System.Collections.Generic;
@@ -192,9 +193,9 @@ namespace PX86.PS2Emulator.EE
 
         // Native block metadata offsets are resolved once by managed code at type initialization.
         // Generated code then uses raw offsets only; there is no runtime helper call in the native path.
-        internal static readonly int ICacheEntrySize = sizeof(R5900.ICacheEntry);
+        internal static readonly int ICacheEntrySize = sizeof(JitICacheEntry);
         internal static readonly int ICacheCacheValidOffset = OffsetOfCacheValid();
-        internal static readonly int ICachePageMayHoldCodeOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<R5900.ICacheEntry>(nameof(R5900.ICacheEntry.pageMayHoldCode));
+        internal static readonly int ICachePageMayHoldCodeOffset = (int)System.Runtime.InteropServices.Marshal.OffsetOf<JitICacheEntry>(nameof(JitICacheEntry.pageMayHoldCode));
 
         // The same per-page "a valid code entry has been here" mark, dense: one byte per
         // 4 KB guest page (word index >> 10; main and expansion RAM share it, which only
@@ -203,6 +204,11 @@ namespace PX86.PS2Emulator.EE
         // ICache entry, a cache line and a host TLB page of its own per page stored to.
         internal const int CodePageCount = 8192;
         internal static byte* CodePageTable;
+        // The same mark per 64-byte line (16 words, index >> 4): set wherever a word's
+        // cacheValid is set (MarkCodePage), never cleared. A store into a code page whose
+        // line was never marked has no valid word to test (EmitFastStoreInvalidation).
+        internal const int CodeLineCount = CodePageCount * 64;
+        internal static byte* CodeLineTable;
 
         // Every table emitted code has been given (a later VU0 register file out of reach of
         // the current one gets a new table): each mark goes to all of them.
@@ -228,12 +234,12 @@ namespace PX86.PS2Emulator.EE
                     t[i] |= CodePageTable[i];
             if (_ee != null)
             {
-                if (_ee.ICacheRAMPtr != null)
+                if (_ee.EE_RAM_JitCache != null)
                     for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE / 4); w += 1024)
-                        if (_ee.ICacheRAMPtr[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
-                if (_ee.ICacheExpansionPtr != null)
+                        if (_ee.EE_RAM_JitCache[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
+                if (_ee.EE_EXPANSION_JitCache != null)
                     for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE_EXPANSION_RAM / 4); w += 1024)
-                        if (_ee.ICacheExpansionPtr[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
+                        if (_ee.EE_EXPANSION_JitCache[w].pageMayHoldCode != 0) t[(w >> 10) & (CodePageCount - 1)] = 1;
             }
             CodePageTables[CodePageTableCount++] = (IntPtr)t;
             CodePageTable = t;
@@ -254,12 +260,15 @@ namespace PX86.PS2Emulator.EE
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void MarkCodePage(ref R5900.ICacheEntry pageFirst, int index)
+        private static void MarkCodePage(ref JitICacheEntry pageFirst, int index)
         {
             pageFirst.pageMayHoldCode = 1;
             uint page = ((uint)index >> 10) & (CodePageCount - 1);
             for (int i = 0; i < CodePageTableCount; i++)
                 ((byte*)CodePageTables[i])[page] = 1;
+            if (CodeLineTable != null)
+                CodeLineTable[((uint)index >> 4) & (CodeLineCount - 1)] = 1;
+            Instructions.EE.ClearStorePagesForCode(page);
         }
         internal static readonly int ICacheIsBlockHeadOffset = OffsetOfIsBlockHead();
         internal static readonly int ICacheBlockOwnersOffset = OffsetOfBlockOwners();
@@ -268,25 +277,25 @@ namespace PX86.PS2Emulator.EE
 
         private static int OffsetOfCacheValid()
         {
-			R5900.ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.cacheValid - (byte*)&v);
         }
 
         private static int OffsetOfIsBlockHead()
         {
-			R5900.ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.isBlockHead - (byte*)&v);
         }
 
         private static int OffsetOfBlockOwners()
         {
-			R5900.ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.blockOwners - (byte*)&v);
         }
 
         private static int OffsetOfOwnerCount()
         {
-			R5900.ICacheEntry v = default;
+            JitICacheEntry v = default;
             return (int)((byte*)&v.ownerCount - (byte*)&v);
         }
 
@@ -337,8 +346,6 @@ namespace PX86.PS2Emulator.EE
         private static int _traceCompiledBlocks;
 
         private static global::PX86.PS2Emulator.EE.EE _ee = null!;
-        private static R5900.ICacheEntry[] _icache = null!;
-        private static XCacheEntry[] _xcache = null!;
         // Direct unmanaged entry points. These avoid reverse-P/Invoke delegate thunks
         // and Marshal.GetFunctionPointerForDelegate on every native helper call.
         internal static ulong NativeEeRamMem8;
@@ -748,7 +755,7 @@ namespace PX86.PS2Emulator.EE
             X86NativeHelpers.Initialize();
             BuildNativeFastMemoryPointers(cpuEE);
             BuildNativeVu0Pointers(cpuEE);
-            if (cpuEE != null && cpuEE.ICacheRAMPtr != null)
+            if (cpuEE != null && cpuEE.EE_RAM_JitCache != null)
                 Instructions.EE.BindCodeCachedRams(cpuEE);
             InitializeX86Chain(cpuEE);
         }
@@ -1342,31 +1349,30 @@ namespace PX86.PS2Emulator.EE
             NativeEeScratchMem32 = 0;
             NativeEeScratchMem64 = 0;
 
-            if (cpuEE == null || cpuEE.tlb == null || cpuEE.tlb.table == null || cpuEE.tlb.tableHandles == null)
+            if (cpuEE == null || cpuEE.tlb == null || cpuEE.tlb.table == null)
                 return;
 
             for (int i = 0; i < cpuEE.tlb.table.Length; i++)
             {
                 ref PX86.PS2Emulator.Memory.TLB.MapEntry e = ref cpuEE.tlb.table[i];
-                ref PX86.PS2Emulator.Memory.TLB.MapEntry2 h = ref cpuEE.tlb.tableHandles[i];
                 if (e.mem32 == null)
                     continue;
 
-                if (ReferenceEquals(h.backing32, PX86.PS2Emulator.Memory.RAM.EE) && NativeEeRamMem32 == 0)
+                if (e.mem32 == PX86.PS2Emulator.Memory.RAM.EE && NativeEeRamMem32 == 0)
                 {
                     NativeEeRamMem8 = (ulong)e.mem8;
                     NativeEeRamMem16 = (ulong)e.mem16;
                     NativeEeRamMem32 = (ulong)e.mem32;
                     NativeEeRamMem64 = (ulong)e.mem64;
                 }
-                else if (ReferenceEquals(h.backing32, PX86.PS2Emulator.Memory.RAM.EE_SCRATCHPAD) && NativeEeScratchMem32 == 0)
+                else if (e.mem32 == PX86.PS2Emulator.Memory.RAM.EE_SCRATCHPAD && NativeEeScratchMem32 == 0)
                 {
                     NativeEeScratchMem8 = (ulong)e.mem8;
                     NativeEeScratchMem16 = (ulong)e.mem16;
                     NativeEeScratchMem32 = (ulong)e.mem32;
                     NativeEeScratchMem64 = (ulong)e.mem64;
                 }
-                else if (ReferenceEquals(h.backing32, PX86.PS2Emulator.Memory.RAM.ROM0) && NativeEeRom0Mem32 == 0)
+                else if (e.mem32 == PX86.PS2Emulator.Memory.RAM.ROM0 && NativeEeRom0Mem32 == 0)
                 {
                     NativeEeRom0Mem32 = (ulong)e.mem32;
                 }
@@ -1374,17 +1380,14 @@ namespace PX86.PS2Emulator.EE
         }
 
 
-        // Stage-1 cache split: interpreter/JIT delegates and owner arrays live in
-        // XCacheEntry at the same index as their decoded ICacheEntry.
-
-        // ICache.cacheValid is the sole freshness authority for JITx86 execution.
+        // JitICacheEntry.cacheValid is the sole freshness authority for JITx86 execution.
         // No managed delegate is stored per block (the tables hold no GC references). Validity is governed by
         // cacheValid/isBlockHead/isBlockJit plus the raw x86DelegatePtr.
-        public static bool IsExecutableBlock(R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        public static bool IsExecutableBlock(JitICacheEntry* cache, JitXCacheEntry* xcache, int index)
         {
             return cache != null && xcache != null &&
-                   (uint)index < (uint)cache.Length &&
-                   (uint)index < (uint)xcache.Length &&
+                   (uint)index < (uint)global::PX86.PS2Emulator.EE.EE.Entries(cache) &&
+                   (uint)index < (uint)global::PX86.PS2Emulator.EE.EE.Entries(xcache) &&
                    cache[index].cacheValid &&
                    cache[index].isBlockHead &&
                    cache[index].isBlockJit &&
@@ -1409,31 +1412,31 @@ namespace PX86.PS2Emulator.EE
 
         public static BlockDelegateX86 Recompile(int index)
         {
-            if (_ee == null || _ee.ICache == null)
+            if (_ee == null || _ee.JitICache == null)
                 return null!;
 
-            return Recompile(_ee, _ee.ICache, _ee.XCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
+            return Recompile(_ee, _ee.JitICache, _ee.JitXCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
         public static BlockDelegateX86 Recompile(int index, int scanLimit)
         {
-            if (_ee == null || _ee.ICache == null)
+            if (_ee == null || _ee.JitICache == null)
                 return null!;
 
-            return Recompile(_ee, _ee.ICache, _ee.XCache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
+            return Recompile(_ee, _ee.JitICache, _ee.JitXCache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
-        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index)
         {
             return Recompile(ee, cache, xcache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
-        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit)
+        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index, int scanLimit)
         {
             return Recompile(ee, cache, xcache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet);
         }
 
-        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet)
+        public static BlockDelegateX86 Recompile(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index, int scanLimit, X86InstructionSet instructionSet)
         {
             lock (ManagedRecompileLock)
             {
@@ -1442,26 +1445,26 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
-        internal static bool RecompileNative(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet)
+        internal static bool RecompileNative(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index, int scanLimit, X86InstructionSet instructionSet)
         {
             return RecompileNativeCore(ee, cache, xcache, index, scanLimit, instructionSet, false, X86CompileMode.Standalone, 0, out _).ToInt64() > 0;
         }
 
         public static IntPtr RecompileChain(int index)
         {
-            if (_ee == null || _ee.ICache == null || _chainLink0Ptr == IntPtr.Zero)
+            if (_ee == null || _ee.JitICache == null || _chainLink0Ptr == IntPtr.Zero)
                 return IntPtr.Zero;
-            return RecompileChain(_ee, _ee.ICache, _ee.XCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet, _chainLink0Ptr);
+            return RecompileChain(_ee, _ee.JitICache, _ee.JitXCache, index, DefaultLinearScanLimit, X86InstructionDispatch.ActiveInstructionSet, _chainLink0Ptr);
         }
 
         public static IntPtr RecompileChain(int index, int scanLimit)
         {
-            if (_ee == null || _ee.ICache == null || _chainLink0Ptr == IntPtr.Zero)
+            if (_ee == null || _ee.JitICache == null || _chainLink0Ptr == IntPtr.Zero)
                 return IntPtr.Zero;
-            return RecompileChain(_ee, _ee.ICache, _ee.XCache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet, _chainLink0Ptr);
+            return RecompileChain(_ee, _ee.JitICache, _ee.JitXCache, index, scanLimit, X86InstructionDispatch.ActiveInstructionSet, _chainLink0Ptr);
         }
 
-        internal static IntPtr RecompileChain(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet, nint chainLinkPtr)
+        internal static IntPtr RecompileChain(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index, int scanLimit, X86InstructionSet instructionSet, nint chainLinkPtr)
         {
             if (chainLinkPtr == 0)
                 throw new InvalidOperationException("RecompileChain requires the permanent RunX86Chain ChainLink pointer.");
@@ -1470,24 +1473,21 @@ namespace PX86.PS2Emulator.EE
                 return RecompileNativeCore(ee, cache, xcache, index, scanLimit, instructionSet, false, X86CompileMode.Chain, chainLinkPtr, out _);
         }
 
-        private static IntPtr RecompileNativeCore(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int scanLimit, X86InstructionSet instructionSet, bool createManagedDelegate, X86CompileMode compileMode, nint chainLinkPtr, out BlockDelegateX86 managedEntry)
+        private static IntPtr RecompileNativeCore(global::PX86.PS2Emulator.EE.EE ee, JitICacheEntry* cache, JitXCacheEntry* xcache, int index, int scanLimit, X86InstructionSet instructionSet, bool createManagedDelegate, X86CompileMode compileMode, nint chainLinkPtr, out BlockDelegateX86 managedEntry)
         {
             managedEntry = null;
             if (IntPtr.Size != 8)
                 throw new PlatformNotSupportedException("JITx86 requires x64. Disable Prefer 32-bit and run a 64-bit process.");
 
-            if (ee == null || cache == null || xcache == null || cache.Length != xcache.Length || (uint)index >= (uint)cache.Length)
+            if (ee == null || cache == null || xcache == null || global::PX86.PS2Emulator.EE.EE.Entries(cache) != global::PX86.PS2Emulator.EE.EE.Entries(xcache) || (uint)index >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(cache))
                 return IntPtr.Zero;
 
             if (!ReferenceEquals(_ee, ee))
                 _ee = ee;
             if (ee.x86CtxPtr != null)
                 ee.x86CtxPtr->RunStatePtr = ee.runState;
-            if (!ReferenceEquals(_xcache, xcache) || !ReferenceEquals(_icache, cache))
-            {
-                _icache = cache;
-                _xcache = xcache;
-            }
+            DecodedOps ops = _ops;
+            ops.Begin(ee, cache, xcache);
 
             if (scanLimit <= 0)
                 scanLimit = DefaultLinearScanLimit;
@@ -1498,14 +1498,14 @@ namespace PX86.PS2Emulator.EE
             // clears cacheValid on owner heads. An invalid entry only has its own stale block
             // metadata/ownership detached before decode; valid entries merely prune stale owners.
             if (!cache[index].cacheValid)
-                ClearInvalidatedEntryForRecompile(cache, xcache, index);
+                ClearInvalidatedEntryForRecompile(cache, index);
             else
-                PruneStaleOwners(cache, xcache, index);
+                PruneStaleOwners(cache, index);
 
-            if (!EnsureDecoded(ee, cache, index))
+            if (!EnsureDecoded(ee, ops, index))
             {
-                EmitRejectedTrace(ee, cache, index, index, null);
-                MarkBounce(cache, xcache, index);
+                EmitRejectedTrace(ee, ops, index, index, null);
+                MarkBounce(ops, index);
                 // The word is not an instruction: hand the error code back to the caller.
                 return (IntPtr)UnknownInstruction;
             }
@@ -1513,10 +1513,10 @@ namespace PX86.PS2Emulator.EE
             if (IsActiveInterpreterDelaySlot(ee))
                 return IntPtr.Zero;
 
-            if (!CanJitDecoded(instructionSet, ref cache[index]))
+            if (!CanJitDecoded(instructionSet, ref ops[index]))
             {
-                EmitRejectedTrace(ee, cache, index, index, null);
-                MarkBounce(cache, xcache, index);
+                EmitRejectedTrace(ee, ops, index, index, null);
+                MarkBounce(ops, index);
                 return IntPtr.Zero;
             }
 
@@ -1540,20 +1540,20 @@ namespace PX86.PS2Emulator.EE
             // Every compile mode uses the same authoritative pipeline:
             // Decode -> Scan -> BlockShape -> Build -> Emit.
             // CompileMode may only affect register planning and emitted entry/exit code.
-            X86BlockShape shape = X86BlockScanner.Build(ee, cache, xcache, index, scanLimit, instructionSet, EnableTraceLog);
+            X86BlockShape shape = X86BlockScanner.Build(ee, ops, index, scanLimit, instructionSet, EnableTraceLog);
             if (shape.OrderedIndices.Length == 0 || shape.MaxIndex < index)
             {
-                EmitRejectedTrace(ee, cache, index, index, shape);
-                MarkBounceOrDelayOwner(ee, cache, xcache, index);
+                EmitRejectedTrace(ee, ops, index, index, shape);
+                MarkBounceOrDelayOwner(ee, ops, index);
                 return IntPtr.Zero;
             }
 
-            X86BuildResult build = X86BlockBuilder.Build(cache, shape, 0, EXC_ArithmeticOverflow, compilePlan, instructionSet);
+            X86BuildResult build = X86BlockBuilder.Build(ops, shape, 0, EXC_ArithmeticOverflow, compilePlan, instructionSet);
             if (build.Emitter == null || build.CodeLength <= 0 || build.NativeOpCount <= 0 || !build.NativeComplete)
             {
                 int rejected = build.TerminalBounceIndex >= 0 ? build.TerminalBounceIndex : index;
-                EmitRejectedTrace(ee, cache, index, rejected, shape);
-                MarkBounceOrDelayOwner(ee, cache, xcache, rejected);
+                EmitRejectedTrace(ee, ops, index, rejected, shape);
+                MarkBounceOrDelayOwner(ee, ops, rejected);
                 return IntPtr.Zero;
             }
 
@@ -1584,101 +1584,51 @@ namespace PX86.PS2Emulator.EE
                 managedEntry = Marshal.GetDelegateForFunctionPointer<BlockDelegateX86>(mem);
 
             // Both ABIs use the authoritative ICache metadata and owner publication.
-            MarkCompiled(cache, xcache, index, shape.OwnedIndices, managedEntry, mem);
-            EmitTrace(ee, cache, index, shape.MaxIndex, shape, build.NativeOpCount, build.EmittedX86InstructionCount, build.CodeLength);
+            MarkCompiled(ops, index, shape.OwnedIndices, managedEntry, mem);
+            // A through-call polling loop's routine: owned by this block (and nothing else
+            // about those words changes), so a write to it recompiles the block.
+            for (int n = 0; n < shape.PollCalleeIndices.Length; n++)
+            {
+                int callee = shape.PollCalleeIndices[n];
+                if ((uint)callee < (uint)ops.Count)
+                    AddOwner(cache, callee, index);
+            }
+            EmitTrace(ee, ops, index, shape.MaxIndex, shape, build.NativeOpCount, build.EmittedX86InstructionCount, build.CodeLength);
             return mem;
         }
 
-        private static bool EnsureDecoded(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index)
+        // Takes the word at 'index' into the recompiler's cache: false when it is no instruction.
+        private static bool EnsureDecoded(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
             WidenEeCodeBounds(index);
-            if ((uint)index >= (uint)cache.Length || ee == null)
+            if ((uint)index >= (uint)cache.Count || ee == null)
                 return false;
 
-            if (cache[index].cacheValid)
+            ref JitICacheEntry entry = ref cache.Jit[index];
+            if (entry.cacheValid)
             {
-                if (cache[index].Index == -2)
-                {
-                    bool validMacro = cache[index].MacroIndex >= 0;
-                    cache[index].canJIT = validMacro && cache[index].breakPointOpType == 0;
-                    return validMacro;
-                }
-
-                bool validOp = cache[index].Index >= 0 && _xcache != null && _xcache[index].Exec != null;
-                cache[index].canJIT = validOp && CanJit(cache[index].Index) && cache[index].breakPointOpType == 0;
-                return validOp;
+                entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index]);
+                return cache.IsInstruction(index);
             }
 
             // The invalidator already handled every owner that had to become invalid. Decode
             // must not walk or invalidate owners again. Clear only this invalid entry's stale
             // local ownership/JIT metadata before repopulating it.
-            ClearInvalidatedEntryForRecompile(cache, _xcache, index);
+            ClearInvalidatedEntryForRecompile(cache.Jit, index);
+            entry.cantJIT = true;
 
-            if (ee.execRAM == null || (uint)index >= (uint)ee.execRAM.Length)
+            if (ee.execRAM == null || (uint)index >= (uint)RAM.Words(ee.execRAM))
                 return false;
-            uint raw = ee.execRAM[index];
 
-            // This must match the interpreter decode path. Fetch() only identifies the op.
-            // FetchRegs() is what fills Rs/Rt/Rd/Sa/Imm/Fs/Ft/Fd/etc.
-            ref R5900.ICacheEntry icache = ref cache[index];
-            ref XCacheEntry xcache = ref _xcache[index];
-            icache.cacheValid = false;
-            icache.iIndex = index;
-            icache.u32 = raw;
-            xcache.Exec = null;
-            xcache.MacroExec = null;
-            icache.canJIT = false;
-            icache.MacroIndex = 0;
+            ref R5900.ICacheEntry op = ref cache[index];
+            if (op.Index >= 0)
+                entry.isPolling = false;
+            if (!cache.IsInstruction(index))
+                return false;
 
-            if (raw == 0)
-            {
-                icache.Index = R5900.OpIndexes.ASM_NOP;
-                xcache.Exec = ee.ExecTable[icache.Index];
-
-				R5900.FetchRegs(raw, icache.Index, (R5900.ICacheEntry*)Unsafe.AsPointer(ref icache), ee.runState->BaseAddress);
-                if (xcache.Exec == null)
-                    return false;
-            }
-            else
-            {
-                icache.Index = (short)R5900.Fetch(raw);
-
-				if (icache.Index >= 0)
-				{
-					xcache.Exec = ee.ExecTable[icache.Index];
-					
-                    R5900.FetchRegs(raw, icache.Index, (R5900.ICacheEntry*)Unsafe.AsPointer(ref icache), ee.runState->BaseAddress);
-                    if (xcache.Exec == null)
-                        return false;
-                }
-                else if (icache.Index == -2)
-                {
-                    icache.MacroIndex = (short)MacroAsm.Fetch(raw);
-					
-                    if (icache.MacroIndex < 0)
-                        return false;
-
-                    if (MacroAsm.FetchRegs(raw, icache.MacroIndex, ref icache, ee.runState->BaseAddress) < 0)
-                        return false;
-                    xcache.MacroExec = ee.VectorUnit0.MacroTable[icache.MacroIndex];
-
-                    if (xcache.MacroExec == null)
-                        return false;
-
-                    icache.canJIT = icache.breakPointOpType == 0;
-                    icache.cacheValid = true;
-                    MarkCodePage(ref cache[index & ~1023], index);
-                    return true;
-                }
-                else
-                {
-                    return false;
-                }
-            }
-
-            icache.canJIT = CanJit(icache.Index) && icache.breakPointOpType == 0;
-            icache.cacheValid = true;
-            MarkCodePage(ref cache[index & ~1023], index);
+            entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref op);
+            entry.cacheValid = true;
+            MarkCodePage(ref cache.Jit[index & ~1023], index);
             return true;
         }
 
@@ -1697,7 +1647,7 @@ namespace PX86.PS2Emulator.EE
 
         private static bool CanJitDecoded(X86InstructionSet instructionSet, ref R5900.ICacheEntry op)
         {
-            if (op.breakPointOpType != 0)
+            if (_ops.HasBreakpoint(op.iIndex))
                 return false;
 
             if (op.Index == -2)
@@ -1716,22 +1666,22 @@ namespace PX86.PS2Emulator.EE
                    (RuntimeOpcodeFlags[index] & RuntimeOpCannotJit) == 0;
         }
 
-        private static void MarkBounceWithDelaySlot(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkBounceWithDelaySlot(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
-            if ((uint)index >= (uint)cache.Length)
+            if ((uint)index >= (uint)cache.Count)
                 return;
 
-            bool ownsDelay = (ee != null && ee.execRAM != null && (uint)index < (uint)ee.execRAM.Length &&
+            bool ownsDelay = (ee != null && ee.execRAM != null && (uint)index < (uint)RAM.Words(ee.execRAM) &&
                               IsRawDelaySlotOwner(ee.execRAM[index])) || HasDelaySlot(ref cache[index]);
-            MarkBounce(cache, xcache, index);
+            MarkBounce(cache, index);
 
             if (ownsDelay)
             {
                 int delayIndex = index + 1;
-                if ((uint)delayIndex < (uint)cache.Length)
+                if ((uint)delayIndex < (uint)cache.Count)
                 {
                     EnsureDecoded(ee, cache, delayIndex);
-                    MarkBounce(cache, xcache, delayIndex);
+                    MarkBounce(cache, delayIndex);
                 }
             }
         }
@@ -1832,52 +1782,54 @@ namespace PX86.PS2Emulator.EE
         }
 
 
-        private static void MarkBounceOrDelayOwner(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkBounceOrDelayOwner(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
-            if ((uint)index < (uint)cache.Length &&
-                ((ee != null && ee.execRAM != null && (uint)index < (uint)ee.execRAM.Length &&
+            if ((uint)index < (uint)cache.Count &&
+                ((ee != null && ee.execRAM != null && (uint)index < (uint)RAM.Words(ee.execRAM) &&
                   IsRawDelaySlotOwner(ee.execRAM[index])) || HasDelaySlot(ref cache[index])))
             {
-                MarkBounceWithDelaySlot(ee, cache, xcache, index);
+                MarkBounceWithDelaySlot(ee, cache, index);
                 return;
             }
 
-            MarkBounce(cache, xcache, index);
+            MarkBounce(cache, index);
         }
 
-        private static void MarkBounce(R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index)
+        private static void MarkBounce(DecodedOps ops, int index)
         {
-            if ((uint)index >= (uint)cache.Length || xcache == null || (uint)index >= (uint)xcache.Length)
+            if ((uint)index >= (uint)ops.Count)
                 return;
 
             // A compile refusal must not poison a cache-valid compiled block head at this
             // address. cacheValid is the authority; delegate contents are irrelevant.
-            if (cache[index].cacheValid && cache[index].isBlockHead && cache[index].isBlockJit)
+            ref JitICacheEntry entry = ref ops.Jit[index];
+            if (entry.cacheValid && entry.isBlockHead && entry.isBlockJit)
                 return;
 
             // A rejected invalid entry only clears its own stale metadata. Recompile/bounce
             // never invalidates or recursively tears down owner heads.
-            if (!cache[index].cacheValid)
-                ClearInvalidatedEntryForRecompile(cache, xcache, index);
+            if (!entry.cacheValid)
+                ClearInvalidatedEntryForRecompile(ops.Jit, index);
             else
-                PruneStaleOwners(cache, xcache, index);
+                PruneStaleOwners(ops.Jit, index);
 
-            cache[index].canJIT = CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref cache[index]);
-            cache[index].isBlockHead = false;
-            cache[index].isBlockJit = false;
-            cache[index].x86DelegatePtr = IntPtr.Zero;
+            entry.cantJIT = !CanJitDecoded(X86InstructionDispatch.ActiveInstructionSet, ref ops[index]);
+            entry.isBlockHead = false;
+            entry.isBlockJit = false;
+            entry.x86DelegatePtr = IntPtr.Zero;
         }
 
-        private static void MarkCompiled(R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int start, IndexBuffer retainedIndices, BlockDelegateX86 exec, IntPtr nativeEntryPtr)
+        private static void MarkCompiled(DecodedOps ops, int start, IndexBuffer retainedIndices, BlockDelegateX86 exec, IntPtr nativeEntryPtr)
         {
-            if ((uint)start >= (uint)cache.Length || xcache == null || xcache.Length != cache.Length || retainedIndices == null || retainedIndices.Length == 0)
+            JitICacheEntry* cache = ops.Jit;
+            if ((uint)start >= (uint)ops.Count || retainedIndices == null || retainedIndices.Length == 0)
                 return;
 
             WidenEeCodeBounds(start);
             for (int n = 0; n < retainedIndices.Length; n++)
             {
                 int i = retainedIndices[n];
-                if ((uint)i >= (uint)cache.Length)
+                if ((uint)i >= (uint)ops.Count)
                     continue;
                 WidenEeCodeBounds(i);
 
@@ -1891,20 +1843,20 @@ namespace PX86.PS2Emulator.EE
                     cache[i].isBlockJit;
 
                 if (!cache[i].cacheValid)
-                    ClearInvalidatedEntryForRecompile(cache, xcache, i);
+                    ClearInvalidatedEntryForRecompile(cache, i);
                 else
-                    PruneStaleOwners(cache, xcache, i);
+                    PruneStaleOwners(cache, i);
 
                 if (existingBlockHead)
                 {
-                    cache[i].canJIT = cache[i].breakPointOpType == 0;
+                    cache[i].cantJIT = ops.HasBreakpoint(i);
                     cache[i].cacheValid = true;
                     MarkCodePage(ref cache[i & ~1023], i);
-                    AddOwner(cache, xcache, i, start);
+                    AddOwner(cache, i, start);
                     continue;
                 }
 
-                cache[i].canJIT = cache[i].breakPointOpType == 0;
+                cache[i].cantJIT = ops.HasBreakpoint(i);
                 cache[i].cacheValid = true;
                 MarkCodePage(ref cache[i & ~1023], i);
                 cache[i].isBlockJit = true;
@@ -1918,7 +1870,7 @@ namespace PX86.PS2Emulator.EE
                 // will be) a head back to false — that is exactly what caused repeated
                 // recompilation of the same PCs.
                 cache[i].x86DelegatePtr = IntPtr.Zero;
-                AddOwner(cache, xcache, i, start);
+                AddOwner(cache, i, start);
             }
 
             // Build the complete head metadata before publishing the executable entry.
@@ -1926,10 +1878,10 @@ namespace PX86.PS2Emulator.EE
             // isBlockHead are the publication gates and therefore must be written last.
             cache[start].isBlockHead = false;
             cache[start].isBlockJit = false;
-            cache[start].canJIT = cache[start].breakPointOpType == 0;
+            cache[start].cantJIT = ops.HasBreakpoint(start);
             cache[start].cacheValid = true;
             MarkCodePage(ref cache[start & ~1023], start);
-            AddOwner(cache, xcache, start, start);
+            AddOwner(cache, start, start);
 
             // Managed callers may request a compatibility delegate; the native chain does not allocate one.
             cache[start].x86DelegatePtr = nativeEntryPtr;
@@ -1939,7 +1891,7 @@ namespace PX86.PS2Emulator.EE
             System.Threading.Volatile.Write(ref cache[start].isBlockHead, true);
         }
 
-        public static void InvalidateOverlappingBlocksForWrite(global::PX86.PS2Emulator.EE.EE ee, uint[] backing, int startIndex, int wordCount)
+        public static void InvalidateOverlappingBlocksForWrite(global::PX86.PS2Emulator.EE.EE ee, uint* backing, int startIndex, int wordCount)
         {
             if (ee == null || backing == null || wordCount <= 0)
                 return;
@@ -1948,26 +1900,22 @@ namespace PX86.PS2Emulator.EE
             // one. A main-RAM write while executing from expansion RAM must not touch the
             // expansion entries at the same index (that wiped their polling tags), and an
             // expansion-RAM write must reach the expansion cache.
-            R5900.ICacheEntry[] icache;
-            XCacheEntry[] xcache;
-            if (ReferenceEquals(backing, PX86.PS2Emulator.Memory.RAM.EE))
+            JitICacheEntry* icache;
+            if (backing == PX86.PS2Emulator.Memory.RAM.EE)
             {
-                icache = ee.EE_RAM_Cache;
-                xcache = ee.EE_RAM_XCache;
+                icache = ee.EE_RAM_JitCache;
             }
-            else if (ReferenceEquals(backing, PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM))
+            else if (backing == PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM)
             {
-                icache = ee.EE_EXPANSION_Cache;
-                xcache = ee.EE_EXPANSION_XCache;
+                icache = ee.EE_EXPANSION_JitCache;
             }
             else
                 return;
-            if (icache == null || xcache == null || icache.Length != xcache.Length || icache.Length == 0)
-                return;
+            int entries = global::PX86.PS2Emulator.EE.EE.Entries(icache);
 
             int endIndex = startIndex + wordCount - 1;
             if (startIndex < 0) startIndex = 0;
-            if (endIndex >= icache.Length) endIndex = icache.Length - 1;
+            if (endIndex >= entries) endIndex = entries - 1;
             if (endIndex < startIndex) return;
 
             for (int index = startIndex; index <= endIndex; index++)
@@ -2006,7 +1954,7 @@ namespace PX86.PS2Emulator.EE
                         continue;
 
                     // Only the invalidator invalidates recorded parent block heads.
-                    if ((uint)owner < (uint)icache.Length && icache[owner].isBlockHead)
+                    if ((uint)owner < (uint)entries && icache[owner].isBlockHead)
                     {
                         icache[owner].cacheValid = false;
                         icache[owner].x86DelegatePtr = IntPtr.Zero;
@@ -2023,14 +1971,14 @@ namespace PX86.PS2Emulator.EE
         // code allowed to invalidate owner heads. Ownership is one-way: each child instruction
         // stores the block-head indices that own it. A block head never reconstructs or walks a
         // reverse child range from the compiled block's code span.
-        private static void ClearInvalidatedEntryForRecompile(R5900.ICacheEntry[] icache, XCacheEntry[] xcache, int index)
+        private static void ClearInvalidatedEntryForRecompile(JitICacheEntry* icache, int index)
         {
-            if (xcache == null || (uint)index >= (uint)icache.Length || (uint)index >= (uint)xcache.Length)
+            if ((uint)index >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(icache))
                 return;
 
             if (icache[index].cacheValid)
             {
-                PruneStaleOwners(icache, xcache, index);
+                PruneStaleOwners(icache, index);
                 return;
             }
 
@@ -2049,9 +1997,9 @@ namespace PX86.PS2Emulator.EE
 
         // Still-valid cache entries retain ownership. Compact only stale/consumed parent IDs in
         // place so the existing owner list and its blockOwners pointer remain stable. This routine never changes validity or compiled state on any entry.
-        private static void PruneStaleOwners(R5900.ICacheEntry[] icache, XCacheEntry[] xcache, int index)
+        private static void PruneStaleOwners(JitICacheEntry* icache, int index)
         {
-            if (xcache == null || (uint)index >= (uint)icache.Length || (uint)index >= (uint)xcache.Length)
+            if ((uint)index >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(icache))
                 return;
 
             int* owners = icache[index].blockOwners;
@@ -2070,7 +2018,7 @@ namespace PX86.PS2Emulator.EE
                 if (owner < 0)
                     continue;
 
-                if ((uint)owner < (uint)icache.Length &&
+                if ((uint)owner < (uint)global::PX86.PS2Emulator.EE.EE.Entries(icache) &&
                     icache[owner].cacheValid &&
                     icache[owner].isBlockHead &&
                     icache[owner].isBlockJit)
@@ -2085,7 +2033,7 @@ namespace PX86.PS2Emulator.EE
         [ThreadStatic] private static X86BlockShape _legacyTraceShape;
         [ThreadStatic] private static X86BlockShape _rejectedTraceShape;
 
-        private static void EmitTrace(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int start, int end, List<int> scanned, List<int> jitted, int emittedX86InstructionCount)
+        private static void EmitTrace(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int start, int end, List<int> scanned, List<int> jitted, int emittedX86InstructionCount)
         {
             if (!EnableTraceLog) return;
             X86BlockShape shape = _legacyTraceShape ??= new X86BlockShape();
@@ -2098,13 +2046,13 @@ namespace PX86.PS2Emulator.EE
             EmitTrace(ee, cache, start, end, shape, shape.OrderedIndices.Length, emittedX86InstructionCount, 0);
         }
 
-        private static void EmitRejectedTrace(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int start, int rejectedIndex, X86BlockShape sourceShape)
+        private static void EmitRejectedTrace(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int start, int rejectedIndex, X86BlockShape sourceShape)
         {
             if (!EnableTraceLog)
                 return;
 
             int sourceCount = sourceShape?.TraceEvents?.Length ?? 0;
-            bool appendRejected = (uint)rejectedIndex < (uint)cache.Length;
+            bool appendRejected = (uint)rejectedIndex < (uint)cache.Count;
             if (appendRejected)
             {
                 for (int i = 0; i < sourceCount; i++)
@@ -2117,7 +2065,7 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            bool appendStart = sourceCount == 0 && !appendRejected && (uint)start < (uint)cache.Length;
+            bool appendStart = sourceCount == 0 && !appendRejected && (uint)start < (uint)cache.Count;
             X86BlockShape rejectedShape = _rejectedTraceShape ??= new X86BlockShape();
             rejectedShape.Reset();
             int eventCount = sourceCount + (appendRejected || appendStart ? 1 : 0);
@@ -2155,9 +2103,9 @@ namespace PX86.PS2Emulator.EE
                 sb.Append(' ', count);
         }
 
-        private static void AppendTraceBranchTargetSuffix(StringBuilder sb, global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index)
+        private static void AppendTraceBranchTargetSuffix(StringBuilder sb, global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
-            if (ee == null || cache == null || (uint)index >= (uint)cache.Length)
+            if (ee == null || cache == null || (uint)index >= (uint)cache.Count)
                 return;
 
             ref R5900.ICacheEntry op = ref cache[index];
@@ -2167,7 +2115,7 @@ namespace PX86.PS2Emulator.EE
             else if (op.Index == R5900.OpIndexes.ASM_J || op.Index == R5900.OpIndexes.ASM_JAL)
                 target = op.iTarget;
 
-            if ((uint)target >= (uint)cache.Length)
+            if ((uint)target >= (uint)cache.Count)
                 return;
 
             sb.Append("  -> [");
@@ -2175,7 +2123,7 @@ namespace PX86.PS2Emulator.EE
             sb.Append(']');
         }
 
-        private static void EmitTrace(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int start, int end, X86BlockShape shape, int nativeMipsCount, int emittedX86InstructionCount, int emittedCodeBytes)
+        private static void EmitTrace(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int start, int end, X86BlockShape shape, int nativeMipsCount, int emittedX86InstructionCount, int emittedCodeBytes)
         {
             if (!EnableTraceLog)
                 return;
@@ -2248,7 +2196,7 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            if (shape != null && shape.StopIndex >= 0 && StopReasonHasInstructionRow(shape.StopReason) && (uint)shape.StopIndex < (uint)cache.Length)
+            if (shape != null && shape.StopIndex >= 0 && StopReasonHasInstructionRow(shape.StopReason) && (uint)shape.StopIndex < (uint)cache.Count)
             {
                 if (rowSet.Add(shape.StopIndex))
                     rowsList.Add(shape.StopIndex);
@@ -2368,7 +2316,7 @@ namespace PX86.PS2Emulator.EE
             {
                 sb.Append("                                    ~ Scan Stop: ");
                 sb.Append(StopReasonText(shape.StopReason));
-                if ((uint)shape.StopIndex < (uint)cache.Length)
+                if ((uint)shape.StopIndex < (uint)cache.Count)
                 {
                     sb.Append(" [");
                     AppendHex8(sb, GetTraceAddress(ee, cache, shape.StopIndex));
@@ -2567,14 +2515,14 @@ namespace PX86.PS2Emulator.EE
         [ThreadStatic]
         private static Dictionary<uint, string> _traceDisassemblyCache;
 
-        private static void AppendTraceOp(StringBuilder sb, global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index)
+        private static void AppendTraceOp(StringBuilder sb, global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
-            if ((uint)index >= (uint)cache.Length)
+            if ((uint)index >= (uint)cache.Count)
                 return;
 
 			R5900.ICacheEntry op = cache[index];
             uint addr = GetTraceAddress(ee, cache, index);
-            uint raw = (ee != null && ee.execRAM != null && (uint)index < (uint)ee.execRAM.Length)
+            uint raw = (ee != null && ee.execRAM != null && (uint)index < (uint)RAM.Words(ee.execRAM))
                 ? ee.execRAM[index]
                 : GetTraceRaw(op);
 
@@ -2591,7 +2539,7 @@ namespace PX86.PS2Emulator.EE
                 destination.Append(chunk.Span);
         }
 
-        private static uint GetTraceAddress(global::PX86.PS2Emulator.EE.EE ee, R5900.ICacheEntry[] cache, int index)
+        private static uint GetTraceAddress(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)
         {
             if (ee != null)
                 return unchecked((uint)ee.runState->BaseAddress | ((uint)index << 2));
@@ -2651,7 +2599,7 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
-        private static void AddOwner(R5900.ICacheEntry[] cache, XCacheEntry[] xcache, int index, int head)
+        private static void AddOwner(JitICacheEntry* cache, int index, int head)
         {
             int* owners = cache[index].blockOwners;
             int capacity = OwnerStore.Capacity(owners);
@@ -2671,7 +2619,7 @@ namespace PX86.PS2Emulator.EE
                     // block head. Only then is this head appended.
                     if (owner < 0)
                         continue;
-                    if ((uint)owner >= (uint)cache.Length ||
+                    if ((uint)owner >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(cache) ||
                         !cache[owner].cacheValid ||
                         !cache[owner].isBlockHead ||
                         !cache[owner].isBlockJit)

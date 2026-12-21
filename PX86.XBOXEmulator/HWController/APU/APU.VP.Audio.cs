@@ -84,7 +84,9 @@ namespace PX86.XBOXEmulator.HWController
                 int header = ch * 4;
                 int predictor = (short)(adpcmBytes[header] | adpcmBytes[header + 1] << 8);
                 int index = adpcmBytes[header + 2];
-                if (index >= adpcmStep.Length) return -2;
+                // The decoder saturates the step index; a block that is not
+                // filled yet (stream data still arriving) must not stop the VP.
+                if (index >= adpcmStep.Length) index = adpcmStep.Length - 1;
                 adpcm[ch] = predictor;
                 for (int n = 0; n < 63; n++)
                 {
@@ -130,7 +132,9 @@ namespace PX86.XBOXEmulator.HWController
                 {
                     0 => ((int)(value & 255) - 128) / 128.0,
                     1 => (short)value / 32768.0,
-                    2 => ((int)(value << 8) >> 8) / 8388608.0,
+                    // 24 bits left-justified in the 32-bit container, as the DSP DMA
+                    // (format 2) writes them.
+                    2 => ((int)value >> 8) / 8388608.0,
                     _ => (int)value / 2147483648.0
                 };
                 if (ch == 0) left = sample; else right = sample;
@@ -177,6 +181,14 @@ namespace PX86.XBOXEmulator.HWController
                 }
             }
             return 0;
+        }
+        // Route attenuation 10^(-v/1280) for every 12-bit volume (0xFFF mutes).
+        private static readonly double[] routeAttenuation = BuildRouteAttenuation();
+        private static double[] BuildRouteAttenuation()
+        {
+            var table = new double[4096];
+            for (int v = 0; v < table.Length; v++) table[v] = Math.Pow(10, -(double)v / 1280.0);
+            return table;
         }
         private int VoiceFrame(uint voice, uint list)
         {
@@ -256,8 +268,11 @@ namespace PX86.XBOXEmulator.HWController
                 // The voice-format field is not an additional routing shift
                 // in the available MCPX reference mixer; do not count it twice.
                 uint headroom = spatial && output < 4 ? hrtfHeadroom : submixHeadroom[bin];
-                routeGain[output] = volume == 0xFFF ? 0 : gain * Math.Pow(10, -(double)volume / 1280.0) / (1u << (int)headroom);
+                routeGain[output] = volume == 0xFFF ? 0 : gain * routeAttenuation[volume] / (1u << (int)headroom);
             }
+            // The interpolation partner decoded for one output sample is the
+            // next one's current sample while the source data stays the same.
+            uint memoPos = uint.MaxValue; ulong memoAddress = 0; double memoLeft = 0, memoRight = 0;
             for (int sample = 0; sample < 32 && !done; sample++)
             {
                 if (!multipass && stream && !segmentReady)
@@ -271,8 +286,12 @@ namespace PX86.XBOXEmulator.HWController
                             done = true; break;
                         }
                         ulong entry = (ulong)registers[0x2034 / 4] + ((ulong)(ssl >> 8) + streamSegment[voice]) * 8;
-                        if (ReadRAM(entry, 4, out uint start) < 0 || ReadRAM(entry + 4, 4, out uint length) < 0 || (length & 0xFFFF) == 0) return -2;
-                        if ((length >> 16 & 3) != (format >> 30) || (length >> 18 & 31) != (format >> 16 & 31) || (length >> 23 & 1) != (format >> 27 & 1)) return -2;
+                        if (ReadRAM(entry, 4, out uint start) < 0 || ReadRAM(entry + 4, 4, out uint length) < 0) return -2;
+                        if ((length & 0xFFFF) == 0 || (length >> 16 & 3) != (format >> 30) || (length >> 18 & 31) != (format >> 16 & 31) || (length >> 23 & 1) != (format >> 27 & 1))
+                        {
+                            LastError = $"Xbox MCPX APU VP voice {voice:X4}: stream descriptor does not match the voice. ssl={ssl:X8} index={streamIndex[voice]} segment={streamSegment[voice]} entry={entry:X8} start={start:X8} control={length:X8} format={format:X8}.";
+                            return -2;
+                        }
                         address = start; ebo = (length & 0xFFFF) - 1;
                         cachedBlock = uint.MaxValue;
                         if (pos <= ebo) { segmentReady = true; break; }
@@ -292,7 +311,8 @@ namespace PX86.XBOXEmulator.HWController
                 else
                 {
                     if (pos > ebo) return -2;
-                    if (VoiceSample(stream, address, pos, format, ref cachedBlock, out left, out right) < 0) return -2;
+                    if (pos == memoPos && address == memoAddress) { left = memoLeft; right = memoRight; }
+                    else if (VoiceSample(stream, address, pos, format, ref cachedBlock, out left, out right) < 0) return -2;
                     // The fractional pitch accumulator previously selected only
                     // the integer sample, producing staircase distortion.
                     // Do not read outside a streaming descriptor or sample range.
@@ -300,6 +320,7 @@ namespace PX86.XBOXEmulator.HWController
                     {
                         uint following = pos < ebo ? pos + 1 : lbo;
                         if (VoiceSample(stream, address, following, format, ref cachedBlock, out double nextLeft, out double nextRight) < 0) return -2;
+                        memoPos = following; memoAddress = address; memoLeft = nextLeft; memoRight = nextRight;
                         double fraction = phase / 65536.0;
                         left += (nextLeft - left) * fraction;
                         right += (nextRight - right) * fraction;
@@ -315,9 +336,11 @@ namespace PX86.XBOXEmulator.HWController
                 for (int output = 0; output < 8; output++)
                 {
                     if (routeGain[output] == 0) continue;
-                    // The first four 3D routes are the spatial output, the
-                    // other programmed sends retain their unfiltered source.
-                    double value = spatial && output < 4 ? ((output & 1) == 0 ? earLeft : earRight) :
+                    // The first four 3D routes are the spatial output, front and
+                    // rear of the left ear, then of the right (HRTF_SUBMIXES names
+                    // front left, rear left, front right, rear right). The other
+                    // programmed sends retain their unfiltered source.
+                    double value = spatial && output < 4 ? (output < 2 ? earLeft : earRight) :
                         ((output & 1) == 0 ? left : right);
                     mixBins[routeBins[output] * 32 + sample] += value * routeGain[output];
                 }
@@ -397,8 +420,8 @@ namespace PX86.XBOXEmulator.HWController
             }
             // The VP stalls on a voice the guest has locked (VOICE_LOCK while
             // it rewrites parameters) until it is unlocked; it does not skip
-            // it. Skipping left a 32-sample hole per locked frame (Halo intro
-            // ~10/s). Defer the whole frame like a trap: the due frames are
+            // it. Skipping left a 32-sample hole per locked frame (up to ~10/s
+            // while a stream is updated). Defer the whole frame like a trap: the due frames are
             // kept and mixed once the guest has unlocked the voice.
             for (int i = 0; i < count; i++)
                 if (voiceLocked[frameVoices[i]]) return 1;

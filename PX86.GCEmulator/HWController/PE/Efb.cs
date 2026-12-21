@@ -3,7 +3,7 @@ using PX86.GCEmulator.Memory;
 
 namespace PX86.GCEmulator.HWController
 {
-    public static partial class PE
+    public static unsafe partial class PE
     {
         public static int ReadEfb(uint address, int bits, out uint value)
         {

@@ -67,9 +67,13 @@ namespace PX86.GCEmulator.Gekko
                     case Assembly.OpIndexes.ASM_PS_NMSUB:
                     case Assembly.OpIndexes.ASM_PS_MADDS0:
                     case Assembly.OpIndexes.ASM_PS_MADDS1:
-                        EmitFpFma(0, 1, 2,
-                            op.Index is Assembly.OpIndexes.ASM_PS_MSUB or Assembly.OpIndexes.ASM_PS_NMSUB,
-                            op.Index is Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB);
+                        // FMA hosts use EmitPairedPacked above.
+                        EmitFpMath(0x59, 0, 2);
+                        if (op.Index is Assembly.OpIndexes.ASM_PS_MSUB or Assembly.OpIndexes.ASM_PS_NMSUB)
+                            EmitFpMath(0x5c, 0, 1);
+                        else EmitFpMath(0x58, 0, 1);
+                        if (op.Index is Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB)
+                            EmitNegateXmm(0);
                         break;
                     case Assembly.OpIndexes.ASM_PS_SEL:
                         Bytes(0x66, 0x0f, 0x57, 0xdb); // xorpd xmm3,xmm3
@@ -123,6 +127,12 @@ namespace PX86.GCEmulator.Gekko
         private int pairedStoreFpr = -1;
         private uint pairedStorePc;
 
+        // Consecutive packed operations may alternate two accumulators.
+        // XMM1 and XMM2 hold the factors. XMM4 belongs to PSQ_ST.
+        private int pairedXmm0 = -1, pairedXmm3 = -1;
+        private uint pairedNextPc;
+        internal bool NextPairedResult;
+
         // Both lanes in one packed operation: identical per-lane IEEE results,
         // rounding and MXCSR flags as the scalar passes. Packed FMA uses the
         // same host feature gate and operand order as the existing scalar FMA.
@@ -132,6 +142,8 @@ namespace PX86.GCEmulator.Gekko
             bool fused = op.Index is Assembly.OpIndexes.ASM_PS_MADD or Assembly.OpIndexes.ASM_PS_MSUB or
                 Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB or
                 Assembly.OpIndexes.ASM_PS_MADDS0 or Assembly.OpIndexes.ASM_PS_MADDS1;
+            if (pc != pairedNextPc) pairedXmm0 = pairedXmm3 = -1;
+            int result = 0;
             if (fused)
             {
                 if (!Fma.IsSupported) return false;
@@ -139,23 +151,26 @@ namespace PX86.GCEmulator.Gekko
                 bool negate = op.Index is Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB;
                 // Match the scalar FMA operand order: B + A*C. Both lanes
                 // keep their original NaN operands and fused rounding.
-                Bytes(0x66, 0x0f, 0x10, 0x81); Dword(b); // movupd xmm0,[B]
+                if (pairedXmm3 == op.Rb) result = 3;
+                else if (pairedXmm0 != op.Rb)
+                {
+                    if (pairedXmm0 >= 0 && pairedXmm3 < 0) result = 3;
+                    Bytes(0x66, 0x0f, 0x10, (byte)(0x81 | result << 3)); Dword(b);
+                }
+                byte destination = (byte)(result << 3);
                 Bytes(0x66, 0x0f, 0x10, 0x89); Dword(a); // movupd xmm1,[A]
+                if (subtract) { Bytes(0x66, 0x0f, 0x57, (byte)(0x05 | destination)); RipConstant(DoubleSigns); }
                 if (op.Index is Assembly.OpIndexes.ASM_PS_MADDS0 or Assembly.OpIndexes.ASM_PS_MADDS1)
                 {
-                    Bytes(0xf2, 0x0f, 0x10, 0x91); Dword(c + (op.Index == Assembly.OpIndexes.ASM_PS_MADDS1 ? 8 : 0));
-                    Bytes(0x66, 0x0f, 0x14, 0xd2); // unpcklpd xmm2,xmm2
+                    Bytes(0xf2, 0x0f, 0x12, 0x91); // movddup xmm2,[C lane]
+                    Dword(c + (op.Index == Assembly.OpIndexes.ASM_PS_MADDS1 ? 8 : 0));
+                    Bytes(0xc4, 0xe2, 0xf1, 0xb8, (byte)(0xc2 | destination)); // vfmadd231pd result,xmm1,xmm2
                 }
-                else { Bytes(0x66, 0x0f, 0x10, 0x91); Dword(c); } // movupd xmm2,[C]
-                if (subtract || negate)
+                else
                 {
-                    Bytes(0x49, 0xba); Qword(unchecked((long)0x8000000000000000ul));
-                    Bytes(0x66, 0x49, 0x0f, 0x6e, 0xda); // movq xmm3,r10
-                    Bytes(0x66, 0x0f, 0x14, 0xdb); // unpcklpd xmm3,xmm3
+                    Bytes(0xc4, 0xe2, 0xf1, 0xb8, (byte)(0x81 | destination)); Dword(c); // vfmadd231pd result,xmm1,[C]
                 }
-                if (subtract) Bytes(0x66, 0x0f, 0x57, 0xc3); // xorpd xmm0,xmm3
-                Bytes(0xc4, 0xe2, 0xf1, 0xb8, 0xc2); // vfmadd231pd xmm0,xmm1,xmm2
-                if (negate) Bytes(0x66, 0x0f, 0x57, 0xc3); // xorpd xmm0,xmm3
+                if (negate) { Bytes(0x66, 0x0f, 0x57, (byte)(0x05 | destination)); RipConstant(DoubleSigns); }
             }
             else
             {
@@ -171,26 +186,49 @@ namespace PX86.GCEmulator.Gekko
                     case Assembly.OpIndexes.ASM_PS_MULS1: opcode = 0x59; second = -2; break;
                     default: return false;
                 }
-                Bytes(0x66, 0x0f, 0x10, 0x81); Dword(a);                    // movupd xmm0,[a]
-                if (second >= 0) { Bytes(0x66, 0x0f, 0x10, 0x89); Dword(second); } // movupd xmm1,[b/c]
+                if (pairedXmm0 != op.Ra)
+                {
+                    Bytes(0x66, 0x0f, 0x10, 0x81); Dword(a); // movupd xmm0,[A]
+                }
+                if (second >= 0 && Avx.IsSupported)
+                {
+                    // VEX packed arithmetic accepts unaligned register banks.
+                    Bytes(0xc5, 0xf9, opcode, 0x81); Dword(second);
+                }
                 else
                 {
-                    Bytes(0xf2, 0x0f, 0x10, 0x89); Dword(c + (second == -2 ? 8 : 0)); // movsd xmm1,[c lane]
-                    Bytes(0x66, 0x0f, 0x14, 0xc9);                          // unpcklpd xmm1,xmm1
+                    if (second >= 0) { Bytes(0x66, 0x0f, 0x10, 0x89); Dword(second); }
+                    else if (Sse3.IsSupported)
+                    {
+                        Bytes(0xf2, 0x0f, 0x12, 0x89); Dword(c + (second == -2 ? 8 : 0)); // movddup xmm1,[C lane]
+                    }
+                    else
+                    {
+                        Bytes(0xf2, 0x0f, 0x10, 0x89); Dword(c + (second == -2 ? 8 : 0));
+                        Bytes(0x66, 0x0f, 0x14, 0xc9);
+                    }
+                    Bytes(0x66, 0x0f, opcode, 0xc1);
                 }
-                Bytes(0x66, 0x0f, opcode, 0xc1);                            // op xmm0,xmm1
             }
-            Bytes(0x66, 0x0f, 0x5a, 0xc0);                              // cvtpd2ps xmm0,xmm0
+            // Preserve the single rounding after every instruction, even
+            // when the next fused operation takes B directly from this result.
+            byte lanes = (byte)(0xc0 | result << 3 | result);
+            Bytes(0x66, 0x0f, 0x5a, lanes); // cvtpd2ps
             if (ForwardPairedStorePc != uint.MaxValue && op.Record == 0 && !JITx86_Gekko.FpTrapChecks)
             {
-                Bytes(0x66, 0x0f, 0x6f, 0xe0); // retain the rounded singles in XMM4
+                Bytes(0x66, 0x0f, 0x6f, (byte)(0xe0 | result)); // movdqa xmm4,result
                 pairedStoreFpr = 128 + op.Rd * 16;
                 pairedStorePc = ForwardPairedStorePc;
             }
-            Bytes(0x0f, 0x5a, 0xc0);                                    // cvtps2pd xmm0,xmm0
-            StashFprf(0);
+            Bytes(0x0f, 0x5a, lanes); // cvtps2pd
+            if (!NextPairedResult) StashFprf(result);
             EmitFpEnabledExceptionInRun(pc, retiredBefore);
-            Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + op.Rd * 16);     // movupd [d],xmm0
+            Bytes(0x66, 0x0f, 0x11, (byte)(0x81 | result << 3)); Dword(128 + op.Rd * 16);
+            if (pairedXmm0 == op.Rd) pairedXmm0 = -1;
+            if (pairedXmm3 == op.Rd) pairedXmm3 = -1;
+            if (result == 0) pairedXmm0 = op.Rd;
+            else pairedXmm3 = op.Rd;
+            pairedNextPc = unchecked(pc + 4);
             if (op.Record != 0)
             {
                 EndFpRun();

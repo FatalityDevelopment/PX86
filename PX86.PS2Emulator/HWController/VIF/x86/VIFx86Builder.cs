@@ -112,6 +112,8 @@ namespace PX86.PS2Emulator.HWController
         private static bool _built;
         // Each unit's emitted Commit, for the parser's own commits (VU-synchronised commands).
         private static readonly nint[] unitCommit = new nint[2];
+        // Each unit's emitted DrainUnpackPayload(int maxWords), for the queue passes.
+        private static readonly nint[] unitDrainUnpack = new nint[2];
 
         internal static void Initialize(Vif vif, VifRuntimeState* unit0, VifRuntimeState* unit1,
             void* vu0RunState, void* vu1RunState)
@@ -145,21 +147,56 @@ namespace PX86.PS2Emulator.HWController
                 stop0[5] = (long)VuSyncContext.Vu0VpuStat;
                 stop0[4] = 1;
             }
-            nint parser0 = BuildParser(unit0, 0, out nint open0, out _);
+            DmacNative.Build();                                   // the walks and CheckQueue call into it
+            nint parser0 = BuildParser(unit0, 0, out nint open0, out nint retry0);
             nint parser1 = BuildParser(unit1, 1, out nint open1, out nint retry1);
-            vif.PublishNativeParser(0, (delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int>)parser0,
-                (delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int>)open0);
-            vif.PublishNativeParser(1, (delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int>)parser1,
-                (delegate* unmanaged[SuppressGCTransition]<uint*, int, int, int, byte*, int>)open1);
+            vif.PublishNativeParser(0, (delegate* unmanaged<uint*, int, int, int, byte*, int>)parser0,
+                (delegate* unmanaged<uint*, int, int, int, byte*, int>)open0);
+            vif.PublishNativeParser(1, (delegate* unmanaged<uint*, int, int, int, byte*, int>)parser1,
+                (delegate* unmanaged<uint*, int, int, int, byte*, int>)open1);
+            // The EE's quadword stores into either FIFO.
+            BuildFifo(unit0, 0, parser0);
+            BuildFifo(unit1, 1, parser1);
             // The VIF1 MFIFO walk calls VIF1's parser and launches VU1 through it.
             if (VuSyncContext.Available)
             {
                 Dmac.Vif1WalkX86 = (delegate* unmanaged<int>)BuildWalk(unit1, parser1, open1, chain: false);
                 Dmac.Vif1ChainWalkX86 = (delegate* unmanaged<int>)BuildWalk(unit1, parser1, open1, chain: true);
-                Vif.Vif1CheckQueueX86 = (delegate* unmanaged<int>)BuildCheckQueue(unit1, parser1, retry1);
+                Vif.Vif1CheckQueueX86 = (delegate* unmanaged<int>)BuildCheckQueue(unit1, parser1, retry1, open1);
+                // Channel 1's emitted resume runs the walks directly.
+                DmacNative.Vif1Cells[0] = (long)Dmac.Vif1WalkX86;
+                DmacNative.Vif1Cells[1] = (long)Dmac.Vif1ChainWalkX86;
+                DmacNative.Vif1Cells[2] = (long)unit1;
+                DmacNative.Build();
+                DmacNative.BuildVif1Channel();
             }
+            // VIF0's walk (channel 0, start and resume), VU0 on smartV2 brought level per
+            // transfer; VIF0's queue pass is the managed one until it is emitted.
+            // VIF0's CheckQueue (the scheduler pass's, and its walk's queue pass).
+            if (VuSyncContext.Vu0Run != null)
+                Vif.Vif0CheckQueueX86 = (delegate* unmanaged<int>)BuildCheckQueue(unit0, parser0, retry0, open0, id: 0);
+            else
+                QueuePassCell[0] = (long)BuildManagedPassStub();
+            if (VuSyncContext.Vu0Available && (long)Vif.EeCountAddress != 0)
+            {
+                DmacNative.Vif0Cells[0] = (long)BuildWalk(unit0, parser0, open0, chain: true, id: 0);
+                DmacNative.Build();
+                DmacNative.BuildVif0Channel();
+            }
+            // Both units' register stores and loads (the EE store and load paths' VIF classes).
+            BuildVifStore(unit0, 0);
+            BuildVifStore(unit1, 1);
 
             _built = true;
+        }
+
+        // A queue pass that hands back 2: the walk then runs the managed CheckQueueCore.
+        private static nint BuildManagedPassStub()
+        {
+            X64Emitter x = new X64Emitter();
+            x.MovReg32Imm32(RAX, 2);
+            x.Ret();
+            return JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
         }
 
         // One buffer per unit holding all three register routines, so the write routine
@@ -198,6 +235,9 @@ namespace PX86.PS2Emulator.HWController
                 new[] { "read", "write", "commit", "flush", "drain unpack", "drain direct" },
                 new[] { readEntry, writeEntry, commitEntry, flushEntry, drainEntry, directEntry });
             unitCommit[id] = code + commitEntry;
+            unitDrainUnpack[id] = code + drainEntry;
+            unitWrite[id] = code + writeEntry;
+            unitRead[id] = code + readEntry;
             vif.PublishNativeRegisterRoutines(
                 id,
                 (delegate* unmanaged[SuppressGCTransition]<uint, uint*, int>)(code + readEntry),

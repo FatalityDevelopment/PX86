@@ -1,4 +1,4 @@
-using PX86.PINE;
+using PX86.Grpc;
 using System.IO;
 using System;
 using System.Diagnostics;
@@ -11,7 +11,7 @@ namespace PX86.NESEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
-        public IPINE PINE { get; } = new Debugger.PINE();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -30,8 +30,18 @@ namespace PX86.NESEmulator
         public string ErrorMessageString = string.Empty;
         internal string loadedGameFile = string.Empty;
 
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, cpu, bus);
+            if (!SaveStates.SaveState.Load(path, cpu, bus)) return false;
+            renderer.Reset();
+            GameConsole.Audio.Clear();
+            return true;
+        }
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
         }
@@ -95,7 +105,7 @@ namespace PX86.NESEmulator
             renderer = new PPUVulkan(gs, bus.ppu);
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo"));
-            if (renderer.Init() < 0)
+            if (ShaderBuild.Of("NES", 2, renderer.Init) < 0)
             {
                 ErrorMessageString = "NES Vulkan initialization failed: " + renderer.ErrorContext;
                 renderer.Dispose();
@@ -183,6 +193,7 @@ namespace PX86.NESEmulator
             }
             if (!paused)
             {
+                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bus.Reset();
                 cpu.Reset();
                 renderer.Reset();
@@ -196,12 +207,9 @@ namespace PX86.NESEmulator
             }
             paused = false;
             bus.controllers.keyboard.LoadBindings();
-            bus.controllers.ZapperEnabled = Settings.GetString("zapper_enabled", "Nintendo") == "1";
-            SidePanel.SetButtonState("Zapper", bus.controllers.ZapperEnabled ? 1 : 0);
-            bus.controllers.ReleaseZapper();
             gs.LinkResize(renderer.Resize);
             gs.LinkInput(bus.controllers.keyboard.KeyDown, bus.controllers.keyboard.KeyUp, InputLost, MouseInput);
-            gs.LinkGameCursor((x, y) => bus.controllers.ZapperEnabled && renderer.MapPointer(x, y, out _, out _));
+            SetZapper(Settings.GetString("zapper_enabled", "Nintendo") == "1", persist: false);
             if (GameConsole.Audio.Init(32768) < 0)
             {
                 ErrorMessageString = "NES audio output initialization failed.";
@@ -254,10 +262,10 @@ namespace PX86.NESEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         try
                         {
-                            System.IO.File.WriteAllBytes(commandFile, bus.ram.WRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), bus.ram.VRAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), bus.ram.OAM);
-                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), bus.ram.Palette);
+                            System.IO.File.WriteAllBytes(commandFile, new ReadOnlySpan<byte>(bus.ram.WRAM, Memory.RAM.SIZE_WRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".VRAM.bin"), new ReadOnlySpan<byte>(bus.ram.VRAM, Memory.RAM.SIZE_VRAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".OAM.bin"), new ReadOnlySpan<byte>(bus.ram.OAM, Memory.RAM.SIZE_OAM));
+                            System.IO.File.WriteAllBytes(System.IO.Path.ChangeExtension(commandFile, ".Palette.bin"), new ReadOnlySpan<byte>(bus.ram.Palette, Memory.RAM.SIZE_Palette));
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NES memory dump saved: " + commandFile + " (and component files).");
                         }
                         catch (System.IO.IOException ex) { ConsoleOutput.PrintLine(ConsoleColor.Red, "NES memory dump failed: " + ex.Message + " (" + commandFile + ")"); }
@@ -268,7 +276,7 @@ namespace PX86.NESEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NES state saved: " + commandFile);
@@ -284,10 +292,8 @@ namespace PX86.NESEmulator
                     {
                         commandFile = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Load(commandFile, cpu, bus))
+                        if (CrossThreadCMD.TransferState(this, commandFile, false))
                         {
-                            renderer.Reset();
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NES state loaded: " + commandFile);
                         }
                         else
@@ -361,11 +367,13 @@ namespace PX86.NESEmulator
             }
         }
 
-        private void SetZapper(bool enabled)
+        private void SetZapper(bool enabled, bool persist = true)
         {
             bus.controllers.ZapperEnabled = enabled;
-            if (!enabled) bus.controllers.ReleaseZapper();
-            Settings.SetValue("zapper_enabled", enabled ? "1" : "0", "Nintendo");
+            bus.controllers.ReleaseZapper();
+            PPUVulkan cursorRenderer = renderer;
+            gs.LinkGameCursor(enabled ? (x, y) => cursorRenderer.MapPointer(x, y, out _, out _) : null);
+            if (persist) Settings.SetValue("zapper_enabled", enabled ? "1" : "0", "Nintendo");
             SidePanel.SetButtonState("Zapper", enabled ? 1 : 0);
         }
 
@@ -443,7 +451,7 @@ namespace PX86.NESEmulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.NES, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.NES, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.NES, "Nintendo", "Console-07.png", new PX86.Menus.ConsoleSettings.Nintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),

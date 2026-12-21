@@ -155,6 +155,13 @@ namespace PX86
             Check(api.vkCreateSemaphore(in semaphoreInfo, out timeline), "vkCreateSemaphore(UI timeline)");
         }
 
+        private bool SurfaceMatches(int requestedWidth, int requestedHeight)
+        {
+            instanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
+            if (caps.currentExtent.width == uint.MaxValue) return requestedWidth > 0 && requestedHeight > 0;
+            return caps.currentExtent.width == (uint)requestedWidth && caps.currentExtent.height == (uint)requestedHeight && requestedWidth > 0;
+        }
+
         private void CreateSwapchain(int requestedWidth, int requestedHeight)
         {
             instanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);

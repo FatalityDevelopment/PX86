@@ -189,7 +189,7 @@ namespace PX86
             }
         }
 
-        private void SignalHost()
+        internal void SignalHost()
         {
             Action notifier;
 

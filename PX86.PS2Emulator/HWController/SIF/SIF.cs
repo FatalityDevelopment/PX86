@@ -4,7 +4,7 @@ using System;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal partial class Sif
+    internal unsafe partial class Sif
     {
         public readonly HWController hw;
 
@@ -107,24 +107,12 @@ namespace PX86.PS2Emulator.HWController
             InvalidateIopRange(masked, 4);
             DmaTrace.NoteWord(RAM.IOP, masked, 4, value, file, line);
         }
-        internal static void InvalidateIopRange(uint addr, uint byteCount)
+        internal static unsafe void InvalidateIopRange(uint addr, uint byteCount)
         {
             if (byteCount == 0)
                 return;
-
-            const uint ramBytes = 0x00200000u;
-            uint startByte = addr & (ramBytes - 1u);
-            uint firstBytes = Math.Min(byteCount, ramBytes - startByte);
-            int start = (int)(startByte >> 2);
-            int words = (int)((firstBytes + 3u) >> 2);
-            instance.hw.iop.InvalidateICacheWriteRange(start, words, RAM.IOP);
-
-            uint remaining = byteCount - firstBytes;
-            if (remaining != 0)
-            {
-                words = (int)((remaining + 3u) >> 2);
-                instance.hw.iop.InvalidateICacheWriteRange(0, words, RAM.IOP);
-            }
+            IopInvalidateNative.Build(instance.hw.iop);
+            IopInvalidateNative.Invalidate(addr, byteCount);
         }
 
         internal void SetSReg(uint index, uint value)

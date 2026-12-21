@@ -81,31 +81,21 @@ namespace PX86.PS2Emulator.HWController
             // VIF owns both VUs, including the optional VU1 worker. Stop the worker
             // and invalidate its programs before resetting their DMA/GIF endpoints.
             vif.Reset();
-            gif.Reset();
+            gif.Reset(releaseRingPages: true);
 
             // Card writes are persistent. Finish them before removing the old
             // event callbacks that would otherwise flush them on a later tick.
             sio2.FlushDirectoryWritesForStateLoad();
             events.Clear();
 
-            // Clear guest-writable volatile memory in place. BIOS, expansion kernel,
-            // NVM, attached disks, memory-card backing and JIT memory addresses stay.
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.EE);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.IOP);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.EE_EXPANSION_RAM);
-            Array.Clear(RAM.EE_SCRATCHPAD);
-            Array.Clear(RAM.IOP_SCRATCHPAD);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.IOP_KSEG3);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.IOP_ISC);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.PS1_EXPANSION);
+            // The launch cleared the console's unified memory section; the device registers
+            // keep arrays of their own. BIOS, expansion kernel, NVM, attached disks,
+            // memory-card backing and JIT memory addresses stay.
             Array.Clear(RAM.HW_REGS);
             Array.Clear(RAM.IOP_HW_REGS);
             Array.Clear(RAM.IOP_SIF);
             Array.Clear(RAM.GS_REGS);
-            Array.Clear(RAM.DEV9);
             Array.Clear(RAM.CONFIG_REGS);
-            PX86.PS2Emulator.Memory.PageRelease.Clear(RAM.KSEG3);
-            Array.Clear(RAM._0BC1);
 
             // Restore module latches/default registers in constructor order.
             // DMA handlers and all pinned/native allocations remain installed.

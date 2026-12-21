@@ -27,15 +27,6 @@ namespace PX86.GCEmulator.DSP
             EmitNativeLink();
         }
 
-        // R14 holds the pinned DSP data RAM (dataMap[0].mem16, the same value
-        // every data-RAM access read from the map before). The chain loads it
-        // at entry and after its host callbacks; so does every block callback.
-        private void ReloadDataRamBase()
-        {
-            Load64(14, 3, JITx86_DSP.OffsetDataMap);
-            Load64(14, 14, 12);
-        }
-
         // Decode the data-page index into the existing pinned 32-byte MapEntry.
         // Input: EAX = 16-bit DSP data address. Output: R10 = MapEntry*.
         // Clobbers ECX only. No interpreter/map-resolver trampoline.
@@ -76,13 +67,12 @@ namespace PX86.GCEmulator.DSP
             // path is rare relative to data RAM and preserves its full width
             // and hardware-validation logic without a second interpreter.
             SelectDSPDataPage(true);
-            Load32(2, 10, 28); AndImm(2, 0xFFFF); // ramType (int16)
+            Load16(2, 10, 28); // ramType
             CmpImm(2, 1);
             int normal = Jcc(5);
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, long>)&JITx86_DSP.ReadHardware);
             CallReg(0);
-            ReloadDataRamBase();
             Mov64(2, 0);
             ShrImm(2, 32, true);
             Test32(2, 2);
@@ -115,7 +105,7 @@ namespace PX86.GCEmulator.DSP
         private void EmitColdDSPRead()
         {
             SelectDSPDataPage(false);
-            Load32(2, 10, 28); AndImm(2, 0xFFFF); // ramType (int16)
+            Load16(2, 10, 28); // ramType
             CmpImm(2, 1);
             int normal = Jcc(5);
             // Only MMIO can introduce a new asynchronous DSP boundary event.
@@ -147,7 +137,6 @@ namespace PX86.GCEmulator.DSP
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, long>)&JITx86_DSP.ReadHardware);
             CallReg(0);
-            ReloadDataRamBase();
             Mov64(2, 0);
             ShrImm(2, 32, true);
             Test32(2, 2);
@@ -172,7 +161,7 @@ namespace PX86.GCEmulator.DSP
         private void EmitColdDSPWrite()
         {
             SelectDSPDataPage(false);
-            Load32(8, 10, 28); AndImm(8, 0xFFFF); // ramType (int16)
+            Load16(8, 10, 28); // ramType
             CmpImm(8, 1);
             int normal = Jcc(5);
             // The existing bus callback marks actual exception/code events.
@@ -180,7 +169,6 @@ namespace PX86.GCEmulator.DSP
             Mov32(1, 0);
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<ushort, ushort, int>)&JITx86_DSP.WriteHardware);
             CallReg(0);
-            ReloadDataRamBase();
             Test32(0, 0);
             int good = Jcc(4);
             Store32(3, JITx86_DSP.OffsetError, 0);

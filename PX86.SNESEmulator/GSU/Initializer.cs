@@ -12,7 +12,7 @@ namespace PX86.SNESEmulator.GSU
             registerPin = System.Runtime.InteropServices.GCHandle.Alloc(Memory.RAM.CPU_REGISTERS_GSU, System.Runtime.InteropServices.GCHandleType.Pinned);
             GPr = (Register*)registerPin.AddrOfPinnedObject();
             runState = (RuntimeState*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
-            decodeCache = (PX86.GSU.ICacheEntry*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)0x20000, (nuint)sizeof(PX86.GSU.ICacheEntry));
+            decodeCache = (PX86.GSU.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.GSU_ICACHE);
             InitializeExecTable();
             Reset();
         }

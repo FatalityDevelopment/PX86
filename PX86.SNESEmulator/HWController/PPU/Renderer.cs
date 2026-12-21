@@ -12,6 +12,7 @@ namespace PX86.SNESEmulator.HWController
     // PPU timing, native-resolution rendering and Vulkan presentation belong here.
     public sealed unsafe partial class PPUVulkan : IDisposable
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         private const int FrameCount = 2;
         private const int NativeWidth = 512;
         private const int NativeHeight = 239;
@@ -358,9 +359,9 @@ namespace PX86.SNESEmulator.HWController
             // Keep each row's memory with its registers. VBlank uploads and
             // raster palette changes must not rewrite already displayed rows.
             int memory = line * LineMemoryStride;
-            Buffer.BlockCopy(RAM.VRAM, 0, lineMemoryState, memory, 65536);
-            Buffer.BlockCopy(RAM.CGRAM, 0, lineMemoryState, memory + 65536, 512);
-            Buffer.BlockCopy(RAM.OAM, 0, lineMemoryState, memory + 66048, 544);
+            new ReadOnlySpan<byte>(RAM.VRAM, 65536).CopyTo(lineMemoryState.AsSpan(memory));
+            new ReadOnlySpan<byte>(RAM.CGRAM, 512).CopyTo(lineMemoryState.AsSpan(memory + 65536));
+            new ReadOnlySpan<byte>(RAM.OAM, 544).CopyTo(lineMemoryState.AsSpan(memory + 66048));
 
             int offset = line * 4;
             lineColorState[offset] = ppu.Registers[0x30];
@@ -730,7 +731,7 @@ namespace PX86.SNESEmulator.HWController
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions,
             };
-            if (instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device) != VkResult.Success)
+            if (gameplayCapture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device) != VkResult.Success)
                 return -2;
             api = new VkDeviceApi(instanceApi, device);
             api.vkGetDeviceQueue(queueFamily, 0, out queue);
@@ -805,7 +806,7 @@ namespace PX86.SNESEmulator.HWController
                 imageColorSpace = format.colorSpace,
                 imageExtent = extent,
                 imageArrayLayers = 1,
-                imageUsage = VkImageUsageFlags.TransferDst,
+                imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, format.format, extent, VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -942,7 +943,7 @@ namespace PX86.SNESEmulator.HWController
                 signalSemaphoreInfoCount = 2,
                 pSignalSemaphoreInfos = signals,
             };
-            if (api.vkQueueSubmit2(queue, submit, VkFence.Null) != VkResult.Success)
+            if (gameplayCapture.Submit(api, queue, submit, VkFence.Null) != VkResult.Success)
                 return -2;
             submittedFrames = nextValue;
 
@@ -1007,6 +1008,7 @@ namespace PX86.SNESEmulator.HWController
                 if (timeline != VkSemaphore.Null)
                     api.vkDestroySemaphore(timeline);
 
+                gameplayCapture.Dispose();
                 api.vkDestroyDevice();
                 device = VkDevice.Null;
             }

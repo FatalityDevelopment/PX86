@@ -19,8 +19,8 @@ namespace PX86.N64Emulator
         (string Name, uint Start, int Length, int Processor)[] IConsoleDebugger.MemoryRegions() =>
         [
             ("RDRAM", 0x00000000u, (int)RAM.InstalledRDRAMSize, 0),
-            ("RSP DMEM", 0x04000000u, RAM.SP_DMEM.Length * 4, 1),
-            ("RSP IMEM", 0x04001000u, RAM.SP_IMEM.Length * 4, 1),
+            ("RSP DMEM", 0x04000000u, (int)RAM.SPMemorySize, 1),
+            ("RSP IMEM", 0x04001000u, (int)RAM.SPMemorySize, 1),
             ("CPU Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 8, 0),
         ];
 

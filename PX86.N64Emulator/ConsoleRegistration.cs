@@ -6,9 +6,8 @@ namespace PX86.N64Emulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            var backend = new Program(graphics);
-            GameConsole.RegisterBackend(Consoles.N64, backend);
-            ui?.RegisterConsole(Consoles.N64, "Nintendo 64", "Console-N64-System.png", new PX86.Menus.ConsoleSettings.Nintendo64(backend.GetOutputResolution),
+            GameConsole.RegisterBackend(Consoles.N64, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            ui?.RegisterConsole(Consoles.N64, "Nintendo 64", "Console-N64-System.png", new PX86.Menus.ConsoleSettings.Nintendo64(() => Program.instance.GetOutputResolution()),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),
                 new ConsoleMenuAction("────────", ""),

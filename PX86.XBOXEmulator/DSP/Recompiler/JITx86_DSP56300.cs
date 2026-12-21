@@ -40,7 +40,7 @@ public sealed unsafe partial class DSP
         NativeMemory.Clear(entries, 4096 * (nuint)sizeof(nint));
         NativeMemory.Clear(owners, 4096 * (nuint)sizeof(nint));
         foreach (nint p in allocations) NativeMemory.Free((void*)p);
-        allocations.Clear(); nativeContext->DMARequested = 0; used = firstBlock;
+        allocations.Clear(); nativeContext->DMARequested = 0; nativeContext->ProgramVersion++; used = firstBlock;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -55,6 +55,7 @@ public sealed unsafe partial class DSP
         public uint FaultDetail;
         public int Reason, Event, Unit;
         public uint FaultAddress;
+        public long ProgramVersion; // advanced by every P memory change (flag liveness)
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct Owner { public Owner* Next; public nint* Entry; public nint Code; }
@@ -87,7 +88,8 @@ public sealed unsafe partial class DSP
                 (byte*)&p->FrameStatus-(byte*)p != 44 ||
                 (byte*)&p->Waiting-(byte*)p != 48 || (byte*)&p->Stopped-(byte*)p != 49 ||
                 (byte*)&p->ResetHeld-(byte*)p != 50 || (byte*)&p->PollingCycles-(byte*)p != 56 ||
-                sizeof(RuntimeState) != 64 || sizeof(NativeContext) != 120 ||
+                sizeof(RuntimeState) != 64 || sizeof(NativeContext) != 128 ||
+                (byte*)&c->ProgramVersion-(byte*)c != 120 ||
                 (byte*)&c->DMARequested-(byte*)c != 96 || (byte*)&c->Reason-(byte*)c != 104 || (byte*)&c->Event-(byte*)c != 108 ||
                 (byte*)&c->Unit-(byte*)c != 112 || (byte*)&c->FaultDetail-(byte*)c != 100 ||
                 (byte*)&c->FaultAddress-(byte*)c != 116)

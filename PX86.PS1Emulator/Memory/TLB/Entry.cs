@@ -28,9 +28,7 @@ namespace PX86.PS1Emulator.Memory
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         public unsafe struct MapEntry2
         {
-            // Backing array
-            public uint[] backing32;
-            public GCHandle handle;   // keeps the array pinned
+            public uint* backing32;
         }
 
         public HWController.HWController hw = null!;

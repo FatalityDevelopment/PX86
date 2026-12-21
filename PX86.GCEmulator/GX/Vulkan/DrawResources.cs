@@ -67,7 +67,11 @@ namespace PX86.GCEmulator.GX
         private VkDescriptorPool drawPool;
         private VkDescriptorSetLayout drawSetLayout;
         private VkPipelineLayout drawPipelineLayout;
-        private VkShaderModule drawVertexShader, drawFragmentShader;
+        private VkShaderModule drawVertexShader, drawFragmentShader, drawDualSourceShader;
+        // Pipeline key bit: the blend reads source alpha from dual-source output 1.
+        private const ulong DualSourceKey = 1ul << 20;
+        // Pipeline key bit: PE constant alpha replaces the EFB alpha written.
+        private const ulong ConstantAlphaKey = 1ul << 19;
         private readonly Dictionary<ulong, VkPipeline> drawPipelines = new();
         private VkPipelineCache drawPipelineCache;
         // Driver-owned pipeline data is reusable only for the matching adapter
@@ -85,7 +89,9 @@ namespace PX86.GCEmulator.GX
         // The state is invalidated every time the command pool is recycled.
         private bool drawGraphicsStateValid, drawIndexBufferBound;
         private VkPipeline drawLastPipeline;
-        private uint drawLastCull, drawLastDepth;
+        private uint drawLastCull, drawLastDepth, drawLastBlend;
+        private bool dynamicBlend;
+        private VkPipelineColorBlendAttachmentState drawBlend;
         private int drawLastScissorLeft, drawLastScissorTop, drawLastScissorRight, drawLastScissorBottom;
         // Draw slots hold unique immutable GPU state, not individual primitives.
         // A run of identical BP/XF/CP state and texture memory shares one descriptor.
@@ -100,6 +106,10 @@ namespace PX86.GCEmulator.GX
         private VkDescriptorSet drawTextureSet;
         private uint gpuEfbFormat;
         private bool logicOperations;
+        // Draw fragments output the TEV result twice: index 0 is what the EFB
+        // stores (alpha replaced by the PE constant alpha when enabled), index 1
+        // carries the TEV alpha that the blend factors read.
+        private bool dualSourceBlend;
         public bool EfbChanged = true;
         // CPU-visible EFB planes need refreshing after draws or queued pokes.
         public bool EfbReadRequired;
@@ -356,18 +366,20 @@ namespace PX86.GCEmulator.GX
             // again and record its in-flight batch reference. The cached
             // descriptor-image array alone does not carry ownership tracking.
             boundAdvance = ulong.MaxValue;
-            textureSetCacheCount = textureSetCacheNext = 0;    // sets of the recycled batch
+            Array.Clear(textureSetCache);    // sets of the recycled batch
             drawLastDescriptor = VkDescriptorSet.Null;
             drawSlot = drawCurrentStateSlot = vertexBytesUsed = 0;
             dynamicIndexUsed = 0;
             indirectUsed = indirectFirst = indirectCount = 0;
             indirectMergePrimitive = 0;
-            // Reclaim source pages and maps only after this batch's fence.
-            // Old page offsets no longer name valid contents once storage is reused.
-            vertexArrayUsed[next] = 0;
-            vertexMapUsed[next] = 0;
+            // Reuse this batch's immutable page versions while both
+            // buffers still have room. Recycle only after its fence.
             vertexRangeChecked[next] = false;
-            Array.Clear(vertexPageValid, next * RAM.GX_RAM_PAGE_COUNT, RAM.GX_RAM_PAGE_COUNT);
+            if (vertexArrayUsed[next] >= ArrayBufferBytes / 2 || vertexMapUsed[next] >= ArrayBufferBytes / 8)
+            {
+                vertexArrayUsed[next] = vertexMapUsed[next] = 0;
+                Array.Clear(vertexPageValid, next * RAM.GX_RAM_PAGE_COUNT, RAM.GX_RAM_PAGE_COUNT);
+            }
             return 0;
         }
 
@@ -610,17 +622,20 @@ namespace PX86.GCEmulator.GX
                 writes[3] = pageMapWrite;
                 api.vkUpdateDescriptorSets(4, writes, 0, null);
             }
-            for (int stage = 0; stage < 2; stage++)
+            // Vertex, fragment, and (when supported) the dual-source fragment variant.
+            for (int variant = 0; variant < (dualSourceBlend ? 3 : 2); variant++)
             {
-                string resource = stage == 0 ? "Draw.vert.spv" : "Draw.frag.spv";
-                int compiled = CompileDrawShader(stage, out byte[] bytes);
+                string resource = variant == 0 ? "Draw.vert.spv" : variant == 1 ? "Draw.frag.spv" : "Draw.frag (dual source)";
+                int compiled = CompileDrawShader(variant == 0 ? 0 : 1, variant == 2, out byte[] bytes);
                 if (compiled < 0) return compiled;
                 fixed (byte* code = bytes)
                 {
                     var module = new VkShaderModuleCreateInfo { codeSize = (nuint)bytes.Length, pCode = (uint*)code };
                     created = api.vkCreateShaderModule(in module, out VkShaderModule shader);
                     if (created != VkResult.Success) { ErrorContext = $"GX shader {resource}: {created}."; return -2; }
-                    if (stage == 0) drawVertexShader = shader; else drawFragmentShader = shader;
+                    if (variant == 0) drawVertexShader = shader;
+                    else if (variant == 1) drawFragmentShader = shader;
+                    else drawDualSourceShader = shader;
                 }
             }
             for (int batch = 0; batch < DrawBatches; batch++)
@@ -658,6 +673,9 @@ namespace PX86.GCEmulator.GX
             Array.Clear(vertexLayoutRangeValid);
             InitializeIndexPatterns();
             SelectDrawBatch(0);
+            // Every draw pipeline exists before the game runs.
+            int pipelines = BuildDrawPipelines();
+            if (pipelines < 0) return pipelines;
             return InitializeTextureDecoder();
         }
 
@@ -729,6 +747,8 @@ namespace PX86.GCEmulator.GX
             copyTimeline = VkSemaphore.Null;
             if (drawVertexShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawVertexShader);
             if (drawFragmentShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawFragmentShader);
+            if (drawDualSourceShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawDualSourceShader);
+            drawDualSourceShader = VkShaderModule.Null;
             if (drawPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(drawPool);
             if (drawPipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(drawPipelineLayout);
             if (drawSetLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(drawSetLayout);

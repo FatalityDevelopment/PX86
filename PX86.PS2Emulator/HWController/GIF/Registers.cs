@@ -15,7 +15,7 @@ namespace PX86.PS2Emulator.HWController
     // emitter resolves every offset from this struct, so a field moving cannot
     // silently desynchronize the native side.
     [System.Runtime.InteropServices.StructLayout(
-        System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x280)]
+        System.Runtime.InteropServices.LayoutKind.Explicit, Size = 0x300)]
     internal unsafe struct GifRuntimeState
     {
         // ---- registers ----
@@ -115,6 +115,29 @@ namespace PX86.PS2Emulator.HWController
         // The emitted publish's commit leaves the register window (and the Committed* copies)
         // behind and sets this; FlushMirror brings them up to date where they are read.
         [System.Runtime.InteropServices.FieldOffset(0x278)] public int MirrorDirty;
+
+        // PATH2's and PATH3's ring cursors and storage, as PATH1's above (QwordRing.BindRing).
+        [System.Runtime.InteropServices.FieldOffset(0x280)] public int Path2Head;
+        [System.Runtime.InteropServices.FieldOffset(0x284)] public int Path2Tail;
+        [System.Runtime.InteropServices.FieldOffset(0x288)] public int Path2Mask;
+        [System.Runtime.InteropServices.FieldOffset(0x28C)] public int Path2Capacity;
+        [System.Runtime.InteropServices.FieldOffset(0x290)] public ulong Path2Payload;
+        [System.Runtime.InteropServices.FieldOffset(0x298)] public ulong Path2Sequence;
+        [System.Runtime.InteropServices.FieldOffset(0x2A0)] public ulong Path2Flags;
+        [System.Runtime.InteropServices.FieldOffset(0x2A8)] public int Path3Head;
+        [System.Runtime.InteropServices.FieldOffset(0x2AC)] public int Path3Tail;
+        [System.Runtime.InteropServices.FieldOffset(0x2B0)] public int Path3Mask;
+        [System.Runtime.InteropServices.FieldOffset(0x2B4)] public int Path3Capacity;
+        [System.Runtime.InteropServices.FieldOffset(0x2B8)] public ulong Path3Payload;
+        [System.Runtime.InteropServices.FieldOffset(0x2C0)] public ulong Path3Sequence;
+        [System.Runtime.InteropServices.FieldOffset(0x2C8)] public ulong Path3Flags;
+        // The PATH3 status retire scheduled last (its event carries the generation it is for).
+        [System.Runtime.InteropServices.FieldOffset(0x2D0)] public ulong Path3StatusGeneration;
+        // The FIFO register's partial qword: its words and which of their bytes were written.
+        [System.Runtime.InteropServices.FieldOffset(0x2D8)] public fixed uint FifoWords[4];
+        [System.Runtime.InteropServices.FieldOffset(0x2E8)] public fixed uint FifoByteMask[4];
+        [System.Runtime.InteropServices.FieldOffset(0x2F8)] public int PendingPresentCommand;
+        [System.Runtime.InteropServices.FieldOffset(0x2FC)] public int PresentDmaResumeScheduled;
     }
 
     // One GIF path's tag/register-slot state. ExpectingTag and Eop of PATH3 live in
@@ -173,9 +196,14 @@ namespace PX86.PS2Emulator.HWController
             path1Queue.BindRing(&runState->Path1Head, &runState->Path1Tail,
                 &runState->Path1Mask, &runState->Path1Capacity,
                 &runState->Path1Payload, &runState->Path1Sequence, &runState->Path1Flags);
+            path2Queue.BindRing(&runState->Path2Head, &runState->Path2Tail, &runState->Path2Mask, &runState->Path2Capacity,
+                &runState->Path2Payload, &runState->Path2Sequence, &runState->Path2Flags);
+            path3Queue.BindRing(&runState->Path3Head, &runState->Path3Tail, &runState->Path3Mask, &runState->Path3Capacity,
+                &runState->Path3Payload, &runState->Path3Sequence, &runState->Path3Flags);
 
             instance = this;
             path3StatusRetire = AdvanceScheduledPath3StatusClear;
+            HardwareEventScheduler.RegisterNativeAlias(GIFx86.Path3StatusEventKind, path3StatusRetire);
             Reset();
 
             // The native entry points are part of building the GIF, the same way the
@@ -187,6 +215,12 @@ namespace PX86.PS2Emulator.HWController
         {
             return instance?.ReadRegister(offset) ?? 0u;
         }
+
+        // An EE store to a GIF register before the native register routines exist.
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+        private static void NativeGifWrite32(uint offset, uint value) => Write32(offset, value);
+        internal static readonly nint NativeGifWrite32Entry =
+            (nint)(delegate* unmanaged[Cdecl]<uint, uint, void>)&NativeGifWrite32;
 
         // The register window's GIF slots, for a reader of the window itself (a quadword
         // load, the direct-storage load forms, a savestate): the emitted publish commits
@@ -234,12 +268,25 @@ namespace PX86.PS2Emulator.HWController
             instance?.WriteRegister128(offset, lo, hi);
         }
 
-        public void Reset()
+        // The console stopped: the path rings are empty and their pages go back to the OS.
+        public void ReleaseRingPages()
+        {
+            if (UseWorker) return; // its thread owns the rings; the next reset releases them
+            path1Queue.Release();
+            path2Queue.Release();
+            path3Queue.Release();
+        }
+
+        // releaseRingPages: a system reset -- the path rings' pages also go back to the OS.
+        // A GIF_CTRL.RST write only empties them (their contents past the count are never
+        // read): handing the pages back there cost a decommit/recommit and a page fault per
+        // page refilled on every reset a game issued.
+        public void Reset(bool releaseRingPages = false)
         {
             if (UseWorker && !IsWorkerThread)
             {
                 long seq = NextWorkerSequence();
-                EnqueueWorker(new WorkerCommand { Type = WorkerCommandType.Reset, Sequence = seq });
+                EnqueueWorker(new WorkerCommand { Type = WorkerCommandType.Reset, Sequence = seq, Flag = releaseRingPages });
                 while (Volatile.Read(ref workerCompletedSequence) < seq)
                     workerProgress.WaitOne();
                 return;
@@ -287,9 +334,18 @@ namespace PX86.PS2Emulator.HWController
             vif1ResumePending = false;
             presentDmaResumeScheduled = false;
             Interlocked.Exchange(ref runState->PendingPath1Publications, 0);
-            path1Queue.Release();
-            path2Queue.Release();
-            path3Queue.Release();
+            if (releaseRingPages)
+            {
+                path1Queue.Release();
+                path2Queue.Release();
+                path3Queue.Release();
+            }
+            else
+            {
+                path1Queue.Clear();
+                path2Queue.Clear();
+                path3Queue.Clear();
+            }
             path3FinishAfterDrain = false;
             path2TransferEndPending = false;
             foreach (GifPathState path in paths)
@@ -583,7 +639,7 @@ namespace PX86.PS2Emulator.HWController
             FinishPath3BulkEnqueue();
         }
 
-        public void WritePath3Fifo128BulkFromWords(uint[] words, int wordOffset, int qwordPairs)
+        public void WritePath3Fifo128BulkFromWords(uint* words, int wordOffset, int qwordPairs)
         {
             if (words == null || qwordPairs <= 0 || IsPathDisabled(3))
                 return;
@@ -604,7 +660,7 @@ namespace PX86.PS2Emulator.HWController
             }
 
             ulong enqueueSeq = ReserveEnqueueSequence(qwordPairs);
-            path3Queue.EnqueueBulkFromWords(words, wordOffset, qwordPairs, ref enqueueSeq);
+            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref enqueueSeq);
             FinishPath3BulkEnqueue();
         }
 
@@ -617,7 +673,7 @@ namespace PX86.PS2Emulator.HWController
         // measured in real gameplay at 100,000+ drain calls/s carrying ~3.5
         // qwords each (PS2_GIF_PERF), the same per-call-overhead-multiplication bug
         // already fixed once for VIF1 DIRECT (see WritePath2Fifo128Deferred).
-        public void WritePath3Fifo128BulkFromWordsDeferred(uint[] words, int wordOffset, int qwordPairs)
+        public void WritePath3Fifo128BulkFromWordsDeferred(uint* words, int wordOffset, int qwordPairs)
         {
             if (words == null || qwordPairs <= 0 || IsPathDisabled(3))
                 return;
@@ -638,7 +694,7 @@ namespace PX86.PS2Emulator.HWController
             }
 
             ulong enqueueSeq = ReserveEnqueueSequence(qwordPairs);
-            path3Queue.EnqueueBulkFromWords(words, wordOffset, qwordPairs, ref enqueueSeq);
+            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref enqueueSeq);
             FinishPath3BulkEnqueueNoDrain();
         }
 
@@ -673,7 +729,7 @@ namespace PX86.PS2Emulator.HWController
                 DrainInline();
         }
 
-        public int WritePath2Fifo128BulkFromWords(uint[] words, int wordOffset, int qwordPairs, bool directHl = false)
+        public int WritePath2Fifo128BulkFromWords(uint* words, int wordOffset, int qwordPairs, bool directHl = false)
         {
             if (words == null || qwordPairs <= 0 || IsPathDisabled(2))
                 return 0;
@@ -693,12 +749,9 @@ namespace PX86.PS2Emulator.HWController
                 return qwordPairs;
             }
 
-            fixed (uint* w = &words[wordOffset])
-            {
-                if (Path2Staged((ulong*)w, qwordPairs, directHl))
-                    return qwordPairs;
-            }
-            int accepted = path2Queue.EnqueueBulkFromWords(words, wordOffset, qwordPairs, ref gifEnqueueSeq, directHl ? (byte)1 : (byte)0);
+            if (Path2Staged((ulong*)(words + wordOffset), qwordPairs, directHl))
+                return qwordPairs;
+            int accepted = path2Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref gifEnqueueSeq, directHl ? (byte)1 : (byte)0);
             if (accepted != 0)
                 FinishPath2BulkEnqueue();
             return accepted;

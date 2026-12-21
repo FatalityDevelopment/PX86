@@ -3,7 +3,7 @@ using PX86.GCEmulator.Memory;
 
 namespace PX86.GCEmulator.HWController
 {
-    public static partial class PE
+    public static unsafe partial class PE
     {
         public const int TextureStateOffset = 0x40 + 0x400 + 4;
         public const int ColorStateOffset = TextureStateOffset + (int)RAM.SIZE_GX_TMEM;
@@ -23,9 +23,9 @@ namespace PX86.GCEmulator.HWController
             MemoryMarshal.AsBytes(RAM.GX_BP_REGS.AsSpan()).CopyTo(data.AsSpan(0x40));
             data[0x440] = PendingInterrupts;
             data[0x441] = BoundingBoxEnabled;
-            MemoryMarshal.AsBytes(RAM.GX_TMEM.AsSpan()).CopyTo(data.AsSpan(TextureStateOffset));
-            MemoryMarshal.AsBytes(RAM.EFB_COLOR.AsSpan()).CopyTo(data.AsSpan(ColorStateOffset));
-            MemoryMarshal.AsBytes(RAM.EFB_DEPTH.AsSpan()).CopyTo(data.AsSpan(DepthStateOffset));
+            new Span<byte>(RAM.GX_TMEM, (int)RAM.SIZE_GX_TMEM).CopyTo(data.AsSpan(TextureStateOffset));
+            new Span<byte>(RAM.EFB_COLOR, RAM.SIZE_EFB_PLANE).CopyTo(data.AsSpan(ColorStateOffset));
+            new Span<byte>(RAM.EFB_DEPTH, RAM.SIZE_EFB_PLANE).CopyTo(data.AsSpan(DepthStateOffset));
             MemoryMarshal.AsBytes(RAM.GX_TEV_REGS.AsSpan()).CopyTo(data.AsSpan(TevStateOffset));
             return data;
         }
@@ -54,12 +54,12 @@ namespace PX86.GCEmulator.HWController
             BoundingBoxEnabled = data[0x441];
             EfbReadPending = false;
             EfbReadReady = false;
-            data.AsSpan(TextureStateOffset, (int)RAM.SIZE_GX_TMEM).CopyTo(MemoryMarshal.AsBytes(RAM.GX_TMEM.AsSpan()));
+            data.AsSpan(TextureStateOffset, (int)RAM.SIZE_GX_TMEM).CopyTo(new Span<byte>(RAM.GX_TMEM, (int)RAM.SIZE_GX_TMEM));
             RenderStateRevision++;
             TextureStateRevision++;
             TextureSourceRevision++;
-            data.AsSpan(ColorStateOffset, (int)RAM.SIZE_EFB_PLANE).CopyTo(MemoryMarshal.AsBytes(RAM.EFB_COLOR.AsSpan()));
-            data.AsSpan(DepthStateOffset, (int)RAM.SIZE_EFB_PLANE).CopyTo(MemoryMarshal.AsBytes(RAM.EFB_DEPTH.AsSpan()));
+            data.AsSpan(ColorStateOffset, (int)RAM.SIZE_EFB_PLANE).CopyTo(new Span<byte>(RAM.EFB_COLOR, RAM.SIZE_EFB_PLANE));
+            data.AsSpan(DepthStateOffset, (int)RAM.SIZE_EFB_PLANE).CopyTo(new Span<byte>(RAM.EFB_DEPTH, RAM.SIZE_EFB_PLANE));
             data.AsSpan(TevStateOffset, 64).CopyTo(MemoryMarshal.AsBytes(RAM.GX_TEV_REGS.AsSpan()));
             LastError = string.Empty;
             WriteControl((ushort)RAM.HW_REGS[CONTROL]);

@@ -26,7 +26,6 @@ namespace PX86.NDSEmulator.Memory
         private readonly MapEntry[] dmaTable;
 
         private readonly int cpu;
-        private readonly GCHandle[] pins = new GCHandle[12];
         private readonly byte*[] pointers = new byte*[12];
         private ARM9.ARM9 arm9 = null!;
         private ARM7.ARM7 arm7 = null!;
@@ -61,9 +60,6 @@ namespace PX86.NDSEmulator.Memory
 
         public void Dispose()
         {
-            foreach (GCHandle pin in pins)
-                if (pin.IsAllocated) pin.Free();
-            Array.Clear(pins);
             Array.Clear(table);
             Array.Clear(writeTable);
             Array.Clear(fetchTable);

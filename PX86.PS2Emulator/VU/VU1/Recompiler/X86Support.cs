@@ -56,6 +56,7 @@ namespace PX86.PS2Emulator.VU.VU1
             runState->GifCanAcceptPath1 = (ulong)gif.CanAcceptPath1X86;
             // The publish reads the transfer's end and count flags from this state.
             gif.runState->Vu1State = (ulong)runState;
+            VU1_JITx86.XgkickNativeCells[0] = (long)gif.runState;
             VU1_JITx86.InstallXgkickPublish((long)gif.PublishPath1X86);
         }
 

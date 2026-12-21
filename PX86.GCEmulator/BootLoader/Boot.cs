@@ -52,7 +52,7 @@ namespace PX86.GCEmulator
 
             gekko.Reset();
             HWController.HWController.Reset();
-            Array.Clear(RAM.MAIN_RAM);
+            new Span<uint>(RAM.MAIN_RAM, (int)RAM.SIZE_MAIN_RAM / 4).Clear();
             RAM.MarkGXMainRamWrite(0, RAM.SIZE_MAIN_RAM);
             // IBAT0/DBAT0 map the cached RAM view; DBAT1 maps the uncached
             // RAM and hardware window. Physical-table holes remain unmapped.

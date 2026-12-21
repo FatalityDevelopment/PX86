@@ -132,10 +132,10 @@ namespace PX86.PS2Emulator.HWController
             StateWriteInt32(data, ref offset, activePath);
             StateWriteUInt64(data, ref offset, gifEnqueueSeq);
 
-            for (int i = 0; i < fifoWords.Length; i++)
+            for (int i = 0; i < 4; i++)
                 StateWriteUInt32(data, ref offset, fifoWords[i]);
 
-            for (int i = 0; i < fifoByteMask.Length; i++)
+            for (int i = 0; i < 4; i++)
                 StateWriteUInt32(data, ref offset, fifoByteMask[i]);
 
             StateWriteBlob(data, ref offset, p1);
@@ -185,10 +185,10 @@ namespace PX86.PS2Emulator.HWController
             activePath = StateReadInt32(stateData, ref offset);
             gifEnqueueSeq = StateReadUInt64(stateData, ref offset);
 
-            for (int i = 0; i < fifoWords.Length; i++)
+            for (int i = 0; i < 4; i++)
                 fifoWords[i] = StateReadUInt32(stateData, ref offset);
 
-            for (int i = 0; i < fifoByteMask.Length; i++)
+            for (int i = 0; i < 4; i++)
                 fifoByteMask[i] = StateReadUInt32(stateData, ref offset);
 
             path1Queue.LoadState(StateReadBlob(stateData, ref offset));

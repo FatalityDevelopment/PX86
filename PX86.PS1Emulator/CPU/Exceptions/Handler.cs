@@ -92,7 +92,7 @@ namespace PX86.PS1Emulator.CPU
             Position = unchecked((int)vector);
             runState->OldRam = runState->NewRam = (byte)(execRAM == RAM.MainRAM ? 1 : 0);
             runState->NewBaseAddress = runState->BaseAddress;
-            runState->GlobalMaxIndex = execRAM.Length - 1;
+            runState->GlobalMaxIndex = ExecWords(execRAM) - 1;
 
             runState->isParked = false;
             return 0;

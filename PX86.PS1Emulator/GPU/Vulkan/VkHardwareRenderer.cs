@@ -148,6 +148,7 @@ namespace PX86.PS1Emulator.GPU
                     stage = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Compute, module = shader, pName = entry }
                 };
                 VkResult result = api.vkCreateComputePipeline(VkPipelineCache.Null, create, out VkPipeline compiled);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(shader);
                 VkGpuDevice.CheckResult(result, "vkCreateComputePipeline (PS1)");
                 return compiled;
@@ -656,9 +657,10 @@ namespace PX86.PS1Emulator.GPU
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead,
                 VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite);
             scanoutLayout = VkImageLayout.General;
-            device.ImageBarrier(target, VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
-                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None);
+            if (!device.CapturePresent(target))
+                device.ImageBarrier(target, VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
+                    VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
+                    VkPipelineStageFlags2.None, VkAccessFlags2.None);
             ulong before = device.PresentedFrameCount;
             device.EndFrameAndPresent();
             lastPresentationTicks = System.Diagnostics.Stopwatch.GetTimestamp();

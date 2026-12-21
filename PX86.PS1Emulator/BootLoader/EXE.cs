@@ -41,7 +41,7 @@ namespace PX86.PS1Emulator
             error = string.Empty;
             try
             {
-                using ISO iso = new ISO(image);
+                using ISO iso = new ISO(image, allowCHD: true);
                 string path = @"cdrom:\PSX.EXE;1";
                 uint stack = 0x801FFF00, events = 0x10, threads = 4;
                 if (iso.TryReadFile("SYSTEM.CNF;1", out byte[] cnf))
@@ -156,11 +156,11 @@ namespace PX86.PS1Emulator
             return true;
         }
 
-        public void Load(uint[] ram)
+        public unsafe void Load(byte* ram)
         {
-            Buffer.BlockCopy(data, 0x800, ram, (int)(LoadAddress & 0x1FFFFFFF), (int)LoadSize);
+            data.AsSpan(0x800, (int)LoadSize).CopyTo(new Span<byte>(ram + (LoadAddress & 0x1FFFFFFF), (int)LoadSize));
             if (BssSize != 0)
-                Array.Clear(ram, (int)((BssAddress & 0x1FFFFFFF) >> 2), (int)(BssSize >> 2));
+                new Span<byte>(ram + (BssAddress & 0x1FFFFFFC), (int)(BssSize & ~3u)).Clear();
         }
 
         private static bool RAMSegment(uint address)

@@ -185,7 +185,9 @@ namespace PX86.XBOXEmulator.CPU
         internal void Instruction(in Assembly.ICacheEntry op, uint pc, int retired)
         {
             currentPC = pc; currentNext = cpu!.NextPC(pc, op.Length);
+            if (!emittingSlow) CallIdleBoundary(pc);
             FlagsBefore(op);
+            instructionStart = Position;
             Emitters[op.Index](this, op, pc, retired);
             FlagsAfter(op);
         }
@@ -551,12 +553,12 @@ namespace PX86.XBOXEmulator.CPU
             byte opcode = op.Opcode;
             if (x.InlineConditionalFallthrough)
             {
-                int fallthrough = x.Jcc((opcode & 15) ^ 1);
+                int fallthrough = x.GuestJcc((opcode & 15) ^ 1);
                 x.Finish(x.cpu.BranchPC(pc, op), count);
                 x.Patch(fallthrough, x.Position);
                 return;
             }
-            int taken = x.Jcc(opcode & 15);
+            int taken = x.GuestJcc(opcode & 15);
             x.Finish(next, count);
             x.Patch(taken, x.Position); x.Finish(x.cpu.BranchPC(pc, op), count);
             return;
@@ -737,7 +739,9 @@ namespace PX86.XBOXEmulator.CPU
             if (fast)
             {
                 x.EffectiveAddress(op);
-                x.FastLookup(size, op.WritesMemory != 0, constant: ConstantAddress(op, out uint absolute) ? absolute : null);
+                if (x.GroupRole == 1) x.GroupHeadLookup();
+                else if (x.GroupRole == 2) x.GroupMemberLookup();
+                else x.FastLookup(size, op.WritesMemory != 0, constant: ConstantAddress(op, out uint absolute) ? absolute : null);
                 x.HostFlagsFor(op);
                 x.MemoryInstruction(op, pc, retired);
                 x.FastJoin(op, pc, retired);
@@ -1426,6 +1430,16 @@ namespace PX86.XBOXEmulator.CPU
             bool grouped = Group(op);
             int reg = grouped ? (op.Index == Op.ASM_SETCC ? 0 : op.Reg) : Map(op.Reg, width);
             bool high = !grouped && width == 8 && op.Reg >= 4;
+            if (op.Index == Op.ASM_XCHG && memBase == 15 && !high && op.Extended == 0)
+            {
+                // Host XCHG with memory is implicitly locked (a full bus lock).
+                // One emulated CPU and no other host writer of guest RAM: the
+                // plain load/store swap is the same operation. Flags unchanged.
+                MemoryOp(width == 8 ? (byte)0x8A : (byte)0x8B, 10, width, false);
+                MemoryOp(width == 8 ? (byte)0x88 : (byte)0x89, reg, width, false);
+                Mov(reg, 10, width);
+                return;
+            }
             MemoryOp(opcode, reg, width, op.Extended != 0, high, op.Lock != 0);
             Imm(op.Immediate, op.ImmediateSize);
         }

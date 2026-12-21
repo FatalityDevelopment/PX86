@@ -10,7 +10,7 @@ namespace PX86.PS2Emulator.EE
     {
         public static void DumpMemory(string path)
         {
-            File.WriteAllBytes(path + ".bin", MemoryMarshal.AsBytes(RAM.EE.AsSpan()));
+            File.WriteAllBytes(path + ".bin", RAM.Bytes(RAM.EE, RAM.SIZE_EE));
             File.WriteAllText(path + "_EE_Registers.txt", instance.regDump());
             ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"EE Memory Dumped: {path}.bin");
         }
@@ -20,15 +20,15 @@ namespace PX86.PS2Emulator.EE
             if (elf == null)
                 return false;
 
-            uint[] ram = RAM.EE;
+            uint* ram = RAM.EE;
             uint argvPtr = elf.ArgvAddress;
             uint strPtr = elf.ArgStringAddress;
             string arg0 = elf.LoadedFromCdvd ? elf.PathName : elf.FileName;
             if (string.IsNullOrEmpty(arg0))
                 arg0 = elf.PathName;
 
-            if ((ulong)strPtr + (ulong)arg0.Length + 1 > (ulong)ram.Length * 4 ||
-                (ulong)argvPtr + 8 > (ulong)ram.Length * 4 || (argvPtr & 3) != 0)
+            if ((ulong)strPtr + (ulong)arg0.Length + 1 > RAM.SIZE_EE ||
+                (ulong)argvPtr + 8 > RAM.SIZE_EE || (argvPtr & 3) != 0)
                 return false;
 
             // Load PT_LOAD segments into EE RAM without resetting the running BIOS.
@@ -99,12 +99,12 @@ namespace PX86.PS2Emulator.EE
             if (string.IsNullOrEmpty(path))
                 return false;
 
-            uint[] ram = RAM.EE;
+            uint* ram = RAM.EE;
 
             uint argvPtr = 0x01FFFF00u;
             uint pathPtr = 0x01FFFE00u;
-            if ((ulong)pathPtr + (ulong)path.Length + 1 > (ulong)ram.Length * 4 ||
-                (ulong)argvPtr + 8 > (ulong)ram.Length * 4)
+            if ((ulong)pathPtr + (ulong)path.Length + 1 > RAM.SIZE_EE ||
+                (ulong)argvPtr + 8 > RAM.SIZE_EE)
                 return false;
 
             for (uint i = 0; i < path.Length; i++)

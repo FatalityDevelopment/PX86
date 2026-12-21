@@ -14,13 +14,13 @@ namespace PX86.GCEmulator.Gekko
         private static bool[] compileLeaders = new bool[2048], compileTargets = new bool[2048];
         private static int[] compileOffsets = new int[2048], compileWalked = new int[2048];
         private static readonly Stack<int> compileWalk = new();
-        private static readonly Dictionary<int, (int First, int Second)> compileReturns = new();
+        private static (uint Pc, int Index)[] compileBranches = new (uint, int)[2048];
+        private static (int First, int Second)[] compileReturns = new (int, int)[2048];
         private static readonly List<(int PatchAt, int Index)> compileBackwardReturns = new();
         private static readonly List<(int PatchAt, int Index)> compileJumps = new();
         private static readonly List<uint> localTargets = new();
         private static readonly List<int> compileDynamicJumps = new();
         private static readonly List<(int First, int Last)> compileSections = new();
-        private static readonly Dictionary<int, (bool, bool, bool, uint, bool)> compileProofs = new();
         // Members of the section's current slot group (X64Emitter.PlanSlotGroup).
         private static readonly List<int> slotMembers = new(X64Emitter.MaxMemoryGroup);
         private static readonly Dictionary<(int Target, int Watch), int> compileBackedges = new();
@@ -37,30 +37,94 @@ namespace PX86.GCEmulator.Gekko
                 Array.Resize(ref compileTargets, span);
                 Array.Resize(ref compileOffsets, span);
                 Array.Resize(ref compileWalked, span);
+                Array.Resize(ref compileBranches, span);
+                Array.Resize(ref compileReturns, span);
             }
-            bool[] leader = compileLeaders;
+            // Discover section boundaries and external entries together.
+            // Only a fall-through can inherit proofs from its predecessor.
+            bool[] leader = compileLeaders, jumpTarget = compileTargets;
             Array.Clear(leader, 0, span);
-            leader[0] = true;
+            Array.Clear(jumpTarget, 0, span);
+            int entryIndex = scan.IndexOf(scan.Address);
+            leader[0] = leader[entryIndex] = jumpTarget[entryIndex] = true;
+            Span<byte> weights = stackalloc byte[span];
+            weights.Fill(1);
+            bool writesXer = false;
             for (int i = 0; i < span; i++)
             {
-                if (!scan.Retained[i]) continue;
                 ref readonly Assembly.ICacheEntry op = ref scan.Instructions[i];
                 uint pc = scan.Addresses[i];
-                if (X86ControlFlowRules.IsBranch(op.Index))
+                if (op.Index == Assembly.OpIndexes.ASM_MTSPR && op.SPR == Gekko.XER)
+                    writesXer = true;
+                if (op.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC)
                 {
-                    if (i + 1 < span && scan.Retained[i + 1]) leader[i + 1] = true;
-                    if (op.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC)
+                    // The return walk and the native link use this same CFG edge.
+                    uint targetPc = X86ControlFlowRules.DirectTarget(pc, in op);
+                    int target = scan.IndexOf(targetPc);
+                    compileBranches[i] = (targetPc, target);
+                    if (target >= 0)
                     {
-                        uint target = X86ControlFlowRules.DirectTarget(pc, in op);
-                        int targetIndex = scan.IndexOf(target);
-                        if (targetIndex >= 0) leader[targetIndex] = true;
+                        leader[target] = jumpTarget[target] = true;
+                        // The local backedge already identifies the loop for GPR scoring.
+                        if (target <= i) weights.Slice(target, i - target + 1).Fill(4);
                     }
                 }
-                if (i + 1 < span && scan.Retained[i + 1] &&
-                    X86ControlFlowRules.IsTerminalForCFG(in op, pc))
+                if (op.Index is Assembly.OpIndexes.ASM_BCLR or Assembly.OpIndexes.ASM_BCCTR)
+                    compileReturns[i] = (-1, -1);
+                if (i + 1 == span) continue;
+                bool sequential = scan.Addresses[i + 1] == unchecked(pc + 4);
+                if (X86ControlFlowRules.IsBranch(op.Index))
+                {
                     leader[i + 1] = true;
-                if (i + 1 < span && scan.Addresses[i + 1] != unchecked(pc + 4))
+                    if (op.LK != 0 && sequential) jumpTarget[i + 1] = true;
+                }
+                else if (!sequential || X86ControlFlowRules.IsTerminalForCFG(in op, pc))
                     leader[i + 1] = true;
+            }
+
+            // Consecutive LFS pairs selecting the smaller/larger operand
+            // into the first array. Keep every scalar entry for other CFG
+            // edges and for the original fault and unordered paths.
+            Span<byte> selections = stackalloc byte[span];
+            selections.Clear();
+            for (int i = 0; i + 14 < span && !FpTrapChecks; i++)
+            {
+                ref readonly Assembly.ICacheEntry a = ref scan.Instructions[i];
+                if (a.Index != Assembly.OpIndexes.ASM_LFS) continue;
+                ref readonly Assembly.ICacheEntry b = ref scan.Instructions[i + 1];
+                if (b.Index != Assembly.OpIndexes.ASM_LFS || a.Rd == b.Rd) continue;
+                int bit = scan.Instructions[i + 3].BI;
+                if ((bit & 3) > 1) continue;
+
+                int lanes = 0;
+                for (int j = i; lanes < 4 && j + 7 < span; j += 7)
+                {
+                    var ops = scan.Instructions.AsSpan(j, 7);
+                    if (ops[0].Index != Assembly.OpIndexes.ASM_LFS || ops[0].Ra != a.Ra ||
+                        ops[0].Rd != a.Rd || ops[0].Displacement != a.Displacement + lanes * 4) break;
+                    if (ops[1].Index != Assembly.OpIndexes.ASM_LFS || ops[1].Ra != b.Ra ||
+                        ops[1].Rd != b.Rd || ops[1].Displacement != b.Displacement + lanes * 4) break;
+                    if (ops[2].Index is not (Assembly.OpIndexes.ASM_FCMPU or Assembly.OpIndexes.ASM_FCMPO) ||
+                        ops[2].Ra != a.Rd || ops[2].Rb != b.Rd || (ops[2].Rd >> 2) != (bit >> 2)) break;
+                    if (ops[3].Index != Assembly.OpIndexes.ASM_BC || (ops[3].BO & 28) != 4 ||
+                        ops[3].BI != bit || ops[3].LK != 0 || compileBranches[j + 3].Index != j + 5 ||
+                        ops[4].Index != Assembly.OpIndexes.ASM_B || ops[4].LK != 0 ||
+                        compileBranches[j + 4].Index != j + 6) break;
+                    if (ops[5].Index != Assembly.OpIndexes.ASM_FMR || ops[5].Record != 0 ||
+                        ops[5].Rd != a.Rd || ops[5].Rb != b.Rd ||
+                        ops[6].Index != Assembly.OpIndexes.ASM_STFS || ops[6].Rd != a.Rd ||
+                        ops[6].Ra != a.Ra || ops[6].Displacement != ops[0].Displacement) break;
+                    int k = j;
+                    while (k < j + 7 && scan.Retained[k] && scan.Addresses[k + 1] == scan.Addresses[k] + 4) k++;
+                    if (k != j + 7 || !scan.Retained[k]) break;
+                    lanes++;
+                }
+                if (lanes < 2) continue;
+                selections[i] = (byte)lanes;
+                leader[i] = true;
+                int resume = i + lanes * 7;
+                leader[resume] = jumpTarget[resume] = true;
+                i = resume - 1;
             }
 
             X64Emitter emitter = chainEmitter;
@@ -71,12 +135,8 @@ namespace PX86.GCEmulator.Gekko
             emitter.EmitLinkedEntries(compileLink);
             for (int gqr = 0; gqr < 8; gqr++) emitter.GqrValues[gqr] = cpu.SPr[912 + gqr];
             // XER.SO can change inside a block only through MTSPR XER.
-            bool writesXer = false;
-            for (int i = 0; i < span; i++)
-                if (scan.Instructions[i].Index == Assembly.OpIndexes.ASM_MTSPR && scan.Instructions[i].SPR == Gekko.XER)
-                    writesXer = true;
             emitter.SoAssumed = JITx86_Gekko.SoAssumedClear && !writesXer;
-            emitter.CachedGpr = ChooseCachedGpr(scan, span);
+            emitter.CachedGpr = ChooseCachedGpr(scan, weights);
             uint cachedBit = emitter.CachedGpr >= 0 ? 1u << emitter.CachedGpr : 0;
             int[] codeOffsets = compileOffsets;
             Array.Fill(codeOffsets, -1, 0, span);
@@ -93,20 +153,41 @@ namespace PX86.GCEmulator.Gekko
             int compiled = 0;
             int nextSectionIndex = -1;
 
-            bool IsLocal(uint pc)
+            void Link((uint Pc, int Index) edge, int from, bool sectionEnd = false)
             {
-                return scan.IndexOf(pc) >= 0;
-            }
-            void Link(uint pc, int from, bool sectionEnd = false)
-            {
-                if (IsLocal(pc))
+                var (pc, index) = edge;
+                if (index >= 0)
                 {
-                    int index = scan.IndexOf(pc);
                     // The next emitted section is already the successor.
                     // Backedges still require the existing scheduler checks.
                     if (sectionEnd && index > from && index == nextSectionIndex) return;
                     if (index <= from)
                     {
+                        // A byte-copy countdown can consume whole words on its
+                        // taken edge. Only this edge has the preceding ADDIC.
+                        // flags, so other branches must use the ordinary tail.
+                        if (from == index + 3 && !leader[from] && scan.Addresses[from] == pc + 12 &&
+                            scan.Addresses[index + 1] == pc + 4 && scan.Addresses[index + 2] == pc + 8 &&
+                            scan.Instructions[index].Index == Assembly.OpIndexes.ASM_LBZU &&
+                            scan.Instructions[index + 1].Index == Assembly.OpIndexes.ASM_STBU &&
+                            scan.Instructions[index + 2].Index == Assembly.OpIndexes.ASM_ADDIC_ &&
+                            scan.Instructions[from].Index == Assembly.OpIndexes.ASM_BC &&
+                            scan.PollingWatchRegisters[from] < 0)
+                        {
+                            ReadOnlySpan<Assembly.ICacheEntry> copy = scan.Instructions.AsSpan(index, 4);
+                            int source = copy[0].Ra, destination = copy[1].Ra;
+                            int data = copy[0].Rd, counter = copy[2].Rd;
+                            int step = copy[0].Displacement;
+                            if (step is 1 or -1 && copy[1].Displacement == step &&
+                                source != 0 && destination != 0 && source != destination &&
+                                data == copy[1].Rd && data != source && data != destination &&
+                                counter == copy[2].Ra && counter != source && counter != destination && counter != data &&
+                                copy[2].Displacement == -1 && copy[3].BO == 4 && copy[3].BI == 2 && copy[3].LK == 0)
+                            {
+                                jumps.Add((emitter.EmitCfgBackedge(pc, cpu, -1, copy), index));
+                                return;
+                            }
+                        }
                         var key = (index, scan.PollingWatchRegisters[from]);
                         // Taken edges to the same target retire the same
                         // runtime path counter and perform identical scheduler
@@ -131,57 +212,22 @@ namespace PX86.GCEmulator.Gekko
             // instructions at addresses numerically below the block head.
             // No entry trampoline is necessary: the native head directly owns
             // the first byte of the executable allocation.
-            int entryIndex = scan.IndexOf(scan.Address);
-            leader[entryIndex] = true;
             var sections = compileSections;
             sections.Clear();
+            int firstSection = 0;
             for (int at = 0; at < span;)
             {
+                if (at == entryIndex) firstSection = sections.Count;
                 int end = at;
-                while (end + 1 < span && !leader[end + 1] &&
-                    scan.Addresses[end + 1] == unchecked(scan.Addresses[end] + 4) &&
-                    !X86ControlFlowRules.IsBranch(scan.Instructions[end].Index) &&
-                    !X86ControlFlowRules.IsTerminalForCFG(in scan.Instructions[end], scan.Addresses[end])) end++;
+                while (end + 1 < span && !leader[end + 1]) end++;
                 sections.Add((at, end));
                 at = end + 1;
-            }
-            int firstSection = sections.FindIndex(section => section.First == entryIndex);
-            if (firstSection < 0) return Gekko.HardwareUnavailable;
-            // Instructions entered other than by falling through: the head,
-            // local branch targets and local return targets.
-            bool[] jumpTarget = compileTargets;
-            Array.Clear(jumpTarget, 0, span);
-            jumpTarget[entryIndex] = true;
-            for (int i = 0; i < span; i++)
-            {
-                if (!scan.Retained[i]) continue;
-                ref readonly Assembly.ICacheEntry op = ref scan.Instructions[i];
-                if (op.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC)
-                {
-                    int target = scan.IndexOf(X86ControlFlowRules.DirectTarget(scan.Addresses[i], in op));
-                    if (target >= 0) jumpTarget[target] = true;
-                }
-                // A call's continuation is entered by the return: no proofs
-                // from the call site, so it can also take an entry stub.
-                if ((op.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC or
-                    Assembly.OpIndexes.ASM_BCLR or Assembly.OpIndexes.ASM_BCCTR) && op.LK != 0)
-                {
-                    int continuation = scan.IndexOf(unchecked(scan.Addresses[i] + 4));
-                    if (continuation >= 0) jumpTarget[continuation] = true;
-                }
-            }
-            foreach (uint continuation in scan.InlineReturnTargets)
-            {
-                int target = scan.IndexOf(continuation);
-                if (target >= 0) jumpTarget[target] = true;
             }
             // Return prediction: the local call continuations each BCLR can
             // return to, found by walking every local callee over the block's
             // own edges (a nested call resumes at its continuation). At most
             // two per site are compared there; any other target takes the
             // site's exit cell and the block's local-target table.
-            var predictedReturns = compileReturns;
-            predictedReturns.Clear();
             int[] walked = compileWalked;
             Array.Clear(walked, 0, span);
             int walkId = 0;
@@ -189,9 +235,10 @@ namespace PX86.GCEmulator.Gekko
             {
                 ref readonly Assembly.ICacheEntry op = ref scan.Instructions[call];
                 if (op.Index != Assembly.OpIndexes.ASM_B || op.LK == 0) continue;
-                int continuation = scan.IndexOf(unchecked(scan.Addresses[call] + 4));
-                int callee = scan.IndexOf(X86ControlFlowRules.DirectTarget(scan.Addresses[call], in op));
-                if (continuation < 0 || callee < 0) continue;
+                int continuation = call + 1;
+                if (continuation == span || scan.Addresses[continuation] != unchecked(scan.Addresses[call] + 4)) continue;
+                int callee = compileBranches[call].Index;
+                if (callee < 0) continue;
                 walkId++;
                 var pending = compileWalk;
                 pending.Clear();
@@ -207,7 +254,7 @@ namespace PX86.GCEmulator.Gekko
                     if (at.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC)
                     {
                         if (at.Index == Assembly.OpIndexes.ASM_B && at.LK != 0) { if (next >= 0) pending.Push(next); continue; }
-                        int target = scan.IndexOf(X86ControlFlowRules.DirectTarget(pc, in at));
+                        int target = compileBranches[j].Index;
                         if (target >= 0) pending.Push(target);
                         if (at.Index == Assembly.OpIndexes.ASM_BC && (at.BO & 20) != 20 && next >= 0) pending.Push(next);
                         continue;
@@ -216,8 +263,9 @@ namespace PX86.GCEmulator.Gekko
                     {
                         if (at.Index == Assembly.OpIndexes.ASM_BCLR && at.LK == 0)
                         {
-                            if (!predictedReturns.TryGetValue(j, out var known)) predictedReturns[j] = (continuation, -1);
-                            else if (known.First != continuation && known.Second < 0) predictedReturns[j] = (known.First, continuation);
+                            ref var known = ref compileReturns[j];
+                            if (known.First < 0) known.First = continuation;
+                            else if (known.First != continuation && known.Second < 0) known.Second = continuation;
                         }
                         if ((at.LK != 0 || (at.BO & 20) != 20) && next >= 0) pending.Push(next);
                         continue;
@@ -225,9 +273,7 @@ namespace PX86.GCEmulator.Gekko
                     if (next >= 0 && !X86ControlFlowRules.IsTerminalForCFG(in at, pc)) pending.Push(next);
                 }
             }
-            // Proofs at the end of each emitted section, by its last index.
-            var proofsAtEnd = compileProofs;
-            proofsAtEnd.Clear();
+            int previousLast = -1;
             for (int sectionNo = 0; sectionNo < sections.Count; sectionNo++)
             {
                 var (first, last) = sections[(sectionNo + firstSection) % sections.Count];
@@ -237,16 +283,20 @@ namespace PX86.GCEmulator.Gekko
                 // section land after the load (EBP is already current).
                 if (sectionNo == 0) emitter.LoadCachedGpr();
                 codeOffsets[first] = emitter.Length;
-                emitter.BeginCfgSection();
-                // Entered only by the fall-through of an already emitted section.
-                if (!jumpTarget[first])
-                {
-                    int predecessor = scan.IndexOf(unchecked(scan.Addresses[first] - 4));
-                    if (predecessor >= 0 && proofsAtEnd.TryGetValue(predecessor, out var proofs))
-                        emitter.InheritSectionProofs(proofs);
-                }
+                // Sections are emitted in address order, starting at the head.
+                // The preceding section can supply its FP guards and run state
+                // only if no branch, return or external entry reaches this label.
+                bool fallThroughOnly = !jumpTarget[first] && previousLast >= 0 &&
+                    previousLast + 1 == first && scan.Addresses[previousLast] + 4 == scan.Addresses[first];
+                emitter.BeginCfgSection(fallThroughOnly);
                 // The block head is the only external entry: one SO guard.
                 if (sectionNo == 0) emitter.EmitSoGuard(scan.Address);
+                if (selections[first] != 0)
+                {
+                    int lanes = selections[first];
+                    int patch = emitter.EmitFloatingSelection(scan.Instructions.AsSpan(first, 4), lanes, scan.Addresses[first]);
+                    jumps.Add((patch, first + lanes * 7));
+                }
                 int inSection = 0;
                 bool aborted = false;
                 slotMembers.Clear();
@@ -311,9 +361,21 @@ namespace PX86.GCEmulator.Gekko
                     // Reuse a paired arithmetic result's single bits for its
                     // following store. Bound the compile-time lookahead and stop
                     // before anything that can clobber XMM4 or transfer control.
+                    emitter.NextPairedResult = false;
                     emitter.ForwardPairedStorePc = uint.MaxValue;
                     if ((op.Raw32 >> 26) == 4 && op.Record == 0)
                     {
+                        // The adjacent arithmetic instruction already has the
+                        // same FP and PSE guards. Without traps it replaces
+                        // FPRF before any observer, but keeps all sticky flags.
+                        if (i < last && !JITx86_Gekko.FpTrapChecks)
+                            emitter.NextPairedResult = scan.Instructions[i + 1].Index is
+                                Assembly.OpIndexes.ASM_PS_ADD or Assembly.OpIndexes.ASM_PS_SUB or
+                                Assembly.OpIndexes.ASM_PS_MUL or Assembly.OpIndexes.ASM_PS_DIV or
+                                Assembly.OpIndexes.ASM_PS_MULS0 or Assembly.OpIndexes.ASM_PS_MULS1 or
+                                Assembly.OpIndexes.ASM_PS_MADD or Assembly.OpIndexes.ASM_PS_MSUB or
+                                Assembly.OpIndexes.ASM_PS_NMADD or Assembly.OpIndexes.ASM_PS_NMSUB or
+                                Assembly.OpIndexes.ASM_PS_MADDS0 or Assembly.OpIndexes.ASM_PS_MADDS1;
                         for (int next = i + 1; next <= last && next <= i + 8; next++)
                         {
                             ref readonly Assembly.ICacheEntry following = ref scan.Instructions[next];
@@ -324,6 +386,29 @@ namespace PX86.GCEmulator.Gekko
                                 break;
                             }
                             if (!X64Emitter.WritesGprThroughCache(in following)) break;
+                        }
+                    }
+                    // FCMP; BC to FMR; B past FMR. Both arms retire one
+                    // instruction before the same forward join. Keep the two
+                    // original entries for branches arriving from elsewhere.
+                    emitter.ConditionalFmrDestination = -1;
+                    if (op.Index == Assembly.OpIndexes.ASM_BC && i > first && i + 3 < span &&
+                        (op.BO & 20) == 4 && op.LK == 0 && !JITx86_Gekko.FpTrapChecks &&
+                        scan.Instructions[i - 1].Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU &&
+                        (scan.Instructions[i - 1].Rd >> 2) == (op.BI >> 2) &&
+                        compileBranches[i].Index == i + 2 &&
+                        scan.Addresses[i + 1] == pc + 4 && scan.Addresses[i + 2] == pc + 8 &&
+                        scan.Addresses[i + 3] == pc + 12 &&
+                        scan.Retained[i + 1] && scan.Retained[i + 2] && scan.Retained[i + 3])
+                    {
+                        ref readonly Assembly.ICacheEntry skip = ref scan.Instructions[i + 1];
+                        ref readonly Assembly.ICacheEntry move = ref scan.Instructions[i + 2];
+                        if (skip.Index == Assembly.OpIndexes.ASM_B && skip.LK == 0 &&
+                            compileBranches[i + 1].Index == i + 3 &&
+                            move.Index == Assembly.OpIndexes.ASM_FMR && move.Record == 0)
+                        {
+                            emitter.ConditionalFmrDestination = move.Rd;
+                            emitter.ConditionalFmrSource = move.Rb;
                         }
                     }
                     if (!emitter.EmitChain(ref op, pc, inSection))
@@ -362,23 +447,26 @@ namespace PX86.GCEmulator.Gekko
                     compiled++;
                     inSection++;
                 }
+                previousLast = aborted ? -1 : last;
                 if (aborted) continue;
-                proofsAtEnd[last] = emitter.SectionProofs;
-                // An open FP run stays open across the section's branch and
-                // links (the next section starts with it unknown); the chain
-                // link closes it before any host code runs.
 
                 ref readonly Assembly.ICacheEntry tail = ref scan.Instructions[last];
                 uint lastPC = scan.Addresses[last];
-                uint fallthrough = unchecked(lastPC + 4);
+                uint nextPc = unchecked(lastPC + 4);
+                int nextIndex = last + 1 == span ? 0 : last + 1;
+                var fallthrough = (nextPc, scan.Addresses[nextIndex] == nextPc ? nextIndex : -1);
                 if (tail.Index is Assembly.OpIndexes.ASM_B or Assembly.OpIndexes.ASM_BC or
                     Assembly.OpIndexes.ASM_BCLR or Assembly.OpIndexes.ASM_BCCTR)
                 {
                     // The branch body retired the section and emitted its tests.
                     if (emitter.BranchTerminal) { }
+                    else if (emitter.ConditionalFmrDestination >= 0)
+                    {
+                        Link((lastPC + 12, last + 3), last, sectionEnd: true);
+                    }
                     else if (tail.Index == Assembly.OpIndexes.ASM_B)
                     {
-                        Link(X86ControlFlowRules.DirectTarget(lastPC, in tail), last, sectionEnd: true);
+                        Link(compileBranches[last], last, sectionEnd: true);
                     }
                     else
                     {
@@ -386,7 +474,7 @@ namespace PX86.GCEmulator.Gekko
                         if (tail.Index == Assembly.OpIndexes.ASM_BC)
                         {
                             int jumpAt = emitter.Length, jumpCount = jumps.Count;
-                            Link(X86ControlFlowRules.DirectTarget(lastPC, in tail), last, sectionEnd: notTaken.Count == 0);
+                            Link(compileBranches[last], last, sectionEnd: notTaken.Count == 0);
                             // "jcc not-taken; jmp target; not-taken:" -> "j!cc target".
                             if (notTaken.Count == 1 && jumps.Count == jumpCount + 1 && jumps[^1].PatchAt == jumpAt + 1 &&
                                 emitter.InvertBranchOverJump(notTaken[0], jumpAt))
@@ -403,7 +491,8 @@ namespace PX86.GCEmulator.Gekko
                             // exit cell, then enters the block's shared
                             // local-target table (R8D = source PC, R10 = cell).
                             // A backward local target takes its scheduler check.
-                            bool predicted = predictedReturns.TryGetValue(last, out var returns);
+                            var returns = compileReturns[last];
+                            bool predicted = returns.First >= 0;
                             if (predicted)
                             {
                                 PredictReturn(returns.First);
@@ -430,7 +519,9 @@ namespace PX86.GCEmulator.Gekko
                     // with its own exact retirement count, if it must exit.
                     // A non-trapping TW/TWI or a pure ordering instruction
                     // takes its ordinary fallthrough edge.
-                    if (tail.Index == Assembly.OpIndexes.ASM_ISYNC)
+                    if (tail.Index is Assembly.OpIndexes.ASM_DCBI or Assembly.OpIndexes.ASM_TLBSYNC)
+                        Link(fallthrough, last, sectionEnd: true);
+                    else if (tail.Index == Assembly.OpIndexes.ASM_ISYNC)
                     {
                         emitter.EmitCfgRetire(inSection);
                         Link(fallthrough, last, sectionEnd: true);

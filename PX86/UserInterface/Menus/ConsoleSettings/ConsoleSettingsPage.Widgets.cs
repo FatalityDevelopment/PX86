@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout, ControllerPort }
 
         private sealed class Row
         {
@@ -40,10 +40,14 @@ namespace PX86.Menus.ConsoleSettings
             public Func<int>? SelectedIndex;
             public Action<int>? SelectItem;
             public bool FileNameOnly;
+            public bool FolderOnly;
+            public bool StoreVirtualKeys;
+            public bool Masked;
             public string ModeKey = string.Empty;
             public string DefaultFolder = string.Empty;
             public bool ExpansionPack;
             public int DefaultNumber;
+            public int PadPort = -1;
             public int Maximum = 100;
             public int Top = -1;
             public int Height = 33;
@@ -163,10 +167,10 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.IPv4Override, Key = key, AuxKey = enabledKey, Label = label, VisibleWhen = visible });
         }
 
-        protected void TextField(string key, string label, string initial = "", Func<bool>? visible = null)
+        protected void TextField(string key, string label, string initial = "", Func<bool>? visible = null, bool masked = false)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.TextField, Key = key, Label = label, VisibleWhen = visible });
+            AddRow(new Row { Type = Kind.TextField, Key = key, Label = label, VisibleWhen = visible, Masked = masked });
         }
 
         // Shared selectable two-column list, using the same settings layout and scrolling.
@@ -211,6 +215,8 @@ namespace PX86.Menus.ConsoleSettings
             editing = openDropdown = capturing = dragging = null;
             scroll = 0;
             displayedScroll = 0;
+            padLayout = null;
+            ResetControllerUI();
         }
 
         protected void FinishSettingsEdit() => FinishEdit(true);
@@ -224,6 +230,13 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Path, Key = key, Label = label, ModeKey = modeKey, FileNameOnly = fileNameOnly, EnabledWhen = enabled, VisibleWhen = visible, ExpansionPack = expansionPack,
                 DefaultFolder = defaultFolder.Length == 0 ? string.Empty : ConsoleName == null
                     ? Path.Combine("Devices", "System", defaultFolder) : Path.Combine("Devices", "Consoles", ConsoleName, defaultFolder) });
+        }
+
+        // A folder picker. initial is the default folder, relative to the application.
+        protected void FolderChoice(string key, string label, string initial, Func<bool>? enabled = null, Func<bool>? visible = null)
+        {
+            Register(key, initial);
+            AddRow(new Row { Type = Kind.Path, Key = key, Label = label, FolderOnly = true, EnabledWhen = enabled, VisibleWhen = visible, DefaultFolder = initial });
         }
 
         protected void HexOverride(string key, string enabledKey, string label)
@@ -258,6 +271,13 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.PositionedBindings, Positions = bindings, VisibleWhen = visible, Height = height });
         }
 
+        // The same layout with the keys stored as virtual-key codes, one key per binding.
+        private protected void VirtualKeyBindings(Func<bool> visible, int height, params (string Label, string Key, int X, int Y)[] bindings)
+        {
+            PositionedBindings(visible, height, bindings);
+            rows[^1].StoreVirtualKeys = true;
+        }
+
         protected void PartialStick(string key, string levelKey, Func<bool> visible)
         {
             Register(key, string.Empty);
@@ -288,9 +308,15 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Key, Key = key, Label = label, EnabledWhen = enabled, VisibleWhen = visible });
         }
 
-        protected void Button(string label, string caption, Action callback, Func<bool>? enabled = null, Func<string>? captionWhen = null)
+        protected void Shortcut(string key, string label, int virtualKey, Func<bool>? enabled = null)
         {
-            AddRow(new Row { Type = Kind.Button, Label = label, Options = [caption], Callback = callback, EnabledWhen = enabled, Caption = captionWhen });
+            Register(key, Input.HostKeyboard.NameOf(virtualKey));
+            AddRow(new Row { Type = Kind.Key, Key = key, Label = label, StoreVirtualKeys = true, EnabledWhen = enabled });
+        }
+
+        protected void Button(string label, string caption, Action callback, Func<bool>? enabled = null, Func<string>? captionWhen = null, Func<bool>? visible = null)
+        {
+            AddRow(new Row { Type = Kind.Button, Label = label, Options = [caption], Callback = callback, EnabledWhen = enabled, Caption = captionWhen, VisibleWhen = visible });
         }
 
         protected bool IsOn(string key) => Value(key) == "1";
@@ -335,6 +361,8 @@ namespace PX86.Menus.ConsoleSettings
             pending.Clear();
             for (int i = 0; i < keys.Length; i++)
                 values[keys[i]] = stored[i] ?? fallback[i] ?? defaults[keys[i]];
+            NormalizeInputMode();
+            ResetControllerUI();
 
             openDropdown = null;
             scroll = 0;
@@ -365,6 +393,8 @@ namespace PX86.Menus.ConsoleSettings
             capturing = dragging = null;
             captureKeys.Clear();
             scrollbarDragging = false;
+            ClosePicker();
+            CancelPadCapture();
             if (pending.Count == 0) return;
             Dictionary<string, string> updates = new(StringComparer.Ordinal);
             foreach (string key in pending) updates.Add(key, values[key]);
@@ -398,6 +428,7 @@ namespace PX86.Menus.ConsoleSettings
         // eases toward it. Scrollbar drags update both positions immediately.
         public virtual void OnSettingsAnimationFrame(double deltaSeconds)
         {
+            PollControllerUI();
             float distance = scroll - displayedScroll;
             if (Math.Abs(distance) < 0.1f) { displayedScroll = scroll; return; }
             float blend = (float)(1.0 - Math.Exp(-Math.Clamp(deltaSeconds, 0.0, 0.1) * 22.0));
@@ -426,6 +457,7 @@ namespace PX86.Menus.ConsoleSettings
         // Drawn after the settings frame so a selector is not clipped to its source row.
         public void DrawSettingsOverlay(UIRenderContext canvas)
         {
+            if (pickerPort >= 0) { DrawPicker(canvas); return; }
             if (openDropdown == null) return;
             Row row = openDropdown;
             string[] options = DropOptions(row);
@@ -541,6 +573,9 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.DualStickPartials:
                     DrawDualStickPartials(canvas, row, y, enabled);
                     return;
+                case Kind.ControllerPort:
+                    DrawControllerPort(canvas, row, y, enabled);
+                    return;
             }
 
             if (row.Type == Kind.HexOverride)
@@ -594,7 +629,9 @@ namespace PX86.Menus.ConsoleSettings
                     canvas.DrawText("Enabled", new UIRect(392, y + 6, 72, 22), 10, false, ink, true);
                     break;
                 case Kind.TextField:
-                    DrawField(canvas, new UIRect(InputX, y + 4, 303, 25), editing == row && selectAll ? "" : Value(row.Key), editing == row, enabled, 10);
+                    string fieldText = editing == row && selectAll ? "" : Value(row.Key);
+                    if (row.Masked && fieldText.Length != 0) fieldText = "••••••••";
+                    DrawField(canvas, new UIRect(InputX, y + 4, 303, 25), fieldText, editing == row, enabled, 10);
                     break;
                 case Kind.NumberToggle:
                     DrawField(canvas, new UIRect(InputX, y + 4, 115, 25), editing == row && selectAll ? "" : Value(row.Key), editing == row, enabled);
@@ -717,8 +754,9 @@ namespace PX86.Menus.ConsoleSettings
                 var (label, key, x, offsetY) = row.Positions[i];
                 canvas.DrawText(label, new UIRect(ContentBounds.X + x, y + offsetY, 64, 14), 10, false, ink);
                 UIRect field = PositionField(row, y, i);
-                string caption = CaptureCaption(row, key);
-                DrawField(canvas, field, caption, capturing == row && captureKey == key, true, caption.Length > 9 ? 8 : 10, centerText: true);
+                string caption = row.PadPort >= 0 ? PadBindingCaption(row.PadPort, key) : CaptureCaption(row, key);
+                bool focused = row.PadPort >= 0 ? PadCapturing(row.PadPort, key) : capturing == row && captureKey == key;
+                DrawField(canvas, field, caption, focused, true, caption.Length > 9 ? 8 : 10, centerText: true);
             }
         }
 
@@ -912,6 +950,8 @@ namespace PX86.Menus.ConsoleSettings
 
         public virtual bool OnSettingsPointerDown(UIRenderContext canvas, int x, int y)
         {
+            if (pickerPort >= 0) return PickerPointerDown(canvas.ToVirtualX(x), canvas.ToVirtualY(y));
+            CancelPadCapture();
             if (openDropdown != null)
             {
                 Row active = openDropdown;
@@ -948,18 +988,11 @@ namespace PX86.Menus.ConsoleSettings
             Layout();
             for (int i = 0; i < sections.Count; i++)
             {
-                if (!canvas.HitTest(new UIRect(493, 52 + i * 29, 122, 26), x, y)) continue;
-                if (sectionTabs)
-                {
-                    selectedSection = i;
-                    scroll = 0;
-                    displayedScroll = 0;
-                    Layout();
-                }
-                else scroll = Math.Clamp(sections[i].Top, 0, Math.Max(0, contentHeight - (int)ContentBounds.Height));
+                if (!canvas.HitTest(SectionBounds(i), x, y)) continue;
+                SelectSection(i);
                 return true;
             }
-            if (canvas.HitTest(new UIRect(472, ContentBounds.Y, 12, ContentBounds.Height), x, y) && contentHeight > ContentBounds.Height)
+            if (canvas.HitTest(ScrollBarBounds, x, y) && contentHeight > ContentBounds.Height)
             {
                 scrollbarDragging = true;
                 float pointerY = canvas.ToVirtualY(y);
@@ -1007,10 +1040,11 @@ namespace PX86.Menus.ConsoleSettings
                         }
                         return true;
                     case Kind.Path:
-                        bool folder = row.ModeKey.Length > 0 && Is(row.ModeKey, "Folder Mode");
+                        bool folder = row.FolderOnly || row.ModeKey.Length > 0 && Is(row.ModeKey, "Folder Mode");
                         string current = Value(row.Key);
+                        // The picker starts in the nearest existing folder of a relative or missing path.
                         string initialDirectory = string.IsNullOrWhiteSpace(current) ? row.DefaultFolder :
-                            (folder && Directory.Exists(current) ? current : Path.GetDirectoryName(current) ?? row.DefaultFolder);
+                            (row.FolderOnly || folder && Directory.Exists(current) ? current : Path.GetDirectoryName(current) ?? row.DefaultFolder);
                         string? path = folder ? UserInterface.PickSettingsFolder(row.Label, initialDirectory) :
                             UserInterface.PickSettingsFile(row.Label, row.ExpansionPack, initialDirectory);
                         if (!string.IsNullOrWhiteSpace(path)) Set(row.Key, path);
@@ -1098,7 +1132,8 @@ namespace PX86.Menus.ConsoleSettings
                         for (int index = 0; index < row.Positions.Length; index++)
                         {
                             if (!Contains(PositionField(row, rowY, index), px, py)) continue;
-                            BeginCapture(row, row.Positions[index].Key);
+                            if (row.PadPort >= 0) BeginPadCapture(row.PadPort, row.Positions[index].Key);
+                            else BeginCapture(row, row.Positions[index].Key);
                             break;
                         }
                         return true;
@@ -1128,6 +1163,10 @@ namespace PX86.Menus.ConsoleSettings
                         return true;
                     case Kind.Button:
                         row.Callback?.Invoke();
+                        Layout();
+                        return true;
+                    case Kind.ControllerPort:
+                        ControllerPortPressed(row, px, py, rowY);
                         Layout();
                         return true;
                 }
@@ -1221,6 +1260,8 @@ namespace PX86.Menus.ConsoleSettings
 
         public virtual bool OnSettingsWheel(int steps)
         {
+            if (pickerPort >= 0) return true;
+            CancelPadCapture();
             if (openDropdown != null)
             {
                 int max = Math.Max(0, DropOptions(openDropdown).Length - 7);
@@ -1238,11 +1279,11 @@ namespace PX86.Menus.ConsoleSettings
 
         public virtual bool IsSettingsInteractiveAt(UIRenderContext canvas, int x, int y)
         {
-            if (openDropdown != null) return true;
+            if (openDropdown != null || pickerPort >= 0) return true;
             Layout();
             for (int i = 0; i < sections.Count; i++)
-                if (canvas.HitTest(new UIRect(493, 52 + i * 29, 122, 26), x, y)) return true;
-            if (canvas.HitTest(new UIRect(472, ContentBounds.Y, 12, ContentBounds.Height), x, y)
+                if (canvas.HitTest(SectionBounds(i), x, y)) return true;
+            if (canvas.HitTest(ScrollBarBounds, x, y)
                 && contentHeight > ContentBounds.Height) return true;
             if (!canvas.HitTest(ContentBounds, x, y)) return false;
             float px = canvas.ToVirtualX(x);
@@ -1259,75 +1300,6 @@ namespace PX86.Menus.ConsoleSettings
 
         private static bool Contains(UIRect bounds, float x, float y) =>
             x >= bounds.X && x < bounds.X + bounds.Width && y >= bounds.Y && y < bounds.Y + bounds.Height;
-
-        private static bool HitRowControl(Row row, float x, float y, float rowY)
-        {
-            switch (row.Type)
-            {
-                case Kind.Toggle:
-                    return Contains(new UIRect(InputX, rowY + 4, 106, 25), x, y);
-                case Kind.HexOverride:
-                    return Contains(new UIRect(InputX, rowY + 4, 215, 25), x, y)
-                        || Contains(new UIRect(381, rowY + 4, 74, 25), x, y);
-                case Kind.ScreenLayout:
-                    for (int i = 0; i < row.Options.Length; i++)
-                        if (Contains(ScreenLayoutBounds(y: rowY, index: i), x, y)) return true;
-                    return false;
-                case Kind.Choice:
-                    for (int i = 0; i < row.Options.Length; i++)
-                        if (Array.IndexOf(row.DisabledOptions, row.Options[i]) < 0 && Contains(ChoiceBounds(row, rowY, i), x, y)) return true;
-                    return false;
-                case Kind.Path:
-                    return Contains(new UIRect(433, rowY + 4, 30, 25), x, y);
-                case Kind.Slider:
-                    return Contains(new UIRect(InputX, rowY + 4, 249, 25), x, y);
-                case Kind.Number:
-                    return Contains(new UIRect(InputX, rowY + 4, 129, 25), x, y);
-                case Kind.NumberPair:
-                    return Contains(new UIRect(InputX, rowY + 4, 230, 25), x, y);
-                case Kind.IPv4Override:
-                    return Contains(new UIRect(InputX, rowY + 4, 207, 25), x, y) || Contains(new UIRect(370, rowY + 4, 95, 25), x, y);
-                case Kind.TextField:
-                    return Contains(new UIRect(InputX, rowY + 4, 303, 25), x, y);
-                case Kind.NumberToggle:
-                    return Contains(new UIRect(InputX, rowY + 4, 230, 25), x, y);
-                case Kind.ActionToggle:
-                    return Contains(new UIRect(284, rowY + 4, 101, 25), x, y);
-                case Kind.Dropdown:
-                    return Contains(new UIRect(InputX, rowY + 4, 303, 25), x, y);
-                case Kind.Key:
-                    return Contains(new UIRect(InputX, rowY + 4, 112, 25), x, y);
-                case Kind.PartialStick:
-                    return Contains(new UIRect(InputX, rowY + 4, 112, 25), x, y)
-                        || Contains(new UIRect(279, rowY + 4, 133, 25), x, y);
-                case Kind.DualStickLevels:
-                    return Contains(StickLevelBounds(rowY, 0), x, y) || Contains(StickLevelBounds(rowY, 1), x, y);
-                case Kind.DualStickPartials:
-                    return Contains(StickPartialKeyBounds(rowY, 0), x, y) || Contains(StickPartialKeyBounds(rowY, 1), x, y)
-                        || Contains(StickPartialLevelBounds(rowY, 0), x, y) || Contains(StickPartialLevelBounds(rowY, 1), x, y);
-                case Kind.Bindings:
-                    for (int i = 0; i < row.Bindings.Length; i++)
-                        if (Contains(BindingField(row, rowY, i), x, y)) return true;
-                    return false;
-                case Kind.PositionedBindings:
-                    for (int i = 0; i < row.Positions.Length; i++)
-                        if (Contains(PositionField(row, rowY, i), x, y)) return true;
-                    return false;
-                case Kind.EntryList:
-                    return Contains(new UIRect(51, rowY + 27, 412, row.Height - 30), x, y);
-                case Kind.CheckList:
-                    return Contains(new UIRect(57, rowY + 33, 400, row.Height - 33), x, y);
-                case Kind.ActionButtons:
-                    for (int index = 0; index < row.Options.Length; index++)
-                        if (Contains(ActionButtonBounds(rowY, row.Options.Length, index), x, y) &&
-                            (index >= row.ActionEnabled.Length || row.ActionEnabled[index]())) return true;
-                    return false;
-                case Kind.Button:
-                    return Contains(new UIRect(InputX, rowY + 4, 120, 25), x, y);
-                default:
-                    return false;
-            }
-        }
 
         private void BeginEdit(Row row, string? key = null)
         {
@@ -1389,7 +1361,12 @@ namespace PX86.Menus.ConsoleSettings
 
         private void CommitCapture()
         {
-            if (captureKeys.Count > 0) Set(captureKey, string.Join("+", captureKeys.Select(KeyName)));
+            if (captureKeys.Count > 0)
+            {
+                Func<int, string> format = capturing?.StoreVirtualKeys == true ? Input.HostKeyboard.NameOf : KeyName;
+                if (capturing is { Type: Kind.PositionedBindings, StoreVirtualKeys: true }) captureKeys.RemoveRange(0, captureKeys.Count - 1);
+                Set(captureKey, string.Join("+", captureKeys.Select(format)));
+            }
             capturing = null;
             captureKey = string.Empty;
             captureKeys.Clear();
@@ -1403,10 +1380,17 @@ namespace PX86.Menus.ConsoleSettings
             return true;
         }
 
-        public virtual bool CapturesSettingsKeyboard() => editing != null || capturing != null || openDropdown != null;
+        public virtual bool CapturesSettingsKeyboard() => editing != null || capturing != null || openDropdown != null ||
+            pickerPort >= 0 || padCaptureDevice != null;
 
         public virtual bool OnSettingsKeyDown(int key, bool controlDown)
         {
+            if (pickerPort >= 0)
+            {
+                if (key == 27) ClosePicker();
+                return true;
+            }
+            if (PadCaptureKey(key)) return true;
             if (openDropdown != null)
             {
                 if (key == 27 || key == 13) { openDropdown = null; return true; }
@@ -1466,7 +1450,7 @@ namespace PX86.Menus.ConsoleSettings
             }
             else if (row.Type == Kind.TextField)
             {
-                string text = new((previous + input).Where(c => !char.IsControl(c) && c != '"' && c != '\r' && c != '\n').Take(180).ToArray());
+                string text = new((previous + input).Where(c => !char.IsControl(c) && c != '"' && c != '\r' && c != '\n').Take(row.Masked ? 2048 : 180).ToArray());
                 Set(editingValueKey, text, false);
             }
             else if (row.Type == Kind.Number || row.Type == Kind.NumberPair || row.Type == Kind.NumberToggle)

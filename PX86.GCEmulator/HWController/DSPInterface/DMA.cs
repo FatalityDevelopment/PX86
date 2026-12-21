@@ -64,7 +64,7 @@ namespace PX86.GCEmulator.HWController
                         RAM.ResolveGpuWrites(ARAMMainAddress, 32);
                         if (ARAMDirection != 0)
                         {
-                            Array.Copy(RAM.ARAM, aram, RAM.MAIN_RAM, main, 8);
+                            new ReadOnlySpan<uint>(RAM.ARAM + aram, 8).CopyTo(new Span<uint>(RAM.MAIN_RAM + main, 8));
                             RAM.MarkGXMainRamWrite(ARAMMainAddress, 32);
                             if (HWController.Gekko.runState->ReservationValid &&
                                 HWController.Gekko.runState->ReservationAddress == ARAMMainAddress)
@@ -72,11 +72,11 @@ namespace PX86.GCEmulator.HWController
                         }
                         else
                         {
-                            Array.Copy(RAM.MAIN_RAM, main, RAM.ARAM, aram, 8);
+                            new ReadOnlySpan<uint>(RAM.MAIN_RAM + main, 8).CopyTo(new Span<uint>(RAM.ARAM + aram, 8));
                             // AR_INFO mode 4 mirrors the lower 4 MiB into the
                             // next 4 MiB bank; other addresses stay independent.
                             if (ARAMMode == 4 && ARAMAddress < 0x400000)
-                                Array.Copy(RAM.MAIN_RAM, main, RAM.ARAM, aram + 0x400000 / 4, 8);
+                                new ReadOnlySpan<uint>(RAM.MAIN_RAM + main, 8).CopyTo(new Span<uint>(RAM.ARAM + aram + 0x400000 / 4, 8));
                         }
                         break;
                     case 1:

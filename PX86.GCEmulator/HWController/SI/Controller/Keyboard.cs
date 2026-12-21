@@ -8,6 +8,7 @@ namespace PX86.GCEmulator.HWController
         private readonly object inputSync = new();
         private readonly bool[] pressed = new bool[256];
         private readonly int[][] bindings = new int[24][];
+        private volatile bool disabled;
         private int leftStickLevel = 100;
         private int rightStickLevel = 100;
         private int leftStickPartial = 50;
@@ -62,6 +63,8 @@ namespace PX86.GCEmulator.HWController
                         PreviousNames[i] is string previous && stored.TryGetValue(previous, out value) ? value : Defaults[i];
                     bindings[i] = ParseBinding(text);
                 }
+                // In Controllers mode the host pads drive the ports, not the keyboard.
+                disabled = PX86.Input.ControllerSettings.UsesControllers("GameCube");
                 leftStickLevel = ReadPercent(stored, "left_stick_input_level", 100);
                 rightStickLevel = ReadPercent(stored, "right_stick_input_level", 100);
                 leftStickPartial = ReadPercent(stored, "left_stick_partial_level", 50);
@@ -87,7 +90,7 @@ namespace PX86.GCEmulator.HWController
         private void SetKey(int key, bool down)
         {
             key = key switch { 0xA0 or 0xA1 => 0x10, 0xA2 or 0xA3 => 0x11, 0xA4 or 0xA5 => 0x12, _ => key };
-            if ((uint)key >= (uint)pressed.Length) return;
+            if ((uint)key >= (uint)pressed.Length || disabled) return;
             lock (inputSync)
             {
                 if (pressed[key] == down) return;

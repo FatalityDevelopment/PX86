@@ -49,11 +49,15 @@ namespace PX86.GCEmulator.Gekko
         }
         internal static readonly int TbSyncOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->TbSyncCycles));
         internal static readonly int RealSliceEndOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->RealSliceEnd));
-        // RAX = TB ticks since the last sync: (phase + Cycles - TbSync) / 12
+        // RAX = TB ticks since the last sync: (phase + Cycles + retiredBefore - TbSync) / 12
         // (the operand is below 2^32 within a slice; exact reciprocal). RDX clobbered.
-        private void EmitElapsedTicks()
+        private void EmitElapsedTicks(int retiredBefore)
         {
-            Bytes(0x48, 0x8b, 0x83); Dword(JITx86_Gekko.Layout.Cycles);
+            // A read inside a section sees its preceding instructions even
+            // though their cycles retire together at the section boundary.
+            if (retiredBefore == 0) Bytes(0x48, 0x89, 0xf8); // mov rax,rdi
+            else if (retiredBefore <= 127) Bytes(0x48, 0x8d, 0x47, (byte)retiredBefore);
+            else { Bytes(0x48, 0x8d, 0x87); Dword(retiredBefore); } // lea rax,[rdi+prefix]
             Bytes(0x48, 0x2b, 0x83); Dword(TbSyncOffset);
             Bytes(0x0f, 0xb6, 0x93); Dword(JITx86_Gekko.Layout.TimeBasePhase);
             Bytes(0x01, 0xd0);                                       // add eax,edx
@@ -61,9 +65,9 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x48, 0x0f, 0xaf, 0xc2);                           // imul rax,rdx
             Bytes(0x48, 0xc1, 0xe8, 35);                             // shr rax,35
         }
-        private void EmitReadTimeBase(int spr)
+        private void EmitReadTimeBase(int spr, int retiredBefore)
         {
-            EmitElapsedTicks();
+            EmitElapsedTicks(retiredBefore);
             Bytes(0x48, 0x03, 0x83); Dword(JITx86_Gekko.Layout.TimeBase);
             if (spr == 269) Bytes(0x48, 0xc1, 0xe8, 32);
         }
@@ -397,14 +401,14 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);         // retire the prefix
+            Bytes(0x48, 0x01, 0xc7); // add rdi,rax: retire the prefix
             Bytes(0x8b, 0x83); Dword(HandlerPCOffset);                             // eax = PC
             ExitChain();
             foreach (int edge in handlerCodeExitEdges) Patch(edge, length);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
             Bytes(0xff, 0xc0);
-            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
+            Bytes(0x48, 0x01, 0xc7); // add rdi,rax
             Bytes(0x8b, 0x83); Dword(HandlerPCOffset);
             Bytes(0x83, 0xc0, 4);
             ExitChain();
@@ -431,7 +435,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x89, 0x83); Dword(ExceptionCauseOffset());
             Patch(noCause, length);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
+            Bytes(0x48, 0x01, 0xc7); // add rdi,rax
             Bytes(0x4c, 0x89, 0xd8); Bytes(0x48, 0xc1, 0xe8, 32);                 // eax = PC
             ExitChain();
         }
@@ -446,7 +450,7 @@ namespace PX86.GCEmulator.Gekko
             CallHost((long)(delegate* unmanaged[Cdecl]<int, void>)&JITx86_Gekko.SwitchCompileMode);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x44, 0x89, 0xd8); Bytes(0xc1, 0xe8, 23);
-            Bytes(0x48, 0x01); RbxOperand(0, JITx86_Gekko.Layout.Cycles);
+            Bytes(0x48, 0x01, 0xc7); // add rdi,rax
             Bytes(0x4c, 0x89, 0xd8); Bytes(0x48, 0xc1, 0xe8, 32);
             ExitChain();
         }

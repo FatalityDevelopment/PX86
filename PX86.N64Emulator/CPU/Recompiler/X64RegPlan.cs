@@ -36,13 +36,18 @@ namespace PX86.N64Emulator
             public int HotAluGpr;
             public bool AllowHotAluReuse;
             public bool DeferDirectLoadCount;
-            // RSP compiler only: the scalar pipeline masks (RspState.ScalarStage0/1) as
-            // they stand at the emission point, when every path reaching it agrees.
-            // Tracked (and folded) only on X86BlockBuilder's straight-line emission path.
+            // RSP compiler only. A control-flow merge invalidates the known issue stages.
             public bool StageTracking;
-            public bool StageS0Known, StageS1Known;
-            public uint StageS0, StageS1;
-            public void ForgetStage() => StageS0Known = StageS1Known = false;
+            internal RSP.Pipeline Stages;
+            internal int KnownStages;
+            internal int PairEnd = -1;
+            public void ForgetStage()
+            {
+                KnownStages = 0;
+                PairEnd = -1;
+                Stages = new RSP.Pipeline { S0 = uint.MaxValue, S1 = uint.MaxValue,
+                    V0 = uint.MaxValue, V1 = uint.MaxValue, V2 = uint.MaxValue };
+            }
             public readonly int[] MemoryBaseUses = new int[32];
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

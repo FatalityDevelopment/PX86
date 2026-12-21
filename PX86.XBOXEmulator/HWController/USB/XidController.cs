@@ -62,8 +62,36 @@ namespace PX86.XBOXEmulator.HWController
                 active = next;
             }
         }
+        // Host pads in the four controller ports (Controllers input mode); the keyboard drives port 1 otherwise.
+        internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.Xbox.Console, PX86.Menus.ConsoleSettings.Xbox.Pad);
+        // Digital-button bits for each layout control, in Xbox.Pad order (analog buttons, sticks and triggers have none).
+        private static readonly uint[] PadDigital = [0, 0, 0, 0, 0, 0, 0x20, 0x10, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08];
+        private const int LeftUp = 14, LeftDown = 15, LeftLeft = 16, LeftRight = 17, RightUp = 18, RightDown = 19, RightLeft = 20, RightRight = 21, TriggerL = 22, TriggerR = 23;
+        private readonly int port;
+
+        internal XidController(int port = 0) => this.port = port;
+
+        private static short StickAxis(int port, int negative, int positive) =>
+            (short)Math.Clamp((int)MathF.Round(Pads.Axis(port, negative, positive) * 32767f), -32768, 32767);
+
+        // The port's host pad as an XID report: analog face buttons and triggers keep their levels.
+        private void ReadPadReport(Span<byte> report)
+        {
+            Pads.Poll();
+            report.Clear(); report[1] = 20;
+            report[2] = (byte)Pads.Buttons(port, PadDigital);
+            for (int i = 0; i < 6; i++) report[4 + i] = Pads.LevelByte(port, i);
+            report[10] = Pads.LevelByte(port, TriggerL);
+            report[11] = Pads.LevelByte(port, TriggerR);
+            BinaryPrimitives.WriteInt16LittleEndian(report[12..], StickAxis(port, LeftLeft, LeftRight));
+            BinaryPrimitives.WriteInt16LittleEndian(report[14..], StickAxis(port, LeftDown, LeftUp));
+            BinaryPrimitives.WriteInt16LittleEndian(report[16..], StickAxis(port, RightLeft, RightRight));
+            BinaryPrimitives.WriteInt16LittleEndian(report[18..], StickAxis(port, RightDown, RightUp));
+        }
+
         internal void ReadReport(Span<byte> report)
         {
+            if (Pads.Active) { ReadPadReport(report); return; }
             lock (inputSync)
             {
                 uint state = active | pending; pending = 0;

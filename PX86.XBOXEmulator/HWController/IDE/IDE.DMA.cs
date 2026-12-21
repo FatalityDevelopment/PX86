@@ -57,12 +57,16 @@ namespace PX86.XBOXEmulator.HWController
             bool end = false;
             // PRDs describe a physical scatter/gather list; each entry is <=64 KiB
             // and may not cross a 64 KiB boundary. Never follow descriptors outside RAM.
-            for (int i = 0; i < count; i++)
+            // Whole runs per media access (up to the 64 KiB buffer), not one
+            // host call per sector: the guest sees the same data and state.
+            for (int i = 0; i < count;)
             {
-                if (!writing && operation != 7 && !ReadMedia(operation == 6, (long)lba * unit, unit))
+                int run = operation is 3 or 4 or 6 ? Math.Min(count - i, buffer.Length / unit) : 1;
+                int bytes = run * unit;
+                if (!writing && operation != 7 && !ReadMedia(operation == 6, (long)lba * unit, bytes))
                 { DMAError(d); return; }
                 int copied = 0;
-                while (copied < unit)
+                while (copied < bytes)
                 {
                     if (available == 0)
                     {
@@ -73,7 +77,7 @@ namespace PX86.XBOXEmulator.HWController
                         if ((address & 1) != 0 || (address & 0xFFFF) + available > 0x10000 || (ulong)address + available > Memory.RAM.SIZE_RAM)
                         { DMAError(d); return; }
                     }
-                    int chunk = (int)Math.Min(available, (uint)(unit - copied));
+                    int chunk = (int)Math.Min(available, (uint)(bytes - copied));
                     fixed (byte* data = buffer)
                     {
                         int status = writing ? cpu.memory.ReadDMA(address, data + copied, chunk) :
@@ -82,8 +86,10 @@ namespace PX86.XBOXEmulator.HWController
                     }
                     address += (uint)chunk; available -= (uint)chunk; copied += chunk;
                 }
-                if (writing && operation != 8 && !WriteMedia((long)lba * unit, unit)) { DMAError(d); return; }
-                if (operation is 3 or 4) NextSector(d); else lba++;
+                if (writing && operation != 8 && !WriteMedia((long)lba * unit, bytes)) { DMAError(d); return; }
+                for (int n = 0; n < run; n++)
+                    if (operation is 3 or 4) NextSector(d); else lba++;
+                i += run;
             }
             bmStatus &= 0xFE;
             if (operation == 8) { CompleteModeSelect(d); return; }

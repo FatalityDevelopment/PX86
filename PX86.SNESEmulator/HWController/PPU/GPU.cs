@@ -270,6 +270,7 @@ namespace PX86.SNESEmulator.HWController
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = gpuPipelineLayout };
                 VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out gpuPipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(shader);
                 if (build != VkResult.Success)
                     return -2;
@@ -287,9 +288,9 @@ namespace PX86.SNESEmulator.HWController
             {
                 int fieldBase = frameInterlace && field ? GPUFieldBytes : 0;
                 gpuSnapshot[GPUFieldBytes * 2] = (byte)((frameInterlace ? 1 : 0) | (field ? 2 : 0));
-                Buffer.BlockCopy(RAM.VRAM, 0, gpuSnapshot, fieldBase, 65536);
-                Buffer.BlockCopy(RAM.CGRAM, 0, gpuSnapshot, fieldBase + 65536, 512);
-                Buffer.BlockCopy(RAM.OAM, 0, gpuSnapshot, fieldBase + 66048, 544);
+                new ReadOnlySpan<byte>(RAM.VRAM, 65536).CopyTo(gpuSnapshot.AsSpan(fieldBase));
+                new ReadOnlySpan<byte>(RAM.CGRAM, 512).CopyTo(gpuSnapshot.AsSpan(fieldBase + 65536));
+                new ReadOnlySpan<byte>(RAM.OAM, 544).CopyTo(gpuSnapshot.AsSpan(fieldBase + 66048));
                 Buffer.BlockCopy(ppu.Registers, 0, gpuSnapshot, fieldBase + 66592, 52);
 
                 for (int layer = 0; layer < 4; layer++)
@@ -393,6 +394,7 @@ namespace PX86.SNESEmulator.HWController
             api.vkCmdBlitImage(command, mode >= 2 ? upscaledImage : gpuOutput, VkImageLayout.TransferSrcOptimal,
                 images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, mode == 0 ? VkFilter.Nearest : VkFilter.Linear);
 
+            if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
                 VkPipelineStageFlags2.None, VkAccessFlags2.None);

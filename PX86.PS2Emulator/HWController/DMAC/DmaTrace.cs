@@ -58,25 +58,20 @@ namespace PX86.PS2Emulator.HWController
         public static byte CurrentChannel = NoChannel;
 
         // ---- watch ----
-        private static uint[] watchBacking;
+        private static uint* watchBacking;
         private static nuint watchPtr;
         private static uint watchStart;
         private static uint watchEnd;
         public static long WatchHits;
 
-        public static void SetDMAWatch(uint[] backing, uint address) => SetDMAWatch(backing, address, address + 16u);
+        public static void SetDMAWatch(uint* backing, uint address) => SetDMAWatch(backing, address, address + 16u);
 
-        public static void SetDMAWatch(uint[] backing, uint start, uint stop)
+        public static void SetDMAWatch(uint* backing, uint start, uint stop)
         {
             watchBacking = backing;
             watchStart = start;
             watchEnd = stop > start ? stop : start + 16u;
-            watchPtr = 0;
-            if (backing != null)
-            {
-                fixed (uint* p = backing)
-                    watchPtr = (nuint)p;   // RAM.EE / RAM.IOP / RAM.EE_SCRATCHPAD are pinned for process lifetime
-            }
+            watchPtr = (nuint)backing;
             WatchHits = 0;
             RefreshNativeActive();
             ConsoleOutput.PrintLine(ConsoleColor.Magenta, backing == null
@@ -91,10 +86,6 @@ namespace PX86.PS2Emulator.HWController
         // Pointer-form check used by the native copy primitives (destination base pointer).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool WatchesPtr(nuint dstPtr) => watchPtr != 0 && dstPtr == watchPtr;
-
-        // Array-form check for managed writers.
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool WatchesArray(uint[] backing) => watchBacking != null && ReferenceEquals(backing, watchBacking);
 
         private struct Entry
         {
@@ -131,12 +122,12 @@ namespace PX86.PS2Emulator.HWController
         private static readonly uint[] EeChannelBases =
             { 0x8000, 0x9000, 0xA000, 0xB000, 0xB400, 0xC000, 0xC400, 0xC800, 0xD000, 0xD400 };
 
-        public static string BlockName(uint[] backing)
+        public static string BlockName(uint* backing)
         {
-            if (ReferenceEquals(backing, RAM.EE)) return "EE";
-            if (ReferenceEquals(backing, RAM.IOP)) return "IOP";
-            if (ReferenceEquals(backing, RAM.EE_SCRATCHPAD)) return "SPR";
-            return backing?.GetType().Name ?? "?";
+            if (backing == RAM.EE) return "EE";
+            if (backing == RAM.IOP) return "IOP";
+            if (backing == RAM.EE_SCRATCHPAD) return "SPR";
+            return "?";
         }
 
         // ---------------------------------------------------------------- EE RAM ring
@@ -154,10 +145,10 @@ namespace PX86.PS2Emulator.HWController
         // Native copy primitives: dstPtr already matched WatchesPtr.
         public static void WatchWrite(uint dst, uint bytes, uint src, byte srcKind, string file, int line)
         {
-            uint[] backing = watchBacking;
+            uint* backing = watchBacking;
             if (backing == null || bytes == 0)
                 return;
-            uint mask = (uint)(backing.Length << 2) - 1u;
+            uint mask = (uint)(RAM.Words(backing) << 2) - 1u;
             dst &= mask;
             if (dst >= watchEnd || dst + bytes <= watchStart)
                 return;
@@ -171,14 +162,14 @@ namespace PX86.PS2Emulator.HWController
 
         // Managed word / byte-lane writers: `backing` is the array being written.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void NoteWord(uint[] backing, uint byteOffset, uint bytes, uint value,
+        public static void NoteWord(uint* backing, uint byteOffset, uint bytes, uint value,
             [CallerFilePath] string file = "", [CallerLineNumber] int line = 0)
         {
-            if (watchBacking != null && ReferenceEquals(backing, watchBacking))
+            if (watchBacking != null && backing == watchBacking)
                 WatchWrite(byteOffset, bytes, value, SrcWord, file, line);
         }
 
-        private static void Fill(ref Entry e, uint[] backing, string block, uint dst, uint bytes, uint src, byte srcKind, string file, int line)
+        private static void Fill(ref Entry e, uint* backing, string block, uint dst, uint bytes, uint src, byte srcKind, string file, int line)
         {
             e.Seq = ++sequence;
             e.Block = block;
@@ -219,8 +210,8 @@ namespace PX86.PS2Emulator.HWController
             }
 
             uint w = dst >> 2;
-            e.Data0 = w + 1 < (uint)backing.Length ? backing[w] | ((ulong)backing[w + 1] << 32) : 0ul;
-            e.Data1 = w + 3 < (uint)backing.Length ? backing[w + 2] | ((ulong)backing[w + 3] << 32) : 0ul;
+            e.Data0 = w + 1 < (uint)RAM.Words(backing) ? backing[w] | ((ulong)backing[w + 1] << 32) : 0ul;
+            e.Data1 = w + 3 < (uint)RAM.Words(backing) ? backing[w + 2] | ((ulong)backing[w + 3] << 32) : 0ul;
         }
 
         public static string ChannelName(byte channel)

@@ -14,6 +14,29 @@ namespace PX86.PS2Emulator.VU.VU1
 {
     public static unsafe partial class VU1_JITx86
     {
+        // smartV2 Q result due (PendingQValid set, the countdown run out): what SmartAge's
+        // CommitQ does -- Q, its D/I STATUS bits into STATUS and the four STATUS pipe
+        // entries, PendingQValid cleared. Two scratch registers.
+        private static void EmitInlineCommitQ(X64Emitter x, X64Reg bits, X64Reg tmp)
+        {
+            x.Mov32(tmp, Reg.State, St.PendingQ);
+            x.MovMem32(Reg.Vu, Vu.Q, tmp);
+            x.Mov32(bits, Reg.State, St.PendingQStatus);
+            x.And32Imm(bits, 0xC30);
+            x.Mov32(tmp, Reg.Vu, Vu.STATUS);
+            x.And32Imm(tmp, 0xFCF);
+            x.Or32RegReg(tmp, bits);
+            x.MovMem32(Reg.Vu, Vu.STATUS, tmp);
+            for (int k = 0; k < 4; k++)
+            {
+                x.Mov32(tmp, Reg.Vu, Vu.StatusPipe + 4 * k);
+                x.And32Imm(tmp, 0xFCF);
+                x.Or32RegReg(tmp, bits);
+                x.MovMem32(Reg.Vu, Vu.StatusPipe + 4 * k, tmp);
+            }
+            x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
+        }
+
         public static int SmartCompiledPrograms { get; private set; }
         public static int SmartCompiledPairs { get; private set; }
 
@@ -3732,7 +3755,53 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Mov64(RCX, Reg.State, St.SmartEventLimit);
                 x.Sub64RegReg(RCX, R10);
                 if (nowOffset != 0) x.Add64Imm(RCX, nowOffset);
-                EmitCallRoutine(x, SmartAgeSlot);
+                if (_smartV2Emit)
+                {
+                    // SmartAge inline while nothing commits (Q or P still counting down past
+                    // now): the routine's own steps -- the gap since SmartAgeCycle off both
+                    // countdowns, saturating -- with no call. A Q result finishing now (or a
+                    // gap past 2^31) calls the routine, which publishes it; nothing has been
+                    // written by then.
+                    var slow = new System.Collections.Generic.List<int>(2);
+                    x.MovReg64Reg64(RAX, RCX);
+                    x.Sub64(RAX, Reg.State, St.SmartAgeCycle);
+                    int noGap = x.JbeRel32Placeholder();
+                    x.Cmp64Imm(RAX, 0x7FFFFFFF);
+                    slow.Add(x.JaRel32Placeholder());
+                    x.MovMem64(Reg.State, St.SmartAgeCycle, RCX);
+                    x.Mov32(RDX, Reg.State, St.PBusy);
+                    x.Cmp32Imm(RDX, 0);
+                    int pIdle = x.JleRel32Placeholder();
+                    x.Sub32RegReg(RDX, RAX);
+                    int pStill = x.JgRel32Placeholder();
+                    x.Xor32RegReg(RDX, RDX);
+                    x.PatchRel32(pStill, x.Position);
+                    x.MovMem32(Reg.State, St.PBusy, RDX);
+                    x.PatchRel32(pIdle, x.Position);
+                    x.Mov32(RDX, Reg.State, St.QBusy);
+                    x.Cmp32Imm(RDX, 0);
+                    int qIdle = x.JleRel32Placeholder();
+                    x.Sub32RegReg(RDX, RAX);
+                    int qStill = x.JgRel32Placeholder();
+                    // Q runs out: zero it and publish a result that is due.
+                    x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+                    x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+                    int noResult = x.JzRel32Placeholder();
+                    EmitInlineCommitQ(x, RAX, RDX);
+                    x.PatchRel32(noResult, x.Position);
+                    int qDone = x.JmpRel32Placeholder();
+                    x.PatchRel32(qStill, x.Position);
+                    x.MovMem32(Reg.State, St.QBusy, RDX);
+                    x.PatchRel32(qDone, x.Position);
+                    x.PatchRel32(qIdle, x.Position);
+                    int aged = x.JmpRel32Placeholder();
+                    foreach (int j in slow) x.PatchRel32(j, x.Position);
+                    EmitCallRoutine(x, SmartAgeSlot);
+                    x.PatchRel32(aged, x.Position);
+                    x.PatchRel32(noGap, x.Position);
+                }
+                else
+                    EmitCallRoutine(x, SmartAgeSlot);
                 x.PatchRel32(pipesIdle, x.Position);
             }
             EmitXgkickBeforeStore(x, in p, smart: true, nowOffset);

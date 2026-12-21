@@ -2,7 +2,7 @@ using System.IO;
 
 namespace PX86.GBCEmulator.HWController
 {
-    public sealed partial class PPU 
+    public sealed unsafe partial class PPU 
     {
         public byte[] DumpState()
         {
@@ -74,11 +74,11 @@ namespace PX86.GBCEmulator.HWController
             dirtyWordCount = 0;
             commandCount = 1;
             commands[0] = new GPUCommand(uint.MaxValue, 0);
-            for (int i = 0; i < bus.ram.VRAM.Length; i++)
+            for (int i = 0; i < Memory.RAM.SIZE_VRAM; i++)
                 RecordWrite(i, bus.ram.VRAM[i]);
-            for (int i = 0; i < bus.ram.OAM.Length; i++)
+            for (int i = 0; i < Memory.RAM.SIZE_OAM; i++)
                 RecordWrite(0x4000 + i, bus.ram.OAM[i]);
-            for (int i = 0; i < bus.ram.Palette.Length; i++)
+            for (int i = 0; i < Memory.RAM.SIZE_Palette; i++)
                 RecordWrite(0x40A0 + i, bus.ram.Palette[i]);
             Mode = restoredMode;
         }

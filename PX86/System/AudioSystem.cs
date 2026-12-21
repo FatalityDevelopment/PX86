@@ -31,6 +31,20 @@ namespace PX86
         public readonly NativeQueueState* NativeState;
         public readonly int* Samples;
         private AudioOutput output = null!;
+        internal int SampleRate => output?.SampleRate ?? 0;
+
+        // Guest audio writes, including native producers, are the common
+        // media clock. Preserve elapsed samples across a DAC rate change.
+        private long captureBase;
+        internal long CaptureTime
+        {
+            get
+            {
+                int rate = SampleRate;
+                uint position = unchecked((uint)Volatile.Read(ref NativeState->WriteFrame));
+                return Volatile.Read(ref captureBase) + (rate > 0 ? position * 48000L / rate : 0);
+            }
+        }
 
         public AudioSystem()
         {
@@ -78,14 +92,18 @@ namespace PX86
                 return 0;
             }
 
-            Stop();
+            // Games can change their DAC rate in flight.
+            long elapsed = CaptureTime;
+            CloseEndpoint();
             DroppedPCMFrames = 0;
             *NativeState = default;
+            Volatile.Write(ref captureBase, elapsed);
             UnderrunEvents = 0;
             AudioOutput next = new AudioOutput(this, sampleRate);
             int result = next.Init();
             if (result != 0)
             {
+                GameConsole.Recorder.Stop();
                 next.Dispose();
                 Result = result;
                 return result;
@@ -120,6 +138,12 @@ namespace PX86
         }
 
         public void Stop()
+        {
+            GameConsole.Recorder.Stop();
+            CloseEndpoint();
+        }
+
+        private void CloseEndpoint()
         {
             if (output == null)
                 return;
@@ -289,6 +313,9 @@ namespace PX86
                 int read = owner.NativeState->ReadFrame;
                 int write = Volatile.Read(ref owner.NativeState->WriteFrame);
                 int available = write - read;
+                if (GameConsole.Recorder.Active && available > 0)
+                    GameConsole.Recorder.Audio(owner.samples, read, write, SampleRate, owner.captureBase,
+                        owner.Muted ? 0 : owner.Volume / 3276800f);
 
                 // Bound host-device latency without disturbing the emulated DSP timeline.
                 if (available > maximumQueuedFrames)
@@ -405,5 +432,3 @@ namespace PX86
         }
     }
 }
-
-

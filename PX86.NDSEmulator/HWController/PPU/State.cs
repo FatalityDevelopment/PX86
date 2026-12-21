@@ -69,7 +69,8 @@ namespace PX86.NDSEmulator.HWController
         // Reconstruct the previous approximation for existing rows on import.
         private void RestoreLegacyAffineReferences()
         {
-            fixed (byte* registers = RAM.ARM9_HW_REGS, frame = FrameState)
+            byte* registers = RAM.ARM9_HW_REGS;
+            fixed (byte* frame = FrameState)
             {
                 ReloadAffineReferences(registers);
                 int completed = Math.Min(ScreenHeight, line + (dotCycles >= 1606 ? 1 : 0));
@@ -93,8 +94,8 @@ namespace PX86.NDSEmulator.HWController
         private void CaptureScanline(int line)
         {
             int offset = ScanlineOffset + line * ScanlineStride;
-            fixed (byte* destination = FrameState, registers = RAM.ARM9_HW_REGS,
-                palette = RAM.Palette, oam = RAM.OAM)
+            byte* registers = RAM.ARM9_HW_REGS, palette = RAM.Palette, oam = RAM.OAM;
+            fixed (byte* destination = FrameState)
             {
                 byte* scanline = destination + offset;
                 Buffer.MemoryCopy(registers, scanline, 0x80, 0x80);
@@ -149,8 +150,7 @@ namespace PX86.NDSEmulator.HWController
             ushort* pixels = stackalloc ushort[ScreenWidth];
             if ((registers[0x240 + bank] & 0x87) == 0x80)
             {
-                fixed (byte* vram = RAM.VRAM)
-                    Buffer.MemoryCopy(vram + bank * 0x20000 + scanline * ScreenWidth * 2,
+                Buffer.MemoryCopy(RAM.VRAM + bank * 0x20000 + scanline * ScreenWidth * 2,
                         pixels, ScreenWidth * 2, ScreenWidth * 2);
             }
             else new Span<ushort>(pixels, ScreenWidth).Clear();
@@ -162,11 +162,50 @@ namespace PX86.NDSEmulator.HWController
             return 0;
         }
 
+        // The 3D engine starts rendering the swapped polygon list 48 lines
+        // before line 0 and reads texture and texture-palette VRAM from then
+        // on. Software may upload the next list's textures afterwards, so the
+        // banks mapped for 3D (A-G) and their assignment are latched here and
+        // kept by the VBlank snapshot. Geometry header words 2-3 hold the
+        // assignment; banks are copied once per frame either here or at VBlank.
+        public const int TextureLatchLine = Scanlines - 48;
+        public const int TextureBanksOffset = GeometryOffset + 8;
+        private static readonly int[] TextureBankOffset = [0, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000];
+        private static readonly int[] TextureBankSize = [0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000];
+
+        private void LatchTextureMemory()
+        {
+            byte* vram = RAM.VRAM, registers = RAM.ARM9_HW_REGS;
+            fixed (byte* frame = FrameState)
+            {
+                byte* banks = frame + TextureBanksOffset;
+                for (int bank = 0; bank < 7; bank++)
+                {
+                    byte control = registers[0x240 + bank];
+                    banks[bank] = control;
+                    if ((control & 0x87) == 0x83)
+                        Buffer.MemoryCopy(vram + TextureBankOffset[bank], frame + TextureBankOffset[bank], TextureBankSize[bank], TextureBankSize[bank]);
+                }
+                banks[7] = 0;
+            }
+        }
+
         public void CaptureVRAM(TLB tlb)
         {
-            fixed (byte* destination = FrameState, vram = RAM.VRAM, registers = RAM.ARM9_HW_REGS)
+            byte* vram = RAM.VRAM, registers = RAM.ARM9_HW_REGS;
+            fixed (byte* destination = FrameState)
             {
-                Buffer.MemoryCopy(vram, destination, RAM.VRAM.Length, RAM.VRAM.Length);
+                // A bank still mapped for 3D keeps its render-start contents.
+                // Banks remapped since then are copied live for the 2D engine.
+                byte* latched = destination + TextureBanksOffset;
+                int start = 0;
+                for (int bank = 0; bank < 7; bank++)
+                {
+                    if ((latched[bank] & 0x87) != 0x83 || (registers[0x240 + bank] & 0x87) != 0x83) continue;
+                    Buffer.MemoryCopy(vram + start, destination + start, TextureBankOffset[bank] - start, TextureBankOffset[bank] - start);
+                    start = TextureBankOffset[bank] + TextureBankSize[bank];
+                }
+                Buffer.MemoryCopy(vram + start, destination + start, RAM.SIZE_VRAM - start, RAM.SIZE_VRAM - start);
                 tlb.CopyDisplayMappings((int*)(destination + MappingOffset));
                 Buffer.MemoryCopy(registers + 0x240, destination + FrameMappingKeyOffset, 12, 12);
                 geometry.CopyRenderList((uint*)(destination + GeometryOffset));

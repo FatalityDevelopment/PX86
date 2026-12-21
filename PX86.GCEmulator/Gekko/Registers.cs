@@ -30,6 +30,6 @@ namespace PX86.GCEmulator.Gekko
         private GCHandle statePin;
         public RuntimeState* runState;
 
-        public uint[] execRAM = null!;
+        public uint* execRAM;
     }
 }

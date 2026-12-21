@@ -606,7 +606,7 @@ namespace PX86.XBOXEmulator.HWController
             surfaceTransfers[surfaceTransferCount++] = new SurfaceTransfer { Operation = 7, Width = 4, Height = 1,
                 Mask = (uint)timestamp, Value = (uint)(timestamp >> 32),
                 Destination = new Surface { Address = address, Pitch = 16, Bytes = 4 } };
-            reportCount++;
+            reportCount++; openReports.Add(address);
             // Console-written at publication, like a release: the guest sees
             // the previous record until the batch completes in guest time.
             TrackGpuResult(address, 16, gpuWritten: false);

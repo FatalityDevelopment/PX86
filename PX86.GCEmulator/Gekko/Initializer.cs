@@ -24,22 +24,8 @@ namespace PX86.GCEmulator.Gekko
 
             statePin = GCHandle.Alloc(state, GCHandleType.Pinned);
             runState = (RuntimeState*)statePin.AddrOfPinnedObject();
-            RegionCaches = [GEKKO_RAM_Cache, GEKKO_ROM_Cache, [], [], GEKKO_LOCKED_Cache];
-            RegionXCaches = [GEKKO_RAM_XCache, GEKKO_ROM_XCache, [], [], GEKKO_LOCKED_XCache];
-
-            ramInstructionPin = GCHandle.Alloc(GEKKO_RAM_Cache, GCHandleType.Pinned);
-            romInstructionPin = GCHandle.Alloc(GEKKO_ROM_Cache, GCHandleType.Pinned);
-            lockedInstructionPin = GCHandle.Alloc(GEKKO_LOCKED_Cache, GCHandleType.Pinned);
-            ramExecutionPin = GCHandle.Alloc(GEKKO_RAM_XCache, GCHandleType.Pinned);
-            romExecutionPin = GCHandle.Alloc(GEKKO_ROM_XCache, GCHandleType.Pinned);
-            lockedExecutionPin = GCHandle.Alloc(GEKKO_LOCKED_XCache, GCHandleType.Pinned);
-            ramInstructionPointer = (ICacheEntry*)ramInstructionPin.AddrOfPinnedObject();
-            romInstructionPointer = (ICacheEntry*)romInstructionPin.AddrOfPinnedObject();
-            lockedInstructionPointer = (ICacheEntry*)lockedInstructionPin.AddrOfPinnedObject();
-            ramExecutionPointer = (XCacheEntry*)ramExecutionPin.AddrOfPinnedObject();
-            romExecutionPointer = (XCacheEntry*)romExecutionPin.AddrOfPinnedObject();
-            lockedExecutionPointer = (XCacheEntry*)lockedExecutionPin.AddrOfPinnedObject();
-
+            RegionCaches = [GEKKO_RAM_Cache, GEKKO_ROM_Cache, null, null, GEKKO_LOCKED_Cache];
+            RegionXCaches = [GEKKO_RAM_XCache, GEKKO_ROM_XCache, null, null, GEKKO_LOCKED_XCache];
 
             InitializeExecTable();
             Reset();
@@ -50,7 +36,7 @@ namespace PX86.GCEmulator.Gekko
             JITx86_Gekko.Invalidate(this);
             Array.Clear(RAM.CPU_REGISTERS_GEKKO);
             Array.Clear(state);
-            Array.Clear(RAM.LOCKED_CACHE);
+            new Span<uint>(RAM.LOCKED_CACHE, (int)RAM.SIZE_LOCKED_CACHE / 4).Clear();
             tlb.InvalidateDataTranslations();
             tlb.InvalidateInstructionTranslations();
             InterruptPending = false;

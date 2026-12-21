@@ -14,7 +14,6 @@ namespace PX86.PS2Emulator.HWController
         private const uint SaveSpanStart = 0x8000u;
         private const uint SaveSpanEnd = 0xE060u; // exclusive; STADR is in the state extension below
         private static readonly uint[] EnableRegOffsets = { 0xF520u, 0xF590u };
-        private const int SavedRequestSize = 52;
 
         private static void WriteUInt32(byte[] data, ref int offset, uint value)
         {
@@ -57,36 +56,14 @@ namespace PX86.PS2Emulator.HWController
             return lo | (hi << 32);
         }
 
-        private static void WriteRequest(byte[] data, ref int offset, DmaRequest request)
+        // A legacy save's request, into its channel's block.
+        private static DmaRequest ReadLegacyRequest(byte[] data, ref int offset)
         {
-            WriteUInt64(data, ref offset, request.Sequence);
-            WriteInt32(data, ref offset, request.Channel);
-            WriteUInt32(data, ref offset, request.Madr);
-            WriteUInt32(data, ref offset, request.Qwc);
-            WriteUInt32(data, ref offset, request.Chcr);
-            WriteUInt32(data, ref offset, request.Tadr);
-            WriteUInt32(data, ref offset, request.Sadr);
-            data[offset++] = (byte)(request.Started ? 1 : 0);
-            data[offset++] = (byte)(request.ForceCompleteOnly ? 1 : 0);
-            data[offset++] = (byte)(request.CompletionScheduled ? 1 : 0);
-            data[offset++] = (byte)(request.DeviceArmed ? 1 : 0);
-            data[offset++] = (byte)(request.ChainTerminalAfterPayload ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainResume ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainMfifoResume ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainSkipTte ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainPlainPayloadResume ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainPayloadResume ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainDone ? 1 : 0);
-            data[offset++] = (byte)(request.VifChainResumeScheduled ? 1 : 0);
-            WriteUInt32(data, ref offset, request.VifChainChcr);
-            WriteUInt32(data, ref offset, request.VifChainTagAddr);
-        }
-
-        private DmaRequest ReadRequest(byte[] data, ref int offset)
-        {
-            DmaRequest request = RentRequest();
-            request.Sequence = ReadUInt64(data, ref offset);
-            request.Channel = ReadInt32(data, ref offset);
+            ulong sequence = ReadUInt64(data, ref offset);
+            int channel = ReadInt32(data, ref offset);
+            DmaRequest request = TakeBlock(channel);
+            request.Sequence = sequence;
+            request.Channel = channel;
             request.Madr = ReadUInt32(data, ref offset);
             request.Qwc = ReadUInt32(data, ref offset);
             request.Chcr = ReadUInt32(data, ref offset);
@@ -113,105 +90,73 @@ namespace PX86.PS2Emulator.HWController
         private void ClearRequestsForStateLoad()
         {
             for (int channel = 0; channel < 10; channel++)
-            {
-                if (activeRequests[channel] != null)
-                {
-                    ReturnRequest(activeRequests[channel]);
-                    activeRequests[channel] = null;
-                }
-
-                while (pending[channel].Count != 0)
-                    ReturnRequest(pending[channel].Dequeue());
-            }
+                activeRequests[channel] = default;
+            S->ActiveMask = 0;
+            S->PendingMask = 0;
+            for (int channel = 0; channel < 10; channel++)
+                Native->PendingCount[channel] = 0;
         }
+
+        // The state: the registers, the enable latches, DmacState as it stands, the MFIFO
+        // drain channel, D_ENABLE and STADR. Tagged, so a save from before the blittable
+        // layout still loads (LoadLegacyState).
+        private const ulong StateTag = 0x4C434D4431424D44ul;   // "DMB1DMCL"
 
         public byte[] DumpState()
         {
             int spanWords = (int)((SaveSpanEnd - SaveSpanStart) >> 2);
             int startWord = (int)(SaveSpanStart >> 2);
-
-            int size =
-                (spanWords * 4)
-                + (EnableRegOffsets.Length * 4)
-                + 32
-                + (10 * 8)
-                + 10
-                + (10 * 4)
-                + 10
-                + (10 * 9)
-                + 10
-                + 2
-                + 5;
-
-            for (int channel = 0; channel < 10; channel++)
-            {
-                size += 1;
-                if (activeRequests[channel] != null)
-                    size += SavedRequestSize;
-
-                size += 4 + (pending[channel].Count * SavedRequestSize);
-            }
-
+            int size = 8 + spanWords * 4 + EnableRegOffsets.Length * 4 + sizeof(DmacState) + 4 + 4 + 4;
             byte[] data = new byte[size];
             int offset = 0;
-
+            WriteUInt64(data, ref offset, StateTag);
             for (int i = 0; i < spanWords; i++)
                 WriteUInt32(data, ref offset, RAM.HW_REGS[startWord + i]);
-
             for (int i = 0; i < EnableRegOffsets.Length; i++)
                 WriteUInt32(data, ref offset, RAM.HW_REGS[EnableRegOffsets[i] >> 2]);
-
-            WriteUInt32(data, ref offset, activePumpMask);
-            WriteUInt32(data, ref offset, pendingStartMask);
+            new ReadOnlySpan<byte>(S, sizeof(DmacState)).CopyTo(data.AsSpan(offset));
+            offset += sizeof(DmacState);
             WriteInt32(data, ref offset, mfifoDrainChannel);
-            WriteInt32(data, ref offset, stallControl);
-            WriteInt32(data, ref offset, stallDrain);
             WriteUInt32(data, ref offset, enable);
-            WriteUInt64(data, ref offset, nextSequence);
-
-            for (int i = 0; i < 10; i++)
-                WriteUInt64(data, ref offset, dmaByteCredit[i]);
-
-            for (int i = 0; i < 10; i++)
-                data[offset++] = (byte)(scheduledCompletion[i] ? 1 : 0);
-
-            for (int i = 0; i < 10; i++)
-                WriteInt32(data, ref offset, completionDelay[i]);
-
-            for (int i = 0; i < 10; i++)
-                data[offset++] = (byte)(dmaActive[i] ? 1 : 0);
-
-            for (int i = 0; i < 10; i++)
-            {
-                data[offset++] = (byte)(terminalResumeRetired[i] ? 1 : 0);
-                WriteUInt32(data, ref offset, terminalResumeChcr[i]);
-                WriteUInt32(data, ref offset, terminalResumeTadr[i]);
-            }
-
-            for (int i = 0; i < 10; i++)
-                data[offset++] = (byte)(atomicResumeScheduled[i] ? 1 : 0);
-
-            data[offset++] = (byte)(ipu3ResumeScheduled ? 1 : 0);
-            data[offset++] = (byte)(ipu4ResumeScheduled ? 1 : 0);
-
-            for (int channel = 0; channel < 10; channel++)
-            {
-                DmaRequest active = activeRequests[channel];
-                data[offset++] = (byte)(active != null ? 1 : 0);
-                if (active != null)
-                    WriteRequest(data, ref offset, active);
-
-                WriteInt32(data, ref offset, pending[channel].Count);
-                foreach (DmaRequest request in pending[channel])
-                    WriteRequest(data, ref offset, request);
-            }
-
             WriteUInt32(data, ref offset, RAM.HW_REGS[0xE060 >> 2]);
-            data[offset++] = (byte)(gifDrainWait ? 1 : 0);
             return data;
         }
 
         public void LoadState(byte[] stateData)
+        {
+            int offset = 0;
+            if (stateData.Length < 8 || ReadUInt64(stateData, ref offset) != StateTag)
+            {
+                LoadLegacyState(stateData);
+                return;
+            }
+            int spanWords = (int)((SaveSpanEnd - SaveSpanStart) >> 2);
+            int startWord = (int)(SaveSpanStart >> 2);
+            ClearRequestsForStateLoad();
+            for (int i = 0; i < spanWords; i++)
+                RAM.HW_REGS[startWord + i] = ReadUInt32(stateData, ref offset);
+            for (int i = 0; i < EnableRegOffsets.Length; i++)
+                RAM.HW_REGS[EnableRegOffsets[i] >> 2] = ReadUInt32(stateData, ref offset);
+            stateData.AsSpan(offset, sizeof(DmacState)).CopyTo(new Span<byte>(S, sizeof(DmacState)));
+            offset += sizeof(DmacState);
+            mfifoDrainChannel = ReadInt32(stateData, ref offset);
+            enable = ReadUInt32(stateData, ref offset);
+            RAM.HW_REGS[0xE060 >> 2] = ReadUInt32(stateData, ref offset);
+            // The derived views: the emitted walk's active pointers and pending counts.
+            uint active = S->ActiveMask, pendingMask = S->PendingMask;
+            for (int channel = 0; channel < 10; channel++)
+            {
+                Native->Active[channel] = (active & (1u << channel)) != 0 ? (ulong)Block(channel) : 0;
+                Native->PendingCount[channel] = (int)((pendingMask >> channel) & 1u);
+                Block(channel)->HandlerExecuting = 0;
+            }
+            S->IpuPumpActive = 0;
+            S->IpuPumpWant3 = 0;
+            S->IpuPumpWant4 = 0;
+        }
+
+        // A save from before the blittable layout.
+        private void LoadLegacyState(byte[] stateData)
         {
             int spanWords = (int)((SaveSpanEnd - SaveSpanStart) >> 2);
             int startWord = (int)(SaveSpanStart >> 2);
@@ -264,11 +209,11 @@ namespace PX86.PS2Emulator.HWController
             for (int channel = 0; channel < 10; channel++)
             {
                 if (stateData[offset++] != 0)
-                    activeRequests[channel] = ReadRequest(stateData, ref offset);
+                    activeRequests[channel] = ReadLegacyRequest(stateData, ref offset);
 
                 int pendingCount = ReadInt32(stateData, ref offset);
                 for (int i = 0; i < pendingCount; i++)
-                    pending[channel].Enqueue(ReadRequest(stateData, ref offset));
+                    pending[channel].Enqueue(ReadLegacyRequest(stateData, ref offset));
             }
 
             // Older snapshots did not contain these fields; never inherit the live machine's values.

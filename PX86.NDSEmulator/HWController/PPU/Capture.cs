@@ -5,12 +5,27 @@ namespace PX86.NDSEmulator.HWController
     public sealed unsafe partial class PPU
     {
         private bool captureActive;
+        private int captureFailure;
         internal PPUVulkan? CaptureRenderer;
         public string CaptureError = string.Empty;
+
+        // Renders the queued composited capture lines into VRAM.
+        internal int FlushCapture()
+        {
+            if (captureFailure < 0 || CaptureRenderer == null) return captureFailure;
+            int result = CaptureRenderer.FlushCapture();
+            if (result < 0)
+            {
+                captureFailure = result;
+                CaptureError = $"DISPCAPCNT={*(uint*)(RAM.ARM9_HW_REGS + 0x64):X8}; {CaptureRenderer.ErrorContext}";
+            }
+            return result;
+        }
 
         private int CaptureVRAMLine(byte* registers, int scanline, TLB? tlb)
         {
             if (!captureActive) return 0;
+            if (captureFailure < 0) return captureFailure;
             uint control = *(uint*)(registers + 0x64);
             // The active frame is latched at line zero, independently of the live enable bit.
             int size = (int)((control >> 20) & 3);
@@ -23,7 +38,8 @@ namespace PX86.NDSEmulator.HWController
             if ((registers[0x240 + destBank] & 0x87) != 0x80) return 0;
             int destOffset = (int)((control >> 18) & 3) * 0x8000;
             int to = ((destOffset >> 1) + scanline * width) & 0xFFFF;
-            fixed (byte* vram = RAM.VRAM, frame = FrameState)
+            byte* vram = RAM.VRAM;
+            fixed (byte* frame = FrameState)
             {
                 ushort* dst = (ushort*)(vram + destBank * 0x20000);
                 if ((control & 0x60000000) == 0x20000000)
@@ -48,7 +64,11 @@ namespace PX86.NDSEmulator.HWController
                     CaptureError = $"NDS display capture requires Vulkan: DISPCAPCNT={control:X8}, line={scanline}.";
                     return -2;
                 }
-                int result = CaptureRenderer.CaptureLine(scanline, dst, to, width, control, tlb);
+                // Lines are queued until the capture window ends, unless source B
+                // reads a FIFO row that LCDC display reuses after this line.
+                bool flush = scanline == height - 1 ||
+                    ((control & 0x60000000) != 0 && (control & 0x02000000) != 0 && ((display >> 16) & 3) == 2);
+                int result = CaptureRenderer.CaptureLine(scanline, dst, to, width, control, flush, tlb);
                 if (result < 0) CaptureError = $"DISPCAPCNT={control:X8}, line={scanline}; {CaptureRenderer.ErrorContext}";
                 return result;
             }

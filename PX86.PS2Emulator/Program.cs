@@ -24,7 +24,7 @@ namespace PX86.PS2Emulator
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
         public static Program instance;
-        public PX86.PINE.IPINE PINE { get; } = new Debugger.PINE();
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
 
         private const string ConsoleName = "Playstation 2";
         private const int EECycleLimit = 2048;
@@ -61,8 +61,12 @@ namespace PX86.PS2Emulator
 
         public SidePanel SidePanel { get; private set; } = null!;
 
+        bool IConsoleBackend.TransferState(string path, bool save) =>
+            save ? SaveStates.SaveState.Save(path) : LoadStateKeepingHostSettings(path);
+
         public Program(GraphicsSystem graphics)
         {
+            Grpc = new Debugger.Grpc(this);
             instance = this;
             this.graphics = graphics;
             Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
@@ -78,6 +82,7 @@ namespace PX86.PS2Emulator
 
         public void Init()
         {
+            ConsoleOutput.PrintLine(ConsoleColor.Green, "[PS2] Initializing...");
             // Before anything compiles a VU program (Init builds and caches some): the
             // emitters read it at compile time, and cached programs are reused.
             {
@@ -88,28 +93,39 @@ namespace PX86.PS2Emulator
             if (initialized)
                 return;
 
-            HLE_Ram.Initialize();
-            ConsoleOutput.PrintLine(ConsoleColor.White, $"R5900 available with {R5900.Instructions.Length} instructions.");
-            ConsoleOutput.PrintLine(ConsoleColor.White, $"R3000A available with {R3000A.Instructions.Length} instructions.");
-            ConsoleOutput.PrintLine(ConsoleColor.White, $"VU Macro available with {MacroAsm.Instructions.Length} instructions.");
-            ConsoleOutput.PrintLine(ConsoleColor.White, $"VU Lower Micro available with {MicroLowerAsm.Instructions.Length} instructions.");
-            ConsoleOutput.PrintLine(ConsoleColor.White, $"VU Upper Micro available with {MicroUpperAsm.Instructions.Length} instructions.");
+            error = string.Empty;
+            if (hw == null)
+                CreateMachine();
+            int rendererResult = ShaderBuild.Of("PS2", 60, renderer.Init);
 
-            ConsoleOutput.PrintLine(ConsoleColor.White, "Initializing EE...");
+            SidePanel = new SidePanel(ConsoleName, "PS2");
+            SetupSidePanel();
+            if (rendererResult < 0 || renderer.vkRenderer == null)
+            {
+                error = "PS2 Vulkan initialization failed during Init(). See the preceding [VULKAN] error for details.";
+                return;
+            }
+
+            initialized = true;
+            ApplyLiveSettings(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
+            ConsoleOutput.PrintLine(ConsoleColor.Green, "[PS2] Hardware initialized.");
+        }
+
+        private void CreateMachine()
+        {
+            HLE_Ram.Initialize();
+
             ee = new EE.EE();
             ee.Init();
 
-            ConsoleOutput.PrintLine(ConsoleColor.White, "Initializing IOP...");
             iop = new IOP.IOP();
             iop.Init();
 
-            ConsoleOutput.PrintLine(ConsoleColor.White, "Initializing VU0...");
             vu0 = new VU0();
             VU0.instance = vu0;
             vu0.Init(ref ee);
             ee.LinkVectorUnit0(ref vu0);
 
-            ConsoleOutput.PrintLine(ConsoleColor.White, "Initializing VU1...");
             vu1 = new VU1();
             VU1.instance = vu1;
             vu1.Init(ref ee);
@@ -124,19 +140,6 @@ namespace PX86.PS2Emulator
             renderer = new PS2Vulkan(graphics);
             renderer.linkEE(ref ee);
             renderer.linkIOP(ref iop);
-            int rendererResult = renderer.Init();
-
-            SidePanel = new SidePanel(ConsoleName, "PS2");
-            SetupSidePanel();
-            if (rendererResult < 0 || renderer.vkRenderer == null)
-            {
-                error = "PS2 Vulkan initialization failed during Init(). See the preceding [VULKAN] error for details.";
-                return;
-            }
-
-            initialized = true;
-            ApplyLiveSettings(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
-            ConsoleOutput.PrintLine(ConsoleColor.Green, "PS2 hardware initialized.");
         }
 
         private void SetupSidePanel()
@@ -227,7 +230,7 @@ namespace PX86.PS2Emulator
 
         // The original standalone Program owns BIOS/expansion file loading.
         // Keep this cold-path function here; it is not an emulated memory subsystem.
-        private static bool LoadFile(string path, uint[] destination, int offset = 0)
+        private static bool LoadFile(string path, Span<byte> destination, int offset = 0)
         {
             if (!File.Exists(path))
             {
@@ -235,18 +238,17 @@ namespace PX86.PS2Emulator
                 return false;
             }
 
-            Span<byte> memory = MemoryMarshal.AsBytes(destination.AsSpan());
-            if (offset < 0 || offset > memory.Length)
+            if (offset < 0 || offset > destination.Length)
                 return false;
 
             byte[] data = File.ReadAllBytes(path);
-            if (data.Length > memory.Length - offset)
+            if (data.Length > destination.Length - offset)
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Red, $"File exceeds memory region: {path}");
                 return false;
             }
 
-            data.AsSpan().CopyTo(memory.Slice(offset));
+            data.AsSpan().CopyTo(destination.Slice(offset));
             return true;
         }
 
@@ -259,15 +261,15 @@ namespace PX86.PS2Emulator
             }
 
             string file = AbsolutePath(selectedPath);
-            if (!File.Exists(file) || new FileInfo(file).Length > RAM.ROM0.Length * sizeof(uint))
+            if (!File.Exists(file) || new FileInfo(file).Length > RAM.SIZE_ROM0)
             {
                 error = "PlayStation 2 BIOS not found or exceeds ROM0: " + file;
                 return false;
             }
 
-            Array.Clear(RAM.ROM0);
+            RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0).Clear();
             ConsoleOutput.PrintLine(ConsoleColor.White, $"Loading '{Path.GetFileName(file)}'...");
-            if (!LoadFile(file, RAM.ROM0))
+            if (!LoadFile(file, RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0)))
             {
                 error = "Unable to load PlayStation 2 BIOS: " + file;
                 return false;
@@ -284,7 +286,7 @@ namespace PX86.PS2Emulator
                 if (File.Exists(sidecar))
                 {
                     ConsoleOutput.PrintLine(ConsoleColor.White, $"Loading '{Path.GetFileName(sidecar)}'...");
-                    if (!LoadFile(sidecar, memory))
+                    if (!LoadFile(sidecar, MemoryMarshal.AsBytes(memory.AsSpan())))
                     {
                         error = "Unable to load BIOS sidecar: " + sidecar;
                         return false;
@@ -355,7 +357,7 @@ namespace PX86.PS2Emulator
                     else
                     {
                         FileInfo kernelFile = new FileInfo(kernelPath);
-                        if (kernelFile.Length > RAM.EE_EXPANSION_RAM.Length * sizeof(uint))
+                        if (kernelFile.Length > RAM.SIZE_EE_EXPANSION_RAM)
                         {
                             error = "PS2 expansion kernel exceeds RAM: " + kernelPath;
                             expansionKernelValid = false;
@@ -368,11 +370,14 @@ namespace PX86.PS2Emulator
                 }
             }
             eeRecompiler = Setting(values, "ee_execution", "Recompiler") == "Recompiler";
+            // A running EE takes the mode at once: the interpreter's caches with it.
+            if (running) ee.SetInterpreterCaches(!eeRecompiler);
             // Opt-in, inexact: read by the smartV2 VU emitters when a program compiles.
             bool vuFastMath = Enabled(values, "vu_fast_math");
             PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
             PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
             iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler";
+            if (running) iop.SetInterpreterCaches(!iopRecompiler);
 
             if (Changed(values, "vu0_execution", "vu0_recompiler", "vu1_execution", "vu1_recompiler",
                 "vu1_threaded", "vu0_chain_from_ee", "vu1_chain_from_ee", "vif_execution", "ee_execution"))
@@ -664,6 +669,16 @@ namespace PX86.PS2Emulator
             error = string.Empty;
             if (freshBoot || !paused)
             {
+                UnifiedMemory.Clear(MemoryLayout.TOTAL);
+                // A fresh launch starts from empty interpreter caches, and only a CPU that
+                // interprets has any.
+                ee.SetInterpreterCaches(false);
+                iop.SetInterpreterCaches(false);
+            }
+            ee.SetInterpreterCaches(!eeRecompiler);
+            iop.SetInterpreterCaches(!iopRecompiler);
+            if (freshBoot || !paused)
+            {
                 hw.Reset();
                 ee.Reset();
                 iop.Reset();
@@ -687,7 +702,7 @@ namespace PX86.PS2Emulator
                 // A cold hardware reset clears expansion RAM; restore the already
                 // loaded kernel into guest memory without reading files at launch.
                 if (expansionEnabled && expansionKernel.Length != 0)
-                    expansionKernel.AsSpan().CopyTo(MemoryMarshal.AsBytes(RAM.EE_EXPANSION_RAM.AsSpan()));
+                    expansionKernel.AsSpan().CopyTo(RAM.Bytes(RAM.EE_EXPANSION_RAM, RAM.SIZE_EE_EXPANSION_RAM));
                 ee.Position = unchecked((int)0xBFC00000);
                 iop.Position = unchecked((int)0xBFC00000);
                 ee.runState->FastBootELF = false;
@@ -723,6 +738,14 @@ namespace PX86.PS2Emulator
             }
             GameConsole.Audio.Clear();
             GameConsole.Audio.SetConsoleVolume(ConsoleName);
+            // A debugger step can pause between a branch and its delay slot.
+            // The EE chain only accepts a fully committed PC on entry.
+            if (paused && eeRecompiler && ee.runState->isBranching != 0)
+            {
+                int result = ee.Exec1();
+                if (result < 0)
+                    return result;
+            }
             if (workerPaused)
             {
                 vu1.ResumeVuThreadAfterState();
@@ -929,6 +952,13 @@ namespace PX86.PS2Emulator
 
 
         //============================================================================================================================================================== Run Emulator
+        private int PauseEmulator()
+        {
+            workerPaused = vu1.PauseVuThreadForState();
+            paused = true;
+            return 0;
+        }
+
         private int RunEmulator()
         {
             uint eeBudget = EECycleLimit;
@@ -961,9 +991,7 @@ namespace PX86.PS2Emulator
                     switch (command)
                     {
                         case CrossThreadCMD.CMD.Pause:
-                            workerPaused = vu1.PauseVuThreadForState();
-                            paused = true;
-                            return 0;
+                            return PauseEmulator();
                         case CrossThreadCMD.CMD.Stop:
                             Stop();
                             CrossThreadCMD.SendUI("stop");
@@ -984,7 +1012,7 @@ namespace PX86.PS2Emulator
                             break;
                         }
                         case CrossThreadCMD.CMD.SaveState:
-                            if (SaveStates.SaveState.Save(message))
+                            if (CrossThreadCMD.TransferState(this, message, true))
                             {
                                 SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "PS2 state saved: " + message);
@@ -1014,7 +1042,7 @@ namespace PX86.PS2Emulator
                             }
                             break;
                         case CrossThreadCMD.CMD.LoadState:
-                            if (!LoadStateKeepingHostSettings(message))
+                            if (!CrossThreadCMD.TransferState(this, message, false))
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "PS2 save-state load failed: " + message);
                             // The state brings its own VBlank count: restart the limiter's
                             // pacing from it, or a later count paces against the old one.
@@ -1040,7 +1068,7 @@ namespace PX86.PS2Emulator
                         case EE.EE.FastBootReturn:
                             return EE.EE.FastBootReturn;
                         case EE.EE.BreakPointOperation:
-                            return EE.EE.BreakPointOperation;
+                            return PauseEmulator();
                         default:
                             error = ee.GetExceptionDetails((int)result);
                             return (int)result;
@@ -1249,9 +1277,14 @@ namespace PX86.PS2Emulator
             if (!initialized)
                 return;
             vu1.StopVuThread();
+            ee.CachesLive = false;
+            // Nothing runs until the next launch, which sets up the caches its mode needs.
+            ee.SetInterpreterCaches(false);
+            iop.SetInterpreterCaches(false);
             hw.sio2.memoryCards[0, 0].FlushDirectoryChanges();
             hw.sio2.memoryCards[1, 0].FlushDirectoryChanges();
             renderer.NoRender();
+            hw.gif.ReleaseRingPages();
             KeyboardPad.ClearPressed();
             GameConsole.Audio.Stop();
             graphics.ClearConsoleCallbacks();
@@ -1262,17 +1295,18 @@ namespace PX86.PS2Emulator
             workerPaused = false;
         }
 
+        // The emulated machine itself stays: the native code emitted for it holds its addresses
+        // for the life of the process. Init gives it a new renderer.
         public void TearDown()
         {
             if (!initialized)
                 return;
             Stop();
-            renderer.Dispose();
+            renderer.ReleaseRenderer();
             hw.dev9.CloseLan();
             hw.dev9.DetachHdd();
             hw.cdvd.SetIso(string.Empty);
-            hw.cdvd.Dispose();
-            hw.spu2.Dispose();
+            hw.cdvd.SaveNvramOverride();
             initialized = false;
         }
     }
@@ -1282,7 +1316,7 @@ namespace PX86.PS2Emulator
     {
         public void Register(GraphicsSystem graphics, UserInterface? ui)
         {
-            GameConsole.RegisterBackend(Consoles.PS2, new Program(graphics));
+            GameConsole.RegisterBackend(Consoles.PS2, () => Program.instance ?? new Program(graphics), MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.PS2, "Playstation 2", "Console-01.png",
                 new PX86.Menus.ConsoleSettings.Playstation2(),
             [

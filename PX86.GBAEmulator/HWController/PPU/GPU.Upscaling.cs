@@ -150,6 +150,7 @@ namespace PX86.GBAEmulator.HWController
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = upscaledPipelineLayout };
                 vkResult = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out upscaledPipeline);
+                ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (vkResult != VkResult.Success)
                 {

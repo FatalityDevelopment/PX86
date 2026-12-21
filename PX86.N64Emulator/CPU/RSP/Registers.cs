@@ -15,7 +15,7 @@ namespace PX86.N64Emulator
         // SP IMEM contains 1,024 instruction words. Raw32 is checked on every
         // fetch so CPU writes and SP DMA automatically refresh changed code.
         internal readonly RSPAssembly.ICacheEntry* instructionCache =
-            (RSPAssembly.ICacheEntry*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(1024, (nuint)sizeof(RSPAssembly.ICacheEntry));
+            (RSPAssembly.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.RSP_ICACHE);
         private readonly delegate* managed<RSP, ref RSPAssembly.ICacheEntry, void>[] execTable = new delegate* managed<RSP, ref RSPAssembly.ICacheEntry, void>[RSPAssembly.InstructionCount];
         private int executed;
         private int sliceLimit;
@@ -57,10 +57,7 @@ namespace PX86.N64Emulator
             // SP_PC and SP_STATUS (HWController.SP's PC and Status).
             public uint PC;
             public uint Status;
-            // Previous two issue stages: delayed scalar destination mask;
-            // bit zero records a load because GPR zero never has a dependency.
-            public uint ScalarStage0;
-            public uint ScalarStage1;
+            public Pipeline Stages;
             // Recompiled vector instructions' spill space (not architectural state).
             public fixed ushort VectorScratch[4 * 8];
         }

@@ -11,6 +11,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 {
     internal sealed unsafe class VkGsDevice : IDisposable
     {
+        private readonly PX86.VulkanCapture gameplayCapture = new();
         public const int FramesInFlight = 2;
 
         public string FailureReason { get; private set; }
@@ -86,6 +87,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FramesInFlight];
         private VkSemaphore frameTimeline;
+        // Counts every queue submission (signalled as it retires), so the recorder can ask
+        // whether the GPU has run out of work (GpuCaughtUp) without waiting.
+        private VkSemaphore submitTimeline;
+        private ulong submitSerial;
         private ulong submittedFrameCount;
         private int frameSlot;
         private uint acquiredImageIndex;
@@ -408,7 +413,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 enabledExtensionCount = extensionNames.Length,
                 ppEnabledExtensionNames = extensionNames,
             };
-            CheckResult(InstanceApi.vkCreateDevice(PhysicalDevice, in deviceInfo, out VkDevice device), "vkCreateDevice");
+            CheckResult(gameplayCapture.CreateDevice(InstanceApi, PhysicalDevice, in deviceInfo, out VkDevice device), "vkCreateDevice");
             Device = device;
             Api = new VkDeviceApi(InstanceApi, device);
             Api.vkGetDeviceQueue(QueueFamily, 0, out VkQueue queue);
@@ -457,7 +462,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 imageColorSpace = chosenFormat.colorSpace,
                 imageExtent = new VkExtent2D(w, h),
                 imageArrayLayers = 1,
-                imageUsage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst | VkImageUsageFlags.TransferSrc,
+                imageUsage = gameplayCapture.Configure(InstanceApi, PhysicalDevice, Api, caps, chosenFormat.format, new VkExtent2D(w, h), VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
@@ -548,6 +553,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             var semInfo = new VkSemaphoreCreateInfo { pNext = &timelineType };
             CheckResult(Api.vkCreateSemaphore(in semInfo, out frameTimeline), "vkCreateSemaphore(timeline)");
+            CheckResult(Api.vkCreateSemaphore(in semInfo, out submitTimeline), "vkCreateSemaphore(submit timeline)");
+        }
+
+        // True when every submission so far has retired: the GPU is idle unless fed now.
+        public bool GpuCaughtUp()
+        {
+            ulong done;
+            return Api.vkGetSemaphoreCounterValue(submitTimeline, &done) == VkResult.Success && done >= submitSerial;
         }
 
         public void NoteSurfaceResized() => swapchainDirty = true;
@@ -683,6 +696,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void TransitionSwapchainForPresent()
         {
+            BeginRecording();
+            if (gameplayCapture.TryPresent(CurrentCommandBuffer, frameSlot, CurrentSwapchainImage, colorAttachment: true)) return;
             ImageBarrier(CurrentSwapchainImage,
                 VkImageLayout.ColorAttachmentOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
@@ -741,10 +756,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
             submittedFrameCount++;
             SubmitCount++;
 
-            var signal = new VkSemaphoreSubmitInfo
+            var signals = stackalloc VkSemaphoreSubmitInfo[2];
+            signals[0] = new VkSemaphoreSubmitInfo
             {
                 semaphore = frameTimeline,
                 value = submittedFrameCount,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
+            signals[1] = new VkSemaphoreSubmitInfo
+            {
+                semaphore = submitTimeline,
+                value = ++submitSerial,
                 stageMask = VkPipelineStageFlags2.AllCommands,
             };
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
@@ -752,8 +774,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
-                signalSemaphoreInfoCount = 1,
-                pSignalSemaphoreInfos = &signal,
+                signalSemaphoreInfoCount = 2,
+                pSignalSemaphoreInfos = signals,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null),
@@ -781,8 +803,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 semaphore = acquireSemaphores[frameSlot],
                 stageMask = VkPipelineStageFlags2.ColorAttachmentOutput,
             };
-            var signals = stackalloc VkSemaphoreSubmitInfo[2];
+            var signals = stackalloc VkSemaphoreSubmitInfo[3];
             int signalCount = 0;
+            signals[signalCount++] = new VkSemaphoreSubmitInfo
+            {
+                semaphore = submitTimeline,
+                value = ++submitSerial,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
             if (imageAcquired)
             {
                 signals[signalCount++] = new VkSemaphoreSubmitInfo
@@ -808,7 +836,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 pSignalSemaphoreInfos = signals,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
-            CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2");
+            CheckResult(gameplayCapture.Submit(Api, Queue, submit, VkFence.Null), "vkQueueSubmit2");
 
             if (imageAcquired)
             {
@@ -929,7 +957,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Image memory sub-allocation. A dedicated vkAllocateMemory/vkFreeMemory per image
         // is a WDDM kernel round trip each way (allocation, VA map/unmap, a CPU wait on a
-        // paging fence): Tekken 5's stages create and retire decoded textures and small
+        // paging fence): scenes that create and retire decoded textures and small
         // targets continuously, and those calls took ~64% of the GS worker (20 VBS).
         // Small images go into 64 MiB device-local blocks instead; big ones (full
         // internal-resolution targets) keep their own allocation.
@@ -1260,10 +1288,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
             submittedFrameCount += FramesInFlight;
             SubmitCount++;
 
-            var signal = new VkSemaphoreSubmitInfo
+            var signals = stackalloc VkSemaphoreSubmitInfo[2];
+            signals[0] = new VkSemaphoreSubmitInfo
             {
                 semaphore = frameTimeline,
                 value = submittedFrameCount,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
+            signals[1] = new VkSemaphoreSubmitInfo
+            {
+                semaphore = submitTimeline,
+                value = ++submitSerial,
                 stageMask = VkPipelineStageFlags2.AllCommands,
             };
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
@@ -1271,8 +1306,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
-                signalSemaphoreInfoCount = 1,
-                pSignalSemaphoreInfos = &signal,
+                signalSemaphoreInfoCount = 2,
+                pSignalSemaphoreInfos = signals,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(readback)");
@@ -1301,10 +1336,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(in-slot)");
             SubmitCount++;
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
+            var submitted = new VkSemaphoreSubmitInfo
+            {
+                semaphore = submitTimeline,
+                value = ++submitSerial,
+                stageMask = VkPipelineStageFlags2.AllCommands,
+            };
             var submit = new VkSubmitInfo2
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
+                signalSemaphoreInfoCount = 1,
+                pSignalSemaphoreInfos = &submitted,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(in-slot)");
@@ -1360,9 +1403,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     acquireSemaphores[i] = VkSemaphore.Null;
                 }
                 if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
+                if (submitTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(submitTimeline); submitTimeline = VkSemaphore.Null; }
                 DestroySwapchainViews();
                 if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
                 FreeSubAllocBlocks();
+                gameplayCapture.Dispose();
                 Api.vkDestroyDevice();
                 Device = VkDevice.Null;
             }

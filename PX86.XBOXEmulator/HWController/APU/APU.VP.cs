@@ -24,7 +24,7 @@ namespace PX86.XBOXEmulator.HWController
             Array.Clear(sslA); Array.Clear(sslB); Array.Clear(voiceLocked);
             Array.Clear(tracking); Array.Clear(streamIndex); Array.Clear(streamSegment); Array.Clear(pitchPhase);
             Array.Clear(filterI1); Array.Clear(filterI2);
-            Array.Clear(hrtfHistory); Array.Clear(hrtfTaps); Array.Clear(hrtfDelay); Array.Clear(hrtfPosition);
+            Array.Clear(hrtfHistory); Array.Clear(hrtfLinear); Array.Clear(hrtfTaps); Array.Clear(hrtfReversed); Array.Clear(hrtfDelay); Array.Clear(hrtfPosition);
             Array.Clear(hrtfRevision); Array.Clear(hrtfVoiceRevision); Array.Fill(hrtfVoiceHandle, 0xFFFFu);
             notifyContext = sslContext = notifyControl = 0;
         }
@@ -110,7 +110,7 @@ namespace PX86.XBOXEmulator.HWController
             filterI2[voice * 2] = filterI2[voice * 2 + 1] = 0;
             if (voice < 64)
             {
-                Array.Clear(hrtfHistory, (int)voice * 256, 256);
+                Array.Clear(hrtfHistory, (int)voice * 256, 256); Array.Clear(hrtfLinear, (int)voice * 512, 512);
                 hrtfPosition[voice] = 0;
                 hrtfVoiceHandle[voice] = 0xFFFF;
             }

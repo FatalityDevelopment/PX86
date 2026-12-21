@@ -30,10 +30,10 @@ namespace PX86.PS2Emulator.IOP
             byte[] data = new byte[
                 (RAM.CPU_REGISTERS_IOP.Length * 4)
                 + 4
-                + (RAM.IOP.Length * 4)
-                + (RAM.IOP_SCRATCHPAD.Length * 4)
-                + (RAM.IOP_KSEG3.Length * 4)
-                + (RAM.IOP_ISC.Length * 4)
+                + ((int)RAM.SIZE_IOP)
+                + ((int)RAM.SIZE_IOP_SCRATCHPAD)
+                + ((int)RAM.SIZE_IOP_KSEG3)
+                + ((int)RAM.SIZE_IOP_ISC)
                 + sizeof(RuntimeState) + hostFiles.Length];
 
             int offset = 0;
@@ -43,16 +43,16 @@ namespace PX86.PS2Emulator.IOP
 
             WriteUInt32(data, ref offset, unchecked((uint)Position));
 
-            for (int i = 0; i < RAM.IOP.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP / 4); i++)
                 WriteUInt32(data, ref offset, RAM.IOP[i]);
 
-            for (int i = 0; i < RAM.IOP_SCRATCHPAD.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_SCRATCHPAD / 4); i++)
                 WriteUInt32(data, ref offset, RAM.IOP_SCRATCHPAD[i]);
 
-            for (int i = 0; i < RAM.IOP_KSEG3.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_KSEG3 / 4); i++)
                 WriteUInt32(data, ref offset, RAM.IOP_KSEG3[i]);
 
-            for (int i = 0; i < RAM.IOP_ISC.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_ISC / 4); i++)
                 WriteUInt32(data, ref offset, RAM.IOP_ISC[i]);
 
             byte* state = (byte*)runState;
@@ -79,16 +79,16 @@ namespace PX86.PS2Emulator.IOP
 
             Position = unchecked((int)ReadUInt32(stateData, ref offset));
 
-            for (int i = 0; i < RAM.IOP.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP / 4); i++)
                 RAM.IOP[i] = ReadUInt32(stateData, ref offset);
 
-            for (int i = 0; i < RAM.IOP_SCRATCHPAD.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_SCRATCHPAD / 4); i++)
                 RAM.IOP_SCRATCHPAD[i] = ReadUInt32(stateData, ref offset);
 
-            for (int i = 0; i < RAM.IOP_KSEG3.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_KSEG3 / 4); i++)
                 RAM.IOP_KSEG3[i] = ReadUInt32(stateData, ref offset);
 
-            for (int i = 0; i < RAM.IOP_ISC.Length; i++)
+            for (int i = 0; i < (int)(RAM.SIZE_IOP_ISC / 4); i++)
                 RAM.IOP_ISC[i] = ReadUInt32(stateData, ref offset);
 
             byte* state = (byte*)runState;
@@ -105,6 +105,7 @@ namespace PX86.PS2Emulator.IOP
 
             tlb.IsolatedCacheMode = (CPr[12] & (1u << 16)) != 0;
 
+            ResetCache(IOP_RAM_JitCache);
             ResetCache(IOP_RAM_Cache, IOP_RAM_XCache);
         }
     }

@@ -250,7 +250,6 @@ namespace PX86
 
             //xcache.Exec = ee.ExecTable[index];
 
-            icache->cacheValid = true;
             icache->isPolling = false;
 
             return RegisterCountsPtr[index];

@@ -2,7 +2,7 @@ using PX86.GBCEmulator.Memory;
 
 namespace PX86.GBCEmulator.HWController
 {
-    public sealed partial class DMAC
+    public sealed unsafe partial class DMAC
     {
         private readonly Bus bus;
         private int oamSource, oamIndex, oamClock;

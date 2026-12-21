@@ -37,6 +37,9 @@ namespace PX86.GCEmulator.GX
                 int clearA;
                 int clearRgb;
                 int clearAlpha;
+                int clampTop;
+                int clampBottom;
+                int band;
             } pc;
 
             ivec4 sampleEfb(int x, int y)
@@ -123,6 +126,14 @@ namespace PX86.GCEmulator.GX
             {
                 int factor = textureCopy ? pc.scale : 1;
                 int sampleShift = factor == 2 ? 2 : 0;
+                int firstRow = pc.firstRow, lastRow = pc.lastRow;
+                if (pc.band != 0)
+                {
+                    // The band's own copy: its clamp bits apply at its rows.
+                    int bandTop = pc.top + (y - pc.top) / pc.band * pc.band;
+                    firstRow = pc.clampTop != 0 ? bandTop : 0;
+                    lastRow = pc.clampBottom != 0 ? bandTop + pc.band - 1 : 527;
+                }
                 ivec3 rgb = ivec3(0);
                 int alpha = 255;
                 for (int tap = 0; tap < 3; ++tap)
@@ -132,7 +143,7 @@ namespace PX86.GCEmulator.GX
                     ivec4 sum = ivec4(0);
                     for (int dy = 0; dy < factor; ++dy)
                     {
-                        int row = clamp(y + (tap - 1) * factor + dy, pc.firstRow, pc.lastRow);
+                        int row = clamp(y + (tap - 1) * factor + dy, firstRow, lastRow);
                         for (int dx = 0; dx < factor; ++dx)
                             sum += sampleEfb(x + dx, row);
                     }

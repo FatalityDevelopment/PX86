@@ -94,6 +94,10 @@ public sealed partial class APU
         StateData.Read(r, hrtfRevision);
         StateData.Read(r, hrtfVoiceRevision);
         StateData.Read(r, hrtfVoiceHandle);
+        RebuildHrtfLinear();
+        // The filters are derived from the programmed coefficients: an older
+        // state holds them scaled differently. Each voice sets them again.
+        Array.Fill(hrtfVoiceRevision, ulong.MaxValue);
         StateData.Read(r, dspDMA);
         epFrame = StateData.ReadValue<uint>(r);
         epFramePending = version >= 3 && r.ReadBoolean();

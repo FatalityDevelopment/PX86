@@ -175,9 +175,7 @@ namespace PX86.GCEmulator.Gekko
 
         private static void ClearNativeEntries(Gekko cpu)
         {
-            Array.Clear(cpu.GEKKO_RAM_Cache);
-            Array.Clear(cpu.GEKKO_ROM_Cache);
-            Array.Clear(cpu.GEKKO_LOCKED_Cache);
+            cpu.ClearInstructionCaches();
             cpu.runState->CodeValid = false;
             cpu.runState->ActiveCodeHead = 0;
             cpu.runState->ActiveCodeEntry = 0;
@@ -237,8 +235,8 @@ namespace PX86.GCEmulator.Gekko
             FifoGatherPointer = fifoGatherPin.AddrOfPinnedObject();
             FifoCountPointer = fifoCountPin.AddrOfPinnedObject();
             FifoMetricsPointer = fifoMetricsPin.AddrOfPinnedObject();
-            MainRamPointer = cpu.tlb.tableHandles[0].handle.AddrOfPinnedObject();
-            HwRegsPointer = cpu.tlb.tableHandles[2].handle.AddrOfPinnedObject();
+            MainRamPointer = (nint)cpu.tlb.tableHandles[0].backing32;
+            HwRegsPointer = (nint)cpu.tlb.tableHandles[2].backing32;
             InitializeCodeOwners(cpu);
             executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, CommitReserve, PageExecuteReadWrite);
             executableArenaBase = 0;
@@ -255,8 +253,8 @@ namespace PX86.GCEmulator.Gekko
             for (int backing = 0; backing < BackingWords.Length; backing++)
             {
                 var handle = cpu.tlb.tableHandles[backing];
-                BackingWords[backing] = handle.handle.IsAllocated ? handle.handle.AddrOfPinnedObject() : 0;
-                BackingCounts[backing] = handle.backing32 == null ? 0 : (uint)handle.backing32.Length;
+                BackingWords[backing] = (nint)handle.backing32;
+                BackingCounts[backing] = handle.words;
             }
             PhysicalMapPointer = (nint)cpu.tlb.JitPhysicalMap;
             InstructionMapPointer = (nint)cpu.tlb.JitInstructionMap;
@@ -322,8 +320,7 @@ namespace PX86.GCEmulator.Gekko
             // which hold map pointers/tag and RAM page-stamp pointer/epoch.
             // RtlAddFunctionTable must describe the EXACT prologue actually
             // emitted; otherwise unwinding through a native MMU callback fails.
-            // RDI retains the physical instruction-cache bank array across the
-            // chain, alongside the other native cached pointers.
+            // RDI holds the Gekko cycle counter across native links.
             const int runtimeFunctionSize = 12;
             byte[] unwind = nativeChain
                 ? new byte[] { 1, 16, 9, 0, 16, 0x42, 12, 0x70, 11, 0x60,
@@ -387,9 +384,7 @@ namespace PX86.GCEmulator.Gekko
         // the polling observation, is untouched: the code cache is host state.
         private static void FlushCodeCache(Gekko cpu)
         {
-            Array.Clear(cpu.GEKKO_RAM_Cache);
-            Array.Clear(cpu.GEKKO_ROM_Cache);
-            Array.Clear(cpu.GEKKO_LOCKED_Cache);
+            cpu.ClearInstructionCaches();
             cpu.runState->ActiveCodeHead = 0;
             cpu.runState->ActiveCodeEntry = 0;
             cpu.runState->ActiveCodeInvalidated = false;
@@ -532,10 +527,11 @@ namespace PX86.GCEmulator.Gekko
                 state->Error = Gekko.HardwareUnavailable;
                 return state->Error;
             }
-            uint[] backing = cpu.tlb.tableHandles[mapping.backingIndex].backing32;
+            uint* backing = cpu.tlb.tableHandles[mapping.backingIndex].backing32;
+            uint backingWords = cpu.tlb.tableHandles[mapping.backingIndex].words;
             nint cache = cpu.NativeICachePointer(mapping.backingIndex);
             uint index = offset >> 2;
-            if (backing == null || index >= (uint)backing.Length || cache == 0)
+            if (backing == null || index >= backingWords || cache == 0)
             {
                 cpu.LastError = $"Gekko JIT fetch outside instruction cache (-2) at 0x{state->PC:X8}.";
                 state->Error = Gekko.HardwareUnavailable;
@@ -549,9 +545,9 @@ namespace PX86.GCEmulator.Gekko
             state->WriteEpoch = RAM.GX_RAM_WRITE_EPOCH;
             state->InstructionVersion = cpu.tlb.InstructionVersion;
             state->JitInstructionCache = cache;
-            state->JitInstructionWords = cpu.tlb.tableHandles[mapping.backingIndex].handle.AddrOfPinnedObject();
+            state->JitInstructionWords = (nint)backing;
             state->JitVirtualBase = mapping.vBase;
-            state->JitInstructionCount = (uint)backing.Length;
+            state->JitInstructionCount = backingWords;
             state->CodePage = state->PC >> 12;
             state->CodePhysicalPage = (mapping.pBase + offset) >> 12;
             state->CodeBackingIndex = mapping.backingIndex;
@@ -692,6 +688,10 @@ namespace PX86.GCEmulator.Gekko
             for (int i = 0; i < codePool.Count; i++) codePool[i].Dispose();
             codePool.Clear();
             ReleaseExecutableSlabs();
+            // No code is left that was compiled without them: the next game starts with
+            // every assumption again, not without those the last one broke.
+            SoAssumedClear = PseAssumed = true;
+            FpTrapChecks = false;
         }
 
         public static void DisposeChain()

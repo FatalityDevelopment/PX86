@@ -74,15 +74,15 @@ namespace PX86.PS2Emulator.EE
         private const int RunStateCacheCounterOffset = 0x34;
         private const int RunStateRecacheCounterOffset = 0x38;
         private const int RunStateICachePtrOffset = 0x3C;
-        private static readonly int ChainCanJitOffset = OffsetOfCanJit();
+        private static readonly int ChainCantJitOffset = OffsetOfCantJit();
         private static readonly int ChainIsBlockJitOffset = OffsetOfIsBlockJit();
         private static readonly int ChainIsPollingOffset = OffsetOfIsPolling();
         private static readonly int ChainDelegatePtrOffset = OffsetOfDelegatePtr();
 
-        private static int OffsetOfCanJit() { R5900.ICacheEntry v = default; return (int)((byte*)&v.canJIT - (byte*)&v); }
-        private static int OffsetOfIsBlockJit() { R5900.ICacheEntry v = default; return (int)((byte*)&v.isBlockJit - (byte*)&v); }
-        private static int OffsetOfIsPolling() { R5900.ICacheEntry v = default; return (int)((byte*)&v.isPolling - (byte*)&v); }
-        private static int OffsetOfDelegatePtr() { R5900.ICacheEntry v = default; return (int)((byte*)&v.x86DelegatePtr - (byte*)&v); }
+        private static int OffsetOfCantJit() { JitICacheEntry v = default; return (int)((byte*)&v.cantJIT - (byte*)&v); }
+        private static int OffsetOfIsBlockJit() { JitICacheEntry v = default; return (int)((byte*)&v.isBlockJit - (byte*)&v); }
+        private static int OffsetOfIsPolling() { JitICacheEntry v = default; return (int)((byte*)&v.isPolling - (byte*)&v); }
+        private static int OffsetOfDelegatePtr() { JitICacheEntry v = default; return (int)((byte*)&v.x86DelegatePtr - (byte*)&v); }
 
         // Which hardware steps the chain tail carries. Set by RebuildChain and baked
         // into the image, so flipping one is a rebuild, not a runtime test.
@@ -310,9 +310,12 @@ namespace PX86.PS2Emulator.EE
             BuildNativeVu0Pointers(cpuEE);
             InitializeX86Chain(cpuEE);
 
-            cpuEE.ResetCache(cpuEE.EE_RAM_Cache, cpuEE.EE_RAM_XCache);
-            cpuEE.ResetCache(cpuEE.EE_ROM0_Cache, cpuEE.EE_ROM0_XCache);
-            cpuEE.ResetCache(cpuEE.EE_EXPANSION_Cache, cpuEE.EE_EXPANSION_XCache);
+            // Between sessions there is nothing to drop: the next launch starts with clear caches.
+            if (!cpuEE.CachesLive)
+                return;
+            cpuEE.ResetCache(cpuEE.EE_RAM_JitCache, cpuEE.EE_RAM_JitXCache);
+            cpuEE.ResetCache(cpuEE.EE_ROM0_JitCache, cpuEE.EE_ROM0_JitXCache);
+            cpuEE.ResetCache(cpuEE.EE_EXPANSION_JitCache, cpuEE.EE_EXPANSION_JitXCache);
         }
 
         internal static void InitializeX86Chain(global::PX86.PS2Emulator.EE.EE cpuEE)
@@ -331,8 +334,8 @@ namespace PX86.PS2Emulator.EE
             _chainEeRegisters = (nint)cpuEE.x86CtxPtr->GPrPtr;
             _chainVu0Registers = (nint)cpuEE.x86CtxPtr->Vu0RegistersPtr;
             _chainTlbMap = (nint)cpuEE.tlbMapTablePtr;
-            _chainRamICache = (nint)cpuEE.ICacheRAMPtr;
-            _chainRomICache = (nint)cpuEE.ICacheROM0Ptr;
+            _chainRamICache = (nint)cpuEE.EE_RAM_JitCache;
+            _chainRomICache = (nint)cpuEE.EE_ROM0_JitCache;
             _chainRecompileEntry ??= RecompileChain;
             _chainRecompilePtr = Marshal.GetFunctionPointerForDelegate(_chainRecompileEntry);
 
@@ -405,6 +408,10 @@ namespace PX86.PS2Emulator.EE
             // [1280] = the host MXCSR as found, [1284] = the EE's.
             const int ChainSavedMxcsrRsp = 1280;
             const int ChainEeMxcsrRsp = 1284;
+            // The shadow-stack pointer at entry (X64Emitter.EmitSaveShadowStack): a terminal
+            // exit from inside an inlined-JAL footer discards that CALL's frame with RSP, not
+            // its shadow-stack entry.
+            const int ChainEntrySspRsp = 1096;
             const int ChainFrameBytes = 1544; // 8 mod 16. 1288-1543: resolved ICache bases (X86BlockEmitter).
             // Inlined-JAL returns live on the native stack via CALL/RET, so no frame slots
             // are reserved for them and inline nesting is not capped by this layout.
@@ -446,6 +453,7 @@ namespace PX86.PS2Emulator.EE
             // Every VU chain this slice syncs reads the word from here instead of STMXCSR.
             x.MovReg64Imm64(X64Reg.RAX, EeThreadMxcsrAddress);
             x.MovMem32Imm32(X64Reg.RAX, 0, unchecked((int)0xFFC0));
+            x.EmitSaveShadowStack(X86BlockEmitter.FrameBase, ChainEntrySspRsp);
 
 
             // Establish the permanent chain register ABI once. Dispatcher logic below uses
@@ -485,10 +493,7 @@ namespace PX86.PS2Emulator.EE
             x.Mov64(X64Reg.RAX, X64Reg.RAX, RunStateICachePtrOffset);
             x.Imul64RegImm32(X64Reg.RDX, ICacheEntrySize);
             x.Add64RegReg(X64Reg.RAX, X64Reg.RDX);
-            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RAX, ChainIsPollingOffset);
-
-            x.MovReg64Reg64(X64Reg.RAX, X64Reg.RSI);
-            x.MovMem8FromReg8(X64Reg.RAX, RunStatePollingModeOffset, X64Reg.RDX);
+            X86BlockEmitter.EmitPollingModeFromEntry(x, X64Reg.RAX, X64Reg.RSI);
             x.MovMem32Imm32(X86BlockEmitter.FrameBase, ChainCycleLimitRsp, 1);
 
             int afterPollingEntry = x.Position;
@@ -557,8 +562,8 @@ namespace PX86.PS2Emulator.EE
             int initialDispatchGate = x.Position;
             x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
             int callRecompileInvalid = x.JzRel32Placeholder();
-            x.TestMem8Imm8(X64Reg.R10, ChainCanJitOffset, 1);
-            int initialCannotJit = x.JzRel32Placeholder();
+            x.TestMem8Imm8(X64Reg.R10, ChainCantJitOffset, 1);
+            int initialCannotJit = x.JnzRel32Placeholder();
             x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
             int callRecompileNotJit = x.JzRel32Placeholder();
             x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
@@ -571,7 +576,7 @@ namespace PX86.PS2Emulator.EE
             x.Mov64(X64Reg.RAX, X64Reg.R10, ChainDelegatePtrOffset);
             x.JmpReg(X64Reg.RAX);
 
-            // canJIT == 0 is the only path that still needs blockHead to choose an
+            // cantJIT is the only path that still needs blockHead to choose an
             // existing compiled head versus interpreter fallback. A block head likewise
             // guarantees its delegate.
             int initialCannotJitLabel = x.Position;
@@ -742,17 +747,16 @@ namespace PX86.PS2Emulator.EE
                     // carried in RAX. Using RSI keeps this path valid across the call.
                     x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
                     int skipPollingUpdate = x.JnzRel32Placeholder();
-                    x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R10, ChainIsPollingOffset);
-                    x.MovMem8FromReg8(X64Reg.RSI, RunStatePollingModeOffset, X64Reg.RDX);
+                    X86BlockEmitter.EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
                     x.PatchRel32(skipPollingUpdate, x.Position);
                 }
 
                 int dispatchGate = x.Position;
                 if (X86BlockEmitter.DispatchGatesPacked)
                 {
-                    // All four gates set is exactly 0x01010101 in the dword they share; only a
+                    // Enterable is exactly DispatchGatesOpen in the dword they share; only a
                     // failure walks the individual tests below to pick the slow path.
-                    x.CmpMem32Imm32(X64Reg.R10, X86BlockEmitter.DispatchGatesOffset, 0x01010101);
+                    x.CmpMem32Imm32(X64Reg.R10, X86BlockEmitter.DispatchGatesOffset, X86BlockEmitter.DispatchGatesOpen);
                     int gatesFailed = x.JnzRel32Placeholder();
                     x.Mov64(X64Reg.RAX, X64Reg.R10, ChainDelegatePtrOffset);
                     x.JmpReg(X64Reg.RAX);
@@ -760,8 +764,8 @@ namespace PX86.PS2Emulator.EE
                 }
                 x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
                 int recompileInvalid = x.JzRel32Placeholder();
-                x.TestMem8Imm8(X64Reg.R10, ChainCanJitOffset, 1);
-                int cannotJit = x.JzRel32Placeholder();
+                x.TestMem8Imm8(X64Reg.R10, ChainCantJitOffset, 1);
+                int cannotJit = x.JnzRel32Placeholder();
                 x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
                 int recompileNotJit = x.JzRel32Placeholder();
                 x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
@@ -1023,6 +1027,7 @@ namespace PX86.PS2Emulator.EE
             x.Mov32(X64Reg.RDX, X64Reg.RSP, ChainSavedMxcsrRsp);
             x.MovReg64Imm64(X64Reg.R11, EeThreadMxcsrAddress);
             x.MovMem32(X64Reg.R11, 0, X64Reg.RDX);
+            x.EmitRestoreShadowStack(X64Reg.RSP, ChainEntrySspRsp);
 
             x.AddRspImm32(ChainFrameBytes);
             x.Pop(X64Reg.R15); x.Pop(X64Reg.R14); x.Pop(X64Reg.R13); x.Pop(X64Reg.R12);
@@ -1035,124 +1040,130 @@ namespace PX86.PS2Emulator.EE
 
 
 
+        // The one instruction the fallback runs: decoded here, executed, and overwritten by the
+        // next. Compiled code never reads it, and nothing is decoded for it ahead of time.
+        private static readonly R5900.ICacheEntry* _fallbackOp =
+            (R5900.ICacheEntry*)NativeMemory.AllocZeroed((nuint)sizeof(R5900.ICacheEntry));
+        private static readonly global::PX86.PS2Emulator.EE.EE.XCacheEntry* _fallbackHandler =
+            (global::PX86.PS2Emulator.EE.EE.XCacheEntry*)NativeMemory.AllocZeroed((nuint)sizeof(global::PX86.PS2Emulator.EE.EE.XCacheEntry));
+
+        // Decodes the word at 'index' into the single-use entry. False when it is no instruction.
+        private static bool DecodeFallback(global::PX86.PS2Emulator.EE.EE ee, int index)
+        {
+            if (ee.execRAM == null || (uint)index >= (uint)RAM.Words(ee.execRAM))
+                return false;
+            return DecodeOp(ee, index, ee.execRAM[index], ee.runState->BaseAddress, _fallbackOp, _fallbackHandler);
+        }
+
+        // Both the chain and a paused recompiler step use this one-word bounce.
+        // The caller owns PC retirement and decides when to run the delay slot.
+        internal static int ExecuteFallback(global::PX86.PS2Emulator.EE.EE ee, int index, bool trace, out int macro)
+        {
+            macro = -1;
+            if (!DecodeFallback(ee, index))
+                return UnknownInstruction;
+
+            ref R5900.ICacheEntry entry = ref *_fallbackOp;
+            if (entry.Index == -2)
+            {
+                macro = entry.MacroIndex;
+                if (trace)
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, $"Interpreter Executing MACRO {ee.Position:X8} {entry.u32:X8} {MacroAsm.Instructions[macro].Instruction}");
+                int result = _fallbackHandler->MacroExec(ee, ee.VectorUnit0, ref entry);
+                ee.macroCounter++;
+                return result;
+            }
+
+            if (trace && entry.Index != R5900.OpIndexes.ASM_TLBP &&
+                entry.Index != R5900.OpIndexes.ASM_TLBR && entry.Index != R5900.OpIndexes.ASM_TLBWI &&
+                entry.Index != R5900.OpIndexes.ASM_TLBWR)
+                ConsoleOutput.PrintLine(ConsoleColor.Red, $"Interpreter Executing {ee.Position:X8} {entry.u32:X8} {R5900.Disassemble(entry.u32)}");
+            return _fallbackHandler->Exec(ee, ref entry);
+        }
+
+        // The emitted dispatcher's way out for a word it may not compile: a breakpoint, an
+        // instruction the recompiler leaves to the interpreter's handler (marked bounce), a word
+        // that is no instruction. Runs that one instruction -- with its delay slot when it is
+        // a branch -- and hands the dispatcher the link to continue at.
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int InterpreterFallback()
         {
             global::PX86.PS2Emulator.EE.EE ee = _ee;
             int index = ee.runState->GlobalIndex;
-            if ((uint)index >= (uint)ee.ICache.Length)
+            if ((uint)index >= (uint)global::PX86.PS2Emulator.EE.EE.Entries(ee.JitICache))
                 return EXC_AddressError_LoadFetch;
 
-            ref R5900.ICacheEntry entry = ref ee.ICache[index];
-            int result;
-
-
-            if (entry.breakPointOpType > 0)
+            bool breakpoint = ee.BreakpointCount != 0 && ee.Breakpoints[index].OpType > 0;
+            if (breakpoint)
             {
                 int brt = ee.HandleBreakpoint();
                 if (brt < 0) return brt;
             }
 
+            int result = ExecuteFallback(ee, index, !breakpoint, out int macro);
             bool didBranch = false;
-            if (entry.Index == -2)
+            if (macro < 0 && result == 0 && ee.runState->isBranching > 0)
             {
-                // Undecodable COP2 word: the scanner bounced it here BECAUSE MacroIndex is -1.
-                // Indexing MacroTable / the disassembler with it throws inside this
-                // UnmanagedCallersOnly frame, which is a process fail-fast, not an
-                // exception. Report it the way RunX86 reports an unknown opcode.
-                if (entry.MacroIndex < 0)
-                    return UnknownInstruction;
-                ConsoleOutput.PrintLine(ConsoleColor.Red, $"Interpreter Executing MACRO {ee.Position:X8} {ee.ICache[index].u32:X8} {MacroAsm.Instructions[MacroAsm.Fetch(ee.ICache[index].u32)].Instruction}");
-                result = ee.VectorUnit0.MacroTable[entry.MacroIndex](ee, ee.VectorUnit0, ref entry);
-                ee.macroCounter++;
-            }
-            else
-            {
-                if ((entry.Index != R5900.OpIndexes.ASM_TLBP) &&
-                    (entry.Index != R5900.OpIndexes.ASM_TLBR) &&
-                    (entry.Index != R5900.OpIndexes.ASM_TLBWI) &&
-                    (entry.Index != R5900.OpIndexes.ASM_TLBWR) &&
-                    (entry.breakPointOpType == 0))
+                index++;
+                ee.CPr[9]++;
+                ee.runState->GlobalIndex++;
+                byte doJump = ee.runState->isBranching;
+
+                // The delay slot, into the same entry.
+                result = ExecuteFallback(ee, index, false, out _);
+
+                if (result < 0)
+                    return result;
+
+                didBranch = true;
+
+                ee.runState->isBranching = 0;
+                switch (doJump)
                 {
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, $"Interpreter Executing {ee.Position:X8} {ee.ICache[index].u32:X8} {R5900.Disassemble(ee.ICache[index].u32)}");
-                }
-                result = ee.XCache[index].Exec(ee, ref entry);
-                if ((result == 0) && (ee.runState->isBranching > 0))
-                {
-                    index++;
-                    ee.CPr[9]++;
-                    ee.runState->GlobalIndex++;
-                    byte doJump = ee.runState->isBranching;
-
-                    if (!EnsureDecoded(ee, ee.ICache, index)) return -1;
-
-                    entry = ref ee.ICache[index];
-
-                    result = ee.XCache[index].Exec(ee, ref entry);
-
-                    if (result < 0)
-                        return result;
-
-                    didBranch = true;
-
-
-                    ee.runState->isBranching = 0;
-                    switch (doJump)
-                    {
-                        case 1: //------------------------------------------------- Branch
-                            ee.runState->GlobalIndex = ee.runState->GlobalNewIndex;
-                            if (ee.runState->GlobalIndex < 0)
+                    case 1: //------------------------------------------------- Branch
+                        ee.runState->GlobalIndex = ee.runState->GlobalNewIndex;
+                        if (ee.runState->GlobalIndex < 0)
+                        {
+                            if (ee.breakOnException)
+                                return EXC_AddressError_LoadFetch;
+                            else
+                                ee.ProcessException(EXC_AddressError_LoadFetch);
+                        }
+                        break;
+                    case 2: //------------------------------------------------- Jump
+                        if (ee.execRAM != ee.newRAM)
+                        {
+                            if (ee.newRAM == RAM.EE)
                             {
-                                if (ee.breakOnException)
-                                    return EXC_AddressError_LoadFetch;
-                                else
-                                    ee.ProcessException(EXC_AddressError_LoadFetch);
+                                ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to EE RAM.");
+                                ee.SelectCaches(RAM.EE);
                             }
-                            break;
-                        case 2: //------------------------------------------------- Jump
-                            if (ee.execRAM != ee.newRAM)
+                            else if (ee.newRAM == RAM.ROM0)
                             {
-                                if (ee.newRAM == RAM.EE)
-                                {
-                                    ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to EE RAM.");
-                                    ee.ICache = ee.EE_RAM_Cache;
-                                    ee.XCache = ee.EE_RAM_XCache;
-                                    ee.ICachePtr = ee.ICacheRAMPtr;
-                                    ee.runState->ICachePtr = (IntPtr)ee.ICacheRAMPtr;
-                                }
-                                else if (ee.newRAM == RAM.ROM0)
-                                {
-                                    ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
-                                    ee.ICache = ee.EE_ROM0_Cache;
-                                    ee.XCache = ee.EE_ROM0_XCache;
-                                    ee.ICachePtr = ee.ICacheROM0Ptr;
-                                    ee.runState->ICachePtr = (IntPtr)ee.ICacheROM0Ptr;
-                                }
-                                else if (ee.newRAM == RAM.EE_EXPANSION_RAM)
-                                {
-                                    ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM.");
-                                    ee.ICache = ee.EE_EXPANSION_Cache;
-                                    ee.XCache = ee.EE_EXPANSION_XCache;
-                                    ee.ICachePtr = ee.ICacheExpansionPtr;
-                                    ee.runState->ICachePtr = (IntPtr)ee.ICacheExpansionPtr;
-                                }
-                                else
-                                {
-                                    ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE went rogue and leaped into unknown memory.");
-                                    return InvalidExecutionMemory;
-                                }
-
-                                ee.execRAM = ee.newRAM;
-                                ee.tlb.TranslateAddress((uint)ee.runState->GlobalNewAddress, ref ee.execMem);
+                                ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
+                                ee.SelectCaches(RAM.ROM0);
+                            }
+                            else if (ee.newRAM == RAM.EE_EXPANSION_RAM)
+                            {
+                                ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM.");
+                                ee.SelectCaches(RAM.EE_EXPANSION_RAM);
+                            }
+                            else
+                            {
+                                ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE went rogue and leaped into unknown memory.");
+                                return InvalidExecutionMemory;
                             }
 
                             ee.execRAM = ee.newRAM;
-                            ee.runState->BaseAddress = ee.runState->NewBaseAddress;
-                            ee.runState->GlobalIndex = ee.runState->GlobalNewIndex;
-                            break;
-                        default:
-                            return -1;
-                    }
+                            ee.tlb.TranslateAddress((uint)ee.runState->GlobalNewAddress, ref ee.execMem);
+                        }
+
+                        ee.execRAM = ee.newRAM;
+                        ee.runState->BaseAddress = ee.runState->NewBaseAddress;
+                        ee.runState->GlobalIndex = ee.runState->GlobalNewIndex;
+                        break;
+                    default:
+                        return -1;
                 }
             }
 
@@ -1181,30 +1192,21 @@ namespace PX86.PS2Emulator.EE
                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to RAM");
 
                 ee.execRAM = PX86.PS2Emulator.Memory.RAM.EE;
-                ee.ICache = ee.EE_RAM_Cache;
-                ee.XCache = ee.EE_RAM_XCache;
-                ee.ICachePtr = ee.ICacheRAMPtr;
-                ee.runState->ICachePtr = (IntPtr)ee.ICacheRAMPtr;
+                ee.SelectCaches(RAM.EE);
             }
             else if (newRam == 0)
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to ROM0");
 
                 ee.execRAM = PX86.PS2Emulator.Memory.RAM.ROM0;
-                ee.ICache = ee.EE_ROM0_Cache;
-                ee.XCache = ee.EE_ROM0_XCache;
-                ee.ICachePtr = ee.ICacheROM0Ptr;
-                ee.runState->ICachePtr = (IntPtr)ee.ICacheROM0Ptr;
+                ee.SelectCaches(RAM.ROM0);
             }
             else if (newRam == 2)
             {
                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"EE moved to expansion RAM");
 
                 ee.execRAM = PX86.PS2Emulator.Memory.RAM.EE_EXPANSION_RAM;
-                ee.ICache = ee.EE_EXPANSION_Cache;
-                ee.XCache = ee.EE_EXPANSION_XCache;
-                ee.ICachePtr = ee.ICacheExpansionPtr;
-                ee.runState->ICachePtr = (IntPtr)ee.ICacheExpansionPtr;
+                ee.SelectCaches(RAM.EE_EXPANSION_RAM);
             }
             else
             {

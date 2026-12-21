@@ -29,7 +29,26 @@ namespace PX86.XBOXEmulator.CPU
                 uint physical = cpu.memory.PhysicalCodeAddress(pc);
                 if (physical < RAM.SIZE_RAM || physical >= RAM.FLASH_BASE && cpu.FirmwareMode && cpu.HasROM)
                 {
-                    Assembly.ICacheEntry* head = PhysicalICache(physical);
+                    // No block ever holds a breakpoint address: the managed breakpoint
+                    // operation, then this one instruction alone (the single-step tail).
+                    if (cpu.BreakpointCount != 0 && cpu.HasBreakpoint(physical))
+                    {
+                        SelectCache(pc, physical);
+                        int operation = cpu.HandleBreakpoint(physical);
+                        if (operation < 0)
+                        {
+                            state->PageFaultCode = -1;
+                            state->Status = operation;
+                            return 0;
+                        }
+                        // The single-step tail of this instruction, as the chain's own step path
+                        // finds it: the remembered recovery entry, else compile it.
+                        state->CompileMode = 2;
+                        nint step = ((delegate* unmanaged<CPU.RuntimeState*, nint>)NativeCold.LookupRecovery)(state);
+                        if (step != 0) { state->Status = 0; return step; }
+                        return CompileNative(true, step: true);
+                    }
+                    JitHead* head = HeadAt(physical);
                     if (head != null && head->virtualPC == pc && head->x86DelegatePtr != 0)
                     {
                         SelectCache(pc, physical);
@@ -37,7 +56,9 @@ namespace PX86.XBOXEmulator.CPU
                         TranslationRelinks++;
                         return head->x86DelegatePtr;
                     }
-                    if (ReuseCFGSection(pc, physical, out nint section))
+                    // An armed hook PC always compiles fresh: a remembered
+                    // section would be the exit block (or the bypassed code).
+                    if (!(hookArmed && pc == hookPC) && ReuseCFGSection(pc, physical, out nint section))
                     {
                         state->Status = 0;
                         return section;
@@ -46,6 +67,33 @@ namespace PX86.XBOXEmulator.CPU
             }
             return CompileNative(false);
         }
+
+        // First use of a fast instruction's checked copy (CPU.SlowEmit): emit
+        // it, point the descriptor at it and enter it. 0 = the arena was full and
+        // has been reset; the chain dispatches the instruction's PC again.
+        [UnmanagedCallersOnly]
+        private static nint EmitSlow()
+        {
+            var descriptor = *(X64Emitter.SlowDescriptor**)((byte*)state + CPU.SlowDescriptorOffset);
+            X64Emitter emitter = new(used, link, labels, cpu);
+            emitter.EmitSlowCopy(descriptor, (int)((nint)descriptor - arena));
+            int length = Align(emitter.Length);
+            if (length > CodeLimit - used)
+            {
+                emitter.ReturnBuffer();
+                ArenaResets++;
+                Invalidate();
+                return 0;
+            }
+            if (!Publish(emitter, used)) { state->Status = Error("Xbox native slow path publication failed."); return 0; }
+            nint entry = arena + used;
+            used += length;
+            SlowCopies++;
+            NativeBytes += (ulong)emitter.Length;
+            descriptor->Slow = entry;
+            return entry;
+        }
+        internal static ulong SlowCopies;
 
     }
 }

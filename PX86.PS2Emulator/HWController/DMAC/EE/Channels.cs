@@ -23,11 +23,19 @@ namespace PX86.PS2Emulator.HWController
                 try
                 {
                     uint baseOffset = GetChannelBase(0);
-                    bool complete = RunVifDma(0,
-                        RAM.HW_REGS[(baseOffset + MADR) >> 2],
-                        RAM.HW_REGS[(baseOffset + QWC) >> 2],
-                        RAM.HW_REGS[(baseOffset + CHCR) >> 2],
-                        RAM.HW_REGS[(baseOffset + TADR) >> 2]);
+                    bool complete;
+                    // The emitted walk handed a tag back: the source chain goes on from it.
+                    if (Native->WalkHandover == 2)
+                    {
+                        Native->WalkHandover = 0;
+                        complete = VifSourceChainTagLoop(0, request, Native->HandoverTagAddr, Native->HandoverChcr);
+                    }
+                    else
+                        complete = RunVifDma(0,
+                            RAM.HW_REGS[(baseOffset + MADR) >> 2],
+                            RAM.HW_REGS[(baseOffset + QWC) >> 2],
+                            RAM.HW_REGS[(baseOffset + CHCR) >> 2],
+                            RAM.HW_REGS[(baseOffset + TADR) >> 2]);
                     return complete && !hw.vif.IsDmaCompletionPending(0);
                 }
                 finally
@@ -203,65 +211,7 @@ namespace PX86.PS2Emulator.HWController
             });
             SetChannelMode(4, ChannelMode.Atomic);
 
-            // SIF0 (ch5): IOP -> EE. END/EOT owns completion -- Sif calls back into
-            // CompleteDMA/MarkRequestComplete itself; this handler never self-
-            // schedules a retry (StartEe() re-arms handshake state on every call,
-            // so it must only ever run once per kick).
-            SetHandler(5, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                uint baseOffset = GetChannelBase(5);
-                if (request.DeviceArmed)
-                {
-                    Sif.instance.Sif0.ResumeEe();
-                    return false;
-                }
-                request.DeviceArmed = true;
-                Sif.instance.Sif0.StartEe(
-                    RAM.HW_REGS[(baseOffset + MADR) >> 2],
-                    RAM.HW_REGS[(baseOffset + QWC) >> 2],
-                    RAM.HW_REGS[(baseOffset + CHCR) >> 2]);
-                return false;
-            });
-            SetChannelMode(5, ChannelMode.Atomic);
-
-            // SIF1 (ch6): EE -> IOP. Same ownership model as SIF0.
-            SetHandler(6, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                uint baseOffset = GetChannelBase(6);
-                if (request.DeviceArmed)
-                {
-                    Sif.instance.Sif1.ResumeEe();
-                    return false;
-                }
-                request.DeviceArmed = true;
-                Sif.instance.Sif1.StartEe(
-                    RAM.HW_REGS[(baseOffset + MADR) >> 2],
-                    RAM.HW_REGS[(baseOffset + QWC) >> 2],
-                    RAM.HW_REGS[(baseOffset + CHCR) >> 2]);
-                return false;
-            });
-            SetChannelMode(6, ChannelMode.Atomic);
-
-            // SIF2 (ch7): previously Pumped, now Atomic -- an unlimited byteBudget
-            // means PumpEe normally finishes in one call, but if it ever can't, a
-            // plain 1-tick self-retry is needed since there's no old atomic-mode
-            // precedent for this channel to match.
-            SetHandler(7, (DmaRequest request, ref ulong byteBudget) =>
-            {
-                if (!request.DeviceArmed)
-                {
-                    request.DeviceArmed = true;
-                    Sif.instance.Sif2.StartEe(
-                        RAM.HW_REGS[(DMA7_BASE + MADR) >> 2],
-                        RAM.HW_REGS[(DMA7_BASE + QWC) >> 2],
-                        RAM.HW_REGS[(DMA7_BASE + CHCR) >> 2]);
-                }
-                bool complete = Sif.instance.Sif2.PumpEe(ref byteBudget);
-                if (!complete)
-                    ScheduleAtomicResume(7);
-                return complete;
-            });
-            SetChannelMode(7, ChannelMode.Atomic);
+            // SIF0 (ch5), SIF1 (ch6) and SIF2 (ch7) are SIF's own native handlers (SifNative).
 
             // SPR channels are fully atomic: Spr owns the complete normal/interleave/
             // chain walk and returns only after the logical DMA transaction terminates.

@@ -52,6 +52,11 @@ namespace PX86.PS2Emulator.VU.VU1
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void NativeXgkickArm() => _vu.ArmNativeXgkick();
 
+        // The emitted forced drain's end of transfer, when PATH1 is the active path.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static void NativeXgkickEndTransfer() => PX86.PS2Emulator.HWController.Gif.instance?.EndPath1XgkickTransfer();
+        internal static readonly long NativeXgkickEndTransferEntry = (long)(delegate* unmanaged[Cdecl]<void>)&NativeXgkickEndTransfer;
+
         /// <summary>
         /// Hands a batch to the GIF. <paramref name="source"/> is what the emitted drain
         /// points it at: VU1 data memory itself when nothing was withheld ahead of this
@@ -102,34 +107,6 @@ namespace PX86.PS2Emulator.VU.VU1
             state->XgkickCountPending = 0;
 
             if (endsTransfer)
-                gif.EndPath1XgkickTransfer();
-        }
-
-        // The emitted PATH1 publish (GIFx86Path1) hands a batch back here at a run
-        // boundary it does not take natively. It has already done what NativeXgkickPublish
-        // does before XgkickPath1Staged and that method's own prologue; this is the rest.
-        // flags: 1 = a qword was processed, 2 = the transfer ends with this batch,
-        // 4 = the idle tag step is still to do.
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static void NativeXgkickPublishResume(int qwords, ulong* source, int consumed, int flags)
-        {
-            PX86.PS2Emulator.HWController.Gif gif = PX86.PS2Emulator.HWController.Gif.instance;
-            gif.ContinueStagedPath1(source, qwords, consumed, (flags & 1) != 0, (flags & 4) != 0);
-            _vu.runState->XgkickCountPending = 0;
-            if ((flags & 2) != 0)
-                gif.EndPath1XgkickTransfer();
-        }
-
-        // The emitted publish took the whole batch and ran the tail; what is left needs
-        // managed code: a FINISH/PATH3 completion interrupt, the VIF1 wake-up, or the
-        // end of the transfer retiring PATH1. flags as for NativeXgkickPublishResume.
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static void NativeXgkickPublishFinish(int flags)
-        {
-            PX86.PS2Emulator.HWController.Gif gif = PX86.PS2Emulator.HWController.Gif.instance;
-            gif.FinishStagedPath1((flags & 1) != 0);
-            _vu.runState->XgkickCountPending = 0;
-            if ((flags & 2) != 0)
                 gif.EndPath1XgkickTransfer();
         }
 

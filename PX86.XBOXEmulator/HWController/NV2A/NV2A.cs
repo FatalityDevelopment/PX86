@@ -370,7 +370,9 @@ namespace PX86.XBOXEmulator.HWController
             if (width == 0 || height == 0 || width > 4096 || height > 4096) return -2;
             int depth = crtc[0x28] & 3;
             int bytes = depth == 3 ? 4 : depth == 2 ? 2 : 0;
-            if (bytes == 0) return -2; // Indexed VGA modes need the palette path.
+            // Depth 0 (VGA) is what a mode change passes through between its
+            // steps: no frame-buffer scanout this field, not a fault.
+            if (bytes == 0) return 1;
             int pitch = ((crtc[0x19] & 0xE0) << 3 | (crtc[0x25] & 0x20) << 6 | crtc[0x13]) * 8;
             if (pitch < width * bytes || (framebufferStart & (uint)(bytes - 1)) != 0) return -2;
             ulong end = (ulong)framebufferStart + (ulong)(height - 1) * (uint)pitch + width * (uint)bytes;

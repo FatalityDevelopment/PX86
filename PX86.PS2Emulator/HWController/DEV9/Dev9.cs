@@ -6,7 +6,7 @@ using PX86.PS2Emulator.HWController.X86;
 
 namespace PX86.PS2Emulator.HWController
 {
-    public sealed partial class Dev9
+    public sealed unsafe partial class Dev9
     {
         public static Dev9 instance;
 

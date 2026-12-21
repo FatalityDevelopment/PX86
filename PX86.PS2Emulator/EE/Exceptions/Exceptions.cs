@@ -1,4 +1,5 @@
 using PX86;
+using PX86.PS2Emulator.Memory;
 using System;
 using System.Collections.Generic;
 
@@ -75,7 +76,7 @@ namespace PX86.PS2Emulator.EE
         {
             string errDetails = "\r\n=============================={EE ERROR}==============================\r\n";
 
-            if (runState->GlobalIndex >= execRAM.Length) runState->GlobalIndex = execRAM.Length - 1;
+            if (runState->GlobalIndex >= RAM.Words(execRAM)) runState->GlobalIndex = RAM.Words(execRAM) - 1;
 
             errDetails += $"vBase:{runState->BaseAddress:X8};vAddr:{((runState->GlobalIndex * 4) | runState->BaseAddress):X8};pAddr:{runState->GlobalIndex * 4:X8}={execRAM[runState->GlobalIndex]:X8}=>{R5900.Disassemble(execRAM[runState->GlobalIndex])}\r\n";
 

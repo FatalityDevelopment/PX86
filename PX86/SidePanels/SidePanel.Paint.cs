@@ -88,7 +88,7 @@ namespace PX86
                     SetTextColor(dc, ColorForeground);
                     DrawText(dc, paintedTitle, -1, ref titleBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                    if (Locked)
+                    if (Pinned)
                     {
                         RECT measured = new RECT();
                         if (DrawText(dc, paintedTitle, -1, ref measured, DT_SINGLELINE | DT_CALCRECT) > 0)
@@ -200,11 +200,13 @@ namespace PX86
 
         private void DrawButtonIcon(IntPtr dc, PanelButton button, RECT cell)
         {
+            int size = Math.Min(IconSize, cell.bottom - cell.top);
+            int x = cell.left + (IconSize - size) / 2;
             if (button.NativeImage != IntPtr.Zero)
             {
                 if (GdipCreateFromHDC(dc, out IntPtr graphics) == 0)
                 {
-                    GdipDrawImageRectI(graphics, button.NativeImage, cell.left, cell.top, 33, 33);
+                    GdipDrawImageRectI(graphics, button.NativeImage, x, cell.top, size, size);
                     GdipDeleteGraphics(graphics);
                 }
 
@@ -215,7 +217,7 @@ namespace PX86
 
             if (iconHandle != IntPtr.Zero)
             {
-                DrawIconEx(dc, cell.left, cell.top, iconHandle, 33, 33, 0, IntPtr.Zero, 3);
+                DrawIconEx(dc, x, cell.top, iconHandle, size, size, 0, IntPtr.Zero, 3);
                 return;
             }
 
@@ -227,7 +229,7 @@ namespace PX86
             {
                 if (DefaultWindowsIcon != IntPtr.Zero)
                 {
-                    DrawIconEx(dc, cell.left, cell.top, DefaultWindowsIcon, 33, 33, 0, IntPtr.Zero, 3);
+                    DrawIconEx(dc, x, cell.top, DefaultWindowsIcon, size, size, 0, IntPtr.Zero, 3);
                 }
 
                 return;
@@ -235,7 +237,7 @@ namespace PX86
 
             // Non-path strings are Segoe MDL2 Assets glyphs.
             SelectObject(dc, glyphFont);
-            SetTextColor(dc, ColorForeground);
+            SetTextColor(dc, button.StateIndex == 1 && button.Name is "Record" or "Stream" ? 0x005050FFu : ColorForeground);
             DrawText(dc, icon, -1, ref cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
 
