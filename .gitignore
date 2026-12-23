@@ -29,3 +29,10 @@ tools/
 
 # Videos
 Videos/
+
+# Tests, test tools and specialized debuggers stay local (tools/ is above)
+/[Tt]ests/
+
+# Notes stay local: only README.md files are pushed
+*.[Mm][Dd]
+![Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]
