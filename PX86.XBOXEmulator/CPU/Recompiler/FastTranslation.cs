@@ -231,6 +231,22 @@ namespace PX86.XBOXEmulator.CPU
             if (codePages != null) AndPageFlags(page, 0xEF);
         }
 
+        // Page flag bits 5/6: a memory watch reads / writes bytes of this physical RAM page
+        // (Debugger.MemoryWatches; console thread, between slices). Its fast entries go
+        // (both for a read watch, the write one for a write watch), so every access to it
+        // takes the checked path and its watch test.
+        internal static byte WatchBits(uint page) => codePages == null || page >= RAM.SIZE_RAM >> 12 ? (byte)0 : (byte)(Volatile.Read(ref codePages[page]) & 0x60);
+        internal static void SetWatchPage(uint page, bool read, bool write)
+        {
+            if (codePages == null || page >= RAM.SIZE_RAM >> 12) return;
+            byte want = (byte)((read ? 0x20 : 0) | (write ? 0x40 : 0));
+            if ((Volatile.Read(ref codePages[page]) & 0x60) == want) return;
+            AndPageFlags(page, 0x9F);
+            if (want == 0) return;
+            OrPageFlags(page, want);
+            QueueFastClear(page, 1, both: read);
+        }
+
         // Console thread, at a slice boundary, only when the log is full:
         // keep one record per page that still has an entry.
         internal static void CompactFastLog()

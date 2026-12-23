@@ -19,6 +19,12 @@ namespace PX86.GBCEmulator.HWController
         private bool mbc1Multicart;
         private int mapper, romLow, romHigh, ramBank, mode;
         private bool ramEnabled, battery, rtcPresent, rumble;
+        // A file given in place of the game's own, for this session: taken at the next launch.
+        private (string Path, bool ReadOnly)? nextSave;
+        public bool SaveReadOnly { get; private set; }
+        // The clock's registers and the time they were kept at follow the save memory.
+        private const int RTCBytes = 13;
+        public int SaveFileSize => battery ? SaveSize + (rtcPresent ? RTCBytes : 0) : 0;
 
         public Cartridge(Bus memory) { bus = memory; }
 
@@ -44,19 +50,7 @@ namespace PX86.GBCEmulator.HWController
                 string name = Path.GetFileName(path);
                 string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(name)));
                 SavePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "GameBoy Color", "RomData", hash + ".bin");
-                if (battery && File.Exists(SavePath))
-                {
-                    using FileStream file = new(SavePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    int savedBytes = (int)Math.Min(file.Length, SaveSize);
-                    file.ReadExactly(Save.AsSpan(0, savedBytes));
-                    if (rtcPresent && file.Length >= SaveSize + 13)
-                    {
-                        file.Position = SaveSize;
-                        Span<byte> rtcData = stackalloc byte[13];
-                        file.ReadExactly(rtcData);
-                        LoadRTC(rtcData);
-                    }
-                }
+                if (battery && File.Exists(SavePath)) ReadSave(SavePath);
                 return 0;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -70,6 +64,8 @@ namespace PX86.GBCEmulator.HWController
         {
             Error = string.Empty;
             SavePath = string.Empty;
+            SaveReadOnly = false;
+            nextSave = null;
             if (bytes.Length < 0x8000 || bytes.Length > ROM.Length || bytes.Length % 0x4000 != 0)
             {
                 Error = "Invalid Game Boy cartridge size.";
@@ -112,11 +108,7 @@ namespace PX86.GBCEmulator.HWController
             {
                 1 => 0x800, 2 => 0x2000, 3 => 0x8000, 4 => 0x20000, 5 => 0x10000, _ => 0
             };
-            Save.AsSpan(0, SaveSize).Fill(0xFF);
-            Array.Clear(rtc);
-            Array.Clear(latchedRTC);
-            rtcCycles = 0;
-            Dirty = false;
+            ClearSave();
             ResetBanks();
             return 0;
         }
@@ -138,6 +130,24 @@ namespace PX86.GBCEmulator.HWController
                 : mapper == 5 ? (romHigh << 8) | romLow : romLow;
             int physical = bank * 0x4000 + (address & 0x3FFF);
             return ROM[physical % ROMSize];
+        }
+
+        // The ROM byte a CPU address $0000-$7FFF reads under the current banking.
+        public int RomOffset(ushort address)
+        {
+            int bankShift = mbc1Multicart ? 4 : 5;
+            int bank = address < 0x4000 ? (mapper == 1 && mode == 1 ? romHigh << bankShift : 0)
+                : mapper == 1 ? (romHigh << bankShift) | (romLow & (mbc1Multicart ? 15 : 31))
+                : mapper == 5 ? (romHigh << 8) | romLow : romLow;
+            return (bank * 0x4000 + (address & 0x3FFF)) % ROMSize;
+        }
+
+        // The save RAM byte a CPU address $A000-$BFFF reads now; -1 for none (disabled, RTC).
+        public int SaveOffset(ushort address)
+        {
+            if (!ramEnabled || SaveSize == 0 || mapper == 3 && ramBank > 3) return -1;
+            int bank = mapper == 1 ? (mode == 1 ? romHigh : 0) : ramBank;
+            return mapper == 2 ? address & 511 : (bank * 0x2000 + (address & 0x1FFF)) % SaveSize;
         }
 
         public void WriteControl(ushort address, byte value)
@@ -204,16 +214,73 @@ namespace PX86.GBCEmulator.HWController
             Dirty = true;
         }
 
-        public void Flush()
+        private void ClearSave()
         {
-            if (!battery || string.IsNullOrEmpty(SavePath)) return;
-            if (!Dirty && !rtcPresent) return;
+            Save.AsSpan(0, SaveSize).Fill(0xFF);
+            Array.Clear(rtc);
+            Array.Clear(latchedRTC);
+            rtcCycles = 0;
+            Dirty = false;
+        }
+
+        private void ReadSave(string path)
+        {
+            using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            int savedBytes = (int)Math.Min(file.Length, SaveSize);
+            file.ReadExactly(Save.AsSpan(0, savedBytes));
+            if (rtcPresent && file.Length >= SaveSize + RTCBytes)
+            {
+                file.Position = SaveSize;
+                Span<byte> rtcData = stackalloc byte[RTCBytes];
+                file.ReadExactly(rtcData);
+                LoadRTC(rtcData);
+            }
+        }
+
+        // A save no game wrote: the memory as a new cartridge has it, its clock starting now.
+        public void WriteBlankSave(FileStream file)
+        {
+            byte[] blank = new byte[SaveFileSize];
+            blank.AsSpan(0, SaveSize).Fill(0xFF);
+            if (rtcPresent) BitConverter.TryWriteBytes(blank.AsSpan(SaveSize + 5), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            file.Write(blank);
+        }
+
+        public void InsertSave(string path, bool readOnly) => nextSave = (path, readOnly);
+
+        // At a launch, with the console off: the save a debugger gave goes in, the old one to its
+        // own file first (it stays when it cannot be written).
+        public void ChangeSave()
+        {
+            if (nextSave is not { } next) return;
+            nextSave = null;
+            try
+            {
+                WriteSave(false);
+                ClearSave();
+                SavePath = next.Path;
+                SaveReadOnly = next.ReadOnly;
+                ReadSave(SavePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "GBC cartridge save not changed: " + ex.Message);
+            }
+        }
+
+        public void Flush() => WriteSave(false);
+
+        // The save into its file when it changed (create: or when it has no file yet).
+        public void WriteSave(bool create)
+        {
+            if (!battery || string.IsNullOrEmpty(SavePath) || SaveReadOnly) return;
+            if (!Dirty && !rtcPresent && !(create && !File.Exists(SavePath))) return;
             Directory.CreateDirectory(Path.GetDirectoryName(SavePath)!);
             using FileStream file = new(SavePath, FileMode.Create, FileAccess.Write, FileShare.None);
             file.Write(Save.AsSpan(0, SaveSize));
             if (rtcPresent)
             {
-                Span<byte> rtcData = stackalloc byte[13];
+                Span<byte> rtcData = stackalloc byte[RTCBytes];
                 SaveRTC(rtcData);
                 file.Write(rtcData);
             }

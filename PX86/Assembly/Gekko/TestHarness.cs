@@ -45,7 +45,14 @@ namespace PX86
                 ("MCRF", 0x4D0C0000u, "MCRF 2, 3"),
                 ("FCMPU", 0xFD032000u, "FCMPU 2, f3, f4"),
                 ("FCMPO", 0xFC853040u, "FCMPO 1, f5, f6"),
-                ("B", 0x48000000u, "B #$0000000, 0"),
+                ("B", 0x48000000u, "B #$0000000"),
+                ("B", 0x4BFFFFF1u, "BL #$3FFFFF0"),
+                ("BCLR", 0x4E800020u, "BCLR 20, 0"),
+                ("AND", 0x7C832839u, "AND. r3, r4, r5"),
+                ("ADD", 0x7C642E15u, "ADDO. r3, r4, r5"),
+                ("RLWINM", 0x5483103Au, "RLWINM r3, r4, 2, 0, 29"),
+                ("FMADD", 0xFC22193Au, "FMADD f1, f2, f4, f3"),
+                ("MFSPR", 0x7C6802A6u, "MFSPR r3, 8"),
             ];
             int exactTextReferences = 0;
             foreach (var item in textReferences)

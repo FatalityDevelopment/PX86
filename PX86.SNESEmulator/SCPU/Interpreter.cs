@@ -19,6 +19,8 @@ namespace PX86.SNESEmulator.SCPU
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             if (runState == null)
                 return HardwareUnavailable;
 
@@ -58,11 +60,12 @@ namespace PX86.SNESEmulator.SCPU
             }
 
             address = ((uint)*PBR << 16) | GPr[PC].u16;
-            status = bus.Read_SCPU(this, address, TMP, 8);
+            if (BreakpointCount != 0) Debugger.Trace.Instruction(0, address);
+            status = bus.Read_SCPU(this, address, FETCH, 8);
             if (status != 0)
                 return status;
 
-            opcode = GPr[TMP].u8;
+            opcode = GPr[FETCH].u8;
             W65C816.ICacheEntry uncached = default;
             W65C816.ICacheEntry* cached = runState->GlobalIndex < Memory.RAM.SIZE_WRAM
                 ? decodeCache + runState->GlobalIndex : &uncached;
@@ -88,10 +91,10 @@ namespace PX86.SNESEmulator.SCPU
             for (operandIndex = 1; operandIndex < width && opcode != 0x42; operandIndex++)
             {
                 address = ((uint)*PBR << 16) | (ushort)(GPr[PC].u16 + operandIndex);
-                status = bus.Read_SCPU(this, address, TMP, 8);
+                status = bus.Read_SCPU(this, address, FETCH, 8);
                 if (status != 0)
                     return status;
-                byte operand = GPr[TMP].u8;
+                byte operand = GPr[FETCH].u8;
                 instructionBytes[operandIndex] = operand;
                 raw |= (uint)operand << (operandIndex * 8);
             }
@@ -200,6 +203,8 @@ namespace PX86.SNESEmulator.SCPU
                     if (interruptResult < 0)
                         return interruptResult;
                     runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+                    if (WatchHold)
+                        return runState->Count - startingCount;
                 }
                 else if (runState->IRQ && (*P & FLAG_I) == 0)
                 {
@@ -207,14 +212,28 @@ namespace PX86.SNESEmulator.SCPU
                     if (interruptResult < 0)
                         return interruptResult;
                     runState->GlobalIndex = WRAMIndex(*PBR, GPr[PC].u16);
+                    if (WatchHold)
+                        return runState->Count - startingCount;
                 }
 
                 address = ((uint)*PBR << 16) | GPr[PC].u16;
-                status = bus.Read_SCPU(this, address, TMP, 8);
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = BreakpointAt(address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X6}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    Debugger.Trace.Instruction(0, address);
+                }
+                status = bus.Read_SCPU(this, address, FETCH, 8);
                 if (status != 0)
                     return status;
 
-                opcode = GPr[TMP].u8;
+                opcode = GPr[FETCH].u8;
                 W65C816.ICacheEntry uncached = default;
                 W65C816.ICacheEntry* cached = runState->GlobalIndex < Memory.RAM.SIZE_WRAM
                     ? decodeCache + runState->GlobalIndex : &uncached;
@@ -255,10 +274,10 @@ namespace PX86.SNESEmulator.SCPU
                 for (operandIndex = 1; operandIndex < width && opcode != 0x42; operandIndex++)
                 {
                     address = ((uint)*PBR << 16) | (ushort)(GPr[PC].u16 + operandIndex);
-                    status = bus.Read_SCPU(this, address, TMP, 8);
+                    status = bus.Read_SCPU(this, address, FETCH, 8);
                     if (status != 0)
                         return status;
-                    byte operand = GPr[TMP].u8;
+                    byte operand = GPr[FETCH].u8;
                     instructionBytes[operandIndex] = operand;
                     raw |= (uint)operand << (operandIndex * 8);
                 }
@@ -331,7 +350,8 @@ namespace PX86.SNESEmulator.SCPU
 
                 runState->Count += internalCycles * 6;
 
-                if (runState->Stopped || runState->Waiting)
+                // A memory watch hit: the machine holds right after the instruction.
+                if (runState->Stopped || runState->Waiting || WatchHold)
                     return runState->Count - startingCount;
             }
 

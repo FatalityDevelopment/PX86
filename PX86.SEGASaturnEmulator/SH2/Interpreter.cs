@@ -39,6 +39,7 @@ namespace PX86.SEGASaturnEmulator.SH2
             long cyclesRan = 0;
             long refillClocks = 0;
             ushort raw = 0;
+            Debugger.MemoryWatches.Cpu = tlb.cpu;
             // The scheduler's entry interrupt check may have been deferred by a
             // branch delay slot. Retry immediately after that slot retires.
             bool deferredInterrupt = runState->isBranching != 0;
@@ -76,6 +77,24 @@ namespace PX86.SEGASaturnEmulator.SH2
                     }
                 }
 
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = Breakpoints + (ICache - SH2_BIOS_Cache) + runState->GlobalIndex;
+                    if (breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {Position:X8}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0)
+                        {
+                            BreakpointClocks = cyclesRan;
+                            GPr[PC].u32 = Position;
+                            runState->Count += cyclesRan - refillClocks;
+                            return brt;
+                        }
+                    }
+                    if (Traced) TraceInstruction();
+                }
                 raw = execRAM[runState->GlobalIndex];
                 raw = (ushort)((raw << 8) | (raw >> 8));
                 ref ICacheEntry icache = ref ICache[runState->GlobalIndex];
@@ -102,6 +121,12 @@ namespace PX86.SEGASaturnEmulator.SH2
                 {
                     if (result < 0)
                     {
+                        // A memory watch stops before the access: the instruction runs again on resume.
+                        if (result == BreakPointOperation)
+                        {
+                            BreakpointClocks = cyclesRan;
+                            TraceStop = Position;
+                        }
                         runState->Opcode = raw;
                         GPr[PC].u32 = Position;
                         runState->Count += cyclesRan - refillClocks;
@@ -211,6 +236,9 @@ namespace PX86.SEGASaturnEmulator.SH2
             LastInterruptVector = LastInterruptPC = LastInterruptTarget = InterruptCount = SCUInterruptCount = 0;
             new Span<Register>(GPr, 23).Clear();
             *runState = default;
+            // A reset by the guest leaves the breakpoint cache set.
+            BreakpointResume = null;
+            TraceStop = 1;
             GPr[R15].u32 = sp;
             GPr[SR].u32 = 0xF0u;
             tlb.onChip.Reset();

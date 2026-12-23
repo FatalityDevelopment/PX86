@@ -112,7 +112,9 @@ namespace PX86
             foreach (AssemblyForm form in Instructions[index].Syntaxes)
             {
                 if (form.Thumb || (word & form.u32Mask) != form.u32Value) continue;
-                string cmd = name + ConditionsText[word >> 28];
+                // LDRT and its like, with user mode's access: post-indexed with the write-back bit. LDCL: a long transfer.
+                string kind = form.Form == "MEM" && (word & 0x01200000u) == 0x00200000u ? "T" : form.Form == "CPMEM" && (word & 0x00400000u) != 0 ? "L" : "";
+                string cmd = name + kind + ConditionsText[word >> 28];
                 string rD = RegisterText((int)((word >> 12) & 15));
                 string rN = RegisterText((int)((word >> 16) & 15));
                 string rM = RegisterText((int)(word & 15));
@@ -128,6 +130,8 @@ namespace PX86
                     case "BRANCH": return cmd + " " + SignedText(SignBits((int)(word & 0xFFFFFFu), 24) << 2);
                     case "BX": return cmd + " " + rM;
                     case "SWI": return cmd + " " + HexText(word & 0xFFFFFFu);
+                    // A register shifted by a register is undefined here.
+                    case "MEM" when (word & 0x02000010u) == 0x02000010u: return "illegal";
                     case "MEM": case "HWD": return cmd + " " + rD + ", " + MemoryText(word, form.Form == "HWD");
                     case "BLOCK":
                         bool pre = (word & 0x01000000u) != 0, up = (word & 0x00800000u) != 0;
@@ -147,7 +151,14 @@ namespace PX86
                     case "CPMOVE":
                         return cmd + " p" + ((word >> 8) & 15) + ", #" + ((word >> 21) & 7) + ", " + rD + ", c" + ((word >> 16) & 15) + ", c" + (word & 15) + ", #" + ((word >> 5) & 7);
                     case "CPMEM":
-                        return cmd + " p" + ((word >> 8) & 15) + ", c" + ((word >> 12) & 15) + ", [" + rN + ", " + (((word & 0x00800000u) == 0) ? "-" : "") + HexText((word & 255u) << 2) + "]";
+                        bool cpPre = (word & 0x01000000u) != 0, cpUp = (word & 0x00800000u) != 0, cpWrite = (word & 0x00200000u) != 0;
+                        string cpOffset = (cpUp ? "" : "-") + HexText((word & 255u) << 2);
+                        string cpAddress;
+                        if (cpPre) cpAddress = "[" + rN + ", " + cpOffset + "]" + (cpWrite ? "!" : "");
+                        else if (cpWrite) cpAddress = "[" + rN + "], " + cpOffset;
+                        else if (cpUp) cpAddress = "[" + rN + "], {" + (word & 255u) + "}";
+                        else return "illegal";
+                        return cmd + " p" + ((word >> 8) & 15) + ", c" + ((word >> 12) & 15) + ", " + cpAddress;
                     case "PLD": return cmd + " " + MemoryText(word, false);
                     case "SMLA": case "SMLALXY": case "SMUL":
                         cmd += ((word & 0x20u) != 0 ? "t" : "b") + ((word & 0x40u) != 0 ? "t" : "b");
@@ -169,11 +180,12 @@ namespace PX86
             foreach (AssemblyForm form in Instructions[index].Syntaxes)
             {
                 if (!form.Thumb || (word & form.u32Mask) != form.u32Value) continue;
-                int rd = word & 7, rn = (word >> 3) & 7, rs = (word >> 6) & 7;
+                int rd = word & 7, rn = (word >> 3) & 7, rs = (word >> 6) & 7, imm5 = (word >> 6) & 31;
                 string rD = RegisterText(rd), rN = RegisterText(rn), rS = RegisterText(rs);
                 switch (form.Form)
                 {
-                    case "T_SHIFT": return name + " " + rD + ", " + rN + ", #" + rs;
+                    // Right by 0 is by 32.
+                    case "T_SHIFT": return name + " " + rD + ", " + rN + ", #" + (imm5 == 0 && name != "LSL" ? 32 : imm5);
                     case "T_ADDSUB": return name + " " + rD + ", " + rN + ", " + ((word & 0x0400) != 0 ? "#" + rs : rS);
                     case "T_IMM8": return name + " " + RegisterText((word >> 8) & 7) + ", " + HexText((uint)(word & 255));
                     case "T_ALU": return name + " " + rD + ", " + rN;
@@ -185,8 +197,8 @@ namespace PX86
                     case "T_REGMEM": return name + " " + rD + ", [" + rN + ", " + rS + "]";
                     case "T_IMMMEM":
                         int scale = name.EndsWith("B", StringComparison.Ordinal) ? 1 : 4;
-                        return name + " " + rD + ", [" + rN + ", " + HexText((uint)(rs * scale)) + "]";
-                    case "T_HMEM": return name + " " + rD + ", [" + rN + ", " + HexText((uint)(rs * 2)) + "]";
+                        return name + " " + rD + ", [" + rN + ", " + HexText((uint)(imm5 * scale)) + "]";
+                    case "T_HMEM": return name + " " + rD + ", [" + rN + ", " + HexText((uint)(imm5 * 2)) + "]";
                     case "T_PC": return name + " " + RegisterText((word >> 8) & 7) + ", [pc, " + HexText((uint)(word & 255) << 2) + "]";
                     case "T_SPMEM": return name + " " + RegisterText((word >> 8) & 7) + ", [sp, " + HexText((uint)(word & 255) << 2) + "]";
                     case "T_ADDPC": return name + " " + RegisterText((word >> 8) & 7) + ", pc, " + HexText((uint)(word & 255) << 2);

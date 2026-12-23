@@ -51,6 +51,8 @@ namespace PX86.PS2Emulator.EE
             table[12] = EmitMfc0Status;
             table[13] = EmitMfc0Cause;
             table[24] = EmitCop0NoOp;
+            table[PCR0] = EmitMfc0Reserved;
+            table[PCR0 + 1] = EmitMfc0Reserved;
             return table;
         }
 
@@ -65,6 +67,8 @@ namespace PX86.PS2Emulator.EE
             table[13] = EmitMtc0Cause;
             table[16] = EmitMtc0Config;
             table[24] = EmitCop0NoOp;
+            table[PCR0] = EmitCop0NoOp;
+            table[PCR0 + 1] = EmitCop0NoOp;
             return table;
         }
 
@@ -74,6 +78,8 @@ namespace PX86.PS2Emulator.EE
         {
             if (op.Rt == 0)
                 return true;
+            if (op.Rd == PCCR)
+                return EmitReadPerf(x, p, ref op);
             return Mfc0RegisterEmitters[op.Rd & 31](x, p, GprOff(op.Rt), CprOff(op.Rd));
         }
 
@@ -141,7 +147,100 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static bool Emitx86_MTC0(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
         {
+            if (op.Rd == PCCR)
+                return EmitWritePerf(x, p, ref op);
             return Mtc0RegisterEmitters[op.Rd & 31](x, p, GprOff(op.Rt), CprOff(op.Rd));
+        }
+
+        // Performance counters: PCCR in CPr[25], PCR0/PCR1 in CPr[26]/CPr[27], a counter that
+        // runs on processor cycles held as PCR - COUNT (see _MFC0/_MTC0).
+
+        // Falls through when counter n counts cycles; PatchPerfSkip lands the other way out.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static (int, int) EmitPerfCountsCycles(X64Emitter x, X64RegPlan p, int n, X64Reg scratch)
+        {
+            int pccr = p.CprOffsetFromBase(CprOff(PCCR));
+            EmitMov32RegMem(x, scratch, p.CPrBase, pccr);
+            EmitAnd32RegImm32(x, scratch, unchecked((int)PerfEventMask(n)));
+            x.Cmp32Imm(scratch, unchecked((int)PerfCyclesEvent(n)));
+            int notCycles = EmitJnzRel32Placeholder(x);
+            EmitTestMem32Imm32(x, p.CPrBase, pccr, (int)PerfModeMask(n));
+            int noMode = EmitJzRel32Placeholder(x);
+            return (notCycles, noMode);
+        }
+
+        private static void PatchPerfSkip(X64Emitter x, (int, int) skip)
+        {
+            x.PatchRel32(skip.Item1, x.Position);
+            x.PatchRel32(skip.Item2, x.Position);
+        }
+
+        private static void EmitLoadCount(X64Emitter x, X64RegPlan p, X64Reg dst)
+        {
+            if (p.CompileMode == X86CompileMode.Chain)
+                x.MovReg32Reg32(dst, X86BlockEmitter.ChainCountReg);
+            else
+                EmitMov32RegMem(x, dst, p.CPrBase, p.CprOffsetFromBase(CprOff(9)));
+        }
+
+        // mfps rt, 0 / mfpc rt, n
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static bool EmitReadPerf(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
+        {
+            if ((op.u32 & 1) == 0)
+                return EmitMfc0Default(x, p, GprOff(op.Rt), CprOff(PCCR));
+
+            int n = (int)(op.u32 >> 1) & 1;
+            EmitMov32RegMem(x, p.T0, p.CPrBase, p.CprOffsetFromBase(CprOff(PCR0 + n)));
+            (int, int) skip = EmitPerfCountsCycles(x, p, n, p.T1);
+            EmitLoadCount(x, p, p.T1);
+            x.Add32RegReg(p.T0, p.T1);
+            PatchPerfSkip(x, skip);
+            x.SignExtend32To64(p.T0);
+            x.MovMem64(p.GPrBase, GprOff(op.Rt), p.T0);
+            return true;
+        }
+
+        // mtps rt, 0 / mtpc rt, n
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static bool EmitWritePerf(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
+        {
+            if ((op.u32 & 1) != 0)
+            {
+                int n = (int)(op.u32 >> 1) & 1;
+                EmitMov32RegMem(x, p.T0, p.GPrBase, GprOff(op.Rt));
+                (int, int) skip = EmitPerfCountsCycles(x, p, n, p.T1);
+                EmitLoadCount(x, p, p.T1);
+                x.Sub32RegReg(p.T0, p.T1);
+                PatchPerfSkip(x, skip);
+                EmitMovMem32Reg(x, p.CPrBase, p.CprOffsetFromBase(CprOff(PCR0 + n)), p.T0);
+                return true;
+            }
+
+            EmitLoadCount(x, p, p.T1);
+            for (int n = 0; n < 2; n++)
+            {
+                (int, int) skip = EmitPerfCountsCycles(x, p, n, p.T0);
+                x.Add32MemReg(p.CPrBase, p.CprOffsetFromBase(CprOff(PCR0 + n)), p.T1);
+                PatchPerfSkip(x, skip);
+            }
+            EmitMov32RegMem(x, p.T0, p.GPrBase, GprOff(op.Rt));
+            EmitAnd32RegImm32(x, p.T0, unchecked((int)PCCR_WRITABLE));
+            EmitMovMem32Reg(x, p.CPrBase, p.CprOffsetFromBase(CprOff(PCCR)), p.T0);
+            for (int n = 0; n < 2; n++)
+            {
+                (int, int) skip = EmitPerfCountsCycles(x, p, n, p.T0);
+                x.Sub32MemReg(p.CPrBase, p.CprOffsetFromBase(CprOff(PCR0 + n)), p.T1);
+                PatchPerfSkip(x, skip);
+            }
+            return true;
+        }
+
+        private static bool EmitMfc0Reserved(X64Emitter x, X64RegPlan p, int rtOff, int rdOff)
+        {
+            EmitMov32RegImm32(x, p.T0, 0);
+            x.MovMem64(p.GPrBase, rtOff, p.T0);
+            return true;
         }
 
 
@@ -174,6 +273,13 @@ namespace PX86.PS2Emulator.EE
             // The EE timers are owed COUNT - LastEECount: the same jump keeps that unchanged.
             x.MovReg64Imm64(p.T2, (long)PX86.PS2Emulator.HWController.EETimers.LastEECountAddress);
             x.Add32MemReg(p.T2, 0, p.T1);
+            // Running performance counters are kept against COUNT too.
+            for (int n = 0; n < 2; n++)
+            {
+                (int, int) skip = EmitPerfCountsCycles(x, p, n, p.T2);
+                x.Sub32MemReg(p.CPrBase, p.CprOffsetFromBase(CprOff(PCR0 + n)), p.T1);
+                PatchPerfSkip(x, skip);
+            }
 
             if (p.CompileMode == X86CompileMode.Chain)
             {

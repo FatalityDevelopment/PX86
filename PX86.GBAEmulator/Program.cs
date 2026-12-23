@@ -22,6 +22,8 @@ namespace PX86.GBAEmulator
         internal volatile bool paused;
         internal volatile bool running;
         private volatile bool limit;
+        // The caption's once-a-second rates (Grpc Fps/Vbs).
+        internal double RateFps, RateVbs;
 
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
@@ -32,6 +34,7 @@ namespace PX86.GBAEmulator
         {
             if (save) return SaveStates.SaveState.Save(path, cpu, bus);
             if (!SaveStates.SaveState.Load(path, cpu, bus)) return false;
+            Debugger.MemoryWatches.Rebind();
             renderer.Reset();
             GameConsole.Audio.Clear();
             return true;
@@ -184,6 +187,14 @@ namespace PX86.GBAEmulator
             }
         }
 
+        private int PauseEmulator()
+        {
+            paused = true;
+            GameConsole.Audio.Clear();
+            Save();
+            return 0;
+        }
+
         public int Start()
         {
             if (bus == null || cpu == null)
@@ -224,6 +235,7 @@ namespace PX86.GBAEmulator
                     }
                 }
 
+                bus.cartridge.ChangeSave();
                 bus.Reset();
                 if (cpu.Reset(useBIOS) < 0)
                 {
@@ -231,6 +243,8 @@ namespace PX86.GBAEmulator
                     return -2;
                 }
                 renderer.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind();
             }
 
             if (renderer.Activate() < 0)
@@ -298,6 +312,7 @@ namespace PX86.GBAEmulator
                     case (int)CrossThreadCMD.CMD.Restarted:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         Debugger.Debugger.ReapplyBreakpoints();
+                        Debugger.MemoryWatches.Rebind();
                         break;
                     case (int)CrossThreadCMD.CMD.MemoryDump:
                     {
@@ -373,7 +388,16 @@ namespace PX86.GBAEmulator
                         break;
                 }
 
+                if (Debugger.Debugger.Pending) Debugger.Debugger.ApplyRequests();
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply();
+                Debugger.MemoryWatches.ClearHit(cpu);
                 result = cpu.RunX(cpuCycleLimit);
+                if (Debugger.MemoryWatches.Touched)
+                {
+                    if (Debugger.MemoryWatches.Stops(cpu)) return PauseEmulator();
+                    if (result == CPU.CPU.BreakPointOperation) result = 0;
+                }
+                if (result == CPU.CPU.BreakPointOperation) return PauseEmulator();
                 if (result < 0)
                 {
                     ErrorMessageString = string.IsNullOrWhiteSpace(cpu.LastError)

@@ -6,7 +6,9 @@ namespace PX86.PS2Emulator.Memory
         // Memory Backings for CPU Registers
         public static readonly uint[] CPU_REGISTERS_EE = new uint[300];
         public static readonly uint[] CPU_REGISTERS_IOP = new uint[100];
-        public static readonly uint[] CPU_REGISTERS_VU0 = new uint[200];
+        // Native, with the tables the emitted code reads off it (Vu0NearMemory).
+        public const int SIZE_CPU_REGISTERS_VU0 = 200 * sizeof(uint);
+        public static readonly uint* CPU_REGISTERS_VU0 = Vu0NearMemory.Registers;
         public static readonly uint[] CPU_REGISTERS_VU1 = new uint[200];
 
         //========================================================================================================== Memory Regions

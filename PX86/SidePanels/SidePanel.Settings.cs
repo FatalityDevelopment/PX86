@@ -46,6 +46,7 @@ namespace PX86
         private int settingsY = int.MinValue;
         private int settingsWidth;
         private int settingsHeight;
+        private float settingsScale = 1;
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr window);
@@ -128,6 +129,7 @@ namespace PX86
         {
             if (!settingsOpen) return;
             if (liveOverlay == 0 && !applied) settingsUI?.CancelInGameSettings();
+            if (liveOverlay == GoLiveOverlay) settingsUI?.GoLive.Close();
             liveOverlay = 0;
             settingsOpen = false;
             settingsHovered = -1;
@@ -141,9 +143,17 @@ namespace PX86
         private void SyncSettingsOverlay()
         {
             if (!visible && settingsOpen) HideSettingsOverlay();
+            SyncPlatformRequests();
             if (livePending || (settingsOpen && liveOverlay == 2)) SyncLiveOverlay();
             if (!visible) { livePending = liveAnalogPending = false; liveResult = null; }
             if (settingsOpen) DockSettingsOverlay();
+        }
+
+        // Pages grow half as fast as the window: readable text without covering the game.
+        private static float PageScale(int clientWidth, int clientHeight)
+        {
+            float fit = Math.Min(clientWidth / (float)SettingsWidth, clientHeight / (float)SettingsHeight);
+            return fit <= 1 ? fit : 1 + (fit - 1) * 0.45f;
         }
 
         private void DockSettingsOverlay()
@@ -156,8 +166,10 @@ namespace PX86
             }
             POINT origin = new POINT { x = client.left, y = client.top };
             if (!ClientToScreen(owner, ref origin)) return;
-            int width = Math.Min(SettingsWidth, Math.Max(1, client.right - client.left));
-            int height = Math.Min(SettingsHeight, Math.Max(1, client.bottom - client.top));
+            settingsScale = PageScale(client.right - client.left, client.bottom - client.top);
+            bool goLive = liveOverlay == GoLiveOverlay && settingsUI != null;
+            int width = Math.Max(1, (int)((goLive ? Menus.GoLivePage.LayoutWidth : SettingsWidth) * settingsScale));
+            int height = Math.Max(1, (int)((goLive ? settingsUI!.GoLive.LayoutHeight : SettingsHeight) * settingsScale));
             int x = origin.x + (client.right - client.left - width) / 2;
             int y = origin.y + (client.bottom - client.top - height) / 2;
             if (settingsX != x || settingsY != y || settingsWidth != width || settingsHeight != height)

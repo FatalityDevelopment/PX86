@@ -48,6 +48,19 @@ namespace PX86
             SignalHost();
         }
 
+        // The running game's library title, or its file name outside the library.
+        internal string ActiveGameName
+        {
+            get
+            {
+                string? file;
+                lock (stateLock) file = activeGameFileName;
+                if (string.IsNullOrWhiteSpace(file)) return string.Empty;
+                string title = mainMenu.GetGamePresence(file, (byte)GameConsole.ActiveType).Title;
+                return string.IsNullOrWhiteSpace(title) ? System.IO.Path.GetFileNameWithoutExtension(file) : title;
+            }
+        }
+
         public void SetActiveGameFileName(string? fileName)
         {
             SidePanel? panel;

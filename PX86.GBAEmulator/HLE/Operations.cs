@@ -3712,7 +3712,7 @@ namespace PX86.GBAEmulator.CPU
             // BIOS SWI 26: power-on state and cartridge handoff, without a firmware image.
             private int HardReset()
             {
-                cpu.bus.Reset();
+                cpu.bus.Reset(cpu.runState->Count);
                 Array.Clear(RAM.CPU_REGISTERS);
                 cpu.SetStatus(0x13);
                 cpu.GPr[SP].u32 = 0x03007FE0;

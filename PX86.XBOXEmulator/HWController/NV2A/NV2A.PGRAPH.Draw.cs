@@ -363,6 +363,7 @@ namespace PX86.XBOXEmulator.HWController
                     }
                     if (pending) continue;
                     int offset = kelvinDrawWords;
+                    if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(first, (int)size, false);
                     new ReadOnlySpan<uint>(memory + first, (int)(size / 4)).CopyTo(words.AsSpan(offset));
                     kelvinDrawWords += (int)(size / 4);
                     for (int attribute = 0; attribute < 16; attribute++)

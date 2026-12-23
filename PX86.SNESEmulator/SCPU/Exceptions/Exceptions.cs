@@ -26,6 +26,9 @@ namespace PX86.SNESEmulator.SCPU
             return $"S-CPU ERROR: {description} ({code})\r\n" + regDump();
         }
 
+        public const int BreakPointOperation = -4;
+        public const int UnknownBreakPointOperation = -5;
+
         public string regDump()
         {
             if (GPr == null || P == null || PBR == null || DBR == null || runState == null)

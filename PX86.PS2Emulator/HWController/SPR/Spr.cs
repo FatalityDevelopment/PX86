@@ -123,6 +123,7 @@ namespace PX86.PS2Emulator.HWController
             else
             {
                 uint tagAddr = sprAddr & ScratchpadMask;
+                global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.EE_SCRATCHPAD + tagAddr, 16, false);
                 uint tag0 = RAM.EE_SCRATCHPAD[tagAddr >> 2];
                 uint tag1 = RAM.EE_SCRATCHPAD[((tagAddr + 4u) & ScratchpadMask) >> 2];
                 uint tag2 = RAM.EE_SCRATCHPAD[((tagAddr + 8u) & ScratchpadMask) >> 2];
@@ -342,9 +343,9 @@ namespace PX86.PS2Emulator.HWController
             switch (ClassifyFromSprDest(addr))
             {
                 case FromSprDest.Ram:
-                    return RAM.EE[(addr & 0x1FFFFFFCu) >> 2];
+                    return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE[(addr & 0x1FFFFFFCu) >> 2]);
                 case FromSprDest.Scratchpad:
-                    return RAM.EE_SCRATCHPAD[(addr & ScratchpadMask) >> 2];
+                    return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE_SCRATCHPAD[(addr & ScratchpadMask) >> 2]);
                 case FromSprDest.VuMem:
                     uint[] memory = SelectVuWindow(addr, out uint offset);
                     return memory[(offset + (addr & 0xCu)) >> 2];
@@ -376,6 +377,7 @@ namespace PX86.PS2Emulator.HWController
 
         private static void WriteDma32ToSpr(ref uint sprAddr, uint value)
         {
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.EE_SCRATCHPAD + (sprAddr & ScratchpadMask & ~3u), 4, true);
             RAM.EE_SCRATCHPAD[(sprAddr & ScratchpadMask) >> 2] = value;
             DmaTrace.NoteWord(RAM.EE_SCRATCHPAD, sprAddr & ScratchpadMask, 4, value);
             sprAddr = (sprAddr + 4u) & ScratchpadMask;
@@ -539,6 +541,7 @@ namespace PX86.PS2Emulator.HWController
             {
                 uint sprIndex = ((spr + (uint)(w * 4)) & ScratchpadMask) >> 2;
                 uint vuIndex = (offset >> 2) + (uint)w;
+                global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.EE_SCRATCHPAD + (sprIndex << 2), 4, toSpr);
                 if (toSpr)
                 {
                     RAM.EE_SCRATCHPAD[sprIndex] = vuMem[vuIndex];

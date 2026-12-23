@@ -42,7 +42,10 @@ namespace PX86.NDSEmulator.HWController
         public int SystemAdvance(int cycles)
         {
             // Cycles are in the 33 MHz peripheral clock domain.
+            // The sound channels' memory accesses are a device's (memory watches).
+            arm7.tlb.DeviceAccess = true;
             int result = arm7.spu.Advance(cycles);
+            arm7.tlb.DeviceAccess = false;
             if (result < 0)
             {
                 LastError = $"ARM7 SPU memory access at {arm7.spu.ErrorAddress:X8}";

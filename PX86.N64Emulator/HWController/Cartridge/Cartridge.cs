@@ -28,6 +28,11 @@ namespace PX86.N64Emulator.HWController
         public string Error = string.Empty;
         public string SavePath = string.Empty;
         public bool Dirty;
+        // The save file is never written (a medium put in read-only).
+        internal bool SaveReadOnly;
+        // The save file the next reset puts in ("" = none); null: the one there stays.
+        internal (string Path, SaveKind Kind, bool ReadOnly)? NextSave;
+        private readonly object flushLock = new();
         public byte Region;
 
         public int Load(string path, SaveKind saveType)
@@ -77,6 +82,8 @@ namespace PX86.N64Emulator.HWController
                     (Region == (byte)'J' && gameId is "ND3" or "ND4")
                     ? SaveKind.EEPROM16K : SaveKind.EEPROM4K;
                 SaveType = saveType;
+                SaveReadOnly = false;
+                NextSave = null;
                 FlashMode = 0;
                 FlashStatusValue = 0;
                 FlashOffset = 0;
@@ -127,40 +134,81 @@ namespace PX86.N64Emulator.HWController
             }
         }
 
+        internal static int SaveLength(SaveKind kind) => kind switch
+        {
+            SaveKind.SRAM => 0x8000,
+            SaveKind.EEPROM4K => 512,
+            SaveKind.EEPROM16K => 2048,
+            SaveKind.FlashRAM => 0x20000,
+            _ => 0
+        };
+
+        // From any thread: the game may be writing its save meanwhile.
         public bool Flush()
         {
-            if (!Dirty || SavePath.Length == 0 || SaveType == SaveKind.None)
-                return true;
+            lock (flushLock)
+            {
+                if (!Dirty || SaveReadOnly || SavePath.Length == 0 || SaveType == SaveKind.None)
+                    return true;
 
-            int length = SaveType switch
-            {
-                SaveKind.SRAM => 0x8000,
-                SaveKind.EEPROM4K => 512,
-                SaveKind.EEPROM16K => 2048,
-                SaveKind.FlashRAM => 0x20000,
-                _ => 0
-            };
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(SavePath)!);
-                using FileStream file = new(SavePath, FileMode.Create, FileAccess.Write, FileShare.None);
-                byte[] fileData = new byte[length];
-                for (int i = 0; i < length; i += 4)
-                {
-                    fileData[i] = Save[i + 3];
-                    fileData[i + 1] = Save[i + 2];
-                    fileData[i + 2] = Save[i + 1];
-                    fileData[i + 3] = Save[i];
-                }
-                file.Write(fileData);
+                int length = SaveLength(SaveType);
+                // Clean before the copy: a byte the game writes from here on marks it again.
                 Dirty = false;
-                return true;
+                Interlocked.MemoryBarrier();
+                try
+                {
+                    byte[] fileData = new byte[length];
+                    for (int i = 0; i < length; i++)
+                        fileData[i] = Save[i ^ 3];
+                    Directory.CreateDirectory(Path.GetDirectoryName(SavePath)!);
+                    using FileStream file = new(SavePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                    file.Write(fileData);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Dirty = true;
+                    Error = ex.Message;
+                    return false;
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        }
+
+        // A reset, before the console starts: the save file given meanwhile goes in. The one there
+        // is written first; when either file fails, it stays.
+        internal bool TakeNextSave()
+        {
+            if (NextSave is not { } next) return true;
+            NextSave = null;
+            if (!Flush()) return false;
+            byte[] data = [];
+            if (next.Path.Length != 0)
             {
-                Error = ex.Message;
-                return false;
+                try
+                {
+                    data = File.ReadAllBytes(next.Path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Error = ex.Message;
+                    return false;
+                }
+                if (data.Length != SaveLength(next.Kind))
+                {
+                    Error = "The save file changed its size: " + next.Path;
+                    return false;
+                }
+                SaveType = next.Kind;
             }
+            for (int i = 0; i < Save.Length; i++)
+                Save[i ^ 3] = i < data.Length ? data[i] : (byte)0xff;
+            SavePath = next.Path;
+            SaveReadOnly = next.ReadOnly;
+            FlashMode = 0;
+            FlashStatusValue = 0;
+            FlashOffset = 0;
+            Dirty = false;
+            return true;
         }
     }
 }

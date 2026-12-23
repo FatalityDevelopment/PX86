@@ -8,7 +8,7 @@ namespace PX86.SEGADreamcastEmulator.Memory
         // Memory is copied a page run at a time; the PVR takes whole bursts. Anything else goes
         // word by word through the bus decoder.
         // Bytes up to the next boundary a run stops at: every region ends on 64 KB, a watched page on 4 KB.
-        private uint RunSize(uint address) => Watching ? 0x1000u - (address & 0xFFFu) : 0x10000u - (address & 0xFFFFu);
+        private uint RunSize(uint address) => Watching || Debugger.MemoryWatches.Active ? 0x1000u - (address & 0xFFFu) : 0x10000u - (address & 0xFFFFu);
 
         public int Transfer(uint source, uint destination, uint bytes)
         {

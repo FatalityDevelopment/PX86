@@ -19,6 +19,12 @@ namespace PX86.Input
         public readonly int Ports;
         public readonly PadControl[] Controls;
 
+        // How far a stick's axes run past a round host stick's. 1 = the console's stick
+        // reports the same circle. A DualShock's axes reach their end before the stick
+        // reaches its rim, so a full diagonal reads full on both axes: DualShockRange.
+        public float StickRange { get; init; } = 1f;
+        public const float DualShockRange = 1.41421356f;
+
         public ControllerLayout(string name, int ports, params PadControl[] controls)
         {
             if (ports < 1 || ports > 8) throw new ArgumentOutOfRangeException(nameof(ports));
@@ -204,7 +210,7 @@ namespace PX86.Input
         // zone offset starts every deflected axis past that point instead.
         public float Axis(int port, int negative, int positive)
         {
-            float axis = Math.Clamp(Value(port, positive) - Value(port, negative), -1f, 1f);
+            float axis = Math.Clamp((Value(port, positive) - Value(port, negative)) * Layout.StickRange, -1f, 1f);
             Config current = config;
             float offset = (uint)port < (uint)current.Ports.Length ? current.Ports[port].DeadZoneOffset : 0f;
             return offset == 0f || axis == 0f ? axis : MathF.CopySign(offset + (1f - offset) * MathF.Abs(axis), axis);

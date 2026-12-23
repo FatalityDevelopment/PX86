@@ -50,6 +50,7 @@ namespace PX86
         private IntPtr backgroundBrush;
         private readonly WindowProc wndProc;
         private bool visible;
+        private bool fullScreen;
 
         public MetricsWindow(IntPtr owner)
         {
@@ -121,6 +122,7 @@ namespace PX86
         {
             if (hwnd == IntPtr.Zero) return;
             visible = true;
+            if (fullScreen) return;
             Dock(true);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Dock(true);
@@ -132,11 +134,22 @@ namespace PX86
             if (hwnd != IntPtr.Zero) ShowWindow(hwnd, SW_HIDE);
         }
 
+        // Full screen never shows metrics. The requested state is kept, so leaving
+        // full screen brings back a window that was open and only that.
+        public void SetFullScreen(bool enabled)
+        {
+            if (fullScreen == enabled) return;
+            fullScreen = enabled;
+            if (!visible) return;
+            if (enabled) ShowWindow(hwnd, SW_HIDE);
+            else Show();
+        }
+
         // Host window moves dock by position; a resize can explicitly match
         // the metrics window's height. Preserve any user-adjusted width.
         public void Dock(bool matchHeight = false)
         {
-            if (hwnd == IntPtr.Zero || !visible || IsIconic(owner))
+            if (hwnd == IntPtr.Zero || !visible || fullScreen || IsIconic(owner))
                 return;
             if (!GetWindowRect(owner, out RECT rect))
                 return;

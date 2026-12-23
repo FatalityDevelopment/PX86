@@ -228,13 +228,24 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovdReg32FromXmm(RDX, 1);
 
             List<int> done = new List<int>(2);
+            int zeroDivisor = -1;
             if (!sqrt)
             {
                 // A zero divisor produces the largest representable value with the
                 // sign of the quotient, and raises the divide-by-zero or invalid flag.
                 // The quotient's sign is only needed on this cold zero-divisor path.
                 x.Test32Imm(RDX, 0x7FFFFFFF);
-                int nonzero = x.JnzRel32Placeholder();
+                if (_smartV2Emit)
+                    zeroDivisor = x.JzRel32Placeholder();   // out of line, below
+                else
+                {
+                    int nonzero = x.JnzRel32Placeholder();
+                    ZeroDivisor();
+                    x.PatchRel32(nonzero, x.Position);
+                }
+            }
+            void ZeroDivisor()
+            {
                 x.MovdReg32FromXmm(RCX, 0);
                 x.MovReg32Reg32(R9, RCX);
                 x.Xor32RegReg(R9, RDX);
@@ -251,7 +262,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Or32Imm(R9, 0x7F7FFFFF);
                 x.MovdXmmFromReg32(0, R9);
                 done.Add(x.JmpRel32Placeholder());
-                x.PatchRel32(nonzero, x.Position);
             }
 
             if (sqrt || rsqrt)
@@ -272,7 +282,15 @@ namespace PX86.PS2Emulator.VU.VU1
             // In range by construction (MXCSR 0xFFC0, see EmitArithmetic): a finite
             // quotient or root of in-range operands, with zero divisors handled above.
             if (sqrt) x.MovdquReg(0, 1); else x.Divss(0, 1);
-            for (int i = 0; i < done.Count; i++) x.PatchRel32(done[i], x.Position);
+            int divided = x.Position;
+            if (zeroDivisor >= 0)
+                x.AddColdPath(zeroDivisor, _ =>
+                {
+                    ZeroDivisor();
+                    for (int i = 0; i < done.Count; i++) x.PatchRel32(done[i], divided);
+                });
+            else
+                for (int i = 0; i < done.Count; i++) x.PatchRel32(done[i], x.Position);
 
             // The result lands in Q only when the pipeline drains, so it is parked
             // here and published by the cycle routine.
@@ -904,6 +922,35 @@ namespace PX86.PS2Emulator.VU.VU1
         private static void ReadVisibleFlag(X64Emitter x, int values, int ready, int committed,
             int committedReady)
         {
+            if (_smartV2Emit)
+            {
+                // Each write is ready later than the one before it, so the slots are in ready
+                // order: walking back from the newest, the first ready one is the newest ready
+                // one. Nearly always that is the newest itself.
+                x.Mov32(RCX, Reg.Vu, ready == Vu.ClipReady ? Vu.NextClipWrite : Vu.NextFlagWrite);
+                x.Add32Imm(RCX, 3);
+                x.And32Imm(RCX, 3);
+                x.Mov64BaseIndexScale8Disp32(RDX, Reg.Vu, RCX, ready);
+                x.Cmp64(RDX, Reg.Vu, Vu.FlagCycle);
+                int future0 = x.JgRel32Placeholder();
+                int found = x.Position;
+                x.Mov32BaseIndexScale4Disp32(RAX, Reg.Vu, RCX, values);
+                int read = x.Position;
+                x.AddColdPath(future0, c =>
+                {
+                    for (int back = 1; back < 4; back++)
+                    {
+                        c.Add32Imm(RCX, 3);
+                        c.And32Imm(RCX, 3);
+                        c.Mov64BaseIndexScale8Disp32(RDX, Reg.Vu, RCX, ready);
+                        c.Cmp64(RDX, Reg.Vu, Vu.FlagCycle);
+                        c.PatchRel32(c.JleRel32Placeholder(), found);
+                    }
+                    c.Mov32(RAX, Reg.State, committed);
+                    c.PatchRel32(c.JmpRel32Placeholder(), read);
+                });
+                return;
+            }
             x.Mov32(RAX, Reg.State, committed);
             x.Mov64(RCX, Reg.State, committedReady);
             x.Mov64(RDX, Reg.Vu, Vu.FlagCycle);

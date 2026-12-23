@@ -50,14 +50,16 @@ namespace PX86
             return count;
         }
 
-        public static string Disassemble(byte[] data, int offset)
+        // immediateSize: bytes of an accumulator or index immediate (M and X choose 1 or 2; 0: not known).
+        public static string Disassemble(byte[] data, int offset, int immediateSize = 0)
         {
             if (data == null || (uint)offset >= (uint)data.Length) return "illegal";
             byte opcode = data[offset];
             int index = OpcodeTable[opcode];
             if (index == 0xFF) return "illegal $" + opcode.ToString("x2");
             AssemblyForm entry = Instructions[index].Syntaxes[FormTable[opcode]];
-            if (offset > data.Length - entry.Length) return "truncated $" + data[offset].ToString("x2");
+            bool sized = immediateSize != 0 && entry.RegisterCount == 1 && entry.FieldSize[0] < 0;
+            if (offset > data.Length - (sized ? 1 + immediateSize : entry.Length)) return "truncated $" + data[offset].ToString("x2");
             string syntax = entry.Syntax;
             for (int i = 0; i < entry.RegisterCount; i++)
             {
@@ -66,11 +68,11 @@ namespace PX86
                 int position = offset + (shift >> 3);
                 int bits = 8 - (shift & 7);
                 uint value = (uint)data[position] >> (shift & 7);
-                uint mask = entry.RegMask[i];
+                uint mask = sized && immediateSize == 1 ? 0xFFu : entry.RegMask[i];
                 while ((mask >> bits) != 0) { value |= (uint)data[++position] << bits; bits += 8; }
                 value &= mask;
                 string operand;
-                int width = entry.FieldSize[i];
+                int width = sized ? immediateSize * 8 : entry.FieldSize[i];
                 if (field == "offset8" || field == "offset16")
                 {
                     int relative = width == 8 ? unchecked((sbyte)value) : unchecked((short)value);

@@ -95,10 +95,10 @@ namespace PX86.SEGADreamcastEmulator.HWController
                 uint mask = PageMask(data);
                 if (((tag ^ address) & ~mask & 0xFFFFFC00u) != 0) continue;
                 if ((data & 2u) == 0 && !anyAsid && (tag & 0xFFu) != asid) continue;
-                hint = (byte)n;
                 physical = (data & 0x1FFFFC00u & ~mask) | (address & mask);
                 pageMask = mask;
                 if (access == AccessPeek) return 0;
+                hint = (byte)n;
 
                 uint pr = (data >> 5) & 3u;
                 uint fault = 0;

@@ -1087,7 +1087,8 @@ namespace PX86.GCEmulator.Gekko
                 }
                 else
                 {
-                    int translated = cpu.tlb.Translate(address, false, false, out memory, out offset);
+                    int translated = cpu.tlb.Translate(address, false, false, out memory, out offset,
+                        Math.Min((32 - register) * 4, (int)(0x1000u - (address & 0xFFF))));
                     if (translated != 0) return translated;
                 }
                 int words = Math.Min(32 - register, (int)((0x1000u - (address & 0xFFF)) >> 2));
@@ -1311,7 +1312,8 @@ namespace PX86.GCEmulator.Gekko
                 }
                 else
                 {
-                    int translated = cpu.tlb.Translate(address, true, false, out memory, out offset);
+                    int translated = cpu.tlb.Translate(address, true, false, out memory, out offset,
+                        Math.Min((32 - register) * 4, (int)(0x1000u - (address & 0xFFF))));
                     if (translated != 0) return translated;
                 }
                 int words = Math.Min(32 - register, (int)((0x1000u - (address & 0xFFF)) >> 2));

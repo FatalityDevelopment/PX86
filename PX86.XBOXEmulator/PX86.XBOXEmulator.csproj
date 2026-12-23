@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../PX86/PX86.csproj" />
+    <InternalsVisibleTo Include="PX86.XboxApuTests" />
     <XboxShader Include="GPU/Vulkan/Kelvin.vert;GPU/Vulkan/Kelvin.frag;GPU/Vulkan/KelvinSampled.frag;GPU/Vulkan/KelvinSampledNoDepth.frag;GPU/Vulkan/KelvinSampledUnchanged.frag;GPU/Vulkan/KelvinDecode.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/Kelvin.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinTexel.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinFragment.glsl" />
     <XboxShader Include="GPU/Vulkan/Surface.comp;GPU/Vulkan/ColorResolve.comp;GPU/Vulkan/ScanoutCompare.comp;GPU/Vulkan/MaskedClear.vert;GPU/Vulkan/MaskedClear.frag" />
     <XboxShader Include="GPU/Vulkan/DepthResolve16.comp;GPU/Vulkan/DepthResolve24.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/DepthResolve.glsl" />

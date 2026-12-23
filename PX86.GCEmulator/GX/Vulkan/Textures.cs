@@ -361,6 +361,10 @@ namespace PX86.GCEmulator.GX
                     else source += bytes;
                     rawBytes += bytes;
                 }
+                // GX reads the texture's levels from main RAM for this use.
+                if (!manual && unit >= 0 && Debugger.MemoryWatches.Active)
+                    for (int level = 0; level < levels; level++)
+                        Debugger.MemoryWatches.Device((uint)sources[level], (uint)sizes[level], false);
                 int paletteBytes = format switch { 8 => 32, 9 => 512, 10 => 32768, _ => 0 };
                 int paletteAddress = (int)(key.Palette & 1023) * 512;
                 int paletteFormat = (int)(key.Palette >> 10 & 3);

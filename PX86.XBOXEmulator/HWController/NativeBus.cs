@@ -38,6 +38,10 @@ public sealed partial class HWController
                 if (PCHookService == null) { JITx86_x86ia32.DisarmHook(); result = 0; }
                 else result = PCHookService(cpu);
                 break;
+            case Processor.MemoryWatch:
+                // The instruction has not run: the console stops before it.
+                result = Debugger.MemoryWatches.Service(cpu);
+                break;
             case Processor.GpuResultSync:
                 // The instruction reruns after the pending GPU result is published.
                 result = gpu.ObserveResult?.Invoke(s->BusAddress, s->BusWidth / 8) ?? 0;

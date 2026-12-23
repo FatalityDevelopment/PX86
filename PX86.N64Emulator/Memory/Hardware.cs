@@ -37,7 +37,6 @@ namespace PX86.N64Emulator.Memory
                 value = (address & 0xffff) * 0x10001;
                 return 0;
             }
-            Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)
             {
                 // RSP-visible registers: the RSP is brought up to the CPU first (RcpSync).
@@ -96,7 +95,6 @@ namespace PX86.N64Emulator.Memory
             // Cartridge ROM space beyond the largest mapped ROM: read-only.
             if (address >= 0x14000000 && address < 0x1FC00000)
                 return 0;
-            Diagnostics.CountHardware++; // DIAG
             switch (address & 0xffff0000)
             {
                 case 0x04040000:

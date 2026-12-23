@@ -51,6 +51,8 @@ namespace PX86.PS2Emulator.HWController
             x.And32Imm(RCX, 0x001FFFFF);
             x.MovReg64Imm64(R10, iopBase);
             x.Add64RegReg(R10, RCX);
+            // The block read from IOP RAM (a wrapping one checked to the RAM's end).
+            PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 0x200); x.MovReg64Reg64(RCX, R10); }, write: false);
 
             // Normal DMA blocks do not straddle the 2 MiB IOP-RAM wrap. Make that case a
             // straight, fully unrolled 512-byte copy: no loop counter, pointer bumps or

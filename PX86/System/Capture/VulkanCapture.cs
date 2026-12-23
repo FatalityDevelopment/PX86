@@ -3,7 +3,7 @@ using Vortice.Vulkan;
 namespace PX86;
 
 // Owned by a single renderer. A capture never creates a second Vulkan device.
-public sealed unsafe class VulkanCapture : IDisposable
+public sealed unsafe partial class VulkanCapture : IDisposable
 {
     internal VideoSupport? Support { get; private set; }
     private VkInstanceApi instance = null!;
@@ -37,6 +37,9 @@ public sealed unsafe class VulkanCapture : IDisposable
         this.format = format;
         this.extent = extent;
         canCopy = false;
+        // Frame reads (FrameTap) copy the presented image whenever the surface allows it.
+        ConfigureFrameTap(instance, physical, api, extent, format, (caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) != 0);
+        if ((caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) != 0) usage |= VkImageUsageFlags.TransferSrc;
         if (Support == null || (caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) == 0) return usage;
         instance.vkGetPhysicalDeviceFormatProperties(physical, format, out VkFormatProperties src);
         instance.vkGetPhysicalDeviceFormatProperties(physical, VkFormat.R8G8B8A8Unorm, out VkFormatProperties dst);
@@ -78,9 +81,23 @@ public sealed unsafe class VulkanCapture : IDisposable
     {
         var recorder = GameConsole.Recorder;
         if (recorder.Source != this) recorder.Source = this;
+        Volatile.Write(ref lastPresent, Environment.TickCount64);
+        CountPresent();
+        if (frameReaders != 0) RecordFrame(command, source, colorAttachment);
         if (pipeline == null || !canCopy) return false;
         return TryCapture(command, source, colorAttachment, GameConsole.Audio.CaptureTime, VkImageLayout.PresentSrcKHR);
     }
+
+    // The menus and PX86's own screen: they run on real time and are not a game's picture.
+    internal bool TryPresentHost(VkCommandBuffer command, VkImage source, VkImageLayout finalLayout)
+    {
+        Volatile.Write(ref lastPresent, Environment.TickCount64);
+        return pipeline != null && canCopy && TryCapture(command, source, true, CapturePipeline.WallClock, finalLayout);
+    }
+
+    private long lastPresent;
+    // Something was presented this recently, in milliseconds.
+    internal bool Presenting(int within) => Available && Environment.TickCount64 - Volatile.Read(ref lastPresent) < within;
 
     internal bool TryCapture(VkCommandBuffer command, VkImage source, bool colorAttachment, long pts, VkImageLayout finalLayout)
     {
@@ -99,9 +116,15 @@ public sealed unsafe class VulkanCapture : IDisposable
     public VkResult Submit(VkDeviceApi api, VkQueue queue, VkSubmitInfo2 submit, VkFence fence)
     {
         var encoder = pending;
-        if (encoder == null) return api.vkQueueSubmit2(queue, submit, fence);
-        pending = null;
-        return encoder.Submit(queue, submit, fence);
+        VkResult result;
+        if (encoder == null) result = api.vkQueueSubmit2(queue, submit, fence);
+        else
+        {
+            pending = null;
+            result = encoder.Submit(queue, submit, fence);
+        }
+        if (result == VkResult.Success) SubmitFrame(queue);
+        return result;
     }
 
     // Called after the renderer has quiesced and before vkDestroyDevice.
@@ -118,6 +141,7 @@ public sealed unsafe class VulkanCapture : IDisposable
         current?.Stop();
         current?.Completion.GetAwaiter().GetResult();
         pending = null;
+        ReleaseFrameTap();
         retired?.Dispose();
         retired = null;
         Support = null;

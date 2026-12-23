@@ -10,7 +10,9 @@ namespace PX86.PS2Emulator.Debugger
     {
         internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = EE, 1 = IOP. Preserve the supplied virtual addresses.
-        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
+        // Keyed (ulong)space << 32 | address: space 0 = the CPU's virtual address, 2 = an EE RAM
+        // offset, 3 = an IOP RAM offset (Grpc.Spaces index + 1).
+        internal static readonly Dictionary<ulong, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
         private static readonly GCHandle HlePin = GCHandle.Alloc(RAM.HLE_RAM, GCHandleType.Pinned);
         private static readonly GCHandle HwPin = GCHandle.Alloc(RAM.HW_REGS, GCHandleType.Pinned);
@@ -189,73 +191,61 @@ namespace PX86.PS2Emulator.Debugger
             return null;
         }
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
+        // Sets (type 0 clears) one record in its CPU's breakpoint cache. False: that CPU or space
+        // has no cache, or the CPU is not there.
+        private static bool Install(int cpuIndex, ulong key, byte bpType, byte bpFlags)
+        {
+            uint address = (uint)key;
+            int space = (int)(key >> 32);
+            if (cpuIndex == 0)
+            {
+                EEProcessor? ee = EEProcessor.instance;
+                if (ee == null || space is not (0 or 2)) return false;
+                if (space == 0) ee.SetBreakpoint(address, bpType, bpFlags);
+                else if (address < RAM.SIZE_EE) ee.SetPhysicalBreakpoint(RAM.EE, address, bpType, bpFlags);
+                else return false;
+                return true;
+            }
+            IOPProcessor? iop = IOPProcessor.instance;
+            if (iop == null || space is not (0 or 3)) return false;
+            if (space == 3)
+            {
+                if (address >= RAM.SIZE_IOP) return false;
+                iop.SetPhysicalBreakpoint(RAM.IOP, address, bpType, bpFlags);
+                return true;
+            }
+            // Callers may supply the EE-visible IOP RAM window instead of an IOP PC.
+            uint physical = address >= 0x80000000u && address < 0xC0000000u ? address & 0x1FFFFFFFu : address;
+            iop.SetBreakpoint(physical >= 0x1C000000u && physical - 0x1C000000u < RAM.SIZE_IOP
+                ? physical - 0x1C000000u : address, bpType, bpFlags);
+            return true;
+        }
+
+        public static bool SetBreakPoint(int cpuIndex, ulong key, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             lock (BreakPointLock)
             {
-                if (cpuIndex == 0)
-                {
-                    EEProcessor? ee = EEProcessor.instance;
-                    if (ee == null)
-                        return false;
-
-                    ee.SetBreakpoint(vAddr, bpType, bpFlags);
-                }
-                else
-                {
-                    IOPProcessor? iop = IOPProcessor.instance;
-                    if (iop == null)
-                        return false;
-
-                    // Callers may supply the EE-visible IOP RAM window instead of an IOP PC.
-                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
-                        ? vAddr & 0x1FFFFFFFu : vAddr;
-                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
-                        ? address - 0x1C000000u : vAddr;
-                    iop.SetBreakpoint(iopAddress, bpType, bpFlags);
-                }
-
-                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
+                if (!Install(cpuIndex, key, bpType, bpFlags))
+                    return false;
+                BreakPoints[cpuIndex][key] = (bpType, bpFlags);
             }
 
             return true;
         }
 
-        public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
+        public static bool ClearBreakPoint(int cpuIndex, ulong key)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             lock (BreakPointLock)
             {
-                if (!BreakPoints[cpuIndex].ContainsKey(vAddr))
+                if (!BreakPoints[cpuIndex].ContainsKey(key) || !Install(cpuIndex, key, 0, 0))
                     return false;
-
-                if (cpuIndex == 0)
-                {
-                    EEProcessor? ee = EEProcessor.instance;
-                    if (ee == null)
-                        return false;
-
-                    ee.SetBreakpoint(vAddr, 0, 0);
-                }
-                else
-                {
-                    IOPProcessor? iop = IOPProcessor.instance;
-                    if (iop == null)
-                        return false;
-
-                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
-                        ? vAddr & 0x1FFFFFFFu : vAddr;
-                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
-                        ? address - 0x1C000000u : vAddr;
-                    iop.SetBreakpoint(iopAddress, 0, 0);
-                }
-
-                return BreakPoints[cpuIndex].Remove(vAddr);
+                return BreakPoints[cpuIndex].Remove(key);
             }
         }
 
@@ -266,34 +256,9 @@ namespace PX86.PS2Emulator.Debugger
 
             lock (BreakPointLock)
             {
-                if (BreakPoints[cpuIndex].Count == 0)
-                    return true;
-
-                if (cpuIndex == 0)
-                {
-                    EEProcessor? ee = EEProcessor.instance;
-                    if (ee == null)
+                foreach (ulong key in BreakPoints[cpuIndex].Keys)
+                    if (!Install(cpuIndex, key, 0, 0))
                         return false;
-
-                    foreach (uint address in BreakPoints[cpuIndex].Keys)
-                        ee.SetBreakpoint(address, 0, 0);
-                }
-                else
-                {
-                    IOPProcessor? iop = IOPProcessor.instance;
-                    if (iop == null)
-                        return false;
-
-                    foreach (uint vAddr in BreakPoints[cpuIndex].Keys)
-                    {
-                        uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
-                            ? vAddr & 0x1FFFFFFFu : vAddr;
-                        uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
-                            ? address - 0x1C000000u : vAddr;
-                        iop.SetBreakpoint(iopAddress, 0, 0);
-                    }
-                }
-
                 BreakPoints[cpuIndex].Clear();
             }
 
@@ -304,27 +269,12 @@ namespace PX86.PS2Emulator.Debugger
         {
             lock (BreakPointLock)
             {
-                EEProcessor? ee = EEProcessor.instance;
-                IOPProcessor? iop = IOPProcessor.instance;
-                if ((BreakPoints[0].Count != 0 && ee == null) ||
-                    (BreakPoints[1].Count != 0 && iop == null))
-                    return false;
-
-                foreach (var breakpoint in BreakPoints[0])
-                    ee!.SetBreakpoint(breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
-
-                foreach (var breakpoint in BreakPoints[1])
-                {
-                    uint vAddr = breakpoint.Key;
-                    uint address = vAddr >= 0x80000000u && vAddr < 0xC0000000u
-                        ? vAddr & 0x1FFFFFFFu : vAddr;
-                    uint iopAddress = address >= 0x1C000000u && address - 0x1C000000u < RAM.SIZE_IOP
-                        ? address - 0x1C000000u : vAddr;
-                    iop!.SetBreakpoint(iopAddress, breakpoint.Value.Type, breakpoint.Value.Flags);
-                }
+                bool all = true;
+                for (int cpu = 0; cpu < BreakPoints.Length; cpu++)
+                    foreach (var breakpoint in BreakPoints[cpu])
+                        all &= Install(cpu, breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
+                return all;
             }
-
-            return true;
         }
 
         public static bool CpuStep(int cpuIndex)
@@ -332,12 +282,9 @@ namespace PX86.PS2Emulator.Debugger
             EEProcessor? ee = EEProcessor.instance;
             IOPProcessor? iop = IOPProcessor.instance;
 
-            if (cpuIndex == 0)
-                return ee != null && ee.runState != null && ee.Exec1() == 0;
-            if (cpuIndex == 1)
-                return iop != null && iop.runState != null && iop.Exec1() == 0;
-
-            return false;
+            if (cpuIndex == 0 ? ee == null || ee.runState == null : cpuIndex != 1 || iop == null || iop.runState == null)
+                return false;
+            return ExecutionTrace.Step(cpuIndex) && (cpuIndex == 0 ? ee!.Exec1() : iop!.Exec1()) == 0;
         }
 
         public static void CpuStepOver(int cpuIndex)

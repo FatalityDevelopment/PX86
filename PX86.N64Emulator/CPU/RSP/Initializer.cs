@@ -13,6 +13,7 @@ namespace PX86.N64Emulator
             State->Status = status;
             System.Runtime.InteropServices.NativeMemory.Clear(instructionCache, 1024 * (nuint)sizeof(RSPAssembly.ICacheEntry));
             JITx86_RSP.ResetJitMetadata();
+            ResetBreakpoints();
             executed = sliceLimit = faultCode = 0;
             singleIssue = false;
             State->IsBranching = 0;

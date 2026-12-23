@@ -833,6 +833,28 @@ namespace PX86.PS2Emulator.GS.Vulkan
             ShadowDirtyTileCount = 0;
         }
 
+        // Does the rectangle touch pixels drawn since the shadow last copied them?
+        public bool ShadowStaleIn(int x0, int y0, int x1, int y1)
+        {
+            x0 = Math.Max(0, x0);
+            y0 = Math.Max(0, y0);
+            x1 = Math.Min(Width, x1);
+            y1 = Math.Min(Height, y1);
+            if (ShadowDirtyTileCount == 0 || x1 <= x0 || y1 <= y0)
+                return false;
+            int tilesX = Math.Max(1, (Width + ShadowTileW - 1) / ShadowTileW);
+            int tx0 = x0 / ShadowTileW, tx1 = (x1 - 1) / ShadowTileW;
+            for (int ty = y0 / ShadowTileH; ty <= (y1 - 1) / ShadowTileH; ty++)
+            {
+                for (int tx = tx0; tx <= tx1; tx++)
+                {
+                    if (ShadowDirtyTileBits[ty * tilesX + tx])
+                        return true;
+                }
+            }
+            return false;
+        }
+
         public void MarkShadowStaleRect(int x0, int y0, int x1, int y1)
         {
             x0 = Math.Max(0, x0);
@@ -1127,6 +1149,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
     internal sealed class VkSurfaceCache : IDisposable
     {
         public ulong Generation { get; private set; }
+        // Color views given another format of the same storage (CT24, CT32) in place: the surface
+        // list is the same, which formats share bits is not.
+        public ulong RetagCount { get; private set; }
         // Every channel stored as GS byte / 255 (alpha too): the attachment clamps each blend
         // result to the GS byte range (COLCLAMP needs no extra pass) and stores a whole byte
         // per blend, as the GS does. A format every Vulkan device must render to and blend
@@ -1694,9 +1719,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     existing = replacement;
                     Generation++;
                 }
-                else
+                else if (existing.Psm != psm)
                 {
                     existing.Psm = psm;
+                    RetagCount++;
                 }
             }
             else
@@ -2024,6 +2050,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // target (VkHardwareRenderer.DepthFreeOverColor): an image that is no view of GS
         // memory, never imported, resolved or aliased. Its contents are never tested.
         private VkDepthTarget detachedDepth;
+
+        // Would GetDetachedDepth return this very attachment for that extent?
+        public bool IsCurrentDetachedDepth(VkDepthTarget depth, int width, int height) =>
+            ReferenceEquals(depth, detachedDepth) &&
+            depth.Width >= Math.Clamp(width, 1, 2048) && depth.Height >= Math.Clamp(height, 1, 2048) &&
+            depth.PhysWidth == Phys(depth.Width) && depth.PhysHeight == Phys(depth.Height);
 
         public VkDepthTarget GetDetachedDepth(int width, int height, uint fbw, uint zpsm, VkCommandBuffer cmd)
         {

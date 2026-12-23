@@ -58,6 +58,10 @@ namespace PX86.GCEmulator.HWController
             Volatile.Write(ref State, unchecked((long)snapshot));
         }
 
+        // Controls a debugger holds (CDP Input), in this report's own bits: InjectedMask
+        // overrides them with InjectedValue.
+        internal long InjectedMask, InjectedValue;
+
         public void Read(out uint high, out uint low)
         {
             // SI hardware polling is not the guest consuming a report. Keep
@@ -65,6 +69,8 @@ namespace PX86.GCEmulator.HWController
             // (or finishes a direct SI controller transaction).
             ulong pressed = unchecked((ulong)Volatile.Read(ref PendingButtons));
             ulong input = unchecked((ulong)Volatile.Read(ref State)) | pressed;
+            ulong injected = unchecked((ulong)Volatile.Read(ref InjectedMask));
+            if (injected != 0) input = (input & ~injected) | (unchecked((ulong)Volatile.Read(ref InjectedValue)) & injected);
             high = ((uint)(input >> 32) & 0x1F7FFFFF) | 0x00800000 | (OriginPending << 29);
             uint cx = (uint)(input >> 24) & 255, cy = (uint)(input >> 16) & 255;
             uint left = (uint)(input >> 8) & 255, right = (uint)input & 255;

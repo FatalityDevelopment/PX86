@@ -18,6 +18,15 @@ namespace PX86.GBAEmulator.CPU
         internal const uint CacheEntries = CacheIWRAM + 0x8000;
         private const uint NoCache = uint.MaxValue;
         private ARM7TDMI.ICacheEntry* decodeCache;
+        // The breakpoint cache (MemoryLayout.BREAKPOINT_*), read only while any is set.
+        public BreakpointEntry* Breakpoints;
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
+        // A memory watch hit by this CPU (or the firmware acting for it): RunX holds right after
+        // the instruction (Debugger.MemoryWatches).
+        internal bool WatchHold;
         // Only nested firmware callbacks use a stop address inside BIOS space.
         private uint activeRunStopAddress = uint.MaxValue;
 

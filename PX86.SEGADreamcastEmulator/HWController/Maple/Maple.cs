@@ -98,6 +98,7 @@ namespace PX86.SEGADreamcastEmulator.HWController
 
         internal void VBlank()
         {
+            SeatVmus();
             if (mden != 0 && mdtsel != 0 && mdst == 0)
             {
                 int result = Start();
@@ -160,8 +161,38 @@ namespace PX86.SEGADreamcastEmulator.HWController
         private uint[] padButtons = new uint[4];
         private byte[] padStickX = new byte[4], padStickY = new byte[4], padL = new byte[4], padR = new byte[4];
         private bool[] padConnected = new bool[4];
+        // Controls a debugger holds (CDP Input), in Grpc.Controls order: bit i of InjectedMask
+        // overrides control i with InjectedValues (buttons 0/255; stick 0..255, 128 centred).
+        internal readonly uint[] InjectedMask = new uint[4];
+        internal readonly byte[,] InjectedValues = new byte[4, 13];
+
+        // The pad state a port reports now, in Grpc.Controls order.
+        internal bool ReadPad(int port, Span<byte> values)
+        {
+            if ((uint)port >= 4 || !padConnected[port]) return false;
+            for (int i = 0; i < 9; i++) values[i] = (padButtons[port] & PadBits[i]) == 0 ? (byte)255 : (byte)0;
+            values[9] = padStickX[port]; values[10] = padStickY[port]; values[11] = padL[port]; values[12] = padR[port];
+            return true;
+        }
 
         private void SamplePads()
+        {
+            SampleHostPads();
+            for (int port = 0; port < 4; port++)
+            {
+                uint mask = InjectedMask[port];
+                if (mask == 0 || !padConnected[port]) continue;
+                for (int i = 0; i < 9; i++)
+                    if ((mask & (1u << i)) != 0)
+                        padButtons[port] = InjectedValues[port, i] != 0 ? padButtons[port] & ~PadBits[i] : padButtons[port] | PadBits[i];
+                if ((mask & (1u << 9)) != 0) padStickX[port] = InjectedValues[port, 9];
+                if ((mask & (1u << 10)) != 0) padStickY[port] = InjectedValues[port, 10];
+                if ((mask & (1u << 11)) != 0) padL[port] = InjectedValues[port, 11];
+                if ((mask & (1u << 12)) != 0) padR[port] = InjectedValues[port, 12];
+            }
+        }
+
+        private void SampleHostPads()
         {
             if (Pads.Active)
             {
@@ -203,8 +234,11 @@ namespace PX86.SEGADreamcastEmulator.HWController
             if (vmu)
             {
                 device = (uint)port << 6 | 0x01u;
-                int result = VmuTransfer(port, command, data, dataWords, payload, out reply, out length);
-                if (result < 0) return result;
+                lock (vmuLock)
+                {
+                    int result = VmuTransfer(port, command, data, dataWords, payload, out reply, out length);
+                    if (result < 0) return result;
+                }
             }
             else
             {

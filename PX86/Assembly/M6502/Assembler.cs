@@ -32,9 +32,11 @@ namespace PX86
             string operands = space < 0 ? "" : strInstruction.Substring(space).Replace(" ", "").Replace("\t", "").ToUpperInvariant();
             int index = InstrToIndex(instruction);
             AssemblyForm[] forms = Instructions[index].Syntaxes;
-            for (int i = 0; i < forms.Length; i++)
+            // The documented opcodes first: several others do the same.
+            for (int i = 0; i < forms.Length * 2; i++)
             {
-                AssemblyForm entry = forms[i];
+                AssemblyForm entry = forms[i % forms.Length];
+                if (entry.IsOfficial != (i < forms.Length)) continue;
                 string syntax = entry.Syntax.Substring(instruction.Length).Replace(" ", "").ToUpperInvariant();
                 uint value = entry.u32Value;
                 int s = 0, a = 0;

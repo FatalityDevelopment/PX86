@@ -11,6 +11,10 @@ namespace PX86.GBCEmulator.Memory
         public const int ICACHE = (Palette + RAM.SIZE_Palette + 63) & ~63;
 
         public const int ICACHE_ENTRIES = 0x8000 + 0x7F;
-        public static readonly nuint TOTAL = (nuint)(ICACHE + ICACHE_ENTRIES * sizeof(SM83.ICacheEntry));
+        // Debugger breakpoints: one entry per executable byte of the ROM, save RAM, work RAM and HRAM.
+        public const int BREAKPOINT_ROM = 0, BREAKPOINT_SAVE = BREAKPOINT_ROM + 0x800000, BREAKPOINT_WRAM = BREAKPOINT_SAVE + 0x20000;
+        public const int BREAKPOINT_HRAM = BREAKPOINT_WRAM + RAM.SIZE_WRAM, BREAKPOINT_ENTRIES = BREAKPOINT_HRAM + 0x80;
+        public static readonly int BREAKPOINTS = (ICACHE + ICACHE_ENTRIES * sizeof(SM83.ICacheEntry) + 63) & ~63;
+        public static readonly nuint TOTAL = (nuint)(BREAKPOINTS + BREAKPOINT_ENTRIES * sizeof(BreakpointEntry));
     }
 }

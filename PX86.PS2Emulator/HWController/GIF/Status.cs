@@ -114,9 +114,9 @@ namespace PX86.PS2Emulator.HWController
         private static uint ReadEE32(uint addr)
         {
             if (IsSprDmaAddress(addr))
-                return RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2];
+                return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2]);
 
-            return RAM.EE[(addr & DmaMainMask) >> 2];
+            return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE[(addr & DmaMainMask) >> 2]);
         }
 
         private const uint DmaSprBit = 0x80000000u;

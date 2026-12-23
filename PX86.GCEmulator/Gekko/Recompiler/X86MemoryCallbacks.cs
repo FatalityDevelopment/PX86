@@ -67,7 +67,7 @@ namespace PX86.GCEmulator.Gekko
         internal static int StringReadSlow(uint address, nint context)
         {
             Gekko cpu = owner!;
-            int fault = cpu.tlb.Translate(address, false, false, out TLB.MapEntry memory, out uint offset);
+            int fault = cpu.tlb.Translate(address, false, false, out TLB.MapEntry memory, out uint offset, 1);
             if (fault != 0) return fault;
             uint value;
             if (memory.ramType == TLB.RAM_TYPE_HW)
@@ -84,7 +84,7 @@ namespace PX86.GCEmulator.Gekko
         internal static int StringWriteSlow(uint address, uint value)
         {
             Gekko cpu = owner!;
-            int fault = cpu.tlb.Translate(address, true, false, out TLB.MapEntry memory, out uint offset);
+            int fault = cpu.tlb.Translate(address, true, false, out TLB.MapEntry memory, out uint offset, 1);
             if (fault != 0) return fault;
             if (memory.ramType == TLB.RAM_TYPE_HW)
                 return cpu.tlb.HW_Write_GEKKO(offset, 8, value & 255);
@@ -123,7 +123,8 @@ namespace PX86.GCEmulator.Gekko
             for (int i = 0; i < bytes; i++)
             {
                 uint at = address + (uint)i;
-                int fault = cpu.tlb.Translate(at, false, false, out TLB.MapEntry memory, out uint offset);
+                int fault = cpu.tlb.Translate(at, false, false, out TLB.MapEntry memory, out uint offset,
+                    i == 0 || (at & 0xFFF) == 0 ? bytes - i : 0);
                 if (fault != 0) return fault;
                 uint b;
                 if (memory.ramType == TLB.RAM_TYPE_HW)
@@ -165,7 +166,8 @@ namespace PX86.GCEmulator.Gekko
             for (int i = 0; i < bytes; i++)
             {
                 uint at = address + (uint)i;
-                int fault = cpu.tlb.Translate(at, true, false, out TLB.MapEntry memory, out uint offset);
+                int fault = cpu.tlb.Translate(at, true, false, out TLB.MapEntry memory, out uint offset,
+                    i == 0 || (at & 0xFFF) == 0 ? bytes - i : 0);
                 if (fault != 0) return fault;
                 if (memory.ramType == TLB.RAM_TYPE_HW)
                 {

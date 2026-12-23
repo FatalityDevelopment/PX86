@@ -38,8 +38,13 @@ namespace PX86.XBOXEmulator.HWController
                 default: return -2;
             }
         }
-        private uint RAM32(uint address) => ram.MainRAM[(int)address] | (uint)ram.MainRAM[(int)address + 1] << 8 |
-            (uint)ram.MainRAM[(int)address + 2] << 16 | (uint)ram.MainRAM[(int)address + 3] << 24;
+        // A PRD word, read by the bus master.
+        private uint RAM32(uint address)
+        {
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(address, 4, false);
+            return ram.MainRAM[(int)address] | (uint)ram.MainRAM[(int)address + 1] << 8 |
+                (uint)ram.MainRAM[(int)address + 2] << 16 | (uint)ram.MainRAM[(int)address + 3] << 24;
+        }
         private void DMAError(Drive d)
         {
             bmStatus = (byte)((bmStatus & ~1) | 2);

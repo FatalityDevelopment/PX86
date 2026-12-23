@@ -82,6 +82,10 @@ namespace PX86.N64Emulator.Memory
                 physical -= offset;
                 if (memory != null) memory -= offset;
             }
+            // A debugger memory watch on these RDRAM bytes stops the CPU before the access.
+            if (Debugger.MemoryWatches.Active && physical < RAM.RDRAMSize &&
+                (result = Debugger.MemoryWatches.CpuCheck(physical, bits >> 3, false, 0, 0)) != 0)
+                return result;
 
             // Reads outside installed RDRAM return zero; the IPL3 probes for absent modules.
             if (type == TLB.Hardware && physical >= RAM.InstalledRDRAMSize && physical < 0x03F00000)
@@ -209,6 +213,9 @@ namespace PX86.N64Emulator.Memory
                 cpu.GPr[register].u64 = 0;
                 return 0;
             }
+            if (Debugger.MemoryWatches.Active && physical < RAM.RDRAMSize &&
+                (result = Debugger.MemoryWatches.CpuCheck(physical, bits >> 3, true, cpu.GPr[register].u64, writeMask)) != 0)
+                return result;
 
             // Writes outside installed RDRAM have no backing memory to modify.
             if (type == TLB.Hardware && physical >= RAM.InstalledRDRAMSize && physical < 0x03F00000)

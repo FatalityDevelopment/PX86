@@ -8,6 +8,9 @@ namespace PX86.PS1Emulator.CPU
 
     public unsafe partial class CPU
     {
+        // What RunX ran before a memory watch (or an error) ended it.
+        internal long WatchStopCycles;
+
         public long RunX(long cycles)
         {
             long cyclesRan = 0;
@@ -24,6 +27,7 @@ namespace PX86.PS1Emulator.CPU
                         execRAM = backing;
                         ICache = backing == RAM.MainRAM ? CPU_RAM_Cache : CPU_ROM0_Cache;
                         XCache = backing == RAM.MainRAM ? CPU_RAM_XCache : CPU_ROM0_XCache;
+                        Breakpoints = backing == RAM.MainRAM ? CPU_RAM_Breakpoints : CPU_ROM0_Breakpoints;
                         runState->BaseAddress = nextBase;
                         runState->GlobalIndex = (int)(offset >> 2);
                         runState->GlobalMaxIndex = ExecWords(backing) - 1;
@@ -58,19 +62,16 @@ namespace PX86.PS1Emulator.CPU
                 ref ICacheEntry icache = ref ICache[runState->GlobalIndex];
                 ref XCacheEntry xcache = ref XCache[runState->GlobalIndex];
 
-                if (EnableBreakpoints)
+                if (BreakpointCount != 0)
                 {
-                    ref BreakpointEntry breakpoint = ref (ICache == CPU_RAM_Cache ? CPU_RAM_Breakpoints : CPU_ROM0_Breakpoints)[runState->GlobalIndex];
-                    if (breakpoint.OpType == 1)
+                    if (Breakpoints[runState->GlobalIndex].OpType > 0)
                     {
-                        if (breakpoint.Resume == 0)
-                        {
-                            breakpoint.Resume = 1;
-                            runState->isParked = true;
-                            break;
-                        }
-                        breakpoint.Resume = 0;
+                        if ((Breakpoints[runState->GlobalIndex].Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {Position:X8}");
+                        int brt = HandleBreakpoint();
+                        if (brt < 0) return brt;
                     }
+                    if (tracing) TraceInstruction();
                 }
 
                 int rt = 0;
@@ -135,7 +136,10 @@ namespace PX86.PS1Emulator.CPU
                 if (rt < 0)
                 {
                     if (breakOnException || rt < EXC_Overflow || rt == UnknownInstruction)
+                    {
+                        WatchStopCycles = cyclesRan;
                         return rt;
+                    }
                     ProcessException(rt);
                     cyclesRan++;
                     continue;
@@ -151,7 +155,7 @@ namespace PX86.PS1Emulator.CPU
                     int target = runState->GlobalNewIndex;
                     runState->PollingMode = false;
                     if (runState->BranchTaken != 0 && target >= 0 &&
-                        target < runState->GlobalIndex - 1 && !EnableBreakpoints && cycles > 1)
+                        target < runState->GlobalIndex - 1 && BreakpointCount == 0 && cycles > 1)
                     {
                         if (!icache.isPolling)
                             DetectPollingLoop();
@@ -193,6 +197,7 @@ namespace PX86.PS1Emulator.CPU
                     {
                         ICache = newRAM == RAM.MainRAM ? CPU_RAM_Cache : CPU_ROM0_Cache;
                         XCache = newRAM == RAM.MainRAM ? CPU_RAM_XCache : CPU_ROM0_XCache;
+                        Breakpoints = newRAM == RAM.MainRAM ? CPU_RAM_Breakpoints : CPU_ROM0_Breakpoints;
                     }
                     execRAM = newRAM;
                     runState->BaseAddress = runState->NewBaseAddress;

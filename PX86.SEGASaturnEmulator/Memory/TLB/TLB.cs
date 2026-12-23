@@ -16,8 +16,14 @@ namespace PX86.SEGASaturnEmulator.Memory
         public const int RAM_TYPE_DATA_RAM = 8;
         public const int RAM_TYPE_CARTRIDGE = 9;
         public const int RAM_TYPE_ZERO = 10;
+        // A RAM / ROM page a memory watch covers (Debugger.MemoryWatches): each access tests its
+        // bytes first, then goes on as the type the page stands for (watchType).
+        public const int RAM_TYPE_DBGWATCH = 11;
 
         public readonly MapEntry[] table = new MapEntry[65536];
+        internal readonly int[] watchType = new int[65536];
+        // 0 the master SH-2's, 1 the slave's.
+        internal readonly int cpu;
         public Hardware hw = null!;
         public OnChip onChip = null!;
         public uint LastAccessAddress;
@@ -26,6 +32,7 @@ namespace PX86.SEGASaturnEmulator.Memory
 
         public TLB(bool slave)
         {
+            cpu = slave ? 1 : 0;
             InitializeTable(slave);
         }
 

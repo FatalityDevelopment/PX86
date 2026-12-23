@@ -11,31 +11,81 @@ namespace PX86.PS1Emulator.HWController
         private readonly byte[] transmit = new byte[2];
         private int position;
         private bool cardSelected;
+        // Also the lock on the cards: the debugger protocol changes and writes them out from its own
+        // thread, so a byte to a card holds it.
         private readonly MemoryCard[] cards = [new(), new()];
+        // A card mode of this run alone (Settings.ChangeForGame): the slot is empty.
+        internal const string NoCard = "None";
+
+        // The card a slot starts with; no path for an empty slot.
+        internal static (string Path, bool Folder, bool ReadOnly) CardSetting(int slot)
+        {
+            string console = PX86.Menus.ConsoleSettings.Playstation1.Console;
+            string? mode = Settings.GetString($"mc{slot}_mode", console), path = Settings.GetString($"mc{slot}_path", console);
+            if (mode == NoCard) return (string.Empty, false, false);
+            bool folder = mode != "Image Mode";
+            if (string.IsNullOrWhiteSpace(path))
+                path = Path.Combine("Devices", "Consoles", console, "MemoryCards", folder ? $"mc{slot}" : $"mc{slot}.mcr");
+            return (Path.GetFullPath(path, AppContext.BaseDirectory), folder, Settings.GetString($"mc{slot}_read_only", console) == "1");
+        }
 
         public void InitCards()
         {
-            string console = PX86.Menus.ConsoleSettings.Playstation1.Console;
-            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "MemoryCards");
-            for (int slot = 0; slot < cards.Length; slot++)
-            {
-                bool folder = Settings.GetString($"mc{slot}_mode", console) != "Image Mode";
-                string? path = Settings.GetString($"mc{slot}_path", console);
-
-                if (string.IsNullOrWhiteSpace(path))
-                    path = Path.Combine(directory, folder ? $"mc{slot}" : $"mc{slot}.mcr");
-
-                if (folder)
-                    cards[slot].SetMCDir(path);
-                else
-                    cards[slot].SetMCImage(path);
-            }
+            lock (cards)
+                for (int slot = 0; slot < cards.Length; slot++)
+                {
+                    var (path, folder, readOnly) = CardSetting(slot);
+                    cards[slot].Flush();
+                    cards[slot] = new MemoryCard { ReadOnly = readOnly };
+                    if (path.Length == 0) continue;
+                    if (folder)
+                        cards[slot].SetMCDir(path);
+                    else
+                        cards[slot].SetMCImage(path);
+                }
         }
 
         public void FlushCards()
         {
-            foreach (MemoryCard card in cards)
-                card.Flush();
+            lock (cards)
+                foreach (MemoryCard card in cards)
+                    card.Flush();
+        }
+
+        internal (string Path, bool Folder, bool ReadOnly) Card(int slot)
+        {
+            lock (cards) return (cards[slot].StoragePath, cards[slot].FolderMode, cards[slot].ReadOnly);
+        }
+
+        internal void FlushCard(int slot)
+        {
+            lock (cards) if (!cards[slot].Flush()) throw new IOException(cards[slot].Error);
+        }
+
+        // Changes the card, running or not. The game sees it as on the console: the new card's flag
+        // says it has not been written since it was put in. The old one is written to its file
+        // first, and stays where that fails or the new one cannot be read.
+        internal void InsertCard(int slot, string path, bool folder, bool readOnly)
+        {
+            lock (cards)
+            {
+                if (string.Equals(cards[slot ^ 1].StoragePath, path, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("That card is in the other slot");
+                FlushCard(slot);
+                MemoryCard card = new() { ReadOnly = readOnly };
+                if (!(folder ? card.SetMCDir(path) : card.SetMCImage(path))) throw new ArgumentException(card.Error);
+                card.SitOut();
+                cards[slot] = card;
+            }
+        }
+
+        internal void EjectCard(int slot)
+        {
+            lock (cards)
+            {
+                FlushCard(slot);
+                cards[slot] = new MemoryCard();
+            }
         }
 
         public void Dispose()
@@ -59,6 +109,9 @@ namespace PX86.PS1Emulator.HWController
             public ushort buttons = 0xFFFF, digitalButtons = 0xFFFF;
             public uint sticks = 0x80808080;
             public uint heldControls;
+            // Held by the debugger protocol on top of the host's input: which buttons and stick bytes, and as what.
+            public ushort injectedMask, injectedPressed;
+            public uint injectedStickMask, injectedSticks;
             public int leftLevel = 100, rightLevel = 100;
             public int leftPartial = 50, rightPartial = 50;
             public readonly int[][] bindings = new int[27][];
@@ -151,6 +204,27 @@ namespace PX86.PS1Emulator.HWController
                 pad.connected = inserted;
             }
             return true;
+        }
+
+        // Active low, and the sticks (RX, RY, LX, LY from the low byte), as the game reads them.
+        private static ushort PadButtons(Pad pad) =>
+            (ushort)(((pad.analogMode ? pad.buttons : pad.digitalButtons) | pad.injectedMask) & ~(pad.injectedPressed & pad.injectedMask));
+        private static uint PadSticks(Pad pad) => pad.sticks & ~pad.injectedStickMask | pad.injectedSticks & pad.injectedStickMask;
+
+        // The debugger protocol's view of a physical port (0 or 1), from its own thread.
+        private Pad PadAt(int port) => pads[port + 1 == controller1Port ? 0 : 1];
+        internal bool PadConnected(int port) => PadAt(port).connected;
+        internal (ushort Pressed, uint Sticks) ReadPad(int port)
+        {
+            lock (inputSync) { Pad pad = PadAt(port); return ((ushort)~PadButtons(pad), PadSticks(pad)); }
+        }
+        internal void InjectPad(int port, ushort mask, ushort pressed, uint stickMask, uint sticks)
+        {
+            lock (inputSync)
+            {
+                Pad pad = PadAt(port);
+                (pad.injectedMask, pad.injectedPressed, pad.injectedStickMask, pad.injectedSticks) = (mask, pressed, stickMask, sticks);
+            }
         }
 
         public bool AnalogMode => pads[0].analogMode;
@@ -590,7 +664,7 @@ namespace PX86.PS1Emulator.HWController
                 {
                     cardSelected = true;
                     position = -1;
-                    response = cards[(control >> 13) & 1].Transfer(transmit[0], out acknowledge);
+                    lock (cards) response = cards[(control >> 13) & 1].Transfer(transmit[0], out acknowledge);
                 }
                 else if (port == 0 && (control & 2) != 0 && padIndex >= 0 && pads[padIndex].connected)
                 {
@@ -621,10 +695,10 @@ namespace PX86.PS1Emulator.HWController
                                 {
                                     lock (inputSync)
                                     {
-                                        ushort digital = pad.analogMode ? pad.buttons : pad.digitalButtons;
+                                        ushort digital = PadButtons(pad);
                                         pad.padResponse[3] = (byte)digital;
                                         pad.padResponse[4] = (byte)(digital >> 8);
-                                        uint axes = pad.analogMode ? pad.sticks : 0x80808080u;
+                                        uint axes = pad.analogMode ? PadSticks(pad) : 0x80808080u;
                                         pad.padResponse[5] = (byte)axes;
                                         pad.padResponse[6] = (byte)(axes >> 8);
                                         pad.padResponse[7] = (byte)(axes >> 16);

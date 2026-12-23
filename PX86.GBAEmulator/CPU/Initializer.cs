@@ -16,6 +16,7 @@ namespace PX86.GBAEmulator.CPU
             banked = CPSR + 1;
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
             decodeCache = (ARM7TDMI.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
         }
 
@@ -28,6 +29,9 @@ namespace PX86.GBAEmulator.CPU
             *runState = default;
 
             DecodeMisses = 0;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(0);
+            BreakpointResume = null;
             UseBIOS = useBIOS;
             LastError = string.Empty;
             noBios.Reset();

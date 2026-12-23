@@ -9,6 +9,8 @@ namespace PX86.SNESEmulator.SMP
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             if (runState == null)
                 return HardwareUnavailable;
             if (runState->Stopped || runState->Waiting)
@@ -17,10 +19,11 @@ namespace PX86.SNESEmulator.SMP
             runState->GlobalIndex = GPr[PC].u16;
 
             ushort position = (ushort)runState->GlobalIndex;
+            if (BreakpointCount != 0) Debugger.Trace.Instruction(1, position);
             long before = runState->Count;
-            int fetch = bus.Read_SMP(this, position, TMP, 8);
+            int fetch = bus.Read_SMP(this, position, FETCH, 8);
             if (fetch < 0) return fetch;
-            byte opcode = GPr[TMP].u8;
+            byte opcode = GPr[FETCH].u8;
 
             SPC700.ICacheEntry* cached = decodeCache + runState->GlobalIndex;
             bool sameOpcode = cached->Width != 0 && cached->Raw8 == opcode;
@@ -32,9 +35,9 @@ namespace PX86.SNESEmulator.SMP
             for (int i = 1; i < width; i++)
             {
                 ushort address = (ushort)(position + i);
-                fetch = bus.Read_SMP(this, address, TMP, 8);
+                fetch = bus.Read_SMP(this, address, FETCH, 8);
                 if (fetch < 0) return fetch;
-                byte operand = GPr[TMP].u8;
+                byte operand = GPr[FETCH].u8;
                 instructionBytes[i] = operand;
                 raw |= (uint)operand << (8 * i);
             }
@@ -114,10 +117,22 @@ namespace PX86.SNESEmulator.SMP
             while (runState->Count - startingCount < cycles)
             {
                 ushort position = (ushort)runState->GlobalIndex;
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = BreakpointAt(position);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {position:X4}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    Debugger.Trace.Instruction(1, position);
+                }
                 long before = runState->Count;
-                int fetch = bus.Read_SMP(this, position, TMP, 8);
+                int fetch = bus.Read_SMP(this, position, FETCH, 8);
                 if (fetch < 0) return fetch;
-                byte opcode = GPr[TMP].u8;
+                byte opcode = GPr[FETCH].u8;
 
                 SPC700.ICacheEntry* cached = decodeCache + runState->GlobalIndex;
                 bool sameOpcode = cached->Width != 0 && cached->Raw8 == opcode;
@@ -145,9 +160,9 @@ namespace PX86.SNESEmulator.SMP
                 for (int i = 1; i < width; i++)
                 {
                     ushort address = (ushort)(position + i);
-                    fetch = bus.Read_SMP(this, address, TMP, 8);
+                    fetch = bus.Read_SMP(this, address, FETCH, 8);
                     if (fetch < 0) return fetch;
-                    byte operand = GPr[TMP].u8;
+                    byte operand = GPr[FETCH].u8;
                     instructionBytes[i] = operand;
                     raw |= (uint)operand << (8 * i);
                 }
@@ -203,7 +218,8 @@ namespace PX86.SNESEmulator.SMP
 
                 bus.AdvanceAudioTimers(runState->Count - before);
 
-                if (runState->Stopped || runState->Waiting)
+                // A memory watch hit: the machine holds right after the instruction.
+                if (runState->Stopped || runState->Waiting || WatchHold)
                     break;
             }
 

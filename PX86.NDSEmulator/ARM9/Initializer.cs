@@ -22,6 +22,7 @@ namespace PX86.NDSEmulator.ARM9
 
         public void Reset()
         {
+            ResetBreakpoints();
             Array.Clear(RAM.ARM9_REGISTERS);
             *runState = default;
             SetStatus(0xD3);

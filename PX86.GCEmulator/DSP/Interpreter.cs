@@ -79,6 +79,18 @@ namespace PX86.GCEmulator.DSP
                     }
                 }
                 int offset = runState->GlobalIndex;
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = Breakpoints + (backing << 12) + offset;
+                    if (breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X4}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    if (Traced) Program.instance!.Grpc.Executed(1, address);
+                }
                 ref ICacheEntry instruction = ref selectedInstructions[offset];
                 ref XCacheEntry execution = ref selectedExecutors[offset];
                 ushort raw = selectedWordPointer[offset];

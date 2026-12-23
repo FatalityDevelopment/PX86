@@ -68,6 +68,9 @@ namespace PX86
         internal static IEnumerable<GrpcAdapter> GrpcAdapters =>
             backends.Select(entry => entry.Backend.Grpc).OfType<GrpcAdapter>();
 
+        internal static IEnumerable<(Consoles Type, GrpcAdapter Adapter)> GrpcTargets =>
+            backends.Where(entry => entry.Backend.Grpc != null).Select(entry => (entry.Type, entry.Backend.Grpc!));
+
         public static string PreInitKey(Consoles type) => "preinit_console_" + (byte)type;
 
         public static bool EnsureInitialized(Consoles type)
@@ -147,7 +150,7 @@ namespace PX86
 
         public static void TearDown()
         {
-            Recorder.Stop(wait: true);
+            Recorder.StopAll();
             Audio.Stop();
             UnifiedMemory.Commit();
             Link.Dispose();
@@ -225,13 +228,20 @@ namespace PX86
         // Processor-side assembly reads executable bytes by guest PC, not by Memory tab region.
         ulong ExecutionPC(int processor) => ulong.MaxValue;
         byte[] ReadExecution(int processor, ulong address, int length) => [];
+        // Bytes per address of a processor's code: 1 for byte-addressed CPUs, 2 for a DSP that
+        // addresses 16-bit words. ReadExecution still returns bytes, from that address on.
+        int AddressUnit(int processor) => 1;
         bool WriteMemory(int region, uint offset, byte[] data);
         string ReadRegisters(int processor);
         bool WriteRegister(int processor, string name, string value);
-        (int Processor, uint Address, byte Type, byte Flags)[] Breakpoints();
+        // Space 0: a CPU address; n: an offset in the console's n-th physical space.
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] Breakpoints();
         string Disassemble(int processor, byte[] data, int offset, out int width);
         string Disassemble(int processor, byte[] data, int offset, uint address, out int width) =>
             Disassemble(processor, data, offset, out width);
+        // As another instruction set the processor switches to (thumb), whatever it is in now.
+        string Disassemble(int processor, byte[] data, int offset, uint address, string isa, out int width) =>
+            Disassemble(processor, data, offset, address, out width);
         bool Paused { get; }
     }
 

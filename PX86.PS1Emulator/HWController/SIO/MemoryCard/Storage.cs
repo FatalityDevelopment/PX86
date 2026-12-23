@@ -68,7 +68,7 @@ namespace PX86.PS1Emulator.HWController
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
             {
-                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card folder: " + ex.Message);
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card folder: " + (Error = ex.Message));
                 return false;
             }
         }
@@ -107,9 +107,17 @@ namespace PX86.PS1Emulator.HWController
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
             {
-                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card image: " + ex.Message);
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card image: " + (Error = ex.Message));
                 return false;
             }
+        }
+
+        internal static void CreateImage(string path)
+        {
+            MemoryCard card = new();
+            card.Format();
+            using FileStream file = new(path, FileMode.CreateNew, FileAccess.Write);
+            file.Write(card.memory);
         }
 
         private void Format()
@@ -136,7 +144,7 @@ namespace PX86.PS1Emulator.HWController
 
         public bool Flush()
         {
-            if (!inserted || !dirty)
+            if (!inserted || !dirty || ReadOnly)
                 return true;
 
             try
@@ -155,7 +163,7 @@ namespace PX86.PS1Emulator.HWController
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
             {
-                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card save: " + ex.Message);
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 memory card save: " + (Error = ex.Message));
                 return false;
             }
         }

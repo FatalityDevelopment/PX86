@@ -10,8 +10,8 @@ namespace PX86.GCEmulator
         // descriptor and entry address. Every header field is big-endian.
         private readonly byte[] data;
         private readonly uint[] Offsets = new uint[18];
-        private readonly uint[] Addresses = new uint[18];
-        private readonly uint[] Sizes = new uint[18];
+        internal readonly uint[] Addresses = new uint[18];
+        internal readonly uint[] Sizes = new uint[18];
         public readonly uint BSSAddress;
         public readonly uint BSSSize;
         public readonly uint EntryPoint;
@@ -53,6 +53,20 @@ namespace PX86.GCEmulator
                 throw new InvalidDataException("DOL BSS exceeds main RAM.");
             if (!executableEntry || (EntryPoint & 3) != 0)
                 throw new InvalidDataException("DOL entry is not an aligned instruction in a text section.");
+        }
+
+        // Whether main RAM holds it now: the instructions at its entry are its own.
+        internal unsafe bool Loaded()
+        {
+            for (int i = 0; i < 7; i++)
+            {
+                uint into = EntryPoint - Addresses[i];
+                if (Sizes[i] == 0 || into >= Sizes[i]) continue;
+                for (uint at = into; at < Math.Min(into + 32, Sizes[i] - 3); at += 4)
+                    if (RAM.MAIN_RAM[((Addresses[i] + at) & 0x3FFFFFFF) >> 2] != BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan((int)(Offsets[i] + at)))) return false;
+                return true;
+            }
+            return false;
         }
 
         public unsafe void Load(Processor gekko)

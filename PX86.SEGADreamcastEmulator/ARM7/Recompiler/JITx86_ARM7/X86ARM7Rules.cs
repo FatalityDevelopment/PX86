@@ -27,6 +27,6 @@ namespace PX86.SEGADreamcastEmulator.ARM7.Recompiler
         }
 
         // An opcode with a debugger breakpoint belongs to the interpreter.
-        private static bool CanJitDecoded(int cacheIndex) => _arm7.XCache[cacheIndex].breakPointOpType == 0;
+        private static bool CanJitDecoded(int cacheIndex) => _arm7.Breakpoints[cacheIndex].OpType == 0;
     }
 }

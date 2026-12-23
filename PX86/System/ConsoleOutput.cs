@@ -11,6 +11,9 @@ namespace PX86
     public static class ConsoleOutput
     {
         private static readonly object sync = new();
+        // Each completed line, for observers (the debugger's event stream). Raised outside the
+        // output lock; the color is null for lines printed in RGB.
+        public static event Action<string, ConsoleColor?>? Line;
         // A progress line is on screen with the cursor still on it.
         private static bool progressOpen;
         private static int progressLength;
@@ -49,9 +52,17 @@ namespace PX86
         public static void Print(byte r, byte g, byte b, string text) => Write(r, g, b, text, false);
         public static void Print(uint rgb, string text) => Write((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, text, false);
 
-        public static void PrintLine(ConsoleColor color, string text) => Write(color, text, true);
-        public static void PrintLine(byte r, byte g, byte b, string text) => Write(r, g, b, text, true);
-        public static void PrintLine(uint rgb, string text) => Write((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, text, true);
+        public static void PrintLine(ConsoleColor color, string text)
+        {
+            Write(color, text, true);
+            Line?.Invoke(text, color);
+        }
+        public static void PrintLine(byte r, byte g, byte b, string text)
+        {
+            Write(r, g, b, text, true);
+            Line?.Invoke(text, null);
+        }
+        public static void PrintLine(uint rgb, string text) => PrintLine((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, text);
 
         // Draws a line in place over the previous progress text. EndProgress finishes it; any
         // other output in between starts below it, and the next call draws a new line there.

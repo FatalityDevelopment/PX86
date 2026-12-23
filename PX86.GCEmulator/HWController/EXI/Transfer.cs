@@ -42,6 +42,12 @@ namespace PX86.GCEmulator.HWController
                 }
                 uint response = 0;
                 if (dma) RAM.ResolveGpuWrites(state.Address, state.Length);
+                if (dma && Debugger.MemoryWatches.Active)
+                {
+                    // Mode 0 reads the device into RAM, 1 writes RAM to it, 2 both.
+                    if (mode != 0) Debugger.MemoryWatches.Device(state.Address, state.Length, false);
+                    if (mode != 1) Debugger.MemoryWatches.Device(state.Address, state.Length, true);
+                }
                 for (uint i = 0; i < state.Length; i++)
                 {
                     uint address = state.Address + i;

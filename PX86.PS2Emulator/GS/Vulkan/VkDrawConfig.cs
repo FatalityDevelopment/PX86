@@ -78,98 +78,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public ulong TexClut;
         public uint TexBaseBytes;       // GSVram.TextureBaseBytes(TBP0) — render-target lookup key
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static ulong MixSignature(ulong hash, ulong value)
-        {
-            // Small, deterministic xxHash-style avalanche. This path executes for nearly
-            // every GS register-driven state application, so avoid System.HashCode's
-            // generic Add<T>() machinery and randomized process seed.
-            value *= 0x9E3779B185EBCA87UL;
-            value = (value << 31) | (value >> 33);
-            value *= 0xC2B2AE3D27D4EB4FUL;
-            hash ^= value;
-            hash = ((hash << 27) | (hash >> 37)) * 5UL + 0x52DCE729UL;
-            return hash;
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static ulong MixSignature(ulong hash, bool value) => MixSignature(hash, value ? 1UL : 0UL);
-
-        public int GetBatchSignature()
-        {
-            ulong hash = 0x165667B19E3779F9UL;
-
-            bool date = DateEnabled && FrameColorFormat != GSPsm.PSMCT24;
-            bool fba = FbaEnabled && FrameColorFormat != GSPsm.PSMCT24;
-            uint effectiveFbMask = EffectiveFbMask;
-
-            hash = MixSignature(hash, FrameKey); hash = MixSignature(hash, Fbw);
-            hash = MixSignature(hash, FramePsm); hash = MixSignature(hash, effectiveFbMask);
-            hash = MixSignature(hash, ZKey); hash = MixSignature(hash, ZPsm);
-            hash = MixSignature(hash, DepthTestEnabled); hash = MixSignature(hash, DepthWrite);
-            hash = MixSignature(hash, AlphaTestEnabled); hash = MixSignature(hash, date);
-            hash = MixSignature(hash, AlphaBlend); hash = MixSignature(hash, fba);
-            hash = MixSignature(hash, ColorClamp); hash = MixSignature(hash, Gouraud);
-            hash = MixSignature(hash, FogEnabled);
-            hash = MixSignature(hash, unchecked((uint)ScissorX0));
-            hash = MixSignature(hash, unchecked((uint)ScissorY0));
-            hash = MixSignature(hash, unchecked((uint)ScissorX1));
-            hash = MixSignature(hash, unchecked((uint)ScissorY1));
-            hash = MixSignature(hash, ScanMask); hash = MixSignature(hash, InterlacedFieldMode);
-            hash = MixSignature(hash, DitherEnabled);
-            hash = MixSignature(hash, Aa1Enabled);
-            hash = MixSignature(hash, PrimClass);
-            hash = MixSignature(hash, TextureEnabled);
-
-            if (DepthTestEnabled) hash = MixSignature(hash, DepthCompare);
-            if (AlphaTestEnabled)
-            {
-                hash = MixSignature(hash, AlphaTest); hash = MixSignature(hash, AlphaRef);
-                hash = MixSignature(hash, AlphaFail);
-            }
-            if (date) hash = MixSignature(hash, DateMode);
-            if (AlphaBlend)
-            {
-                hash = MixSignature(hash, Alpha); hash = MixSignature(hash, PabeEnabled);
-            }
-            if (FogEnabled) hash = MixSignature(hash, FogColor);
-            if (DitherEnabled) hash = MixSignature(hash, Dimx);
-
-            if (TextureEnabled)
-            {
-                const ulong cldMask = 0x7UL << 61;
-                ulong tex0 = Tex0 & ~cldMask;
-                uint psm = (uint)((Tex0 >> 20) & 0x3FUL);
-                bool indexed = psm == 0x13u || psm == 0x14u || psm == 0x1Bu ||
-                    psm == 0x24u || psm == 0x2Cu;
-                if (!indexed)
-                    tex0 &= ~(0x1FFFFFFUL << 37);
-
-                uint mmin = (uint)((Tex1 >> 6) & 0x7UL);
-                uint mxl = (uint)((Tex1 >> 2) & 0x7UL);
-                bool mip = mxl != 0u && mmin >= 2u && mmin <= 5u;
-                ulong tex1 = Tex1;
-                if (!mip)
-                    tex1 &= (1UL << 5) | (0x7UL << 6);
-
-                hash = MixSignature(hash, UseUV); hash = MixSignature(hash, tex0);
-                hash = MixSignature(hash, tex1); hash = MixSignature(hash, Clamp);
-                hash = MixSignature(hash, TexA);
-                if (indexed)
-                    hash = MixSignature(hash, TexClut);
-                hash = MixSignature(hash, TexBaseBytes);
-                if (mip)
-                {
-                    hash = MixSignature(hash, MipTbp1); hash = MixSignature(hash, MipTbp2);
-                }
-            }
-
-            hash ^= hash >> 33;
-            hash *= 0xFF51AFD7ED558CCDUL;
-            hash ^= hash >> 33;
-            return unchecked((int)(hash ^ (hash >> 32)));
-        }
-
         public bool SameAs(in VkDrawConfig o)
         {
             // Compare effective draw state, not dormant register payloads. GS registers
@@ -274,15 +182,34 @@ namespace PX86.PS2Emulator.GS.Vulkan
     [StructLayout(LayoutKind.Sequential)]
     internal struct VkHwVertex
     {
-        public int X;        // native GS 12.4 fixed-point pixels (XYOFFSET already applied)
-        public int Y;        // native GS 12.4 fixed-point pixels (XYOFFSET already applied)
+        public int XFog;     // bits 8-31: X; bits 0-7: FOG coefficient
+        public int YCorner;  // bits 8-31: Y; bits 0-1: AA1 triangle corner 1..3, else 0
         public uint Z;       // raw GS Z (normalized against ZPSM range in the shader)
         public uint Rgba;    // GS native AABBGGRR
         public float S, T, Q; // perspective texcoords
-        public uint U, V;    // native GS 10.4 fixed-point texel coordinates
-        public uint Fog;      // FOG coefficient 0..255
-        public float BaryX, BaryY, BaryZ;
+        public uint UV;      // U | V << 16
 
-        public const int SizeBytes = 52;
+        // Native GS 12.4 fixed-point pixels, XYOFFSET already applied: a 16-bit coordinate
+        // less a 16-bit offset, so 17 signed bits.
+        public int X { readonly get => XFog >> 8; set => XFog = (value << 8) | (XFog & 0xFF); }
+        public int Y { readonly get => YCorner >> 8; set => YCorner = (value << 8) | (YCorner & 0xFF); }
+        // Native GS 10.4 fixed-point texel coordinates (14 bits each).
+        public readonly uint U => UV & 0xFFFFu;
+        public readonly uint V => UV >> 16;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static VkHwVertex From(in GSVertex v)
+        {
+            System.Runtime.CompilerServices.Unsafe.SkipInit(out VkHwVertex r);
+            r.XFog = (v.FixedX << 8) | v.Fog;
+            r.YCorner = v.FixedY << 8;
+            r.Z = v.Z;
+            r.Rgba = v.Color; // GS native bytes; alpha domain handled in-shader (0x80 = 1.0)
+            r.S = v.S;
+            r.T = v.T;
+            r.Q = v.Q;
+            r.UV = (uint)v.U | ((uint)v.V << 16);
+            return r;
+        }
     }
 }

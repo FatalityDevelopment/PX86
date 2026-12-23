@@ -2,7 +2,7 @@ using static PX86.DSP56300;
 
 namespace PX86.XBOXEmulator.DSP
 {
-    public sealed partial class DSP
+    public sealed unsafe partial class DSP
     {
         public void Reset()
         {
@@ -10,6 +10,8 @@ namespace PX86.XBOXEmulator.DSP
             Array.Clear(y);
             Array.Clear(p);
             Array.Clear(cache);
+            // Marks survive a guest reset (the cache is cleared only by a launch).
+            BreakpointResume = null;
             ResetNative();
             runState = default;
             runState.ResetHeld = true;

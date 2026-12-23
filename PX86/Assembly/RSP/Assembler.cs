@@ -24,6 +24,12 @@ namespace PX86
         private static bool ParseValue(string text, out uint value)
         {
             text = text.Trim();
+            if (text.StartsWith("-$", StringComparison.Ordinal))
+            {
+                bool valid = uint.TryParse(text.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint size);
+                value = 0u - size;
+                return valid;
+            }
             if (text.StartsWith("$", StringComparison.Ordinal)) return uint.TryParse(text.AsSpan(1), System.Globalization.NumberStyles.HexNumber, null, out value);
             if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) return uint.TryParse(text.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out value);
             if (int.TryParse(text, out int signed)) { value = unchecked((uint)signed); return true; }
@@ -34,6 +40,7 @@ namespace PX86
         {
             if (string.IsNullOrWhiteSpace(strInstruction)) return 0xFFFFFFFFu;
             string text = strInstruction.Trim();
+            if (text.Equals("nop", StringComparison.OrdinalIgnoreCase)) return 0;
             int space = text.IndexOf(' ');
             string name = space < 0 ? text : text.Substring(0, space);
             int index = InstrToIndex(name);
@@ -57,9 +64,23 @@ namespace PX86
                     if (field == "rs" || field == "rt" || field == "rd" || field == "fd" || field == "fs" || field == "ft" || field == "vd" || field == "vs" || field == "vt" || field == "base")
                     {
                         if (register < 0) { valid = false; break; }
+                        // $v0 and $v1 are vector registers only where one belongs.
+                        if (register < 2 && token[1] is 'v' or 'V' && field is "rs" or "rt" or "rd" or "base") register += 2;
                         value = (uint)register;
                     }
                     else if (!ParseValue(token, out value)) { valid = false; break; }
+                    if (field == "vo")
+                    {
+                        // Bytes: a multiple of what the instruction moves.
+                        int offset = (int)value, unit = VectorShift(form.Value);
+                        if ((offset & ((1 << unit) - 1)) != 0 || offset >> unit is < -64 or > 63) { valid = false; break; }
+                        value = (uint)(offset >> unit);
+                    }
+                    if (field == "target")
+                    {
+                        if ((value & 3) != 0) { valid = false; break; }
+                        value >>= 2;
+                    }
                     int shift;
                     uint mask;
                     switch (field)

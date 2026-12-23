@@ -13,13 +13,16 @@ namespace PX86.SEGASaturnEmulator.SH2
             // CPU address error, vector 9. Save the address of the faulting fetch.
             AddressErrors++;
             uint sp = GPr[R15].u32;
+            // Exception entry is not re-run: a memory watch it hits stops at the end of the slice.
+            Debugger.MemoryWatches.Cpu = tlb.cpu;
+            Debugger.MemoryWatches.Entry = true;
             int result = tlb.TLB_Write(sp - 4, 32, GPr[SR].u32);
-            if (result < 0) return result;
-            result = tlb.TLB_Write(sp - 8, 32, target);
+            if (result >= 0) result = tlb.TLB_Write(sp - 8, 32, target);
+            uint handler = 0;
+            if (result >= 0) result = tlb.TLB_Read(GPr[VBR].u32 + 36, 32, out handler);
+            Debugger.MemoryWatches.Entry = false;
             if (result < 0) return result;
             GPr[R15].u32 = sp - 8;
-            result = tlb.TLB_Read(GPr[VBR].u32 + 36, 32, out uint handler);
-            if (result < 0) return result;
             Position = handler;
             if (runState->GlobalMaxIndex < 0)
             {
@@ -74,11 +77,13 @@ namespace PX86.SEGASaturnEmulator.SH2
             }
 
             uint sp = GPr[R15].u32;
+            // Interrupt entry is not re-run: a memory watch it hits stops at the end of the slice.
+            Debugger.MemoryWatches.Cpu = tlb.cpu;
+            Debugger.MemoryWatches.Entry = true;
             int result = tlb.TLB_Read(GPr[VBR].u32 + vector * 4, 32, out uint target);
-            if (result < 0) return result;
-            result = tlb.TLB_Write(sp - 4, 32, GPr[SR].u32);
-            if (result < 0) return result;
-            result = tlb.TLB_Write(sp - 8, 32, Position);
+            if (result >= 0) result = tlb.TLB_Write(sp - 4, 32, GPr[SR].u32);
+            if (result >= 0) result = tlb.TLB_Write(sp - 8, 32, Position);
+            Debugger.MemoryWatches.Entry = false;
             if (result < 0) return result;
             GPr[R15].u32 = sp - 8;
             if (!dmaAddressError)

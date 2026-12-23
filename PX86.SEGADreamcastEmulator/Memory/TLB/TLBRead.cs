@@ -21,7 +21,11 @@ namespace PX86.SEGADreamcastEmulator.Memory
         public int Bus_Read(uint address, int bits, out uint value)
         {
             value = 0;
-            return (address & (uint)((bits >> 3) - 1)) != 0 ? CPU.EXC_ADDRESS_READ : Read(ref physical[address >> 12], address, bits, out value);
+            if ((address & (uint)((bits >> 3) - 1)) != 0) return CPU.EXC_ADDRESS_READ;
+            busAccess = true;
+            int result = Read(ref physical[address >> 12], address, bits, out value);
+            busAccess = false;
+            return result;
         }
 
         private int Read(ref MapEntry entry, uint address, int bits, out uint value)
@@ -51,6 +55,12 @@ namespace PX86.SEGADreamcastEmulator.Memory
                     address = pa;
                     entry = ref physical[pa >> 12];
                     goto dispatch;
+                }
+                case RAM_TYPE_DBGWATCH:
+                {
+                    int stop = DebugWatch(ref entry, address, bits, false);
+                    if (stop != 0) { value = 0; return stop; }
+                    goto case RAM_TYPE_RAM;
                 }
                 case RAM_TYPE_FLASH:
                     if (hw.flash.IdMode) return hw.flash.ReadId(address - entry.vBase, bits, out value);

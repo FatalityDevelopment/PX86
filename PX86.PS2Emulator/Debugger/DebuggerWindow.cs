@@ -40,7 +40,7 @@ namespace PX86.PS2Emulator
             ("0BC1", 0x0BC10000u, (int)RAM.SIZE_0BC1, 0),
             ("EE Registers", 0x00000000u, RAM.CPU_REGISTERS_EE.Length * 4, 0),
             ("IOP Registers", 0x00000000u, RAM.CPU_REGISTERS_IOP.Length * 4, 3),
-            ("VU0 Registers", 0x00000000u, RAM.CPU_REGISTERS_VU0.Length * 4, 1),
+            ("VU0 Registers", 0x00000000u, RAM.SIZE_CPU_REGISTERS_VU0, 1),
             ("VU1 Registers", 0x00000000u, RAM.CPU_REGISTERS_VU1.Length * 4, 2),
             ("IOP Scratchpad", 0x1F800000u, (int)RAM.SIZE_IOP_SCRATCHPAD, 3),
             ("SPU2 Registers", 0x1F900000u, RAM.SPU2_REGS.Length * 4, 3),
@@ -220,8 +220,8 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(RAM.CPU_REGISTERS_IOP, (int)offset, data, 0, length);
                     return data;
                 case 23:
-                    if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS_VU0.Length * 4) return [];
-                    Buffer.BlockCopy(RAM.CPU_REGISTERS_VU0, (int)offset, data, 0, length);
+                    if ((ulong)offset + (uint)length > (ulong)RAM.SIZE_CPU_REGISTERS_VU0) return [];
+                    new Span<byte>((byte*)RAM.CPU_REGISTERS_VU0 + (int)offset, length).CopyTo(data);
                     return data;
                 case 24:
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS_VU1.Length * 4) return [];
@@ -403,8 +403,8 @@ namespace PX86.PS2Emulator
                     Buffer.BlockCopy(data, 0, RAM.CPU_REGISTERS_IOP, (int)offset, data.Length);
                     return true;
                 case 23:
-                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS_VU0.Length * 4) return false;
-                    Buffer.BlockCopy(data, 0, RAM.CPU_REGISTERS_VU0, (int)offset, data.Length);
+                    if ((ulong)offset + (uint)data.Length > (ulong)RAM.SIZE_CPU_REGISTERS_VU0) return false;
+                    data.CopyTo(new Span<byte>((byte*)RAM.CPU_REGISTERS_VU0 + (int)offset, data.Length));
                     return true;
                 case 24:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS_VU1.Length * 4) return false;
@@ -620,14 +620,14 @@ namespace PX86.PS2Emulator
             return false;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
-            List<(int Processor, uint Address, byte Type, byte Flags)> entries = new();
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new();
             lock (Debugger.Debugger.BreakPointLock)
             {
                 for (int i = 0; i < Debugger.Debugger.BreakPoints.Length; i++)
                     foreach (var point in Debugger.Debugger.BreakPoints[i])
-                        entries.Add((i, point.Key, point.Value.Type, point.Value.Flags));
+                        entries.Add((i, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
             }
             entries.Sort((a, b) => a.Processor != b.Processor ? a.Processor.CompareTo(b.Processor) : a.Address.CompareTo(b.Address));
             return entries.ToArray();

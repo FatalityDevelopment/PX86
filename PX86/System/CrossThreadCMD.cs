@@ -14,6 +14,13 @@ namespace PX86
         public static volatile bool UI_MSG_READY;
         // A resumed session can hit a breakpoint before the caller sees Running.
         internal static int ResumeCompletions;
+        // Counted before the paused console runs on: ahead of the completions, a console still marked
+        // paused has not begun, or has just stopped and is on its way out.
+        internal static int ResumeStarts;
+        // UI commands the owner thread has finished (a launch finishes when its game stops).
+        internal static int UICompletions;
+        // The owner thread is on one of them (a launch being prepared shows no running game yet).
+        internal static volatile bool UIHandling;
         private static volatile bool UI_ACK_PENDING;
         private static volatile bool UI_ACK_READY;
         private static volatile bool UI_ACK_SUCCESS;

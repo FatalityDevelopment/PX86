@@ -7,7 +7,7 @@ namespace PX86
     public partial class SidePanel
     {
         // Reuse the same owned popup, paint buffer and UIRenderContext as Settings.
-        private int liveOverlay; // 0 = Settings, 1 = Swap Disc, 2 = Controller Pad State
+        private int liveOverlay; // 0 = Settings, 1 = Swap Disc, 2 = Controller Pad State, 3 = Go Live
         private (string Name, string File)[] liveDiscs = [];
         private int liveScroll, liveSelected = -1;
         private string liveFile = string.Empty;
@@ -59,6 +59,8 @@ namespace PX86
                 liveScroll = 0;
                 liveFile = string.Empty;
             }
+            else if (kind == GoLiveOverlay)
+                settingsUI.GoLive.Open(settingsUI.ActiveGameName, GameConsole.ActiveType, SignalHost);
             else
             {
                 (liveInserted, livePort) = GameConsole.ActiveConsole.ControllerPadState;
@@ -93,11 +95,12 @@ namespace PX86
 
         private UIVulkanCanvas BuildLiveOverlay(int width, int height)
         {
+            if (liveOverlay == GoLiveOverlay) return settingsUI!.BuildGoLiveFrame(width, height, settingsScale, settingsHovered);
             UIVulkanCanvas liveCanvas = settingsUI!.SettingsOverlayCanvas;
             liveCanvas.Reset(width, height);
             UIRenderContext canvas = new(liveCanvas, width, height);
             canvas.Fill(new UIRect(0, 0, 640, 448), 0x00231B14);
-            canvas.Fill(new UIRect(9, 8, 622, 432), 0x002C241E, 8);
+            canvas.Fill(new UIRect(2, 2, 636, 444), 0x002C241E);
             canvas.Fill(settingsTab == 0 ? LiveTab1 : LiveTab2, 0x005A402B, 5);
             bool disc = liveOverlay == 1;
             canvas.DrawText(disc ? "From Library" : "Controller 1", LiveTab1, 15, true);
@@ -145,16 +148,15 @@ namespace PX86
                 }
             }
             canvas.DrawText(livePending ? "Applying…" : liveError, new UIRect(28, 384, 584, 25), 13, false, 0x00EFB06A, true);
-            canvas.Fill(new UIRect(19, 415, 604, 26), 0x00231B14);
             canvas.DrawLine(22, 413, 618, 413, 0x0066503A);
             bool enabled = !livePending && (!disc || SelectedDisc.Length != 0);
             if (disc)
             {
-                canvas.DrawButton("Eject + Swap", LiveFirst, settingsHovered == 2, enabled);
-                canvas.DrawButton("Hot-Swap", LiveSecond, settingsHovered == 3, enabled);
+                canvas.DrawButton("Eject + Swap", LiveFirst, settingsHovered == 2, enabled, UIRenderContext.PanelButton);
+                canvas.DrawButton("Hot-Swap", LiveSecond, settingsHovered == 3, enabled, UIRenderContext.PanelButton);
             }
-            else canvas.DrawButton("Apply", LiveSecond, settingsHovered == 3, enabled);
-            canvas.DrawButton("Cancel", LiveCancel, settingsHovered == 4, !livePending);
+            else canvas.DrawButton("Apply", LiveSecond, settingsHovered == 3, enabled, UIRenderContext.PanelButton);
+            canvas.DrawButton("Cancel", LiveCancel, settingsHovered == 4, !livePending, UIRenderContext.PanelButton);
             return liveCanvas;
         }
 
@@ -269,6 +271,7 @@ namespace PX86
 
         private bool LiveOverlayInput(uint message, IntPtr wParam, IntPtr lParam)
         {
+            if (liveOverlay == GoLiveOverlay) return GoLiveInput(message, wParam, lParam);
             int x = (short)(lParam.ToInt64() & 0xFFFF), y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
             switch (message)
             {

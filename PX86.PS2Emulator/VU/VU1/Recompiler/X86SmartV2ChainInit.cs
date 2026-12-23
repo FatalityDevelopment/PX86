@@ -25,6 +25,17 @@ namespace PX86.PS2Emulator.VU.VU1
         // smartV2's two constants after smartVU's broadcast block (+176..+319): VF00.w and
         // VF00.x/y/z broadcast, read as SSE memory operands off the routine table.
         internal const int SmartV2ConstOne = Routine.ConstBlock + 320;
+        // Second copies of the constants nearly every arithmetic pair reads, below the routine
+        // table: within a one-byte displacement of its base, three bytes less per operand.
+        // VU1 programs outgrow the instruction cache, so their size is time.
+        internal const int SmartV2NearSign = -128;      // 0x80000000 (SmartConstSign)
+        internal const int SmartV2NearStatusKeep = -112; // 0xFCF: STATUS without its divide bits
+        internal const int SmartV2NearMaxDenormal = -96; // 0x007FFFFF
+        internal const int SmartV2NearExponent = -80;   // 0x7F800000 (Routine.ConstAlign)
+        internal const int SmartV2NearMinusOne = -64;   // -1.0f (Routine.ConstAlign + 32)
+        internal const int SmartV2NearShiftMax = -48;   // 23 << 23 (Routine.ConstAlign + 64)
+        internal const int SmartV2NearMaxFloat = -32;   // 0x7F7FFFFF (Routine.ConstMaxFloat)
+        internal const int SmartV2NearMinFloat = -16;   // 0xFF7FFFFF (Routine.ConstMinFloat)
         internal const int SmartV2ConstZero = Routine.ConstBlock + 336;
         // 16 x 16 bytes: the MAC lane mask for each DEST mask.
         internal const int SmartV2ConstMacLanes = Routine.ConstBlock + 352;
@@ -940,6 +951,15 @@ namespace PX86.PS2Emulator.VU.VU1
 
             // ===================== routine table =====================
             while ((x.Position & 15) != 0) x.Code.Add(0xCC);
+            // SmartV2Near*: just below the table.
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0x80000000u));
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0xFCF);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x007FFFFF);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x7F800000);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x7F7FFFFF);
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xFF7FFFFFu));
             int table = x.Position;
             for (int slot = 0; slot < Routine.Slots; slot += 8) x.Code.AddI64(0);
             for (int pad = Routine.Slots; pad < Routine.ConstBlock; pad += 8) x.Code.AddI64(0);
@@ -973,13 +993,13 @@ namespace PX86.PS2Emulator.VU.VU1
                     for (int lane = 0; lane < 4; lane++)
                         x.Code.AddI32(unchecked((int)broadcast[c]));
             }
-            // smartV2 MAC lane masks (SmartV2ConstMacLanes): per DEST mask, the bytes of the
+            // smartV2 MAC lane masks (SmartV2ConstMacLanes): per DEST mask, bit 7 of the bytes of the
             // packed Z|S|U|O flag vector that belong to written lanes (byte k is lane k & 3,
             // w first, as the reversed MAC nibbles have it). The U bytes are always zero:
             // under FTZ nothing underflows, and EmitMacBits packs a second O copy there.
             for (int mask = 0; mask < 16; mask++)
                 for (int k = 0; k < 16; k++)
-                    x.Code.Add(((mask >> (k & 3)) & 1) != 0 && (k >> 2) != 2 ? (byte)0xFF : (byte)0);
+                    x.Code.Add(((mask >> (k & 3)) & 1) != 0 && (k >> 2) != 2 ? (byte)0x80 : (byte)0);
             // SmartV2ConstVf0: VF00 itself, (0, 0, 0, 1) -- x first in memory.
             x.Code.AddI32(0); x.Code.AddI32(0); x.Code.AddI32(0); x.Code.AddI32(0x3F800000);
             // ConstAlign: the FMAC adder alignment vectors.

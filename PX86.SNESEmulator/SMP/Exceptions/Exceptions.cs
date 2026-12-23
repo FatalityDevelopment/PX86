@@ -26,6 +26,9 @@ namespace PX86.SNESEmulator.SMP
             return $"SMP ERROR: {description} ({code})\r\n" + regDump();
         }
 
+        public const int BreakPointOperation = -4;
+        public const int UnknownBreakPointOperation = -5;
+
         public string regDump()
         {
             if (GPr == null || P == null || runState == null)

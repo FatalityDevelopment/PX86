@@ -57,7 +57,9 @@ namespace PX86
             foreach (AssemblyForm form in Instructions[index].Syntaxes)
             {
                 if (form.Thumb || (word & form.u32Mask) != form.u32Value) continue;
-                string cmd = name + ConditionsText[word >> 28];
+                // LDRT and its like, with user mode's access: post-indexed with the write-back bit. LDCL: a long transfer.
+                string kind = form.Form == "MEM" && (word & 0x01200000u) == 0x00200000u ? "T" : form.Form == "CPMEM" && (word & 0x00400000u) != 0 ? "L" : "";
+                string cmd = name + kind + ConditionsText[word >> 28];
                 string rD = RegisterText((int)((word >> 12) & 15));
                 string rN = RegisterText((int)((word >> 16) & 15));
                 string rM = RegisterText((int)(word & 15));
@@ -73,6 +75,8 @@ namespace PX86
                     case "BRANCH": return cmd + " " + SignedText(SignBits((int)(word & 0xFFFFFFu), 24) << 2);
                     case "BX": return cmd + " " + rM;
                     case "SWI": return cmd + " " + HexText(word & 0xFFFFFFu);
+                    // A register shifted by a register is undefined here.
+                    case "MEM" when (word & 0x02000010u) == 0x02000010u: return "illegal";
                     case "MEM": case "HWD": return cmd + " " + rD + ", " + MemoryText(word, form.Form == "HWD");
                     case "BLOCK":
                         bool pre = (word & 0x01000000u) != 0, up = (word & 0x00800000u) != 0;

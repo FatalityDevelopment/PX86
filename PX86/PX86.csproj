@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="PX86.CaptureTests" />
+    <InternalsVisibleTo Include="PX86.GrpcTests" />
     <EmbeddedResource Include="Resources/**/*.png" />
   </ItemGroup>
   <ItemGroup>

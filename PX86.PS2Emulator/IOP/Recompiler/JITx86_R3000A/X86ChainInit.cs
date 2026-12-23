@@ -477,6 +477,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.MovEaxImm32(CriticalError);
             returnJumps.Add(x.JmpRel32Placeholder());
             x.PatchRel32(recompileOk, x.Position);
+            x.Cmp32Imm(X64Reg.RAX, 3);
+            int notBreakpoint = x.JnzRel32Placeholder();
+            x.MovEaxImm32(global::PX86.PS2Emulator.IOP.IOP.BreakPointOperation);
+            returnJumps.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(notBreakpoint, x.Position);
             x.Cmp32Imm(X64Reg.RAX, 2);
             int ordinaryCompile = x.JnzRel32Placeholder();
             x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxPendingDelay);
@@ -834,6 +839,35 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         {
             SyncStateForCallback();
             int index = _iop.runState->GlobalIndex;
+            // A word with a breakpoint (the scanner compiles none): its operation first. A pause
+            // leaves the chain (3); otherwise the word runs once, compiled alone and never
+            // published, so every arrival comes back here (2).
+            if (_iop.BreakpointCount != 0 && (uint)index < (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(_iop.JitICache) &&
+                _iop.Breakpoints[index].OpType != 0)
+            {
+                int handled = _iop.HandleBreakpoint();
+                if (handled == global::PX86.PS2Emulator.IOP.IOP.BreakPointOperation)
+                {
+                    SyncNativeStateAfterCallback();
+                    return 3;
+                }
+                if (handled < 0)
+                    return 0;
+                if (_iop.runState->isBranching == 0)
+                {
+                    _breakpointHead = index;
+                    IntPtr alone = RecompileChain(_iop, index,
+                        1, X86InstructionDispatch.ActiveInstructionSet,
+                        _iopChainLinkPtr, _iopNormalChainLinkPtr, _iopStaticBranchChainLinkPtr);
+                    _breakpointHead = -1;
+                    if (alone == IntPtr.Zero)
+                        return 0;
+                    _iop.JitICache[index].x86DelegatePtr = IntPtr.Zero;
+                    _iopChain->PendingDelayCode = alone;
+                    SyncNativeStateAfterCallback();
+                    return 2;
+                }
+            }
             if (_iop.runState->isBranching != 0)
             {
                 _iopChain->PendingDelayCode = CompilePendingDelaySlot(_iop, true);

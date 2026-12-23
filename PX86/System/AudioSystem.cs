@@ -103,7 +103,7 @@ namespace PX86
             int result = next.Init();
             if (result != 0)
             {
-                GameConsole.Recorder.Stop();
+                GameConsole.Recorder.GameHalted();
                 next.Dispose();
                 Result = result;
                 return result;
@@ -139,7 +139,7 @@ namespace PX86
 
         public void Stop()
         {
-            GameConsole.Recorder.Stop();
+            GameConsole.Recorder.GameHalted();
             CloseEndpoint();
         }
 
@@ -313,6 +313,7 @@ namespace PX86
                 int read = owner.NativeState->ReadFrame;
                 int write = Volatile.Read(ref owner.NativeState->WriteFrame);
                 int available = write - read;
+                if (AudioTap.Reading && available > 0) AudioTap.Write(owner.samples, read, write, SampleRate);
                 if (GameConsole.Recorder.Active && available > 0)
                     GameConsole.Recorder.Audio(owner.samples, read, write, SampleRate, owner.captureBase,
                         owner.Muted ? 0 : owner.Volume / 3276800f);

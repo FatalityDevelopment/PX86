@@ -56,6 +56,14 @@ namespace PX86.PS2Emulator.Memory
             if (ex != 0) return ex;
 
             ramType = table[memAddr >> 12].ramType;
+            if (ramType >= RAM_TYPE_WATCH_CACHED)
+            {
+                // A debugger watch: tested here, then the access as the page's own type.
+                int bytes = global::PX86.PS2Emulator.Debugger.MemoryWatches.AccessBytes(bits);
+                int stop = global::PX86.PS2Emulator.Debugger.MemoryWatches.Check(ref table[memAddr >> 12], pAddr & ~(uint)(bytes - 1), bytes, false, 0);
+                if (stop != 0) return stop;
+                ramType = global::PX86.PS2Emulator.Debugger.MemoryWatches.OriginalType(ref table[memAddr >> 12]);
+            }
             if (ramType == RAM_TYPE_VU0_DATA)
                 global::PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe();
             bool isHwRead = ramType == RAM_TYPE_EE_HW;
@@ -258,7 +266,16 @@ namespace PX86.PS2Emulator.Memory
             );
             if (ex != 0) return ex;
 
-            if (table[memAddr >> 12].ramType == RAM_TYPE_VU0_DATA)
+            int ramType = table[memAddr >> 12].ramType;
+            if (ramType >= RAM_TYPE_WATCH_CACHED)
+            {
+                // A debugger watch: tested here, then the access as the page's own type.
+                int bytes = global::PX86.PS2Emulator.Debugger.MemoryWatches.AccessBytes(32);
+                int stop = global::PX86.PS2Emulator.Debugger.MemoryWatches.Check(ref table[memAddr >> 12], pAddr & ~(uint)(bytes - 1), bytes, false, 0);
+                if (stop != 0) return stop;
+                ramType = global::PX86.PS2Emulator.Debugger.MemoryWatches.OriginalType(ref table[memAddr >> 12]);
+            }
+            if (ramType == RAM_TYPE_VU0_DATA)
                 global::PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe();
             HW_Read_COP1(cpu, pAddr, mem32, regIndex);
             return 0;
@@ -301,6 +318,14 @@ namespace PX86.PS2Emulator.Memory
                 if (ex != 0) return ex;
 
                 ramType = table[memAddr >> 12].ramType;
+                if (ramType >= RAM_TYPE_WATCH_CACHED)
+                {
+                    // A debugger watch: tested here, then the access as the page's own type.
+                    int bytes = global::PX86.PS2Emulator.Debugger.MemoryWatches.AccessBytes(bits);
+                    int stop = global::PX86.PS2Emulator.Debugger.MemoryWatches.Check(ref table[memAddr >> 12], pAddr & ~(uint)(bytes - 1), bytes, false, 1);
+                    if (stop != 0) return stop;
+                    ramType = global::PX86.PS2Emulator.Debugger.MemoryWatches.OriginalType(ref table[memAddr >> 12]);
+                }
             }
 
             bool isHwRead = ramType == RAM_TYPE_IOP_SIF;

@@ -110,6 +110,10 @@ namespace PX86.Menus
         gameplay_recording_folder = Recordings
         gameplay_record_key = VK79
         gameplay_stream_key = VK77
+        gameplay_stream_platform = Twitch
+        gameplay_stream_save_login = 1
+        gameplay_stream_show_library = 0
+        gameplay_stream_end_with_game = 0
         gameplay_capture_size = 720p
         gameplay_capture_fps = 60
         gameplay_video_mbps = 6
@@ -212,10 +216,10 @@ namespace PX86.Menus
             Toggle("sidepanel_auto_hide", "Auto-Hide", true, enabled: () => Windowed);
             Shortcut("sidepanel_toggle_key", "Show/Hide Toggle", Window.VK_F12);
 
-            Section("Gameplay");
+            Section("Recording / Streaming");
             FolderChoice("gameplay_screenshot_folder", "Screenshots", "Screenshots");
             Shortcut("gameplay_screenshot_key", "Screenshot Hotkey", Window.VK_F9);
-            Subsection("Recording and streaming");
+            Subsection("Recording");
             FolderChoice("gameplay_recording_folder", "Recordings", "Recordings");
             Shortcut("gameplay_record_key", "Record Hotkey", Window.VK_F10);
             Shortcut("gameplay_stream_key", "Stream Hotkey", Window.VK_F8);
@@ -223,11 +227,16 @@ namespace PX86.Menus
             Choice("gameplay_capture_fps", "Capture FPS", "60", ["30", "60"]);
             Choice("gameplay_video_mbps", "Video bitrate (Mbps)", "6", ["3", "6", "8", "12", "16"]);
             Note("Requires Vulkan Video H.264 encoding on the game device.");
-            Subsection("Live streaming (optional)");
-            TextField("gameplay_stream_server", "Broadcast server");
-            TextField("gameplay_publish_key", "Stream key", masked: true);
-            Note("Copy the RTMP or RTMPS server and key from your streaming dashboard.");
-            Note("Both are session only. Leave blank for local recordings.");
+            Subsection("Streaming");
+            Dropdown(StreamPlatform.SettingKey, "Platform", StreamPlatform.Names[0], StreamPlatform.Names);
+            Button("Account", "Log In", ToggleAccount, () => Platform.CanSignIn && !account.Working,
+                () => Platform.SignedIn ? "Log Out" : "Log In");
+            Note(() => account.Status.Length != 0 ? account.Status :
+                Platform.SignedIn ? "Logged in as " + Platform.Account + "." : "Not logged in.");
+            Toggle(StreamPlatform.SaveLoginKey, "Save Login", true);
+            Toggle(GameplayRecorder.ShowLibraryKey, "Show Library", enabled: () => !IsOn(GameplayRecorder.EndWithGameKey),
+                hint: "Off: viewers see the PX86 screen");
+            Toggle(GameplayRecorder.EndWithGameKey, "End With Game", hint: "Leaving a game ends the stream");
 
             Section("Debugging");
             Toggle("debug_metrics_enabled", "System Metrics Window", true);
@@ -235,13 +244,36 @@ namespace PX86.Menus
             NumberToggle("debug_ipc_port", "debug_ipc_enabled", "gRPC Socket", false, "28011");
         }
 
+        // The login itself takes effect at once; the platform and Save Login wait for Apply.
+        private readonly StreamRequests account = new();
+        private StreamPlatform Platform => StreamPlatform.Named(Value(StreamPlatform.SettingKey));
+
+        private void ToggleAccount()
+        {
+            if (Platform.SignedIn) account.LogOut(Platform);
+            else account.LogIn(Platform, () => { });
+        }
+
+        protected override void AfterChange(string key)
+        {
+            if (key != StreamPlatform.SettingKey) return;
+            account.Reset();
+            account.Restore(Platform);
+        }
+
+        // True when the account row changed.
+        internal bool PollAccount() => account.Poll();
+
+        public override void OnSettingsAnimationFrame(double deltaSeconds)
+        {
+            PollAccount();
+            base.OnSettingsAnimationFrame(deltaSeconds);
+        }
+
         public override void OnSelected()
         {
             ipExpanded = customizeKeys = false;
             LoadSettings(DefaultSettings);
-            StreamDestination? destination = GameConsole.Recorder.Destination;
-            Set("gameplay_stream_server", destination?.Server ?? "", false);
-            Set("gameplay_publish_key", destination?.Key ?? "", false);
             if (Windowed) Set("ui_display_mode", "Window", false);
             int view = int.TryParse(Value("game_library_view_mode"), out int savedView) ? savedView : 0;
             int sort = int.TryParse(Value("game_library_sort_order"), out int savedSort) ? savedSort : 0;
@@ -257,6 +289,8 @@ namespace PX86.Menus
                 Set(names[i] + "_enabled", fields[i].Enabled ? "1" : "0", false);
             }
             DiscardPendingChanges();
+            account.Reset();
+            account.Restore(Platform);
         }
 
         // This page is transactional. Navigating away or closing without Apply
@@ -267,14 +301,6 @@ namespace PX86.Menus
         internal bool Apply()
         {
             FinishSettingsEdit();
-            string server = Value("gameplay_stream_server").Trim();
-            string publishKey = Value("gameplay_publish_key").Trim();
-            StreamDestination? destination = StreamDestination.Create(server, publishKey);
-            if ((server.Length != 0 || publishKey.Length != 0) && destination == null)
-            {
-                ShowNotice("Enter an RTMP(S) server and stream key, or clear both.");
-                return false;
-            }
             string option = Value("ui_window_size");
             bool validSize = ParseWindowSize(option, Value("ui_custom_width"), Value("ui_custom_height"), out int width, out int height);
             if (!validSize && Windowed)
@@ -337,8 +363,8 @@ namespace PX86.Menus
                 return false;
             }
             global::PX86.Settings.DeleteValues(["network_internal_dns_enabled", "network_ip_override_enabled", Input.ControllerSettings.InputModeKey]);
-            // Deliberately absent from DefaultSettings and the persisted values above.
-            GameConsole.Recorder.Destination = destination;
+            StreamPlatform.ApplySaveLogin();
+            GameConsole.Recorder.LoadOptions();
             applyDisplay(width, height, !Windowed);
             global::PX86.Grpc.GrpcServer.Configure();
             DiscardPendingChanges();

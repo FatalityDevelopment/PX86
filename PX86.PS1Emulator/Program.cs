@@ -26,8 +26,13 @@ namespace PX86.PS1Emulator
         private bool fastBootEnabled;
         private int fastBootMode;
         private volatile bool limitFPS = true;
+        // The last second's rates (caption and the debugger).
+        internal double RateFps, RateVbs;
         private bool analogIndicator;
-        private string gameFile = string.Empty;
+        internal string gameFile = string.Empty;
+        // A state saved or loaded on the console thread (the UI's command or the debugger's).
+        bool IConsoleBackend.TransferState(string path, bool save) =>
+            save ? SaveStates.SaveState.Save(path, this, gameFile) : SaveStates.SaveState.Load(path, this, gameFile);
         private string pendingState = string.Empty;
 
         public Program(GraphicsSystem graphics)
@@ -266,6 +271,7 @@ namespace PX86.PS1Emulator
                 gte.Reset();
                 cpu.Reset();
                 Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind();
                 hw.Reset();
                 hw.sio.InitCards();
                 cpu.tlb.FastBootPending = false;
@@ -431,6 +437,17 @@ namespace PX86.PS1Emulator
             return Start();
         }
 
+        //============================================================================================================================================================== Run Emulator
+        private int PauseEmulator()
+        {
+            paused = true;
+            renderer.Stop();
+            GameConsole.Audio.Stop();
+            hw.sio.ClearInput();
+            hw.sio.FlushCards();
+            return 0;
+        }
+
         private int RunEmulator()
         {
             long throttleTarget = Stopwatch.GetTimestamp();
@@ -495,7 +512,7 @@ namespace PX86.PS1Emulator
                             break;
                         }
                         case CrossThreadCMD.CMD.SaveState:
-                            if (SaveStates.SaveState.Save(message, this, gameFile))
+                            if (CrossThreadCMD.TransferState(this, message, true))
                             {
                                 SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "PS1 state saved: " + message);
@@ -508,11 +525,12 @@ namespace PX86.PS1Emulator
                             break;
 
                         case CrossThreadCMD.CMD.LoadState:
-                            if (!SaveStates.SaveState.Load(message, this, gameFile))
+                            if (!CrossThreadCMD.TransferState(this, message, false))
                             {
                                 ErrorMessageString = "PS1 state load failed: " + message + " " + ErrorMessageString;
                                 return Processor.CriticalError;
                             }
+                            Debugger.MemoryWatches.Rebind();
 
                             throttleTarget = rateTime = Stopwatch.GetTimestamp();
                             throttleRemainder = 0;
@@ -545,11 +563,21 @@ namespace PX86.PS1Emulator
                 }
                 measuring = metrics;
                 long phase = metrics ? Stopwatch.GetTimestamp() : 0;
-                long cycles = cpu.RunX(CpuSliceCycles);
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply();
+                Debugger.MemoryWatches.ClearHit();
+                // The instruction a memory watch stopped runs once past its watches first.
+                long stepped = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(cpu) : 0;
+                long cycles = stepped;
+                if (cycles >= 0) cycles = cpu.RunX(CpuSliceCycles);
+                // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
+                // ends at that instruction, which runs first in the next.
+                if (cycles == Processor.BreakPointOperation && Grpc.WatchPasses()) cycles = stepped + cpu.WatchStopCycles;
                 if (cycles < 0)
                 {
                     if (cycles == Processor.FastBootReturn)
                         return Processor.FastBootReturn;
+                    if (cycles == Processor.BreakPointOperation)
+                        return PauseEmulator();
 
                     ErrorMessageString = cpu.GetExceptionDetails((int)cycles) + "\r\n" + hw.LastError;
                     if (hw.dmac.LastError.Length != 0)
@@ -586,17 +614,8 @@ namespace PX86.PS1Emulator
 
                 if (metrics)
                     SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
-
-                if (cpu.runState->isParked)
-                {
-                    cpu.runState->isParked = false;
-                    paused = true;
-                    renderer.Stop();
-                    GameConsole.Audio.Stop();
-                    hw.sio.ClearInput();
-                    hw.sio.FlushCards();
-                    return 0;
-                }
+                // A DMA transfer hit a memory watch during this slice: stop at its end.
+                if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 
                 //---------------------------------------------------------------------------------------------------------------- Performance Counter
                 elapsedCycles += cycles;
@@ -612,6 +631,7 @@ namespace PX86.PS1Emulator
                     ulong draws = renderer.DrawCount;
 
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (metrics)
                         gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, hw.gpu.Frames, draws - rateDraws,
                             rateCycles, limitFPS, cpu, hw, renderer));

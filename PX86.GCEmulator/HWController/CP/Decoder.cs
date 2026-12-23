@@ -433,6 +433,7 @@ namespace PX86.GCEmulator.HWController
                             return Gekko.Gekko.HardwareUnavailable;
                         }
                         RAM.ResolveGpuWrites((uint)address, count * 4);
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device((uint)address, count * 4, false);
                         if ((address & 3) == 0)
                         {
                             // Both arrays hold numeric guest words. Compare four

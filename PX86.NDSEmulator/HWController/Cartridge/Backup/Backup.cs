@@ -6,6 +6,9 @@ namespace PX86.NDSEmulator.HWController
     {
         public const string Automatic = "Automatic";
         public static readonly string[] Types = [Automatic, "None", "EEPROM 512 B", "EEPROM 8 KiB", "EEPROM 64 KiB", "EEPROM 128 KiB", "FRAM 8 KiB", "FRAM 32 KiB", "FLASH 256 KiB", "FLASH 512 KiB", "FLASH 1 MiB", "FLASH 2 MiB", "FLASH 8 MiB"];
+        // The debugger writes the file out from its own thread; the chip's writes and this console's
+        // flushes hold it too, reads never.
+        private readonly object gate = new();
         private byte[] storage = [];
         private int dataSize;
         public Span<byte> Data => storage.AsSpan(0, dataSize);
@@ -35,7 +38,24 @@ namespace PX86.NDSEmulator.HWController
             return 0;
         }
 
-        internal int Detach() => PrepareStateLoad(string.Empty);
+        // A file the debugger put in place of the game's own for this run ("": no chip at all), and
+        // the only hardware it holds. Null: the game's own.
+        private string? sessionFile;
+        private string sessionType = string.Empty;
+        internal bool ReadOnly { get; private set; }
+        internal void UseFile(string? file, string type, bool readOnly)
+        {
+            sessionFile = file;
+            sessionType = type;
+            ReadOnly = readOnly;
+        }
+
+        internal int Detach()
+        {
+            if (PrepareStateLoad(string.Empty) < 0) return -2;
+            UseFile(null, string.Empty, false);
+            return 0;
+        }
         public string Error = string.Empty;
         public bool Dirty { get; private set; }
         private bool flash, fram, small, selected, asleep, writeEnable, changed;
@@ -56,7 +76,7 @@ namespace PX86.NDSEmulator.HWController
             return result;
         }
 
-        private static int Capacity(string type) => type switch
+        internal static int Capacity(string type) => type switch
         {
             "None" => 0, "EEPROM 512 B" => 512, "EEPROM 8 KiB" or "FRAM 8 KiB" => 8192,
             "FRAM 32 KiB" => 32768, "EEPROM 64 KiB" => 65536, "EEPROM 128 KiB" => 131072,
@@ -158,7 +178,7 @@ namespace PX86.NDSEmulator.HWController
                     {
                         if (fram)
                         {
-                            if (!Protected(address)) { storage[address] = value; Dirty = true; changed = true; }
+                            if (!Protected(address)) lock (gate) { storage[address] = value; Dirty = true; changed = true; }
                             address = (address + 1) & (dataSize - 1);
                         }
                         else
@@ -190,6 +210,7 @@ namespace PX86.NDSEmulator.HWController
                     if (writeEnable && writeCount != 0)
                     {
                         if (!fram)
+                            lock (gate)
                             for (int i = 0; i < pageSize; i++)
                                 if (written[i] && !Protected(pageBase + i))
                                 {
@@ -206,6 +227,7 @@ namespace PX86.NDSEmulator.HWController
                     {
                         int length = command switch { 0xDB => 256, 0x20 => 4096, 0xD8 => 65536, _ => dataSize };
                         int start = address & ~(length - 1);
+                        lock (gate)
                         for (int i = start; i < start + length; i++)
                             if (!Protected(i)) { storage[i] = 0xFF; Dirty = true; }
                         writeEnable = false;
@@ -258,8 +280,11 @@ namespace PX86.NDSEmulator.HWController
 
         internal void ProgramNAND(int offset, ReadOnlySpan<byte> data)
         {
-            data.CopyTo(Data.Slice(offset, data.Length));
-            Dirty = true;
+            lock (gate)
+            {
+                data.CopyTo(Data.Slice(offset, data.Length));
+                Dirty = true;
+            }
         }
 
         public int Load(string path, string type)
@@ -270,7 +295,7 @@ namespace PX86.NDSEmulator.HWController
                 Error = "Nintendo DS backup hardware could not be identified from the ROM; select its actual device type.";
                 return -2;
             }
-            string target = StoragePath(path, type);
+            string target = sessionFile ?? StoragePath(path, type);
             try
             {
                 if (target.Length != 0 && File.Exists(target))
@@ -288,7 +313,7 @@ namespace PX86.NDSEmulator.HWController
                 romDataPath = path;
                 Path = target;
                 Selection = "Manual";
-                if (target.Length != 0 && !File.Exists(target))
+                if (target.Length != 0 && !ReadOnly && !File.Exists(target))
                 {
                     Dirty = true;
                     return Flush();
@@ -304,6 +329,12 @@ namespace PX86.NDSEmulator.HWController
 
         public int Flush()
         {
+            lock (gate) return Write();
+        }
+
+        private int Write()
+        {
+            if (ReadOnly) Dirty = false;
             if (!Dirty || Path.Length == 0) return 0;
             try
             {

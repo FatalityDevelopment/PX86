@@ -10,7 +10,7 @@ namespace PX86.Menus
     /// </summary>
     public sealed class StartupSplash : UIPage
     {
-        private const string LogoAsset = "Resources/PlainLogo3.png";
+        internal const string LogoAsset = "Resources/PlainLogo3.png";
         private const int RevealFrames = 54;
         private const double RevealFrameRate = 60.0;
         private const double RevealDuration = RevealFrames / RevealFrameRate;

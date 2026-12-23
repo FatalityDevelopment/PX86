@@ -13,12 +13,17 @@ namespace PX86.SNESEmulator.GSU
             GPr = (Register*)registerPin.AddrOfPinnedObject();
             runState = (RuntimeState*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
             decodeCache = (PX86.GSU.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.GSU_ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
             Reset();
         }
 
         public void Reset()
         {
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(2);
+            PipelineAddress = Started;
+            BreakpointResume = null;
             Array.Clear(Memory.RAM.CPU_REGISTERS_GSU);
 
             runState->GlobalIndex = 0;

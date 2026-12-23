@@ -26,7 +26,35 @@ namespace PX86.SEGASaturnEmulator.BootLoader
         // kernel copy, and the first root-directory file to the 1st read address.
         internal static int Load(DiscImage disc, TLB tlb, out uint firstRead, out string error)
         {
+            int result = ReadIP(disc, out byte[] ip, out firstRead, out error);
+            if (result < 0) return result;
+            result = Write(tlb, LoadAddress, ip);
+            if (result >= 0) result = Write(tlb, SystemIDCopy, ip.AsSpan(0, 0x100));
+            if (result < 0)
+            {
+                error = "IP bus write failed.";
+                return result;
+            }
+            result = ReadFirstFile(disc, out _, out byte[] file, out error);
+            if (result < 0) return result;
+            result = Write(tlb, firstRead, file);
+            if (result < 0)
+            {
+                error = $"1st read file does not fit at {firstRead:X8} ({file.Length:X} bytes).";
+                return result;
+            }
+            // The BIOS acknowledges the power-on disc change once it has booted
+            // the disc. Games treat a pending DCHG as a swapped disc.
+            result = tlb.TLB_Write(CDBlockHIRQ, 16, ~DiscChanged & 0xFFFFu);
+            if (result < 0) error = "CD block HIRQ write failed.";
+            return result;
+        }
+
+        // The disc's initial program, with its header, and where the first file goes.
+        internal static int ReadIP(DiscImage disc, out byte[] ip, out uint firstRead, out string error)
+        {
             firstRead = 0;
+            ip = [];
             error = string.Empty;
             if (disc.Tracks.Count == 0 || disc.Tracks[0].Audio || disc.Tracks[0].End <= disc.Tracks[0].Start)
             {
@@ -47,21 +75,24 @@ namespace PX86.SEGASaturnEmulator.BootLoader
                 error = $"invalid IP size {size:X}.";
                 return -2;
             }
-            byte[] ip = new byte[(size + SectorSize - 1) / SectorSize * SectorSize];
+            ip = new byte[(size + SectorSize - 1) / SectorSize * SectorSize];
             for (int i = 0; i < ip.Length / SectorSize; i++)
                 if (disc.ReadSector(track.Start + i, ip.AsSpan(i * SectorSize, SectorSize)) < 0)
                 {
                     error = "IP read failed.";
                     return -2;
                 }
-            int result = Write(tlb, LoadAddress, ip.AsSpan(0, (int)size));
-            if (result >= 0) result = Write(tlb, SystemIDCopy, ip.AsSpan(0, 0x100));
-            if (result < 0)
-            {
-                error = "IP bus write failed.";
-                return result;
-            }
+            Array.Resize(ref ip, (int)size);
+            return 0;
+        }
 
+        // The first file of the root directory (after ReadIP accepted the disc).
+        internal static int ReadFirstFile(DiscImage disc, out string name, out byte[] file, out string error)
+        {
+            name = error = string.Empty;
+            file = [];
+            DiscImage.Track track = disc.Tracks[0];
+            byte[] sector = new byte[SectorSize];
             // ISO 9660 primary volume descriptor, root directory record at 156.
             if (disc.ReadSector(track.Start + 16, sector) < 0 || sector[0] != 1 ||
                 !sector.AsSpan(1, 5).SequenceEqual("CD001"u8))
@@ -86,6 +117,7 @@ namespace PX86.SEGASaturnEmulator.BootLoader
                     if (self || (sector[offset + 25] & 2) != 0) continue;
                     fileLba = track.Start + (int)Little32(sector, offset + 2) + sector[offset + 1];
                     fileSize = (int)Little32(sector, offset + 10);
+                    name = System.Text.Encoding.ASCII.GetString(sector, offset + 33, sector[offset + 32]).Split(';')[0];
                     break;
                 }
             }
@@ -94,24 +126,15 @@ namespace PX86.SEGASaturnEmulator.BootLoader
                 error = "the disc has no 1st read file.";
                 return -2;
             }
-            byte[] file = new byte[(fileSize + SectorSize - 1) / SectorSize * SectorSize];
+            file = new byte[(fileSize + SectorSize - 1) / SectorSize * SectorSize];
             for (int i = 0; i < file.Length / SectorSize; i++)
                 if (disc.ReadSector(fileLba + i, file.AsSpan(i * SectorSize, SectorSize)) < 0)
                 {
                     error = "1st read file read failed.";
                     return -2;
                 }
-            result = Write(tlb, firstRead, file.AsSpan(0, fileSize));
-            if (result < 0)
-            {
-                error = $"1st read file does not fit at {firstRead:X8} ({fileSize:X} bytes).";
-                return result;
-            }
-            // The BIOS acknowledges the power-on disc change once it has booted
-            // the disc. Games treat a pending DCHG as a swapped disc.
-            result = tlb.TLB_Write(CDBlockHIRQ, 16, ~DiscChanged & 0xFFFFu);
-            if (result < 0) error = "CD block HIRQ write failed.";
-            return result;
+            Array.Resize(ref file, fileSize);
+            return 0;
         }
 
         private static int Write(TLB tlb, uint address, ReadOnlySpan<byte> data)

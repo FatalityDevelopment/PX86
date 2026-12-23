@@ -13,6 +13,12 @@ namespace PX86.PS2Emulator.HWController.SIO2
         {
             byte command = input.Count > 0 ? input.Dequeue() : (byte)0x00;
 
+            if (swapped && PX86.PS2Emulator.GS.PS2Vulkan.instance.VBlankStartCount - swappedAt >= 60)
+            {
+                swapped = false;
+                Inserted = defaultInserted;
+            }
+
             if (!Inserted)
                 sio2.MarkMemoryCardDisconnected();
             else

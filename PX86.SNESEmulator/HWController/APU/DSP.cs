@@ -152,6 +152,7 @@ namespace PX86.SNESEmulator.HWController
             Voice voice = voices[channel];
             int baseReg = channel << 4;
             int directory = (ports.DSPRegisters[0x5D] << 8) + (ports.DSPRegisters[baseReg + 4] << 2);
+            if (Debugger.MemoryWatches.AramActive) Debugger.MemoryWatches.Dsp(directory, 4, false, 0);
             voice.address = RAM.ARAM[directory & 0xFFFF] | RAM.ARAM[(directory + 1) & 0xFFFF] << 8;
             voice.loop = RAM.ARAM[(directory + 2) & 0xFFFF] | RAM.ARAM[(directory + 3) & 0xFFFF] << 8;
             voice.index = 16;
@@ -182,6 +183,7 @@ namespace PX86.SNESEmulator.HWController
             }
 
             int address = voice.address;
+            if (Debugger.MemoryWatches.AramActive) Debugger.MemoryWatches.Dsp(address, 9, false, 0);
             int header = RAM.ARAM[address & 0xFFFF];
             int shift = header >> 4;
             int filter = (header >> 2) & 3;
@@ -422,6 +424,7 @@ namespace PX86.SNESEmulator.HWController
 
             int baseAddress = r[0x6D] << 8;
             int address = (baseAddress + echoPosition * 4) & 0xFFFF;
+            if (Debugger.MemoryWatches.AramActive) Debugger.MemoryWatches.Dsp(address, 4, false, 0);
             int inputL = (short)(RAM.ARAM[address] | RAM.ARAM[(address + 1) & 0xFFFF] << 8);
             int inputR = (short)(RAM.ARAM[(address + 2) & 0xFFFF] | RAM.ARAM[(address + 3) & 0xFFFF] << 8);
 
@@ -448,6 +451,7 @@ namespace PX86.SNESEmulator.HWController
             {
                 int feedbackL = Clamp16(echoInputL + (short)(echoL * (sbyte)r[0x0D] >> 7)) & ~1;
                 int feedbackR = Clamp16(echoInputR + (short)(echoR * (sbyte)r[0x0D] >> 7)) & ~1;
+                if (Debugger.MemoryWatches.AramActive) Debugger.MemoryWatches.Dsp(address, 4, true, (uint)((ushort)feedbackL | feedbackR << 16));
                 RAM.ARAM[address] = (byte)feedbackL;
                 RAM.ARAM[(address + 1) & 0xFFFF] = (byte)(feedbackL >> 8);
                 RAM.ARAM[(address + 2) & 0xFFFF] = (byte)feedbackR;

@@ -222,28 +222,20 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVFMove(X64Emitter x, int dest, int ft, int fs, int rotate)
+                private static bool EmitVFMove(X64Emitter x, X64RegPlan p, int dest, int ft, int fs, int rotate)
                 {
                     if (ft == 0)
                         return true;
 
-                    // Dispatcher supplies VF base in R11. Do not reload the VU0 struct here.
-                    if (dest == 0xF)
-                    {
+                    if (p.Vu0Xmm0In != fs)
                         x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, 0));
-                        if (rotate != 0)
-                            x.Pshufd(0, 0, 0x39);
-                        x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0), 0);
-                        return true;
-                    }
-
-                    // Partial VMOVE/VMR32 still benefits from packed shuffle + selected
-                    // lane store: one VF load and one optional PSHUFD instead of four
-                    // scalar lane loads before the dest-mask tests.
-                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, 0));
                     if (rotate != 0)
                         x.Pshufd(0, 0, 0x39);
-                    EmitStoreSelectedVectorLanesFromXmm(x, dest & 0x0F, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0), 0);
+                    if ((dest & 0x0F) != 0)
+                    {
+                        bool whole = MacroArithmetic.StoreLanes(x, 0, dest & 0x0F, Vu0RegistersVFOffset + VfOff(ft, 0));
+                        MacroArithmetic.NoteMove(p, dest & 0x0F, ft, fs, whole);
+                    }
                     return true;
                 }
 
@@ -261,28 +253,7 @@ namespace PX86.PS2Emulator.EE
                     x.MovdXmmFromMem32(1, X64Reg.RBP, Vu0RegistersIRawOffset);
                     x.Pshufd(1, 1, 0x00);
 
-                    x.PxorXmm(3, 3);
-                    x.MovdquReg(4, 3);
-                    x.Pcmpgtd(4, 0);
-                    x.MovdquReg(5, 3);
-                    x.Pcmpgtd(5, 1);
-                    x.PandXmm(4, 5);
-
-                    x.MovdquReg(2, isMax ? (byte)0 : (byte)1);
-                    x.Pcmpgtd(2, isMax ? (byte)1 : (byte)0);
-                    x.MovdquReg(5, isMax ? (byte)1 : (byte)0);
-                    x.Pcmpgtd(5, isMax ? (byte)0 : (byte)1);
-
-                    x.PandXmm(5, 4);
-                    x.PandnXmm(4, 2);
-                    x.PorXmm(4, 5);
-                    EmitPackedSelectPandn(x, 1, 4, 0);
-
-                    if ((dest & 0x0F) == 0x0F)
-                        x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 1);
-                    else
-                        EmitStoreSelectedVectorLanesFromXmm(x, dest & 0x0F, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 1);
-                    return true;
+                    return EmitRawMinMaxStore(x, dest & 0x0F, fd, isMax);
                 }
 
                 private static readonly int[] Cfc2ControlOffsets = BuildCfc2ControlOffsets();
@@ -342,7 +313,7 @@ namespace PX86.PS2Emulator.EE
                     x.Mov32(X64Reg.RCX, X64Reg.RBP, Vu0RegistersStatusOffset);
                     x.And32Imm(X64Reg.RCX, 0xC0); 
                     x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersClipOffset);
-                    LoadVu0FlagCycle(x, p, X64Reg.R10);
+                    x.Mov64(X64Reg.R10, X64Reg.RBP, Vu0RegistersFlagCycleOffset);
 
                     x.MovMem32(X64Reg.RBP, Vu0RegistersMacFlagPipeOffset + 0, X64Reg.RAX);
                     x.MovMem32(X64Reg.RBP, Vu0RegistersMacFlagPipeOffset + 4, X64Reg.RAX);
@@ -379,26 +350,6 @@ namespace PX86.PS2Emulator.EE
                     x.MovMem32(X64Reg.RBP, Vu0RegistersCommittedClipOffset, X64Reg.RDX);
                     x.MovMem64(X64Reg.RBP, Vu0RegistersCommittedFlagReadyOffset, X64Reg.R10);
                     x.MovMem64(X64Reg.RBP, Vu0RegistersCommittedClipReadyOffset, X64Reg.R10);
-                }
-
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPublishVu0ClipWrite(X64Emitter x, X64RegPlan p)
-                {
-                    // RBP is the block-pinned VU0 register-struct base.  Address the clip
-                    // pipe fields directly instead of rematerializing seven struct-field
-                    // bases through R10/R11.  nextClipWrite is already constrained to 0..3.
-                    x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersNextClipWriteOffset);
-
-                    x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersClipOffset);
-                    x.MovMem32BaseIndexScale4Disp32(X64Reg.RBP, X64Reg.RAX, Vu0RegistersClipFlagPipeOffset, X64Reg.RDX);
-
-                    LoadVu0FlagCycle(x, p, X64Reg.RDX);
-                    x.Add64Imm(X64Reg.RDX, 4);
-                    x.MovMem64BaseIndexScale8Disp32(X64Reg.RBP, X64Reg.RAX, Vu0RegistersClipReadyCycleOffset, X64Reg.RDX);
-
-                    x.Add32Imm(X64Reg.RAX, 1);
-                    x.And32Imm(X64Reg.RAX, 3);
-                    x.MovMem32(X64Reg.RBP, Vu0RegistersNextClipWriteOffset, X64Reg.RAX);
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -441,27 +392,20 @@ namespace PX86.PS2Emulator.EE
                     if (scalarLane >= 0)
                         x.Pshufd(1, 1, ScalarLaneBroadcastImm(scalarLane));
 
-                    x.PxorXmm(3, 3);
-                    x.MovdquReg(4, 3);
-                    x.Pcmpgtd(4, 0);          // aNeg = 0 > a
-                    x.MovdquReg(5, 3);
-                    x.Pcmpgtd(5, 1);          // bNeg = 0 > b
-                    x.PandXmm(4, 5);          // bothNeg
+                    return EmitRawMinMaxStore(x, dest & 0x0F, fd, isMax);
+                }
 
-                    x.MovdquReg(2, isMax ? (byte)0 : (byte)1);
-                    x.Pcmpgtd(2, isMax ? (byte)1 : (byte)0); // normal keep-A mask
-                    x.MovdquReg(5, isMax ? (byte)1 : (byte)0);
-                    x.Pcmpgtd(5, isMax ? (byte)0 : (byte)1); // both-negative keep-A mask
-
-                    x.PandXmm(5, 4);          // bothNeg & reversedCompare
-                    x.PandnXmm(4, 2);         // ~bothNeg & normalCompare
-                    x.PorXmm(4, 5);           // final keep-A mask
-                    EmitPackedSelectPandn(x, 1, 4, 0); // xmm1 = keep ? a : b
-
-                    if ((dest & 0x0F) == 0x0F)
-                        x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 1);
-                    else
-                        EmitStoreSelectedVectorLanesFromXmm(x, dest & 0x0F, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 1);
+                // The dest lanes of VF fd = the greater or smaller of XMM0 and XMM1 as raw floats:
+                // the signed integer order, reversed where both are negative.
+                private static bool EmitRawMinMaxStore(X64Emitter x, int dest, int fd, bool isMax)
+                {
+                    x.MovdquReg(2, 0);
+                    if (isMax) x.Pmaxsd(2, 1); else x.Pminsd(2, 1);
+                    x.MovdquReg(3, 0);
+                    if (isMax) x.Pminsd(3, 1); else x.Pmaxsd(3, 1);
+                    x.PandXmm(0, 1);        // both negative: the lane mask of BLENDVPS (XMM0)
+                    x.Blendvps(2, 3);
+                    MacroArithmetic.StoreLanes(x, 2, dest, Vu0RegistersVFOffset + VfOff(fd, 0));
                     return true;
                 }
 
@@ -548,94 +492,33 @@ namespace PX86.PS2Emulator.EE
                     x.Or32RegReg(mac, temp);
                 }
 
-                // Macro-mode flags are visible immediately after the instruction.
-                // The delayed FMAC pipe is only for VU micro dispatch.
+                // Macro-mode flags are visible immediately after the instruction, and MAC and STATUS
+                // are all there is to them: VU0's flag pipe is filled from the two when a program
+                // starts or continues. packedMacStatus = MAC | STATUS << 32.
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPublishVu0FlagWrite(X64Emitter x, X64RegPlan p, X64Reg mac, X64Reg status, X64Reg vu0Base)
+                private static void EmitCommitVu0MacStatus(X64Emitter x, X64Reg packedMacStatus)
                 {
-                    x.Mov32(X64Reg.RAX, vu0Base, Vu0RegistersNextFlagWriteOffset);
-                    if (p.Vu0PendingFlagAdvance != 0)
-                    {
-                        // Slots dead writers before this one skipped (their entries were
-                        // overwritten before anything could read them).
-                        x.Add32Imm(X64Reg.RAX, p.Vu0PendingFlagAdvance);
-                        x.And32Imm(X64Reg.RAX, 3);
-                        p.Vu0PendingFlagAdvance = 0;
-                    }
-                    x.MovMem32BaseIndexScale4Disp32(vu0Base, X64Reg.RAX, Vu0RegistersMacFlagPipeOffset, mac);
-                    x.MovMem32BaseIndexScale4Disp32(vu0Base, X64Reg.RAX, Vu0RegistersStatusFlagPipeOffset, status);
-                    LoadVu0FlagCycle(x, p, X64Reg.RDX);
-                    x.MovMem64BaseIndexScale8Disp32(vu0Base, X64Reg.RAX, Vu0RegistersFlagReadyCycleOffset, X64Reg.RDX);
-                    x.Add32Imm(X64Reg.RAX, 1);
-                    x.And32Imm(X64Reg.RAX, 3);
-                    x.MovMem32(vu0Base, Vu0RegistersNextFlagWriteOffset, X64Reg.RAX);
-                }
-
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitCommitVu0MacStatus(X64Emitter x, X64RegPlan p, X64Reg packedMacStatus)
-                {
-                    if (p.Vu0FlagsDead)
-                    {
-                        // MAC, the non-sticky STATUS bits and this pipe entry are all rewritten
-                        // by later writers before any read: keep only what accumulates. ORing the
-                        // whole new STATUS adds its sticky bits; its Z/S/U/O bits are replaced by
-                        // the next live writer's (old & 0xFF0) merge.
-                        x.Shr64Imm(packedMacStatus, 32);
-                        x.Or32MemReg(X64Reg.RBP, Vu0RegistersStatusOffset, packedMacStatus);
-                        p.Vu0PendingFlagAdvance++;
-                        return;
-                    }
-                    // The pipe slot first (RAX), so MAC goes to the mirror and the slot
-                    // straight from the packed value's low half, with no copy.
-                    x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersNextFlagWriteOffset);
-                    if (p.Vu0PendingFlagAdvance != 0)
-                    {
-                        // Slots dead writers before this one skipped.
-                        x.Add32Imm(X64Reg.RAX, p.Vu0PendingFlagAdvance);
-                        x.And32Imm(X64Reg.RAX, 3);
-                        p.Vu0PendingFlagAdvance = 0;
-                    }
-                    if (!p.SuppressVu0MacMirrorWrite)
-                        x.MovMem32(X64Reg.RBP, Vu0RegistersMacOffset, packedMacStatus);
-                    x.MovMem32BaseIndexScale4Disp32(X64Reg.RBP, X64Reg.RAX, Vu0RegistersMacFlagPipeOffset, packedMacStatus);
+                    x.MovMem32(X64Reg.RBP, Vu0RegistersMacOffset, packedMacStatus);
                     x.Shr64Imm(packedMacStatus, 32);
-
-                    // Build the new STATUS in packedMacStatus itself (the lookup's status
-                    // half already lives there after the shift). RAX is the pipe index.
                     // Keep D/I (bits 4/5) and the sticky bits: FMAC ops only produce Z/S/U/O,
                     // the FDIV unit alone touches D/I (micro epilogue and microVU agree).
                     x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersStatusOffset);
                     x.And32Imm(X64Reg.RDX, 0x0FF0);
                     x.Or32RegReg(packedMacStatus, X64Reg.RDX);
                     x.MovMem32(X64Reg.RBP, Vu0RegistersStatusOffset, packedMacStatus);
-                    x.MovMem32BaseIndexScale4Disp32(X64Reg.RBP, X64Reg.RAX, Vu0RegistersStatusFlagPipeOffset, packedMacStatus);
-                    LoadVu0FlagCycle(x, p, X64Reg.RDX);
-                    x.MovMem64BaseIndexScale8Disp32(X64Reg.RBP, X64Reg.RAX, Vu0RegistersFlagReadyCycleOffset, X64Reg.RDX);
-                    x.Add32Imm(X64Reg.RAX, 1);
-                    x.And32Imm(X64Reg.RAX, 3);
-                    x.MovMem32(X64Reg.RBP, Vu0RegistersNextFlagWriteOffset, X64Reg.RAX);
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitCommitVu0MacStatusZero(X64Emitter x, X64RegPlan p)
+                private static void EmitCommitVu0MacStatusZero(X64Emitter x)
                 {
-                    if (p.Vu0FlagsDead)
-                    {
-                        // Nothing accumulates from an empty write: only the pipe slot advances.
-                        p.Vu0PendingFlagAdvance++;
-                        return;
-                    }
-                    if (!p.SuppressVu0MacMirrorWrite)
-                        x.MovMem32Imm32(X64Reg.RBP, Vu0RegistersMacOffset, 0);
-                    x.Xor32RegReg(X64Reg.R8, X64Reg.R8);
+                    x.MovMem32Imm32(X64Reg.RBP, Vu0RegistersMacOffset, 0);
                     x.Mov32(X64Reg.RDX, X64Reg.RBP, Vu0RegistersStatusOffset);
                     x.And32Imm(X64Reg.RDX, 0x0FF0);
                     x.MovMem32(X64Reg.RBP, Vu0RegistersStatusOffset, X64Reg.RDX);
-                    EmitPublishVu0FlagWrite(x, p, X64Reg.R8, X64Reg.RDX, X64Reg.RBP);
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitStoreSelectedVectorLanesFromXmm(X64Emitter x, int dest, X64Reg baseReg, int baseOff, byte resultXmm)
+                internal static void EmitStoreSelectedVectorLanesFromXmm(X64Emitter x, int dest, X64Reg baseReg, int baseOff, byte resultXmm)
                 {
                     // Compile-time destination mask specialization.  Full XYZW stores
                     // are handled before this helper.  Contiguous XY/XYZ masks use MOVQ
@@ -734,26 +617,6 @@ namespace PX86.PS2Emulator.EE
                     x.PorXmm(xmm, 4);
                 }
 
-                // An arithmetic operand or result. A chain block runs under MXCSR 0xFFC0 (DAZ +
-                // FTZ): the FPU reads a denormal operand as the zero of its sign -- which is what
-                // the full clamp flushes it to, and AlignAddends sees exponent 0 either way -- and
-                // never produces a denormal or a NaN from clamped operands. What is left of the
-                // clamp is exponent 255 to +/-max by sign: PMINSD 0x7F7FFFFF caps the positive
-                // patterns, PMINUD 0xFF7FFFFF the negative ones, exactly as the micro code clamps.
-                // XMM3 is scratch here (the full clamp clobbers XMM3 and XMM4). Elsewhere (no
-                // DAZ/FTZ guarantee) the full clamp.
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPackedClampArithmetic(X64Emitter x, X64RegPlan p, byte xmm)
-                {
-                    if (p.CompileMode != X86CompileMode.Chain)
-                    {
-                        EmitPackedClampVuFloatBitsWithConstants(x, xmm);
-                        return;
-                    }
-                    x.Pminsd(xmm, 14);
-                    x.Pminud(xmm, 10); // XMM10 = 0xFF7FFFFF, pinned with the chain's constants
-                }
-
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 private static void EmitPackedClampVuFloatBits(X64Emitter x, byte xmm)
                 {
@@ -772,23 +635,17 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitLoadPackedRhs(X64Emitter x, X64RegPlan p, byte dstXmm, int ft, int scalarLane, ulong scalarPtr)
+                private static void EmitLoadPackedRhs(X64Emitter x, byte dstXmm, int ft, int scalarLane, ulong scalarPtr)
                 {
                     // Prologue-owned VU0 base: RBP = VectorUnit_Registers* for the whole block.
                     // Bodies consume RBP directly and do not materialize per-macro VF/I/Q refs.
                     // This keeps EE/COP1 instructions between macros from forcing VU ref reloads.
                     if (scalarPtr != 0)
                     {
-                        // I/Q is one scalar value replicated to every lane. Clamp it once in
-                        // GPR form before broadcast instead of running the full four-lane
-                        // packed clamp after PSHUFD. Exact per-lane result, five fewer emitted
-                        // x86 instructions for every scalar I/Q arithmetic macro.
                         int scalarOffset = scalarPtr == NativeVu0I ? Vu0RegistersIOffset : Vu0RegistersQOffset;
                         x.MovdXmmFromMem32(dstXmm, X64Reg.RBP, scalarOffset);
                         x.Pshufd(dstXmm, dstXmm, 0x00);
-                        // An arithmetic operand like any VF one: the chain's two-instruction
-                        // clamp under DAZ/FTZ, the full clamp elsewhere.
-                        EmitPackedClampArithmetic(x, p, dstXmm);
+                        EmitPackedClampVuFloatBitsWithConstants(x, dstXmm);
                         return;
                     }
 
@@ -797,75 +654,12 @@ namespace PX86.PS2Emulator.EE
                         x.Pshufd(dstXmm, dstXmm, ScalarLaneBroadcastImm(scalarLane));
                 }
 
-                private static readonly byte[] ClampSlotXmm = { 9, 11 };
-
-                // VU0's flag cycle as every earlier macro left it: the stored value plus the
-                // advances still pending in this macro run.
-                private static void LoadVu0FlagCycle(X64Emitter x, X64RegPlan p, X64Reg dst)
+                // dst = the clamped bits of VF vf, broadcast from lane when lane >= 0.
+                private static void EmitClampedVfOperand(X64Emitter x, byte dst, int vf, int lane)
                 {
-                    x.Mov64(dst, X64Reg.RBP, Vu0RegistersFlagCycleOffset);
-                    if (p.Vu0PendingFlagCycle != 0)
-                        x.Add64Imm(dst, p.Vu0PendingFlagCycle);
-                }
-
-                // dst = the clamped bits of VF vf, broadcast from lane when lane >= 0. From
-                // XMM0 when the previous macro left vf's clamped value there, from an XMM9/11
-                // copy when a macro of this run clamped it already, else loaded (and clamped
-                // unless stored clamped) -- then copied to a slot when a macro ahead reads it.
-                private static void EmitClampedVfOperand(X64Emitter x, X64RegPlan p, byte dst, int vf, int lane)
-                {
-                    byte imm = lane >= 0 ? ScalarLaneBroadcastImm(lane) : (byte)0;
-                    if (p.Vu0Xmm0In == vf)
-                    {
-                        if (lane >= 0) x.Pshufd(dst, 0, imm);
-                        else if (dst != 0) x.MovdquReg(dst, 0);
-                        return;
-                    }
-                    int slot = -1;
-                    for (int i = 0; i < p.Vu0ClampSlotVf.Length; i++)
-                        if (p.Vu0ClampSlotVf[i] == vf) slot = i;
-                    if (slot >= 0)
-                    {
-                        if (lane >= 0) x.Pshufd(dst, ClampSlotXmm[slot], imm);
-                        else x.MovdquReg(dst, ClampSlotXmm[slot]);
-                    }
-                    else
-                    {
-                        x.MovdquLoad(dst, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(vf, 0));
-                        if (((p.Vu0ClampedVf >> vf) & 1u) == 0)
-                        {
-                            EmitPackedClampArithmetic(x, p, dst);
-                            if (p.CompileMode == X86CompileMode.Chain && vf != 0 &&
-                                (p.Vu0ClampSlotWant & (1u << vf)) != 0)
-                            {
-                                int s = AllocateClampSlot(p, vf);
-                                if (s >= 0)
-                                    x.MovdquReg(ClampSlotXmm[s], dst);
-                            }
-                        }
-                        if (lane >= 0) x.Pshufd(dst, dst, imm);
-                    }
-                    if (dst == 0)
-                        p.Vu0Xmm0In = -1;
-                }
-
-                private static int AllocateClampSlot(X64RegPlan p, int vf)
-                {
-                    int[] g = p.Vu0ClampSlotVf;
-                    for (int i = 0; i < g.Length; i++)
-                        if (g[i] < 0) { g[i] = vf; return i; }
-                    // Both taken: replace the copy read furthest ahead (never again first),
-                    // and only for a register read sooner than that one (-1: no slot).
-                    int slot = -1, far = -1;
-                    for (int i = 0; i < g.Length; i++)
-                    {
-                        int d = (p.Vu0ClampSlotWant & (1u << g[i])) != 0 ? p.Vu0VfNextRead[g[i]] : int.MaxValue;
-                        if (d > far) { far = d; slot = i; }
-                    }
-                    if (p.Vu0VfNextRead[vf] >= far)
-                        return -1;
-                    g[slot] = vf;
-                    return slot;
+                    x.MovdquLoad(dst, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(vf, 0));
+                    EmitPackedClampVuFloatBitsWithConstants(x, dst);
+                    if (lane >= 0) x.Pshufd(dst, dst, ScalarLaneBroadcastImm(lane));
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -913,59 +707,16 @@ namespace PX86.PS2Emulator.EE
                     x.Or64RegReg(mac, X64Reg.RCX);
                 }
 
-                // The whole MAC/STATUS lookup in a chain block, which runs under DAZ + FTZ: an
-                // arithmetic result is never denormal there, so its float compare with zero is
-                // the integer test |raw| == 0 that the underflow mask needs anyway -- one
-                // compare serves both. Same lookups, same bits as the two-step form below.
-                // XMM2-4 are scratch (the callers' result is stored before the flags).
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPackedMacChain(X64Emitter x, byte rawXmm, X64Reg mac, int laneMask)
+                // The result as it is stored: clamped, with the raw bits the flags come from in XMM5.
+                private static void EmitClampResult(X64Emitter x, byte xmm)
                 {
-                    x.MovdquReg(3, 13);
-                    x.PandnXmm(3, rawXmm);          // xmm3 = |raw|
-                    x.MovdquReg(4, 3);
-                    x.Pcmpgtd(4, 14);               // overflow lanes: |raw| > max finite
-                    x.MovdquReg(2, 6);
-                    x.Pcmpgtd(2, 3);                // below-min lanes (includes true zeros)
-                    x.Pcmpeqd(3, 15);               // zero lanes: |raw| == 0
-                    x.Movmskps(X64Reg.RAX, rawXmm);
-                    x.Movmskps(X64Reg.RCX, 3);
-                    x.Shl32Imm(X64Reg.RCX, 4);
-                    x.Or32RegReg(X64Reg.RAX, X64Reg.RCX);
-                    if (laneMask != 0x0F)
-                        x.And32Imm(X64Reg.RAX, laneMask | (laneMask << 4));
-                    if (Vu0Near(NativeVu0MacStatusCombinedLookup, out int msDisp))
-                        x.Mov64BaseIndexScale8Disp32(mac, X64Reg.RBP, X64Reg.RAX, msDisp);
-                    else
-                    {
-                        X86BlockEmitter.LoadVu0MacStatusCombinedLookupPtr(x, X64Reg.R10);
-                        x.Mov64BaseIndexScale8(mac, X64Reg.R10, X64Reg.RAX);
-                    }
-                    x.PandnXmm(3, 2);               // underflow = below-min & ~zero
-                    x.Movmskps(X64Reg.RAX, 4);
-                    x.Movmskps(X64Reg.RCX, 3);
-                    x.Shl32Imm(X64Reg.RCX, 4);
-                    x.Or32RegReg(X64Reg.RAX, X64Reg.RCX);
-                    if (laneMask != 0x0F)
-                        x.And32Imm(X64Reg.RAX, laneMask | (laneMask << 4));
-                    if (Vu0Near(NativeVu0MacUnderOverLookup, out int uoDisp))
-                        x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RAX, uoDisp);
-                    else
-                    {
-                        X86BlockEmitter.LoadVu0MacUnderOverLookupPtr(x, X64Reg.R10);
-                        x.Mov64BaseIndexScale8(X64Reg.RCX, X64Reg.R10, X64Reg.RAX);
-                    }
-                    x.Or64RegReg(mac, X64Reg.RCX);
+                    x.MovdquReg(5, xmm);
+                    EmitPackedClampVuFloatBitsWithConstants(x, xmm);
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPackedMacFromResultXmm(X64Emitter x, X64RegPlan p, byte resultXmm, byte rawXmm, X64Reg mac)
+                private static void EmitPackedMacFromResultXmm(X64Emitter x, byte resultXmm, byte rawXmm, X64Reg mac)
                 {
-                    if (p.CompileMode == X86CompileMode.Chain)
-                    {
-                        EmitPackedMacChain(x, rawXmm, mac, 0x0F);
-                        return;
-                    }
                     // VU_MAC_UPDATE derives sign and zero from the raw arithmetic result.
                     // The clamped result is only the stored value; using it here turns raw
                     // denormals into false zero flags instead of underflow-only flags.
@@ -987,18 +738,13 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitPackedMacFromResultXmmMasked(X64Emitter x, X64RegPlan p, byte resultXmm, byte rawXmm, X64Reg mac, int dest)
+                private static void EmitPackedMacFromResultXmmMasked(X64Emitter x, byte resultXmm, byte rawXmm, X64Reg mac, int dest)
                 {
                     int laneMask = 0;
                     if ((dest & 0x8) != 0) laneMask |= 0x1;
                     if ((dest & 0x4) != 0) laneMask |= 0x2;
                     if ((dest & 0x2) != 0) laneMask |= 0x4;
                     if ((dest & 0x1) != 0) laneMask |= 0x8;
-                    if (p.CompileMode == X86CompileMode.Chain)
-                    {
-                        EmitPackedMacChain(x, rawXmm, mac, laneMask);
-                        return;
-                    }
 
                     x.Movmskps(X64Reg.RAX, rawXmm);
                     x.And32Imm(X64Reg.RAX, laneMask);
@@ -1028,18 +774,28 @@ namespace PX86.PS2Emulator.EE
                 // d = 31 up; an addend wholly below the other's LSB (d >= 24) becomes zero.
                 // XMM12 is the exponent mask and XMM15 zero (the resident macro constants).
                 // Both addends must be clamped (no exponent 255).
+                // dst = a + b or a - b through the aligned adder (EmitVu0AlignAddends). a and b do
+                // not survive.
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitVu0AlignAddends(X64Emitter x, byte a, byte b, byte t1, byte t2, byte t3)
+                private static void EmitVu0AlignedAdd(X64Emitter x, byte a, byte b, byte t1, byte t2, byte t3, bool subtract)
                 {
                     if (X64Emitter.UseAvx)
                     {
-                        if (Vu0Near(NativeVu0PackedClampConstants, out int cDisp))
-                            x.AlignAddendsAvx(a, b, t1, t2, t3, X64Reg.RBP, cDisp, cDisp + 96, cDisp + 128, cDisp + 112);
-                        else
-                        {
-                            x.MovReg64Imm64(X64Reg.R10, (long)NativeVu0PackedClampConstants);
-                            x.AlignAddendsAvx(a, b, t1, t2, t3, X64Reg.R10, 0, 96, 128, 112);
-                        }
+                        if (subtract) x.SubAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
+                        else x.AddAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
+                        return;
+                    }
+                    EmitVu0AlignAddends(x, a, b, t1, t2, t3);
+                    if (subtract) x.Subps(a, b);
+                    else x.Addps(a, b);
+                }
+
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+                internal static void EmitVu0AlignAddends(X64Emitter x, byte a, byte b, byte t1, byte t2, byte t3)
+                {
+                    if (X64Emitter.UseAvx)
+                    {
+                        x.AlignAddendsAvx(a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearZero, Vu0NearShiftMax);
                         return;
                     }
                     x.MovdquReg(t1, a);
@@ -1075,8 +831,7 @@ namespace PX86.PS2Emulator.EE
                     // publishes MAC/STATUS with MAC=0, but does not need any arithmetic.
                     if (dest == 0)
                     {
-                        EmitCommitVu0MacStatusZero(x, p);
-                        p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                        EmitCommitVu0MacStatusZero(x);
                         return true;
                     }
 
@@ -1094,38 +849,34 @@ namespace PX86.PS2Emulator.EE
                     // decision (the operand reread soonest, typically) is made before fs's.
                     if (!reuseFs && scalarPtr == 0)
                     {
-                        EmitClampedVfOperand(x, p, 1, ft, scalarLane);
-                        EmitClampedVfOperand(x, p, 0, fs, -1);
+                        EmitClampedVfOperand(x, 1, ft, scalarLane);
+                        EmitClampedVfOperand(x, 0, fs, -1);
                     }
                     else
                     {
-                        EmitClampedVfOperand(x, p, 0, fs, -1);
+                        EmitClampedVfOperand(x, 0, fs, -1);
                         if (reuseFs)
                         {
                             if (scalarLane >= 0) x.Pshufd(1, 0, ScalarLaneBroadcastImm(scalarLane));
                             else x.MovdquReg(1, 0);
                         }
                         else if (scalarPtr == 0)
-                            EmitClampedVfOperand(x, p, 1, ft, scalarLane);
+                            EmitClampedVfOperand(x, 1, ft, scalarLane);
                         else
-                            EmitLoadPackedRhs(x, p, 1, ft, scalarLane, scalarPtr);
+                            EmitLoadPackedRhs(x, 1, ft, scalarLane, scalarPtr);
                     }
 
                     if (opKind == 0)
                     {
-                        EmitVu0AlignAddends(x, 0, 1, 2, 3, 4);
-                        x.Addps(0, 1);
+                        EmitVu0AlignedAdd(x, 0, 1, 2, 3, 4, subtract: false);
                     }
                     else if (opKind == 1)
                     {
-                        EmitVu0AlignAddends(x, 0, 1, 2, 3, 4);
-                        x.Subps(0, 1);
+                        EmitVu0AlignedAdd(x, 0, 1, 2, 3, 4, subtract: true);
                     }
                     else x.Mulps(0, 1);
 
-                    // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
-                    x.MovdquReg(5, 0);
-                    EmitPackedClampArithmetic(x, p, 0);
+                    EmitClampResult(x, 0);
                     if (dest == 0xF)
                     {
                         if (writeAcc && !p.SuppressVu0DestWrite)
@@ -1134,7 +885,7 @@ namespace PX86.PS2Emulator.EE
                             x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 0);
                         // fd == 0 is architecturally transient: flags come from the computed
                         // result, then VF0 is restored.  Do not short-circuit to old VF0.
-                        EmitPackedMacFromResultXmm(x, p, 0, 5, X64Reg.R8);
+                        EmitPackedMacFromResultXmm(x, 0, 5, X64Reg.R8);
                     }
                     else
                     {
@@ -1143,37 +894,11 @@ namespace PX86.PS2Emulator.EE
                         else if (fd != 0 && !p.SuppressVu0DestWrite)
                             EmitStoreSelectedVectorLanesFromXmm(x, dest, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 0);
                         // Partial-dest flags are produced only from selected transient lanes.
-                        EmitPackedMacFromResultXmmMasked(x, p, 0, 5, X64Reg.R8, dest);
+                        EmitPackedMacFromResultXmmMasked(x, 0, 5, X64Reg.R8, dest);
                     }
 
-                    EmitCommitVu0MacStatus(x, p, X64Reg.R8);
-                    RecordVu0ClampedWrite(p, dest, fd, writeAcc);
-                    RecordVu0Xmm0Result(p, dest, fd, writeAcc);
+                    EmitCommitVu0MacStatus(x, X64Reg.R8);
                     return true;
-                }
-
-                // The stored result is the clamped xmm0, so a full-width write leaves the
-                // destination clamped; a partial one keeps the old lanes, so it stays
-                // whatever it was. A suppressed store leaves memory, and the bit, unchanged.
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                // XMM0 still holds the clamped result (the flag code uses XMM2-5 and GPRs): a
-                // full stored write leaves it equal to the destination for the next macro.
-                private static void RecordVu0Xmm0Result(X64RegPlan p, int dest, int fd, bool writeAcc)
-                {
-                    p.Vu0Xmm0Reg = !p.SuppressVu0DestWrite && dest == 0xF
-                        ? (writeAcc ? 32 : fd != 0 ? fd : -1) : -1;
-                }
-
-                private static void RecordVu0ClampedWrite(X64RegPlan p, int dest, int fd, bool writeAcc)
-                {
-                    if (!p.SuppressVu0DestWrite && dest == 0xF)
-                    {
-                        if (writeAcc)
-                            p.Vu0ClampedAcc = true;
-                        else if (fd != 0)
-                            p.Vu0ClampedVf |= 1u << fd;
-                    }
-                    p.Vu0ClampProducer = p.CurrentInstructionIndex;
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1183,8 +908,7 @@ namespace PX86.PS2Emulator.EE
                     // performing useless ACC/fs/ft loads or packed math.
                     if (dest == 0)
                     {
-                        EmitCommitVu0MacStatusZero(x, p);
-                        p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                        EmitCommitVu0MacStatusZero(x);
                         return true;
                     }
 
@@ -1198,34 +922,25 @@ namespace PX86.PS2Emulator.EE
                     // typically) is made first.
                     if (!reuseFs && scalarPtr == 0)
                     {
-                        EmitClampedVfOperand(x, p, 2, ft, scalarLane);
-                        EmitClampedVfOperand(x, p, 1, fs, -1);
+                        EmitClampedVfOperand(x, 2, ft, scalarLane);
+                        EmitClampedVfOperand(x, 1, fs, -1);
                     }
                     else
                     {
-                        EmitClampedVfOperand(x, p, 1, fs, -1);
+                        EmitClampedVfOperand(x, 1, fs, -1);
                         if (reuseFs)
                         {
                             if (scalarLane >= 0) x.Pshufd(2, 1, ScalarLaneBroadcastImm(scalarLane));
                             else x.MovdquReg(2, 1);
                         }
                         else
-                            EmitLoadPackedRhs(x, p, 2, ft, scalarLane, scalarPtr);
+                            EmitLoadPackedRhs(x, 2, ft, scalarLane, scalarPtr);
                     }
-                    if (p.Vu0Xmm0In != 32)
-                    {
-                        x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersACCOffset + AccOff(0));
-                        if (!p.Vu0ClampedAcc)
-                            EmitPackedClampArithmetic(x, p, 0);
-                    }
-                    p.Vu0Xmm0In = -1;
+                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersACCOffset + AccOff(0));
+                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
                     x.Mulps(1, 2);
-                    EmitVu0AlignAddends(x, 0, 1, 2, 3, 4);
-                    if (subtract) x.Subps(0, 1);
-                    else x.Addps(0, 1);
-                    // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
-                    x.MovdquReg(5, 0);
-                    EmitPackedClampArithmetic(x, p, 0);
+                    EmitVu0AlignedAdd(x, 0, 1, 2, 3, 4, subtract);
+                    EmitClampResult(x, 0);
 
                     if (dest == 0xF)
                     {
@@ -1235,7 +950,7 @@ namespace PX86.PS2Emulator.EE
                             x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 0);
                         // fd == 0 is architecturally transient: flags come from the computed
                         // result, then VF0 is restored.  Do not short-circuit to old VF0.
-                        EmitPackedMacFromResultXmm(x, p, 0, 5, X64Reg.R8);
+                        EmitPackedMacFromResultXmm(x, 0, 5, X64Reg.R8);
                     }
                     else
                     {
@@ -1244,12 +959,10 @@ namespace PX86.PS2Emulator.EE
                         else if (fd != 0 && !p.SuppressVu0DestWrite)
                             EmitStoreSelectedVectorLanesFromXmm(x, dest, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fd, 0), 0);
                         // Partial-dest flags are produced only from selected transient lanes.
-                        EmitPackedMacFromResultXmmMasked(x, p, 0, 5, X64Reg.R8, dest);
+                        EmitPackedMacFromResultXmmMasked(x, 0, 5, X64Reg.R8, dest);
                     }
 
-                    EmitCommitVu0MacStatus(x, p, X64Reg.R8);
-                    RecordVu0ClampedWrite(p, dest, fd, writeAcc);
-                    RecordVu0Xmm0Result(p, dest, fd, writeAcc);
+                    EmitCommitVu0MacStatus(x, X64Reg.R8);
                     return true;
                 }
 
@@ -1259,6 +972,11 @@ namespace PX86.PS2Emulator.EE
                     if (scalarPtr != 0 && scalarPtr != NativeVu0I && scalarPtr != NativeVu0Q)
                         return false;
 
+                    if (p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.Binary(x, p, (MacroArithmetic.Kind)opKind, dest & 0x0F, fd, fs, ft, scalarLane, scalarPtr, writeAcc);
+                        return true;
+                    }
                     return EmitVu0VectorBinaryPackedAnyDest(x, p, dest & 0x0F, fd, fs, ft, scalarLane, scalarPtr, opKind, writeAcc);
                 }
 
@@ -1268,6 +986,11 @@ namespace PX86.PS2Emulator.EE
                     if (scalarPtr != 0 && scalarPtr != NativeVu0I && scalarPtr != NativeVu0Q)
                         return false;
 
+                    if (p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.MultiplyAdd(x, p, subtract, dest & 0x0F, fd, fs, ft, scalarLane, scalarPtr, writeAcc);
+                        return true;
+                    }
                     return EmitVu0VectorMaddPackedAnyDest(x, p, dest & 0x0F, fd, fs, ft, scalarLane, scalarPtr, subtract, writeAcc);
                 }
 
@@ -1275,6 +998,11 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 private static bool EmitVu0OuterProduct(X64Emitter x, X64RegPlan p, int dest, int fd, int fs, int ft, bool subtractFromAcc)
                 {
+                    if (p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.OuterProduct(x, p, subtractFromAcc, fd, fs, ft);
+                        return true;
+                    }
 
                     int xyzDest = 0x0E;
 
@@ -1287,8 +1015,8 @@ namespace PX86.PS2Emulator.EE
                     x.MovdquLoad(1, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0));
                     // Operand clamps (vuDouble) — lane-wise, so applying before the
                     // cross-product shuffles is equivalent.
-                    EmitPackedClampArithmetic(x, p, 0);
-                    EmitPackedClampArithmetic(x, p, 1);
+                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
+                    EmitPackedClampVuFloatBitsWithConstants(x, 1);
                     x.Pshufd(0, 0, 0xC9);
                     x.Pshufd(1, 1, 0xD2);
                     x.Mulps(0, 1);
@@ -1301,15 +1029,12 @@ namespace PX86.PS2Emulator.EE
                     {
                         x.MovdquLoad(2, X64Reg.RBP, Vu0RegistersACCOffset + AccOff(0));
                         // ACC operand clamp for VOPMSUB.
-                        EmitPackedClampArithmetic(x, p, 2);
-                        EmitVu0AlignAddends(x, 2, 0, 1, 3, 4);
-                        x.Subps(2, 0);
+                        EmitPackedClampVuFloatBitsWithConstants(x, 2);
+                        EmitVu0AlignedAdd(x, 2, 0, 1, 3, 4, subtract: true);
                         resultXmm = 2;
                     }
 
-                    // XMM5 = raw pre-clamp result: MAC U/O flags come from raw bits.
-                    x.MovdquReg(5, resultXmm);
-                    EmitPackedClampArithmetic(x, p, resultXmm);
+                    EmitClampResult(x, resultXmm);
                     if (!p.SuppressVu0DestWrite)
                     {
                         if (subtractFromAcc && fd != 0)
@@ -1318,10 +1043,10 @@ namespace PX86.PS2Emulator.EE
                             EmitStoreSelectedVectorLanesFromXmm(x, xyzDest, X64Reg.RBP, Vu0RegistersACCOffset + AccOff(0), resultXmm);
                     }
 
-                    EmitPackedMacFromResultXmmMasked(x, p, resultXmm, 5, X64Reg.R8, xyzDest);
+                    EmitPackedMacFromResultXmmMasked(x, resultXmm, 5, X64Reg.R8, xyzDest);
                     // W is a non-dest lane: its MAC bits clear (microVU AND_XYZW); the xyz
                     // lookup above already left them zero, nothing to fold back.
-                    EmitCommitVu0MacStatus(x, p, X64Reg.R8);
+                    EmitCommitVu0MacStatus(x, X64Reg.R8);
                     return true;
                 }
 
@@ -1333,7 +1058,8 @@ namespace PX86.PS2Emulator.EE
 
                     // Packed signed-dword -> float conversion for VITOF0/4/12/15.
                     // Direct SSE only: one vector load, one CVTDQ2PS, optional packed scale,
-                    // one packed VU clamp, then full or masked store.
+                    // then full or masked store. The result is zero or at least 2^-15 in
+                    // magnitude and at most 2^31: in range without a clamp.
                     x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, 0));
                     x.Cvtdq2ps(0, 0);
                     if (shift != 0)
@@ -1343,12 +1069,7 @@ namespace PX86.PS2Emulator.EE
                         x.Pshufd(1, 1, 0x00);
                         x.Mulps(0, 1);
                     }
-                    EmitPackedClampVuFloatBitsWithConstants(x, 0);
-
-                    if ((dest & 0x0F) == 0x0F)
-                        x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0), 0);
-                    else
-                        EmitStoreSelectedVectorLanesFromXmm(x, dest & 0x0F, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, 0), 0);
+                    MacroArithmetic.StoreLanes(x, 0, dest & 0x0F, Vu0RegistersVFOffset + VfOff(ft, 0));
                     return true;
                 }
 
@@ -1995,21 +1716,13 @@ namespace PX86.PS2Emulator.EE
                         EmitFillVu0FlagPipes(x, p);
                     return true;
                 }
-                // LQC2/SQC2 address resolution: one table row per 32 MB (addr >> 25) holding the
-                // host base, the in-region mask and the limit the masked offset must stay below.
-                // Scratchpad (0x70000000, 16 KB) and main RAM through segments 0/2/3/8/A with
-                // address bits 27..25 clear -- exactly the ranges the branchy decode accepted;
-                // every other row has limit 0, the bus error it raised. 16-byte aligned like it.
-                // Every row that maps anything masks with this (32 MB, 16-byte aligned); the rows
-                // that map nothing have limit 0, so the mask is an immediate, not a table load.
-                private const uint Cop2AddressMask = 0x01FFFFF0u;
                 // A table within a 32-bit displacement of RBP (VU0's register base): its offset
                 // from RBP, so the access is one operand instead of a 64-bit address load first.
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
                 private static bool Vu0Near(ulong address, out int disp)
                 {
                     long d = (long)address - (long)NativeVu0Registers;
-                    if (address != 0 && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+                    if (address != 0 && NativeVu0Registers != 0 && InNearReach(d))
                     {
                         disp = (int)d;
                         return true;
@@ -2017,104 +1730,34 @@ namespace PX86.PS2Emulator.EE
                     disp = 0;
                     return false;
                 }
-                private static long _cop2AddressTable;
-                private static ulong _cop2AddressTableRam, _cop2AddressTableSpr;
-
-                // The table's two arrays, one entry per 32 MB row: the (masked) offset limit,
-                // then the host base (128 * 4 + 128 * 8 bytes, inside Cop2AddressAreaSize).
-                private const int Cop2LimitsOffset = 0;
-                private const int Cop2HostsOffset = 128 * 4;
-
                 // A memory cell off RBP (VU0's register base) holding host pointer ram, for a
-                // compare without a 64-bit immediate: the COP2 table's host for row 0, when that
-                // is ram and the table is within reach (else false).
+                // compare without a 64-bit immediate (false when it is out of reach).
                 internal static bool RamPointerCellNear(long ram, out int disp)
                 {
-                    disp = 0;
-                    long table = Cop2AddressTable();
-                    if (table == 0 || *(long*)(table + Cop2HostsOffset) != ram || !Vu0Near((ulong)table, out int d))
+                    PX86.PS2Emulator.VU.VU0.VU0 vu0 = PX86.PS2Emulator.VU.VU0.VU0.instance;
+                    long* cell = vu0 != null ? vu0.RamPointerCell : null;
+                    if (!Vu0Near((ulong)cell, out disp))
                         return false;
-                    disp = d + Cop2HostsOffset;
+                    *cell = ram;
                     return true;
                 }
 
-                private static long Cop2AddressTable()
-                {
-                    if (_cop2AddressTable != 0 && _cop2AddressTableRam == NativeEeRamMem64 &&
-                        _cop2AddressTableSpr == NativeEeScratchMem64)
-                        return _cop2AddressTable;
-                    // VU0's area for it (allocated once with its RuntimeState); nothing is
-                    // allocated while compiling but this fallback, once, without VU0.
-                    byte* t = PX86.PS2Emulator.VU.VU0.VU0.instance != null ? PX86.PS2Emulator.VU.VU0.VU0.instance.Cop2AddressArea : null;
-                    if (t == null)
-                        t = _cop2AddressTable != 0 ? (byte*)_cop2AddressTable
-                            : (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 16);
-                    for (int i = 0; i < 128; i++)
-                    {
-                        ulong host = 0; uint limit = 0;
-                        int top = i >> 3;
-                        if (i == 0x38)
-                        {
-                            host = NativeEeScratchMem64; limit = 0x4000u;
-                        }
-                        else if ((i & 7) == 0 && ((0x50Du >> top) & 1u) != 0)
-                        {
-                            host = NativeEeRamMem64; limit = 0xFFFFFFFFu;
-                        }
-                        *(ulong*)(t + Cop2HostsOffset + i * 8) = host;
-                        *(uint*)(t + Cop2LimitsOffset + i * 4) = limit;
-                    }
-                    _cop2AddressTableRam = NativeEeRamMem64;
-                    _cop2AddressTableSpr = NativeEeScratchMem64;
-                    _cop2AddressTable = (long)t;
-                    return _cop2AddressTable;
-                }
-
-                // RDX = in-region offset, R11 = host base on return; faults inline.
-                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static void EmitCop2Address(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
+                // RCX + RDX = the 16-byte aligned host address on return (chain blocks only). The
+                // load table serves both directions: SQC2 never invalidates code. A page with no
+                // entry (watched, hardware, unmapped) takes the rare path (EE.EmitCop2WatchPath),
+                // whose jump this returns.
+                private static int EmitCop2Address(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
                     // The base from the GPR cache when the previous instruction left it there (the
                     // cache survives macros; the bank is authoritative either way).
                     GprCache.ReadAddress32(x, p, X64Reg.RDX, op.Rs, op.MacroOffset16);
-                    // RAX = the 32 MB row: its limit (scale 4) and its host base (scale 8).
-                    x.MovReg32Reg32(X64Reg.RAX, X64Reg.RDX);
-                    x.Shr32Imm(X64Reg.RAX, 25);
-                    long cop2Table = Cop2AddressTable();
-                    if (p.CompileMode == X86CompileMode.Chain && Vu0Near((ulong)cop2Table, out int tableDisp))
-                    {
-                        x.And32Imm(X64Reg.RDX, unchecked((int)Cop2AddressMask));
-                        x.Cmp32BaseIndexScaleDisp(X64Reg.RDX, X64Reg.RBP, X64Reg.RAX, 2, tableDisp + Cop2LimitsOffset);
-                        int farFault = x.JaeRel32Placeholder();
-                        x.Mov64BaseIndexScaleDisp(X64Reg.R11, X64Reg.RBP, X64Reg.RAX, 3, tableDisp + Cop2HostsOffset);
-                        x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-                        {
-                            PendingCount = p.PendingCountCycles, Kind = 10, Entry = farFault, OpIndex = op.iIndex,
-                            PendingFlagCycle = p.Vu0PendingFlagCycle
-                        });
-                        return;
-                    }
-                    x.MovReg64Imm64(X64Reg.R11, cop2Table);
-                    x.And32Imm(X64Reg.RDX, unchecked((int)Cop2AddressMask));
-                    x.Cmp32BaseIndexScaleDisp(X64Reg.RDX, X64Reg.R11, X64Reg.RAX, 2, Cop2LimitsOffset);
-                    int fault = x.JaeRel32Placeholder();
-                    x.Mov64BaseIndexScaleDisp(X64Reg.R11, X64Reg.R11, X64Reg.RAX, 3, Cop2HostsOffset);
-                    if (p.CompileMode == X86CompileMode.Chain)
-                    {
-                        // The bus error at the end of the block: nothing to jump over here.
-                        x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-                        {
-                            PendingCount = p.PendingCountCycles, Kind = 10, Entry = fault, OpIndex = op.iIndex,
-                            PendingFlagCycle = p.Vu0PendingFlagCycle
-                        });
-                        return;
-                    }
-                    int resolved = x.JmpRel32Placeholder();
-                    x.PatchRel32(fault, x.Position);
-                    X86BlockEmitter.EmitExceptionStateBlock(x, p, op.iIndex);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    x.JmpToNegativeReturnRel32Placeholder();
-                    x.PatchRel32(resolved, x.Position);
+                    x.And32Imm(X64Reg.RDX, ~15);
+                    x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+                    x.Shr32Imm(X64Reg.RCX, 12);
+                    EE.FastLoadTableNear(out int fastLoadDisp);
+                    x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RCX, fastLoadDisp);
+                    x.Test64RegReg(X64Reg.RCX, X64Reg.RCX);
+                    return x.JzRel32Placeholder();
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2125,13 +1768,17 @@ namespace PX86.PS2Emulator.EE
 
                     if (NativeEeRamMem64 == 0 || NativeEeScratchMem64 == 0)
                         return false;
+                    // The watch check addresses its tables off the chain's VU0 base.
+                    if (p.CompileMode != X86CompileMode.Chain)
+                        return false;
 
-                    EmitCop2Address(x, p, ref op);
+                    int watchCheck = EmitCop2Address(x, p, ref op);
                     // Bit move: LQC2 loads RAW 128-bit data into VF (games memcpy
                     // arbitrary data through VF via LQC2/SQC2 -- clamping here turned
                     // small integers into 0 and 0xFFxxxxxx words into 0xFF7FFFFF,
                     // i.e. "kernel overwritten with float garbage").
-                    x.MovdquLoadBaseIndex(0, X64Reg.R11, X64Reg.RDX);
+                    x.MovdquLoadBaseIndex(0, X64Reg.RCX, X64Reg.RDX);
+                    EE.AddCop2WatchPath(x, p, ref op, watchCheck, false);
                     x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0), 0);
                     return true;
                 }
@@ -2143,7 +1790,8 @@ namespace PX86.PS2Emulator.EE
 
                     // One 16-byte move: the GPR is read back whole by the 128-bit ops, which a
                     // pair of 8-byte stores cannot forward to.
-                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4));
+                    if (p.Vu0Xmm0In != op.Rd)
+                        x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4));
                     x.MovdquStore(p.GPrBase, X64RegPlan.GprOffset(op.Rt), 0);
                     return true;
                 }
@@ -2165,10 +1813,15 @@ namespace PX86.PS2Emulator.EE
                 {
                     if (NativeEeRamMem64 == 0 || NativeEeScratchMem64 == 0)
                         return false;
+                    // The watch check addresses its tables off the chain's VU0 base.
+                    if (p.CompileMode != X86CompileMode.Chain)
+                        return false;
 
-                    EmitCop2Address(x, p, ref op);
-                    x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
-                    x.MovdquStoreBaseIndex(X64Reg.R11, X64Reg.RDX, 0);
+                    int watchCheck = EmitCop2Address(x, p, ref op);
+                    if (p.Vu0Xmm0In != op.Ft)
+                        x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
+                    x.MovdquStoreBaseIndex(X64Reg.RCX, X64Reg.RDX, 0);
+                    EE.AddCop2WatchPath(x, p, ref op, watchCheck, true);
 
                     // SQC2 is a VU0 vector data-store path.  Do not invalidate EE instruction-cache
                     // metadata here: executable-code writes are owned by normal EE store paths
@@ -2441,12 +2094,12 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VMOVE(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
-                    return EmitVFMove(x, op.MacroDest, op.Ft, op.Fs, 0);
+                    return EmitVFMove(x, p, op.MacroDest, op.Ft, op.Fs, 0);
                 }
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VMR32(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
-                    return EmitVFMove(x, op.MacroDest, op.Ft, op.Fs, 1);
+                    return EmitVFMove(x, p, op.MacroDest, op.Ft, op.Fs, 1);
                 }
                 public static bool Emitx86_VMSUB(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorMadd(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, 0, true, false);
                 public static bool Emitx86_VMSUBA(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorMadd(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, 0, true, true);

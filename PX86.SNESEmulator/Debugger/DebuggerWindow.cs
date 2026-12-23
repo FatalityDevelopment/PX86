@@ -26,14 +26,15 @@ namespace PX86.SNESEmulator
             ("S-CPU Registers", 0x00000000u, RAM.CPU_REGISTERS_SCPU.Length * 1, 0),
             ("SMP Registers", 0x00000000u, RAM.CPU_REGISTERS_SMP.Length * 1, 1),
             ("GSU Registers", 0x00000000u, RAM.CPU_REGISTERS_GSU.Length * 1, 2),
+            ("SRAM", 0x700000u, bus.cartridge.SRAM.Length, 0),
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) => processor switch
         {
+            _ when Debugger.MemoryWatches.Asking(processor, out uint pc) => pc,
             0 when scpu != null && scpu.runState != null => ((uint)*scpu.PBR << 16) | scpu.GPr[SCPU.SCPU.PC].u16,
             1 when smp != null && smp.runState != null => smp.GPr[SMP.SMP.PC].u16,
-            2 when bus != null && bus.gsu != null && bus.gsu.GPr != null =>
-                ((uint)bus.gsu.programBank << 16) | bus.gsu.GPr[15].u16,
+            2 when bus != null && bus.gsu != null && bus.gsu.GPr != null => bus.gsu.Position,
             _ => ulong.MaxValue
         };
 
@@ -138,6 +139,10 @@ namespace PX86.SNESEmulator
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS_GSU.Length * 1) return [];
                     Buffer.BlockCopy(RAM.CPU_REGISTERS_GSU, (int)offset, data, 0, length);
                     return data;
+                case 8:
+                    if ((ulong)offset + (uint)length > (ulong)bus.cartridge.SRAM.Length) return [];
+                    Buffer.BlockCopy(bus.cartridge.SRAM, (int)offset, data, 0, length);
+                    return data;
                 default: return [];
             }
         }
@@ -199,6 +204,11 @@ namespace PX86.SNESEmulator
                 case 7:
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS_GSU.Length * 1) return false;
                     Buffer.BlockCopy(data, 0, RAM.CPU_REGISTERS_GSU, (int)offset, data.Length);
+                    return true;
+                case 8:
+                    if ((ulong)offset + (uint)data.Length > (ulong)bus.cartridge.SRAM.Length) return false;
+                    Buffer.BlockCopy(data, 0, bus.cartridge.SRAM, (int)offset, data.Length);
+                    bus.cartridge.Dirty = true;
                     return true;
                 default: return false;
             }
@@ -311,17 +321,81 @@ namespace PX86.SNESEmulator
             return false;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
-            List<(int Processor, uint Address, byte Type, byte Flags)> entries = new();
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new();
             lock (Debugger.Debugger.BreakPointLock)
             {
                 for (int i = 0; i < Debugger.Debugger.BreakPoints.Length; i++)
                     foreach (var point in Debugger.Debugger.BreakPoints[i])
-                        entries.Add((i, point.Key, point.Value.Type, point.Value.Flags));
+                        entries.Add((i, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
             }
             entries.Sort((a, b) => a.Processor != b.Processor ? a.Processor.CompareTo(b.Processor) : a.Address.CompareTo(b.Address));
             return entries.ToArray();
+        }
+
+        // Where a listing of S-CPU code has got to on this thread, and the M, X, emulation and carry
+        // flags there: immediates are as wide as they say.
+        [ThreadStatic] private static WeakReference<byte[]>? listed;
+        [ThreadStatic] private static int listedEnd;
+        [ThreadStatic] private static uint listedNext;
+        [ThreadStatic] private static byte listedFlags;
+        [ThreadStatic] private static bool listedEmulation, listedCarryKnown;
+
+        // The size of the immediate at `offset`, if it is one of the accumulator or an index register.
+        // The CPU's own flags count at its PC and where a listing starts; from there on REP, SEP
+        // and XCE change them.
+        private int ImmediateSize(byte[] data, int offset, uint address)
+        {
+            listed ??= new WeakReference<byte[]>(null!);
+            bool same = listed.TryGetTarget(out var last) && last == data;
+            bool follows = same ? offset == listedEnd : offset == 0 && address == listedNext && last != null && listedEnd >= last.Length - 3;
+            bool current = address == (((uint)*scpu.PBR << 16) | scpu.GPr[SCPU.SCPU.PC].u16);
+            if (!follows || current)
+            {
+                listedFlags = *scpu.P;
+                listedEmulation = scpu.runState->Emulation;
+                listedCarryKnown = current;
+            }
+            if (!same) listed.SetTarget(data);
+            byte opcode = data[offset];
+            int size = opcode switch
+            {
+                0x09 or 0x29 or 0x49 or 0x69 or 0x89 or 0xA9 or 0xC9 or 0xE9 => (listedFlags & SCPU.SCPU.FLAG_M) != 0 ? 1 : 2,
+                0xA0 or 0xA2 or 0xC0 or 0xE0 => (listedFlags & SCPU.SCPU.FLAG_X) != 0 ? 1 : 2,
+                _ => 0
+            };
+            int width = size != 0 ? 1 + size : Math.Max(1, (int)W65C816.DecodeTable[opcode].Width);
+            listedNext = (address & 0xFF0000) | (ushort)(address + (offset + width <= data.Length ? width : 0));
+            listedEnd = offset + (offset + width <= data.Length ? width : 0);
+            if (listedEnd == offset) return size; // cut off: it comes again with more data
+            byte operand = width > 1 ? data[offset + 1] : (byte)0;
+            bool carryKnown = false;
+            switch (opcode)
+            {
+                case 0x18: listedFlags &= unchecked((byte)~SCPU.SCPU.FLAG_C); carryKnown = true; break; // CLC
+                case 0x38: listedFlags |= SCPU.SCPU.FLAG_C; carryKnown = true; break; // SEC
+                case 0xC2: listedFlags &= (byte)~operand; carryKnown = listedCarryKnown || (operand & 1) != 0; break; // REP
+                case 0xE2: listedFlags |= operand; carryKnown = listedCarryKnown || (operand & 1) != 0; break; // SEP
+                case 0xFB when listedCarryKnown: // XCE: carry and emulation change places
+                    bool carry = (listedFlags & SCPU.SCPU.FLAG_C) != 0;
+                    listedFlags = (byte)(listedEmulation ? listedFlags | SCPU.SCPU.FLAG_C : listedFlags & ~SCPU.SCPU.FLAG_C);
+                    listedEmulation = carry;
+                    carryKnown = true;
+                    break;
+            }
+            listedCarryKnown = carryKnown;
+            if (listedEmulation) listedFlags |= SCPU.SCPU.FLAG_M | SCPU.SCPU.FLAG_X;
+            return size;
+        }
+
+        string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, uint address, out int width)
+        {
+            if (processor != 0 || scpu == null || scpu.runState == null || (uint)offset >= (uint)data.Length)
+                return ((IConsoleDebugger)this).Disassemble(processor, data, offset, out width);
+            int size = ImmediateSize(data, offset, address);
+            width = size != 0 ? 1 + size : Math.Max(1, (int)W65C816.DecodeTable[data[offset]].Width);
+            return W65C816.Disassemble(data, offset, size);
         }
 
         string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, out int width)
@@ -347,10 +421,10 @@ namespace PX86.SNESEmulator
                 case 0x09: case 0x29: case 0x49: case 0x69:
                 case 0x89: case 0xA9: case 0xC9: case 0xE9:
                     width = (*scpu.P & SCPU.SCPU.FLAG_M) != 0 ? 2 : 3;
-                    break;
+                    return W65C816.Disassemble(data, offset, width - 1);
                 case 0xA0: case 0xA2: case 0xC0: case 0xE0:
                     width = (*scpu.P & SCPU.SCPU.FLAG_X) != 0 ? 2 : 3;
-                    break;
+                    return W65C816.Disassemble(data, offset, width - 1);
             }
             return W65C816.Disassemble(data, offset);
         }

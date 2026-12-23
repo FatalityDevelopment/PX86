@@ -951,11 +951,27 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
                 else if (d.Kind == 2)
                 {
+                    // A watched page's target re-translates: it gets the virtual address (still
+                    // in EAX from the resolve) where the others get the offset in the backing.
                     x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+                    x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED);
+                    int notWatched = x.JlRel32Placeholder();
+                    x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
+                    x.PatchRel32(notWatched, x.Position);
                     EmitSpecialMemoryCall(x, p, d.Reg, d.Bits, d.Store, ramTypeInR8: true);
                     if (!d.Store && d.Reg == 0) x.MovMem32Imm32(p.GPrBase, 0, 0);
                     x.Cmp32Imm(X64Reg.RAX, 0);
                     int specialOk = x.JgeRel32Placeholder();
+                    // A watch stop: before the access, at it -- or at the branch whose delay
+                    // slot it is, so resuming runs the branch and then the slot (the branch's
+                    // pending transfer, already armed, is cleared: it is taken again).
+                    x.Cmp32Imm(X64Reg.RAX, global::PX86.PS2Emulator.IOP.IOP.BreakPointOperation);
+                    int fault = x.JnzRel32Placeholder();
+                    if (d.DelaySlot)
+                        X86BlockEmitter.EmitWriteIsBranching(x, p, 0);
+                    X86BlockEmitter.EmitPublishGlobalIndex(x, p, d.DelaySlot ? d.FaultIndex - 1 : d.FaultIndex);
+                    X86BlockEmitter.EmitReturnEaxBlock(x, p);
+                    x.PatchRel32(fault, x.Position);
                     X86BlockEmitter.EmitExceptionEaxExitBlock(x, p, d.FaultIndex);
                     x.PatchRel32(specialOk, x.Position);
                 }
@@ -974,6 +990,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.DeferredMemoryPathCount = 0;
             p.EmittingDelaySlot = savedDelaySlot;
         }
+
+        // The watched types (Debugger.MemoryWatches), last: they cost the other regions nothing.
+        private static SpecialRegion WatchLoadRegion(int ramType) => new(ramType,
+            new SpecialTarget(8, _watchRead8SPtr), new SpecialTarget(9, _watchRead8UPtr),
+            new SpecialTarget(16, _watchRead16SPtr), new SpecialTarget(17, _watchRead16UPtr),
+            new SpecialTarget(32, _watchRead32Ptr), new SpecialTarget(33, _watchRead32Ptr),
+            new SpecialTarget(-32, _watchReadLwlPtr), new SpecialTarget(-33, _watchReadLwrPtr));
+        private static SpecialRegion WatchStoreRegion(int ramType) => new(ramType,
+            new SpecialTarget(8, _watchWrite8Ptr), new SpecialTarget(16, _watchWrite16Ptr), new SpecialTarget(32, _watchWrite32Ptr),
+            new SpecialTarget(-32, _watchWriteSwlPtr), new SpecialTarget(-33, _watchWriteSwrPtr));
 
         internal static void EmitSpecialMemoryFooter(X64Emitter x)
         {
@@ -997,7 +1023,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     new SpecialTarget(8, _cdvdWrite8Ptr), new SpecialTarget(16, _cdvdWrite16Ptr), new SpecialTarget(32, _cdvdWrite32Ptr)),
                 new SpecialRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_DEV9,
                     new SpecialTarget(8, _dev9Write8Ptr), new SpecialTarget(16, _dev9Write16Ptr), new SpecialTarget(32, _dev9Write32Ptr),
-                    new SpecialTarget(-32, _dev9WriteSwlPtr), new SpecialTarget(-33, _dev9WriteSwrPtr))
+                    new SpecialTarget(-32, _dev9WriteSwlPtr), new SpecialTarget(-33, _dev9WriteSwrPtr)),
+                WatchStoreRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED),
+                WatchStoreRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_UNCACHED),
+                WatchStoreRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_SPECIAL)
             };
 
             SpecialRegion[] loads =
@@ -1020,7 +1049,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     new SpecialTarget(8, _dev9Read8SPtr), new SpecialTarget(9, _dev9Read8UPtr),
                     new SpecialTarget(16, _dev9Read16SPtr), new SpecialTarget(17, _dev9Read16UPtr),
                     new SpecialTarget(32, _dev9Read32SPtr), new SpecialTarget(33, _dev9Read32UPtr),
-                    new SpecialTarget(-32, _dev9ReadLwlPtr), new SpecialTarget(-33, _dev9ReadLwrPtr))
+                    new SpecialTarget(-32, _dev9ReadLwlPtr), new SpecialTarget(-33, _dev9ReadLwrPtr)),
+                WatchLoadRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED),
+                WatchLoadRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_UNCACHED),
+                WatchLoadRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_SPECIAL)
             };
 
             foreach (var kv in x.SpecialMemoryCallPatchesByKey)
@@ -1230,6 +1262,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (isolatedDone >= 0) x.PatchRel32(isolatedDone, x.Position);
                 return true;
             }
+
+            // A watched page takes the access path that tests its type at run time. A page compiled
+            // as a constant address is recorded: watching it later drops the IOP's code.
+            if (e.ramType >= PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED)
+                return false;
+            PX86.PS2Emulator.Debugger.MemoryWatches.IopConstantPages[pageIndex] = 1;
 
             if (e.ramType > PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED)
             {

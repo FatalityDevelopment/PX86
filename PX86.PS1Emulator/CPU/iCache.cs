@@ -19,15 +19,16 @@ namespace PX86.PS1Emulator.CPU
             public GTEAsm.ICacheEntry GTECache;
         }
 
-        public struct BreakpointEntry
-        {
-            public byte OpType;
-            public byte Flags;
-            public byte Resume;
-        }
-
+        // The caches of the memory being executed, switched together.
         public ICacheEntry* ICache;
         public XCacheEntry* XCache;
+        public BreakpointEntry* Breakpoints;
+        // Words with a breakpoint set (and TraceBias while the CPU is traced): while it is zero,
+        // nothing reads the breakpoint cache.
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
 
         // One entry per instruction word of main RAM, then of the BIOS, in UnifiedMemory.
         public static readonly ICacheEntry* CPU_RAM_Cache = (ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
@@ -36,7 +37,7 @@ namespace PX86.PS1Emulator.CPU
         public static readonly XCacheEntry* CPU_RAM_XCache = (XCacheEntry*)(UnifiedMemory.Base + MemoryLayout.XCACHE);
         public static readonly XCacheEntry* CPU_ROM0_XCache = CPU_RAM_XCache + RAM.SIZE_RAM / 4;
 
-        // Breakpoints in a cache of their own, read only while any is set (EnableBreakpoints).
+        // Breakpoints in a cache of their own, read only while any is set (BreakpointCount).
         public static readonly BreakpointEntry* CPU_RAM_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.BREAKPOINTS);
         public static readonly BreakpointEntry* CPU_ROM0_Breakpoints = CPU_RAM_Breakpoints + RAM.SIZE_RAM / 4;
 
@@ -52,6 +53,7 @@ namespace PX86.PS1Emulator.CPU
 
             ICache = CPU_ROM0_Cache;
             XCache = CPU_ROM0_XCache;
+            Breakpoints = CPU_ROM0_Breakpoints;
         }
 
         public void InvalidateICacheWrite(int index)

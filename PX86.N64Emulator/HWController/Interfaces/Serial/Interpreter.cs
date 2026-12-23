@@ -8,6 +8,7 @@ namespace PX86.N64Emulator.HWController
         {
             if (!toPif)
                 pif.ExecuteCommands(true);
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.DeviceAccess(DramAddress, (uint)TransferBytes, !toPif);
 
             for (uint i = 0; i < TransferBytes; i++)
             {

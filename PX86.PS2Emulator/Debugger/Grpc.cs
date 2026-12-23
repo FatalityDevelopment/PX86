@@ -12,7 +12,7 @@ using PX86.PS2Emulator.Memory;
 
 namespace PX86.PS2Emulator.Debugger;
 
-public sealed unsafe class Grpc(Program backend) : GrpcAdapter
+public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
 {
     public override string SystemId => "ps2";
     public override string Name => "PlayStation 2";
@@ -30,39 +30,83 @@ public sealed unsafe class Grpc(Program backend) : GrpcAdapter
             new("hi", 32, 33, Group: "special"), new("lo", 32, 34, Group: "special")], 3, InstructionBytes: 4)
     ];
 
+    public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
+        ("Playstation 2", [("bios", "bios_file", null)]);
     public override bool InstallsBreakpoints => true;
-    // IOP markers can be managed, but its current execution loops do not stop on them.
-    public override bool CanBreak(int processor) => processor == 0;
+    public override bool CanBreak(int processor) => processor is 0 or 1;
     public override int BreakpointCpu
     {
         get
         {
+            if (!backend.paused) return -1;
             var ee = EE.EE.instance;
-            return backend.paused && ee != null && ee.runState != null && ee.BreakpointCount != 0 &&
-                (uint)ee.runState->GlobalIndex < (uint)EE.EE.Entries(ee.JitICache) &&
-                ee.Breakpoints[ee.runState->GlobalIndex].Resume != 0 ? 0 : -1;
+            if (ee != null && ee.runState != null && ee.BreakpointResume != null &&
+                ee.BreakpointResume == ee.Breakpoints + ee.runState->GlobalIndex)
+                return 0;
+            var iop = IOP.IOP.instance;
+            if (iop != null && iop.runState != null && iop.BreakpointResume != null &&
+                iop.BreakpointResume == iop.Breakpoints + iop.runState->GlobalIndex)
+                return 1;
+            return -1;
         }
     }
     public override object BreakpointLock => Debugger.BreakPointLock;
-    public override Dictionary<uint, (byte Type, byte Flags)>[] Breakpoints => Debugger.BreakPoints;
-    public override bool SetBreakpoint(int processor, uint address) => Debugger.SetBreakPoint(processor, address, 1, 8);
-    public override bool RemoveBreakpoint(int processor, uint address) => Debugger.ClearBreakPoint(processor, address);
+    public override Dictionary<ulong, (byte Type, byte Flags)>[] Breakpoints => Debugger.BreakPoints;
+    public override bool SetBreakpoint(int processor, ulong key) => Debugger.SetBreakPoint(processor, key, 1, 8);
+    public override bool RemoveBreakpoint(int processor, ulong key) => Debugger.ClearBreakPoint(processor, key);
     public override bool ClearBreakpoints(int processor) => Debugger.ClearAllBreakPoints(processor);
+    public override ulong PhysicalKey(int processor, uint address)
+    {
+        uint bAddr = 0, pAddr = 0;
+        uint* backing = null;
+        if (processor == 0 && EE.EE.instance is { } ee && ee.tlb.TranslateAddress(address, ref bAddr, ref pAddr, ref backing) == 0 &&
+            backing == RAM.EE)
+            return (2UL << 32) | pAddr;
+        if (processor == 1 && IOP.IOP.instance is { } iop && iop.tlb.TranslateAddress(address, ref bAddr, ref pAddr, ref backing) == 0 &&
+            backing == RAM.IOP)
+            return (3UL << 32) | pAddr;
+        return 0;
+    }
 
     public override bool Running => backend.running;
+
+    // Memory watches: by EE address (ee: through its mapping as it stands) or by offset in a
+    // RAM; watched on every EE and IOP alias of those bytes.
+    public override bool SupportsWatches => true;
+    public override unsafe bool SetWatch(ulong id, int space, ulong address, ulong length, bool read, bool write)
+    {
+        if (backend.ee == null || length > uint.MaxValue) return false;
+        nint memory;
+        uint offset;
+        switch (space)
+        {
+            case 0:
+                if (!MemoryWatches.Resolve(backend.ee, (uint)address, out memory, out offset)) return false;
+                if (offset + length > backend.ee.tlb.table[(uint)address >> 12].size) return false;
+                break;
+            case 1: memory = (nint)RAM.EE; offset = (uint)address; break;
+            case 2: memory = (nint)RAM.IOP; offset = (uint)address; break;
+            case 3: memory = (nint)RAM.EE_SCRATCHPAD; offset = (uint)address; break;
+            default: return false;
+        }
+        return MemoryWatches.Add(new MemoryWatches.Watch(id, memory, offset, (uint)length, read, write, space, address));
+    }
+    public override bool RemoveWatch(ulong id) => MemoryWatches.Remove(id);
+    public override (ulong Id, int Space, ulong Address, ulong Length, bool Read, bool Write)[] Watches() =>
+        MemoryWatches.Snapshot().Select(w => (w.Id, w.Space, w.Address, (ulong)w.Length, w.Read, w.Write)).ToArray();
+    public override bool WatchHit(out ulong id, out ulong address, out int length, out bool write, out int cpu)
+    {
+        bool hit = MemoryWatches.Hit(out var watch, out address, out length, out write, out cpu);
+        id = watch.Id;
+        return hit;
+    }
     public override bool SupportsStep => true;
-    public override bool SupportsStepOver => true;
     public override bool SupportsGameplayControls => true;
     public override string Title => backend.gameTitle ?? "";
     public override string GamePath => backend.gameFile ?? "";
     public override string StatePath(int slot) => Program.StatePath(GamePath, slot);
 
-    public override bool Step(int processor, bool over)
-    {
-        if (!over) return Debugger.CpuStep(processor);
-        Debugger.CpuStepOver(processor);
-        return true;
-    }
+    public override bool Step(int processor) => Debugger.CpuStep(processor);
 
     public override MemorySpace[] Spaces { get; } = [new("ee", 0, 1UL << 32, true), new("ee-ram", 0, RAM.SIZE_EE, true, 0, false),
         new("iop-ram", 1, RAM.SIZE_IOP, true, 0x1C000000, false), new("scratchpad", 0, RAM.SIZE_EE_SCRATCHPAD, true, 0x70000000, false)];
@@ -80,7 +124,14 @@ public sealed unsafe class Grpc(Program backend) : GrpcAdapter
     }
 
     public override byte[] Read(uint address, byte length) => Debugger.Read(address, length);
-    public override bool Write(uint address, byte[] data) => Debugger.Write(address, data, (byte)data.Length);
+    public override bool Write(uint address, byte[] data)
+    {
+        // A GS readback still on its way would land on top of the write: the emulation thread
+        // makes it instead, after the readback.
+        if (address < RAM.SIZE_EE && GS.PS2Vulkan.DownloadsQueued && backend.running && !backend.paused)
+            return ((IConsoleDebugger)backend).WriteMemory(2, address, data);
+        return Debugger.Write(address, data, (byte)data.Length);
+    }
 
     public override bool AccessRegister(int processor, Register reg, Span<byte> bytes, bool writing)
     {
@@ -259,6 +310,7 @@ public sealed unsafe class Grpc(Program backend) : GrpcAdapter
     public override bool SupportsDiscInfo => true;
     public override string Serial => Cdvd.instance?.GetDiscSerialForKey() ?? "";
     public override float? Fps => (float?)PS2Vulkan.instance?.CurrentGeneratedFps;
+    public override float? Vbs => (float?)PS2Vulkan.instance?.CurrentVblankRate;
     public override bool SupportsStack => true;
     public override bool Stack(int processor, List<(uint Entry, uint PC, uint SP, uint Size)> frames)
     {
@@ -272,9 +324,9 @@ public sealed unsafe class Grpc(Program backend) : GrpcAdapter
     public override string Device => "dualshock2";
     public override Control[] Controls { get; } =
     [
-        new("up"), new("right"), new("down"), new("left"), new("triangle"), new("circle"),
-        new("cross"), new("square"), new("select"), new("start"), new("l1"), new("l2"),
-        new("r1"), new("r2"), new("l3"), new("r3"), new("l-stick-x", true), new("l-stick-y", true),
+        new("up", Pressure: true), new("right", Pressure: true), new("down", Pressure: true), new("left", Pressure: true), new("triangle", Pressure: true), new("circle", Pressure: true),
+        new("cross", Pressure: true), new("square", Pressure: true), new("select"), new("start"), new("l1", Pressure: true), new("l2", Pressure: true),
+        new("r1", Pressure: true), new("r2", Pressure: true), new("l3"), new("r3"), new("l-stick-x", true), new("l-stick-y", true),
         new("r-stick-x", true), new("r-stick-y", true)
     ];
 

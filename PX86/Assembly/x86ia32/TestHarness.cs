@@ -179,10 +179,12 @@ namespace PX86
                     {
                         ref readonly AssemblyForm form = ref forms[encoding];
                         probe.Clear();
-                        for (int i = 0; i < form.FixedLength; i++) probe[i] = (byte)(form.u32Value >> (i * 8));
+                        int prefix = form.MandatoryPrefix != 0 ? 1 : 0;
+                        if (prefix != 0) probe[0] = form.MandatoryPrefix;
+                        for (int i = 0; i < form.FixedLength; i++) probe[prefix + i] = (byte)(form.u32Value >> (i * 8));
                         // Pick a register ModR/M when allowed; memory-only forms use [BX+SI]/[EAX].
                         if ((form.Form & M) != 0 && form.ModConstraint != 1)
-                            probe[form.FixedLength - 1] |= 0xC0;
+                            probe[prefix + form.FixedLength - 1] |= 0xC0;
                         ICacheEntry op = default;
                         fixed (byte* source = probe)
                         {

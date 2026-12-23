@@ -7,7 +7,10 @@ namespace PX86.SNESEmulator.Debugger
     {
         internal static readonly object BreakPointLock = new();
         // CPU selectors: 0 = S-CPU, 1 = SMP, 2 = GSU. Preserve the supplied addresses.
-        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new(), new()];
+        // CPU selectors: 0 = S-CPU, 1 = SMP, 2 = GSU. Keyed (ulong)space << 32 | address: space 0 =
+        // a CPU address; 2 = ROM, 3 = WRAM, 4 = SRAM (S-CPU), 5 = ARAM, 6 = the IPL ROM (SMP),
+        // 7 = ROM, 8 = SRAM (GSU) offsets (Grpc.Spaces index + 1).
+        internal static readonly Dictionary<ulong, (byte Type, byte Flags)>[] BreakPoints = [new(), new(), new()];
 
         internal static SCPU.SCPU? scpu;
         internal static SMP.SMP? smp;
@@ -15,14 +18,65 @@ namespace PX86.SNESEmulator.Debugger
 
         public static bool CpuStep(int cpuIndex)
         {
-            if (cpuIndex == 0)
-                return scpu != null && scpu.runState != null && scpu.Exec1() == 0;
-            if (cpuIndex == 1)
-                return smp != null && smp.runState != null && smp.Exec1() == 0;
-            if (cpuIndex == 2)
-                return gsu != null && gsu.Exec1() == 0;
+            if (Pending) ApplyRequests();
+            if (MemoryWatches.Dirty) MemoryWatches.Apply();
+            // A memory watch stop held after its instruction: the step reports only its own hit.
+            MemoryWatches.ClearHit();
+            bool stepped = cpuIndex switch
+            {
+                0 => scpu != null && scpu.runState != null && scpu.Exec1() == 0,
+                1 => smp != null && smp.runState != null && smp.Exec1() == 0,
+                2 => gsu != null && gsu.Exec1() == 0,
+                _ => false
+            };
+            MemoryWatches.Stops();
+            return stepped;
+        }
 
-            return false;
+        // Something for the emulation thread between two slices: a trace that starts or ends, a
+        // save to write.
+        internal static volatile bool Pending;
+        private static TaskCompletionSource? flush;
+
+        internal static void ApplyRequests()
+        {
+            Pending = false;
+            Trace.Apply();
+            if (Interlocked.Exchange(ref flush, null) is not { } request) return;
+            try
+            {
+                scpu?.bus.cartridge.WriteSave(true);
+                request.SetResult();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { request.SetException(error); }
+        }
+
+        // The save written to its file, by the emulation thread while it runs; here while it does not.
+        internal static void FlushSave()
+        {
+            TaskCompletionSource request = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Program.instance?.running == true)
+            {
+                flush = request;
+                Pending = true;
+                for (int i = 0; i < 100; i++)
+                {
+                    if (Task.WaitAny([request.Task], 20) == 0)
+                    {
+                        request.Task.GetAwaiter().GetResult();
+                        return;
+                    }
+                    if (!Program.instance?.running == true) break;
+                }
+                // Taken after all: wait for it. Otherwise it is this thread's again.
+                if (Interlocked.CompareExchange(ref flush, null, request) != request)
+                {
+                    request.Task.GetAwaiter().GetResult();
+                    return;
+                }
+                if (Program.instance?.running == true) throw new InvalidOperationException("The console is busy: try again");
+            }
+            scpu?.bus.cartridge.WriteSave(true);
         }
 
         // Match PS2: skip the current instruction without executing it.
@@ -89,24 +143,63 @@ namespace PX86.SNESEmulator.Debugger
                         gsu.pipeline = (byte)gsu.GPr[GSU.GSUProcessor.TMP].u16;
                         gsu.GPr[GSU.GSUProcessor.TMP].u32 = scratch;
                     }
+                    gsu.PipelineAddress = ((uint)gsu.programBank << 16) | nextOpcode;
                     gsu.GPr[15].u16 += (ushort)width;
                     break;
                 }
             }
         }
 
+        // Sets (type 0 clears) one record in a breakpoint cache. False: nothing executes there.
+        private static bool Install(int cpuIndex, ulong key, byte bpType, byte bpFlags)
+        {
+            uint address = (uint)key;
+            int space = (int)(key >> 32);
+            if (cpuIndex == 0 && scpu != null)
+            {
+                var cartridge = scpu.bus.cartridge;
+                return space switch
+                {
+                    0 => address < 1 << 24 && scpu.SetBreakpoint(address, bpType, bpFlags),
+                    2 => address < (uint)cartridge.ROMSize && scpu.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_ROM + (int)address, bpType, bpFlags),
+                    3 => address < RAM.SIZE_WRAM && scpu.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_WRAM + (int)address, bpType, bpFlags),
+                    4 => address < (uint)cartridge.SRAMSize && scpu.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_SRAM + (int)address, bpType, bpFlags),
+                    _ => false
+                };
+            }
+            if (cpuIndex == 1 && smp != null)
+                return space switch
+                {
+                    0 => address <= 0xFFFF && smp.SetBreakpoint(address, bpType, bpFlags),
+                    5 => address < RAM.SIZE_ARAM && smp.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_ARAM + (int)address, bpType, bpFlags),
+                    6 => address < 0x40 && smp.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_IPL + (int)address, bpType, bpFlags),
+                    _ => false
+                };
+            if (cpuIndex == 2 && gsu != null)
+            {
+                var cartridge = gsu.bus.cartridge;
+                return space switch
+                {
+                    0 => address < 1 << 24 && gsu.SetBreakpoint(address, bpType, bpFlags),
+                    7 => address < (uint)cartridge.ROMSize && gsu.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_GSU_ROM + (int)address, bpType, bpFlags),
+                    8 => address < (uint)cartridge.SRAMSize && gsu.SetPhysicalBreakpoint(Memory.MemoryLayout.BREAKPOINT_GSU_SRAM + (int)address, bpType, bpFlags),
+                    _ => false
+                };
+            }
+            return false;
+        }
+
+        // A launch emptied the caches: every record goes back in.
         public static bool ReapplyBreakpoints()
         {
-            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
             lock (BreakPointLock)
             {
-                foreach (var breakpoints in BreakPoints)
-                {
-                    if (breakpoints.Count != 0)
-                        return false;
-                }
+                bool all = true;
+                for (int cpu = 0; cpu < BreakPoints.Length; cpu++)
+                    foreach (var breakpoint in BreakPoints[cpu])
+                        all &= Install(cpu, breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
+                return all;
             }
-            return true;
         }
 
         public static int ResetSystem()
@@ -114,25 +207,33 @@ namespace PX86.SNESEmulator.Debugger
             return Program.instance?.Restart() ?? -2;
         }
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
+        public static bool SetBreakPoint(int cpuIndex, ulong key, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
-            // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
+            {
+                if (!Install(cpuIndex, key, bpType, bpFlags))
+                    return false;
+                BreakPoints[cpuIndex][key] = (bpType, bpFlags);
+            }
 
             return true;
         }
 
-        public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
+        public static bool ClearBreakPoint(int cpuIndex, ulong key)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             lock (BreakPointLock)
-                return BreakPoints[cpuIndex].Remove(vAddr);
+            {
+                if (!BreakPoints[cpuIndex].Remove(key))
+                    return false;
+                Install(cpuIndex, key, 0, 0);
+                return true;
+            }
         }
 
         public static bool ClearAllBreakPoints(int cpuIndex)
@@ -141,7 +242,11 @@ namespace PX86.SNESEmulator.Debugger
                 return false;
 
             lock (BreakPointLock)
+            {
+                foreach (ulong key in BreakPoints[cpuIndex].Keys)
+                    Install(cpuIndex, key, 0, 0);
                 BreakPoints[cpuIndex].Clear();
+            }
 
             return true;
         }
@@ -158,7 +263,20 @@ namespace PX86.SNESEmulator.Debugger
             else if ((bank & 0x7f) < 0x40 && offset + length <= 0x2000)
                 offset = address & 0x1fff;
             else
-                return [];
+            {
+                // The cartridge, by the bus map; registers are not read.
+                if (scpu == null || offset + length > 0x10000)
+                    return [];
+                byte[] bytes = new byte[length];
+                for (uint i = 0; i < length; i++)
+                {
+                    ref MapEntry entry = ref scpu.bus.table[(address + i) >> 12];
+                    if (entry.mem8 == null || entry.size == 0)
+                        return [];
+                    bytes[i] = entry.mem8[(entry.pBase + (int)((address + i) & 0xfff)) % entry.size];
+                }
+                return bytes;
+            }
 
             if (offset + length > RAM.SIZE_WRAM)
                 return [];

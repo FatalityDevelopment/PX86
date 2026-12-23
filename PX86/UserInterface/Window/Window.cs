@@ -231,6 +231,7 @@ namespace PX86
                 if (SetWindowLong(hwnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP) == 0) return;
                 borderless = true;
                 sidePanel?.SetBorderless(true);
+                metricsWindow?.SetFullScreen(true);
             }
             RECT bounds = monitor.monitor;
             SetWindowPos(hwnd, IntPtr.Zero, bounds.left, bounds.top, bounds.right - bounds.left,
@@ -261,6 +262,7 @@ namespace PX86
             SetWindowPos(hwnd, IntPtr.Zero, windowedBounds.left, windowedBounds.top,
                 size.right - size.left, size.bottom - size.top, flags);
             sidePanel?.SetBorderless(false);
+            metricsWindow?.SetFullScreen(false);
         }
 
         private const uint WM_TOGGLE_DEBUGGER = 0x8010;
@@ -470,6 +472,8 @@ namespace PX86
         // UI is a separate host overlay; only HWND lifetime is managed here.
         public void SetUserInterface(UserInterface? ui)
         {
+            GameConsole.Recorder.Changed = NotifySidePanel;
+            GameConsole.Recorder.LoadOptions();
             lock (uiLock)
             {
                 requestedUI = ui;
@@ -623,6 +627,7 @@ namespace PX86
                 captionPlaying.SetActive(captionActive);
                 debuggerWindow = new DebuggerWindow(hwnd, () => sidePanel?.SetButtonState("Debugger", 0));
                 metricsWindow = new MetricsWindow(hwnd);
+                metricsWindow.SetFullScreen(borderless);
                 metricsWindow.SetText(Volatile.Read(ref pendingMetrics));
                 if (metricsRequestedVisible) metricsWindow.Show();
                 RefreshSidePanel();
@@ -717,6 +722,7 @@ namespace PX86
                     return IntPtr.Zero;
                 case WM_UPDATE_TOOLBAR:
                     RefreshSidePanel();
+                    sidePanel?.SyncCapture();
                     captionRates?.SetText(GameConsole.Recorder.Indicator + displayedRates);
                     captionPlaying?.Reposition();
                     return IntPtr.Zero;

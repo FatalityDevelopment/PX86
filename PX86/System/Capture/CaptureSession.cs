@@ -6,14 +6,25 @@ namespace PX86;
 // cross to an output worker. Stop a congested output before losing references.
 internal sealed class CaptureSession(string console, StreamDestination? destination, Action signal)
 {
-    internal readonly record struct Packet(byte[] Data, long Time, bool Video, bool Key);
+    internal readonly record struct Packet(byte[] Data, long Time, bool Video, bool Key, byte[]? Header = null);
     private readonly Channel<Packet> packets = Channel.CreateBounded<Packet>(new BoundedChannelOptions(256)
         { SingleReader = true, SingleWriter = false });
     private readonly CancellationTokenSource cancel = new();
     private volatile bool ready, started, stopped;
-    private long origin = -1, cutoff = long.MaxValue;
+    private long cutoff = long.MaxValue;
+    // The pipeline this output shows, and the one it changes to at that one's next keyframe.
+    // Each pipeline keeps its own clock; the shift continues this output's.
+    private readonly object feeding = new();
+    private volatile CapturePipeline? feed, next;
+    private long shift, floor, last = -1, lastWall;
+    private byte[]? header;
     internal Task Completion = Task.CompletedTask;
-    internal bool NeedsKey => ready && !stopped && Volatile.Read(ref origin) < 0;
+    internal bool NeedsKey(CapturePipeline pipeline) => ready && !stopped && next == pipeline;
+    internal bool Uses(CapturePipeline pipeline) => feed == pipeline || next == pipeline;
+    internal void Follow(CapturePipeline pipeline)
+    {
+        lock (feeding) next = pipeline == feed ? null : pipeline;
+    }
     internal bool Open => !stopped && Volatile.Read(ref cutoff) == long.MaxValue;
     internal string Status(string name) => name + (!Open ? " stopping  " : started ? "  " : " starting  ");
 
@@ -36,25 +47,40 @@ internal sealed class CaptureSession(string console, StreamDestination? destinat
         if (destination != null) cancel.CancelAfter(1500);
     }
 
-    internal void Push(Packet packet)
+    internal void Push(Packet packet, CapturePipeline from)
     {
         if (!ready || stopped) return;
-        if (origin < 0)
+        lock (feeding)
         {
-            if (!packet.Video || !packet.Key) return;
-            Volatile.Write(ref origin, packet.Time);
-        }
-        if (packet.Time < origin) return;
-        long end = Volatile.Read(ref cutoff);
-        if (packet.Time >= end)
-        {
-            if (!packet.Video) Stop();
-            return;
-        }
-        if (packets.Writer.TryWrite(packet with { Time = packet.Time - origin }))
-        {
-            if (!packet.Video && packet.Time + AacEncoder.Hop >= end) Stop();
-            return;
+            if (from == next)
+            {
+                if (!packet.Video || !packet.Key) return;
+                floor = last < 0 ? 0 : last + Math.Max(48000 / from.Fps, CapturePipeline.WallClock - lastWall);
+                shift = floor - packet.Time;
+                feed = from;
+                next = null;
+                byte[] config = from.Configuration.Task.Result!;
+                if (!config.AsSpan().SequenceEqual(header)) packet = packet with { Header = header = config };
+            }
+            else if (from != feed) return;
+            long time = packet.Time + shift;
+            if (time < floor) return;
+            long end = Volatile.Read(ref cutoff);
+            if (packet.Time >= end)
+            {
+                if (!packet.Video) Stop();
+                return;
+            }
+            if (packet.Video)
+            {
+                last = time;
+                lastWall = CapturePipeline.WallClock;
+            }
+            if (packets.Writer.TryWrite(packet with { Time = time }))
+            {
+                if (!packet.Video && packet.Time + AacEncoder.Hop >= end) Stop();
+                return;
+            }
         }
         packets.Writer.TryComplete(new IOException("Capture output could not keep up."));
         Stop();
@@ -77,6 +103,7 @@ internal sealed class CaptureSession(string console, StreamDestination? destinat
         {
             // Don't create an empty movie if stopped before the first keyframe.
             using var live = destination == null ? null : new RtmpClient(destination, config, cancel.Token);
+            header = config;
             ready = true;
             if (!packets.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult()) return;
             using var movie = destination == null
@@ -86,6 +113,7 @@ internal sealed class CaptureSession(string console, StreamDestination? destinat
             {
                 while (packets.Reader.TryRead(out var packet))
                 {
+                    if (packet.Header != null) live?.Configure(packet.Header, packet.Time);
                     if (packet.Video) output.Video(packet.Data, packet.Time, packet.Key);
                     else output.Audio(packet.Data, packet.Time);
                     if (!started) { started = true; signal(); }
@@ -103,13 +131,16 @@ internal sealed class CaptureSession(string console, StreamDestination? destinat
 
 internal interface ICaptureSink
 {
-    bool NeedsKey { get; }
-    void Publish(CaptureSession.Packet packet);
+    bool NeedsKey(CapturePipeline from);
+    // Whether an output shows this pipeline or is about to.
+    bool Shows(CapturePipeline from);
+    void Publish(CaptureSession.Packet packet, CapturePipeline from);
 }
 
 // The mixer produces packed guest samples. The capture worker owns all
-// resampling, transform coding and packet distribution.
-internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture source, int height, int fps, ulong bitrate)
+// resampling, transform coding and packet distribution. A pipeline with a screen draws its
+// own picture, only while an output shows it.
+internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? source, int height, int fps, ulong bitrate, StreamScreen? screen = null)
 {
     internal readonly int Width = height * 16 / 9, Height = height, Fps = fps;
     internal readonly TaskCompletionSource<byte[]?> Configuration = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -119,7 +150,9 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
     private long next;
     private volatile bool stopping;
     internal bool Stopping => stopping;
-    internal bool NeedsKey => recorder.NeedsKey;
+    internal bool NeedsKey => recorder.NeedsKey(this);
+    // Real time in audio samples: the clock of everything that is not a game.
+    internal static long WallClock => (long)(System.Diagnostics.Stopwatch.GetTimestamp() * (48000.0 / System.Diagnostics.Stopwatch.Frequency));
     internal void Stop() => stopping = true;
     internal bool Due(long pts)
     {
@@ -136,6 +169,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
     {
         try
         {
+            source ??= screen!.Open(Width, Height);
             var aac = new AacEncoder();
             float[] block = new float[AacEncoder.Hop * 2];
             Encoder = source.Attach(this, (uint)Width, (uint)Height, (uint)Fps, bitrate);
@@ -151,13 +185,27 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
                     deadline = Environment.TickCount64 + 1500;
                 }
                 if (deadline != 0 && (!Encoder.Busy || Environment.TickCount64 >= deadline)) break;
+                if (screen != null)
+                {
+                    if (recorder.Shows(this))
+                    {
+                        if (!stopping && WallClock >= next) screen.Draw();
+                    }
+                    else if (audio >= 0 && !Encoder.Busy)
+                    {
+                        // Shown again later: sound starts over there.
+                        audio = -1;
+                        primed = false;
+                        aac = new AacEncoder();
+                    }
+                }
                 if (!Encoder.Read(out byte[] data, out long time, out bool key))
                 {
                     Thread.Sleep(1);
                     continue;
                 }
                 if (audio < 0) audio = time;
-                recorder.Publish(new(Avc.Pack(data), time, true, key));
+                recorder.Publish(new(Avc.Pack(data), time, true, key), this);
                 end = time + 48000 / Fps;
                 // Allow for the playback callback and one overlapping AAC window.
                 while (audio + 2 * AacEncoder.Hop <= time - 2048)
@@ -177,7 +225,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
                 }
                 if (audio + AacEncoder.Hop < end) pcm.Read(block, audio + AacEncoder.Hop);
                 else Array.Clear(block);
-                recorder.Publish(new(aac.Encode(block), audio, false, false));
+                recorder.Publish(new(aac.Encode(block), audio, false, false), this);
                 audio += AacEncoder.Hop;
             }
         }
@@ -185,7 +233,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
         {
             stopping = true;
             Configuration.TrySetResult(null);
-            lock (source)
+            if (source != null) lock (source)
             {
                 if (Encoder != null)
                 {
@@ -193,6 +241,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture sourc
                     Encoder = null;
                 }
             }
+            screen?.Dispose();
         }
     }
 }

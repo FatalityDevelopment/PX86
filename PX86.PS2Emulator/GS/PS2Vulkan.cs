@@ -553,9 +553,14 @@ namespace PX86.PS2Emulator.GS
         public void RequestSameScaleRebuild() => Interlocked.Or(ref vkSameScaleRebuildRequested, 2);
 
         // GIF CTRL.RST invalidates bindings but does not discard enhanced pixels.
+        // In stream order: the first draw or present after it takes the request.
         public void NotifyGifReset()
         {
-            SyncFront();
+            if (QueueFront)
+            {
+                QueueSimple(FrontRecord.GifReset);
+                return;
+            }
             if (vkEnabled && vkRenderer != null)
                 Interlocked.Or(ref vkSameScaleRebuildRequested, 1);
         }
@@ -724,7 +729,9 @@ namespace PX86.PS2Emulator.GS
             Vulkan.VkHardwareRenderer renderer = vkRenderer;
             if (renderer == null)
                 return;
+            FinishDownloads();
             SyncFront();
+            downloadCounted = false;
             renderer.DeferredUploadsPending = false;
             vkPendCount = 0;
             vkFrameActive = false;
@@ -921,6 +928,7 @@ namespace PX86.PS2Emulator.GS
             gsFinishPending = false;
             gsFinishFired = false;
             bitbltbuf = trxpos = trxreg = trxdir = 0;
+            downloadCounted = false;
             trxRemainingPixels = trxDstBaseBytes = trxDstWidthPixels = trxDstX = trxDstY = trxWidth = trxHeight = trxWriteX = trxWriteY = trxDstPsm = 0;
             trxSrcBaseBytes = trxSrcWidthPixels = trxSrcX = trxSrcY = trxSrcPsm = 0;
             trxDstBlockBase = trxDstGsWidth = 0;
@@ -1195,7 +1203,6 @@ namespace PX86.PS2Emulator.GS
             q->PalMode = video.IsPalMode ? 1 : 0;
             q->RequestedLines = Vulkan.VkSurfaceCache.RequestedRenderLines;
             q->RequestedScale = Vulkan.VkSurfaceCache.RequestedRenderScale;
-            q->RebuildRequests = Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
             q->DumpLabel = Diagnostics.Headless.ClaimDump();
             q->ClearDirty = clearDirty ? 1 : 0;
             q->Producer = Environment.CurrentManagedThreadId;
@@ -1244,7 +1251,7 @@ namespace PX86.PS2Emulator.GS
             try
             {
                 presented = PresentVulkanFrame(in q->Display, q->Smode1, q->PalMode != 0, q->RequestedLines,
-                    q->RequestedScale, q->RebuildRequests, q->DumpLabel, imageRowsAfter: true);
+                    q->RequestedScale, q->DumpLabel, imageRowsAfter: true);
             }
             finally
             {
@@ -1269,7 +1276,7 @@ namespace PX86.PS2Emulator.GS
             public ulong Smode1;
             public int PalMode, RequestedLines;
             public float RequestedScale;
-            public int RebuildRequests, DumpLabel, ClearDirty, Producer;
+            public int DumpLabel, ClearDirty, Producer;
             public uint Mxcsr;
         }
 
@@ -1337,7 +1344,7 @@ namespace PX86.PS2Emulator.GS
             {
                 int dumpLabel = Diagnostics.Headless.ClaimDump();
                 if (PresentVulkanFrame(in pendingVulkanDisplay, state.SMODE1, video.IsPalMode,
-                        Vulkan.VkSurfaceCache.RequestedRenderLines, Vulkan.VkSurfaceCache.RequestedRenderScale, -1, dumpLabel))
+                        Vulkan.VkSurfaceCache.RequestedRenderLines, Vulkan.VkSurfaceCache.RequestedRenderScale, dumpLabel))
                     pendingVulkanVblankPresent = false;
                 else
                     Diagnostics.Headless.RepostDump(dumpLabel);
@@ -1348,14 +1355,13 @@ namespace PX86.PS2Emulator.GS
         // (SMODE1, PAL) as they stood when it was decided, the pending primitives and image rows
         // flushed, a render-scale change ordered before it, and the present job. Runs where the
         // front end runs -- inline after a drain, or as a queued Present record on the worker.
-        // False when the renderer could not begin a frame (nothing done). rebuildArg < 0: read
-        // the same-scale rebuild request here.
+        // False when the renderer could not begin a frame (nothing done).
         // imageRowsAfter: the received IMAGE rows are not published here; the caller publishes them
         // after the present -- where the inline present's FlushVulkanImageTransferRowsForGifInterleave
         // lands: queued as a record from the emulation thread, it runs on the worker after the
         // present's jobs, with the frame already ended.
         private bool PresentVulkanFrame(in VulkanDisplaySnapshot display, ulong smode1, bool palMode,
-            int requestedLines, float requestedScale, int rebuildArg, int dumpLabel, bool imageRowsAfter = false)
+            int requestedLines, float requestedScale, int dumpLabel, bool imageRowsAfter = false)
         {
             if (!VulkanBeginIfNeeded())
                 return false;
@@ -1550,7 +1556,7 @@ namespace PX86.PS2Emulator.GS
             // PCRTC mode writes do not always have a subsequent GS primitive.
             // Ensure their cache rebuild is ordered before a presentation too;
             // otherwise a static Browser frame can retain the previous mode.
-            int rebuildRequests = rebuildArg >= 0 ? rebuildArg : Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
+            int rebuildRequests = Interlocked.Exchange(ref vkSameScaleRebuildRequested, 0);
             bool forceSameScale = rebuildRequests != 0;
             bool forceRebuild = (rebuildRequests & 2) != 0;
             int modeLines = vkC1.Enabled ? vkC1.PictureLines :
@@ -1759,7 +1765,8 @@ namespace PX86.PS2Emulator.GS
             }
             // A video-timing register rewritten with the value it holds (SMODE2 every frame)
             // changes nothing a queued record reads; the timing update itself is this thread's.
-            if (off != GS_IMR && (off != GS_CSR || (value & CSR_RESET) != 0) &&
+            // BUSDIR and SIGLBLID are this thread's alone, like IMR.
+            if (off != GS_IMR && off != GS_BUSDIR && off != GS_SIGLBLID && (off != GS_CSR || (value & CSR_RESET) != 0) &&
                 !(off >= 0x0010 && off <= 0x0060 && TimingRegister(off) == value))
                 SyncFront();
             ApplyPrivilegedWrite(off, value);
@@ -2120,6 +2127,12 @@ namespace PX86.PS2Emulator.GS
                 if (!FrontAdPairsGuestVisible(words + payloadIndex, qwordCount))
                 {
                     QueueWords(FrontRecord.Ad, words + payloadIndex, qwordCount);
+                    return;
+                }
+                if (TryCountDownload(words + payloadIndex, qwordCount))
+                {
+                    QueueWords(FrontRecord.Ad, words + payloadIndex, qwordCount);
+                    downloadCountedTail = frontQueueIndex[0];
                     return;
                 }
                 SyncFront();
@@ -2615,19 +2628,7 @@ namespace PX86.PS2Emulator.GS
 
         private Vulkan.VkHwVertex VkMakeVertex(in GSVertex v)
         {
-            return new Vulkan.VkHwVertex
-            {
-                X = v.FixedX,
-                Y = v.FixedY,
-                Z = v.Z,
-                Rgba = v.Color,      // GS native bytes; alpha domain handled in-shader (0x80 = 1.0)
-                S = v.S,
-                T = v.T,
-                Q = v.Q,
-                U = unchecked((uint)v.U),
-                V = unchecked((uint)v.V),
-                Fog = v.Fog,
-            };
+            return Vulkan.VkHwVertex.From(in v);
         }
 
         private int CurrentVulkanPictureLines()
@@ -3299,6 +3300,8 @@ namespace PX86.PS2Emulator.GS
 
         private unsafe void SetTrxdir(ulong value)
         {
+            if (QueueFront)
+                downloadCounted = false;         // run here, after a drain: the real state counts
             if (noRender)
             {
                 trxdir = value;
@@ -3400,7 +3403,11 @@ namespace PX86.PS2Emulator.GS
         // first so queued register/IMAGE traffic lands before we sample VRAM.
         public unsafe void ReadImageDownloadQwords(uint* dest, int destWordIndex, int qwords)
         {
-            SyncFront();
+            if (QueueFront)
+            {
+                SyncFront();
+                downloadCounted = false;
+            }
             int wordsWanted = qwords << 2;
             if (trxDownloadStream != null)
             {
@@ -3510,6 +3517,8 @@ namespace PX86.PS2Emulator.GS
 
         public unsafe uint PendingImageDownloadQwords()
         {
+            if (DownloadQwordsKnown(out uint known))
+                return known;
             SyncFront();
             if (trxDownloadStream != null)
                 return (trxDownloadWords - trxDownloadPos + 3u) >> 2;
@@ -3879,7 +3888,7 @@ namespace PX86.PS2Emulator.GS
             {
                 if (host.WindowHandle == IntPtr.Zero)
                     throw new InvalidOperationException("Vulkan upload needs an available render window.");
-                Thread.Sleep(1);
+                Thread.SpinWait(20);
             }
             FlushVulkanImageTransferRowsForGifInterleave();
         }

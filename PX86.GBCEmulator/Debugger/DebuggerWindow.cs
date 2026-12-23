@@ -24,17 +24,19 @@ namespace PX86.GBCEmulator
             ("Palette", 0x0000u, Memory.RAM.SIZE_Palette, 0),
             ("BIOS", 0x0000u, bus.ram.BIOS.Length * 1, 0),
             ("CPU Registers", 0x00000000u, bus.ram.CPU_REGISTERS.Length * 1, 0),
+            ("Save RAM", 0xA000u, bus.cartridge.SaveSize, 0),
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) =>
-            processor == 0 && cpu != null && cpu.runState != null ? cpu.Position : ulong.MaxValue;
+            processor != 0 || cpu == null || cpu.runState == null ? ulong.MaxValue
+                : Debugger.MemoryWatches.Asking(out uint pc) ? pc : cpu.Position;
 
         byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
         {
             if (processor != 0 || cpu == null || cpu.runState == null || bus == null ||
                 address > ushort.MaxValue || length < 1 || length > 4096) return [];
             byte[] bytes = new byte[length];
-            for (int i = 0; i < length; i++) bytes[i] = bus.Read((ushort)(address + (uint)i));
+            for (int i = 0; i < length; i++) bytes[i] = bus.Read((ushort)(address + (uint)i), true);
             return bytes;
         }
 
@@ -71,6 +73,10 @@ namespace PX86.GBCEmulator
                 case 6:
                     if ((ulong)offset + (uint)length > (ulong)bus.ram.CPU_REGISTERS.Length * 1) return [];
                     Buffer.BlockCopy(bus.ram.CPU_REGISTERS, (int)offset, data, 0, length);
+                    return data;
+                case 7:
+                    if ((ulong)offset + (uint)length > (ulong)bus.cartridge.SaveSize) return [];
+                    Buffer.BlockCopy(bus.cartridge.Save, (int)offset, data, 0, length);
                     return data;
                 default: return [];
             }
@@ -130,6 +136,11 @@ namespace PX86.GBCEmulator
                     if ((ulong)offset + (uint)data.Length > (ulong)bus.ram.CPU_REGISTERS.Length * 1) return false;
                     Buffer.BlockCopy(data, 0, bus.ram.CPU_REGISTERS, (int)offset, data.Length);
                     return true;
+                case 7:
+                    if ((ulong)offset + (uint)data.Length > (ulong)bus.cartridge.SaveSize) return false;
+                    Buffer.BlockCopy(data, 0, bus.cartridge.Save, (int)offset, data.Length);
+                    bus.cartridge.Dirty = true;
+                    return true;
                 default: return false;
             }
         }
@@ -174,14 +185,14 @@ namespace PX86.GBCEmulator
             return true;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
-            List<(int Processor, uint Address, byte Type, byte Flags)> entries = new();
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new();
             lock (Debugger.Debugger.BreakPointLock)
             {
                 for (int i = 0; i < Debugger.Debugger.BreakPoints.Length; i++)
                     foreach (var point in Debugger.Debugger.BreakPoints[i])
-                        entries.Add((i, point.Key, point.Value.Type, point.Value.Flags));
+                        entries.Add((i, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
             }
             entries.Sort((a, b) => a.Processor != b.Processor ? a.Processor.CompareTo(b.Processor) : a.Address.CompareTo(b.Address));
             return entries.ToArray();

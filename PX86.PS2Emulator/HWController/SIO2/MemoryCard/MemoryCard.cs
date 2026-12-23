@@ -107,6 +107,21 @@ namespace PX86.PS2Emulator.HWController.SIO2
             currentSector = 0;
             sectorOffset = 0;
             ResetPS1State();
+            swapped = false;
+        }
+
+        // A card put in the place of another: the slot answers as empty for a second first. The
+        // console asks a card what it is only after it found none there.
+        private bool swapped;
+        private ulong swappedAt;
+        internal bool HasCard => defaultInserted;
+
+        internal void Swap()
+        {
+            if (!defaultInserted) return;
+            swapped = true;
+            swappedAt = PX86.PS2Emulator.GS.PS2Vulkan.instance.VBlankStartCount;
+            Inserted = false;
         }
 
         // Directory-backed cards remain memory-backed during SIO2 traffic.

@@ -10,7 +10,7 @@ namespace PX86.PS2Emulator.VU.VU0
         {
             // These buffers are pinned and referenced directly by emitted code.
             // Clear their contents, never replace the arrays or native state pointer.
-            Array.Clear(RAM.CPU_REGISTERS_VU0);
+            new Span<byte>(RAM.CPU_REGISTERS_VU0, RAM.SIZE_CPU_REGISTERS_VU0).Clear();
             Array.Clear(RAM.VU0_CODE);
             Array.Clear(RAM.VU0_DATA);
             System.Runtime.InteropServices.NativeMemory.Clear(runState, (nuint)sizeof(RuntimeState));
@@ -90,7 +90,7 @@ namespace PX86.PS2Emulator.VU.VU0
 
         public byte[] DumpState()
         {
-            int registerBytes = RAM.CPU_REGISTERS_VU0.Length * sizeof(uint);
+            int registerBytes = RAM.SIZE_CPU_REGISTERS_VU0;
             int codeBytes = RAM.VU0_CODE.Length * sizeof(uint);
             int dataBytes = RAM.VU0_DATA.Length * sizeof(uint);
             int cacheBytes = (VU_ICache.Length + 7) / 8;
@@ -98,7 +98,7 @@ namespace PX86.PS2Emulator.VU.VU0
             byte[] data = new byte[registerBytes + codeBytes + dataBytes + ExecutionStateSize + cacheBytes];
             int offset = 0;
 
-            Buffer.BlockCopy(RAM.CPU_REGISTERS_VU0, 0, data, offset, registerBytes);
+            new Span<byte>(RAM.CPU_REGISTERS_VU0, registerBytes).CopyTo(data.AsSpan(offset));
             offset += registerBytes;
 
             Buffer.BlockCopy(RAM.VU0_CODE, 0, data, offset, codeBytes);
@@ -158,12 +158,12 @@ namespace PX86.PS2Emulator.VU.VU0
 
         public void LoadState(byte[] stateData)
         {
-            int registerBytes = RAM.CPU_REGISTERS_VU0.Length * sizeof(uint);
+            int registerBytes = RAM.SIZE_CPU_REGISTERS_VU0;
             int codeBytes = RAM.VU0_CODE.Length * sizeof(uint);
             int dataBytes = RAM.VU0_DATA.Length * sizeof(uint);
             int offset = 0;
 
-            Buffer.BlockCopy(stateData, offset, RAM.CPU_REGISTERS_VU0, 0, registerBytes);
+            stateData.AsSpan(offset, registerBytes).CopyTo(new Span<byte>(RAM.CPU_REGISTERS_VU0, registerBytes));
             offset += registerBytes;
 
             Buffer.BlockCopy(stateData, offset, RAM.VU0_CODE, 0, codeBytes);

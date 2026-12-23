@@ -36,7 +36,7 @@ namespace PX86.PS2Emulator.EE
 
         public TLB tlb = new TLB(0);
 
-        private GCHandle _gprPin, _hiloPin, _hilo1Pin, _cprPin, _fprPin, _fcrPin, _faccPin, _branchPin, _v0Ptr, _memMapPtr;
+        private GCHandle _gprPin, _hiloPin, _hilo1Pin, _cprPin, _fprPin, _fcrPin, _faccPin, _branchPin, _memMapPtr;
 
         public Register128* GPrPtr;
         public Register128* HIloSAPtr;
@@ -178,8 +178,9 @@ namespace PX86.PS2Emulator.EE
             CPr[18] = 0x00000000; // WatchLo
             CPr[19] = 0x00000000; // WatchHi
             CPr[20] = 0x00000000; // XContext
-            CPr[26] = 0x00000000; // ECC
-            CPr[27] = 0x00000000; // CacheErr
+            CPr[25] = 0x00000000; // PCCR
+            CPr[26] = 0x00000000; // PCR0
+            CPr[27] = 0x00000000; // PCR1
             CPr[28] = 0x00000000; // TagLo
             CPr[29] = 0x00000000; // TagHi
             CPr[30] = 0x00000000; // ErrorEPC

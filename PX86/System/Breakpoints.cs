@@ -14,4 +14,22 @@ namespace PX86
         Reserved7 = 1 << 6,         // Bit 7
         Reserved8 = 1 << 7          // Bit 8
     }
+
+    // One per executable address unit of a CPU's code memory, in that CPU's breakpoint cache
+    // (Unified Memory). OpType 0 = none. Which breakpoint a CPU paused at (to run its opcode on
+    // resume) is the CPU's own BreakpointResume, never a byte of the entry.
+    public struct BreakpointEntry
+    {
+        public byte OpType; // BPOperation
+        public byte Flags;  // BPFlags
+    }
+
+    // Breakpoint operations, the same numbers on every CPU (up to 255).
+    public static class BPOperation
+    {
+        public const byte Pause = 0x01;
+        public const byte RegDump = 0x02;
+        public const byte StackTrace = 0x03;
+        public const byte MemDump = 0x04;
+    }
 }

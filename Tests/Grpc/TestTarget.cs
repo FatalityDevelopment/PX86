@@ -28,9 +28,9 @@ sealed class TestTarget : GrpcAdapter, IConsoleBackend, IConsoleDebugger
     }
 
     public override object BreakpointLock => this;
-    public override Dictionary<uint, (byte Type, byte Flags)>[] Breakpoints { get; } = [new()];
-    public override bool SetBreakpoint(int cpu, uint address) => false;
-    public override bool RemoveBreakpoint(int cpu, uint address) => false;
+    public override Dictionary<ulong, (byte Type, byte Flags)>[] Breakpoints { get; } = [new()];
+    public override bool SetBreakpoint(int cpu, ulong key) => false;
+    public override bool RemoveBreakpoint(int cpu, ulong key) => false;
     public override bool ClearBreakpoints(int cpu) => false;
 
     public GrpcAdapter Grpc => this;
@@ -39,7 +39,7 @@ sealed class TestTarget : GrpcAdapter, IConsoleBackend, IConsoleDebugger
     public override bool SupportsGameplayControls => true;
     public uint Steps { get; private set; }
     public ulong ExecutionPC(int processor) => Steps;
-    public override bool Step(int processor, bool over)
+    public override bool Step(int processor)
     {
         Steps++;
         return true;
@@ -73,6 +73,6 @@ sealed class TestTarget : GrpcAdapter, IConsoleBackend, IConsoleDebugger
     bool IConsoleDebugger.WriteMemory(int i, uint offset, byte[] data) => false;
     string IConsoleDebugger.ReadRegisters(int i) => "";
     bool IConsoleDebugger.WriteRegister(int i, string name, string value) => false;
-    (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints() => [];
+    (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints() => [];
     string IConsoleDebugger.Disassemble(int i, byte[] data, int offset, out int width) => throw new NotSupportedException();
 }

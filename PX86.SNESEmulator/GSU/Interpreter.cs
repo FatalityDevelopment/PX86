@@ -72,6 +72,8 @@ namespace PX86.SNESEmulator.GSU
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             if (runState == null)
                 return HardwareUnavailable;
 
@@ -94,6 +96,8 @@ namespace PX86.SNESEmulator.GSU
                     return 1;
             }
 
+            uint followed = Follow();
+            if (BreakpointCount != 0 && followed < Started) Debugger.Trace.Instruction(2, followed);
             byte opcode = pipeline;
             int fetchResult = bus.Read_GSU(this, ((uint)programBank << 16) | GPr[15].u16, OPCODE, 8);
             if (fetchResult < 0)
@@ -184,6 +188,21 @@ namespace PX86.SNESEmulator.GSU
                         break;
                     if ((programBank == 0x70 || programBank == 0x71) && (screenMode & 0x08) == 0)
                         break;
+                }
+
+                if (BreakpointCount != 0)
+                {
+                    uint address = Position;
+                    BreakpointEntry* breakpoint = PipelineAddress == Started ? null : BreakpointAt(address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X6}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    address = Follow();
+                    if (address < Started) Debugger.Trace.Instruction(2, address);
                 }
 
                 byte opcode = pipeline;

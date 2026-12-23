@@ -30,11 +30,18 @@ namespace PX86.NESEmulator.CPU
         private readonly byte[] instructionBytes = new byte[3];
         private readonly byte[] instructionWidths = new byte[256];
         private M6502.ICacheEntry* decodeCache;
+        // The breakpoint cache (MemoryLayout.BREAKPOINT_*), read only while any is set.
+        public BreakpointEntry* Breakpoints;
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
 
         public void Dispose()
         {
             if (runState != null) NativeMemory.Free(runState);
             decodeCache = null;
+            Breakpoints = BreakpointResume = null;
             runState = null;
         }
 
@@ -47,6 +54,7 @@ namespace PX86.NESEmulator.CPU
         {
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
             decodeCache = (M6502.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
             // Use the authoritative assembly decoder once to cache instruction widths.
             byte[] probe = new byte[3];
@@ -72,6 +80,9 @@ namespace PX86.NESEmulator.CPU
             irqMaskAtPoll = -1;
             pageCrossed = immediateMode = accumulatorMode = false;
             extraCycles = 0;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(0);
+            BreakpointResume = null;
             bus.Advance(7);
             runState->Address = (ushort)(bus.Read(0xFFFC) | (bus.Read(0xFFFD) << 8));
             runState->GlobalIndex = runState->Address;

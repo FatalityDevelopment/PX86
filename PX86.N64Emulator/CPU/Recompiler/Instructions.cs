@@ -823,7 +823,6 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void TlbOperation(int op)
         {
-            Diagnostics.CountTlbOp++; // DIAG
             CPU cpu = _cpu;
             ulong* cpr = cpu.CPr;
             switch (op)
@@ -1259,7 +1258,6 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int MemoryLoad(ulong address, int op, int rt)
         {
-            Diagnostics.CountLoad++; if ((long)address >= 0) Diagnostics.CountLoadKuseg++; // DIAG
             CPU cpu = _cpu;
             Bus bus = cpu.bus;
             CPU.Register* gpr = cpu.GPr;
@@ -1350,7 +1348,6 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int MemoryStore(ulong address, int op, int rt)
         {
-            Diagnostics.CountStore++; if ((long)address >= 0) Diagnostics.CountStoreKuseg++; // DIAG
             CPU cpu = _cpu;
             Bus bus = cpu.bus;
             CPU.Register* gpr = cpu.GPr;
@@ -1532,6 +1529,24 @@ namespace PX86.N64Emulator
                         x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
                         int ok = x.JzRel32Placeholder();
                         x.PatchRel32(ok, path.Resume);
+                        // A debugger memory watch stopped the access: the machine holds before
+                        // this instruction, the ones ahead retired; a delay slot's holds at its
+                        // branch, which gives back its tick (when it retired in this run).
+                        x.Cmp32Imm(X64Reg.RAX, CPU.BreakPointOperation);
+                        int notWatch = x.JnzRel32Placeholder();
+                        if (path.DelaySlot)
+                        {
+                            x.MovMem8Imm8(p.IsBranchingBase, RunStateBranchPending, 0);
+                            x.Cmp64(p.Count, p.IsBranchingBase, RunStateRandomAnchor);
+                            int notThisRun = x.JbeRel32Placeholder();
+                            x.Add64Imm(p.Count, -1);
+                            x.PatchRel32(notThisRun, x.Position);
+                        }
+                        x.MovReg64Imm64(X64Reg.RAX, path.DelaySlot ? faultIndex - 1 : faultIndex);
+                        x.MovMem64(p.IsBranchingBase, RunStateGlobalIndex, X64Reg.RAX);
+                        x.MovEaxImm32(CPU.BreakPointOperation);
+                        X86BlockEmitter.EmitReturnEaxBlock(x, p);
+                        x.PatchRel32(notWatch, x.Position);
                         if (path.DelaySlot)
                             x.MovMem8Imm8(p.IsBranchingBase, RunStateBranchPending, 1);
                         x.MovReg32Reg32(X64Reg.R8, X64Reg.RAX);

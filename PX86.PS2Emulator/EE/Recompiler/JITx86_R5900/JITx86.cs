@@ -39,11 +39,6 @@ namespace PX86.PS2Emulator.EE
         // not affected by this switch -- footer labels are CALL-only.
         public static bool RetainInlinedJumpsInJalBodies = true;
 
-        // Memory base reuse. When false EVERY load/store performs a full MapEntry
-        // resolve: no cached MapEntry* slot, no range revalidation, no lineage seed.
-        // Restored after the memory-card bisect. Reuse remains runtime-validated
-        // and is invalidated whenever the architectural base GPR is modified.
-        public static bool EnableMemoryBaseReuse = true;
 
         // Cumulative compile-time diagnostic: number of memory instructions emitted as
         // a resolved-base reuse after an earlier access through the same unchanged base.
@@ -227,7 +222,7 @@ namespace PX86.PS2Emulator.EE
             if (t == null || t == CodePageTable || CodePageTableCount == CodePageTables.Length)
                 return;
             long nd = (long)t - (long)NativeVu0Registers;
-            if (nd <= int.MinValue / 2 || nd >= int.MaxValue / 2)
+            if (!InNearReach(nd))
                 return;
             if (CodePageTable != null)
                 for (int i = 0; i < CodePageCount; i++)
@@ -250,7 +245,7 @@ namespace PX86.PS2Emulator.EE
         {
             EnsureCodePageTable();
             long d = (long)CodePageTable - (long)NativeVu0Registers;
-            if (CodePageTable != null && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+            if (CodePageTable != null && NativeVu0Registers != 0 && InNearReach(d))
             {
                 disp = (int)d;
                 return true;
@@ -319,13 +314,13 @@ namespace PX86.PS2Emulator.EE
 
 
 
-        // Zeroing both masks routes every emitted access through
-        // EmitResolveMapEntryAddressShared: no cached MapEntry* slot, no lineage seed.
+        // No memory base reuse: every access goes through its page's table entry (or resolves its
+        // MapEntry), so a debugger memory watch (Debugger.MemoryWatches) sees every access to a
+        // watched page. A reused base's range check spans its whole region, and the one-lookup
+        // load/store tables made it no faster (measured 2026-12-21: GoW II +3%, Ratchet +3% with
+        // it off).
         private static void ApplyMemoryBaseReusePolicy(X64RegPlan p)
         {
-            if (EnableMemoryBaseReuse)
-                return;
-
             p.MemoryResolveCacheMask = 0;
             p.DirectMemoryReuseMask = 0;
             p.DirectMemorySeedMask = 0;
@@ -366,6 +361,7 @@ namespace PX86.PS2Emulator.EE
         internal const int TlbMapEntryMem16Offset = 12;
         internal const int TlbMapEntryMem32Offset = 12;
         internal const int TlbMapEntryICacheOffset = 20;
+        internal const int TlbMapEntryWatchSlotOffset = 28;
         internal const int TlbMapEntryMem64Offset = 12;
         internal static readonly int TlbMapEntrySize = sizeof(PX86.PS2Emulator.Memory.TLB.MapEntry);
 
@@ -481,7 +477,17 @@ namespace PX86.PS2Emulator.EE
         internal static ulong NativeVu0MacUnderOverLookup;
         internal static ulong NativeVu0ClipBitsLookup;
         internal static ulong NativeVu0DestMaskLookup;
+        // Whether a displacement off a table's base register reaches: 32 signed bits, less
+        // room for the index added to it (Vu0NearMemory holds the tables within this).
+        internal const long NearReach = 0x78000000;
+        internal static bool InNearReach(long displacement) => displacement > -NearReach && displacement < NearReach;
+
         internal static ulong NativeVu0PackedClampConstants;
+        // The FMAC macros' constants just below the register file (Vu0NearMemory keeps
+        // that space free): a one-byte displacement off RBP in every macro add.
+        internal const int Vu0NearExponent = -0x40, Vu0NearMinusOne = -0x30, Vu0NearShiftMax = -0x20, Vu0NearZero = -0x10,
+            Vu0NearOne = -0x50;
+
 
         private static readonly int[] Vu0PackedClampConstants =
         {
@@ -520,6 +526,14 @@ namespace PX86.PS2Emulator.EE
 
             ulong baseRegisters = (ulong)registers;
             NativeVu0Registers = baseRegisters;
+            for (int lane = 0; lane < 4; lane++)
+            {
+                ((uint*)((byte*)registers + Vu0NearExponent))[lane] = 0x7F800000;
+                ((float*)((byte*)registers + Vu0NearMinusOne))[lane] = -1.0f;
+                ((uint*)((byte*)registers + Vu0NearShiftMax))[lane] = 23u << 23;
+                ((uint*)((byte*)registers + Vu0NearZero))[lane] = 0;
+                ((float*)((byte*)registers + Vu0NearOne))[lane] = 1.0f;
+            }
             NativeVu0VF = baseRegisters + (ulong)Vu0RegistersVFOffset;
             NativeVu0VI = baseRegisters + (ulong)Vu0RegistersVIOffset;
             NativeVu0ACC = baseRegisters + (ulong)Vu0RegistersACCOffset;
@@ -665,15 +679,16 @@ namespace PX86.PS2Emulator.EE
             0x82, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3
         };
 
-        private static GCHandle _vu0MacSignLookupHandle;
-        private static GCHandle _vu0MacZeroLookupHandle;
-        private static GCHandle _vu0MacStatusLookupHandle;
-        private static GCHandle _vu0MacCombinedLookupHandle;
-        private static GCHandle _vu0MacStatusCombinedLookupHandle;
-        private static GCHandle _vu0MacUnderOverLookupHandle;
-        private static GCHandle _vu0ClipBitsLookupHandle;
-        private static GCHandle _vu0DestMaskLookupHandle;
-        private static GCHandle _vu0PackedClampConstantsHandle;
+        // The lookups' copies in VU0's near range, made once: the emitted code's operands.
+        private static readonly ulong vu0MacSignLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacSignLookup);
+        private static readonly ulong vu0MacZeroLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacZeroLookup);
+        private static readonly ulong vu0MacStatusLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacStatusLookup);
+        private static readonly ulong vu0MacCombinedLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacCombinedLookup);
+        private static readonly ulong vu0MacStatusCombinedLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacStatusCombinedLookup);
+        private static readonly ulong vu0MacUnderOverLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0MacUnderOverLookup);
+        private static readonly ulong vu0ClipBitsLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0ClipBitsLookup);
+        private static readonly ulong vu0DestMaskLookupNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0DestMaskLookup);
+        private static readonly ulong vu0PackedClampConstantsNear = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(Vu0PackedClampConstants);
 
 
 
@@ -804,33 +819,15 @@ namespace PX86.PS2Emulator.EE
             NativeVu0DestMaskLookup = 0;
             NativeVu0PackedClampConstants = 0;
 
-            if (!_vu0MacSignLookupHandle.IsAllocated)
-                _vu0MacSignLookupHandle = GCHandle.Alloc(Vu0MacSignLookup, GCHandleType.Pinned);
-            if (!_vu0MacZeroLookupHandle.IsAllocated)
-                _vu0MacZeroLookupHandle = GCHandle.Alloc(Vu0MacZeroLookup, GCHandleType.Pinned);
-            if (!_vu0MacStatusLookupHandle.IsAllocated)
-                _vu0MacStatusLookupHandle = GCHandle.Alloc(Vu0MacStatusLookup, GCHandleType.Pinned);
-            if (!_vu0MacCombinedLookupHandle.IsAllocated)
-                _vu0MacCombinedLookupHandle = GCHandle.Alloc(Vu0MacCombinedLookup, GCHandleType.Pinned);
-            if (!_vu0MacStatusCombinedLookupHandle.IsAllocated)
-                _vu0MacStatusCombinedLookupHandle = GCHandle.Alloc(Vu0MacStatusCombinedLookup, GCHandleType.Pinned);
-            if (!_vu0MacUnderOverLookupHandle.IsAllocated)
-                _vu0MacUnderOverLookupHandle = GCHandle.Alloc(Vu0MacUnderOverLookup, GCHandleType.Pinned);
-            if (!_vu0ClipBitsLookupHandle.IsAllocated)
-                _vu0ClipBitsLookupHandle = GCHandle.Alloc(Vu0ClipBitsLookup, GCHandleType.Pinned);
-            if (!_vu0DestMaskLookupHandle.IsAllocated)
-                _vu0DestMaskLookupHandle = GCHandle.Alloc(Vu0DestMaskLookup, GCHandleType.Pinned);
-            if (!_vu0PackedClampConstantsHandle.IsAllocated)
-                _vu0PackedClampConstantsHandle = GCHandle.Alloc(Vu0PackedClampConstants, GCHandleType.Pinned);
-            NativeVu0MacSignLookup = (ulong)_vu0MacSignLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0MacZeroLookup = (ulong)_vu0MacZeroLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0MacStatusLookup = (ulong)_vu0MacStatusLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0MacCombinedLookup = (ulong)_vu0MacCombinedLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0MacStatusCombinedLookup = (ulong)_vu0MacStatusCombinedLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0MacUnderOverLookup = (ulong)_vu0MacUnderOverLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0ClipBitsLookup = (ulong)_vu0ClipBitsLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0DestMaskLookup = (ulong)_vu0DestMaskLookupHandle.AddrOfPinnedObject().ToInt64();
-            NativeVu0PackedClampConstants = (ulong)_vu0PackedClampConstantsHandle.AddrOfPinnedObject().ToInt64();
+            NativeVu0MacSignLookup = vu0MacSignLookupNear;
+            NativeVu0MacZeroLookup = vu0MacZeroLookupNear;
+            NativeVu0MacStatusLookup = vu0MacStatusLookupNear;
+            NativeVu0MacCombinedLookup = vu0MacCombinedLookupNear;
+            NativeVu0MacStatusCombinedLookup = vu0MacStatusCombinedLookupNear;
+            NativeVu0MacUnderOverLookup = vu0MacUnderOverLookupNear;
+            NativeVu0ClipBitsLookup = vu0ClipBitsLookupNear;
+            NativeVu0DestMaskLookup = vu0DestMaskLookupNear;
+            NativeVu0PackedClampConstants = vu0PackedClampConstantsNear;
 
             // Use the exact stable VU0 register pointer already published through the
             // authoritative EE JIT context. The normal block prologue loads this same
@@ -1300,6 +1297,39 @@ namespace PX86.PS2Emulator.EE
         // which is the Win64 4th argument, so one thunk per direction covers the region.
         internal static readonly IntPtr NativeHleLoadPtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeHleLoad;
         internal static readonly IntPtr NativeHleStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeHleStore;
+        // A watched page (Debugger.MemoryWatches) whose access the compiled code could not test
+        // itself (merge widths, COP1): `a` is the virtual address; the managed accessor tests the
+        // watch and performs the access as the page's own type.
+        internal static readonly IntPtr NativeWatchLoadPtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeWatchLoad;
+        internal static readonly IntPtr NativeWatchStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int, int>)&NativeWatchStore;
+        internal static readonly IntPtr NativeCop1WatchLoadPtr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1WatchLoad;
+        internal static readonly IntPtr NativeCop1WatchStorePtr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1WatchStore;
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeWatchLoad(Register128* g, uint a, int r, int bits) => _ee.tlb.TLB_Read_EE(_ee, a, r, bits);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeWatchStore(Register128* g, uint a, int r, int bits) => _ee.tlb.TLB_Write_EE(_ee, a, r, bits);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1WatchLoad(RegisterFloat* f, uint a, int r) => _ee.tlb.TLB_Read_COP1(_ee, a, r);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1WatchStore(RegisterFloat* f, uint a, int r) => _ee.tlb.TLB_Write_COP1(_ee, a, r);
+        // Watch mode LQC2/SQC2 off the load table (EE.EmitCop2WatchPath): a = the virtual address,
+        // data = 16 bytes to store or to load into. The watch test, then exactly the COP2 region
+        // access the inline code makes (SQC2 invalidates no code, as there).
+        internal static readonly IntPtr NativeCop2WatchAccessPtr = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int, byte*, int>)&NativeCop2WatchAccess;
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static int NativeCop2WatchAccess(uint a, int store, byte* data)
+        {
+            ref PX86.PS2Emulator.Memory.TLB.MapEntry entry = ref _ee.tlb.table[a >> 12];
+            if (entry.mem32 != null && entry.ramType >= PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED)
+            {
+                int stop = PX86.PS2Emulator.Debugger.MemoryWatches.Check(ref entry, (a - entry.vBase) & ~15u, 16, store != 0, 0);
+                if (stop != 0) return stop;
+            }
+            // Plain storage only, as the load table has it: anything else is a bus error.
+            if (entry.mem32 == null || (entry.ramType >= PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED
+                    ? PX86.PS2Emulator.Debugger.MemoryWatches.OriginalType(ref entry) : entry.ramType) > PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED)
+                return EXC_BusError_Data;
+            byte* host = (byte*)entry.mem32 + ((a - entry.vBase) & ~15u);
+            if (store != 0) Buffer.MemoryCopy(data, host, 16, 16);
+            else Buffer.MemoryCopy(host, data, 16, 16);
+            return 0;
+        }
         internal static readonly IntPtr NativeCop1HleLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1HleLoad32;
         internal static readonly IntPtr NativeCop1HleStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1HleStore32;
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeHleLoad(Register128* g, uint a, int r, int bits) { PX86.PS2Emulator.Memory.HLE.HLE_Ram.EE_Read(_ee, a, r, bits); return 0; }

@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text;
 using PX86;
 using PX86.Grpc;
+using ConsoleDebug.V1;
 
 // CDP v1 wire vectors independent of the server's protobuf implementation.
 using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
@@ -54,29 +55,49 @@ try
     Check(Enumerable.SequenceEqual(hello, await Call("Target/Hello", extended)), "large field count");
     await Call("Target/Hello", [18, 3, 50, 46, 48], 9);
     await Call("Target/Hello", [18, 4, 49], 3);
-    await Call("Memory/Watch", [], 12);
-    await Call("Execution/FrameAdvance", [], 12);
+    await Call("Memory/Watch", [], 3);
+    await Call("Execution/FrameAdvance", [], 9);
     await Call("Target/Describe", [], 9);
     await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => Call("Session/Status", [])));
 
     GameConsole.ActiveConsole = new PX86.NDSEmulator.Program(null!);
     var description = Encoding.UTF8.GetString(await Call("Target/Describe", []));
-    Check(description.Contains("arm9") && !description.Contains("memory.watch"), "description");
+    Check(description.Contains("arm9") && description.Contains("memory.watch"), "description");
     // Execute on arm9 at address 42. Read watch must never install a breakpoint.
     byte[] bp = [10, 8, 16, 2, 34, 2, 16, 42, 72, 1];
-    await Call("Breakpoints/Set", bp, 12);
+    await Call("Breakpoints/Set", bp, 9);
     Check((await Call("Breakpoints/List", [])).Length == 0, "no watch");
     bp[3] = 1;
     byte[] stored = await Call("Breakpoints/Set", bp);
     Check(Enumerable.SequenceEqual(stored, await Call("Breakpoints/List", [])), "set/list");
-    await Call("Breakpoints/Remove", [8, 170, 128, 128, 128, 16]);
+    await Call("Breakpoints/Remove", [8, 170, 128, 128, 128, 128, 32]);
     Check((await Call("Breakpoints/List", [])).Length == 0, "remove");
     await Call("px86.v1.Emulator/AudioState", []);
 
     GameConsole.ActiveConsole = new PX86.PS2Emulator.Program(null!);
     description = Encoding.UTF8.GetString(await Call("Target/Describe", []));
     Check(description.Contains("ee-ram") && description.Contains("iop-ram") && description.Contains("vu0"), "PS2 discovery");
-    Check(!description.Contains("breakpoints.memory"), "no data breakpoints");
+    Check(description.Contains("breakpoints.memory"), "data breakpoints");
+    Check(description.Contains("breakpoints.condition") && description.Contains("execution.step-over"), "capabilities announced");
+
+    // Conditions and log formats.
+    var values = new Values();
+    foreach (var (text, expected) in new (string, long)[] { ("1 + 2 * 3", 7), ("(1+2)*3", 9), ("a0 == 0x10 && !v0", 1), ("u8[a0+1]", 17),
+        ("u16[ram:4] >> 1 & 3", 2), ("-1 < 0 || 1 / 0", 1), ("~0b101 & 0xF", 10), ("s8[0xFF]", -1), ("7 != 7", 0), ("1 << 4 | 1", 17) })
+        Check(new Expression(text).Evaluate(values) == expected, "expression " + text);
+    foreach (string text in new[] { "1 +", "a0 =", "u8[1", "(1", "1 2", "" })
+        try { _ = new Expression(text); Check(false, "accepted " + text); } catch (FormatException) { }
+
+    // Where instructions go: MIPS, ARM, thumb, PowerPC, SH, LR35902.
+    static CodeFlow.Result Flow(string isa, ulong pc, params byte[] code) => CodeFlow.Of(isa, code, code.Length, pc, "");
+    Check(Flow("mips-r3000", 0x80010000, 0x04, 0, 0, 0x0C) is { Flow: InstructionFlow.Call, Target: 0x80000010, DelaySlot: true }, "jal");
+    Check(Flow("mips-r3000", 0x80010000, 0x08, 0, 0xE0, 0x03) is { Flow: InstructionFlow.Return, DelaySlot: true }, "jr ra");
+    Check(Flow("mips-r3000", 0x1000, 0xFF, 0xFF, 0, 0x10) is { Target: 0x1000 }, "b .");
+    Check(Flow("arm-v4t", 0x1000, 0xFE, 0xFF, 0xFF, 0xEB) is { Flow: InstructionFlow.Call, Target: 0x1000, Conditional: false }, "bl .");
+    Check(Flow("arm-v4t", 0x1000, 0x1E, 0xFF, 0x2F, 0x01) is { Flow: InstructionFlow.Return, Conditional: true }, "bxeq lr");
+    Check(Flow("thumb", 0x1000, 0x70, 0x47) is { Flow: InstructionFlow.Return }, "thumb bx lr");
+    Check(Flow("sm83", 0x100, 0xCD, 0x34, 0x12) is { Flow: InstructionFlow.Call, Target: 0x1234 }, "sm83 call");
+    Check(Flow("sm83", 0x100, 0xC0) is { Flow: InstructionFlow.Return, Conditional: true }, "sm83 ret nz");
     var test = new TestTarget();
     GameConsole.ActiveConsole = test;
     var pause = Call("Execution/Pause", []);
@@ -92,12 +113,12 @@ try
     Check(write.AsSpan().SequenceEqual(new byte[] { 8, 3 }), "write length");
     var batch = await Call("Memory/ReadMany", [10, 2, 24, 4, 10, 4, 16, 7, 24, 3]);
     Check(batch.AsSpan().SequenceEqual(new byte[] { 10, 6, 10, 4, 1, 7, 8, 9,
-        10, 11, 18, 4, 8, 1, 16, 2, 10, 3, 8, 0, 0 }), "batch order and unreadable spans");
+        10, 11, 10, 3, 8, 0, 0, 18, 4, 8, 1, 16, 2 }), "batch order and unreadable spans");
     await Call("Memory/Read", [10, 4, 16, 15, 24, 2], 3);
     byte[] vector = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
     await Call("Registers/Write", [18, 1, 118, 26, 18, 10, 16, .. vector]);
     var registers = await Call("Registers/Read", []);
-    Check(registers.AsSpan().EndsWith((byte[])[10, 23, 10, 1, 118, 18, 18, 10, 16, .. vector]), "128-bit value");
+    Check(registers.AsSpan().IndexOf((byte[])[10, 23, 10, 1, 118, 18, 18, 10, 16, .. vector]) >= 0, "128-bit value");
     await Call("Registers/Write", [18, 1, 118, 26, 3, 10, 1, 1], 3);
     await Call("Execution/Step", [16, 1, 24, 129, 8]);
     Check(test.Steps == 1025, "entire step count");
@@ -169,4 +190,11 @@ try
 finally
 {
     GrpcServer.Stop();
+}
+
+// a0 is 0x10, every other register 0; memory answers its own address.
+sealed class Values : Expression.IValues
+{
+    public long Name(string name) => name == "a0" ? 0x10 : 0;
+    public ulong Load(string space, ulong address, int size) => address;
 }

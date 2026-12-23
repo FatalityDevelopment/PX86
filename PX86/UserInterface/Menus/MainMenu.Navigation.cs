@@ -145,17 +145,17 @@ namespace PX86.Menus
         private void CollectConsoleTargets(List<UITarget> targets)
         {
             if (consoles.Length == 0) return;
-            targets.Add(new UITarget(ConsoleTarget, SelectedPart, new UIRect(240, 2, 160, ConsoleStripBottom - 4), UITargetUse.Navigation | UITargetUse.PageDrawn));
+            targets.Add(new UITarget(ConsoleTarget, SelectedPart, new UIRect(240, HeaderBottom, 160, ConsoleStripBottom - HeaderBottom - 2), UITargetUse.Navigation | UITargetUse.PageDrawn));
             if (consoles.Length == 1) return;
-            UIRect strip = new(45, 0, 550, ConsoleStripBottom);
+            UIRect strip = new(45, HeaderBottom, 550, ConsoleStripBottom - HeaderBottom);
             for (int i = 0; i < consoles.Length; i++)
             {
                 double offset = WrappedDifference(i, displayedConsole);
                 if (Math.Abs(offset) <= 2.45)
-                    targets.Add(new UITarget(ConsoleTarget, i, new UIRect(320 + (float)(offset * 126) - 60, 2, 120, ConsoleStripBottom - 4), UITargetUse.Pointer | UITargetUse.PageDrawn, strip));
+                    targets.Add(new UITarget(ConsoleTarget, i, new UIRect(320 + (float)(offset * 126) - 60, HeaderBottom, 120, ConsoleStripBottom - HeaderBottom - 2), UITargetUse.Pointer | UITargetUse.PageDrawn, strip));
             }
-            targets.Add(new UITarget(ConsoleArrowTarget, 0, new UIRect(6, 32, 38, 32), UITargetUse.Pointer));
-            targets.Add(new UITarget(ConsoleArrowTarget, 1, new UIRect(596, 32, 38, 32), UITargetUse.Pointer));
+            targets.Add(new UITarget(ConsoleArrowTarget, 0, new UIRect(6, 42, 38, 32), UITargetUse.Pointer));
+            targets.Add(new UITarget(ConsoleArrowTarget, 1, new UIRect(596, 42, 38, 32), UITargetUse.Pointer));
         }
 
         private void CollectToolbarTargets(List<UITarget> targets)
@@ -246,13 +246,14 @@ namespace PX86.Menus
             bool select = command == NavigationCommand.Select;
             if (command is NavigationCommand.NextArea or NavigationCommand.PreviousArea)
                 return !NavigationModal && !editingGameSettings && FocusArea(AreaOf(focus.Owner), command == NavigationCommand.NextArea ? 1 : AreaCount - 1);
-            // Exit and Settings sit side by side above the consoles.
-            bool exit = ReferenceEquals(focus.Owner, exitButton);
-            if (exit || ReferenceEquals(focus.Owner, applicationSettingsButton))
+            // Exit, the stream and Settings sit side by side above the consoles.
+            bool exit = ReferenceEquals(focus.Owner, exitButton), live = ReferenceEquals(focus.Owner, streamButton);
+            bool stream = streamButton.Visible && streamButton.Enabled;
+            if (exit || live || ReferenceEquals(focus.Owner, applicationSettingsButton))
             {
                 if (command == NavigationCommand.Down) focusRequest = (ConsoleTarget, SelectedPart);
-                else if (command == NavigationCommand.Right && exit) focusRequest = (applicationSettingsButton, 0);
-                else if (command == NavigationCommand.Left && !exit) focusRequest = (exitButton, 0);
+                else if (command == NavigationCommand.Right && (exit || live)) focusRequest = (exit && stream ? streamButton : applicationSettingsButton, 0);
+                else if (command == NavigationCommand.Left && !exit) focusRequest = (!live && stream ? streamButton : exitButton, 0);
                 return !select;
             }
             if (ReferenceEquals(focus.Owner, ToolbarTarget) && command == NavigationCommand.Up)
@@ -330,7 +331,7 @@ namespace PX86.Menus
 
         private int AreaOf(object owner)
         {
-            if (ReferenceEquals(owner, exitButton)) return 0;
+            if (ReferenceEquals(owner, exitButton) || ReferenceEquals(owner, streamButton)) return 0;
             if (ReferenceEquals(owner, applicationSettingsButton)) return 1;
             if (ReferenceEquals(owner, ConsoleTarget)) return 2;
             if (ReferenceEquals(owner, ToolbarTarget)) return 3;
@@ -413,7 +414,7 @@ namespace PX86.Menus
             }
             if (!LibrarySettled || editingGameSettings) return;
             if (ReferenceEquals(owner, ConsoleTarget)) focusRequest = (exitButton, 0);
-            else if (games.Length == 0 || ReferenceEquals(owner, GameTarget) || ReferenceEquals(owner, GameCheckTarget) || ReferenceEquals(owner, exitButton))
+            else if (games.Length == 0 || ReferenceEquals(owner, GameTarget) || ReferenceEquals(owner, GameCheckTarget) || ReferenceEquals(owner, exitButton) || ReferenceEquals(owner, streamButton))
                 focusRequest = (ConsoleTarget, SelectedPart);
             else focusRequest = (GameTarget, SelectedPart);
         }

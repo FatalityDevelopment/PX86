@@ -14,6 +14,8 @@ namespace PX86.SNESEmulator.Memory
         public int size;
         public byte ramType;
         public byte cycles;
+        // Bit 0 read / bit 1 write: the page holds bytes a memory watch covers (Debugger.MemoryWatches).
+        public byte watch;
     }
 
     public sealed unsafe partial class Bus : IDisposable
@@ -75,7 +77,7 @@ namespace PX86.SNESEmulator.Memory
         // Unpopulated ROM address lines mirror the final populated power-of-two
         // region. Modulo incorrectly maps the upper mirror of a 1.5 MiB ROM
         // back to its first 512 KiB instead of its last 512 KiB.
-        private static int MirrorROM(int address, int size)
+        internal static int MirrorROM(int address, int size)
         {
             int origin = 0;
             int bit = 1 << 23;
@@ -216,6 +218,7 @@ namespace PX86.SNESEmulator.Memory
                     }
                 }
             }
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.MarkMap(this);
         }
 
         public bool IsABusIO(uint address)
@@ -278,6 +281,7 @@ namespace PX86.SNESEmulator.Memory
             if (bank < 0x40 && cartridge.ROMSize != 0)
             {
                 int index = MirrorROM((bank << 15) | (position & 0x7FFF), cartridge.ROMSize);
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Gsu(regIndex, true, index, bits, false, 0);
                 value = cartridge.ROM[index];
                 if (bits == 16)
                     value |= cartridge.ROM[(index ^ 1) % cartridge.ROMSize] << 8;
@@ -285,6 +289,7 @@ namespace PX86.SNESEmulator.Memory
             else if (bank >= 0x40 && bank <= 0x5F && cartridge.ROMSize != 0)
             {
                 int index = MirrorROM((int)(memAddr & 0x1FFFFF), cartridge.ROMSize);
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Gsu(regIndex, true, index, bits, false, 0);
                 value = cartridge.ROM[index];
                 if (bits == 16)
                     value |= cartridge.ROM[(index ^ 1) % cartridge.ROMSize] << 8;
@@ -292,6 +297,7 @@ namespace PX86.SNESEmulator.Memory
             else if (bank >= 0x60 && cartridge.SRAMSize != 0)
             {
                 int index = (int)(memAddr & 0x1FFFFF) % cartridge.SRAMSize;
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Gsu(regIndex, false, index, bits, false, 0);
                 value = cartridge.SRAM[index];
                 if (bits == 16)
                     value |= cartridge.SRAM[(index ^ 1) % cartridge.SRAMSize] << 8;
@@ -319,6 +325,7 @@ namespace PX86.SNESEmulator.Memory
                 return 0;
 
             int index = (int)(memAddr & 0x1FFFFF) % cartridge.SRAMSize;
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Gsu(regIndex, false, index, bits, true, cpu.GPr[regIndex].u16);
             cartridge.SRAM[index] = (byte)cpu.GPr[regIndex].u16;
             if (bits == 16)
                 cartridge.SRAM[(index ^ 1) % cartridge.SRAMSize] = (byte)(cpu.GPr[regIndex].u16 >> 8);
@@ -334,6 +341,7 @@ namespace PX86.SNESEmulator.Memory
             if (synchronization < 0) return synchronization;
             memAddr &= 0xFFFFFF;
             MapEntry first = table[memAddr >> 12];
+            if (first.watch != 0) Debugger.MemoryWatches.CpuByte(cpu, first, memAddr, false, regIndex, 0);
 
             if (cartridge.SuperFX && first.ramType is RAM_TYPE_ROM or RAM_TYPE_SRAM)
             {
@@ -442,6 +450,7 @@ namespace PX86.SNESEmulator.Memory
                                 break;
 
                             case 0x2180:
+                                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.WRAM + wramPortAddress, 1, false, 0);
                                 low = RAM.WRAM[wramPortAddress];
                                 wramPortAddress = (wramPortAddress + 1) & 0x1FFFF;
                                 break;
@@ -491,6 +500,7 @@ namespace PX86.SNESEmulator.Memory
 
                     uint address = (memAddr + 1) & 0xFFFFFF;
                     MapEntry second = table[address >> 12];
+                    if (second.watch != 0) Debugger.MemoryWatches.CpuByte(cpu, second, address, false, regIndex, 0);
 
                     byte high = low;
 
@@ -540,6 +550,11 @@ namespace PX86.SNESEmulator.Memory
                     uint thirdAddress = (memAddr + 2) & 0xFFFFFF;
                     MapEntry second = table[secondAddress >> 12];
                     MapEntry third = table[thirdAddress >> 12];
+                    if ((second.watch | third.watch) != 0)
+                    {
+                        Debugger.MemoryWatches.CpuByte(cpu, second, secondAddress, false, regIndex, 0);
+                        Debugger.MemoryWatches.CpuByte(cpu, third, thirdAddress, false, regIndex, 0);
+                    }
 
                     byte high = low;
 
@@ -612,6 +627,7 @@ namespace PX86.SNESEmulator.Memory
             if (synchronization < 0) return synchronization;
             memAddr &= 0xFFFFFF;
             MapEntry first = table[memAddr >> 12];
+            if (first.watch != 0) Debugger.MemoryWatches.CpuByte(cpu, first, memAddr, true, regIndex, cpu.GPr[regIndex].u8);
             if (cartridge.SuperFX && first.ramType is RAM_TYPE_ROM or RAM_TYPE_SRAM)
             {
                 long result = gsu.Synchronize(cpu.runState->Count);
@@ -655,6 +671,7 @@ namespace PX86.SNESEmulator.Memory
                                         gsu.status |= GSUProcessor.FlagG;
                                         gsu.credit = 0;
                                         gsu.pipeline = 1;
+                                        gsu.PipelineAddress = GSUProcessor.Started;
                                         gsu.pcWritten = false;
                                     }
                                 }
@@ -701,6 +718,7 @@ namespace PX86.SNESEmulator.Memory
                                 break;
 
                             case 0x2180:
+                                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.WRAM + wramPortAddress, 1, true, output);
                                 RAM.WRAM[wramPortAddress] = output;
                                 wramPortAddress = (wramPortAddress + 1) & 0x1FFFF;
                                 break;
@@ -802,6 +820,7 @@ namespace PX86.SNESEmulator.Memory
 
                     uint secondAddress = (memAddr + 1) & 0xFFFFFF;
                     MapEntry second = table[secondAddress >> 12];
+                    if (second.watch != 0) Debugger.MemoryWatches.CpuByte(cpu, second, secondAddress, true, regIndex, (byte)(value >> 8));
 
                     if (first.mem8 != null && first.ramType != RAM_TYPE_ROM)
                     {
@@ -850,6 +869,11 @@ namespace PX86.SNESEmulator.Memory
                     uint thirdAddress = (memAddr + 2) & 0xFFFFFF;
                     MapEntry second = table[secondAddress >> 12];
                     MapEntry third = table[thirdAddress >> 12];
+                    if ((second.watch | third.watch) != 0)
+                    {
+                        Debugger.MemoryWatches.CpuByte(cpu, second, secondAddress, true, regIndex, (byte)(value >> 8));
+                        Debugger.MemoryWatches.CpuByte(cpu, third, thirdAddress, true, regIndex, (byte)(value >> 16));
+                    }
 
                     if (first.mem8 != null && first.ramType != RAM_TYPE_ROM)
                     {
@@ -935,6 +959,8 @@ namespace PX86.SNESEmulator.Memory
                         default:
                             value = AudioIPL && memAddr >= 0xFFC0
                                 ? AudioCPU.IPLROM[memAddr & 63] : RAM.ARAM[memAddr];
+                            if (Debugger.MemoryWatches.AramActive && !(AudioIPL && memAddr >= 0xFFC0))
+                                Debugger.MemoryWatches.SmpByte(cpu, memAddr, false, regIndex, value);
                             break;
                     }
 
@@ -1037,6 +1063,7 @@ namespace PX86.SNESEmulator.Memory
                     }
 
                     // The physical ARAM also receives writes to the SMP's I/O page.
+                    if (Debugger.MemoryWatches.AramActive) Debugger.MemoryWatches.SmpByte(cpu, memAddr, true, regIndex, value);
                     RAM.ARAM[memAddr] = value;
                     cpu.runState->Count++;
                     return 0;

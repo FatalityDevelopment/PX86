@@ -14,6 +14,8 @@ namespace PX86.N64Emulator
         public static bool EnableTraceLog = false;
 
         internal static CPU _cpu = null!;
+        // The breakpoint word ChainRecompile is compiling alone: the scanner admits only it.
+        internal static ICacheEntry* _breakpointHead;
 
         // RuntimeState is the authoritative execution state of the chain and the
         // interpreter alike; compiled code addresses its fields directly.
@@ -258,8 +260,9 @@ namespace PX86.N64Emulator
                 return IntPtr.Zero;
 
             // A branch in the window's last word: its delay slot is fetched from the next
-            // page, through the dispatcher's pending-delay path.
-            if (IsControlFlowWithDelaySlot(ref cache[index]) && index + 1 >= cache.Length)
+            // page, through the dispatcher's pending-delay path. So does a slot with a
+            // breakpoint, for its operation.
+            if (IsControlFlowWithDelaySlot(ref cache[index]) && (index + 1 >= cache.Length || Marked(cache.Ptr + index + 1)))
                 return CompileEdgeBranch(cache, index, chainLinkPtr, normalChainLinkPtr, staticBranchChainLinkPtr);
 
             X86BlockShape shape = X86BlockScanner.Build(cache, index, scanLimit, instructionSet, EnableTraceLog);
@@ -288,6 +291,9 @@ namespace PX86.N64Emulator
         [ThreadStatic] private static X64Emitter _edgeEmitter;
         [ThreadStatic] private static X86BuildResult _edgeResult;
         private static readonly int[] _edgeOwned = new int[1];
+
+        private static bool Marked(ICacheEntry* entry) => _cpu.BreakpointCount != 0 &&
+            (ulong)(entry - _cpu.CodeICache) < (ulong)CPU.CodeICacheEntries && _cpu.Breakpoints[entry - _cpu.CodeICache].OpType != 0;
 
         // The branch alone, as the interpreter runs it: its link, then BranchPending and
         // BranchIndex (the target, or the instruction after the slot), and on to the slot.
@@ -376,8 +382,11 @@ namespace PX86.N64Emulator
             build.WindowsUnwindInfo = x.GetWindowsUnwindBuffer(out int unwindLength);
             build.WindowsUnwindInfoLength = unwindLength;
             IntPtr mem = PlaceHeadBlock(cache, index, build);
+            // The slot too when the window has it, so that clearing its breakpoint withdraws this
+            // block.
+            bool slot = index + 1 < cache.Length;
             _edgeOwned[0] = index;
-            MarkCompiled(cache, index, index, _edgeOwned, 1, mem);
+            MarkCompiled(cache, index, slot ? index + 1 : index, slot ? [index, index + 1] : _edgeOwned, 1, mem);
             cache[index].PC = (uint)cache.Address(index);
             return mem;
         }

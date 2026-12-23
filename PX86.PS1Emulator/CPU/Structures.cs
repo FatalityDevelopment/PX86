@@ -18,9 +18,6 @@ namespace PX86.PS1Emulator.CPU
         public IOPLogCallback logOutput = null;
         public bool EnableLogging = false;
 
-        public bool EnableBreakpoints = false;
-
-        public byte[] iopBreakPoints = new byte[524288];
 
         public MemoryWatcher[] memWatch = new MemoryWatcher[0];
         public MemoryRangeWatcher memRangeWatch;

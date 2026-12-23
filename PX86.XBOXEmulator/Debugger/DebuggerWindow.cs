@@ -148,7 +148,16 @@ namespace PX86.XBOXEmulator
             }
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints() => initialized ? cpu.Breakpoints() : [];
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        {
+            if (!initialized) return [];
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new(cpu.Breakpoints());
+            lock (Debugger.Debugger.BreakPointLock)
+                for (int dsp = 1; dsp <= 2; dsp++)
+                    foreach (var point in Debugger.Debugger.BreakPoints[dsp])
+                        entries.Add((dsp, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
+            return entries.ToArray();
+        }
 
         string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, out int width) =>
             DisassembleDebug(processor, data, offset, (uint)Math.Max(0, offset), out width);
@@ -175,8 +184,8 @@ namespace PX86.XBOXEmulator
                 if (DSP56300.Decode(word, extension, ref entry) < 0) return $"DC ${word:X6}";
                 if (entry.Width == 2)
                 {
-                    if (data.Length - offset < 8) return "TRUNCATED";
                     width = 8;
+                    if (data.Length - offset < 8) return "TRUNCATED";
                 }
                 return DSP56300.Disassemble(word, extension);
             }

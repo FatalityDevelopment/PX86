@@ -267,6 +267,12 @@ namespace PX86.GCEmulator.GX
                 int fieldCount = interlaced ? 2 : 1;
                 int rowWords = imageWidth / 2;
                 uint fieldBytes = (uint)((fieldHeight - 1) * stride + imageWidth * 2 + 4);
+                // VI scans the field(s) out of main RAM.
+                if (Debugger.MemoryWatches.Active)
+                {
+                    Debugger.MemoryWatches.Device(topAddress, fieldBytes, false);
+                    if (interlaced) Debugger.MemoryWatches.Device(bottomAddress, fieldBytes, false);
+                }
                 if (RAM.GpuPendingCopies != 0)
                 {
                     Span<int> spans = stackalloc int[2] { (int)topAddress, (int)bottomAddress };

@@ -136,53 +136,64 @@ namespace PX86
         {
             MacroOPCacheEntry macro = default;
             int index = Fetch(u32);
-            if (index < 0)
+            if (index < 0 || DecodeMacroOp(u32, index, ref macro) < 0)
                 return "Invalid Macro";
 
-            if (DecodeMacroOp(u32, index, ref macro) < 0)
-                return "Invalid Macro";
-
-            var dbEntry = Instructions[index];
-            string ret = dbEntry.Syntax;
-
-            if (ret.Contains(".dest"))
-    {
-                string destStr = "";
-                if ((macro.MacroDest & 0x08) != 0) destStr += "x";
-                if ((macro.MacroDest & 0x04) != 0) destStr += "y";
-                if ((macro.MacroDest & 0x02) != 0) destStr += "z";
-                if ((macro.MacroDest & 0x01) != 0) destStr += "w";
-
-                // Append a dot if a mask exists, otherwise leave empty
-                destStr = destStr.Length > 0 ? "." + destStr : "";
-                ret = ret.Replace(".dest", destStr);
+            string syntax = Instructions[index].Syntax;
+            int space = syntax.IndexOf(' ');
+            string[] name = (space < 0 ? syntax : syntax[..space]).Split('.');
+            StringBuilder text = new(name[0].ToLowerInvariant());
+            if (name.Length > 1)
+            {
+                if (name[1] == "dest")
+                {
+                    // The fields written. None is a legal encoding too: a bare dot.
+                    text.Append('.');
+                    for (int i = 0; i < 4; i++)
+                        if ((macro.MacroDest & 8 >> i) != 0) text.Append("xyzw"[i]);
+                }
+                // .i waits for VU0; bit 0 clear does not.
+                else if (name[1] != "i" || (u32 & 1) != 0) text.Append('.').Append(name[1]);
             }
+            if (space < 0)
+                return text.ToString();
 
-            ret = ret.Replace("fddest", $"vf{macro.Fd}");
-            ret = ret.Replace("fsdest", $"vf{macro.Fs}");
-            ret = ret.Replace("ftdest", $"vf{macro.Ft}");
-            ret = ret.Replace("fsxyz", $"vf{macro.Fs}");
-            ret = ret.Replace("ftxyz", $"vf{macro.Ft}");
-            ret = ret.Replace("fdxyz", $"vf{macro.Fd}");
-            ret = ret.Replace("fsfsf", $"vf{macro.Fs}");
-            ret = ret.Replace("ftftf", $"vf{macro.Ft}");
-            ret = ret.Replace("ftw", $"vf{macro.Ft}w");
-            ret = ret.Replace("ftx", $"vf{macro.Ft}");
-            ret = ret.Replace("ft", $"vf{macro.Ft}");
-
-            ret = ret.Replace("id", $"vi{macro.MacroId}");
-            ret = ret.Replace("is", $"vi{macro.MacroIs}");
-            ret = ret.Replace("it", $"vi{macro.MacroIt}");
-            ret = ret.Replace("rt", $"r{macro.Rt}");
-            ret = ret.Replace("base", $"r{macro.Rs}");
-            ret = ret.Replace("VI27", $"vi27");
-
-            ret = ret.Replace("Imm15", macro.MacroImm15.ToString());
-            ret = ret.Replace("Imm5", macro.MacroImm5.ToString());
-            ret = ret.Replace("offset", macro.MacroOffset16.ToString());
-
-            return ret;
+            string[] operands = syntax[(space + 1)..].Split(',', StringSplitOptions.TrimEntries);
+            for (int i = 0; i < operands.Length; i++)
+                text.Append(i == 0 ? " " : ", ").Append(OperandText(operands[i], name[0], in macro));
+            return text.ToString();
         }
+
+        private static string OperandText(string field, string name, in MacroOPCacheEntry macro) => field switch
+        {
+            "ACCdest" or "ACCxyz" => "ACC",
+            "fddest" or "fdxyz" => $"vf{macro.Fd}",
+            "fsdest" or "fsxyz" => $"vf{macro.Fs}",
+            "ftdest" or "ftxyz" or "ft" => $"vf{macro.Ft}",
+            // Broadcast: the field is the last letter of the name.
+            "ftx" or "ftw" => $"vf{macro.Ft}{name[^1]}",
+            "fsfsf" => $"vf{macro.Fs}{"xyzw"[macro.MacroFsf]}",
+            "ftftf" => $"vf{macro.Ft}{"xyzw"[macro.MacroFtf]}",
+            // The transfers have the VU register in rd: a float one, or one of the 32 control registers.
+            "fd" => $"vf{macro.Rd}",
+            "id" when name is "CFC2" or "CTC2" => $"vi{macro.Rd}",
+            "id" => $"vi{macro.MacroId}",
+            "is" => $"vi{macro.MacroIs}",
+            "it" => $"vi{macro.MacroIt}",
+            "(is)dest" => $"(vi{macro.MacroIs})",
+            "(is++)dest" => $"(vi{macro.MacroIs}++)",
+            "(--is)dest" => $"(--vi{macro.MacroIs})",
+            "(it++)dest" => $"(vi{macro.MacroIt}++)",
+            "(--it)dest" => $"(--vi{macro.MacroIt})",
+            "VI27" => "vi27",
+            "rt" => R5900.GetEERegStr(macro.Rt),
+            "Imm5" => ((sbyte)(macro.MacroImm5 << 3) >> 3).ToString(),
+            "Imm15" => $"${macro.MacroImm15 << 3:X4}", // the microprogram's address, not its 64-bit word
+            "offset" => $"${macro.uImm:X4}",
+            "offset(base)" => $"${macro.uImm:X4}({R5900.GetEERegStr(macro.Rs)})",
+            _ => field // I, Q, R
+        };
+
         private static int DecodeMacroOp(uint u32, int index, ref MacroOPCacheEntry macroOp)
         {
             if (index < 0) return -1;

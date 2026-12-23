@@ -186,6 +186,7 @@ namespace PX86.PS2Emulator.HWController
         private static byte ReadIop8(uint addr)
         {
             uint phys = addr & 0x001FFFFF;
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + phys, 1, false);
             uint word = RAM.IOP[phys >> 2];
             int shift = (int)((phys & 3) * 8);
             return (byte)((word >> shift) & 0xFF);
@@ -217,6 +218,7 @@ namespace PX86.PS2Emulator.HWController
             uint index = phys >> 2;
             int shift = (int)((phys & 3) * 8);
             uint mask = 0xFFu << shift;
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + phys, 1, true);
             RAM.IOP[index] = (RAM.IOP[index] & ~mask) | ((uint)value << shift);
             DmaTrace.NoteWord(RAM.IOP, phys, 1, value);
         }
@@ -227,6 +229,7 @@ namespace PX86.PS2Emulator.HWController
             uint index = phys >> 2;
             int shift = (int)((phys & 3) * 8);
             uint mask = 0xFFu << shift;
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + phys, 1, true);
             RAM.IOP[index] = (RAM.IOP[index] & ~mask) | ((uint)value << shift);
             instance.hw.iop.InvalidateICacheWriteRange((int)index, 1, RAM.IOP);
             DmaTrace.NoteWord(RAM.IOP, phys, 1, value);

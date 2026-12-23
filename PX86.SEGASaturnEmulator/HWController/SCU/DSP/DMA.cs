@@ -44,6 +44,7 @@ namespace PX86.SEGASaturnEmulator.HWController
 
         private int AdvanceDMA(TLB tlb)
         {
+            Debugger.MemoryWatches.Cpu = -1;
             uint address = dmaAddress & 0x07FFFFFF;
             bool bbus = address >= 0x05A00000 && address < 0x05FE0000;
             int result;

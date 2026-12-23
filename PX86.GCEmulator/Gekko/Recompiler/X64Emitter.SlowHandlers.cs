@@ -244,6 +244,16 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x66, 0x41, 0x83, 0x79, 28, 1);
             int device = Near(0x84);
 
+            // A write-watched main RAM page (Debugger.MemoryWatches) is slow too: the bus.
+            Bytes(0x66, 0x41, 0x83, 0x79, 30, 0);                    // cmp backingIndex,0
+            int notMain = ShortJump(0x75);
+            Bytes(0x89, 0xd0); Bytes(0x41, 0x2b, 0x01);              // eax = backing offset
+            Bytes(0xc1, 0xe8, 12);                                   // page
+            Bytes(0x49, 0xba); Qword((long)Debugger.MemoryWatches.Pages);
+            Bytes(0x41, 0xf6, 0x04, 0x02, Debugger.MemoryWatches.WritePage); // test byte [r10+rax]
+            bus.Add(Near(0x85));
+            PatchShort(notMain, length);
+
             // RAM page holding compiled code: the store, then owner invalidation.
             Bytes(0x4d, 0x8b, 0x51, 0x0c);                           // r10 = backing
             Bytes(0x41, 0x89, 0xd0);                                 // r8d = EA

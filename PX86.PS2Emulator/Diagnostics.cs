@@ -263,7 +263,27 @@ namespace PX86.PS2Emulator
             AppendCounters(sb, countersBefore, countersAfter, seconds);
             AppendThreadProfile(sb, "emulation thread", emuFrames, emuDepth, emuTaken);
             if (gpuThread != IntPtr.Zero)
+            {
                 AppendThreadProfile(sb, "GS/GPU worker", gpuFrames, gpuDepth, gpuTaken);
+                // The same samples, only those taken while the emulation thread waited for the
+                // worker: the work a wait is made of.
+                if (gpuTaken == emuTaken)
+                {
+                    long[] waitFrames = new long[gpuFrames.Length];
+                    int[] waitDepth = new int[MaxSamples];
+                    int waits = 0;
+                    for (int i = 0; i < emuTaken; i++)
+                    {
+                        string outer = Describe(emuFrames[i * MaxFrames + emuDepth[i] - 1]);
+                        if (!outer.Contains("SyncFront", StringComparison.Ordinal) &&
+                            !outer.Contains("WaitForGpuJobsIdle", StringComparison.Ordinal))
+                            continue;
+                        Array.Copy(gpuFrames, i * MaxFrames, waitFrames, waits * MaxFrames, MaxFrames);
+                        waitDepth[waits++] = gpuDepth[i];
+                    }
+                    AppendThreadProfile(sb, "worker during emulation-thread waits", waitFrames, waitDepth, waits);
+                }
+            }
             // Timestamped, so consecutive captures (early vs late in a scene) never overwrite.
             System.IO.Directory.CreateDirectory("dumps");
             string path = $"dumps/native_profile_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
@@ -342,6 +362,15 @@ namespace PX86.PS2Emulator
                 string d = Describe(leaf);
                 int cut = d.IndexOf(" +0x", StringComparison.Ordinal);
                 string region = cut > 0 ? d.Substring(0, cut) : d;
+                // Every compiled version of a VU program has the same name: its start tells
+                // them apart, or offsets into one are read against another's code.
+                if (cut > 0 && region.StartsWith("smartV2 program", StringComparison.Ordinal))
+                {
+                    long start = 0;
+                    for (int c = cut + 4; c < d.Length && HexDigit(d[c]) >= 0; c++)
+                        start = (start << 4) | (uint)HexDigit(d[c]);
+                    region += $" @0x{leaf - start:X}";
+                }
                 Count(byRegion, region);
                 if (!regionAddress.ContainsKey(region) && EE.JITx86.JITx86ExecutableMemory.DescribeAddress(leaf) != null)
                     regionAddress[region] = leaf;
@@ -394,7 +423,13 @@ namespace PX86.PS2Emulator
                     {
                         string c = Describe(address);
                         int cc = c.IndexOf(" +0x", StringComparison.Ordinal);
-                        caller = cc > 0 ? c.Substring(0, cc) : c;
+                        // The runtime's own wait frames say nothing: go on to who asked for the wait.
+                        if (caller.StartsWith("(walk", StringComparison.Ordinal))
+                            caller = cc > 0 ? c.Substring(0, cc) : c;
+                        else
+                            caller += " <= " + (cc > 0 ? c.Substring(0, cc) : c);
+                        if (caller.EndsWith("Thread.Sleep", StringComparison.Ordinal) || caller.EndsWith("Thread.Yield", StringComparison.Ordinal))
+                            continue;
                         break;
                     }
                     if (chain.Length != 0)
@@ -550,14 +585,14 @@ namespace PX86.PS2Emulator
             hotRoutines.Sort((a, b) => b.Value.CompareTo(a.Value));
             if (hotRoutines.Count != 0)
                 sb.AppendLine("--- hottest emitted routines: sampled offsets (+off x samples) and code bytes from the label");
-            for (int r = 0; r < hotRoutines.Count && r < 16; r++)
+            for (int r = 0; r < hotRoutines.Count && r < 2000; r++)
             {
                 string routine = hotRoutines[r].Key;
                 var hits = new List<KeyValuePair<long, int>>(routineHits[routine]);
                 hits.Sort((a, b) => b.Value.CompareTo(a.Value));
                 long maxOff = 0;
                 var line = new StringBuilder();
-                for (int k = 0; k < hits.Count && k < 24; k++)
+                for (int k = 0; k < hits.Count && k < 1000; k++)
                 {
                     line.Append($" +0x{hits[k].Key:X}x{hits[k].Value}");
                     if (hits[k].Key > maxOff) maxOff = hits[k].Key;
@@ -578,7 +613,7 @@ namespace PX86.PS2Emulator
                 if (regionAddress.ContainsKey(kv.Key) && !kv.Key.StartsWith("EE block 0x", StringComparison.Ordinal))
                     hotRegions.Add(kv);
             hotRegions.Sort((a, b) => b.Value.CompareTo(a.Value));
-            for (int i = 0; i < hotRegions.Count && i < 16; i++)
+            for (int i = 0; i < hotRegions.Count && i < 28; i++)
             {
                 EE.JITx86.JITx86ExecutableMemory.AppendRegionCode(sb, regionAddress[hotRegions[i].Key]);
                 if (regionOffsets.TryGetValue(hotRegions[i].Key, out var offs))
@@ -902,10 +937,11 @@ namespace PX86.PS2Emulator
                     }
                 if (profileAt > 0 && v == profileAt)
                     StartProfile();
-                if (exitAfter > 0 && v >= exitAfter)
+                // The run goes on until its last dump and profile are written (bounded): stopping
+                // here to wait for them would be sampled as the emulator's own time.
+                if (exitAfter > 0 && v >= exitAfter && (v >= exitAfter + 3000 ||
+                    Volatile.Read(ref dumpsPending) == 0 && Volatile.Read(ref profiling) == 0))
                 {
-                    for (int i = 0; i < 400 && (Volatile.Read(ref dumpsPending) != 0 || Volatile.Read(ref profiling) != 0); i++)
-                        Thread.Sleep(25);
                     if (MetricsLog != null)
                         try { System.IO.File.AppendAllText(MetricsLog, $"EXIT at vblank {v}\n"); } catch { }
                     Environment.Exit(0);

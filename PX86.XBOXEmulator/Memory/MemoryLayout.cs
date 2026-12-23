@@ -23,6 +23,11 @@ namespace PX86.XBOXEmulator.Memory
         public const int JIT_OWNERS = JIT_HEADS + JIT_HEAD_CAPACITY * 32;
         public const int JIT_OWNER_BYTES = 128 << 20;
 
-        public const nuint TOTAL = JIT_OWNERS + JIT_OWNER_BYTES;
+        // Audio DSP breakpoints: one 2-byte BreakpointEntry per P-memory word, GP then EP.
+        public const int DSP_BREAKPOINT_ENTRIES = 4096;
+        public const int GP_BREAKPOINTS = JIT_OWNERS + JIT_OWNER_BYTES;
+        public const int EP_BREAKPOINTS = GP_BREAKPOINTS + DSP_BREAKPOINT_ENTRIES * 2;
+
+        public const nuint TOTAL = EP_BREAKPOINTS + DSP_BREAKPOINT_ENTRIES * 2;
     }
 }

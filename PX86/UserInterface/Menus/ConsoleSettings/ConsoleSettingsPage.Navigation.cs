@@ -13,7 +13,7 @@ namespace PX86.Menus.ConsoleSettings
         private (object Owner, int Part)? focusRequest;
 
         private static UIRect SectionBounds(int index) => new(493, 52 + index * 29, 122, 26);
-        private static UIRect ScrollBarBounds => new(472, ContentBounds.Y, 12, ContentBounds.Height);
+        private UIRect ScrollBarBounds => new(472, ContentBounds.Y, 12, ContentBounds.Height);
 
         private List<(int Part, UIRect Bounds)> PartsOf(Row row, float y)
         {

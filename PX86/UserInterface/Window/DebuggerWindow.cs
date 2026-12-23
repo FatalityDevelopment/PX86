@@ -59,7 +59,7 @@ namespace PX86
         private long processorAssemblyManualScrollUntil;
         private readonly List<string> processorAssemblyLines = new();
         private readonly List<ulong> processorAssemblyAddresses = new();
-        private (int Processor, uint Address, byte Type, byte Flags)[] breakpointEntries = [];
+        private (int Processor, int Space, uint Address, byte Type, byte Flags)[] breakpointEntries = [];
         private int MemoryTextX => 17 + monoWidth + 3;
         private int MemoryAsciiStartChar => 12 + memoryRowBytes * 3;
 
@@ -333,7 +333,8 @@ namespace PX86
                 foreach (var entry in entries)
                 {
                     string name = (uint)entry.Processor < (uint)processors.Length ? processors[entry.Processor] : "CPU " + entry.Processor;
-                    lines.Add($"{name,-14} {entry.Address:X8}  Type {entry.Type:X2}  Flags {entry.Flags:X2}");
+                    string at = entry.Space == 0 ? $"{entry.Address:X8}" : $"S{entry.Space}:{entry.Address:X8}";
+                    lines.Add($"{name,-14} {at}  Type {entry.Type:X2}  Flags {entry.Flags:X2}");
                 }
             }
             else
@@ -752,7 +753,7 @@ namespace PX86
             if (cpu < 0) return 0;
             uint physical = CanonicalAddress(address);
             foreach (var entry in breakpointEntries)
-                if (entry.Processor == cpu && entry.Type != 0 &&
+                if (entry.Processor == cpu && entry.Space == 0 && entry.Type != 0 &&
                     (entry.Address == address || CanonicalAddress(entry.Address) == physical ||
                         (GameConsole.ActiveType == Consoles.N64 && current == 1 &&
                             (entry.Address & 0xFFFu) == (address & 0xFFFu))))
@@ -768,7 +769,7 @@ namespace PX86
             int marker = 0;
             foreach (var entry in breakpointEntries)
             {
-                if (entry.Processor != cpu || entry.Type == 0) continue;
+                if (entry.Processor != cpu || entry.Space != 0 || entry.Type == 0) continue;
                 uint point = CanonicalAddress(entry.Address);
                 if ((point >= first && (ulong)point - first < (uint)byteWidth) ||
                     (GameConsole.ActiveType == Consoles.N64 && current == 1 &&
@@ -845,15 +846,16 @@ namespace PX86
             }
             List<string> nextLines = new List<string>(AvailableRows + 1);
             List<ulong> nextAddresses = new List<ulong>(AvailableRows + 1);
+            int unit = Math.Max(1, debugger.AddressUnit(processor));
             for (int pos = 0; pos < data.Length && nextLines.Count <= AvailableRows;)
             {
-                ulong address = processorAssemblyAddress + (uint)pos;
+                ulong address = processorAssemblyAddress + (uint)(pos / unit);
                 if (GameConsole.ActiveType is Consoles.NES or Consoles.GameBoy or Consoles.GameBoyColor)
                     address &= 0xFFFFUL;
                 else if (GameConsole.ActiveType == Consoles.SNES)
                     address = (processorAssemblyAddress & ~0xFFFFUL) | (address & 0xFFFFUL);
                 string decoded = debugger.Disassemble(processor, data, pos, (uint)address, out int width);
-                int step = Math.Clamp(width, 1, Math.Min(xboxCpu ? 15 : 8, data.Length - pos));
+                int step = Math.Clamp(width, unit, Math.Min(xboxCpu ? 15 : 8, data.Length - pos));
                 string raw = FormatAssemblyValue(data, pos, step);
                 nextAddresses.Add(address);
                 nextLines.Add(((uint)address).ToString("X8") + "  " + raw.PadRight(xboxCpu ? 30 : 8) + " " + decoded);

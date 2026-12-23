@@ -21,6 +21,12 @@ namespace PX86.GBCEmulator.CPU
         public bool IME, Halted, Stopped, Locked, HaltBug;
         private int enableDelay;
         private SM83.ICacheEntry* decodeCache;
+        // The breakpoint cache (MemoryLayout.BREAKPOINT_*), read only while any is set.
+        public BreakpointEntry* Breakpoints;
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         private GCHandle registerPin;
         public delegate* managed<CPU, ref SM83.ICacheEntry, int>[] ExecTable = null!;
 
@@ -41,6 +47,7 @@ namespace PX86.GBCEmulator.CPU
             GPr = (byte*)registerPin.AddrOfPinnedObject();
             runState = (RuntimeState*)NativeMemory.AllocZeroed((nuint)sizeof(RuntimeState));
             decodeCache = (SM83.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
         }
 
@@ -53,6 +60,9 @@ namespace PX86.GBCEmulator.CPU
             SP = useBIOS ? (ushort)0 : (ushort)0xFFFE;
             IME = Halted = Stopped = Locked = HaltBug = false;
             enableDelay = 0;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(0);
+            BreakpointResume = null;
             if (!useBIOS)
             {
                 GPr[A] = bus.ColorHardware ? (byte)0x11 : (byte)1;
@@ -70,6 +80,7 @@ namespace PX86.GBCEmulator.CPU
             GPr = null;
             if (runState != null) NativeMemory.Free(runState);
             decodeCache = null;
+            Breakpoints = BreakpointResume = null;
             runState = null;
         }
     }

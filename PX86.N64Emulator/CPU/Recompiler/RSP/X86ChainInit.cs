@@ -22,7 +22,7 @@ namespace PX86.N64Emulator
         }
 
         private static RspChainContext* _rspChain;
-        private static IntPtr _rspChainCode;
+        internal static IntPtr _rspChainCode;
         private static IntPtr _rspChainLinkPtr;
         private static IntPtr _rspNormalChainLinkPtr;
         private static IntPtr _rspStaticBranchChainLinkPtr;
@@ -59,6 +59,38 @@ namespace PX86.N64Emulator
         private static int ChainRecompile()
         {
             RSP rsp = _rsp;
+            // A word with a breakpoint (the scanner compiles none): its operation first. A stop
+            // leaves the chain (3); otherwise the word runs once, compiled alone and never
+            // published, so every arrival comes back here (2).
+            if (rsp.BreakpointCount != 0)
+            {
+                int marked = (int)(rsp.State->PC >> 2) & 1023;
+                if (rsp.Breakpoints[marked].OpType != 0)
+                {
+                    int handled = rsp.HandleBreakpoint(rsp.Breakpoints + marked);
+                    if (handled == RSP.BreakPointOperation)
+                        return 3;
+                    if (handled < 0)
+                    {
+                        rsp.RecordFault(rsp.State->PC, -2);
+                        return 0;
+                    }
+                    if (rsp.State->IsBranching == 0)
+                    {
+                        _breakpointHead = marked;
+                        IntPtr alone = RecompileChain(rsp, marked, 1);
+                        _breakpointHead = -1;
+                        if (alone == IntPtr.Zero)
+                        {
+                            rsp.RecordFault(rsp.State->PC, -2);
+                            return 0;
+                        }
+                        rsp.instructionCache[marked].x86DelegatePtr = IntPtr.Zero;
+                        _rspChain->PendingDelayCode = alone;
+                        return 2;
+                    }
+                }
+            }
             if (rsp.State->IsBranching != 0)
             {
                 IntPtr slot = CompilePendingDelaySlot(rsp);
@@ -177,6 +209,11 @@ namespace PX86.N64Emulator
             x.MovEaxImm32(-2);
             returnJumps.Add(x.JmpRel32Placeholder());
             x.PatchRel32(ok, x.Position);
+            x.Cmp32Imm(X64Reg.RAX, 3);
+            int notBreakpoint = x.JnzRel32Placeholder();
+            x.MovEaxImm32(RSP.BreakPointOperation);
+            returnJumps.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(notBreakpoint, x.Position);
             x.Cmp32Imm(X64Reg.RAX, 2);
             loopJumps.Add(x.JnzRel32Placeholder());
             x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxPendingDelay);

@@ -178,6 +178,7 @@ namespace PX86.N64Emulator.HWController
                 if (dram < RAM.InstalledRDRAMSize)
                 {
                     bytes = Math.Min(bytes, RAM.InstalledRDRAMSize - dram);
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.DeviceAccess(dram, bytes, transfer.ToRdram);
                     if (((mem | dram | bytes) & 3) == 0)
                     {
                         if (transfer.ToRdram) NativeMemory.Copy(sp + mem, RAM.RDRAMPtr + dram, bytes);

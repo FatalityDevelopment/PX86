@@ -70,6 +70,9 @@ namespace PX86
             appSettings.Page.OnSelected();
         }
 
+        // True when the in-game System tab has a new account state to show.
+        internal bool PollInGameSettings() => settingsOverlayOpen && appSettings.Page.PollAccount();
+
         private void OpenOverlayDNS()
         {
             if (!settingsOverlayOpen) return;
@@ -154,7 +157,7 @@ namespace PX86
             settingsOverlayCanvas.Reset(width, height);
             UIRenderContext canvas = new(settingsOverlayCanvas, width, height);
             canvas.Fill(new UIRect(0, 0, 640, 448), 0x00231B14);
-            canvas.Fill(new UIRect(9, 8, 622, 432), 0x002C241E, 8);
+            canvas.Fill(new UIRect(2, 2, 636, 444), 0x002C241E);
             canvas.Fill(SettingsControls[tab], 0x005A402B, 5);
             for (int i = SettingsTabGame; i <= SettingsTabSystem; i++)
             {
@@ -187,10 +190,10 @@ namespace PX86
             }
             if (overlayHover is { } hover) canvas.DrawHighlight(hover.Bounds, hover.Clip, 1, false);
             // Both tabs share Apply and Cancel, not separate autosave buttons.
-            canvas.Fill(new UIRect(19, 415, 604, 26), 0x00231B14);
+            canvas.Fill(new UIRect(19, 413, 604, 33), 0x002C241E); // Rows scroll out of sight here.
             canvas.DrawLine(22, 413, 618, 413, 0x0066503A);
-            canvas.DrawButton("Apply", SettingsControls[SettingsButtonApply], hoveredControl == SettingsButtonApply, true);
-            canvas.DrawButton("Cancel", SettingsControls[SettingsButtonCancel], hoveredControl == SettingsButtonCancel, true);
+            canvas.DrawButton("Apply", SettingsControls[SettingsButtonApply], hoveredControl == SettingsButtonApply, true, UIRenderContext.PanelButton);
+            canvas.DrawButton("Cancel", SettingsControls[SettingsButtonCancel], hoveredControl == SettingsButtonCancel, true, UIRenderContext.PanelButton);
             if (pressedControl == SettingsButtonApply && hoveredControl == SettingsButtonApply)
                 canvas.Tint(SettingsControls[SettingsButtonApply], 0x00B99B7C, 125);
             if (pressedControl == SettingsButtonCancel && hoveredControl == SettingsButtonCancel)

@@ -128,6 +128,8 @@ namespace PX86.PS1Emulator.SaveStates
                 cpu.newRAM = state.NewRam == 1 ? RAM.MainRAM : RAM.ROM0;
                 cpu.ICache = state.OldRam == 1 ? Processor.CPU_RAM_Cache : Processor.CPU_ROM0_Cache;
                 cpu.XCache = state.OldRam == 1 ? Processor.CPU_RAM_XCache : Processor.CPU_ROM0_XCache;
+                cpu.Breakpoints = state.OldRam == 1 ? Processor.CPU_RAM_Breakpoints : Processor.CPU_ROM0_Breakpoints;
+                cpu.BreakpointResume = null;
                 cpu.runState->isParked = false;
                 cpu.runState->PollingMode = cpu.runState->wasPolling = false;
 

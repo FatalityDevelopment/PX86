@@ -31,10 +31,11 @@ namespace PX86
                     form.Syntax.StartsWith("ctc", StringComparison.Ordinal);
                 text = text.Replace("{rs}", GetRegStr(rs)).Replace("{rt}", GetRegStr(rt))
                     .Replace("{rd}", coprocessorReg ? "$c" + rd : GetRegStr(rd));
+                text = text.Replace("{op}", rt.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{sa}", ((word >> 6) & 31).ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{imm}", "$" + ((ushort)word).ToString("X4"));
                 text = text.Replace("{rel}", "$" + ((ushort)word).ToString("X4"));
-                text = text.Replace("{target}", "$" + (word & 0x03FFFFFFu).ToString("X7"));
+                text = text.Replace("{target}", "$" + ((word & 0x03FFFFFFu) << 2).ToString("X8"));
                 return text;
             }
             return "illegal";

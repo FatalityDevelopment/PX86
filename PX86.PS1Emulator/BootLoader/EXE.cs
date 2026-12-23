@@ -163,6 +163,15 @@ namespace PX86.PS1Emulator
                 new Span<byte>(ram + (BssAddress & 0x1FFFFFFC), (int)(BssSize & ~3u)).Clear();
         }
 
+        // Whether RAM holds this program: its first instructions (start-up code, which nothing
+        // changes) are at the entry point.
+        internal unsafe bool LoadedIn(byte* ram)
+        {
+            uint entry = EntryPoint & 0x1FFFFFFF, start = LoadAddress & 0x1FFFFFFF;
+            int length = (int)Math.Min(128u, start + LoadSize - entry);
+            return data.AsSpan((int)(0x800 + entry - start), length).SequenceEqual(new ReadOnlySpan<byte>(ram + entry, length));
+        }
+
         private static bool RAMSegment(uint address)
         {
             uint segment = address & 0xE0000000;

@@ -11,7 +11,9 @@ namespace PX86.PS2Emulator.GS
 
         internal void WaitForStateBoundary()
         {
+            FinishDownloads();
             SyncFront();
+            downloadCounted = false;
             vkRenderer?.WaitForGpuJobsIdle();
         }
 

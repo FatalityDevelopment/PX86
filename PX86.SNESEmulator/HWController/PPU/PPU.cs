@@ -126,12 +126,14 @@ namespace PX86.SNESEmulator.HWController
                         }
                         else
                         {
+                            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.OAM + (oamPointer & 0x1FE), 2, true, oamLatch | value << 8);
                             RAM.OAM[oamPointer & 0x1FE] = oamLatch;
                             RAM.OAM[(oamPointer & 0x1FE) + 1] = value;
                         }
                     }
                     else
                     {
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.OAM + 0x200 + ((oamPointer - 0x200) & 0x1F), 1, true, value);
                         RAM.OAM[0x200 + ((oamPointer - 0x200) & 0x1F)] = value;
                     }
 
@@ -191,13 +193,21 @@ namespace PX86.SNESEmulator.HWController
                     break;
 
                 case 0x2118:
-                    if (ForcedBlank || !ActiveDisplay) RAM.VRAM[VRAMByteAddress(false)] = value;
+                    if (ForcedBlank || !ActiveDisplay)
+                    {
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.VRAM + VRAMByteAddress(false), 1, true, value);
+                        RAM.VRAM[VRAMByteAddress(false)] = value;
+                    }
                     if ((vmain & 0x80) == 0)
                         IncrementVRAM();
                     break;
 
                 case 0x2119:
-                    if (ForcedBlank || !ActiveDisplay) RAM.VRAM[VRAMByteAddress(true)] = value;
+                    if (ForcedBlank || !ActiveDisplay)
+                    {
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.VRAM + VRAMByteAddress(true), 1, true, value);
+                        RAM.VRAM[VRAMByteAddress(true)] = value;
+                    }
                     if ((vmain & 0x80) != 0)
                         IncrementVRAM();
                     break;
@@ -210,6 +220,7 @@ namespace PX86.SNESEmulator.HWController
                 case 0x2122:
                     if (colorHigh)
                     {
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.CGRAM + CGAddress * 2, 2, true, colorLatch | (value & 0x7F) << 8);
                         RAM.CGRAM[CGAddress * 2] = colorLatch;
                         RAM.CGRAM[CGAddress * 2 + 1] = (byte)(value & 0x7F);
                         CGAddress++;
@@ -266,6 +277,7 @@ namespace PX86.SNESEmulator.HWController
                     return true;
 
                 case 0x2138:
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.OAM + (oamPointer < 0x200 ? oamPointer : 0x200 + ((oamPointer - 0x200) & 0x1F)), 1, false, 0);
                     value = RAM.OAM[oamPointer < 0x200 ? oamPointer : 0x200 + ((oamPointer - 0x200) & 0x1F)];
                     oamPointer = (ushort)((oamPointer + 1) & 0x3FF);
                     oamHigh = (oamPointer & 1) != 0;
@@ -293,6 +305,7 @@ namespace PX86.SNESEmulator.HWController
                     return true;
 
                 case 0x213B:
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Port(RAM.CGRAM + CGAddress * 2 + (colorHigh ? 1 : 0), 1, false, 0);
                     value = RAM.CGRAM[CGAddress * 2 + (colorHigh ? 1 : 0)];
                     if (colorHigh)
                     {
@@ -356,6 +369,11 @@ namespace PX86.SNESEmulator.HWController
             {
                 vramReadBuffer = 0;
                 return;
+            }
+            if (Debugger.MemoryWatches.Active)
+            {
+                Debugger.MemoryWatches.Port(RAM.VRAM + VRAMByteAddress(false), 1, false, 0);
+                Debugger.MemoryWatches.Port(RAM.VRAM + VRAMByteAddress(true), 1, false, 0);
             }
             vramReadBuffer = (ushort)(RAM.VRAM[VRAMByteAddress(false)] | (RAM.VRAM[VRAMByteAddress(true)] << 8));
         }

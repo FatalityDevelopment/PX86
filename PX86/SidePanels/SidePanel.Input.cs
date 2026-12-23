@@ -131,6 +131,7 @@ namespace PX86
                     return IntPtr.Zero;
 
                 case WM_TIMER:
+                    SyncPlatformRequests();
                     TimerTick();
                     return IntPtr.Zero;
 

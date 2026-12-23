@@ -26,6 +26,8 @@ namespace PX86.N64Emulator
     {
         public static bool EnableTraceLog = false;
         private static RSP _rsp = null!;
+        // The breakpoint word ChainRecompile is compiling alone: the scanner admits only it.
+        internal static int _breakpointHead = -1;
         internal const int RspUnknownInstruction = -1;
 
         private static int StateOffset(string field) => (int)Marshal.OffsetOf<RSP.RspState>(field);
@@ -102,10 +104,13 @@ namespace PX86.N64Emulator
             public int MaxIndex;
             public int[] Owned;
             public uint[] Words;
+            // Which of the words had a breakpoint, and whether the head was compiled alone.
+            public bool[] Marked;
+            public bool Alone;
         }
         private static readonly List<RspVariant>[] _variants = new List<RspVariant>[1024];
 
-        private static IntPtr TakeVariant(ICacheView cache, int index)
+        private static IntPtr TakeVariant(ICacheView cache, int index, bool alone)
         {
             List<RspVariant> list = _variants[index];
             if (list == null)
@@ -114,9 +119,9 @@ namespace PX86.N64Emulator
             for (int v = 0; v < list.Count; v++)
             {
                 RspVariant variant = list[v];
-                bool same = true;
+                bool same = variant.Alone == alone;
                 for (int k = 0; k < variant.Owned.Length && same; k++)
-                    same = words[variant.Owned[k]] == variant.Words[k];
+                    same = words[variant.Owned[k]] == variant.Words[k] && Marked(variant.Owned[k]) == variant.Marked[k];
                 if (!same)
                     continue;
                 for (int k = 0; k < variant.Owned.Length; k++)
@@ -127,25 +132,33 @@ namespace PX86.N64Emulator
             return IntPtr.Zero;
         }
 
-        private static void KeepVariant(ICacheView cache, int index, int maxIndex, int[] owned, IntPtr code)
+        private static void KeepVariant(ICacheView cache, int index, int maxIndex, int[] owned, IntPtr code, bool alone)
         {
             int[] ownedCopy = new int[owned.Length];
             uint[] words = new uint[owned.Length];
+            bool[] marked = new bool[owned.Length];
             for (int k = 0; k < owned.Length; k++)
             {
                 ownedCopy[k] = owned[k];
                 words[k] = cache.Words[owned[k]];
+                marked[k] = Marked(owned[k]);
             }
             (_variants[index] ??= new List<RspVariant>(2)).Add(new RspVariant
             {
-                Code = code, MaxIndex = maxIndex, Owned = ownedCopy, Words = words
+                Code = code, MaxIndex = maxIndex, Owned = ownedCopy, Words = words, Marked = marked, Alone = alone
             });
         }
 
         // A reset drops the code memory: the variants go with it.
-        internal static void ClearVariants() => Array.Clear(_variants);
+        internal static void ClearVariants()
+        {
+            Array.Clear(_variants);
+            Array.Clear(_slotCode);
+        }
 
-        internal static IntPtr RecompileChain(RSP rsp, int index)
+        private static bool Marked(int index) => _rsp.BreakpointCount != 0 && _rsp.Breakpoints[index].OpType != 0;
+
+        internal static IntPtr RecompileChain(RSP rsp, int index, int scanLimit = 0)
         {
             ICacheView cache = _view;
             index &= 1023;
@@ -161,16 +174,16 @@ namespace PX86.N64Emulator
             if (!CanJitDecoded(RspInstructions, ref cache[index]))
                 return IntPtr.Zero;
 
-            IntPtr known = TakeVariant(cache, index);
+            IntPtr known = TakeVariant(cache, index, scanLimit == 1);
             if (known != IntPtr.Zero)
                 return known;
 
             // A branch in IMEM's last word: its delay slot is the first word, through the
-            // dispatcher's pending-delay path.
-            if (IsControlFlowWithDelaySlot(ref cache[index]) && index == 1023)
-                return CompileEdgeBranch(cache, index);
+            // dispatcher's pending-delay path. So does a slot with a breakpoint, for its operation.
+            if (IsControlFlowWithDelaySlot(ref cache[index]) && (index == 1023 || Marked(index + 1)))
+                return CompileEdgeBranch(cache, index, scanLimit == 1);
 
-            X86BlockShape shape = X86BlockScanner.Build(cache, index, DefaultLinearScanLimit, RspInstructions, EnableTraceLog);
+            X86BlockShape shape = X86BlockScanner.Build(cache, index, scanLimit > 0 ? scanLimit : DefaultLinearScanLimit, RspInstructions, EnableTraceLog);
             if (shape == null || shape.OrderedIndices == null || shape.OrderedIndices.Length == 0 ||
                 shape.OwnedIndices == null || shape.OwnedIndices.Length == 0)
                 return IntPtr.Zero;
@@ -186,7 +199,7 @@ namespace PX86.N64Emulator
             IntPtr mem = PlaceGroupBlock(build.Code, build.CodeLength, build.WindowsUnwindInfo, build.WindowsUnwindInfoLength);
             CompiledBlocks++;
             MarkCompiled(cache, index, shape.MaxIndex, shape.OwnedIndices, build.NativeOpCount, mem);
-            KeepVariant(cache, index, shape.MaxIndex, shape.OwnedIndices, mem);
+            KeepVariant(cache, index, shape.MaxIndex, shape.OwnedIndices, mem, scanLimit == 1);
             return mem;
         }
 
@@ -207,11 +220,10 @@ namespace PX86.N64Emulator
         }
 
         [ThreadStatic] private static X64Emitter _edgeEmitter;
-        private static readonly int[] _edgeOwned = new int[1];
 
         // The branch alone, as the interpreter runs it: its link, then IsBranching and
         // BranchTarget when taken, and on to the slot at IMEM's start.
-        private static IntPtr CompileEdgeBranch(ICacheView cache, int index)
+        private static IntPtr CompileEdgeBranch(ICacheView cache, int index, bool alone)
         {
             ref ICacheEntry op = ref cache[index];
             X64RegPlan p = Plan();
@@ -259,14 +271,17 @@ namespace PX86.N64Emulator
             EmitSpecialMemoryFooter(x);
             byte[] unwind = x.GetWindowsUnwindBuffer(out int unwindLength);
             IntPtr mem = PlaceGroupBlock(x.Code.Buffer, x.Code.Count, unwind, unwindLength);
-            _edgeOwned[0] = index;
-            MarkCompiled(cache, index, index, _edgeOwned, 1, mem);
-            KeepVariant(cache, index, index, _edgeOwned, mem);
+            // The slot too, so that clearing its breakpoint withdraws this block.
+            int[] owned = index == 1023 ? [index] : [index, index + 1];
+            int last = owned[^1];
+            MarkCompiled(cache, index, last, owned, 1, mem);
+            KeepVariant(cache, index, last, owned, mem, alone);
             return mem;
         }
 
         [ThreadStatic] private static X64Emitter _pendingDelayEmitter;
-        private static IntPtr _pendingDelayCode;
+        // The slot code of each IMEM word, kept while the word is the same.
+        private static readonly (uint Word, IntPtr Code)[] _slotCode = new (uint, IntPtr)[1024];
 
         // The chain was entered between a taken branch and its delay slot: run the slot
         // alone, then continue at the branch's target.
@@ -276,6 +291,7 @@ namespace PX86.N64Emulator
             int index = (int)((rsp.State->PC >> 2) & 1023);
             if (!EnsureDecoded(cache, index)) return IntPtr.Zero;
             ref ICacheEntry op = ref cache[index];
+            if (_slotCode[index].Code != IntPtr.Zero && _slotCode[index].Word == op.Raw32) return _slotCode[index].Code;
             X64RegPlan p = Plan();
             p.CurrentIndex = index;
             p.EmittingDelaySlot = true;
@@ -300,8 +316,9 @@ namespace PX86.N64Emulator
             X86BlockEmitter.EmitReturnBlock(x, p, 0);
             EmitSpecialMemoryFooter(x);
             byte[] unwind = x.GetWindowsUnwindBuffer(out int unwindLength);
-            _pendingDelayCode = JITx86ExecutableMemory.Allocate(x.Code.Buffer, x.Code.Count, unwind, unwindLength);
-            return _pendingDelayCode;
+            IntPtr code = PlaceGroupBlock(x.Code.Buffer, x.Code.Count, unwind, unwindLength);
+            _slotCode[index] = (op.Raw32, code);
+            return code;
         }
 
         // JAL/JALR/BxxAL: the link is the address after the delay slot.

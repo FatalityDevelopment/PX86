@@ -24,6 +24,23 @@ namespace PX86.XBOXEmulator.DSP
                     return -2;
                 }
 
+                // Also entered while tracing (the count is biased).
+                if (BreakpointCount != 0)
+                {
+                    if (Breakpoints[pc].OpType != 0)
+                    {
+                        if ((Breakpoints[pc].Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] {Name} DSP Marker Hit: {pc:X6}");
+                        int brt = HandleBreakpoint(Breakpoints + pc);
+                        if (brt < 0)
+                        {
+                            runState.TotalCycles += (uint)ran;
+                            runState.RetiredInstructions += (uint)ran;
+                            return brt;
+                        }
+                    }
+                    if (Tracing) GameConsole.ActiveConsole?.Grpc?.Executed(Global ? 1 : 2, pc * 4);
+                }
                 ref XCacheEntry execution = ref entries[pc];
                 if (!execution.Valid)
                 {

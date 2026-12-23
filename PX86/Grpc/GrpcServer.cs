@@ -3,7 +3,10 @@ using System.Net;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -18,6 +21,11 @@ public static class GrpcServer
     private static int? launchPort;
     public static bool IsRunning => listener != null;
     internal static event Action? DebuggerChanged;
+    // A debugger call changed console state the in-process debugger window shows.
+    internal static void NotifyChanged() => DebuggerChanged?.Invoke();
+
+    // At launch: the options come from CdpLaunch; with -noui or a debug port the server always runs.
+    public static void Init(bool noUI) => Init(noUI || CdpLaunch.Port.HasValue ? true : null, CdpLaunch.Port);
 
     public static void Init(bool? enabledOverride = null, int? portOverride = null)
     {
@@ -35,7 +43,8 @@ public static class GrpcServer
         if (enabled && IsRunning && requested == port) return;
         Stop();
         if (!enabled) return;
-        if (requested is < 1 or > 65535)
+        // Port 0 (only from the command line) lets the system pick a free port.
+        if (requested is < 0 or > 65535 || requested == 0 && launchPort != 0)
         {
             ConsoleOutput.PrintLine(ConsoleColor.Red, "Invalid gRPC port.");
             return;
@@ -55,14 +64,44 @@ public static class GrpcServer
         {
             app.Start();
             listener = app;
-            port = requested;
+            port = requested != 0 ? requested : BoundPort(app);
             ConsoleOutput.PrintLine(ConsoleColor.Green, $"gRPC listening on 127.0.0.1:{port}");
+            if (CdpLaunch.PortFile.Length != 0) WritePortFile(CdpLaunch.PortFile, port);
         }
         catch (IOException ex)
         {
             app.DisposeAsync().AsTask().GetAwaiter().GetResult();
             ConsoleOutput.PrintLine(ConsoleColor.Red, $"Unable to start gRPC on port {requested}. {ex.Message}");
         }
+    }
+
+    private static int BoundPort(WebApplication app)
+    {
+        var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
+        foreach (string address in addresses ?? [])
+            if (Uri.TryCreate(address, UriKind.Absolute, out Uri? uri)) return uri.Port;
+        throw new IOException("The system did not report the port it assigned.");
+    }
+
+    // What a debugger launching PX86 reads to find the server (the CDP port-file format).
+    private static void WritePortFile(string path, int served)
+    {
+        string json = $"{{\"port\":{served},\"pid\":{Environment.ProcessId},\"protocol\":\"1.0\",\"emulator\":\"PX86\",\"services\":[\"consoledbg.v1\"]}}\n";
+        string? directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        // Written whole, then renamed: a reader never sees a partial file.
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, json);
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    // grpc-message: percent-encoding only for bytes outside printable ASCII, and '%' itself.
+    private static string StatusMessage(string text)
+    {
+        var encoded = new StringBuilder();
+        foreach (byte b in Encoding.UTF8.GetBytes(text))
+            encoded.Append(b is >= 0x20 and <= 0x7E and not (byte)'%' ? ((char)b).ToString() : $"%{b:X2}");
+        return encoded.ToString();
     }
 
     public static void Stop()
@@ -92,41 +131,9 @@ public static class GrpcServer
         try
         {
             string path = request.Path.Value ?? "";
-            if (!ConsoleDebug.Supports(path)) throw RpcError.Unsupported();
-            var header = new byte[5];
-            await request.Body.ReadExactlyAsync(header, cancel);
-            if (header[0] != 0) throw RpcError.Unsupported();
-            uint length = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(1));
-            if (request.ContentLength is long size && size != (long)length + header.Length)
-                throw RpcError.Invalid("Mismatched gRPC message length");
-            if (length > Array.MaxLength) throw RpcError.BufferSize();
-            byte[] data = new byte[length];
-            await request.Body.ReadExactlyAsync(data, cancel);
-            if (await request.Body.ReadAsync(header, cancel) != 0) throw RpcError.Invalid("Expected one request");
-
-            Reply reply;
-            bool changed = false;
-            var message = new Request(data);
-            if (path is "/consoledbg.v1.Execution/Pause" or "/consoledbg.v1.Execution/Resume")
-                reply = await ConsoleDebug.ChangeRunState(path.EndsWith("/Pause", StringComparison.Ordinal), cancel);
-            else if (path is "/consoledbg.v1.State/Save" or "/consoledbg.v1.State/Load")
-            {
-                bool save = path.EndsWith("/Save", StringComparison.Ordinal);
-                reply = await ConsoleDebug.State(message, save, cancel);
-                changed = !save;
-            }
-            else
-            {
-                lock (UnifiedMemory.PageLock)
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    reply = ConsoleDebug.Dispatch(path, message, out changed, cancel);
-                }
-            }
-            if (changed) DebuggerChanged?.Invoke();
-            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(1), reply.Data.Length);
-            await response.Body.WriteAsync(header, cancel);
-            await response.Body.WriteAsync(reply.Data, cancel);
+            // Every method is a typed handler (CdpRouter).
+            if (!Cdp.Serves(path)) throw RpcError.Unsupported();
+            await Cdp.Serve(path, request, response, cancel);
             response.AppendTrailer("grpc-status", "0");
         }
         catch (Exception) when (cancel.IsCancellationRequested) { }
@@ -141,7 +148,14 @@ public static class GrpcServer
             };
             // A trailers-only response carries gRPC status in its initial headers.
             response.Headers["grpc-status"] = failure.Status.ToString();
-            response.Headers["grpc-message"] = Uri.EscapeDataString(failure.Message);
+            response.Headers["grpc-message"] = StatusMessage(failure.Message);
+        }
+        catch (Exception error)
+        {
+            // A stream that already sent messages ends with its status in the trailers.
+            var failure = error as RpcError ?? new RpcError(13, "Debugger operation failed");
+            response.AppendTrailer("grpc-status", failure.Status.ToString());
+            response.AppendTrailer("grpc-message", StatusMessage(failure.Message));
         }
     }
 }

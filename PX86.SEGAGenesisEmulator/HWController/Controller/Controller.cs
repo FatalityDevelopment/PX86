@@ -40,6 +40,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
             Array.Clear(timeout);
             Array.Fill(transmit, (byte)0xFF);
             Array.Clear(serialControl);
+            Array.Clear(InjectedMask);
+            Array.Clear(InjectedPressed);
         }
 
         public void Advance(int masterCycles)
@@ -57,6 +59,13 @@ namespace PX86.SEGAGenesisEmulator.HWController
             }
         }
 
+        // Buttons a debugger holds (CDP Input), as pad bits: InjectedMask overrides them with
+        // InjectedPressed.
+        internal readonly int[] InjectedMask = new int[2], InjectedPressed = new int[2];
+
+        // The buttons a port holds (host pad or keyboard), before any debugger override.
+        internal int Pressed(int port) => Pads.Active ? (int)Pads.Buttons(port, PadBits) : Volatile.Read(ref buttons[port]);
+
         public byte Read(int offset)
         {
             if (offset >= 1 && offset <= 3)
@@ -66,7 +75,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
                 if (port < 2)
                 {
                     Pads.Poll();
-                    int pressed = Pads.Active ? (int)Pads.Buttons(port, PadBits) : Volatile.Read(ref buttons[port]);
+                    int pressed = Pressed(port);
+                    pressed = (pressed & ~InjectedMask[port]) | (InjectedPressed[port] & InjectedMask[port]);
                     bool th = ((data[port] | ~control[port]) & 0x40) != 0;
                     if (th)
                     {

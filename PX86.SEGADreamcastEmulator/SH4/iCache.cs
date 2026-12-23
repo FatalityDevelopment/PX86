@@ -9,8 +9,6 @@ namespace PX86.SEGADreamcastEmulator.SH4
         public struct XCacheEntry
         {
             public delegate* managed<SH4, ref ICacheEntry, int> Exec;
-            // Debugger breakpoint (BP_*): its opcode is the interpreter's.
-            public byte breakPointOpType, breakPointFlags, breakPointResume;
             // UBC instruction break armed on this opcode.
             public byte UserBreak;
             // The head block's pooled code place, plus one (0 = none), and its list of further
@@ -33,6 +31,25 @@ namespace PX86.SEGADreamcastEmulator.SH4
 
         public ICacheEntry* ICache;
         public XCacheEntry* XCache;
+        public BreakpointEntry* Breakpoints;
+        // Opcodes with a breakpoint set: while there are none, nothing reads the breakpoint cache.
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
+        // An execution trace reads this CPU (Debugger.TraceExecution): it counts in
+        // BreakpointCount, and the CPU interprets.
+        internal bool Traced;
+        // The traced instruction a memory watch stopped before its access (1 = none): it runs
+        // again on resume, and is recorded once.
+        internal uint TraceStop = 1;
+
+        private void TraceInstruction()
+        {
+            uint pc = Position;
+            if (pc != TraceStop) Program.instance?.Grpc.Executed(0, pc);
+            TraceStop = 1;
+        }
         internal ushort* execRAM;
 
         // One entry per halfword of each region, in UnifiedMemory.
@@ -46,10 +63,18 @@ namespace PX86.SEGADreamcastEmulator.SH4
         public readonly XCacheEntry* SH4_MAIN_RAM_XCache = (XCacheEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_XCACHE) + (RAM.SIZE_BIOS + RAM.SIZE_FLASH) / 2;
         public readonly XCacheEntry* SH4_AICA_RAM_XCache = (XCacheEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_XCACHE) + (RAM.SIZE_BIOS + RAM.SIZE_FLASH + RAM.SIZE_MAIN_RAM) / 2;
 
+        // Debugger breakpoints, one per halfword of each region (an opcode with one is the
+        // interpreter's).
+        public readonly BreakpointEntry* SH4_BIOS_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_BREAKPOINTS);
+        public readonly BreakpointEntry* SH4_FLASH_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_BREAKPOINTS) + RAM.SIZE_BIOS / 2;
+        public readonly BreakpointEntry* SH4_MAIN_RAM_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_BREAKPOINTS) + (RAM.SIZE_BIOS + RAM.SIZE_FLASH) / 2;
+        public readonly BreakpointEntry* SH4_AICA_RAM_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.SH4_BREAKPOINTS) + (RAM.SIZE_BIOS + RAM.SIZE_FLASH + RAM.SIZE_MAIN_RAM) / 2;
+
         // By TLB region. Emitted code addresses the instruction caches by these pointers.
         public ICacheEntry*[] ICachePtrs = [];
         internal ICacheEntry*[] RegionCaches => ICachePtrs;
         internal XCacheEntry*[] RegionXCaches = [];
+        internal BreakpointEntry*[] RegionBreakpoints = [];
         internal static readonly int[] RegionEntries =
             [0, RAM.SIZE_BIOS / 2, RAM.SIZE_FLASH / 2, RAM.SIZE_MAIN_RAM / 2, RAM.SIZE_AICA_RAM / 2];
         public long DecodeCount { get; private set; }
@@ -58,6 +83,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
         {
             ICachePtrs = [null, SH4_BIOS_Cache, SH4_FLASH_Cache, SH4_MAIN_RAM_Cache, SH4_AICA_RAM_Cache];
             RegionXCaches = [null, SH4_BIOS_XCache, SH4_FLASH_XCache, SH4_MAIN_RAM_XCache, SH4_AICA_RAM_XCache];
+            RegionBreakpoints = [null, SH4_BIOS_Breakpoints, SH4_FLASH_Breakpoints, SH4_MAIN_RAM_Breakpoints, SH4_AICA_RAM_Breakpoints];
         }
 
         // Every page something was decoded in (pageMayHoldCode on its first entry); the rest are
@@ -95,6 +121,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                 return;
             ICache = RegionCaches[region];
             XCache = RegionXCaches[region];
+            Breakpoints = RegionBreakpoints[region];
             execRAM = region switch
             {
                 TLB.REGION_BIOS => tlb.physical[0x00000].mem16, TLB.REGION_FLASH => tlb.physical[0x00200].mem16,

@@ -13,7 +13,7 @@ namespace PX86.XBOXEmulator.GPU
         // Pixel shader variants (KelvinFragment.glsl). 0 is the full shader with
         // the software texture sampler and depth export, correct for every draw.
         // The others sample decoded and attachment images only: 1 exports depth
-        // (DOT_ZW, polygon offset), 2 has no export (depth is tested before
+        // (DOT_ZW, polygon offset, imported depth), 2 has no export (depth is tested before
         // shading), 3 declares depth unchanged, for draws that may discard.
         private const uint KelvinVariants = 4;
         // Concurrent startup pipeline builds: each holds a lot of memory, and past this
@@ -603,6 +603,7 @@ namespace PX86.XBOXEmulator.GPU
         private bool retainedColorValid, retainedColorScanoutOnly;
         private NV2A.SurfaceTransfer retainedDepth;
         private bool retainedDepthValid, retainedDepthWrite;
+        private bool retainedDepthImported;
         private uint retainedStencilMask;
         private bool kelvinRendering, kelvinQueryActive;
         private NV2A.SurfaceTransfer renderingTransfer;
@@ -970,6 +971,8 @@ namespace PX86.XBOXEmulator.GPU
             api.vkCmdClearAttachments(surfaceCommand, 1, &command, 1, &area);
             if (opened) api.vkCmdEndRendering(surfaceCommand);
             retainedDepthWrite |= depth;
+            if (depth && clear.Width == retainedDepth.Width && clear.Height == retainedDepth.Height)
+                retainedDepthImported = false;
             if (stencil) retainedStencilMask |= 255u;
             depthDirty.Add(x,y,clear.Width,clear.Height);
             return true;
@@ -1277,6 +1280,7 @@ namespace PX86.XBOXEmulator.GPU
                 {
                     VkImage image = kelvinDepthImages[format];
                     VkImageAspectFlags aspects = DepthAspect(format);
+                    if (!reuseDepth) retainedDepthImported = !clearDepthAttachment;
                     if (!reuseDepth && !clearDepthAttachment)
                     {
                         Interlocked.Increment(ref depthImports);
@@ -1512,8 +1516,10 @@ namespace PX86.XBOXEmulator.GPU
                 software = !attachment && ((index >> 8) & 255) == 0;
             }
             if (software) return 0;
-            // Depth is exported only where the shader changes it: a DOT_ZW stage
-            // (replaced depth) or polygon offset (draw word 147).
+            // Early depth rejection can discard entire tiles after a buffer-to-image
+            // upload. Export raster depth until a full depth clear replaces the import.
+            if (retainedDepthImported && (words[registers + 0x194C / 4] & 0x4000u) != 0) return 1;
+            // DOT_ZW and polygon offset change depth in the fragment shader.
             bool depthExport = words[start + 147] != 0;
             for (int stage = 0; stage < 4 && !depthExport; stage++) depthExport = ((stages >> (stage * 5)) & 31) == 10;
             if (depthExport) return 1;

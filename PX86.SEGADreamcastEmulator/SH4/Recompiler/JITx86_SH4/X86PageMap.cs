@@ -24,9 +24,10 @@ namespace PX86.SEGADreamcastEmulator.SH4
             int ramPage = (int)((pAddr & (RAM.SIZE_MAIN_RAM - 1)) >> 12);
             long host = (long)cpu.tlb.physical[0x0C000].mem8 + ((long)ramPage << 12) - (vAddr & ~0xFFFu);
             uint page = vAddr >> 12;
-            set[PagedLoadIndex + page] = host;
+            // A page a memory watch covers keeps those accesses on the rare path.
+            if ((MainWatched[ramPage] & 1) == 0) set[PagedLoadIndex + page] = host;
             // A page that holds code keeps its stores on the path that looks for it.
-            if (store && cpu.tlb.codePages[ramPage] == 0)
+            if (store && cpu.tlb.codePages[ramPage] == 0 && (MainWatched[ramPage] & 2) == 0)
                 set[FastLoadEntries + page] = host;
             _utlbMapped[entry] = _anyMapped = true;
         }

@@ -461,6 +461,11 @@ namespace PX86.PS2Emulator.HWController
             }
             else
             {
+                // The console rebuilds the serial from the key and refuses a disc whose
+                // boot file has another one, so this byte always follows the serial.
+                if (TryGetSerialNumber(serial, out int number))
+                    mountedDnasId[4] = SerialIdByte(number);
+
                 Console.WriteLine($"[CDVD] DNAS_ID=FOUND->GEN={mountedDnasId[0]:X2}-{mountedDnasId[1]:X2}-{mountedDnasId[2]:X2}-{mountedDnasId[3]:X2}-{mountedDnasId[4]:X2} serial={serial} template={template}");
             }
 
@@ -469,15 +474,10 @@ namespace PX86.PS2Emulator.HWController
 
         private void ApplySerialToMountedDnasId(string serial, byte discVariant = 0x00)
         {
-            if (string.IsNullOrWhiteSpace(serial))
-                return; //throw new ArgumentException("Missing disc serial.", nameof(serial));
+            if (!TryGetSerialNumber(serial, out int number))
+                return;
 
-            string normalized = serial.Trim().ToUpperInvariant().Replace('_', '-').Replace(".", "");
-
-            if (normalized.Length != 10 || normalized[4] != '-' || !int.TryParse(normalized.AsSpan(5, 5), NumberStyles.None, CultureInfo.InvariantCulture, out int numbers))
-                return; //throw new ArgumentException("Invalid PS2 disc serial.", nameof(serial));
-
-            string prefix = normalized.Substring(0, 4);
+            string prefix = serial.Trim().ToUpperInvariant().Substring(0, 4);
 
             if (prefix is not ("SLUS" or "SCUS" or "SLES" or "SCES")) return;
             byte region = prefix is "SLUS" or "SCUS" ? (byte)0x30 : (byte)0x40;
@@ -485,8 +485,22 @@ namespace PX86.PS2Emulator.HWController
             // Bytes 0 and 1 remain unchanged (randomized at mount time).
             mountedDnasId[2] = discVariant;
             mountedDnasId[3] = region;
-            mountedDnasId[4] = (byte)(((numbers & 0x03E0) >> 2) | 0x04);
+            mountedDnasId[4] = SerialIdByte(number);
         }
+
+        private static bool TryGetSerialNumber(string serial, out int number)
+        {
+            number = 0;
+            if (string.IsNullOrWhiteSpace(serial))
+                return false;
+
+            string normalized = serial.Trim().Replace('_', '-').Replace(".", "");
+            return normalized.Length == 10 && normalized[4] == '-' &&
+                   int.TryParse(normalized.AsSpan(5, 5), NumberStyles.None, CultureInfo.InvariantCulture, out number);
+        }
+
+        // Bits 5-9 of the serial number; the first five key bytes carry the rest.
+        private static byte SerialIdByte(int number) => (byte)(((number & 0x03E0) >> 2) | 0x04);
 
 
         private void CloseDrive()

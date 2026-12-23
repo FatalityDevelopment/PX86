@@ -48,6 +48,9 @@ namespace PX86.SEGAGenesisEmulator.HWController
             // CRAM and VSRAM accept an entire word per slot.
             int transferCycles = dmaMode < 2 && (code & 0x0F) == 1 ? ScanlineCycles * 2 : ScanlineCycles;
             dmaCycles += masterCycles * transfers;
+            // The transfers are the VDP's accesses, not the CPU's that is running.
+            int accessor = Debugger.MemoryWatches.Cpu;
+            Debugger.MemoryWatches.Cpu = -1;
             while (dmaCycles >= transferCycles && dmaRemaining != 0)
             {
                 dmaCycles -= transferCycles;
@@ -57,21 +60,30 @@ namespace PX86.SEGAGenesisEmulator.HWController
                     case 1:
                     {
                         int result = tlb.TLB_Read(dmaSource << 1, 16, out uint data);
+                        if (result >= 0)
+                            result = WriteData((ushort)data);
                         if (result < 0)
+                        {
+                            Debugger.MemoryWatches.Cpu = accessor;
                             return result;
-                        result = WriteData((ushort)data);
-                        if (result < 0)
-                            return result;
+                        }
                         dmaSource = (dmaSource & 0x7F0000) | ((dmaSource + 1) & 0xFFFF);
                         break;
                     }
                     case 2:
+                        if (Debugger.MemoryWatches.VideoActive)
+                            Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VRAM, (uint)(address ^ 1), 1, true, (uint)(dmaFill >> 8));
                         RAM.VRAM[address ^ 1] = (byte)(dmaFill >> 8);
                         WriteGPU(address ^ 1, (byte)(dmaFill >> 8));
                         WriteSpriteAttribute(address ^ 1, (byte)(dmaFill >> 8));
                         address += Registers[15];
                         break;
                     case 3:
+                        if (Debugger.MemoryWatches.VideoActive)
+                        {
+                            Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VRAM, (ushort)dmaSource, 1, false);
+                            Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VRAM, address, 1, true, RAM.VRAM[(ushort)dmaSource]);
+                        }
                         RAM.VRAM[address] = RAM.VRAM[(ushort)dmaSource];
                         WriteGPU(address, RAM.VRAM[address]);
                         WriteSpriteAttribute(address, RAM.VRAM[address]);
@@ -87,6 +99,7 @@ namespace PX86.SEGAGenesisEmulator.HWController
                 if (dmaMode < 2)
                     Registers[23] = (byte)(dmaSource >> 16);
             }
+            Debugger.MemoryWatches.Cpu = accessor;
             if (dmaRemaining == 0)
             {
                 status &= 0xFFFD;

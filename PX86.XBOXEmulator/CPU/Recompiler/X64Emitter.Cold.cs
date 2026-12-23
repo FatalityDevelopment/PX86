@@ -130,12 +130,19 @@ namespace PX86.XBOXEmulator.CPU
             GuardLines[] guards = coldGuardLines.ToArray(); coldGuardLines.Clear();
             foreach (GuardLines guard in guards)
             {
+                Patch(guard.Branch, Position);
+                EmitWatchTest(in guard);
+                // The page's GPU bits: a watched page without them is done.
+                Emit(0x45, 0x89, 0xCF); // MOV R15D,R9D
+                Emit(0x41, 0xC1, 0xEF, 0x0C); // SHR R15D,12
+                Emit(0x4D, 0x03, 0x7C, 0x24, 112); // ADD R15,[R12+CodePages]
+                Emit(0x41, 0xF6, 0x07, guard.Write ? (byte)0x18 : (byte)0x08); // TEST BYTE [R15],flags
+                Patch(Jcc(4), guard.Resume);
                 var hits = new List<int>(4);
                 // A wide operand (FXSAVE and the like) may span inner lines: exit.
-                if (guard.Width > 64) hits.Add(guard.Branch);
+                if (guard.Width > 64) hits.Add(Jump());
                 else
                 {
-                    Patch(guard.Branch, Position);
                     for (int end = 0; end < (guard.Width > 1 ? 2 : 1); end++)
                     {
                         if (end == 0) Emit(0x45, 0x89, 0xCF); // MOV R15D,R9D
@@ -159,6 +166,60 @@ namespace PX86.XBOXEmulator.CPU
                 MovI(10, (uint)guard.Retired);
                 Exit(CPU.GpuResultSync);
             }
+        }
+
+        // A page watched in this access's direction (Debugger.MemoryWatches): the
+        // operand's bytes [R9D, R9D+width) are tested in the page's watch slot
+        // (one bit per byte, the write bitmap 512 bytes after the read one;
+        // clamped to the page). A watched byte leaves the chain before the
+        // instruction (CPU.MemoryWatch) unless the pass armed for this
+        // instruction's PC lets it through. Otherwise continue to the GPU test.
+        // Only RAX/RCX/RDX are used, saved around the test; flags are saved.
+        private void EmitWatchTest(in GuardLines guard)
+        {
+            Emit(0x45, 0x89, 0xCF); // MOV R15D,R9D
+            Emit(0x41, 0xC1, 0xEF, 0x0C); // SHR R15D,12
+            Emit(0x4D, 0x03, 0x7C, 0x24, 112); // ADD R15,[R12+CodePages]
+            Emit(0x41, 0xF6, 0x07, guard.Write ? (byte)0x40 : (byte)0x20); // TEST BYTE [R15],watch
+            int unwatched = Jcc(4);
+            Emit(0x50, 0x51, 0x52); // PUSH RAX/RCX/RDX
+            Emit(0x44, 0x89, 0xC8); // MOV EAX,R9D
+            Emit(0xC1, 0xE8, 0x0C); // SHR EAX,12
+            Emit(0x41, 0x8B, 0x84, 0x84); U32(CPU.WatchDirectoryOffset); // MOV EAX,[R12+RAX*4+directory]
+            Emit(0x49, 0x03, 0x84, 0x24); U32(CPU.WatchPoolOffset); // ADD RAX,[R12+pool]
+            if (guard.Write) { Emit(0x48, 0x05); U32(512); } // ADD RAX,512
+            Emit(0x44, 0x89, 0xC9); // MOV ECX,R9D
+            Emit(0x81, 0xE1); U32(0xFFF); // AND ECX,0FFFh
+            Emit(0x8D, 0x91); U32((uint)guard.Width); // LEA EDX,[RCX+width]
+            Emit(0x81, 0xFA); U32(4096); // CMP EDX,4096
+            int inPage = Jcc(6); // JBE
+            Emit(0xBA); U32(4096); // MOV EDX,4096
+            Patch(inPage, Position);
+            int loop = Position;
+            Emit(0x0F, 0xA3, 0x08); // BT [RAX],ECX
+            int hit = Jcc(2); // JC
+            Emit(0xFF, 0xC1); // INC ECX
+            Emit(0x39, 0xD1); // CMP ECX,EDX
+            Patch(Jcc(2), loop); // JB loop
+            Emit(0x5A, 0x59, 0x58); // POP RDX/RCX/RAX
+            int miss = Jump();
+            Patch(hit, Position);
+            Emit(0x5A, 0x59, 0x58);
+            // The stopped instruction running once past its watches.
+            Emit(0x41, 0xBF); U32(guard.PC); // MOV R15D,pc
+            Emit(0x49, 0x0F, 0xBA, 0xEF, 0x20); // BTS R15,32
+            Emit(0x4D, 0x3B, 0xBC, 0x24); U32(CPU.WatchPassOffset); // CMP R15,[R12+pass]
+            int stop = Jcc(5);
+            Patch(miss, Position);
+            Patch(unwatched, Position);
+            int after = Jump();
+            Patch(stop, Position);
+            StateI(664, (uint)(guard.Width * 8));
+            StateI(88, guard.Write ? 1u : 0u); // BusValue: the direction
+            MovI(15, guard.PC);
+            MovI(10, (uint)guard.Retired);
+            Exit(CPU.MemoryWatch);
+            Patch(after, Position);
         }
 
         // Emission only. Every section terminates with its ordinary CFG edge;

@@ -235,6 +235,10 @@ namespace PX86.GCEmulator.Memory
                     if (bits != 32) break;
                     PI.WriteMask(value);
                     return 0;
+                case PI.FIFO_RESET:
+                    if (bits != 32) break;
+                    if ((value & 1) != 0) CP.Abort();
+                    return 0;
                 case 0x3024:
                     if (bits != 32) break;
                     PI.WriteReset(value);

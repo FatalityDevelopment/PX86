@@ -144,15 +144,16 @@ namespace PX86
             uint imm = halfword ? (((word >> 8) & 15u) << 4) | (word & 15u) : word & 4095u;
             string offset = halfword && (word & 0x00400000u) == 0 ? RegisterText((int)(word & 15)) :
                 !halfword && (word & 0x02000000u) != 0 ? Operand2Text(word & ~0x02000000u) : HexText(imm);
+            bool immediate = halfword ? (word & 0x00400000u) != 0 : (word & 0x02000000u) == 0;
             if (!up) offset = "-" + offset;
             string address = "[" + RegisterText(rn);
-            if (pre) return address + (imm == 0 && up ? "" : ", " + offset) + "]" + (wb ? "!" : "");
+            if (pre) return address + (immediate && imm == 0 && up ? "" : ", " + offset) + "]" + (wb ? "!" : "");
             return address + "], " + offset;
         }
         private static bool ParseMemory(string source, bool halfword, out uint bits)
         {
             bits = 0;
-            Match match = Regex.Match(source, @"^\[\s*(\w+)\s*(?:,\s*([\-]?(?:#\$?[0-9A-Fa-fx]+|\w+)))?\s*\](!)?(?:\s*,\s*([\-]?(?:#\$?[0-9A-Fa-fx]+|\w+)))?$", RegexOptions.IgnoreCase);
+            Match match = Regex.Match(source, @"^\[\s*(\w+)\s*(?:,\s*([\-]?(?:#\$?[0-9A-Fa-fx]+|\w+)(?:\s*,\s*(?:rrx|\w+\s+#\w+))?))?\s*\](!)?(?:\s*,\s*([\-]?(?:#\$?[0-9A-Fa-fx]+|\w+)(?:\s*,\s*(?:rrx|\w+\s+#\w+))?))?$", RegexOptions.IgnoreCase);
             if (!match.Success) return false;
             int rn = GetRegVal(match.Groups[1].Value);
             if (rn < 0) return false;
@@ -164,6 +165,12 @@ namespace PX86
             if (!off.StartsWith("-")) bits |= 0x00800000u;
             else off = off.Substring(1);
             if (off.Length == 0) off = "#0";
+            string[] shifted = off.Split(',', StringSplitOptions.TrimEntries);
+            if (shifted.Length == 2)
+            {
+                if (halfword || !ParseOperand2(shifted, 0, out uint shift)) return false;
+                bits |= 0x02000000u | shift; return true;
+            }
             int rm = GetRegVal(off);
             if (rm >= 0)
             {
@@ -220,7 +227,18 @@ namespace PX86
                         }
                     }
                 }
+                bool user = false, wide = false;
+                if ((name == "LDR" || name == "STR" || name == "LDRB" || name == "STRB") && suffix.StartsWith('t'))
+                {
+                    user = true;
+                    suffix = suffix.Substring(1);
+                }
                 int cond = Array.FindIndex(ConditionsText, c => c == suffix);
+                if (cond < 0 && (name == "LDC" || name == "STC") && suffix.StartsWith('l'))
+                {
+                    wide = true;
+                    cond = Array.FindIndex(ConditionsText, c => c == suffix.Substring(1));
+                }
                 bool setFlags = false;
                 if (cond < 0 && suffix.EndsWith("s", StringComparison.Ordinal) && name != "TST" && name != "TEQ" && name != "CMP" && name != "CMN")
                 {
@@ -266,9 +284,10 @@ namespace PX86
                             if (FetchARM(word) == InstrToIndex(name)) return word;
                             break;
                         case "MEM": case "HWD":
-                            if ((args.Length != 2 && args.Length != 3) || (rd = GetRegVal(args[0])) < 0 || !ParseMemory(args.Length == 3 ? args[1] + ", " + args[2] : args[1], form.Form == "HWD", out uint addr)) break;
+                            if (args.Length < 2 || args.Length > 4 || (rd = GetRegVal(args[0])) < 0 || !ParseMemory(string.Join(", ", args, 1, args.Length - 1), form.Form == "HWD", out uint addr)) break;
                             word |= (uint)rd << 12;
-                            word |= addr;
+                            if (user && (addr & 0x01000000u) != 0) break;
+                            word |= addr | (user ? 0x00200000u : 0);
                             if (FetchARM(word) == InstrToIndex(name)) return word;
                             break;
                         case "MUL": case "MULL":
@@ -309,14 +328,14 @@ namespace PX86
                             string baseText = writeback ? args[0].Substring(0, args[0].Length - 1) : args[0];
                             rn = GetRegVal(baseText);
                             if (rn < 0) break;
-                            bool user = args[1].EndsWith("^", StringComparison.Ordinal);
-                            string registerText = user ? args[1].Substring(0, args[1].Length - 1) : args[1];
+                            bool userBank = args[1].EndsWith("^", StringComparison.Ordinal);
+                            string registerText = userBank ? args[1].Substring(0, args[1].Length - 1) : args[1];
                             if (!ParseRegisterList(registerText, out uint registerMask)) break;
                             word |= (uint)rn << 16 | registerMask;
                             if (blockMode[0] == 'i') word |= 0x00800000u;
                             if (blockMode[1] == 'b') word |= 0x01000000u;
                             if (writeback) word |= 0x00200000u;
-                            if (user) word |= 0x00400000u;
+                            if (userBank) word |= 0x00400000u;
                             if (FetchARM(word) == InstrToIndex(name)) return word;
                             break;
                         case "MRS":
@@ -344,10 +363,29 @@ namespace PX86
                         case "CPDP": case "CPMOVE": case "CPMEM":
                             if (form.Form == "CPMEM")
                             {
-                                if (args.Length != 3) break;
+                                if (wide) word |= 0x00400000u;
+                                if (args.Length != 3 && args.Length != 4) break;
                                 int cop = CoprocessorNumber(args[0], 'p'), cd = CoprocessorNumber(args[1], 'c');
-                                if (cop < 0 || cd < 0 || !ParseMemory(args[2], false, out uint cpAddress)) break;
-                                word |= (uint)cop << 8 | (uint)cd << 12 | (cpAddress & ~0xFFFu) | ((cpAddress & 0xFFFu) >> 2);
+                                if (cop < 0 || cd < 0) break;
+                                string address = args.Length == 4 ? args[2] + ", " + args[3] : args[2];
+                                if (args.Length == 4 && args[3].StartsWith("{", StringComparison.Ordinal))
+                                {
+                                    string option = args[3].Trim();
+                                    if (!option.EndsWith("}", StringComparison.Ordinal) || !Number(option.Substring(1, option.Length - 2), out uint number) || number > 255) break;
+                                    string baseRegister = args[2].Trim();
+                                    if (!baseRegister.StartsWith("[", StringComparison.Ordinal) || !baseRegister.EndsWith("]", StringComparison.Ordinal)) break;
+                                    rn = GetRegVal(baseRegister.Substring(1, baseRegister.Length - 2).Trim());
+                                    if (rn < 0) break;
+                                    word |= (uint)cop << 8 | (uint)cd << 12 | (uint)rn << 16 | 0x00800000u | number;
+                                }
+                                else
+                                {
+                                    if (!ParseMemory(address, false, out uint cpAddress)) break;
+                                    uint byteOffset = cpAddress & 0xFFFu;
+                                    if (byteOffset > 1020u || (byteOffset & 3u) != 0) break;
+                                    if ((cpAddress & 0x01000000u) == 0) cpAddress |= 0x00200000u;
+                                    word |= (uint)cop << 8 | (uint)cd << 12 | (cpAddress & 0x01AF0000u) | (byteOffset >> 2);
+                                }
                             }
                             else if (form.Form == "CPDP")
                             {
@@ -423,8 +461,8 @@ namespace PX86
                 switch (form.Form)
                 {
                     case "T_SHIFT":
-                        if (args.Length != 3 || (rd = GetRegVal(args[0])) < 0 || rd > 7 || (rn = GetRegVal(args[1])) < 0 || rn > 7 || !Number(args[2], out imm) || imm > 31) break;
-                        word |= (uint)rd | ((uint)rn << 3) | (imm << 6);
+                        if (args.Length != 3 || (rd = GetRegVal(args[0])) < 0 || rd > 7 || (rn = GetRegVal(args[1])) < 0 || rn > 7 || !Number(args[2], out imm) || (actual.Equals("LSL", StringComparison.OrdinalIgnoreCase) ? imm > 31 : imm - 1 > 31)) break;
+                        word |= (uint)rd | ((uint)rn << 3) | ((imm & 31) << 6);
                         if (FetchThumb((ushort)word) == index) return (ushort)word;
                         break;
                     case "T_ADDSUB":

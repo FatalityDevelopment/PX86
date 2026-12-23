@@ -690,6 +690,8 @@ namespace PX86.PS2Emulator.HWController
                 sGather.Call(x);
                 x.MovReg64Imm64(RCX, (long)GatherBuffer);
                 Here(x, enqueue);
+                // RCX the payload (a gathered one is outside guest memory), R9 its bytes.
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => x.MovReg32Reg32(RDX, R9), write: false);
                 x.MovReg32Reg32(RDX, RSI);
                 x.MovReg32Reg32(R8, RDI);
                 EmitGifCell(x, 0);
@@ -796,6 +798,7 @@ namespace PX86.PS2Emulator.HWController
                 int notMain = x.JaeRel32Placeholder();
                 x.MovReg64Imm64(RAX, ram);
                 x.Add64RegReg(RAX, RCX);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 8); x.MovReg64Reg64(RCX, RAX); }, write: false);
                 x.Mov64(RAX, RAX, 0);
                 x.Ret();
                 Here(x, notMain);
@@ -810,6 +813,7 @@ namespace PX86.PS2Emulator.HWController
                 x.And32Imm(RCX, 0x3FF8);
                 x.MovReg64Imm64(RAX, spr);
                 x.Add64RegReg(RAX, RCX);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 8); x.MovReg64Reg64(RCX, RAX); }, write: false);
                 x.Mov64(RAX, RAX, 0);
                 x.Ret();
             }

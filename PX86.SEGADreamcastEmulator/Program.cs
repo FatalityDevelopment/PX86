@@ -18,8 +18,10 @@ namespace PX86.SEGADreamcastEmulator
         private volatile bool paused;
         private volatile bool running;
         private bool limitFPS = true;
+        // The last second's rates (caption and the debugger): presented frames and vblanks.
+        internal double RateFps, RateVbs;
         internal PVR.DreamcastVulkan? renderer;
-        private string gameFile = string.Empty;
+        internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
         private volatile bool metricsVisible;
         // Fast boot: 0 disc (IP.BIN), 1 executable file.
@@ -32,16 +34,26 @@ namespace PX86.SEGADreamcastEmulator
         private const int CpuSliceCycles = 256;
         private const long SH4ClockRate = 200_000_000L;
         private bool sh4Recompiler = true, arm7Recompiler = true;
+        // What runs now: the settings above, but a CPU an execution trace reads interprets.
+        private bool sh4Compiled = true, arm7Compiled = true;
+        internal void SelectExecution()
+        {
+            sh4Compiled = sh4Recompiler && !sh4.Traced;
+            arm7Compiled = arm7Recompiler && !arm7.Traced;
+        }
         public bool LiveControlsPaused => paused;
         public string? MountedDiscPath => initialized ? hw.disc.Path : null;
         public SH4Processor sh4 = null!;
         public ARM7Processor arm7 = null!;
         public HWController.HWController hw = null!;
 
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
+
         public Program(GraphicsSystem graphics)
         {
             gs = graphics;
             instance = this;
+            Grpc = new Debugger.Grpc(this);
             Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
         }
 
@@ -139,6 +151,8 @@ namespace PX86.SEGADreamcastEmulator
                 return false;
             }
             paused = false;
+            // Cards a debugger put in were for the last game: the settings' own come back.
+            appliedSettings.Remove("vmu");
             gameFile = hw.disc.Path;
             pendingState = string.Empty;
             SidePanel.SetActiveGameFileName(gameFile);
@@ -205,7 +219,7 @@ namespace PX86.SEGADreamcastEmulator
         private static string AbsolutePath(string path) =>
             string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetFullPath(path, AppContext.BaseDirectory);
 
-        private static string DeviceDirectory(string device) =>
+        internal static string DeviceDirectory(string device) =>
             Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, device);
 
         private bool LoadBios(string file)
@@ -293,6 +307,7 @@ namespace PX86.SEGADreamcastEmulator
 
             sh4Recompiler = Setting(values, "sh4_execution", "Recompiler") == "Recompiler";
             arm7Recompiler = Setting(values, "arm7_execution", "Recompiler") == "Recompiler";
+            SelectExecution();
 
             foreach ((string key, string value) in values)
                 if (running || paused ? key is not ("flash_file" or "console_region" or "broadcast") : true)
@@ -344,6 +359,7 @@ namespace PX86.SEGADreamcastEmulator
                 UnifiedMemory.Clear(MemoryLayout.TOTAL);
                 hw.Reset();
                 Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind(this);
                 renderer!.Reset();
                 sh4.runState->FastBoot = false;
             }
@@ -527,6 +543,7 @@ namespace PX86.SEGADreamcastEmulator
             while (true)
             {
                 if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (Debugger.Debugger.RequestsPending) Debugger.Debugger.ApplyBreakpointRequests();
                 if (settingsPending)
                     LoadSettings();
 
@@ -549,6 +566,7 @@ namespace PX86.SEGADreamcastEmulator
                             return Restart();
                         case CrossThreadCMD.CMD.Restarted:
                             Debugger.Debugger.ReapplyBreakpoints();
+                            Debugger.MemoryWatches.Rebind(this);
                             break;
                         case CrossThreadCMD.CMD.Exit:
                             return Stop();
@@ -560,7 +578,7 @@ namespace PX86.SEGADreamcastEmulator
                             break;
                         }
                         case CrossThreadCMD.CMD.SaveState:
-                            if (SaveStates.SaveState.Save(message, this, gameFile))
+                            if (CrossThreadCMD.TransferState(this, message, true))
                             {
                                 SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "Dreamcast state saved: " + message);
@@ -599,7 +617,7 @@ namespace PX86.SEGADreamcastEmulator
                             }
                             break;
                         case CrossThreadCMD.CMD.LoadState:
-                            if (!LoadState(message)) return -2;
+                            if (!CrossThreadCMD.TransferState(this, message, false)) return -2;
                             sh4.runState->FastBoot = false;
                             GameConsole.Audio.Clear();
                             // Pacing restarts from here: the VBlank count may be another one.
@@ -622,7 +640,19 @@ namespace PX86.SEGADreamcastEmulator
                 }
                 measuring = metrics;
                 long phase = metrics ? Stopwatch.GetTimestamp() : 0;
-                long cycles = sh4Recompiler ? sh4.RunX86Chain(CpuSliceCycles) : sh4.RunX(CpuSliceCycles);
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(this);
+                Debugger.MemoryWatches.ClearHit();
+                ulong sliceStart = sh4.runState->Cycle;
+                // The instruction a memory watch stopped runs once past its watches first.
+                long cycles = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(sh4) : 0;
+                if (cycles >= 0) cycles = sh4Compiled ? sh4.RunX86Chain(CpuSliceCycles) : sh4.RunX(CpuSliceCycles);
+                // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
+                // ends at that instruction, which runs first in the next.
+                if (cycles == SH4Processor.BreakPointOperation && Grpc.WatchPasses())
+                {
+                    cycles = (long)(sh4.runState->Cycle - sliceStart);
+                    Debugger.MemoryWatches.ClearHit();
+                }
                 if (cycles < 0)
                 {
                     switch (cycles)
@@ -644,11 +674,13 @@ namespace PX86.SEGADreamcastEmulator
                 long armCycles = hw.aica.ArmCycles(cycles);
                 if (armCycles > 0)
                 {
-                    long armRan = arm7Recompiler ? arm7.RunX86Chain(armCycles) : arm7.RunX(armCycles);
+                    long armRan = arm7Compiled && !Debugger.MemoryWatches.WaveActive ? arm7.RunX86Chain(armCycles) : arm7.RunX(armCycles);
                     if (armRan == ARM7Processor.BreakPointOperation)
                     {
                         hw.aica.ArmRan(armCycles, 0);
-                        return Pause();
+                        if (!Grpc.WatchPasses()) return Pause();
+                        Debugger.MemoryWatches.ClearHit();
+                        armRan = 0;
                     }
                     if (armRan < 0)
                     {
@@ -680,6 +712,8 @@ namespace PX86.SEGADreamcastEmulator
                     ErrorMessageString = renderer.ErrorContext;
                     return renderer.Result;
                 }
+                // A bus master's or the sound CPU's access hit a memory watch during the slice.
+                if (Debugger.MemoryWatches.TakeDeviceStop()) return Pause();
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter
                 ulong vblanks = hw.pvr.Frames;
                 if (!limitFPS || sh4.runState->FastBoot)
@@ -734,6 +768,7 @@ namespace PX86.SEGADreamcastEmulator
                     double fps = (hw.pvr.Flips - flips) / seconds;
                     double vbs = (hw.pvr.Frames - frames) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (metrics)
                         gs.SetMetrics(SystemMetrics.Build(seconds, limitFPS, hw, renderer));
                     rateTime = now;
@@ -742,6 +777,10 @@ namespace PX86.SEGADreamcastEmulator
                 }
             }
         }
+
+        // A save or load, while running (the command above) or paused (the host's command).
+        bool IConsoleBackend.TransferState(string path, bool save) =>
+            save ? SaveStates.SaveState.Save(path, this, gameFile) : LoadState(path);
 
         private bool LoadState(string path)
         {
@@ -752,6 +791,7 @@ namespace PX86.SEGADreamcastEmulator
                 return false;
             }
             Debugger.Debugger.ReapplyBreakpoints();
+            Debugger.MemoryWatches.Rebind(this);
             ConsoleOutput.PrintLine(ConsoleColor.Green, "Dreamcast state loaded: " + path);
             return true;
         }

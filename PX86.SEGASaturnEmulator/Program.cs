@@ -15,11 +15,11 @@ namespace PX86.SEGASaturnEmulator
         public SidePanel SidePanel { get; private set; } = null!;
 
         private bool initialized;
-        private volatile bool paused;
-        private volatile bool running;
+        internal volatile bool paused;
+        internal volatile bool running;
         private volatile bool limitFPS = true;
         internal SaturnVulkan? renderer;
-        private string gameFile = string.Empty;
+        internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
         private const int CpuSliceCycles = 256;
         private bool retainedLoaded;
@@ -42,9 +42,40 @@ namespace PX86.SEGASaturnEmulator
         public M68000Processor m68000 = null!;
         public HWController.HWController hw = null!;
 
+        internal static Program? instance;
+        // The once-a-second caption rates (the debugger's speed call).
+        internal double RateFps, RateVbs;
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
+
         public Program(GraphicsSystem graphics)
         {
             gs = graphics;
+            instance = this;
+            Grpc = new Debugger.Grpc(this);
+        }
+
+        // A slice a breakpoint stopped part way (0 = none): 1 = in its processor bus part,
+        // 2 = in its sound advance. Resuming finishes it before the next slice starts.
+        internal int breakpointSlice;
+        // The bus quantum it stopped in: 1 = master stopped (busRan = its clocks so far),
+        // 2 = slave stopped (busRan = the slave's), with the slice's clocks left and the step.
+        internal int busPhase, busClocks, busStep, busElapsed;
+        internal long busRan;
+
+        private void ClearBreakpointSlice()
+        {
+            breakpointSlice = busPhase = 0;
+            hw.soundResumeStep = 0;
+        }
+
+        // A save or load, while running (the commands below) or paused (the host's command).
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, this, gameFile);
+            if (!LoadState(path)) return false;
+            hw.smpc.FastBootPending = false;
+            GameConsole.Audio.Clear();
+            return true;
         }
 
         public void Init()
@@ -201,6 +232,7 @@ namespace PX86.SEGASaturnEmulator
         private int Reset()
         {
             UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+            Debugger.Debugger.CachesCleared(this);
             string? selected = Settings.GetString("bios_file", ConsoleName);
             if (string.IsNullOrWhiteSpace(selected))
             {
@@ -249,7 +281,11 @@ namespace PX86.SEGASaturnEmulator
                     System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(gameFile))));
                 backupDirectory = Path.Combine(directory, "RomData", hash);
             }
-            int load = hw.backupRAM.Load(backupDirectory, perGame);
+            // A file a debugger chose for this session comes before the settings' own.
+            string? chosen = Settings.GetString("backup_ram_file", ConsoleName);
+            bool own = string.IsNullOrEmpty(chosen);
+            int load = hw.backupRAM.Load(own ? Path.Combine(backupDirectory, "BackupRAM.bin") : chosen!, perGame,
+                !own && Settings.GetString("backup_ram_read_only", ConsoleName) == "1");
             if (load < 0)
             {
                 ErrorMessageString = hw.backupRAM.Error;
@@ -320,6 +356,9 @@ namespace PX86.SEGASaturnEmulator
             {
                 int reset = Reset();
                 if (reset < 0) return reset;
+                ClearBreakpointSlice();
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind(this);
                 // Restarts repeat the session's boot mode. A state load replaces the boot.
                 hw.smpc.FastBootPending = fastBoot && pendingState.Length == 0;
             }
@@ -392,6 +431,10 @@ namespace PX86.SEGASaturnEmulator
 
         private int RunProcessorBusSlice(int clocks)
         {
+            // A quantum a breakpoint stopped continues from the instruction it stopped on.
+            int resume = busPhase;
+            busPhase = 0;
+            if (resume != 0) clocks = busClocks;
             while (clocks > 0 && !hw.smpc.SystemResetPending)
             {
                 bool slaveEnabled = hw.smpc.SlaveEnabled;
@@ -399,6 +442,11 @@ namespace PX86.SEGASaturnEmulator
                 int elapsed;
                 int result;
                 bool held = hw.scu.CPUBusDMAActive;
+                if (resume != 0)
+                {
+                    step = busStep;
+                    held = false;
+                }
                 if (held)
                 {
                     // One shared bus hold, charged once to both processors.
@@ -409,33 +457,60 @@ namespace PX86.SEGASaturnEmulator
                 }
                 else
                 {
-                    int irq = sh2Master.CheckInterrupts();
-                    long ran = irq < 0 ? irq : sh2Master.RunX(step);
-                    if (ran == SH2Processor.FastBootReturn) return (int)ran;
-                    if (ran < 0)
+                    long ran = 0;
+                    int irq = 0;
+                    if (resume != 2)
                     {
-                        ErrorMessageString = $"SH2 PC={sh2Master.Position:X8} OPCODE={sh2Master.runState->Opcode:X4} returned {ran}; last bus access={sh2Master.tlb.LastAccessAddress:X8} / {sh2Master.tlb.LastAccessWidth} bits / {(sh2Master.tlb.LastAccessWrite ? "write" : "read")}.";
-                        if (!string.IsNullOrEmpty(hw.smpc.Error))
-                            ErrorMessageString += " " + hw.smpc.Error;
-                        else if (hw.cdBlock.Error.Length != 0) ErrorMessageString += " " + hw.cdBlock.Error;
-                        else if (hw.scsp.Error.Length != 0) ErrorMessageString += " " + hw.scsp.Error;
-                        else if (hw.vdp1.Error.Length != 0) ErrorMessageString += " " + hw.vdp1.Error;
-                        uint failedAddress = sh2Master.tlb.LastAccessAddress;
-                        if (ran == -2 && (failedAddress & 0x1FF00000u) == 0x05800000u)
+                        long done = resume == 1 ? busRan : 0;
+                        irq = resume == 1 ? 0 : sh2Master.CheckInterrupts();
+                        if (Debugger.MemoryWatches.StoppedOn(0)) done += Debugger.MemoryWatches.StepPastStop(sh2Master, 0);
+                        ran = irq < 0 ? irq : sh2Master.RunX(step - done);
+                        if (ran == SH2Processor.BreakPointOperation)
                         {
-                            ref TLB.MapEntry entry = ref sh2Master.tlb.table[failedAddress >> 16];
-                            ErrorMessageString += $" CS2 map type={entry.ramType}, physical={failedAddress - entry.vBase:X8}.";
+                            busPhase = 1;
+                            busClocks = clocks;
+                            busStep = step;
+                            busRan = done + sh2Master.BreakpointClocks;
+                            return (int)ran;
                         }
-                        ErrorMessageString += $"\n{sh2Master.FaultContext}\n{sh2Master.FaultRegisters()}\n{hw.cdBlock.FaultHistory()}{hw.cdBlock.BusMetrics}\n{hw.scsp.TimerMetrics}\n{hw.scsp.AudioMetrics}\n{SystemMetrics.AudioQueueMetrics()}";
-                        return (int)ran;
+                        if (ran == SH2Processor.FastBootReturn) return (int)ran;
+                        if (ran < 0)
+                        {
+                            ErrorMessageString = $"SH2 PC={sh2Master.Position:X8} OPCODE={sh2Master.runState->Opcode:X4} returned {ran}; last bus access={sh2Master.tlb.LastAccessAddress:X8} / {sh2Master.tlb.LastAccessWidth} bits / {(sh2Master.tlb.LastAccessWrite ? "write" : "read")}.";
+                            if (!string.IsNullOrEmpty(hw.smpc.Error))
+                                ErrorMessageString += " " + hw.smpc.Error;
+                            else if (hw.cdBlock.Error.Length != 0) ErrorMessageString += " " + hw.cdBlock.Error;
+                            else if (hw.scsp.Error.Length != 0) ErrorMessageString += " " + hw.scsp.Error;
+                            else if (hw.vdp1.Error.Length != 0) ErrorMessageString += " " + hw.vdp1.Error;
+                            uint failedAddress = sh2Master.tlb.LastAccessAddress;
+                            if (ran == -2 && (failedAddress & 0x1FF00000u) == 0x05800000u)
+                            {
+                                ref TLB.MapEntry entry = ref sh2Master.tlb.table[failedAddress >> 16];
+                                ErrorMessageString += $" CS2 map type={entry.ramType}, physical={failedAddress - entry.vBase:X8}.";
+                            }
+                            ErrorMessageString += $"\n{sh2Master.FaultContext}\n{sh2Master.FaultRegisters()}\n{hw.cdBlock.FaultHistory()}{hw.cdBlock.BusMetrics}\n{hw.scsp.TimerMetrics}\n{hw.scsp.AudioMetrics}\n{SystemMetrics.AudioQueueMetrics()}";
+                            return (int)ran;
+                        }
+                        // Master can retire the DMA-start instruction before the end
+                        // of the quantum. The slave catches up only to that boundary.
+                        elapsed = hw.scu.CPUBusDMAActive ? Math.Max(1, (int)(done + ran)) : step;
                     }
-                    // Master can retire the DMA-start instruction before the end
-                    // of the quantum. The slave catches up only to that boundary.
-                    elapsed = hw.scu.CPUBusDMAActive ? Math.Max(1, (int)ran) : step;
+                    else elapsed = busElapsed;
                     if (slaveEnabled && !hw.smpc.SystemResetPending && hw.smpc.SlaveEnabled)
                     {
-                        irq = sh2Slave.CheckInterrupts();
-                        ran = irq < 0 ? irq : sh2Slave.RunX(elapsed);
+                        long done = resume == 2 ? busRan : 0;
+                        irq = resume == 2 ? 0 : sh2Slave.CheckInterrupts();
+                        if (Debugger.MemoryWatches.StoppedOn(1)) done += Debugger.MemoryWatches.StepPastStop(sh2Slave, 1);
+                        ran = irq < 0 ? irq : sh2Slave.RunX(elapsed - done);
+                        if (ran == SH2Processor.BreakPointOperation)
+                        {
+                            busPhase = 2;
+                            busClocks = clocks;
+                            busStep = step;
+                            busElapsed = elapsed;
+                            busRan = done + sh2Slave.BreakpointClocks;
+                            return (int)ran;
+                        }
                         if (ran < 0)
                         {
                             ErrorMessageString = $"Slave SH2 PC={sh2Slave.Position:X8} OPCODE={sh2Slave.runState->Opcode:X4} returned {ran}; last bus access={sh2Slave.tlb.LastAccessAddress:X8} / {sh2Slave.tlb.LastAccessWidth} bits / {(sh2Slave.tlb.LastAccessWrite ? "write" : "read")}.";
@@ -466,7 +541,16 @@ namespace PX86.SEGASaturnEmulator
                     }
                 }
                 clocks -= elapsed;
+                resume = 0;
             }
+            return 0;
+        }
+
+        private int PauseEmulator()
+        {
+            paused = true;
+            // Keep pending device writes on resume; release window presentation.
+            renderer.Pause();
             return 0;
         }
 
@@ -501,10 +585,7 @@ namespace PX86.SEGASaturnEmulator
                     switch (command)
                     {
                         case CrossThreadCMD.CMD.Pause:
-                            paused = true;
-                            // Keep pending device writes on resume; release window presentation.
-                            renderer.Pause();
-                            return 0;
+                            return PauseEmulator();
                         case CrossThreadCMD.CMD.Stop:
                         case CrossThreadCMD.CMD.Exit:
                             CrossThreadCMD.SendUI("stop");
@@ -519,7 +600,7 @@ namespace PX86.SEGASaturnEmulator
                             break;
                         }
                         case CrossThreadCMD.CMD.SaveState:
-                            if (SaveStates.SaveState.Save(message, this, gameFile))
+                            if (CrossThreadCMD.TransferState(this, message, true))
                             {
                                 SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "Saturn state saved: " + message);
@@ -540,9 +621,7 @@ namespace PX86.SEGASaturnEmulator
                             soundRateCount = m68000.runState->Count;
                             break;
                         case CrossThreadCMD.CMD.LoadState:
-                            if (!LoadState(message)) return -2;
-                            hw.smpc.FastBootPending = false;
-                            GameConsole.Audio.Clear();
+                            if (!CrossThreadCMD.TransferState(this, message, false)) return -2;
                             throttleTarget = rateTime = Stopwatch.GetTimestamp();
                             elapsedCycles = throttleRemainder = 0;
                             throttleField = hw.vdp2.Frames;
@@ -557,19 +636,40 @@ namespace PX86.SEGASaturnEmulator
                             break;
                     }
                 }
-                int result = RunProcessorBusSlice(CpuSliceCycles);
-                if (result == SH2Processor.FastBootReturn) result = ExecuteDisc();
-                if (result < 0) return result;
-                bool resetting = hw.smpc.SystemResetPending;
-                result = hw.smpc.Advance(CpuSliceCycles);
-                if (result < 0)
+                if (Debugger.MemoryWatches.Pending) Debugger.MemoryWatches.BeginSlice(this);
+                int resumeSlice = breakpointSlice;
+                breakpointSlice = 0;
+                int result = 0;
+                bool resetting = false;
+                if (resumeSlice != 2)
                 {
-                    ErrorMessageString = hw.smpc.Error;
-                    return result;
+                    result = RunProcessorBusSlice(CpuSliceCycles);
+                    if (result == SH2Processor.BreakPointOperation)
+                    {
+                        // Unless a memory watch's CDP options (condition, log, hits) let it run on.
+                        breakpointSlice = 1;
+                        if (Grpc.WatchPasses()) continue;
+                        return PauseEmulator();
+                    }
+                    if (result == SH2Processor.FastBootReturn) result = ExecuteDisc();
+                    if (result < 0) return result;
+                    resetting = hw.smpc.SystemResetPending;
+                    result = hw.smpc.Advance(CpuSliceCycles);
+                    if (result < 0)
+                    {
+                        ErrorMessageString = hw.smpc.Error;
+                        return result;
+                    }
                 }
                 if (!resetting)
                 {
                     result = hw.AdvanceSound(CpuSliceCycles);
+                    if (result == M68000Processor.BreakPointOperation)
+                    {
+                        breakpointSlice = 2;
+                        if (Grpc.WatchPasses()) continue;
+                        return PauseEmulator();
+                    }
                     if (result < 0)
                     {
                         ErrorMessageString = hw.scsp.Error.Length != 0 ? hw.scsp.Error : m68000.LastError;
@@ -594,6 +694,7 @@ namespace PX86.SEGASaturnEmulator
                         return result;
                     }
                 }
+                if (Debugger.MemoryWatches.TakeStop() && !Grpc.WatchPasses()) return PauseEmulator();
                 if (renderer.Result < 0)
                 {
                     ErrorMessageString = renderer.ErrorContext;
@@ -650,6 +751,7 @@ namespace PX86.SEGASaturnEmulator
                     // The game's frame rate is the VDP1 framebuffer change rate;
                     // host presents follow the VDP2 field rate regardless.
                     gs.SetCaptionRates($"{swapRate:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = swapRate; RateVbs = vbs;
                     long masterCount = sh2Master.runState->Count;
                     long slaveCount = sh2Slave.runState->Count;
                     long soundCount = m68000.runState->Count;
@@ -695,6 +797,9 @@ namespace PX86.SEGASaturnEmulator
                 ConsoleOutput.PrintLine(ConsoleColor.Red, ErrorMessageString);
                 return false;
             }
+            ClearBreakpointSlice();
+            Debugger.Debugger.ReapplyBreakpoints();
+            Debugger.MemoryWatches.Rebind(this);
             ConsoleOutput.PrintLine(ConsoleColor.Green, "Saturn state loaded: " + path);
             return true;
         }

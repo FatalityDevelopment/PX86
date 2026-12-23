@@ -24,14 +24,15 @@ namespace PX86.PS2Emulator
     public sealed unsafe partial class Program : IConsoleBackend, IConsoleDebugger
     {
         public static Program instance;
-        public PX86.Grpc.GrpcAdapter Grpc { get; }
+        public PX86.Grpc.GrpcAdapter Grpc => debugger;
+        private readonly Debugger.Grpc debugger;
 
         private const string ConsoleName = "Playstation 2";
         private const int EECycleLimit = 2048;
         private const int IOPCycleLimit = EECycleLimit / 8;
 
         private readonly GraphicsSystem graphics;
-        private EE.EE ee = null!;
+        internal EE.EE ee = null!;
         private IOP.IOP iop = null!;
         private VU0 vu0 = null!;
         private VU1 vu1 = null!;
@@ -45,9 +46,11 @@ namespace PX86.PS2Emulator
         internal volatile bool paused;
         private bool workerPaused;
         internal volatile bool running;
-        private volatile bool settingsPending;
+        internal volatile bool settingsPending;
         private bool eeRecompiler = true;
-        private bool iopRecompiler = true;
+        // EE cycles the IOP has yet to run for; negative when it ran past its share.
+        private long iopOwed;
+        internal bool iopRecompiler = true;
         private bool expansionEnabled;
         private byte[] expansionKernel = [];
         private bool expansionKernelValid = true;
@@ -66,7 +69,7 @@ namespace PX86.PS2Emulator
 
         public Program(GraphicsSystem graphics)
         {
-            Grpc = new Debugger.Grpc(this);
+            debugger = new Debugger.Grpc(this);
             instance = this;
             this.graphics = graphics;
             Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
@@ -117,6 +120,8 @@ namespace PX86.PS2Emulator
 
             ee = new EE.EE();
             ee.Init();
+            // A new machine has its own tables: the watches take their pages again.
+            Debugger.MemoryWatches.Rebind();
 
             iop = new IOP.IOP();
             iop.Init();
@@ -200,7 +205,7 @@ namespace PX86.PS2Emulator
 
         // Start with the same PS2 defaults shown in the settings UI, then apply
         // saved values on top. Defaults are not written over the user's file.
-        private static Dictionary<string, string> ReadConsoleSettings()
+        internal static Dictionary<string, string> ReadConsoleSettings()
         {
             Dictionary<string, string> values = Settings.GetAllValuesFromString(Playstation2.DefaultSettings);
             foreach ((string key, string value) in Settings.GetAllValues(ConsoleName))
@@ -225,7 +230,7 @@ namespace PX86.PS2Emulator
             return false;
         }
 
-        private static string AbsolutePath(string path) =>
+        internal static string AbsolutePath(string path) =>
             string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetFullPath(path, AppContext.BaseDirectory);
 
         // The original standalone Program owns BIOS/expansion file loading.
@@ -307,8 +312,11 @@ namespace PX86.PS2Emulator
 
         // Device configuration is applied during Init or at the scheduler boundary
         // following a committed PX86 settings change; never from Start().
-        private void LoadSettings()
+        internal void LoadSettings()
         {
+            // First: what is asked for from here on is for the next time.
+            settingsPending = false;
+            debugger.BeginWork();
             Dictionary<string, string> values = ReadConsoleSettings();
 
             // Internal resolution: the GS renderer applies a change between frames.
@@ -369,14 +377,19 @@ namespace PX86.PS2Emulator
                     }
                 }
             }
-            eeRecompiler = Setting(values, "ee_execution", "Recompiler") == "Recompiler";
+            bool eeCompiled = Setting(values, "ee_execution", "Recompiler") == "Recompiler";
+            // A traced CPU is interpreted meanwhile.
+            eeRecompiler = eeCompiled & !Debugger.ExecutionTrace.Apply(0, ref ee.BreakpointCount, (running || paused) && ee.runState->isBranching != 0);
+            PS2Vulkan.DownloadsMayWait = eeRecompiler;
+            ee.Recompile = eeRecompiler;
             // A running EE takes the mode at once: the interpreter's caches with it.
             if (running) ee.SetInterpreterCaches(!eeRecompiler);
             // Opt-in, inexact: read by the smartV2 VU emitters when a program compiles.
             bool vuFastMath = Enabled(values, "vu_fast_math");
             PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
             PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
-            iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler";
+            iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler" &
+                !Debugger.ExecutionTrace.Apply(1, ref iop.BreakpointCount, (running || paused) && iop.runState->isBranching != 0);
             if (running) iop.SetInterpreterCaches(!iopRecompiler);
 
             if (Changed(values, "vu0_execution", "vu0_recompiler", "vu1_execution", "vu1_recompiler",
@@ -390,12 +403,14 @@ namespace PX86.PS2Emulator
                 hw.vif.SetVuMode(mode0, mode1);
                 hw.vif.vu1ThreadMode = mode1 != 0 && Enabled(values, "vu1_threaded");
                 hw.vif.vifNativeMode = Setting(values, "vif_execution", "Native") == "Native";
-                bool chain0 = eeRecompiler && mode0 != 0 && Enabled(values, "vu0_chain_from_ee");
-                bool chain1 = eeRecompiler && mode1 != 0 && !hw.vif.vu1Threaded && Enabled(values, "vu1_chain_from_ee");
+                bool chain0 = eeCompiled && mode0 != 0 && Enabled(values, "vu0_chain_from_ee");
+                bool chain1 = eeCompiled && mode1 != 0 && !hw.vif.vu1Threaded && Enabled(values, "vu1_chain_from_ee");
                 JITx86.RebuildChain(chain0, chain1, hw.vif.vifNativeMode);
             }
 
             hw.spu2.x86Mode = Setting(values, "spu2_execution", "Native") == "Native";
+            hw.cdvd.SetSeekTime(Enabled(values, "fast_disc_seek", true) ? 0u :
+                uint.TryParse(Setting(values, "disc_seek_time"), out uint seekTime) ? seekTime : 100u);
             ee.Setx86Limit(EECycleLimit / 8);
             iop.Setx86Limit(IOPCycleLimit / 8);
 
@@ -406,12 +421,16 @@ namespace PX86.PS2Emulator
                     continue;
 
                 string path = AbsolutePath(Setting(values, prefix + "_path"));
+                bool hadCard = (running || paused) && hw.sio2.memoryCards[slot, 0].HasCard;
                 if (path.Length == 0)
                     hw.sio2.memoryCards[slot, 0].ConfigureStorage(string.Empty, false);
                 else if (Setting(values, prefix + "_mode", "Folder Mode") == "Folder Mode")
                     hw.sio2.memoryCards[slot, 0].SetMCDir(path);
                 else
                     hw.sio2.memoryCards[slot, 0].SetMCImage(path);
+                // Another card: the console sees by its terminator that it has not been asked before.
+                hw.sio2.memoryCards[slot, 0].Reset();
+                if (hadCard) hw.sio2.memoryCards[slot, 0].Swap();
             }
 
             if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_headset_enabled"))
@@ -437,7 +456,7 @@ namespace PX86.PS2Emulator
 
             foreach ((string key, string value) in values)
                 appliedSettings[key] = value;
-            settingsPending = false;
+            debugger.EndWork();
         }
 
         private static bool IsHex(string text)
@@ -456,6 +475,7 @@ namespace PX86.PS2Emulator
             bool fpsLimit = HLE_Ram.Registers->LimitFPS;
             bool loaded = SaveStates.SaveState.Load(path);
             HLE_Ram.Registers->LimitFPS = fpsLimit;
+            Debugger.MemoryWatches.ResetStop();
             return loaded;
         }
 
@@ -659,6 +679,7 @@ namespace PX86.PS2Emulator
             }
             // Settings may have been saved from the main menu while this backend was
             // initialized but stopped. Apply them before the next launch/reset.
+            if (freshBoot || !paused) debugger.ApplyAtReset();
             LoadSettings();
             if (!expansionKernelValid)
             {
@@ -740,7 +761,9 @@ namespace PX86.PS2Emulator
             GameConsole.Audio.SetConsoleVolume(ConsoleName);
             // A debugger step can pause between a branch and its delay slot.
             // The EE chain only accepts a fully committed PC on entry.
-            if (paused && eeRecompiler && ee.runState->isBranching != 0)
+            // Nor in front of the delay slot of a branch that was not taken.
+            if (paused && eeRecompiler && (ee.runState->isBranching != 0 ||
+                Debugger.Grpc.Instruction(0, (uint)ee.Position - 4, out uint before) && Debugger.Grpc.Branches(before)))
             {
                 int result = ee.Exec1();
                 if (result < 0)
@@ -880,7 +903,7 @@ namespace PX86.PS2Emulator
                 return result == 0 ? -1 : result;
             }
 
-            SetOSDConfig(0);
+            SetOSDConfig();
             ee.runState->FastBootELF = false;
             ConsoleOutput.PrintLine(ConsoleColor.Magenta, "ExecPS2() Caught For FastBoot");
             RAM.FlushRAM(RAM.EE, 0x00090000, 0x01FFFFFF);
@@ -890,7 +913,7 @@ namespace PX86.PS2Emulator
             return 0;
         }
 
-        private void SetOSDConfig(int eeRecomp)
+        private void SetOSDConfig()
         {
             int i = (hw.cdvd.DetectBiosVersion() >= 0x146 ? 0x2B0 : 0x300) >> 2;
             uint ps1 = RAM.NVM[i + 3] >> 24;
@@ -907,7 +930,7 @@ namespace PX86.PS2Emulator
             RAM.EE[0x01FFFFF4 >> 2] = config2;
             ConsoleOutput.PrintLine(ConsoleColor.Magenta, "[FASTBOOT] Set OSD Config");
             ee.GPr[(int)EE.EE.GprRegs.a0].u64_1 = 0x01FFFFF0;
-            int result = eeRecomp == 1 ? ee.ExecSyscallX86(2048, 0x4A) : ee.ExecSyscall(2048, 0x4A);
+            int result = ee.ExecSyscall(2048, 0x4A);
             if (result != EE.EE.EXC_AddressError_LoadFetch)
                 ConsoleOutput.PrintLine(ConsoleColor.Red, $"ExecSyscall(4A) Error: pc={ee.StoredPosition1:X8} {result}\n{ee.StoredRegDump}");
             if (version == 2)
@@ -916,8 +939,8 @@ namespace PX86.PS2Emulator
                 ee.GPr[(int)EE.EE.GprRegs.a0].u64_1 = 0x01FFFFF4;
                 ee.GPr[(int)EE.EE.GprRegs.a1].u64_1 = 4;
                 ee.GPr[(int)EE.EE.GprRegs.a2].u64_1 = 0;
-                result = eeRecomp == 1 ? ee.ExecSyscallX86(2048, 0x6E) : ee.ExecSyscall(2048, 0x6E);
-                if (ee.StoredPosition1 != -1)
+                result = ee.ExecSyscall(2048, 0x6E);
+                if (result != EE.EE.EXC_AddressError_LoadFetch)
                     ConsoleOutput.PrintLine(ConsoleColor.Red, $"ExecSyscall(6E) Error: pc={ee.StoredPosition1:X8} {result}\n{ee.StoredRegDump}");
             }
         }
@@ -954,6 +977,7 @@ namespace PX86.PS2Emulator
         //============================================================================================================================================================== Run Emulator
         private int PauseEmulator()
         {
+            PS2Vulkan.FinishDownloads();
             workerPaused = vu1.PauseVuThreadForState();
             paused = true;
             return 0;
@@ -979,13 +1003,21 @@ namespace PX86.PS2Emulator
 
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (!pendingDebuggerWrites.IsEmpty)
+                {
+                    PS2Vulkan.FinishDownloads();
+                    ApplyDebuggerMemoryWrites();
+                }
                 if (settingsPending)
+                {
+                    PS2Vulkan.FinishDownloads();
                     LoadSettings();
+                }
 
                 CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
                 if (command != CrossThreadCMD.CMD.None)
                 {
+                    PS2Vulkan.FinishDownloads();
                     string message = CrossThreadCMD.GameMSG;
                     CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                     switch (command)
@@ -1047,6 +1079,7 @@ namespace PX86.PS2Emulator
                             // The state brings its own VBlank count: restart the limiter's
                             // pacing from it, or a later count paces against the old one.
                             throttleTarget = 0;
+                            iopOwed = 0;
                             break;
                         case CrossThreadCMD.CMD.SendKeyboardInput:
                             UsbKeyboard.SendMessage(message);
@@ -1060,7 +1093,20 @@ namespace PX86.PS2Emulator
 
                 //---------------------------------------------------------------------------------------------------------------- EE Runner
                 ee.runState->SliceCycleBudget = (int)eeBudget;
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(ee, iop);
+                // A DMA or device transfer hit a watch during the last slice: stop at its end.
+                if (Debugger.MemoryWatches.TakeStopRequest() && !Grpc.DeviceWatchPasses())
+                    return PauseEmulator();
+                Debugger.MemoryWatches.ClearHit();
+                uint countStart = ee.CPr[9];
                 long result = eeRecompiler ? ee.RunX86Chain((int)eeBudget) : ee.RunX(eeBudget);
+                // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
+                // ends at that instruction, which runs first in the next.
+                if (result == EE.EE.BreakPointOperation && Grpc.WatchPasses())
+                {
+                    result = Math.Min(ee.CPr[9] - countStart, (uint)eeBudget);
+                    Debugger.MemoryWatches.ClearHit();
+                }
                 if (result < 0)
                 {
                     switch (result)
@@ -1150,10 +1196,18 @@ namespace PX86.PS2Emulator
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu1, vuRan, phaseStart);
 
                 //---------------------------------------------------------------------------------------------------------------- IOP Runner
-                long iopCycles = eeRan / 8;
-                result = iopRecompiler ? iop.RunX86Chain((int)iopCycles) : iop.RunX(iopCycles);
+                // A slice ends at a block's end, past its budget: what the IOP ran beyond its share
+                // comes off its next slice, or it (and the SPU2 it clocks) gains on the EE and the GS.
+                iopOwed = Math.Min(iopOwed + eeRan, 2 * Math.Max(eeRan, eeBudget));
+                long iopCycles = Math.Max(0, iopOwed / 8);
+                countStart = iop.CPr[9];
+                result = iopCycles == 0 ? 0 : iopRecompiler ? iop.RunX86Chain((int)iopCycles) : iop.RunX(iopCycles);
+                if (result == IOP.IOP.BreakPointOperation && Grpc.WatchPasses())
+                    result = Math.Min(iop.CPr[9] - countStart, (uint)iopCycles);
                 if (result < 0)
                 {
+                    if (result == IOP.IOP.BreakPointOperation)
+                        return PauseEmulator();
                     error = iop.GetExceptionDetails((int)result);
                     return (int)result;
                 }
@@ -1166,6 +1220,7 @@ namespace PX86.PS2Emulator
                     iop.CPr[9] += (uint)(iopCycles - iopRan);
                     iopRan = iopCycles;
                 }
+                iopOwed -= iopRan * 8;
                 if (metrics)
                     SystemMetrics.IopCycles += iopRan;
 

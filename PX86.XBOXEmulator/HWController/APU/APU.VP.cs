@@ -41,6 +41,7 @@ namespace PX86.XBOXEmulator.HWController
             ulong address = (ulong)registers[0x202C / 4] + voice * 128ul + offset;
             if (voice >= 256 || offset >= 128 || address > Memory.RAM.SIZE_RAM - 4 || (address & 3) != 0) return -2;
             int a = (int)address;
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess((uint)a, 4, false);
             Span<byte> m = ram.MainRAM;
             value = (uint)m[a] | (uint)m[a + 1] << 8 | (uint)m[a + 2] << 16 | (uint)m[a + 3] << 24;
             return 0;
@@ -57,6 +58,7 @@ namespace PX86.XBOXEmulator.HWController
             ulong address = (ulong)registers[0x115C / 4] + 16ul * slot + 15;
             if (registers[0x115C / 4] == 0 || address >= Memory.RAM.SIZE_RAM) return -2;
             uint aligned = (uint)address & ~3u;
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(aligned, 4, false);
             Span<byte> m = ram.MainRAM;
             uint word = (uint)m[(int)aligned] | (uint)m[(int)aligned + 1] << 8 | (uint)m[(int)aligned + 2] << 16 | (uint)m[(int)aligned + 3] << 24;
             int shift = (int)(address & 3) * 8;

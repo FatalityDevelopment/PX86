@@ -29,6 +29,8 @@ namespace PX86.N64Emulator.HWController
                     // Samples the DAC has taken so far: the elapsed share of the buffer's
                     // duration (fixed at its start), never past its end.
                     uint ready = (uint)((long)(activeLength / 4) * (activeDuration - activeCycles) / activeDuration);
+                    if (Debugger.MemoryWatches.Active && ready > activeSamplesOutput)
+                        Debugger.MemoryWatches.DeviceAccess(activeAddress + activeSamplesOutput * 4, (ready - activeSamplesOutput) * 4, false);
                     for (uint sample = activeSamplesOutput; sample < ready; sample++)
                     {
                         // The DMA address is 24 bits; past the installed RDRAM it reads

@@ -57,11 +57,20 @@ namespace PX86.PS2Emulator.EE
                 ref var icache = ref ICache[runState->GlobalIndex];
                 ref var xcache = ref XCache[runState->GlobalIndex];
                 
-                if (BreakpointCount != 0 && Breakpoints[runState->GlobalIndex].OpType > 0)
+                if (BreakpointCount != 0)
                 {
-                    ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {Position:X8}");
-                    int brt = HandleBreakpoint();
-                    if (brt < 0) return brt;
+                    if (Breakpoints[runState->GlobalIndex].OpType > 0)
+                    {
+                        if ((Breakpoints[runState->GlobalIndex].Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {Position:X8}");
+                        int brt = HandleBreakpoint();
+                        if (brt < 0) return brt;
+                    }
+                    if (BreakpointCount >= Debugger.ExecutionTrace.On)
+                    {
+                        Debugger.ExecutionTrace.Executed(0, (uint)Position);
+                        if (!Debugger.ExecutionTrace.LevelVu0(this, raw32)) return cyclesRan;
+                    }
                 }
                 
                 int rt;
@@ -255,8 +264,8 @@ namespace PX86.PS2Emulator.EE
             }
 
             // A debugger step consumes the breakpoint's one-time resume at this PC.
-            if (BreakpointCount != 0)
-                Breakpoints[runState->GlobalIndex].Resume = 0;
+            if (BreakpointResume == Breakpoints + runState->GlobalIndex)
+                BreakpointResume = null;
 
             ref uint raw32 = ref execRAM[runState->GlobalIndex];
 

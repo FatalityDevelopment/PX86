@@ -105,6 +105,7 @@ namespace PX86.XBOXEmulator.HWController
             if (releases.Count == 0) return;
             fixed (byte* memory = ram.MainRAM)
                 foreach (var (address, value) in releases) *(uint*)(memory + address) = value;
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) foreach (var (address, _) in releases) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(address, 4, true);
             foreach (var (address, _) in releases) ram.NotifyDMAWrite(address, 4);
             releases.Clear();
         }
@@ -507,7 +508,11 @@ namespace PX86.XBOXEmulator.HWController
         internal int SurfaceTransferCount => Volatile.Read(ref surfaceTransferCount);
         internal ReadOnlySpan<SurfaceTransfer> SurfaceTransfers => surfaceTransfers.AsSpan(0, surfaceTransferCount);
         internal RAM SharedRAM => ram;
-        internal void SurfaceWriteback(uint address, int length) => PX86.XBOXEmulator.CPU.JITx86_x86ia32.InvalidateRange(address, length, hostWrite: false);
+        internal void SurfaceWriteback(uint address, int length)
+        {
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(address, length, true);
+            PX86.XBOXEmulator.CPU.JITx86_x86ia32.InvalidateRange(address, length, hostWrite: false);
+        }
 
         private void ResetSurface()
         {
@@ -858,6 +863,7 @@ namespace PX86.XBOXEmulator.HWController
                             uint* record = (uint*)(memory + address);
                             record[0] = a; record[1] = b; record[2] = c; record[3] = d;
                         }
+                    if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) foreach (var report in batch.Reports) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(report.Address, 16, true);
                     foreach (var report in batch.Reports) ram.NotifyDMAWrite(report.Address, 16);
                 }
                 batch.Reports.Clear();

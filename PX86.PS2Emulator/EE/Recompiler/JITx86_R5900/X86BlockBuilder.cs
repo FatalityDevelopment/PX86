@@ -597,6 +597,7 @@ namespace PX86.PS2Emulator.EE
             public readonly ArrayIndexSet FlatIndices = new ArrayIndexSet();
             public readonly ArrayIndexSet InlinedIndices = new ArrayIndexSet();
             public readonly ArrayIndexSet JumpTargets = new ArrayIndexSet();
+            public readonly ArrayIndexSet JoinTargets = new ArrayIndexSet();
             public readonly ArrayIndexSet ConsumedDelays = new ArrayIndexSet();
             public readonly ArrayIndexSet LinearScanned = new ArrayIndexSet();
             public readonly ArrayIndexSet LinearOwned = new ArrayIndexSet();
@@ -616,6 +617,7 @@ namespace PX86.PS2Emulator.EE
                 FlatIndices.Reset(minIndex, maxIndex);
                 InlinedIndices.Reset(minIndex, maxIndex);
                 JumpTargets.Reset(minIndex, maxIndex);
+                JoinTargets.Reset(minIndex, maxIndex);
                 ConsumedDelays.Reset(minIndex, maxIndex + 1);
                 LinearScanned.Reset(minIndex, maxIndex + 1);
                 LinearOwned.Reset(minIndex, maxIndex + 1);
@@ -1646,48 +1648,82 @@ namespace PX86.PS2Emulator.EE
             global::PX86.OpIndexes.ASM_MACRO_VMINIx or
             global::PX86.OpIndexes.ASM_MACRO_VMINIy or
             global::PX86.OpIndexes.ASM_MACRO_VMINIz or
-            global::PX86.OpIndexes.ASM_MACRO_VMINIw => true,
+            global::PX86.OpIndexes.ASM_MACRO_VMINIw or
+            // The divider's D/I and their sticky copies are its own bits of STATUS, and VCLIP
+            // writes CLIP alone.
+            global::PX86.OpIndexes.ASM_MACRO_VDIV or
+            global::PX86.OpIndexes.ASM_MACRO_VSQRT or
+            global::PX86.OpIndexes.ASM_MACRO_VRSQRT or
+            global::PX86.OpIndexes.ASM_MACRO_VWAITQ or
+            global::PX86.OpIndexes.ASM_MACRO_VCLIP => true,
             _ => false
         };
 
 
-        // Is the flag-writing macro at indices[pos] dead? Four more flag writers follow in
-        // emission order, each contiguous with the one before, with nothing in between that
+        // Are the MAC and Z/S conditions of the flag-writing macro at indices[pos] dead? Another
+        // flag writer follows in emission order, contiguous, with nothing in between that
         // can read the flags (CFC2, VCALLMS, any other macro, memory access, control flow,
         // an entering label). Only register-only EE ops and flag-neutral macros may sit
         // between them. The current writer leaves VU0 idle (its finish gate) and nothing in
-        // the walk can restart it, so no later gate can leave the block before the last
-        // writers' live publications apply the skipped pipe slots.
+        // the walk can restart it, so no gate can leave the block before the next writer.
         private static bool Vu0FlagsDeadAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
             ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
         {
-            int writers = 0;
-            for (int j = pos + 1; j < indices.Length; j++)
+            for (int j = pos + 1; Vu0RunContinues(cache, indices, j, jumpTargets, inlineFooterTargets, shape); j++)
             {
-                int idx = indices[j];
-                if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Count ||
-                    jumpTargets.Contains(idx) || inlineFooterTargets.Contains(idx))
+                ref R5900.ICacheEntry op = ref cache[indices[j]];
+                if (op.Index == -2 && MacroSupportsFlagStateCache(op.MacroIndex))
+                    return true;
+            }
+            return false;
+        }
+
+        // Is indices[j] reached only straight from indices[j - 1], and one of the instructions a
+        // liveness walk over VU0's macro state steps over: FMAC macros, flag-neutral macros,
+        // register-only EE ops?
+        private static bool Vu0RunContinues(DecodedOps cache, ReadOnlySpan<int> indices, int j,
+            ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
+        {
+            if (j >= indices.Length)
+                return false;
+            int idx = indices[j];
+            if (idx != indices[j - 1] + 1 || (uint)idx >= (uint)cache.Count ||
+                jumpTargets.Contains(idx) || inlineFooterTargets.Contains(idx))
+                return false;
+            if (shape != null && (shape.IsElidedAlwaysTakenBranch(idx) || shape.IsInlineBranch(idx) ||
+                shape.IsInlineReturnDelay(idx) || shape.IsInlineReturnJump(idx) || shape.IsRegisterJumpDelayExit(idx)))
+                return false;
+            if (!cache.IsCached(idx) || cache.HasBreakpoint(idx))
+                return false;
+            ref R5900.ICacheEntry op = ref cache[idx];
+            return op.Index == -2
+                ? MacroSupportsFlagStateCache(op.MacroIndex) || MacroIsFlagNeutral(op.MacroIndex)
+                : IsVu0NeutralOp(op.Index);
+        }
+
+        // Is the whole ACC write of the macro at indices[pos] overwritten before anything reads
+        // ACC from memory? The macro right after it may read it (it takes it from XMM0); past
+        // that, only another whole write ends the walk well.
+        private static bool Vu0AccDeadAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
+            ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
+        {
+            static bool WritesAcc(ref R5900.ICacheEntry op, out bool whole)
+            {
+                int flags = (uint)op.MacroIndex < (uint)MacroCompileFlags.Length ? MacroCompileFlags[op.MacroIndex] : 0;
+                whole = (op.MacroDest & 0xF) == 0xF && (flags & MacroFlagMaskedXYZ) == 0;
+                return (flags & MacroFlagWritesAcc) != 0;
+            }
+            if (cache[indices[pos]].Index != -2 || !WritesAcc(ref cache[indices[pos]], out bool all) || !all)
+                return false;
+            for (int j = pos + 1; Vu0RunContinues(cache, indices, j, jumpTargets, inlineFooterTargets, shape); j++)
+            {
+                ref R5900.ICacheEntry op = ref cache[indices[j]];
+                if (op.Index != -2)
+                    continue;
+                if (Vu0ArithmeticReadsAcc(op.MacroIndex) && j != pos + 1)
                     return false;
-                if (shape != null && (shape.IsElidedAlwaysTakenBranch(idx) || shape.IsInlineBranch(idx) ||
-                    shape.IsInlineReturnDelay(idx) || shape.IsInlineReturnJump(idx) || shape.IsRegisterJumpDelayExit(idx)))
-                    return false;
-                ref R5900.ICacheEntry op = ref cache[idx];
-                if (!cache.IsCached(idx) || cache.HasBreakpoint(idx))
-                    return false;
-                if (op.Index == -2)
-                {
-                    if (MacroSupportsFlagStateCache(op.MacroIndex))
-                    {
-                        if (++writers >= 4)
-                            return true;
-                        continue;
-                    }
-                    if (MacroIsFlagNeutral(op.MacroIndex))
-                        continue;
-                    return false;
-                }
-                if (!IsVu0NeutralOp(op.Index))
-                    return false;
+                if (WritesAcc(ref op, out bool whole))
+                    return whole;
             }
             return false;
         }
@@ -1742,7 +1778,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool MacroSupportsFlagStateCache(int macroIndex)
+        internal static bool MacroSupportsFlagStateCache(int macroIndex)
         {
             return (uint)macroIndex < (uint)MacroCompileFlags.Length &&
                    (MacroCompileFlags[macroIndex] & MacroFlagSupportsFlagCache) != 0;
@@ -2285,6 +2321,9 @@ namespace PX86.PS2Emulator.EE
             // its pending COUNT cycles before every such label (and before every non-NOP),
             // so a NOP run is only split where something can actually enter it.
             ArrayIndexSet jumpTargets = workspace.JumpTargets;
+            // The same labels without those only a conditional branch's own not-taken side
+            // reaches (the instruction after its delay slot).
+            ArrayIndexSet joinTargets = workspace.JoinTargets;
             if (shape != null)
             {
                 for (int i = 0; i < indices.Length; i++)
@@ -2293,12 +2332,18 @@ namespace PX86.PS2Emulator.EE
                     if ((uint)idx >= (uint)cache.Count)
                         continue;
                     if (shape.TryGetForcedNext(idx, out int continuationTarget))
+                    {
                         jumpTargets.Add(continuationTarget);
+                        joinTargets.Add(continuationTarget);
+                    }
                     // In-block up-branch edges land here (EmitUpBranchInBlock).
                     if (p.CompileMode == X86CompileMode.Chain && IsConditionalBranch(ref cache[idx]) &&
                         cache[idx].bTarget <= idx && retained.Contains(cache[idx].bTarget) &&
                         flatIndices.Contains(idx) && flatIndices.Contains(cache[idx].bTarget))
+                    {
                         jumpTargets.Add(cache[idx].bTarget);
+                        joinTargets.Add(cache[idx].bTarget);
+                    }
                     bool control = shape.IsInlineBranch(idx) || shape.IsElidedAlwaysTakenBranch(idx) ||
                                    shape.IsRegisterJumpDelayExit(idx + 1) || shape.IsInlineReturnJump(idx);
                     if (!control)
@@ -2306,14 +2351,27 @@ namespace PX86.PS2Emulator.EE
                     jumpTargets.Add(idx + 2);
                     jumpTargets.Add(cache[idx].bTarget);
                     jumpTargets.Add(cache[idx].iTarget);
+                    if (!shape.IsInlineBranch(idx) || !IsConditionalBranch(ref cache[idx]))
+                        joinTargets.Add(idx + 2);
+                    joinTargets.Add(cache[idx].bTarget);
+                    joinTargets.Add(cache[idx].iTarget);
                     if (shape.TryGetForcedNext(idx + 1, out int forcedNextTarget))
+                    {
                         jumpTargets.Add(forcedNextTarget);
+                        joinTargets.Add(forcedNextTarget);
+                    }
                 }
                 if (shape.IsVerticalBranchBlock)
+                {
                     jumpTargets.Add(shape.VerticalTargetIndex);
+                    joinTargets.Add(shape.VerticalTargetIndex);
+                }
                 for (int i = 0; i < indices.Length; i++)
                     if (inlineFooterTargets.Contains(indices[i]))
+                    {
                         jumpTargets.Add(indices[i]);
+                        joinTargets.Add(indices[i]);
+                    }
             }
 
             if (p.CompileMode == X86CompileMode.Chain)
@@ -2372,6 +2430,7 @@ namespace PX86.PS2Emulator.EE
 
             int pendingNopCycles = 0;
             bool previousPlain = false;
+            bool alignCarried = false;
             for (int i = 0; i < indices.Length; i++)
             {
                 int cacheIndex = indices[i];
@@ -2385,22 +2444,13 @@ namespace PX86.PS2Emulator.EE
                 if (!countDeferrable || jumpTargets.Contains(cacheIndex) ||
                     (shape != null && shape.IsInlineReturnDelay(cacheIndex)))
                     FlushNopCycles(x, p, ref pendingNopCycles);
-                // A carried flag-cycle advance is settled before anything but the macro it was
-                // carried to (safety net: the builder only carries it to that macro).
-                if (p.Vu0PendingFlagCycle != 0 &&
+                // Collected sticky bits are settled before anything but the macro they were carried
+                // to (safety net: the builder only carries them to that macro).
+                if (p.Vu0StickyLanes != 0 &&
                     ((uint)cacheIndex >= (uint)cache.Count || cache[cacheIndex].Index != -2 || !previousPlain ||
                      i == 0 || indices[i - 1] + 1 != cacheIndex || jumpTargets.Contains(cacheIndex) ||
                      inlineFooterTargets.Contains(cacheIndex)))
-                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
-                // Skipped flag-pipe slots never cross anything but the flag-neutral run the
-                // liveness walk accepted (safety net: normally nothing is pending here).
-                if (p.Vu0PendingFlagAdvance != 0 &&
-                    ((uint)cacheIndex >= (uint)cache.Count || !previousPlain || jumpTargets.Contains(cacheIndex) ||
-                     inlineFooterTargets.Contains(cacheIndex) || (i > 0 && indices[i - 1] + 1 != cacheIndex) ||
-                     (cache[cacheIndex].Index == -2
-                        ? !MacroSupportsFlagStateCache(cache[cacheIndex].MacroIndex) && !MacroIsFlagNeutral(cache[cacheIndex].MacroIndex)
-                        : !IsVu0NeutralOp(cache[cacheIndex].Index))))
-                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
+                    MacroArithmetic.FlushSticky(x, p);
                 labels[cacheIndex] = x.Position;
                 // Another path can enter here: nothing proven about VU0 survives the merge.
                 if (jumpTargets.Contains(cacheIndex) || inlineFooterTargets.Contains(cacheIndex))
@@ -2429,6 +2479,10 @@ namespace PX86.PS2Emulator.EE
                     p.FpuNormalizedProducer = -1;
                     p.FpuOperandCacheProducer = -1;
                 }
+                if ((!previousPlain && !alignCarried) || joinTargets.Contains(cacheIndex))
+                    p.AlignProducer = -1;
+                alignCarried = false;
+                p.AlignSnapshotIndex = -1;
                 previousPlain = false;
 
                 if (inlineFooterTargets.Contains(cacheIndex))
@@ -2458,6 +2512,9 @@ namespace PX86.PS2Emulator.EE
                     break;
                 }
 
+                if (IsNativeBranch(ref cache[cacheIndex]) || IsRegisterJump(ref cache[cacheIndex]))
+                    AddressAlignment.Snapshot(p, ref cache[cacheIndex], cacheIndex);
+
                 if (shape != null && shape.IsElidedAlwaysTakenBranch(cacheIndex))
                 {
                     if (i + 1 >= indices.Length || indices[i + 1] != cacheIndex + 1 ||
@@ -2485,6 +2542,13 @@ namespace PX86.PS2Emulator.EE
                         break;
                     }
 
+                    // A forward branch: its not-taken side goes on with what was proven before it
+                    // (a loop's back edge may have run the loop's counter down in one step).
+                    if (IsConditionalBranch(ref cache[cacheIndex]) && cache[cacheIndex].bTarget > cacheIndex)
+                    {
+                        AddressAlignment.LeaveBranch(p, ref cache[cacheIndex + 1], cacheIndex);
+                        alignCarried = true;
+                    }
                     result.NativeOpCount += 2; // branch + owned delay slot
                     i++; // delay slot was emitted by EmitNativeBranch
                     continue;
@@ -2549,11 +2613,14 @@ namespace PX86.PS2Emulator.EE
                     Vu0FlagsDeadAhead(cache, indices, i, jumpTargets, inlineFooterTargets, shape);
                 p.Vu0ClampSlotWant = cache[cacheIndex].Index == -2
                     ? Vu0VfReadsAhead(cache, indices, i, jumpTargets, inlineFooterTargets, p.Vu0VfNextRead) : 0u;
-                // The flag-cycle advance waits for the next macro only when that macro is the
+                p.Vu0AccStoreDead = p.CompileMode == X86CompileMode.Chain &&
+                    Vu0AccDeadAhead(cache, indices, i, jumpTargets, inlineFooterTargets, shape);
+                // Sticky bits stay collected for the next macro only when that macro is the
                 // very next thing this loop emits (contiguous, no label, no special shape).
-                p.Vu0FlagCycleMayDefer = cache[cacheIndex].Index == -2 && i + 1 < indices.Length &&
+                p.Vu0StickyMayCarry = cache[cacheIndex].Index == -2 && i + 1 < indices.Length &&
                     indices[i + 1] == cacheIndex + 1 && (uint)(cacheIndex + 1) < (uint)cache.Count &&
                     cache.IsCached(cacheIndex + 1) && cache[cacheIndex + 1].Index == -2 &&
+                    MacroArithmetic.KeepsSticky(cache[cacheIndex + 1].MacroIndex) &&
                     !jumpTargets.Contains(cacheIndex + 1) && !inlineFooterTargets.Contains(cacheIndex + 1) &&
                     (shape == null || (!shape.IsInlineReturnDelay(cacheIndex + 1) &&
                                        !shape.IsElidedAlwaysTakenBranch(cacheIndex + 1) &&
@@ -2562,7 +2629,8 @@ namespace PX86.PS2Emulator.EE
                 bool emittedPlain = set.TryEmit(x, p, ref cache[cacheIndex]);
                 p.Vu0FlagsDead = false;
                 p.Vu0ClampSlotWant = 0;
-                p.Vu0FlagCycleMayDefer = false;
+                p.Vu0StickyMayCarry = false;
+                p.Vu0AccStoreDead = false;
                 if (!emittedPlain)
                 {
                     result.NativeComplete = false;
@@ -2587,7 +2655,6 @@ namespace PX86.PS2Emulator.EE
                     cacheIndex + 1 == shape.VerticalBranchIndex)
                 {
                     FlushNopCycles(x, p, ref pendingNopCycles);
-                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                     X86BlockEmitter.EmitVerticalBlockExitBlock(x, p, cacheIndex, normalReturnValue);
                     previousPlain = false;
                     continue;
@@ -2611,13 +2678,12 @@ namespace PX86.PS2Emulator.EE
                 if (i + 1 < indices.Length && indices[i + 1] != cacheIndex + 1 && !gapIsElidedInlineReturn)
                 {
                     FlushNopCycles(x, p, ref pendingNopCycles);
-                    X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
                     X86BlockEmitter.EmitNormalBlockExitBlock(x, p, cacheIndex, normalReturnValue);
                 }
             }
 
             FlushNopCycles(x, p, ref pendingNopCycles);
-            X86BlockEmitter.EmitFlushVu0PendingFlagAdvance(x, p);
+            MacroArithmetic.FlushSticky(x, p);
 
             for (int i = 0; i < patches.Count; i++)
             {
@@ -2794,52 +2860,101 @@ namespace PX86.PS2Emulator.EE
             bool constTaken;
             bool targetOutOfRange = (uint)target >= (uint)cache.Count;
 
-            // A plain GPR branch with a forward in-block target whose delay slot is a NOP, or
-            // a pure ALU op (never faults, never reads COUNT) that writes neither compared
-            // register: both paths run the same delay slot and retire the same two
-            // instructions, so the slot runs once ahead of the compare (which reads only
-            // registers it leaves alone), the condition jumps straight to the target's label,
-            // and the not-taken path falls into the fallthrough when that is the next thing
-            // emitted. No copied delay slot, no jump over it.
-            uint branchReads = (1u << (op.Rs & 31)) | (1u << (op.Rt & 31));
-            bool delayFirst = delay.u32 == 0 ||
-                (IsCountBatchable(delay.Index) && (GetPotentialGprWriteMask(ref delay) & branchReads) == 0);
-            if (p.CompileMode == X86CompileMode.Chain && !likely && !IsLinkBranch(ref op) && delayFirst &&
-                IsPlainGprBranch(op.Index) && !targetOutOfRange && !terminalTaken && !inBlockUpBranch &&
-                !verticalHeadTakenEdge && !terminalFallthrough && target > delayIndex &&
-                p.Vu0PendingFlagAdvance == 0 && p.Vu0PendingFlagCycle == 0)
+            if (p.CompileMode == X86CompileMode.Chain && !IsLinkBranch(ref op) &&
+                (likely ? !terminalFallthrough : DelaySlotLeavesCondition(ref op, ref delay)) &&
+                !(inBlockUpBranch && delay.u32 == 0 &&
+                  (IsCountdownLoop(cache, target, branchIndex, out _) || IsConditionPollLoop(cache, target, branchIndex, out _))))
             {
-                if (delay.u32 == 0)
-                {
-                    if (p.GprCacheProducer < 0 || p.GprCacheProducer != branchIndex - 1)
-                        GprCache.Clear(p);
+                // The branch retires first on either side. The delay slot of an ordinary branch runs
+                // on both, so it runs once, ahead of a compare whose inputs it leaves alone; a
+                // branch-likely's runs only on the taken side, after the compare.
+                bool cacheStands = p.GprCacheProducer >= 0 && p.GprCacheProducer == branchIndex - 1;
+                bool slotFirst = !likely;
+                if (slotFirst && delay.u32 == 0)
                     X86BlockEmitter.EmitRetireCount(x, p, 2);
-                }
                 else
-                {
-                    // The branch's retirement, carried into the slot's one ADD.
                     X86BlockEmitter.EmitRetireCount(x, p, 1);
+                if (slotFirst && delay.u32 != 0)
+                {
+                    // Nothing was emitted since the instruction before the branch: the slot reads
+                    // the register cache it left.
+                    if (cacheStands)
+                        p.GprCacheProducer = branchIndex;
                     if (!EmitDelaySlotInstruction(x, p, set, ref delay, delayIndex, out bool slotTerminated) || slotTerminated)
                         return false;
-                    if (p.GprCacheProducer != delayIndex)
-                        GprCache.Clear(p);
+                    cacheStands = p.GprCacheProducer == delayIndex;
+                    x.LastRetireStart = x.LastRetireEnd = -1;
                 }
-                x.LastRetireStart = x.LastRetireEnd = -1;
+                if (!cacheStands)
+                    GprCache.Clear(p);
+                if (slotFirst)
+                    x.LastRetireStart = x.LastRetireEnd = -1;
                 EmitChainInstructionBases(x, p, ref op);
                 p.CurrentInstructionIndex = branchIndex;
-                int toTarget = EmitBranchConditionToTaken(x, p, ref op, out constKnown, out constTaken);
+                int toTaken = EmitBranchConditionToTaken(x, p, ref op, out constKnown, out constTaken);
+
+                bool EmitTakenSide()
+                {
+                    if (likely)
+                    {
+                        if (cacheStands)
+                            p.GprCacheProducer = branchIndex;
+                        if (!EmitDelaySlotInstruction(x, p, set, ref cache[delayIndex], delayIndex, out bool slotTerminated))
+                            return false;
+                        if (slotTerminated)
+                            return true;
+                    }
+                    if (targetOutOfRange)
+                    {
+                        // Compile-time known target outside the block's cache: fetching from
+                        // there is an address error. Emit the exception exit instead of a
+                        // terminal that would publish an index the dispatcher cannot index.
+                        X86BlockEmitter.EmitExceptionStateBlock(x, p, branchIndex);
+                        x.MovEaxImm32(EXC_AddressError_LoadFetch);
+                        x.JmpToNegativeReturnRel32Placeholder();
+                    }
+                    else if (terminalTaken)
+                        X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
+                    else if (inBlockUpBranch)
+                        patches.Add(X86BlockEmitter.EmitUpBranchInBlock(x, p, target), target);
+                    else
+                        patches.Add(x.JmpRel32Placeholder(), target);
+                    return true;
+                }
+                void EmitNotTakenSide()
+                {
+                    // Not-taken branch-likely skips the delay slot; the completed-index handoff
+                    // is the delay slot's either way.
+                    if (terminalFallthrough)
+                        X86BlockEmitter.EmitNormalBlockExitBlock(x, p, delayIndex, 0);
+                    else if (!fallthroughFollows)
+                        patches.Add(x.JmpRel32Placeholder(), fallthroughIndex);
+                }
+
                 if (constKnown)
                 {
                     if (constTaken)
-                        patches.Add(x.JmpRel32Placeholder(), target);
-                    else if (!fallthroughFollows)
-                        patches.Add(x.JmpRel32Placeholder(), fallthroughIndex);
+                        return EmitTakenSide();
+                    EmitNotTakenSide();
                     return true;
                 }
-                patches.Add(toTarget, target);
-                if (!fallthroughFollows)
-                    patches.Add(x.JmpRel32Placeholder(), fallthroughIndex);
-                return true;
+                if (!likely && !targetOutOfRange && !terminalTaken && !inBlockUpBranch)
+                {
+                    // Nothing left to do on the taken side: the condition jumps to its label.
+                    patches.Add(toTaken, target);
+                    EmitNotTakenSide();
+                    return true;
+                }
+                if (!terminalFallthrough)
+                {
+                    // The not-taken side is a label: the opposite condition jumps there.
+                    x.InvertJccRel32(toTaken);
+                    patches.Add(toTaken, fallthroughIndex);
+                    return EmitTakenSide();
+                }
+                EmitNotTakenSide();
+                x.PatchRel32(toTaken, x.Position);
+                return EmitTakenSide();
             }
             EmitChainInstructionBases(x, p, ref op);
             // The compare may read the GPR cache only if the instruction just before the
@@ -3080,6 +3195,8 @@ namespace PX86.PS2Emulator.EE
             p.Vu0ClampSlotProducer = -1;
             p.Vu0Xmm0Producer = -1;
             p.GprCacheProducer = -1;
+            p.AlignProducer = -1;
+            p.AlignSnapshotIndex = -1;
             p.FpuNormalizedProducer = -1;
             p.FpuOperandCacheProducer = -1;
             p.FpuOperandCacheWantMask = 0;
@@ -3372,6 +3489,7 @@ namespace PX86.PS2Emulator.EE
             }
             EmitChainInstructionBases(x, p, ref delay);
             p.CurrentInstructionIndex = delayIndex;
+            AddressAlignment.EnterDelaySlot(p, delayIndex - 1);
             p.FpuOperandCacheWantMask = 0;
             p.FpuOperandCacheRepeatMask = 0;
             p.DelaySlotBranchIndex = delayIndex - 1;
@@ -3424,6 +3542,21 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        // The branch decides the same after its delay slot as before it: the slot writes neither
+        // compared register, nor the FPU condition for BC1. (COP0 and COP2 conditions are left
+        // alone: a slot may change what they read.) A slot that ends the block itself stays out.
+        private static bool DelaySlotLeavesCondition(ref R5900.ICacheEntry branch, ref R5900.ICacheEntry delay)
+        {
+            if (delay.u32 == 0)
+                return IsPlainGprBranch(branch.Index) || branch.Index is R5900.OpIndexes.ASM_BC1F or R5900.OpIndexes.ASM_BC1T;
+            if ((uint)delay.Index < (uint)DelayTerminalKinds.Length && DelayTerminalKinds[delay.Index] != DelayTerminalNone)
+                return false;
+            if (IsPlainGprBranch(branch.Index))
+                return (GetPotentialGprWriteMask(ref delay) & ((1u << (branch.Rs & 31)) | (1u << (branch.Rt & 31))) & ~1u) == 0;
+            return branch.Index is R5900.OpIndexes.ASM_BC1F or R5900.OpIndexes.ASM_BC1T &&
+                   (IsTlbMemoryOp(delay.Index) || IsCountBatchable(delay.Index));
+        }
+
         private static bool IsPlainGprBranch(int index) =>
             index == R5900.OpIndexes.ASM_BEQ || index == R5900.OpIndexes.ASM_BNE ||
             index == R5900.OpIndexes.ASM_BLEZ || index == R5900.OpIndexes.ASM_BGTZ ||

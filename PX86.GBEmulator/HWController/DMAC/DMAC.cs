@@ -46,6 +46,7 @@ namespace PX86.GBEmulator.HWController
                 return;
             oamClock = 0;
             byte value = bus.Read((ushort)(oamSource + oamIndex), true);
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(bus, oamSource + oamIndex, Debugger.MemoryWatches.Oam, oamIndex, value);
             bus.ram.OAM[oamIndex] = value;
             bus.ppu.RecordWrite(0x4000 + oamIndex, value);
             if (++oamIndex == 160)
@@ -90,6 +91,8 @@ namespace PX86.GBEmulator.HWController
             videoClock = 0;
             byte value = source is >= 0x8000 and < 0xA000 or >= 0xE000 ? (byte)0xFF : bus.Read((ushort)source, true);
             int physical = destination | ((bus.Registers[0x4F] & 1) << 13);
+            if (Debugger.MemoryWatches.Active)
+                Debugger.MemoryWatches.Device(bus, source is >= 0x8000 and < 0xA000 or >= 0xE000 ? -1 : source, Debugger.MemoryWatches.Vram, physical, value);
             bus.ram.VRAM[physical] = value;
             bus.ppu.RecordWrite(physical, value);
             source = (source + 1) & 0xFFFF;

@@ -15,8 +15,14 @@ namespace PX86.SEGADreamcastEmulator.Memory
             return Write(ref table[address >> 12], address, bits, value);
         }
 
-        public int Bus_Write(uint address, int bits, uint value) =>
-            (address & (uint)((bits >> 3) - 1)) != 0 ? CPU.EXC_ADDRESS_WRITE : Write(ref physical[address >> 12], address, bits, value);
+        public int Bus_Write(uint address, int bits, uint value)
+        {
+            if ((address & (uint)((bits >> 3) - 1)) != 0) return CPU.EXC_ADDRESS_WRITE;
+            busAccess = true;
+            int result = Write(ref physical[address >> 12], address, bits, value);
+            busAccess = false;
+            return result;
+        }
 
         private int Write(ref MapEntry entry, uint address, int bits, uint value)
         {
@@ -52,7 +58,7 @@ namespace PX86.SEGADreamcastEmulator.Memory
                     uint pAddr = address - entry.vBase;
                     if (entry.region == REGION_MAIN_RAM && codePages[pAddr >> 12] != 0)
                         hw.sh4.InvalidateCacheRange(REGION_MAIN_RAM, pAddr, bits >> 3);
-                    else if (entry.region == REGION_AICA_RAM && ARM7.Recompiler.JITx86_ARM7.CodeWords[pAddr >> 2] != 0)
+                    else if (entry.region == REGION_AICA_RAM && (ARM7.Recompiler.JITx86_ARM7.CodeWords[pAddr >> 2] & 1) != 0)
                         hw.arm7.InvalidateCacheRange(pAddr, 1);
                     switch (bits)
                     {
@@ -60,6 +66,12 @@ namespace PX86.SEGADreamcastEmulator.Memory
                         case 16: entry.mem16[pAddr >> 1] = (ushort)value; return 0;
                         default: entry.mem32[pAddr >> 2] = value; return 0;
                     }
+                }
+                case RAM_TYPE_DBGWATCH:
+                {
+                    int stop = DebugWatch(ref entry, address, bits, true, value);
+                    if (stop != 0) return stop;
+                    goto case RAM_TYPE_RAM;
                 }
                 case RAM_TYPE_FLASH:
                     return hw.flash.Write(address - entry.vBase, bits, value);

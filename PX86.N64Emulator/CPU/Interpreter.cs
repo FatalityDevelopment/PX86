@@ -10,6 +10,8 @@ namespace PX86.N64Emulator
             if (runState == null)
                 return HardwareUnavailable;
 
+            // A debugger step runs the word a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             ulong index = runState->GlobalIndex;
             ulong address = index << 2;
             byte delaySlot = runState->BranchPending;
@@ -53,6 +55,15 @@ namespace PX86.N64Emulator
 
             if (instruction.Width != 4 || instruction.Raw32 != raw32)
             {
+                // Changed with no one told (the framebuffer shares RDRAM): the blocks compiled from
+                // the old word go, which the new decode would hide from the recompiler.
+                if (instruction.cacheValid && instruction.Raw32 != raw32)
+                {
+                    long region = runState->ExecCache + offset - CodeICache;
+                    if ((ulong)region < (ulong)CodeICacheEntries)
+                        JITx86_VR4300.InvalidateOverlappingBlocksForWrite(CodeICache, CodeICacheEntries, (int)region, 1);
+                    instruction.cacheValid = false;
+                }
                 int opcode = VR4300.Fetch(raw32);
                 if (opcode < 0)
                 {
@@ -75,6 +86,8 @@ namespace PX86.N64Emulator
             GPr[0].u64 = 0;
             if (executed < 0)
             {
+                // A memory watch stopped the access: hold before the instruction (a slot at its branch).
+                if (executed == BreakPointOperation) Debugger.MemoryWatches.HoldAt(this, index, delaySlot, branchTarget);
                 return executed;
             }
             if (executed > 0)
@@ -218,6 +231,7 @@ namespace PX86.N64Emulator
                 GPr[0].u64 = 0;
                 if (executed < 0)
                 {
+                    if (executed == BreakPointOperation) Debugger.MemoryWatches.HoldAt(this, index, delaySlot, branchTarget);
                     return executed;
                 }
                 if (executed > 0)

@@ -13,6 +13,26 @@ namespace PX86
         internal static event Action? SystemInputUpdated;
         public static event Action<string>? ConsoleSettingsUpdated;
 
+        // One console's settings for the game being loaded alone (firmware given with the load):
+        // read in place of the stored ones, and never written over them.
+        private static (string? Console, IReadOnlyDictionary<string, string> Values)? forGame;
+        internal static void SetForGame(string? console, IReadOnlyDictionary<string, string>? values)
+        {
+            lock (FileLock) forGame = values is { Count: > 0 } ? (console, values) : null;
+        }
+        // One more of them, for a game that is running: hardware or a save medium changed in this
+        // session. Read when the console next reads its settings.
+        public static void ChangeForGame(string console, string key, string value)
+        {
+            lock (FileLock)
+            {
+                var values = new Dictionary<string, string>(ForGame(console) ?? new Dictionary<string, string>()) { [key] = value };
+                forGame = (console, values);
+            }
+        }
+        private static IReadOnlyDictionary<string, string>? ForGame(string? console) =>
+            forGame is { } game && game.Console == console ? game.Values : null;
+
         private static string ResolvePath(string? console)
         {
             if (console == null) return SettingsPath;
@@ -29,6 +49,7 @@ namespace PX86
             string path = ResolvePath(console);
             lock (FileLock)
             {
+                if (ForGame(console)?.TryGetValue(key, out string? given) == true) return given;
                 try
                 {
                     if (!File.Exists(path)) return null;
@@ -60,16 +81,18 @@ namespace PX86
             {
                 try
                 {
-                    if (!File.Exists(path)) return values;
-                    foreach (string line in File.ReadLines(path))
-                    {
-                        int separator = line.IndexOf(" = ", StringComparison.Ordinal);
-                        if (separator <= 0) continue;
-                        values[line[..separator]] = line[(separator + 3)..];
-                    }
+                    if (File.Exists(path))
+                        foreach (string line in File.ReadLines(path))
+                        {
+                            int separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                            if (separator <= 0) continue;
+                            values[line[..separator]] = line[(separator + 3)..];
+                        }
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+                if (ForGame(console) is { } game)
+                    foreach (var (key, given) in game) values[key] = given;
             }
             return values;
         }
@@ -88,9 +111,12 @@ namespace PX86
 
             lock (FileLock)
             {
+                if (ForGame(console) is { } game)
+                    foreach (string key in requested)
+                        if (game.TryGetValue(key, out string? given)) found[key] = given;
                 try
                 {
-                    if (!File.Exists(path)) return values;
+                    if (!File.Exists(path)) goto Done;
 
                     foreach (string line in File.ReadLines(path))
                     {
@@ -104,6 +130,7 @@ namespace PX86
                 catch { }
             }
 
+        Done:
             for (int i = 0; i < keys.Length; i++)
                 if (keys[i] != null && found.TryGetValue(keys[i], out string? value)) values[i] = value;
             return values;
@@ -140,6 +167,7 @@ namespace PX86
             string path = ResolvePath(console);
             lock (FileLock)
             {
+                if (ForGame(console)?.TryGetValue(key, out string? given) == true && given == val) return true;
                 try
                 {
                     string? folder = Path.GetDirectoryName(path);
@@ -226,6 +254,14 @@ namespace PX86
             string path = ResolvePath(console);
             lock (FileLock)
             {
+                // A page saves what it read: the game's own values stay out of the file.
+                if (ForGame(console) is { } game)
+                {
+                    Dictionary<string, string> kept = new(StringComparer.Ordinal);
+                    foreach (var (key, value) in settings)
+                        if (!game.TryGetValue(key, out string? given) || given != value) kept[key] = value;
+                    settings = kept;
+                }
                 try
                 {
                     string? folder = Path.GetDirectoryName(path);

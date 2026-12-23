@@ -73,6 +73,7 @@ namespace PX86.PS2Emulator.HWController
             int shift = (int)((masked & 3u) * 8u);
             uint mask = 0xFFu << shift;
 
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + masked, 1, true);
             RAM.IOP[index] = (RAM.IOP[index] & ~mask) | ((uint)value << shift);
             DmaTrace.NoteWord(RAM.IOP, masked, 1, value);
         }

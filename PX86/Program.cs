@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Threading;
 using PX86;
+using CdpLaunch = PX86.Grpc.CdpLaunch;
 using GrpcServer = PX86.Grpc.GrpcServer;
 
 internal static class Program
@@ -12,31 +13,27 @@ internal static class Program
     private static int Main(string[] args)
     {
         const string usage = """
-            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
-                 [-game <path>] [-state <path>] [-grpc-port <1-65535>]
+            PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps1|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
+                 [-game <path>] [-state <path>] [debugger options]
 
             -noui       Keep all PX86 windows hidden; skip the launcher UI.
             -console    Load and initialize only this console.
             -game       Load a game and start through the console's normal Start().
             -state      Queue this state file for loading when the game starts.
-            -grpc-port  Enable gRPC on this loopback port for this process.
             -help       Show usage without initializing the application.
 
-            Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE, PX86_GRPC_PORT.
+            Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE.
             Command-line values override environment values. PX86_NO_UI accepts 0/1 or false/true.
             Game requires a console; state requires a game. Paths may be relative to the working directory.
             With -noui alone, no console or graphics window is initialized; gRPC waits for a client.
-            gRPC is enabled in -noui mode, using the configured port (28011 by default).
             """;
 
         string noUIValue = Environment.GetEnvironmentVariable("PX86_NO_UI") ?? "0";
         string consoleName = Environment.GetEnvironmentVariable("PX86_CONSOLE") ?? string.Empty;
         string gameFile = Environment.GetEnvironmentVariable("PX86_GAME") ?? string.Empty;
         string stateFile = Environment.GetEnvironmentVariable("PX86_STATE") ?? string.Empty;
-        string portValue = Environment.GetEnvironmentVariable("PX86_GRPC_PORT") ?? string.Empty;
         bool noUI;
         Consoles? selectedConsole = null;
-        int? grpcPort = null;
 
         try
         {
@@ -47,6 +44,7 @@ internal static class Program
                 {
                     case "-help": case "--help": case "-h":
                         Console.WriteLine(usage);
+                        Console.WriteLine(CdpLaunch.Usage);
                         return 0;
                     case "-noui": case "--no-ui":
                         noUIValue = "1";
@@ -57,7 +55,6 @@ internal static class Program
                     case "-console": case "--console":
                     case "-game": case "--game":
                     case "-state": case "--state":
-                    case "-grpc-port": case "--grpc-port":
                         if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
                             throw new ArgumentException("Missing value for " + args[i] + ".");
                         string value = args[++i];
@@ -65,11 +62,12 @@ internal static class Program
                         {
                             case "-console": case "--console": consoleName = value; break;
                             case "-game": case "--game": gameFile = value; break;
-                            case "-state": case "--state": stateFile = value; break;
-                            default: portValue = value; break;
+                            default: stateFile = value; break;
                         }
                         break;
                     default:
+                        // Debugger launch options belong to the debugger (CdpLaunch).
+                        if (CdpLaunch.Option(args, ref i)) break;
                         throw new ArgumentException("Unknown option: " + args[i]);
                 }
             }
@@ -88,6 +86,7 @@ internal static class Program
                     "gbc" or "gameboycolor" => Consoles.GameBoyColor,
                     "gba" or "gameboyadvance" => Consoles.GBA,
                     "nes" or "nintendo" => Consoles.NES,
+                    "ps1" or "psx" or "playstation" => Consoles.PS1,
                     "nds" or "nintendods" or "nintendo ds" => Consoles.NDS,
                     "snes" or "supernintendo" => Consoles.SNES,
                     "ps2" or "playstation2" => Consoles.PS2,
@@ -100,12 +99,7 @@ internal static class Program
                     _ => throw new ArgumentException("Unsupported console: " + consoleName)
                 };
             }
-            if (!string.IsNullOrWhiteSpace(portValue))
-            {
-                if (!int.TryParse(portValue, out int parsedPort) || parsedPort < 1 || parsedPort > 65535)
-                    throw new ArgumentException("gRPC port must be between 1 and 65535.");
-                grpcPort = parsedPort;
-            }
+            CdpLaunch.SelectGame(ref gameFile, ref selectedConsole);
             if (gameFile.Length != 0)
             {
                 if (!selectedConsole.HasValue)
@@ -192,8 +186,10 @@ internal static class Program
 
             // Consoles initialized at startup wait for their first launch.
             UnifiedMemory.Release();
-            GrpcServer.Init(noUI || grpcPort.HasValue ? true : null, grpcPort);
-            if ((noUI || grpcPort.HasValue) && !GrpcServer.IsRunning)
+            GrpcServer.Init(noUI);
+            // A windowless run ends with its game, unless a debugger launched it (it loads the next).
+            bool exitWithGame = noUI && !CdpLaunch.Port.HasValue;
+            if ((noUI || CdpLaunch.Port.HasValue) && !GrpcServer.IsRunning)
                 throw new InvalidOperationException("The requested gRPC listener could not start.");
 
             // UI and gRPC requests share this owner-thread mailbox.
@@ -208,6 +204,7 @@ internal static class Program
                 string command = CrossThreadCMD.UI_MSG;
                 string file = CrossThreadCMD.UI_FILE_NAME;
                 int slot = CrossThreadCMD.UI_STATE_SLOT;
+                CrossThreadCMD.UIHandling = true;
                 CrossThreadCMD.UI_MSG_READY = false;
 
                 IConsoleBackend console = GameConsole.ActiveConsole;
@@ -216,6 +213,8 @@ internal static class Program
                     ConsoleOutput.PrintLine(ConsoleColor.Red, "No console is loaded; launch with -console to select one.");
                     if (command == "insert_game" || command == "eject_game")
                         CrossThreadCMD.Ack(false);
+                    CrossThreadCMD.UIHandling = false;
+                    Interlocked.Increment(ref CrossThreadCMD.UICompletions);
                     continue;
                 }
                 bool succeeded = true;
@@ -240,7 +239,9 @@ internal static class Program
                     {
                         succeeded = false;
                         if (command is "insert_game" or "eject_game") CrossThreadCMD.Ack(false);
-                        if (noUI) return 1;
+                        CrossThreadCMD.UIHandling = false;
+                        Interlocked.Increment(ref CrossThreadCMD.UICompletions);
+                        if (exitWithGame) return 1;
                         continue;
                     }
 
@@ -314,8 +315,7 @@ internal static class Program
                         {
                             succeeded = false;
                             EjectTemporaryDisc(console, ui, mountedDiscs);
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -340,8 +340,7 @@ internal static class Program
                         {
                             succeeded = false;
                             EjectTemporaryDisc(console, ui, mountedDiscs);
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -367,8 +366,7 @@ internal static class Program
                         if (LaunchConsole(ui, gs, console, file, discord, null) != 0)
                         {
                             succeeded = false;
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -396,8 +394,7 @@ internal static class Program
                         {
                             succeeded = false;
                             EjectTemporaryDisc(console, ui, mountedDiscs);
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -405,8 +402,7 @@ internal static class Program
                         if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
                         {
                             succeeded = false;
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -414,8 +410,7 @@ internal static class Program
                         if (LaunchConsole(ui, gs, console, file, discord, 1) != 0)
                         {
                             succeeded = false;
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -423,8 +418,7 @@ internal static class Program
                         if (LaunchConsole(ui, gs, console, string.Empty, discord, null) != 0)
                         {
                             succeeded = false;
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -436,6 +430,7 @@ internal static class Program
                         // Resume uses the running session; it never changes menu visibility or binding.
                         console.SidePanel.SetButtonState("Playback", 1);
                         ui?.StartTracking();
+                        Interlocked.Increment(ref CrossThreadCMD.ResumeStarts);
                         int result = console.Start();
                         Interlocked.Increment(ref CrossThreadCMD.ResumeCompletions);
                         ui?.StopTracking();
@@ -449,8 +444,7 @@ internal static class Program
                             string error = console.ReadError();
                             if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
                             discord?.StopGamePresence();
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -458,7 +452,9 @@ internal static class Program
                         // Paused consoles no longer consume GameCMD; restart on the host thread.
                         console.SidePanel.SetButtonState("Playback", 1);
                         ui?.StartTracking();
+                        Interlocked.Increment(ref CrossThreadCMD.ResumeStarts);
                         int restartResult = console.Restart();
+                        Interlocked.Increment(ref CrossThreadCMD.ResumeCompletions);
                         ui?.StopTracking();
                         if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
                         GameConsole.Audio.Stop();
@@ -470,8 +466,7 @@ internal static class Program
                             string restartError = console.ReadError();
                             if (!string.IsNullOrWhiteSpace(restartError)) ConsoleOutput.PrintLine(ConsoleColor.Red, restartError);
                             discord?.StopGamePresence();
-                            console.SidePanel.Hide();
-                            ui?.Show("MainMenu");
+                            ShowLibrary(ui, console);
                         }
                         break;
 
@@ -486,12 +481,11 @@ internal static class Program
                         break;
 
                     case "stop":
-                        if (noUI) Interlocked.Exchange(ref exitRequested, 1);
+                        if (exitWithGame) Interlocked.Exchange(ref exitRequested, 1);
                         EjectTemporaryDisc(console, ui, mountedDiscs);
                         gs.HideDebugger();
                         discord?.StopGamePresence();
-                        console.SidePanel.Hide();
-                        ui?.Show("MainMenu");
+                        ShowLibrary(ui, console);
                         GameConsole.ReleaseMemory();
                         break;
 
@@ -502,7 +496,10 @@ internal static class Program
                 }
                 if (command == "insert_game" || command == "eject_game")
                     CrossThreadCMD.Ack(succeeded);
-                if (noUI && !succeeded)
+                if (console.DebuggerWindow?.Paused != true) Settings.SetForGame(null, null); // its game has ended
+                CrossThreadCMD.UIHandling = false;
+                Interlocked.Increment(ref CrossThreadCMD.UICompletions);
+                if (exitWithGame && !succeeded)
                     return 1;
             }
             return 0;
@@ -527,6 +524,13 @@ internal static class Program
                 window?.WaitForClose();
             }
         }
+    }
+
+    private static void ShowLibrary(UserInterface? ui, IConsoleBackend console)
+    {
+        GameConsole.Recorder.GameEnded();
+        console.SidePanel.Hide();
+        ui?.Show("MainMenu");
     }
 
     private static bool MountDisc(IConsoleBackend console, UserInterface? ui, Dictionary<Consoles, string> mounts, string path)
@@ -594,13 +598,14 @@ internal static class Program
             Consoles.Saturn => "SATURN",
             _ => string.Empty
         };
-        if (platform.Length > 0 && discord != null && ui != null)
+        if (platform.Length > 0 && ui != null && (discord != null || GameConsole.Recorder.Streaming))
         {
             var game = ui.GetGamePresence(file, (byte)GameConsole.ActiveType);
+            StreamPlatform.GameStarted(game.Title, GameConsole.ActiveType);
             string key = game.ArtworkKey.Length > 0 ? game.ArtworkKey : game.DatabaseId > 0
                 ? "id:" + game.DatabaseId.ToString(System.Globalization.CultureInfo.InvariantCulture)
                 : game.Title;
-            discord.UpdateGamePresence(platform, key, game.Title, "Playing " + platform, hasArtwork: game.HasArtwork);
+            discord?.UpdateGamePresence(platform, key, game.Title, "Playing " + platform, hasArtwork: game.HasArtwork);
         }
 
         ui?.StartTracking(file);

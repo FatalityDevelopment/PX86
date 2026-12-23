@@ -192,6 +192,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
             SRAMStride = stride;
             Hash = hash;
             savePath = path;
+            SaveReadOnly = false;
+            nextSave = null;
             saveDirty = false;
             Reset();
             return 0;
@@ -205,21 +207,53 @@ namespace PX86.SEGAGenesisEmulator.HWController
 
         public int Flush()
         {
-            if (!saveDirty || SRAMSize == 0 || !Battery)
+            if (!saveDirty)
                 return 0;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
-                using (FileStream file = new(savePath + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
-                    file.Write(SRAM.AsSpan(0, SRAMSize));
-                File.Move(savePath + ".tmp", savePath, true);
-                saveDirty = false;
+                WriteSave(false);
                 return 0;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Error = ex.Message;
                 return -2;
+            }
+        }
+
+        // The changed save to its file (create: also an unchanged one that has no file yet).
+        public void WriteSave(bool create)
+        {
+            if (SRAMSize == 0 || !Battery || SaveReadOnly) return;
+            if (!saveDirty && !(create && !File.Exists(savePath))) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
+            using (FileStream file = new(savePath + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+                file.Write(SRAM.AsSpan(0, SRAMSize));
+            File.Move(savePath + ".tmp", savePath, true);
+            saveDirty = false;
+        }
+
+        public void InsertSave(string path, bool readOnly) => nextSave = (path, readOnly);
+
+        // At a launch, with the console off: the save a debugger gave goes in, the old one to its
+        // own file first (it stays when either file fails).
+        public void ChangeSave()
+        {
+            if (nextSave is not { } next) return;
+            nextSave = null;
+            try
+            {
+                WriteSave(false);
+                byte[] save = File.ReadAllBytes(next.Path);
+                if (save.Length != SRAMSize) throw new IOException($"{next.Path} is not {SRAMSize} bytes");
+                save.CopyTo(SRAM, 0);
+                savePath = next.Path;
+                SaveReadOnly = next.ReadOnly;
+                saveDirty = false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "Genesis cartridge save not changed: " + ex.Message);
             }
         }
 

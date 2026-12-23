@@ -27,6 +27,9 @@ namespace PX86.PS2Emulator.Memory
             // RAMs (main RAM's for every page no other code-cached RAM backs, as the
             // store's own backing choice defaulted). Lives in the entry's padding.
             [FieldOffset(20)] public byte* icache;
+            // A watched page's bitmaps (RAM_TYPE_WATCH_*): their byte offset in the watch pool
+            // (Debugger MemoryWatches). Lives in the entry's padding.
+            [FieldOffset(28)] public int watchSlot;
         }
 
         // Single source of truth for R3000A cache-isolation state (SR bit 16).

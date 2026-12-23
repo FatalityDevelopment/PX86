@@ -98,14 +98,24 @@ namespace PX86.GBCEmulator.Memory
         public byte Read_CPU(ushort address)
         {
             Advance(4);
-            return dmac.BlocksCPUAddress(address) ? (byte)0xFF : Read(address);
+            if (dmac.BlocksCPUAddress(address)) return 0xFF;
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Cpu(this, address, false, 0);
+            return Read(address);
         }
 
         public void Write_CPU(ushort address, byte value)
         {
             Advance(4);
-            if (!dmac.BlocksCPUAddress(address) || address == 0xFF46)
-                Write(address, value);
+            if (dmac.BlocksCPUAddress(address) && address != 0xFF46) return;
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Cpu(this, address, true, value);
+            Write(address, value);
+        }
+
+        // An opcode or operand fetch: not a data access, so no memory watch.
+        public byte Fetch_CPU(ushort address)
+        {
+            Advance(4);
+            return dmac.BlocksCPUAddress(address) ? (byte)0xFF : Read(address);
         }
 
         public byte Read(ushort address, bool dma = false)

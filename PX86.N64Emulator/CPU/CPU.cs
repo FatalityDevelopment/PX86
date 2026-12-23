@@ -8,6 +8,8 @@ namespace PX86.N64Emulator
         public const int UnknownInstruction = -1;
         public const int HardwareUnavailable = -2;
         public const int CriticalError = -96;
+        public const int BreakPointOperation = -4;
+        public const int UnknownBreakPointOperation = -5;
         public const int DATA = 32, FETCH = 33;
         public const int BadVAddr = 8, Status = 12, Cause = 13, EPC = 14;
         public const int AddressLoad = 4, AddressStore = 5, Syscall = 8;
@@ -47,6 +49,13 @@ namespace PX86.N64Emulator
         internal readonly VR4300.ICacheEntry* CodeICache =
             (VR4300.ICacheEntry*)(UnifiedMemory.Base + MemoryLayout.VR4300_ICACHE);
         internal VR4300.ICacheEntry* RDRAMICache => CodeICache;
+        // The breakpoint cache, by the code cache's index; read only while any is set (by the
+        // interpreter, and by the recompiler, which compiles around a marked word).
+        internal readonly BreakpointEntry* Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.VR4300_BREAKPOINTS);
+        internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         internal VR4300.ICacheEntry* SPICache => CodeICache + RDRAMICacheEntries;
         internal readonly VR4300.ICacheEntry** ICachePages;
         // Currently selected executable page. Translation and cache selection occur

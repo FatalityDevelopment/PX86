@@ -38,6 +38,18 @@ namespace PX86.NDSEmulator.ARM9
                 uint word = thumb ? entry.mem16[offset >> 1] : entry.mem32[offset >> 2];
                 int region = entry.region;
                 int physicalIndex = (int)(offset >> 1);
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = RegionBreakpoints[region] + physicalIndex;
+                    if (breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X8}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    if (tracing) TraceInstruction(address);
+                }
                 ref ICacheEntry icache = ref RegionCaches[region][physicalIndex];
                 ref XCacheEntry xcache = ref RegionXCaches[region][physicalIndex];
                 if (icache.Width != width || icache.Raw32 != word)
@@ -93,6 +105,7 @@ namespace PX86.NDSEmulator.ARM9
                 if (result < 0)
                 {
                     runState->Address = address;
+                    if (Debugger.MemoryWatches.StoppedCpu == 0) return BreakPointOperation;
                     LastError = $"ARM9 execution: {address:X8} = {word:X8} {(thumb ? ARM946ES.DisassembleThumb((ushort)word) : ARM946ES.Disassemble(word))} ({result})";
                     return result;
                 }

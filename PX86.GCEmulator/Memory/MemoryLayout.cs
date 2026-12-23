@@ -19,6 +19,11 @@ namespace PX86.GCEmulator.Memory
         public const int GEKKO_ICACHE = (GX_VERTEX_RECORDS + RAM.SIZE_GX_VERTEX_RECORDS + 63) & ~63;
         public static readonly int GEKKO_XCACHE = (GEKKO_ICACHE + GEKKO_ICACHE_ENTRIES * sizeof(PX86.Gekko.ICacheEntry) + 63) & ~63;
 
-        public static readonly nuint TOTAL = (nuint)(GEKKO_XCACHE + GEKKO_ICACHE_ENTRIES * sizeof(Gekko.Gekko.XCacheEntry));
+        // Debugger breakpoints: one per instruction word, by the instruction cache's index.
+        public static readonly int GEKKO_BREAKPOINTS = (GEKKO_XCACHE + GEKKO_ICACHE_ENTRIES * sizeof(Gekko.Gekko.XCacheEntry) + 63) & ~63;
+        // One DSP breakpoint per instruction word: IRAM (backing 0), then IROM (backing 1).
+        public const int DSP_BREAKPOINT_ENTRIES = 2 * 4096;
+        public static readonly int DSP_BREAKPOINTS = (GEKKO_BREAKPOINTS + GEKKO_ICACHE_ENTRIES * sizeof(BreakpointEntry) + 63) & ~63;
+        public static readonly nuint TOTAL = (nuint)(DSP_BREAKPOINTS + DSP_BREAKPOINT_ENTRIES * sizeof(BreakpointEntry));
     }
 }

@@ -25,6 +25,11 @@ namespace PX86.NDSEmulator.Memory
         public static readonly int ARM7_ICACHE = (ARM9_XCACHE + ARM9_ICACHE_ENTRIES * sizeof(ARM9.ARM9.XCacheEntry) + 63) & ~63;
         public static readonly int ARM7_XCACHE = (ARM7_ICACHE + ARM7_ICACHE_ENTRIES * sizeof(ARM7TDMI.ICacheEntry) + 63) & ~63;
 
-        public static readonly nuint TOTAL = (nuint)(ARM7_XCACHE + ARM7_ICACHE_ENTRIES * sizeof(ARM7.ARM7.XCacheEntry));
+        // Debugger breakpoints: one entry per halfword each processor can execute, by the same
+        // region index as its instruction cache.
+        public static readonly int ARM9_BREAKPOINTS = (ARM7_XCACHE + ARM7_ICACHE_ENTRIES * sizeof(ARM7.ARM7.XCacheEntry) + 63) & ~63;
+        public static readonly int ARM7_BREAKPOINTS = (ARM9_BREAKPOINTS + ARM9_ICACHE_ENTRIES * sizeof(BreakpointEntry) + 63) & ~63;
+
+        public static readonly nuint TOTAL = (nuint)(ARM7_BREAKPOINTS + ARM7_ICACHE_ENTRIES * sizeof(BreakpointEntry));
     }
 }

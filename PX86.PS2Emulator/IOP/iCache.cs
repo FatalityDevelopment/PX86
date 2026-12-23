@@ -33,13 +33,6 @@ namespace PX86.PS2Emulator.IOP
             [FieldOffset(24)] public bool isPolling;
         }
 
-        public struct BreakpointEntry
-        {
-            public byte OpType;
-            public byte Flags;
-            public byte Resume;
-        }
-
         // The caches of the memory being executed, switched together (SelectCaches).
         public ICacheEntry* ICache;
         public XCacheEntry* XCache;
@@ -47,6 +40,9 @@ namespace PX86.PS2Emulator.IOP
         public BreakpointEntry* Breakpoints;
         // Words with a breakpoint set: while there are none, nothing reads the breakpoint cache.
         internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         // The interpreter's caches, one allocation: every region's decoded entries, then their
         // handlers. Null while the IOP is recompiled.
         private static byte* interpreterBlock;

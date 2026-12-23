@@ -50,12 +50,10 @@ namespace PX86.N64Emulator
 
         internal void SyncRcp(bool exact)
         {
-            Diagnostics.CountSync++; // DIAG
             long ticks = (long)cpu.runState->SliceTicks;
             long due = ticks - sliceSynced;
             if (due <= 0 || (!exact && due < RcpSync.Granularity))
                 return;
-            Diagnostics.CountSyncRun++; // DIAG
             RcpSync.Owner = null;
             bool metrics = SystemMetrics.Enabled;
             long start = metrics ? FastClock.Now() : 0;
@@ -100,10 +98,16 @@ namespace PX86.N64Emulator
             // commands at once, so the RSP resumes on the rest of its budget in
             // the same slice: a microcode that submits per command is not held
             // to one command per slice while the CPU runs ahead of it.
-            while (!dpc.SubmissionPending && rspCyclesPending > 0)
+            // An RSP breakpoint holds the RSP until the machine pauses at the end of the CPU's slice.
+            while (!dpc.SubmissionPending && rspCyclesPending > 0 && !rspBreakpointHeld)
             {
                 int rspBudget = (int)Math.Min(rspCyclesPending, int.MaxValue);
                 int rspCycles = (int)rsp.RunX86Chain(rspBudget);
+                if (rspCycles == RSP.BreakPointOperation)
+                {
+                    rspBreakpointHeld = true;
+                    break;
+                }
                 if (rspCycles < 0)
                 {
                     ErrorMessageString = $"N64 RSP execution failed ({rspCycles}): index={rsp.FaultIndex}, " +

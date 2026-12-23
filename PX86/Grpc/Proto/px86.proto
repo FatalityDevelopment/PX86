@@ -16,7 +16,9 @@ service Emulator {
 message Empty {}
 message Muted { bool muted = 1; }
 message Limiter { bool enabled = 1; }
-message FrameRate { double fps = 1; }
+// fps: frames the game generated per second; vbs: guest vertical blanks per second (the
+// system's speed), when the console reports it.
+message FrameRate { double fps = 1; double vbs = 2; }
 message Port { string port = 1; }
 message Pad { bool connected = 1; map<string, double> controls = 2; }
 message Processor { string cpu = 1; }

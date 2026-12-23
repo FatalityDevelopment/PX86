@@ -34,6 +34,7 @@ namespace PX86.GCEmulator.DSP
             Array.Clear(RAM.DSP_STACKS);
             Array.Clear(RAM.DSP_STACK_DEPTH);
             Array.Clear(state);
+            ResetBreakpoints();
             ResetNativeCache();
             R[8] = R[9] = R[10] = R[11] = 0xFFFF;
             R[SR] = 0x0A00;

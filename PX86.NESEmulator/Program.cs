@@ -24,6 +24,8 @@ namespace PX86.NESEmulator
         private PPUVulkan renderer = null!;
         internal volatile bool paused;
         internal volatile bool running;
+        // Frames (vertical blanks) per second, measured once a second.
+        internal double RateFps, RateVbs;
         private volatile bool limit;
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
@@ -69,6 +71,7 @@ namespace PX86.NESEmulator
             cpu = new MainCPU(bus);
             cpu.Init();
             Debugger.Debugger.cpu = cpu;
+            Debugger.MemoryWatches.Init();
             SidePanel = new SidePanel("Nintendo Panel", "NES");
             SidePanel.AddStateButton("Playback",
             [
@@ -179,6 +182,14 @@ namespace PX86.NESEmulator
             }
         }
 
+        private int PauseEmulator()
+        {
+            paused = true;
+            GameConsole.Audio.Clear();
+            bus.cartridge.Flush();
+            return 0;
+        }
+
         public int Start()
         {
             if (bus == null || cpu == null || renderer == null)
@@ -194,9 +205,11 @@ namespace PX86.NESEmulator
             if (!paused)
             {
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+                bus.cartridge.ChangeSave();
                 bus.Reset();
                 cpu.Reset();
                 renderer.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
             }
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo"));
@@ -240,6 +253,8 @@ namespace PX86.NESEmulator
             long origin = Stopwatch.GetTimestamp();
             long startCycles = bus.Cycles;
             ulong frames = bus.ppu.Frames;
+            long rateTime = origin;
+            ulong rateFrames = frames;
             string commandFile;
             int result;
             long target;
@@ -330,9 +345,18 @@ namespace PX86.NESEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         break;
                 }
+                if (Debugger.Debugger.Pending) Debugger.Debugger.ApplyRequests();
+                Debugger.MemoryWatches.Slice();
                 result = cpu.RunX(cpuCycleLimit);
+                if (Debugger.MemoryWatches.Touched)
+                {
+                    if (Debugger.MemoryWatches.Stops()) return PauseEmulator();
+                    if (result == CPU.CPU.BreakPointOperation) result = 0;
+                }
                 if (result < 0)
                 {
+                    if (result == CPU.CPU.BreakPointOperation)
+                        return PauseEmulator();
                     ErrorMessageString = $"NES CPU halted on unsupported opcode at PC 0x{cpu.PC:X4}.";
                     return result;
                 }
@@ -343,6 +367,14 @@ namespace PX86.NESEmulator
                 }
                 if (frames == bus.ppu.Frames) continue;
                 frames = bus.ppu.Frames;
+                now = Stopwatch.GetTimestamp();
+                if (frames < rateFrames) rateFrames = frames;
+                if (now - rateTime >= Stopwatch.Frequency)
+                {
+                    RateFps = RateVbs = (frames - rateFrames) * (double)Stopwatch.Frequency / (now - rateTime);
+                    rateTime = now;
+                    rateFrames = frames;
+                }
                 if (!limit) { wasLimited = false; continue; }
                 if (!wasLimited)
                 {
@@ -367,7 +399,7 @@ namespace PX86.NESEmulator
             }
         }
 
-        private void SetZapper(bool enabled, bool persist = true)
+        internal void SetZapper(bool enabled, bool persist = true)
         {
             bus.controllers.ZapperEnabled = enabled;
             bus.controllers.ReleaseZapper();

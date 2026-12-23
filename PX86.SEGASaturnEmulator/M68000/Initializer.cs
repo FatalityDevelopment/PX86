@@ -24,6 +24,8 @@ namespace PX86.SEGASaturnEmulator.M68000
         {
             Array.Clear(RAM.M68000_REGISTERS);
             *runState = default;
+            // The sound CPU's reset (SMPC SNDON) leaves the breakpoint cache set.
+            BreakpointResume = null;
             BusBusyClocks = 0;
             new Span<nint>(XCache, MemoryLayout.M68000_ICACHE_ENTRIES).Clear();
 

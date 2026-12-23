@@ -11,6 +11,10 @@ namespace PX86.GBAEmulator.Memory
 
         public static readonly int ICACHE = (OAM + RAM.SIZE_OAM + 63) & ~63;
 
-        public static readonly nuint TOTAL = (nuint)((ICACHE + (int)CPU.CPU.CacheEntries * sizeof(ARM7TDMI.ICacheEntry) + 63) & ~63);
+        // Debugger breakpoints: one entry per halfword of the BIOS, EWRAM, IWRAM and the cartridge ROM.
+        public const int BREAKPOINT_BIOS = 0, BREAKPOINT_EWRAM = BREAKPOINT_BIOS + 0x4000 / 2, BREAKPOINT_IWRAM = BREAKPOINT_EWRAM + RAM.SIZE_EWRAM / 2;
+        public const int BREAKPOINT_ROM = BREAKPOINT_IWRAM + RAM.SIZE_IWRAM / 2, BREAKPOINT_ENTRIES = BREAKPOINT_ROM + 0x2000000 / 2;
+        public static readonly int BREAKPOINTS = (ICACHE + (int)CPU.CPU.CacheEntries * sizeof(ARM7TDMI.ICacheEntry) + 63) & ~63;
+        public static readonly nuint TOTAL = (nuint)(BREAKPOINTS + BREAKPOINT_ENTRIES * sizeof(BreakpointEntry));
     }
 }

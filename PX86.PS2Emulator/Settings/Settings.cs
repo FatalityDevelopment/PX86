@@ -77,6 +77,8 @@ namespace PX86.Menus.ConsoleSettings
         spu2_execution = Native
         vif_execution = Native
         gif_execution = Native
+        fast_disc_seek = 1
+        disc_seek_time = 100
         render_size = Native (No Scaling)
         """;
 
@@ -108,7 +110,8 @@ namespace PX86.Menus.ConsoleSettings
             new PadControl("Up", "right_stick_up", "Right Stick", "RS Up", true),
             new PadControl("Down", "right_stick_down", "Right Stick", "RS Down", true),
             new PadControl("Left", "right_stick_left", "Right Stick", "RS Left", true),
-            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true));
+            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true))
+        { StickRange = ControllerLayout.DualShockRange };
 
         private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
 
@@ -256,6 +259,10 @@ namespace PX86.Menus.ConsoleSettings
             Choice("vif_execution","Execution Mode","Native",["Native", "Managed"]);
             Heading("Graphics Interface (GIF)");
             Choice("gif_execution","Execution Mode","Native",["Native", "Managed"]);
+
+            Subsection("Disc Drive");
+            Toggle("fast_disc_seek","Fast Disc Seek",true,hint: "Leaves out the laser's travel time");
+            Number("disc_seek_time","Seek Time (ms)",100,1000,() => !IsOn("fast_disc_seek"),"Long seek; short ones take 30%");
         }
 
         private bool ShowKeys() => customizeKeys && KeyboardMode;

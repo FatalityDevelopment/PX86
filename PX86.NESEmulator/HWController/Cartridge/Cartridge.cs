@@ -27,7 +27,11 @@ namespace PX86.NESEmulator.HWController
         public string Title = string.Empty;
         public string Error = string.Empty;
         private string savePath = string.Empty;
-        private bool saveDirty;
+        private bool saveDirty, saveReadOnly;
+        // A file given in place of the game's own, for this session: taken at the next launch.
+        private (string Path, bool ReadOnly)? nextSave;
+        public string SavePath => savePath;
+        public bool SaveReadOnly => saveReadOnly;
         private int prgBank;
         private int chrBank;
         private byte mmc1Shift;
@@ -114,12 +118,9 @@ namespace PX86.NESEmulator.HWController
                 Title = Path.GetFileNameWithoutExtension(path);
                 string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(path))));
                 savePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Nintendo", "RomData", hash + ".bin");
-                saveDirty = false;
-                if (Battery && File.Exists(savePath))
-                {
-                    using FileStream save = new(savePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    save.ReadExactly(SaveRAM.AsSpan(0, (int)Math.Min(save.Length, SaveRAMSize)));
-                }
+                saveDirty = saveReadOnly = false;
+                nextSave = null;
+                if (Battery && File.Exists(savePath)) ReadSave(savePath);
                 if ((header[6] & 4) != 0)
                 {
                     // iNES trainers initialize CPU $7000-$71FF before reset.
@@ -147,18 +148,51 @@ namespace PX86.NESEmulator.HWController
             lastMMC1Write = -10;
         }
 
+        private void ReadSave(string path)
+        {
+            using FileStream save = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            save.ReadExactly(SaveRAM.AsSpan(0, (int)Math.Min(save.Length, SaveRAMSize)));
+        }
+
         public void Flush()
         {
-            if (!Battery || !saveDirty || SaveRAMSize == 0 || savePath.Length == 0) return;
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
-                using (FileStream file = new(savePath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    file.Write(SaveRAM.AsSpan(0, SaveRAMSize));
-                saveDirty = false;
-            }
+            try { WriteSave(false); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+
+        // The save into its file when it changed (create: or when it has no file yet).
+        public void WriteSave(bool create)
+        {
+            if (!Battery || SaveRAMSize == 0 || savePath.Length == 0 || saveReadOnly) return;
+            if (!saveDirty && !(create && !File.Exists(savePath))) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(savePath)!);
+            using (FileStream file = new(savePath, FileMode.Create, FileAccess.Write, FileShare.None))
+                file.Write(SaveRAM.AsSpan(0, SaveRAMSize));
+            saveDirty = false;
+        }
+
+        public void InsertSave(string path, bool readOnly) => nextSave = (path, readOnly);
+
+        // At a launch, with the console off: the save a debugger gave goes in, the old one to its
+        // own file first (it stays when it cannot be written).
+        public void ChangeSave()
+        {
+            if (nextSave is not { } next) return;
+            nextSave = null;
+            try
+            {
+                WriteSave(false);
+                SaveRAM.AsSpan(0, SaveRAMSize).Clear();
+                savePath = next.Path;
+                saveReadOnly = next.ReadOnly;
+                saveDirty = false;
+                ReadSave(savePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "NES cartridge save not changed: " + ex.Message);
+            }
         }
 
         public byte ReadCPU(int address)
@@ -168,18 +202,35 @@ namespace PX86.NESEmulator.HWController
                 return bus.openBus;
             if (address < 0x8000)
                 return address >= 0x6000 && SaveRAMSize > 0 ? SaveRAM[(address - 0x6000) % SaveRAMSize] : (byte)0xFF;
+            return PRG[PrgOffset(address)];
+        }
+
+        // The PRG RAM byte a CPU address $6000-$7FFF reads (or writes) now; -1 for none
+        // (disabled or absent).
+        public int SaveOffset(int address, bool write)
+        {
+            if (Mapper == 1 && (mmc1Prg & 0x10) != 0 ||
+                Mapper == 4 && (write ? (mmc3RAMControl & 0xC0) != 0x80 : (mmc3RAMControl & 0x80) == 0) || SaveRAMSize == 0)
+                return -1;
+            return (address - 0x6000) % SaveRAMSize;
+        }
+
+        // The PRG-ROM byte a CPU address $8000-$FFFF reads under the current banking.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public int PrgOffset(int address)
+        {
             int offset = address - 0x8000;
             if (Mapper == 1)
             {
                 int mode = (mmc1Control >> 2) & 3;
-                if (mode < 2) return PRG[((mmc1Prg & 0x0E) * 0x4000 + offset) % PRGSize];
+                if (mode < 2) return ((mmc1Prg & 0x0E) * 0x4000 + offset) % PRGSize;
                 int bank = offset < 0x4000 ? (mode == 2 ? 0 : mmc1Prg & 0x0F) : (mode == 2 ? mmc1Prg & 0x0F : PRGSize / 0x4000 - 1);
-                return PRG[(bank * 0x4000 + (offset & 0x3FFF)) % PRGSize];
+                return (bank * 0x4000 + (offset & 0x3FFF)) % PRGSize;
             }
             if (Mapper == 2)
             {
                 int bank = offset < 0x4000 ? prgBank : PRGSize / 0x4000 - 1;
-                return PRG[(bank * 0x4000 + (offset & 0x3FFF)) % PRGSize];
+                return (bank * 0x4000 + (offset & 0x3FFF)) % PRGSize;
             }
             if (Mapper == 4)
             {
@@ -192,14 +243,14 @@ namespace PX86.NESEmulator.HWController
                     2 => (mmc3Select & 0x40) != 0 ? mmc3Banks[6] : count - 2,
                     _ => count - 1
                 };
-                return PRG[((bank % count) * 0x2000 + (offset & 0x1FFF)) % PRGSize];
+                return ((bank % count) * 0x2000 + (offset & 0x1FFF)) % PRGSize;
             }
             if (Mapper == 7 || Mapper == 66)
             {
                 int bank = Mapper == 7 ? prgBank : prgBank & 3;
-                return PRG[(bank * 0x8000 + offset) % PRGSize];
+                return (bank * 0x8000 + offset) % PRGSize;
             }
-            return PRG[offset % PRGSize];
+            return offset % PRGSize;
         }
 
         public void WriteCPU(int address, byte value)

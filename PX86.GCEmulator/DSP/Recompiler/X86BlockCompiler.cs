@@ -501,6 +501,14 @@ namespace PX86.GCEmulator.DSP
             while (position < words.Length && instructions < headLimit)
             {
                 if (instructions != 0 && cache[position].cacheValid != 0) break;
+                // A marked word is never compiled: the block ends before it, and a head on one
+                // leaves the chain so the scheduler runs it in the interpreter.
+                if (cpu.BreakpointCount != 0 && cpu.Breakpoints[(backing << 12) + position].OpType != 0)
+                {
+                    if (instructions != 0) break;
+                    state->Error = DSP.BreakPointOperation;
+                    return 0;
+                }
                 // Every CheckpointInterval instructions the fast variants test
                 // the next segment against the slice and otherwise continue in
                 // the precise variant here, so a long head runs fast whenever

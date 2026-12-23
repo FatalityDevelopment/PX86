@@ -9,6 +9,7 @@ namespace PX86.NDSEmulator.HWController
             int size = (int)length;
             // Preserve the allocation across ejects and smaller cartridges.
             ROMSize = 0;
+            Loads++;
             if (ROM.Length < size) ROM = new byte[size];
             stream.ReadExactly(ROM.AsSpan(0, size));
             ROMSize = size;

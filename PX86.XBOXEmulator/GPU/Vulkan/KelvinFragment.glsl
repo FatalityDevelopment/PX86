@@ -1,9 +1,8 @@
 // Kelvin fragment ubershader body. The .frag files select a variant:
 // KELVIN_SAMPLED_ONLY drops the software texture sampler (every fetching stage
 // uses a decoded or attachment image), which cuts the register footprint of
-// the pixel shader by about 40%. Depth is always exported: the attachment is
-// also written by copies and compute resolves, and early depth testing then
-// rejected whole hierarchical-Z tiles incorrectly (BIOS animation).
+// the pixel shader by about 40%. KelvinShaderVariant selects explicit depth
+// export for imported depth attachments and draws that modify fragment depth.
 #include "Kelvin.glsl"
             layout(location=0) in vec4 primary;
             layout(location=1) in vec4 secondary;

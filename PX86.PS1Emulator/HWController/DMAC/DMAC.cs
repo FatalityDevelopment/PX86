@@ -166,6 +166,7 @@ namespace PX86.PS1Emulator.HWController
                 }
                 int word = (int)((addr & 0x1FFFFCu) >> 2);
                 uint next = (addr - 4u) & 0xFFFFFFu;
+                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, true, count == 1 ? 0xFFFFFFu : next);
                 RAM.MainRAM[word] = count == 1 ? 0xFFFFFFu : next;
                 cpu.InvalidateICacheWrite(word);
                 WordsTransferred[6]++;
@@ -238,6 +239,7 @@ namespace PX86.PS1Emulator.HWController
                 // Measured linked-list setup is approximately ten system
                 // clocks per node, even when the payload is empty.
                 if (budget < 10u) return 0;
+                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)((node & 0x1FFFFCu) >> 2) * 4, 4, false);
                 uint tag = RAM.MainRAM[(node & 0x1FFFFCu) >> 2];
                 gpuPacketNext = tag & 0xFFFFFFu;
                 gpuPacketWords = tag >> 24;
@@ -260,6 +262,7 @@ namespace PX86.PS1Emulator.HWController
                     Complete(2);
                     return 0;
                 }
+                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)((gpuPacketAddress & 0x1FFFFCu) >> 2) * 4, 4, false);
                 int result = gpu.Write(0x810, RAM.MainRAM[(gpuPacketAddress & 0x1FFFFCu) >> 2]);
                 if (result < 0)
                 {
@@ -311,12 +314,16 @@ namespace PX86.PS1Emulator.HWController
             int word = (int)((addr & 0x1FFFFCu) >> 2);
             int result;
             if ((ch & 1u) != 0)
+            {
+                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, false);
                 result = gpu.Write(0x810, RAM.MainRAM[word]);
+            }
             else
             {
                 result = gpu.Read(0x810, out uint data);
                 if (result == 0)
                 {
+                    if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, true, data);
                     RAM.MainRAM[word] = data;
                     cpu.InvalidateICacheWrite(word);
                 }
@@ -370,10 +377,13 @@ namespace PX86.PS1Emulator.HWController
                 return;
             }
             int word = (int)((addr & 0x1FFFFCu) >> 2);
+            if ((ch & 1u) != 0 && PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, false);
             if ((ch & 1u) != 0) spu.WriteDMA(RAM.MainRAM[word]);
             else
             {
-                RAM.MainRAM[word] = spu.ReadDMA();
+                uint data = spu.ReadDMA();
+                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, true, data);
+                RAM.MainRAM[word] = data;
                 cpu.InvalidateICacheWrite(word);
             }
             addr = (addr + ((ch & 2) != 0 ? 0xFFFFFCu : 4u)) & 0xFFFFFFu;
@@ -531,11 +541,14 @@ namespace PX86.PS1Emulator.HWController
                         switch (selected)
                         {
                             case 0:
+                                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, false);
                                 mdec.Write(RAM.MainRAM[word]);
                                 break;
                             case 1:
                                 word = (word + mdec.DMAOffset) & 0x7FFFF;
-                                RAM.MainRAM[word] = mdec.Read();
+                                uint decoded = mdec.Read();
+                                if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, true, decoded);
+                                RAM.MainRAM[word] = decoded;
                                 cpu.InvalidateICacheWrite(word);
                                 break;
                         }
@@ -590,7 +603,9 @@ namespace PX86.PS1Emulator.HWController
                             }
 
                             int choppedWord = (int)((choppedAddress & 0x1FFFFCu) >> 2);
-                            RAM.MainRAM[choppedWord] = cdrom.ReadDMA();
+                            uint choppedData = cdrom.ReadDMA();
+                            if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(choppedWord) * 4, 4, true, choppedData);
+                            RAM.MainRAM[choppedWord] = choppedData;
                             cpu.InvalidateICacheWrite(choppedWord);
                             WordsTransferred[3]++;
                             choppedAddress = (choppedAddress + ((ch & 2) != 0 ? 0xFFFFFCu : 4u)) & 0xFFFFFFu;
@@ -631,7 +646,9 @@ namespace PX86.PS1Emulator.HWController
                             }
 
                             int word = (int)((addr & 0x1FFFFCu) >> 2);
-                            RAM.MainRAM[word] = cdrom.ReadDMA();
+                            uint data = cdrom.ReadDMA();
+                            if (PX86.PS1Emulator.Debugger.MemoryWatches.Active) PX86.PS1Emulator.Debugger.MemoryWatches.DeviceAccess((uint)(word) * 4, 4, true, data);
+                            RAM.MainRAM[word] = data;
                             cpu.InvalidateICacheWrite(word);
                             addr = (addr + ((ch & 2) != 0 ? 0xFFFFFCu : 4u)) & 0xFFFFFFu;
                             WordsTransferred[3]++;

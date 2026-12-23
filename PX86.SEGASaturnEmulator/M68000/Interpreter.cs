@@ -14,6 +14,7 @@ namespace PX86.SEGASaturnEmulator.M68000
         {
             ushort* execRAM = tlb.ExecRAM;
             long ran = 0;
+            Debugger.MemoryWatches.Cpu = 2;
             while (ran < cycles)
             {
                 if (BusBusyClocks != 0)
@@ -26,6 +27,13 @@ namespace PX86.SEGASaturnEmulator.M68000
                 int level = scsp.InterruptLevel;
                 if (level > ((*SR & I) >> 8))
                 {
+                    // A memory watch the last instruction hit holds the CPU right after it.
+                    if (Debugger.MemoryWatches.HoldSound)
+                    {
+                        Debugger.MemoryWatches.HoldSound = false;
+                        BreakpointClocks = ran;
+                        return BreakPointOperation;
+                    }
                     Cycles = 0;
                     tlb.WaitClocks = 0;
                     int result = EnterException(24 + level, Position, level);
@@ -41,6 +49,28 @@ namespace PX86.SEGASaturnEmulator.M68000
                     return -2;
                 }
                 uint index = (address & 0x7FFFF) >> 1;
+                if (BreakpointCount != 0)
+                {
+                    // Memory watches count in BreakpointCount while any is set.
+                    if (Debugger.MemoryWatches.HoldSound)
+                    {
+                        Debugger.MemoryWatches.HoldSound = false;
+                        BreakpointClocks = ran;
+                        return BreakPointOperation;
+                    }
+                    if (Breakpoints[index].OpType != 0)
+                    {
+                        if ((Breakpoints[index].Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X6}");
+                        int brt = HandleBreakpoint(Breakpoints + index);
+                        if (brt < 0)
+                        {
+                            BreakpointClocks = ran;
+                            return brt;
+                        }
+                    }
+                    if (Traced) Program.instance?.Grpc.Executed(2, address);
+                }
                 ref ISA.ICacheEntry instruction = ref ICache[index];
                 ref delegate* managed<M68000, ref ISA.ICacheEntry, int> execute = ref XCache[index];
                 ushort word = execRAM[index];

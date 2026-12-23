@@ -47,7 +47,7 @@ namespace PX86
             ], 0, 2, Alignment.Center);
             AddStateButton("Stream", [
                 new ButtonState("Resources/SidePanel/StreamStart.png", "Stream", () => ToggleCapture(true)),
-                new ButtonState("Resources/SidePanel/StreamStop.png", "Stop Stream", () => ToggleCapture(true))
+                new ButtonState("Resources/SidePanel/StreamStop.png", "Live", () => ToggleCapture(true))
             ], 0, 3, Alignment.Center);
             if (console is "GameBoy" or "GameBoy Color" or "GameBoy Advance")
                 AddStateButton("GameLink", [
@@ -87,8 +87,6 @@ namespace PX86
             ], 0, 3, Alignment.Bottom);
             AddButton("Settings", "\uE713", "Settings", 4, Alignment.Bottom, ToggleSettingsOverlay);
         }
-
-        internal void ToggleCapture(bool stream) => GameConsole.Recorder.Toggle(this, volumeConsole, stream);
 
         // The running session's FPS limiter. The console setting is left as it is: the
         // settings page owns that.

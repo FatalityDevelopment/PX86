@@ -21,7 +21,7 @@ namespace PX86.N64Emulator
         }
 
         private static VrChainContext* _vrChain;
-        private static IntPtr _vrChainCode;
+        internal static IntPtr _vrChainCode;
         private static IntPtr _vrChainLinkPtr;
         private static IntPtr _vrNormalChainLinkPtr;
         private static IntPtr _vrStaticBranchChainLinkPtr;
@@ -93,12 +93,46 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int ChainRecompile()
         {
-            Diagnostics.CountRecompile++; // DIAG
             CPU cpu = _cpu;
             // Blocks leave only by jumping to the dispatcher, which is what called us: no
             // compiled block is running or on the stack, so the places parked since the
             // last recompile (replaced or invalidated heads) are free for this one.
             JITx86ExecutableMemory.RecycleParkedEeBlocks();
+            // A word with a breakpoint (the scanner compiles none): its operation first. A pause
+            // leaves the chain (3); otherwise the word runs once, compiled alone and never
+            // published, so every arrival comes back here (2).
+            if (cpu.BreakpointCount != 0)
+            {
+                int marked = cpu.BreakpointIndex(cpu.runState->GlobalIndex << 2);
+                if (marked >= 0 && cpu.Breakpoints[marked].OpType != 0)
+                {
+                    int handled = cpu.HandleBreakpoint(cpu.Breakpoints + marked);
+                    if (handled == CPU.BreakPointOperation)
+                        return 3;
+                    if (handled < 0)
+                    {
+                        cpu.LastError = $"VR4300 breakpoint operation {cpu.Breakpoints[marked].OpType} is unknown.";
+                        return 0;
+                    }
+                    if (cpu.runState->BranchPending == 0)
+                    {
+                        ICacheEntry* head = cpu.CodeICache + marked;
+                        _breakpointHead = head;
+                        IntPtr alone = RecompileChain(cpu, cpu.runState->GlobalIndex, 1,
+                            X86InstructionDispatch.ActiveInstructionSet,
+                            _vrChainLinkPtr, _vrNormalChainLinkPtr, _vrStaticBranchChainLinkPtr);
+                        _breakpointHead = null;
+                        if (alone == IntPtr.Zero)
+                        {
+                            cpu.LastError = $"VR4300 recompiler could not compile the breakpoint word at 0x{cpu.runState->GlobalIndex << 2:X16}.";
+                            return 0;
+                        }
+                        head->x86DelegatePtr = IntPtr.Zero;
+                        _vrChain->PendingDelayCode = alone;
+                        return 2;
+                    }
+                }
+            }
             if (cpu.runState->BranchPending != 0)
             {
                 IntPtr slot = CompilePendingDelaySlot(cpu);
@@ -133,7 +167,6 @@ namespace PX86.N64Emulator
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static int ChainSelect()
         {
-            Diagnostics.CountSelect++; // DIAG
             CPU cpu = _cpu;
             ulong address = cpu.runState->GlobalIndex << 2;
             int translated = cpu.tlb.Translate(address, false, out uint physical, out byte* memory, out _);
@@ -370,6 +403,11 @@ namespace PX86.N64Emulator
             x.MovEaxImm32(CPU.CriticalError);
             returnJumps.Add(x.JmpRel32Placeholder());
             x.PatchRel32(recompileOk, x.Position);
+            x.Cmp32Imm(X64Reg.RAX, 3);
+            int notBreakpoint = x.JnzRel32Placeholder();
+            x.MovEaxImm32(CPU.BreakPointOperation);
+            returnJumps.Add(x.JmpRel32Placeholder());
+            x.PatchRel32(notBreakpoint, x.Position);
             x.Cmp32Imm(X64Reg.RAX, 2);
             loopJumps.Add(x.JnzRel32Placeholder());
             x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxPendingDelay);
@@ -576,10 +614,13 @@ namespace PX86.N64Emulator
             x.MovMem8FromReg8(X64Reg.RDX, 0, X64Reg.RCX);
             x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
             x.Shl32Imm(X64Reg.RDX, 8);
+            // A page a debugger memory watch covers (TLB.ReadWatched / WriteWatched) fails
+            // the test of the accesses it watches: they take the bus, which tests the bytes.
             x.MovReg32Reg32(X64Reg.R8, X64Reg.RDX);
-            x.Or32Imm(X64Reg.R8, 0x00ff0003);
+            x.Or32Imm(X64Reg.R8, 0x00ff0003 | TLB.ReadWatched);
             x.MovMem32(X64Reg.R14, RunStateLoadMask, X64Reg.R8);
-            x.Or32Imm(X64Reg.R8, 4);
+            x.MovReg32Reg32(X64Reg.R8, X64Reg.RDX);
+            x.Or32Imm(X64Reg.R8, 0x00ff0007 | TLB.WriteWatched);
             x.MovMem32(X64Reg.R14, RunStateStoreMask, X64Reg.R8);
             x.MovReg32Reg32(X64Reg.R8, X64Reg.RDX);
             x.Or32Imm(X64Reg.R8, 0x00010003);

@@ -33,6 +33,7 @@ namespace PX86.SEGAGenesisEmulator.HWController
             z80.cpuio = cpuio;
             m68000.tlb.Init(m68000, z80, z80.tlb, cartridge, cpuio, controller, vdp, psg, ym2612, this);
             z80.tlb.Init(m68000, z80, m68000.tlb, cartridge, cpuio, controller, vdp, psg, ym2612, this);
+            m68000.cartridge = cartridge;
         }
 
         public int LoadROM(Stream stream, string romDataDirectory)
@@ -73,9 +74,13 @@ namespace PX86.SEGAGenesisEmulator.HWController
 
         public int SystemAdvance(int masterCycles)
         {
+            Debugger.MemoryWatches.Cpu = -1;
             if (cpuio.ResetPending)
             {
+                // The guest's Z80 reset leaves the breakpoint cache (and the watches) set.
+                int breakpoints = z80.BreakpointCount;
                 z80.Reset();
+                z80.BreakpointCount = breakpoints;
                 ym2612.Reset();
                 cpuio.ResetPending = false;
             }

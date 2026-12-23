@@ -139,7 +139,8 @@ namespace PX86.Menus.ConsoleSettings
             new PadControl("Up", "right_stick_up", "Right Stick", "RS Up", true),
             new PadControl("Down", "right_stick_down", "Right Stick", "RS Down", true),
             new PadControl("Left", "right_stick_left", "Right Stick", "RS Left", true),
-            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true));
+            new PadControl("Right", "right_stick_right", "Right Stick", "RS Right", true))
+        { StickRange = ControllerLayout.DualShockRange };
 
         public Playstation1() : base(Console, "Playstation 1 Settings")
         {

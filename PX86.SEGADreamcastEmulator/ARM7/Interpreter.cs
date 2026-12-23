@@ -45,16 +45,20 @@ namespace PX86.SEGADreamcastEmulator.ARM7
                         return UnknownInstruction;
                     }
                 }
-                if (x->breakPointOpType != 0)
+                if (BreakpointCount != 0)
                 {
-                    rs->GlobalIndex = index;
-                    int brt = HandleBreakpoint();
-                    if (brt < 0)
+                    if (Breakpoints[index].OpType != 0)
                     {
-                        rs->Cycle += (ulong)cyclesRan; rs->Count += retired;
-                        r[PC].u32 = (uint)index << 2;
-                        return brt;
+                        rs->GlobalIndex = index;
+                        int brt = HandleBreakpoint();
+                        if (brt < 0)
+                        {
+                            rs->Cycle += (ulong)cyclesRan; rs->Count += retired;
+                            r[PC].u32 = (uint)index << 2;
+                            return brt;
+                        }
                     }
+                    if (Traced) Program.instance?.Grpc.Executed(1, (uint)index << 2);
                 }
                 if (((x->Passes >> (int)(*cpsr >> 28)) & 1) == 0)
                 {
@@ -82,6 +86,16 @@ namespace PX86.SEGADreamcastEmulator.ARM7
                     index = (int)(r[PC].u32 >> 2);
                     cyclesRan += 2;
                 }
+                // A memory watch saw this opcode's access: the machine holds after it (an LDM/STM
+                // part-way through would not run again as it was).
+                if (Debugger.MemoryWatches.ArmHit)
+                {
+                    Debugger.MemoryWatches.ArmHit = false;
+                    rs->GlobalIndex = index;
+                    rs->Cycle += (ulong)cyclesRan; rs->Count += retired;
+                    r[PC].u32 = (uint)index << 2;
+                    return BreakPointOperation;
+                }
             }
             rs->GlobalIndex = index;
             rs->Cycle += (ulong)cyclesRan;
@@ -90,14 +104,13 @@ namespace PX86.SEGADreamcastEmulator.ARM7
             return cyclesRan;
         }
 
-        // One opcode, whatever breakpoint it carries (debugger stepping).
+        // One opcode, whatever breakpoint it carries (debugger stepping): a marked opcode runs
+        // instead of stopping.
         public int Exec1()
         {
-            ref XCacheEntry xcache = ref XCache[runState->GlobalIndex & WordMask];
-            byte breakpoint = xcache.breakPointOpType;
-            xcache.breakPointOpType = xcache.breakPointResume = 0;
+            BreakpointResume = Breakpoints + (runState->GlobalIndex & WordMask);
             long result = RunX(1);
-            xcache.breakPointOpType = breakpoint;
+            BreakpointResume = null;
             return result < 0 ? (int)result : 0;
         }
 

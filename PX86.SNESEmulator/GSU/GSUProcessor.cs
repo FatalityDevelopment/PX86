@@ -6,6 +6,8 @@ namespace PX86.SNESEmulator.GSU
     {
         public const int UnknownInstruction = -1;
         public const int HardwareUnavailable = -2;
+        public const int BreakPointOperation = -4;
+        public const int UnknownBreakPointOperation = -5;
 
         public readonly Bus bus;
 

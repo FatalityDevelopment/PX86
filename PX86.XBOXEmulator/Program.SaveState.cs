@@ -41,6 +41,7 @@ public sealed unsafe partial class Program
         hw.usb0.LoadState(reader); hw.usb1.LoadState(reader); hw.nic.LoadState(reader);
         hw.gpu.LoadState(reader, version); hw.pic.LoadState(reader);
         hw.pic.Bind(cpu.runState);
+        Debugger.MemoryWatches.ResetStop(cpu);
     }
 
     private bool SaveCurrentState(string path)

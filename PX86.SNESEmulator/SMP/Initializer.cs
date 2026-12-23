@@ -18,6 +18,7 @@ namespace PX86.SNESEmulator.SMP
             runState = (RuntimeState*)Marshal.AllocHGlobal(sizeof(RuntimeState));
             *runState = default;
             decodeCache = (SPC700.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.SMP_ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
             Reset();
         }
@@ -27,6 +28,9 @@ namespace PX86.SNESEmulator.SMP
 
             Array.Clear(RAM.CPU_REGISTERS_SMP);
             *runState = default;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(1);
+            BreakpointResume = null;
             GPr[PC].u16 = 0xFFC0;
             GPr[SP].u8 = 0xEF;
             *P = 0x02;

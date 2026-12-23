@@ -9,6 +9,7 @@ namespace PX86.GCEmulator.HWController
         public const int FIFO_BASE = 0x300C / 4;
         public const int FIFO_END = 0x3010 / 4;
         public const int FIFO_WRITE = 0x3014 / 4;
+        public const uint FIFO_RESET = 0x3018; // write only
         public const int RESET_CODE = 0x3024 / 4;
         public const int REVISION = 0x302C / 4;
         public const uint FLIPPER_REV_C = 0x246500B1;

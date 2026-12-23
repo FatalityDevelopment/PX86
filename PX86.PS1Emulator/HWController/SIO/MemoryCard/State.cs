@@ -27,8 +27,12 @@ namespace PX86.PS1Emulator.HWController
             position = reader.ReadInt32();
             sector = reader.ReadInt32();
             reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(writeSector.AsSpan()));
+            // Another card, or none, than the state was saved with: the game sees it was changed.
             if (reader.ReadBoolean() != inserted)
-                throw new InvalidDataException("Memory card availability differs from the saved state.");
+            {
+                flag |= 8;
+                position = -1;
+            }
         }
     }
 }

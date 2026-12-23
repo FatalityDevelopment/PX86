@@ -69,6 +69,8 @@ namespace PX86.PS2Emulator.GS
             Present,         // a vblank's present (PS2Vulkan.QueuedPresent)
             ClearFrameDirty, // the vblank's frame-dirtiness reset, where no present goes with it
             PcrtcWrite,      // A offset, C value: a PCRTC display register write
+            Download,        // A qwords, C the staging buffer: a local->host transfer's drain
+            GifReset,        // NotifyGifReset
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -145,7 +147,7 @@ namespace PX86.PS2Emulator.GS
                 else
                 {
                     vkRenderer.WakeGpuWorker();
-                    Thread.Yield();
+                    Thread.SpinWait(20);
                 }
             }
         }
@@ -171,7 +173,7 @@ namespace PX86.PS2Emulator.GS
                 else
                 {
                     vkRenderer.WakeGpuWorker();
-                    Thread.Yield();
+                    Thread.SpinWait(20);
                 }
             }
         }
@@ -189,14 +191,10 @@ namespace PX86.PS2Emulator.GS
             long end = tail + pad + bytes;
             if (end - frontQueueIndex[1] > FrontQueueBytes)
             {
-                int spins = 0;
                 while (end - (frontQueueIndex[1] = Volatile.Read(ref frontQueueIndex[8])) > FrontQueueBytes)
                 {
                     vkRenderer.WakeGpuWorker();
-                    if (++spins < 64)
-                        Thread.SpinWait(20);
-                    else
-                        Thread.Yield();
+                    Thread.SpinWait(20);
                 }
             }
             if (pad != 0)
@@ -336,6 +334,12 @@ namespace PX86.PS2Emulator.GS
                     case FrontRecord.PcrtcWrite:
                         ApplyPrivilegedWrite((uint)h->A, h->C);
                         break;
+                    case FrontRecord.GifReset:
+                        NotifyGifReset();
+                        break;
+                    case FrontRecord.Download:
+                        ReadImageDownloadQwords((uint*)h->C, 0, h->A);
+                        break;
                     case FrontRecord.ClearFrameDirty:
                         frameDirty = false;
                         displaySelectionDirty = false;
@@ -358,7 +362,7 @@ namespace PX86.PS2Emulator.GS
         // ---- what the EE can see, decided on the emulation thread ----
         // SIGNAL / FINISH / LABEL raise or record CSR events and IRQs at their place in the
         // stream; TRXDIR starts a transfer the EE may read back. A write of one of these runs
-        // inline after the queue drains.
+        // inline after the queue drains, except a TRXDIR = 1 PS2Vulkan.Downloads can queue.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool FrontRegisterIsGuestVisible(uint reg, ulong value)
         {

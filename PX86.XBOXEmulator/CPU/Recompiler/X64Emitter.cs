@@ -336,12 +336,14 @@ namespace PX86.XBOXEmulator.CPU
         // executes; the console completes the GPU work and reruns it. The page
         // flag selects the out-of-line line check (EmitGuardLines), so data
         // that merely shares a page with a render target or a vertex buffer
-        // proceeds without a synchronization.
+        // proceeds without a synchronization. A page with a memory watch in
+        // the access's direction (bit 5 read, bit 6 write) takes the same
+        // out-of-line edge, to its watch test.
         private void GpuResultGuard(uint pc, int retired, bool write, int width)
         {
             Mov(15, 9); ShiftI(15, 5, 12);
             Emit(0x4D, 0x03, 0x7C, 0x24, 112); // ADD R15,[R12+CodePages]
-            Emit(0x41, 0xF6, 0x07, write ? (byte)0x18 : (byte)0x08); // TEST BYTE [R15],flags
+            Emit(0x41, 0xF6, 0x07, write ? (byte)0x58 : (byte)0x28); // TEST BYTE [R15],flags
             int branch = Jcc(5);
             coldGuardLines.Add(new(branch, Position, pc, retired, write, Math.Max(1, width)));
         }

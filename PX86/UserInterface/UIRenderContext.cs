@@ -117,6 +117,13 @@ namespace PX86
             if (bitmap != null) gpu.Image(bitmap, r.Left + bitmap.OffsetX, r.Top + bitmap.OffsetY, bitmap.Width, bitmap.Height, DisplayColor(color));
         }
 
+        // Where each character starts when drawn left-aligned, plus the end of the text.
+        internal float[] TextOffsets(string text, int fontSize)
+        {
+            int[] pixels = UserInterface.MeasureHostText(text, Math.Max(10, (int)Math.Round(fontSize * scaleY)));
+            return Array.ConvertAll(pixels, x => x / scaleX);
+        }
+
         public void DrawText(string text, UIRect bounds, int fontSize = 22, bool bold = false, uint color = 0x00F5F5F5, bool alignLeft = false)
             => DrawTextInternal(text, bounds, fontSize, bold, color, alignLeft, false, false);
         public void DrawTextRight(string text, UIRect bounds, int fontSize = 13, bool bold = false, uint color = 0x00F5F5F5)
@@ -205,19 +212,21 @@ namespace PX86
             if (clip != null) PopClip(saved);
         }
 
-        public void DrawButton(string caption, UIRect bounds, bool hovered, bool enabled)
+        internal const uint PanelButton = 0x004A3C2E; // Stands out from the in-game panels.
+        public void DrawButton(string caption, UIRect bounds, bool hovered, bool enabled, uint face = 0x0036281Cu)
         {
-            Fill(bounds, hovered ? 0x0057412Au : 0x0036281Cu, 12);
+            Fill(bounds, !hovered ? face : face == PanelButton ? 0x00705840u : 0x0057412Au, 12);
             DrawText(caption, bounds, 18, false, enabled ? 0x00F5F5F5u : 0x008A8A8Au);
         }
 
-        public void DrawMenuButton(string caption, UIRect bounds, bool hovered, bool enabled, bool compact = false)
+        public void DrawMenuButton(string caption, UIRect bounds, bool hovered, bool enabled, bool compact = false, bool bar = true)
         {
             uint ink = !enabled ? 0x00746C66u : hovered ? 0x00F8D5AEu : 0x00E8DED2u;
             if (hovered && enabled)
             {
                 Tint(new UIRect(bounds.X + 2, bounds.Y + 2, bounds.Width - 4, bounds.Height - 4), 0x00C97D40u, 42);
-                Fill(new UIRect(bounds.X + 4, bounds.Y + 8, 2, bounds.Height - 16), 0x00EFB06Au, 1);
+                float inset = bounds.Height < 24 ? 5 : 8;
+                if (bar) Fill(new UIRect(bounds.X + 4, bounds.Y + inset, 2, bounds.Height - 2 * inset), 0x00EFB06Au, 1);
             }
             if (compact)
                 DrawText(caption, new UIRect(bounds.X + 2, bounds.Y, bounds.Width - 4, bounds.Height), 13, false, ink);

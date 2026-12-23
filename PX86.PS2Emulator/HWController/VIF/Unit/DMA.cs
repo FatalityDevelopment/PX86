@@ -206,6 +206,7 @@ namespace PX86.PS2Emulator.HWController
                 else if (addr <= DmaMainMask)
                 {
                     backingSize = DmaMainMask + 1u;
+                    global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                     backing = NativeHelpers.EeRamPtr;
                 }
                 else
@@ -508,6 +509,7 @@ namespace PX86.PS2Emulator.HWController
                     const uint mainSize = DmaMainMask + 1u;
                     if (byteOffset + byteCount <= mainSize)
                     {
+                        global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                         int accepted = parent.hw.gif.WritePath2Fifo128BulkFromWords(RAM.EE, (int)(byteOffset >> 2), (int)qwc, pendingDirectHl);
                         if (accepted <= 0)
                             return false;

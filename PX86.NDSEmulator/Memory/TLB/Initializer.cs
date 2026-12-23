@@ -125,6 +125,7 @@ namespace PX86.NDSEmulator.Memory
 
         private void UpdateSlot2()
         {
+            if (WatchesMarked) MarkWatches(0x08000, 0x0B000, false);
             if (cpu == 0)
             {
                 InitializeSlot2(dmaTable);
@@ -133,6 +134,7 @@ namespace PX86.NDSEmulator.Memory
                 InitializeSlot2(fetchTable, true);
             }
             else InitializeSlot2(table);
+            if (WatchesMarked) MarkWatches(0x08000, 0x0B000, true);
         }
 
         public void ResetMappings()
@@ -140,6 +142,7 @@ namespace PX86.NDSEmulator.Memory
             Array.Clear(table);
             if (cpu == 0) Initialize_ARM9_Table();
             else Initialize_ARM7_Table();
+            if (WatchesMarked) MarkWatches(0, table.Length, true);
         }
 
         public void MapTCM(uint control, uint dtcm, uint itcm)
@@ -172,6 +175,7 @@ namespace PX86.NDSEmulator.Memory
                     }
                 }
             }
+            if (WatchesMarked) MarkWatches(0, table.Length, true);
         }
 
         private void Initialize_ARM9_WRAM(byte mode, MapEntry[]? mapping = null)
@@ -212,14 +216,18 @@ namespace PX86.NDSEmulator.Memory
 
         private void UpdateARM9VRAM()
         {
+            if (WatchesMarked) MarkWatches(0x6000, 0x7000, false);
             MapVRAMBanks(dmaTable);
             RefreshARM9BankRange(0x6000, 0x7000);
+            if (WatchesMarked) MarkWatches(0x6000, 0x7000, true);
         }
 
         private void UpdateARM9WRAM(byte mode)
         {
+            if (WatchesMarked) MarkWatches(0x3000, 0x4000, false);
             Initialize_ARM9_WRAM(mode, dmaTable);
             RefreshARM9BankRange(0x3000, 0x4000, mode == 3);
+            if (WatchesMarked) MarkWatches(0x3000, 0x4000, true);
         }
 
         private void Initialize_ARM7_WRAM(byte mode)

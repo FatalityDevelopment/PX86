@@ -392,6 +392,14 @@ namespace PX86
             return slots.ToArray();
         }
 
+        // A numbered slot's file for a game, whether or not it has been saved yet.
+        public static string StateSlotPath(string console, string fileName, int slot)
+        {
+            if (slot < 0 || slot >= StateCount || string.IsNullOrWhiteSpace(fileName)) return string.Empty;
+            string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(fileName))));
+            return Path.Combine(StateDirectory(console, hash), $"Slot{slot}.sav");
+        }
+
         public static string GetQuickPlayPath(string console, string fileName, int slot)
         {
             if (slot < 0 || slot >= StateCount || string.IsNullOrWhiteSpace(fileName)) return string.Empty;

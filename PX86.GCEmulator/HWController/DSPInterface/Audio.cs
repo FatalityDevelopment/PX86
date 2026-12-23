@@ -61,6 +61,7 @@ namespace PX86.GCEmulator.HWController
                 if (Output != null)
                 {
                     RAM.ResolveGpuWrites(AudioAddress, 32);
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(AudioAddress, 32, false);
                     int index = (int)(AudioAddress >> 2);
                     bool measurePcm = SystemMetrics.Enabled;
                     int nonzero = 0;

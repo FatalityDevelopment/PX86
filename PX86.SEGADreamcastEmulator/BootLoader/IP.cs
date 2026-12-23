@@ -26,9 +26,29 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
 
         internal static int Load(DiscImage disc, out string error)
         {
+            int result = ReadBootstrap(disc, out DiscImage.Track? track, out bool gd, out byte[] ip, out error);
+            if (result < 0) return result;
+            // Windows CE titles need their own IP.BIN bootstrap, which only the boot ROM's
+            // full start-up can run (peripheral field bit 0 at 0x38).
+            if (uint.TryParse(System.Text.Encoding.ASCII.GetString(ip, 0x38, 7), System.Globalization.NumberStyles.HexNumber, null, out uint peripherals) && (peripherals & 1u) != 0)
+            {
+                error = WindowsCE;
+                return FullBoot;
+            }
+            ip.CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(LoadAddress & 0x00FFFFFF)..]);
+            result = ReadBootFile(disc, track!, gd, ip, out _, out byte[] file, out error);
+            if (result < 0) return result;
+            file.CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(FirstRead & 0x00FFFFFF)..]);
+            return 0;
+        }
+
+        // The boot track and its first 16 sectors (IP.BIN).
+        internal static int ReadBootstrap(DiscImage disc, out DiscImage.Track? track, out bool gd, out byte[] ip, out string error)
+        {
             error = string.Empty;
-            DiscImage.Track? track = null;
-            bool gd = disc.Tracks.Count >= 3 && disc.Tracks[2].Start >= 45000;
+            track = null;
+            ip = new byte[16 * SectorSize];
+            gd = disc.Tracks.Count >= 3 && disc.Tracks[2].Start >= 45000;
             foreach (DiscImage.Track t in disc.Tracks)
             {
                 if (t.Audio) continue;
@@ -43,7 +63,6 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
                 error = "the disc has no boot data track.";
                 return -2;
             }
-            byte[] ip = new byte[16 * SectorSize];
             for (int i = 0; i < 16; i++)
             {
                 if (disc.ReadSector(track.Start + i, ip.AsSpan(i * SectorSize, SectorSize)) < 0)
@@ -57,15 +76,15 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
                 error = "the disc has no Dreamcast boot header.";
                 return -2;
             }
-            // Windows CE titles need their own IP.BIN bootstrap, which only the boot ROM's
-            // full start-up can run (peripheral field bit 0 at 0x38).
-            if (uint.TryParse(System.Text.Encoding.ASCII.GetString(ip, 0x38, 7), System.Globalization.NumberStyles.HexNumber, null, out uint peripherals) && (peripherals & 1u) != 0)
-            {
-                error = WindowsCE;
-                return FullBoot;
-            }
-            ip.CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(LoadAddress & 0x00FFFFFF)..]);
-            string bootName = System.Text.Encoding.ASCII.GetString(ip, 0x60, 16).Trim().TrimEnd('\0');
+            return 0;
+        }
+
+        // The file IP.BIN names, as it lies in memory.
+        internal static int ReadBootFile(DiscImage disc, DiscImage.Track track, bool gd, byte[] ip, out string bootName, out byte[] image, out string error)
+        {
+            error = string.Empty;
+            image = [];
+            bootName = System.Text.Encoding.ASCII.GetString(ip, 0x60, 16).Trim().TrimEnd('\0');
 
             // ISO 9660: the primary volume descriptor sits 16 sectors into the track. Its
             // extents are absolute on some discs and track-relative on others; the root
@@ -128,11 +147,11 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
                     return -2;
                 }
             }
-            Span<byte> target = RAM.Bytes(RAM.MAIN_RAM).Slice((int)(FirstRead & 0x00FFFFFF), fileSize);
+            image = new byte[fileSize];
             if (gd)
-                file.AsSpan(0, fileSize).CopyTo(target);
+                file.AsSpan(0, fileSize).CopyTo(image);
             else
-                Descramble(file.AsSpan(0, fileSize), target);
+                Descramble(file.AsSpan(0, fileSize), image);
             return 0;
         }
 

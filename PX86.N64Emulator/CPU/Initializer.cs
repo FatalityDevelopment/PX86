@@ -31,6 +31,10 @@ namespace PX86.N64Emulator
             runState->FCR31 = 0;
             Array.Clear(tlb.Entries);
             InvalidateInstructionCache();
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = 0;
+            BreakpointResume = null;
+            breakpointRequests.Clear();
             *runState = default;
             runState->RefreshedStatus = NoRefreshedStatus;
             runState->GlobalIndex = 0xffffffffbfc00000UL >> 2;

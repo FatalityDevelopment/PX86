@@ -106,10 +106,14 @@ namespace PX86.PS2Emulator.VU.VU0
 
         public bool Vu1ControlPending => v0registers->vu1Control != 0;
 
+        // Stopped, VU0 has nothing in flight: the registers are what is visible (the EE's macros
+        // write only them; ResumeMicro and StartMicro fill the pipe).
         public uint StatusFlag
         {
             get
             {
+                if (!Running)
+                    return v0registers->STATUS;
                 int i = FindReadyFlagInstance();
                 return i >= 0 ? v0registers->statusFlagPipe[i] : v0registers->committedStatus;
             }
@@ -124,6 +128,8 @@ namespace PX86.PS2Emulator.VU.VU0
         {
             get
             {
+                if (!Running)
+                    return v0registers->MAC;
                 int i = FindReadyFlagInstance();
                 return i >= 0 ? v0registers->macFlagPipe[i] : v0registers->committedMac;
             }
@@ -149,7 +155,6 @@ namespace PX86.PS2Emulator.VU.VU0
         public VU_MicroUpper_AsmStructure upperStruct;
 
         public VectorUnit_Registers* v0registers;
-        private GCHandle _vu0Pin;
 
         // Process-lifetime execution state, shared with the recompiler's chain.
         // Every field below is a view onto it -- there is no second copy, and the

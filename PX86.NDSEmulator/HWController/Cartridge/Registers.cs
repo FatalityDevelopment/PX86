@@ -4,6 +4,8 @@ namespace PX86.NDSEmulator.HWController
     {
         public byte[] ROM = [];
         public int ROMSize;
+        // How many ROMs were put in: what was read out of one is of that one alone.
+        internal int Loads { get; private set; }
         public ushort AuxControl;
         public byte AuxData;
         private byte auxPending;

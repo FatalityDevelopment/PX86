@@ -25,7 +25,7 @@ namespace PX86.GBAEmulator.Memory
                 }
                 else if (current is 0x130 or 0x131)
                 {
-                    data = (byte)(controllers.Keys >> ((current & 1) * 8));
+                    data = (byte)((~controllers.Live & 0x3ff) >> ((current & 1) * 8));
                 }
                 else if (current >= 0x90 && current <= 0x9f)
                 {

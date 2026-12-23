@@ -32,7 +32,7 @@ namespace PX86
             "ixltg","ixldt","bxlbt",null,"ixstg","ixsdt","bxsbt","ixin",
             null,null,"bhinbt","ihin","bfh",null,"ifl",null,
             "dxltg","dxldt","dxstg","dxsdt","dxwbin",null,"dxin",null,
-            "dhwbin",null,"dhinHit",null,"dhwoin",null,null,null
+            "dhwbin",null,"dhin",null,"dhwoin",null,null,null
         };
 
         private static readonly Dictionary<string, int> EERegToIndex =
@@ -112,7 +112,6 @@ namespace PX86
                     case "rt":
                     case "rd":
                     case "base":
-                    case "hint":
                         return GetEERegStr(rVal);
 
                     // COP1 / FPR
@@ -157,7 +156,6 @@ namespace PX86
                     case "rt":
                     case "rd":
                     case "base":
-                    case "hint":
                         return GetEERegStr(rVal);
 
                     // COP2 / INT

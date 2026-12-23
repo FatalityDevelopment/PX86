@@ -111,7 +111,7 @@ namespace PX86.PS2Emulator.HWController
             0x1000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
             0x0010, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
         };
-        private readonly HardDrive hardDrive;
+        internal readonly HardDrive hardDrive;
         private readonly NetworkAdapter networkAdapter;
 
         public bool pluggedIn = true;
@@ -1142,6 +1142,7 @@ namespace PX86.PS2Emulator.HWController
                 uint address = (madr + done) & 0x1FFFFF;
                 int count = (int)Math.Min(bytes - done, 0x200000u - address);
                 uint copied = hardDrive.TransferDma(new Span<byte>((void*)(NativeHelpers.IopRamPtr + address), count), write);
+                global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((void*)(NativeHelpers.IopRamPtr + address), copied, !write);
                 done += copied;
                 if (copied < count) break;
             }

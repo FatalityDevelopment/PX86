@@ -200,12 +200,12 @@ namespace PX86.SEGADreamcastEmulator
             return false;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
             lock (Debugger.Debugger.BreakPointLock)
-                return Debugger.Debugger.BreakPoints[0].Select(point => (0, point.Key, point.Value.Type, point.Value.Flags))
-                    .Concat(Debugger.Debugger.BreakPoints[1].Select(point => (1, point.Key, point.Value.Type, point.Value.Flags)))
-                    .OrderBy(point => point.Item1).ThenBy(point => point.Key).ToArray();
+                return Debugger.Debugger.BreakPoints[0].Select(point => (0, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags))
+                    .Concat(Debugger.Debugger.BreakPoints[1].Select(point => (1, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags)))
+                    .OrderBy(point => point.Item1).ThenBy(point => point.Item3).ToArray();
         }
 
         string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, out int width)

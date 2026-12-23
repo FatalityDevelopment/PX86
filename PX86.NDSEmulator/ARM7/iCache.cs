@@ -12,6 +12,12 @@ namespace PX86.NDSEmulator.ARM7
 
         public ICacheEntry*[] RegionCaches = null!;
         public XCacheEntry*[] RegionXCaches = null!;
+        // Debugger breakpoints by the same region index; read only while any is set.
+        public BreakpointEntry*[] RegionBreakpoints = null!;
+        internal int BreakpointCount;
+        // The breakpoint this processor paused at (null = none): arriving there again on resume
+        // runs its opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         public int CacheCounter, RecacheCounter;
         public bool[][] DecodedPages = null!;
 
@@ -24,7 +30,11 @@ namespace PX86.NDSEmulator.ARM7
         public static readonly XCacheEntry* ARM7_WRAM_XCache = ARM7_SHARED_WRAM_XCache + RAM.SIZE_SHARED_WRAM / 2;
         public static readonly ICacheEntry* ARM7_BIOS7_Cache = ARM7_WRAM_Cache + RAM.SIZE_ARM7_WRAM / 2;
         public static readonly XCacheEntry* ARM7_BIOS7_XCache = ARM7_WRAM_XCache + RAM.SIZE_ARM7_WRAM / 2;
-        private static readonly int[] RegionEntries =
+        public static readonly BreakpointEntry* ARM7_RAM_Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + MemoryLayout.ARM7_BREAKPOINTS);
+        public static readonly BreakpointEntry* ARM7_SHARED_WRAM_Breakpoints = ARM7_RAM_Breakpoints + RAM.SIZE_MAIN_RAM / 2;
+        public static readonly BreakpointEntry* ARM7_WRAM_Breakpoints = ARM7_SHARED_WRAM_Breakpoints + RAM.SIZE_SHARED_WRAM / 2;
+        public static readonly BreakpointEntry* ARM7_BIOS7_Breakpoints = ARM7_WRAM_Breakpoints + RAM.SIZE_ARM7_WRAM / 2;
+        internal static readonly int[] RegionEntries =
         [
             RAM.SIZE_MAIN_RAM / 2, RAM.SIZE_SHARED_WRAM / 2, RAM.SIZE_ARM7_WRAM / 2, 0, RAM.SIZE_ARM7_BIOS / 2
         ];
@@ -33,6 +43,7 @@ namespace PX86.NDSEmulator.ARM7
         {
             RegionCaches = [ARM7_RAM_Cache, ARM7_SHARED_WRAM_Cache, ARM7_WRAM_Cache, null, ARM7_BIOS7_Cache];
             RegionXCaches = [ARM7_RAM_XCache, ARM7_SHARED_WRAM_XCache, ARM7_WRAM_XCache, null, ARM7_BIOS7_XCache];
+            RegionBreakpoints = [ARM7_RAM_Breakpoints, ARM7_SHARED_WRAM_Breakpoints, ARM7_WRAM_Breakpoints, null, ARM7_BIOS7_Breakpoints];
             DecodedPages = new bool[RegionEntries.Length][];
             for (int i = 0; i < RegionEntries.Length; i++)
                 DecodedPages[i] = new bool[(RegionEntries[i] + 2047) >> 11];

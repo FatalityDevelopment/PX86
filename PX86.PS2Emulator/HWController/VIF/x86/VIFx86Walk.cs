@@ -691,6 +691,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Cmp32Imm(RCX, 0x01FFFFF0);
                 toHandover.Add(x.JaRel32Placeholder());
                 x.MovReg64Imm64(R8, eeRam);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.Add64RegReg(RCX, R8); }, write: false);
                 x.Mov32BaseIndex(RAX, R8, RCX);
                 x.MovMem32(RBP, W_Tag0, RAX);
                 x.Mov32BaseIndexDisp(RDX, R8, RCX, 4);
@@ -1287,6 +1288,7 @@ namespace PX86.PS2Emulator.HWController
             // The tag, straight from the ring in main RAM.
             x.Mov32(RCX, RBP, W_TagAddr);
             x.MovReg64Imm64(R8, eeRam);
+            PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.Add64RegReg(RCX, R8); }, write: false);
             x.Mov32BaseIndex(RAX, R8, RCX);
             x.MovMem32(RBP, W_Tag0, RAX);
             x.Mov32BaseIndexDisp(RDX, R8, RCX, 4);
@@ -1762,6 +1764,7 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Imm64(RAX, scratchpad);
                 x.PatchRel32(directBacked, x.Position);
                 x.Add64RegReg(RDX, RAX);                                     // the words
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg64Reg64(RCX, RDX); x.MovReg32Reg32(RDX, R9); }, write: false);
                 x.MovMem64(RBP, D_DirectSrc, RDX);
                 // TrySendDirectDmaBlockToGif: min(the transfer, the DIRECT, the GIF's credit).
                 x.Mov32(RCX, RBX, sDirectHl);
@@ -1931,6 +1934,7 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(RSI, scratchpad);
             x.PatchRel32(haveBacking, x.Position);
             x.Add64RegReg(RSI, RCX);                                         // source
+            PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.Mov32(RDX, RBP, D_Qwc); x.Shl32Imm(RDX, 4); x.MovReg64Reg64(RCX, RSI); }, write: false);
             x.Shr32Imm(RCX, 2);
             x.And32Imm(RCX, 3);
             x.MovMem32(RBP, D_StartSlot, RCX);
@@ -2518,6 +2522,7 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(RAX, scratchpad);
             x.PatchRel32(bBacked, x.Position);
             x.Add64RegReg(RCX, RAX);
+            PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.Mov32(RDX, RBP, D_Qwc); x.Shl32Imm(RDX, 4); }, write: false);
             x.Xor32RegReg(RDX, RDX);                                         // a qword boundary
             x.Mov32(R8, RBP, D_Qwc);
             x.Shl32Imm(R8, 2);

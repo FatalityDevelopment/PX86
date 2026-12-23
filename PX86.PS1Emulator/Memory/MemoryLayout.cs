@@ -17,6 +17,6 @@ namespace PX86.PS1Emulator.Memory
 
         public static readonly int BREAKPOINTS = (XCACHE + ICACHE_ENTRIES * sizeof(CPU.CPU.XCacheEntry) + 63) & ~63;
 
-        public static readonly nuint TOTAL = (nuint)(BREAKPOINTS + ICACHE_ENTRIES * sizeof(CPU.CPU.BreakpointEntry));
+        public static readonly nuint TOTAL = (nuint)(BREAKPOINTS + ICACHE_ENTRIES * sizeof(BreakpointEntry));
     }
 }

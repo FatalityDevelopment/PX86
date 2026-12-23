@@ -29,12 +29,12 @@ namespace PX86.PS2Emulator.Memory
         public const uint EE_JIT_ICACHE = (IOP_ISC + RAM.SIZE_IOP_ISC + 63) & ~63u;
         public static readonly uint EE_JIT_XCACHE = After(EE_JIT_ICACHE, EE_ICACHE_ENTRIES, sizeof(EeCpu.JitICacheEntry));
         public static readonly uint EE_BREAKPOINTS = After(EE_JIT_XCACHE, EE_ICACHE_ENTRIES, sizeof(EeCpu.JitXCacheEntry));
-        public static readonly uint IOP_JIT_ICACHE = After(EE_BREAKPOINTS, EE_ICACHE_ENTRIES, sizeof(EeCpu.BreakpointEntry));
+        public static readonly uint IOP_JIT_ICACHE = After(EE_BREAKPOINTS, EE_ICACHE_ENTRIES, sizeof(BreakpointEntry));
         public static readonly uint IOP_BREAKPOINTS = After(IOP_JIT_ICACHE, IOP_ICACHE_ENTRIES, sizeof(IopCpu.JitICacheEntry));
 
         // The interpreters' caches are not part of the section: each CPU allocates its own
         // while it interprets (InterpreterCacheMemory).
-        public static readonly nuint TOTAL = Page(After(IOP_BREAKPOINTS, IOP_ICACHE_ENTRIES, sizeof(IopCpu.BreakpointEntry)));
+        public static readonly nuint TOTAL = Page(After(IOP_BREAKPOINTS, IOP_ICACHE_ENTRIES, sizeof(BreakpointEntry)));
 
         private static uint After(uint start, uint entries, int size) => (start + entries * (uint)size + 63) & ~63u;
         private static uint Page(uint offset) => (offset + 4095) & ~4095u;

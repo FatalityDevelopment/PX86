@@ -119,12 +119,12 @@
                 return t;
             }
             vec4 texelPrepared(TextureLevelState t,ivec3 pos) {
-                uint w=t.physicalSize.x,h=t.physicalSize.y;
                 uint pitch=t.pitch,type=t.type,bytes=t.bytes,address=t.address;
                 uvec3 p0=uvec3(pos);
                 uint x=p0.x,y=p0.y;
                 if(bytes>=8u) {
-                    uint bw=(w+3u)/4u,block=address+(p0.z*bw*((h+3u)/4u)+(y/4u)*bw+x/4u)*bytes,sub=(y&3u)*4u+(x&3u);
+                    uint block=address+dxtBlockIndex(p0,t.physicalSize.x,t.physicalSize.z)*bytes;
+                    uint sub=(y&3u)*4u+(x&3u);
                     uint co=block+(bytes==8u?0u:8u),endpoints=textureRead(co,4u);
                     uint c0=endpoints&65535u,c1=endpoints>>16u;
                     uint selector=(textureRead(co+4u,4u)>>(sub*2u))&3u;

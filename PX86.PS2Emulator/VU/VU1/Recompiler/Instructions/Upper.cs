@@ -85,8 +85,8 @@ namespace PX86.PS2Emulator.VU.VU1
         // MXCSR carries DAZ + FTZ, so arithmetic reads denormals as zero.
         private static void ClampVector(X64Emitter x, byte value)
         {
-            x.PminsdMem(value, Reg.Routines, Routine.ConstMaxFloat);
-            x.PminudMem(value, Reg.Routines, Routine.ConstMinFloat);
+            x.PminsdMem(value, Reg.Routines, _smartV2Emit ? SmartV2NearMaxFloat : Routine.ConstMaxFloat);
+            x.PminudMem(value, Reg.Routines, _smartV2Emit ? SmartV2NearMinFloat : Routine.ConstMinFloat);
         }
 
         // The FMAC adder aligns the smaller-exponent addend to the larger one's LSB by
@@ -167,6 +167,122 @@ namespace PX86.PS2Emulator.VU.VU1
             }
         }
 
+        // smartV2's operands and operation in VEX forms: cached VF registers and ACC are read
+        // in place instead of copied first, and the aligned adder masks only the smaller
+        // addend. The same clamps and the same bits as the SSE sequence; the raw result is
+        // left in the target register, which is written last.
+        private static void EmitArithmeticAvx(X64Emitter x, in VU1.VU_ICacheEntry p, bool cross, ref int operation,
+            bool accumulator, int variant, int rhsKind, int mask, bool reuseFs, byte target)
+        {
+            uint used = VuLaneBits(mask);
+            bool fsInRange = VuFastMath || ((_smartClampedVf >> p.U_FS) & 1) != 0 || LanesInRange(p.U_FS, used);
+            bool rhsInRange = VuFastMath || rhsKind == 3 ||
+                (rhsKind != 2 && (((_smartClampedVf >> p.U_FT) & 1) != 0 ||
+                    LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5))));
+
+            byte fs = OperandVf(x, 0, p.U_FS), rhs;
+            // MADDw/MSUBw by VF00 (w = 1.0): the product is FS itself. Only a denormal FS
+            // differs from it (the multiply flushes it to its signed zero), and the aligned
+            // adder reads the two alike: both have exponent 0, and it adds under DAZ.
+            if (!cross && rhsKind == 4 && p.U_FT == 0 && operation >= 3 && !VuFastMath)
+            {
+                if (!fsInRange)
+                {
+                    ClampVectorAvx(x, 0, fs);
+                    fs = 0;
+                }
+                if (operation == 3) AddAligned(x, target, fs, Reg.AccXmm, false);
+                else SubAligned(x, target, Reg.AccXmm, fs, false);
+                return;
+            }
+            if (cross)
+            {
+                // y z x w and z x y w.
+                byte ft = OperandVf(x, 1, p.U_FT);
+                x.Pshufd(0, fs, 0xC9);
+                x.Pshufd(1, ft, 0xD2);
+                fs = 0;
+                rhs = 1;
+                operation = accumulator ? 2 : 4;
+            }
+            else if (reuseFs)
+                rhs = fs;
+            else if (rhsKind <= 1)
+                rhs = OperandVf(x, 1, p.U_FT);
+            else
+            {
+                LoadArithmeticRhs(x, in p, variant, 1);
+                rhs = 1;
+            }
+
+            if (!fsInRange)
+            {
+                ClampVectorAvx(x, 0, fs);
+                if (reuseFs) rhs = 0;
+                fs = 0;
+            }
+            if (reuseFs && rhsKind >= 4)
+            {
+                x.Pshufd(1, fs, (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55));
+                rhs = 1;
+            }
+            // A clamped FS is clamped in every lane, so a right side taken from it is too.
+            if (!rhsInRange && !(reuseFs && !fsInRange))
+            {
+                ClampVectorAvx(x, 1, rhs);
+                rhs = 1;
+            }
+
+            // An addend that is +0 in every lane written leaves the other one whole under
+            // alignment and is itself +0 after it: the plain sum.
+            bool wNotWritten = (mask & 1) == 0;
+            bool plain = VuFastMath || (!cross && (operation == 0 || operation == 1) &&
+                ((p.U_FT == 0 && (rhsKind is >= 5 and <= 7 || (rhsKind <= 1 && wNotWritten))) ||
+                 (p.U_FS == 0 && wNotWritten)));
+            // ACC is never out of range: every writer of it stores a clamped result.
+            switch (operation)
+            {
+                case 0: AddAligned(x, target, fs, rhs, plain); break;
+                case 1: SubAligned(x, target, fs, rhs, plain); break;
+                case 2: x.Vmulps(target, fs, rhs); break;
+                case 3:
+                    x.Vmulps(0, fs, rhs);
+                    AddAligned(x, target, 0, Reg.AccXmm, plain);
+                    break;
+                default:
+                    x.Vmulps(0, fs, rhs);
+                    SubAligned(x, target, Reg.AccXmm, 0, plain);
+                    break;
+            }
+        }
+
+        // A whole VF operand: the register it is cached in, or scratch loaded from memory.
+        private static byte OperandVf(X64Emitter x, byte scratch, int register)
+        {
+            if (_smartVfCache[register] >= 0)
+                return (byte)_smartVfCache[register];
+            LoadVf(x, scratch, register);
+            return scratch;
+        }
+
+        private static void ClampVectorAvx(X64Emitter x, byte target, byte source)
+        {
+            x.VpminsdMem(target, source, Reg.Routines, SmartV2NearMaxFloat);
+            x.VpminudMem(target, target, Reg.Routines, SmartV2NearMinFloat);
+        }
+
+        private static void AddAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
+        {
+            if (plain) x.Vaddps(target, a, b);
+            else x.AddAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearMinusOne, SmartV2NearShiftMax);
+        }
+
+        private static void SubAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
+        {
+            if (plain) x.Vsubps(target, a, b);
+            else x.SubAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearMinusOne, SmartV2NearShiftMax);
+        }
+
         private static void EmitArithmetic(X64Emitter x, in VU1.VU_ICacheEntry p, bool needsMacStatusFlags)
         {
             bool cross = p.UpperIndex is U.ASM_UPPER_OPMULA or U.ASM_UPPER_OPMSUB;
@@ -181,95 +297,106 @@ namespace PX86.PS2Emulator.VU.VU1
                 !(_smartV2Emit && rhsKind >= 4 && p.U_FT == 0);
             if (mask != 0)
             {
-                if (cross)
-                {
-                    // y z x w and z x y w, shuffled straight out of cached registers.
-                    if (_smartEmit && _smartVfCache[p.U_FS] >= 0)
-                        x.Pshufd(0, (byte)_smartVfCache[p.U_FS], 0xC9);
-                    else { LoadVf(x, 0, p.U_FS); x.Pshufd(0, 0, 0xC9); }
-                    if (_smartEmit && _smartVfCache[p.U_FT] >= 0)
-                        x.Pshufd(1, (byte)_smartVfCache[p.U_FT], 0xD2);
-                    else { LoadVf(x, 1, p.U_FT); x.Pshufd(1, 1, 0xD2); }
-                    operation = accumulator ? 2 : 4;
-                }
+                bool avx = _smartV2Emit && X64Emitter.UseAvx;
+                // A whole result nothing else reads goes straight to the register that holds
+                // its destination.
+                int direct = !avx || mask != 15 || needsMacStatusFlags ? -1
+                    : accumulator ? Reg.AccXmm : p.U_FD != 0 ? _smartVfCache[p.U_FD] : -1;
+                if (avx)
+                    EmitArithmeticAvx(x, in p, cross, ref operation, accumulator, variant, rhsKind, mask, reuseFs,
+                        direct >= 0 ? (byte)direct : (byte)0);
                 else
                 {
-                    LoadVf(x, 0, p.U_FS);
-                    if (!reuseFs) LoadArithmeticRhs(x, in p, variant, 1);
-                }
+                    if (cross)
+                    {
+                        // y z x w and z x y w, shuffled straight out of cached registers.
+                        if (_smartEmit && _smartVfCache[p.U_FS] >= 0)
+                            x.Pshufd(0, (byte)_smartVfCache[p.U_FS], 0xC9);
+                        else { LoadVf(x, 0, p.U_FS); x.Pshufd(0, 0, 0xC9); }
+                        if (_smartEmit && _smartVfCache[p.U_FT] >= 0)
+                            x.Pshufd(1, (byte)_smartVfCache[p.U_FT], 0xD2);
+                        else { LoadVf(x, 1, p.U_FT); x.Pshufd(1, 1, 0xD2); }
+                        operation = accumulator ? 2 : 4;
+                    }
+                    else
+                    {
+                        LoadVf(x, 0, p.U_FS);
+                        if (!reuseFs) LoadArithmeticRhs(x, in p, variant, 1);
+                    }
 
-                // Every backend clamps the same way: every operand, ACC and the result, so no
-                // Inf or NaN is ever stored or fed to an op. The VU has neither -- it saturates
-                // to +/-max keeping the sign, and max - max is 0 -- and an x86 Inf - Inf or
-                // 0 * Inf gives a negative default NaN whose clamp picks a sign at random.
-                // smartVU/smartV2 know at compile time which VF registers an earlier op left
-                // in range, and skip clamping those again. Q is clamped where it is produced.
-                bool fsInRange = _smartEmit && ((_smartClampedVf >> p.U_FS) & 1) != 0;
-                bool rhsInRange = _smartEmit &&
-                    (rhsKind == 3 || (rhsKind != 2 && ((_smartClampedVf >> p.U_FT) & 1) != 0));
-                // Fast VU math (opt-in, inexact): no operand clamps at all.
-                if (VuFastMath && _smartV2Emit)
-                    fsInRange = rhsInRange = true;
-                // smartV2: only the lanes this op reads into a kept result -- its DEST lanes
-                // (x, y, z for the cross forms), or the one broadcast lane -- need be in range;
-                // whatever the others hold is blended away and flags only cover DEST.
-                if (_smartV2Emit)
-                {
-                    uint used = VuLaneBits(mask);
-                    if (!fsInRange)
-                        fsInRange = LanesInRange(p.U_FS, used);
-                    if (!rhsInRange && rhsKind != 2)
-                        rhsInRange = LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5));
-                }
-                if (reuseFs)
-                {
-                    // Copied before FS's lane-limited range proof is relied on: a clamped FS
-                    // is clamped in every lane (and the clamp is lane-wise), so the copy needs
-                    // none; an unclamped one is the raw bits a load would give.
-                    byte lane = (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55);
-                    if (!fsInRange) ClampVector(x, 0);
-                    if (rhsKind >= 4) x.Pshufd(1, 0, lane);
-                    else x.MovdquReg(1, 0);
-                    if (fsInRange && !rhsInRange) ClampVector(x, 1);
-                }
-                else
-                {
-                    if (!fsInRange) ClampVector(x, 0);
-                    if (!rhsInRange) ClampVector(x, 1);
-                }
-                // smartV2: an addend that is +0 in every lane written leaves the other one
-                // whole under alignment and is itself +0 after it, so the aligned sum is the
-                // plain one (VF00's x/y/z: the ADDx/SUBx "move" idioms, ADDq vf, vf0, q).
-                // ACC is clamped already when every path here last wrote it in full.
-                bool wNotWritten = (mask & 1) == 0;
-                bool zeroAddend = _smartV2Emit && !cross && (operation == 0 || operation == 1) &&
-                    ((p.U_FT == 0 && (rhsKind is >= 5 and <= 7 || (rhsKind <= 1 && wNotWritten))) ||
-                     (p.U_FS == 0 && wNotWritten));
-                // ACC is never out of range: every writer of it (the recompilers, the
-                // interpreters, the EE's macro forms) stores a clamped result and nothing moves
-                // raw bits into it -- so smartV2 skips its clamp outright.
-                bool accInRange = _smartV2Emit;
-                switch (operation)
-                {
-                    case 0: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Addps(0, 1); break;
-                    case 1: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Subps(0, 1); break;
-                    case 2: x.Mulps(0, 1); break;
-                    case 3:
-                        // MADD: product + ACC (addition commutes bit-exactly).
-                        x.Mulps(0, 1);
-                        x.MovdquReg(2, Reg.AccXmm);
-                        if (!accInRange) ClampVector(x, 2);
-                        AlignAddends(x, 0, 2, 1, 3, 4);
-                        x.Addps(0, 2);
-                        break;
-                    default:
-                        x.MovdquReg(2, Reg.AccXmm);
-                        if (!accInRange) ClampVector(x, 2);
-                        x.Mulps(0, 1);
-                        AlignAddends(x, 2, 0, 1, 3, 4);
-                        x.Subps(2, 0);
-                        x.MovdquReg(0, 2);
-                        break;
+                    // Every backend clamps the same way: every operand, ACC and the result, so no
+                    // Inf or NaN is ever stored or fed to an op. The VU has neither -- it saturates
+                    // to +/-max keeping the sign, and max - max is 0 -- and an x86 Inf - Inf or
+                    // 0 * Inf gives a negative default NaN whose clamp picks a sign at random.
+                    // smartVU/smartV2 know at compile time which VF registers an earlier op left
+                    // in range, and skip clamping those again. Q is clamped where it is produced.
+                    bool fsInRange = _smartEmit && ((_smartClampedVf >> p.U_FS) & 1) != 0;
+                    bool rhsInRange = _smartEmit &&
+                        (rhsKind == 3 || (rhsKind != 2 && ((_smartClampedVf >> p.U_FT) & 1) != 0));
+                    // Fast VU math (opt-in, inexact): no operand clamps at all.
+                    if (VuFastMath && _smartV2Emit)
+                        fsInRange = rhsInRange = true;
+                    // smartV2: only the lanes this op reads into a kept result -- its DEST lanes
+                    // (x, y, z for the cross forms), or the one broadcast lane -- need be in range;
+                    // whatever the others hold is blended away and flags only cover DEST.
+                    if (_smartV2Emit)
+                    {
+                        uint used = VuLaneBits(mask);
+                        if (!fsInRange)
+                            fsInRange = LanesInRange(p.U_FS, used);
+                        if (!rhsInRange && rhsKind != 2)
+                            rhsInRange = LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5));
+                    }
+                    if (reuseFs)
+                    {
+                        // Copied before FS's lane-limited range proof is relied on: a clamped FS
+                        // is clamped in every lane (and the clamp is lane-wise), so the copy needs
+                        // none; an unclamped one is the raw bits a load would give.
+                        byte lane = (byte)((rhsKind == 4 ? 3 : rhsKind - 5) * 0x55);
+                        if (!fsInRange) ClampVector(x, 0);
+                        if (rhsKind >= 4) x.Pshufd(1, 0, lane);
+                        else x.MovdquReg(1, 0);
+                        if (fsInRange && !rhsInRange) ClampVector(x, 1);
+                    }
+                    else
+                    {
+                        if (!fsInRange) ClampVector(x, 0);
+                        if (!rhsInRange) ClampVector(x, 1);
+                    }
+                    // smartV2: an addend that is +0 in every lane written leaves the other one
+                    // whole under alignment and is itself +0 after it, so the aligned sum is the
+                    // plain one (VF00's x/y/z: the ADDx/SUBx "move" idioms, ADDq vf, vf0, q).
+                    // ACC is clamped already when every path here last wrote it in full.
+                    bool wNotWritten = (mask & 1) == 0;
+                    bool zeroAddend = _smartV2Emit && !cross && (operation == 0 || operation == 1) &&
+                        ((p.U_FT == 0 && (rhsKind is >= 5 and <= 7 || (rhsKind <= 1 && wNotWritten))) ||
+                         (p.U_FS == 0 && wNotWritten));
+                    // ACC is never out of range: every writer of it (the recompilers, the
+                    // interpreters, the EE's macro forms) stores a clamped result and nothing moves
+                    // raw bits into it -- so smartV2 skips its clamp outright.
+                    bool accInRange = _smartV2Emit;
+                    switch (operation)
+                    {
+                        case 0: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Addps(0, 1); break;
+                        case 1: if (!zeroAddend) AlignAddends(x, 0, 1, 2, 3, 4); x.Subps(0, 1); break;
+                        case 2: x.Mulps(0, 1); break;
+                        case 3:
+                            // MADD: product + ACC (addition commutes bit-exactly).
+                            x.Mulps(0, 1);
+                            x.MovdquReg(2, Reg.AccXmm);
+                            if (!accInRange) ClampVector(x, 2);
+                            AlignAddends(x, 0, 2, 1, 3, 4);
+                            x.Addps(0, 2);
+                            break;
+                        default:
+                            x.MovdquReg(2, Reg.AccXmm);
+                            if (!accInRange) ClampVector(x, 2);
+                            x.Mulps(0, 1);
+                            AlignAddends(x, 2, 0, 1, 3, 4);
+                            x.Subps(2, 0);
+                            x.MovdquReg(0, 2);
+                            break;
+                    }
                 }
 
                 // The packed compares, the STATUS derivation, the ring write and the
@@ -284,7 +411,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 // range and a PMINSD/PMINUD pair here would never change a bit.
                 if (needsMacStatusFlags)
                     EmitMacBits(x, mask, 0);
-                if (accumulator && _smartEmit)
+                if (direct >= 0) { }
+                else if (accumulator && _smartEmit)
                 {
                     // smartVU keeps ACC in its register mirror for the whole run and writes
                     // it back only when leaving (SmartMaterialize).
@@ -387,14 +515,27 @@ namespace PX86.PS2Emulator.VU.VU1
                 // keep them exact: Z|S|O|O bytes, and the lane table zeroes the second O
                 // copy, which sits where U belongs.
                 x.Pshufd(2, result, 0x1B);
-                x.MovdquReg(3, 2);
-                x.PandMem(3, Reg.Routines, SmartConstAbsMask);
-                x.PxorXmm(4, 4); x.Pcmpeqd(4, 3);                                         // zero
-                x.PcmpgtdMem(3, Reg.Routines, Routine.ConstMaxFloat);                     // overflow
-                x.PsradImm(2, 31);                                                         // sign
-                x.Packssdw(4, 2);                                                          // Z, S
-                x.Packssdw(3, 3);                                                          // O, O
-                x.Packsswb(4, 3);
+                bool compact = X64Emitter.UseAvx && !VuFastMath;
+                if (compact)
+                {
+                    // In-range operands under round-toward-zero never give more than +/-FLT_MAX
+                    // (a masked overflow delivers it), so O is never set either: Z|S|0|0 bytes. The
+                    // sign byte keeps bit 7 of the value itself, which is all the lane table takes.
+                    x.VcmpeqpsMem(4, 2, Reg.Routines, SmartV2ConstZero);
+                    x.Packssdw(4, 2);
+                    x.VpacksswbMem(4, 4, Reg.Routines, SmartV2ConstZero);
+                }
+                else
+                {
+                    x.MovdquReg(3, 2);
+                    x.PandMem(3, Reg.Routines, SmartConstAbsMask);
+                    x.PxorXmm(4, 4); x.Pcmpeqd(4, 3);                                         // zero
+                    x.PcmpgtdMem(3, Reg.Routines, Routine.ConstMaxFloat);                     // overflow
+                    x.PsradImm(2, 31);                                                         // sign
+                    x.Packssdw(4, 2);                                                          // Z, S
+                    x.Packssdw(3, 3);                                                          // O, O
+                    x.Packsswb(4, 3);
+                }
                 x.PandMem(4, Reg.Routines, SmartV2ConstMacLanes + mask * 16);
                 // A sticky-only producer with no latch never reads the MAC word.
                 if (!_smartStickyOnly || _smartUpperLatch >= 0)
@@ -402,7 +543,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 // A latch-only producer (no ring, no sticky) never reads STATUS.
                 if (_smartStickyOnly || !_smartSkipFlagRing)
                 {
-                    x.PxorXmm(5, 5); x.Pcmpeqd(5, 4);
+                    if (compact) x.VpcmpeqdMem(5, 4, Reg.Routines, SmartV2ConstZero);
+                    else { x.PxorXmm(5, 5); x.Pcmpeqd(5, 4); }
                     x.Movmskps(RDX, 5); x.Xor32Imm(RDX, 0xF);
                 }
                 return;
@@ -476,25 +618,19 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.And32Imm(RDX, 0xFF0);
                 x.Or32RegReg(RDX, RAX);
                 x.MovMem32(Reg.Vu, Vu.STATUS, RDX);
-                // Every writer of NextFlagWrite stores it masked. R11 keeps FlagCycle for
-                // the evict test and the new slot's ready cycle.
+                // Every writer of NextFlagWrite stores it masked. The evicted slot was written
+                // at least four cycles ago (one write a cycle): it is ready, and the newest
+                // value the ring no longer holds, so it becomes the committed one untested.
                 x.Mov32(R9, Reg.Vu, Vu.NextFlagWrite);
-                x.Mov64(R11, Reg.Vu, Vu.FlagCycle);
                 x.Mov64BaseIndexScale8Disp32(RAX, Reg.Vu, R9, Vu.FlagReady);
-                x.Cmp64RegReg(RAX, R11);
-                int notReady = x.JgRel32Placeholder();
-                x.Cmp64(RAX, Reg.State, St.CommittedFlagReady);
-                int older = x.JleRel32Placeholder();
                 x.MovMem64(Reg.State, St.CommittedFlagReady, RAX);
                 x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.MacPipe);
                 x.MovMem32(Reg.State, St.CommittedMac, RCX);
                 x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.StatusPipe);
                 x.MovMem32(Reg.State, St.CommittedStatus, RCX);
-                x.PatchRel32(notReady, x.Position);
-                x.PatchRel32(older, x.Position);
                 x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.MacPipe, R8);
                 x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.StatusPipe, RDX);
-                x.Lea64(RAX, R11, 4);
+                x.Mov64(RAX, Reg.Vu, Vu.FlagCycle); x.Add64Imm(RAX, 4);
                 x.MovMem64BaseIndexScale8Disp32(Reg.Vu, R9, Vu.FlagReady, RAX);
                 x.Add32Imm(R9, 1); x.And32Imm(R9, 3);
                 x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);
@@ -595,6 +731,18 @@ namespace PX86.PS2Emulator.VU.VU1
                 }
             }
 
+            if (X64Emitter.UseAvx)
+            {
+                // The select's sign bit: a > b as signed integers, inverted where both are
+                // negative.
+                x.Vpand(3, 0, 1);
+                x.Vpcmpgtd(4, 0, 1);
+                x.Vpxor(4, 4, 3);
+                if (min) x.Vblendvps(0, 0, 1, 4);
+                else x.Vblendvps(0, 1, 0, 4);
+                StoreVector(x, p.U_FD, p.U_DEST);
+                return;
+            }
             x.MovdquReg(3, 0); x.PandXmm(3, 1); x.PsradImm(3, 31);
             x.MovdquReg(4, 0); x.Pcmpgtd(4, 1); x.PxorXmm(4, 3);
             if (min) { x.Pcmpeqd(5, 5); x.PxorXmm(4, 5); }
@@ -606,6 +754,22 @@ namespace PX86.PS2Emulator.VU.VU1
         // the 24-bit clipping history.
         private static void EmitClip(X64Emitter x, in VU1.VU_ICacheEntry p)
         {
+            if (_smartV2Emit)
+            {
+                // |W| in every lane. A denormal (or zero) W compares as the largest denormal,
+                // which is the integer maximum of the two: any other |W| is above it.
+                if (_smartVfCache[p.U_FT] >= 0)
+                    x.Pshufd(1, (byte)_smartVfCache[p.U_FT], 0xFF);
+                else
+                {
+                    x.MovdXmmFromMem32(1, Reg.Vu, Vu.VF + p.U_FT * 16 + 12);
+                    x.Pshufd(1, 1, 0);
+                }
+                x.PandMem(1, Reg.Routines, SmartConstAbsMask);
+                x.PmaxsdMem(1, Reg.Routines, SmartV2NearMaxDenormal);
+            }
+            else
+            {
             if (_smartEmit && _smartVfCache[p.U_FT] >= 0)
                 x.Pextrd(RCX, (byte)_smartVfCache[p.U_FT], 3);
             else
@@ -615,6 +779,7 @@ namespace PX86.PS2Emulator.VU.VU1
             int normal = x.JnzRel32Placeholder();
             x.MovReg32Imm32(RCX, 0x007FFFFF);
             x.PatchRel32(normal, x.Position);
+            }
 
             if (_smartEmit)
             {
@@ -622,12 +787,15 @@ namespace PX86.PS2Emulator.VU.VU1
                 // as below -- FS > |W| and (FS ^ sign) > |W| -- as two packed compares,
                 // and the six bits interleaved through a 64-entry table in the smart
                 // image: index = over | under << 3.
-                x.MovdXmmFromReg32(1, RCX);
-                x.Pshufd(1, 1, 0);
+                if (!_smartV2Emit)
+                {
+                    x.MovdXmmFromReg32(1, RCX);
+                    x.Pshufd(1, 1, 0);
+                }
                 LoadVf(x, 0, p.U_FS);
                 x.MovdquReg(2, 0);
                 x.Pcmpgtd(2, 1);
-                x.PxorMem(0, Reg.Routines, SmartConstSign);
+                x.PxorMem(0, Reg.Routines, _smartV2Emit ? SmartV2NearSign : SmartConstSign);
                 x.Pcmpgtd(0, 1);
                 x.Movmskps(RAX, 2);
                 x.And32Imm(RAX, 7);
@@ -700,6 +868,14 @@ namespace PX86.PS2Emulator.VU.VU1
         private static void FoldEvictedClipSlot(X64Emitter x, X64Reg slot)
         {
             x.Mov64BaseIndexScale8Disp32(RAX, Reg.Vu, slot, Vu.ClipReady);
+            if (_smartV2Emit)
+            {
+                // Always ready and never superseded, as in PublishMacStatus.
+                x.MovMem64(Reg.State, St.CommittedClipReady, RAX);
+                x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, slot, Vu.ClipPipe);
+                x.MovMem32(Reg.State, St.CommittedClip, RCX);
+                return;
+            }
             x.Cmp64(RAX, Reg.Vu, Vu.FlagCycle);
             int notReady = x.JgRel32Placeholder();
             x.Cmp64(RAX, Reg.State, St.CommittedClipReady);

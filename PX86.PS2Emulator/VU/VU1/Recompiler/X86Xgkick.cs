@@ -81,7 +81,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 // nothing it takes: it only marks the cycle the per-store drain would have run
                 // at (XgkickMarkTime, replayed at the next event, XGKICK or exit). A store inside
                 // it -- or with the extent not walked -- takes the full test below.
-                var fast = new System.Collections.Generic.List<int>();
                 StoreQword(RCX);
                 x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
                 x.And32Imm(RCX, 0x3FF);
@@ -91,50 +90,54 @@ namespace PX86.PS2Emulator.VU.VU1
                 Now(RAX);
                 x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
                 x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
-                fast.Add(x.JmpRel32Placeholder());
-                x.PatchRel32(inside, x.Position);
-                x.CmpMem32Imm8(Reg.State, St.XgkickExtentLen, -1);
-                int walked = x.JnzRel32Placeholder();
-                x.SubRspImm32(8);
-                x.MovReg64Imm64(RAX, XgkickExtentEntry);
-                x.CallReg(RAX);
-                x.AddRspImm32(8);
-                StoreQword(RCX);
-                x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
-                x.And32Imm(RCX, 0x3FF);
-                x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
-                x.PatchRel32(x.JaeRel32Placeholder(), markFast);
-                x.PatchRel32(walked, x.Position);
-                // Inside: this store may rewrite a tag the walk read.
-                x.MovMem32Imm32(Reg.State, St.XgkickExtentLen, -1);
-                Now(RCX);
-                x.MovReg64Reg64(RAX, RCX);
-                x.Sub64(RAX, Reg.State, St.SmartXgBase);
-                x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
-                x.MovMem64(Reg.State, St.SmartXgBase, RCX);
-                x.CmpMem32Imm8(Reg.State, St.XgkickCycleCredit, VU1.XgkickCyclesPerQword);
-                int markOnly = x.JlRel32Placeholder();
-                x.CmpMem32Imm8(Reg.State, St.XgkickRequestPending, 0);
-                int armingNow = x.JnzRel32Placeholder();
-                StoreQword(RCX);
-                x.Sub32(RCX, Reg.State, St.XgkickQwordAddress);
-                x.And32Imm(RCX, 0x3FF);
-                x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
-                x.Sar32Imm(RAX, CreditShift);
-                x.Cmp32RegReg(RCX, RAX);
-                int drainNowExt = x.JbRel32Placeholder();
-                x.PatchRel32(markOnly, x.Position);
-                x.Mov64(RAX, Reg.State, St.SmartXgBase);
-                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
-                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
-                fast.Add(x.JmpRel32Placeholder());
-                x.PatchRel32(drainNowExt, x.Position);
-                x.PatchRel32(armingNow, x.Position);
-                x.SubRspImm32(8);
-                EmitCallRoutine(x, Routine.XgkickDrain);
-                x.AddRspImm32(8);
-                foreach (int j in fast) x.PatchRel32(j, x.Position);
                 x.PatchRel32(idle, x.Position);
+                int resume = x.Position;
+                // The rest is out of line (EmitColdPaths): nearly every store stops above, and
+                // it is several times the size of the store itself.
+                x.AddColdPath(inside, _ =>
+                {
+                    x.CmpMem32Imm8(Reg.State, St.XgkickExtentLen, -1);
+                    int walked = x.JnzRel32Placeholder();
+                    x.SubRspImm32(8);
+                    x.MovReg64Imm64(RAX, XgkickExtentEntry);
+                    x.CallReg(RAX);
+                    x.AddRspImm32(8);
+                    StoreQword(RCX);
+                    x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
+                    x.And32Imm(RCX, 0x3FF);
+                    x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
+                    x.PatchRel32(x.JaeRel32Placeholder(), markFast);
+                    x.PatchRel32(walked, x.Position);
+                    // Inside: this store may rewrite a tag the walk read.
+                    x.MovMem32Imm32(Reg.State, St.XgkickExtentLen, -1);
+                    Now(RCX);
+                    x.MovReg64Reg64(RAX, RCX);
+                    x.Sub64(RAX, Reg.State, St.SmartXgBase);
+                    x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+                    x.MovMem64(Reg.State, St.SmartXgBase, RCX);
+                    x.CmpMem32Imm8(Reg.State, St.XgkickCycleCredit, VU1.XgkickCyclesPerQword);
+                    int markOnly = x.JlRel32Placeholder();
+                    x.CmpMem32Imm8(Reg.State, St.XgkickRequestPending, 0);
+                    int armingNow = x.JnzRel32Placeholder();
+                    StoreQword(RCX);
+                    x.Sub32(RCX, Reg.State, St.XgkickQwordAddress);
+                    x.And32Imm(RCX, 0x3FF);
+                    x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
+                    x.Sar32Imm(RAX, CreditShift);
+                    x.Cmp32RegReg(RCX, RAX);
+                    int drainNowExt = x.JbRel32Placeholder();
+                    x.PatchRel32(markOnly, x.Position);
+                    x.Mov64(RAX, Reg.State, St.SmartXgBase);
+                    x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
+                    x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                    x.PatchRel32(x.JmpRel32Placeholder(), resume);
+                    x.PatchRel32(drainNowExt, x.Position);
+                    x.PatchRel32(armingNow, x.Position);
+                    x.SubRspImm32(8);
+                    EmitCallRoutine(x, Routine.XgkickDrain);
+                    x.AddRspImm32(8);
+                    x.PatchRel32(x.JmpRel32Placeholder(), resume);
+                });
                 return;
             }
             if (smart)

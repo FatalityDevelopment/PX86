@@ -11,6 +11,12 @@ namespace PX86.XBOXEmulator.HWController;
 internal sealed class FatxFolderDisk : IDisposable
 {
     internal const long Length = 0x1DDD80000L;
+    // Retail kernel's fixed layout, 512-byte sectors, 16 KiB clusters.
+    private static readonly (string Letter, long Offset, long Size)[] RetailLayout =
+    [
+        ("X", 0x00080000, 0x2EE00000), ("Y", 0x2EE80000, 0x2EE00000), ("Z", 0x5DC80000, 0x2EE00000),
+        ("C", 0x8CA80000, 0x1F400000), ("E", 0xABE80000, 0x131F00000L)
+    ];
     private readonly string root;
     internal string RootPath => root;
     private readonly byte[] config = new byte[0x80000];
@@ -29,12 +35,7 @@ internal sealed class FatxFolderDisk : IDisposable
         try
         {
             ReadConfig();
-            // Retail kernel's fixed layout, 512-byte sectors, 16 KiB clusters.
-            opened.Add(new(root, "X", 0x00080000, 0x2EE00000));
-            opened.Add(new(root, "Y", 0x2EE80000, 0x2EE00000));
-            opened.Add(new(root, "Z", 0x5DC80000, 0x2EE00000));
-            opened.Add(new(root, "C", 0x8CA80000, 0x1F400000));
-            opened.Add(new(root, "E", 0xABE80000, 0x131F00000L));
+            foreach (var (letter, offset, size) in RetailLayout) opened.Add(new(root, letter, offset, size));
             partitions = opened.ToArray();
         }
         catch
@@ -43,6 +44,40 @@ internal sealed class FatxFolderDisk : IDisposable
             folderLock.Dispose();
             throw;
         }
+    }
+    // A new raw image of the whole disk, formatted. Sparse: only what is written takes space.
+    internal static void CreateImage(string path)
+    {
+        using var image = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            DeviceIoControl(image.SafeFileHandle, 0x000900C4, 0, 0, 0, 0, out _, 0); // FSCTL_SET_SPARSE; without it only slower
+            image.SetLength(Length);
+            image.Position = 0x600;
+            image.Write("BRFR"u8);
+            foreach (var (letter, offset, size) in RetailLayout) Partition.Format(image, letter, offset, size);
+            image.Flush(true);
+        }
+        catch
+        {
+            image.Dispose();
+            File.Delete(path);
+            throw;
+        }
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int DeviceIoControl(SafeFileHandle file, uint code, nint input, uint inputSize, nint output, uint outputSize, out uint returned, nint overlapped);
+
+    // Why a file is not a raw image of an Xbox hard disk; null when it is one.
+    internal static string? ImageError(string path)
+    {
+        using var image = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var (_, last, size) = RetailLayout[^1];
+        if ((image.Length & 511) != 0 || image.Length < last + size) return "Not an Xbox hard disk image: a whole raw disk, in 512-byte sectors, is needed.";
+        Span<byte> magic = stackalloc byte[4];
+        image.Position = last;
+        image.ReadExactly(magic);
+        return magic.SequenceEqual("FATX"u8) ? null : "Not an Xbox hard disk image: its E partition is not FATX.";
     }
     private void ReadConfig()
     {
@@ -295,13 +330,46 @@ internal sealed class FatxFolderDisk : IDisposable
             ImportDirectory(string.Empty, true, children);
         }
         private static bool ValidClusterSize(int bytes) => bytes is >= 512 and <= 0x10000 && (bytes & (bytes - 1)) == 0;
+        private static (int FatWidth, int DataStart) Geometry(long size, int cluster)
+        {
+            int entries = checked((int)(size / cluster + 1)), width = entries < 0xFFF0 ? 2 : 4;
+            return (width, HeaderSize + ((entries * width + 4095) & ~4095));
+        }
+        // An empty filesystem at its place in a raw image that is all zeros: header, FAT and a
+        // root directory, with the folders the kernel's title storage lives in on E.
+        internal static void Format(Stream image, string letter, long offset, long size)
+        {
+            string[] folders = letter == "E" ? ["TDATA", "UDATA"] : [];
+            var (width, start) = Geometry(size, DefaultClusterSize);
+            byte[] header = new byte[HeaderSize + (folders.Length + 2) * width];
+            "FATX"u8.CopyTo(header);
+            U32(header.AsSpan(4), 0x50583800u | (uint)letter[0]);
+            U32(header.AsSpan(8), DefaultClusterSize / 512);
+            U32(header.AsSpan(12), 1);
+            header.AsSpan(HeaderSize).Fill(0xFF); // every cluster its own chain
+            header[HeaderSize] = 0xF8;
+            image.Position = offset;
+            image.Write(header);
+            byte[] directories = new byte[(folders.Length + 1) * DefaultClusterSize];
+            Array.Fill(directories, (byte)0xFF);
+            for (int i = 0; i < folders.Length; i++)
+            {
+                var entry = directories.AsSpan(i * DirentSize, DirentSize);
+                entry[0] = (byte)folders[i].Length;
+                entry[1] = 0x10;
+                Encoding.Latin1.GetBytes(folders[i], entry[2..44]);
+                U32(entry[44..], (uint)i + 2);
+                U32(entry[48..], 0);
+                for (int at = 52; at < DirentSize; at += 4) U32(entry[at..], Timestamp(DateTime.UtcNow));
+            }
+            image.Position = offset + start;
+            image.Write(directories);
+        }
         private void Layout(int cluster)
         {
             ClusterSize = cluster;
-            int fatEntries = checked((int)(Size / ClusterSize + 1));
-            fatWidth = fatEntries < 0xFFF0 ? 2 : 4;
+            (fatWidth, dataStart) = Geometry(Size, ClusterSize);
             endOfChain = fatWidth == 2 ? 0xFFFFu : uint.MaxValue;
-            dataStart = HeaderSize + ((fatEntries * fatWidth + 4095) & ~4095);
             clusterCount = (int)((Size - dataStart) / ClusterSize);
             metadata = new byte[dataStart];
             tail = new byte[(int)(Size - dataStart - (long)clusterCount * ClusterSize)];

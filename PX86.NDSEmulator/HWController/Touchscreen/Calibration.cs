@@ -58,15 +58,37 @@ namespace PX86.NDSEmulator.HWController
 
         public void SetContact(int x, int y)
         {
-            // Invert the firmware's ADC-to-pixel calibration (stored pixels are 1-based).
+            contact = Sample(x, y);
+            hostX = x;
+            hostY = y;
+        }
+
+        // A screen pixel as the ADC sample the firmware's calibration reads back as it (stored
+        // pixels are 1-based), with the contact bit.
+        private int Sample(int x, int y)
+        {
             int adcX = adcX1 + (x + 1 - screenX1) * (adcX2 - adcX1) / (screenX2 - screenX1);
             int adcY = adcY1 + (y + 1 - screenY1) * (adcY2 - adcY1) / (screenY2 - screenY1);
-            contact = 0x01000000 | Math.Clamp(adcX, 0, 0xFFF) | (Math.Clamp(adcY, 0, 0xFFF) << 12);
+            return 0x01000000 | Math.Clamp(adcX, 0, 0xFFF) | (Math.Clamp(adcY, 0, 0xFFF) << 12);
         }
 
         public void Release()
         {
             contact = 0;
         }
+
+        // A contact a debugger holds (CDP Input) in place of the host's: a pixel, or released.
+        internal void Inject(bool held, bool pressed, int x, int y)
+        {
+            injectedX = x;
+            injectedY = y;
+            injectedContact = pressed ? Sample(x, y) : 0;
+            injected = held;
+        }
+
+        // What the panel reads now: the debugger's contact while it holds one.
+        internal int CurrentSample => injected ? injectedContact : contact;
+        internal (bool Pressed, int X, int Y) CurrentContact => injected
+            ? (injectedContact != 0, injectedX, injectedY) : (contact != 0, hostX, hostY);
     }
 }

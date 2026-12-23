@@ -11,7 +11,18 @@ namespace PX86.SEGAGenesisEmulator.Z80
             if (elapsed <= 0)
                 return 0;
 
+            // A catch-up inside a 68000 access leaves the accessor that one's.
+            int accessor = Debugger.MemoryWatches.Cpu;
+            Debugger.MemoryWatches.Z80CatchUp = accessor == 0;
             long result = RunX(elapsed);
+            Debugger.MemoryWatches.Cpu = accessor;
+            // A breakpoint stops the Z80 where it is: a later call runs the rest of the slice. A
+            // watch hit holds it there through catch-ups; the slice's own run stops on it.
+            if (result == BreakPointOperation)
+            {
+                synchronizedCount = SliceCycles;
+                return accessor == 0 && Debugger.MemoryWatches.HoldZ80 ? 0 : result;
+            }
             synchronizedCount = masterCount;
             SliceCycles = synchronizedCount;
             return result;
@@ -20,6 +31,7 @@ namespace PX86.SEGAGenesisEmulator.Z80
         public long RunX(long cycles)
         {
             long cyclesRan = 0;
+            Debugger.MemoryWatches.Cpu = 1;
             while (cyclesRan < cycles)
             {
                 SliceCycles = synchronizedCount + cyclesRan;
@@ -34,6 +46,8 @@ namespace PX86.SEGAGenesisEmulator.Z80
                 }
                 if (vdp.Z80Interrupt && *IFF1 != 0 && InterruptDelay == 0)
                 {
+                    // A memory watch the last instruction hit holds the machine right after it.
+                    if (Debugger.MemoryWatches.HoldZ80 && Debugger.MemoryWatches.Stops(1)) return BreakPointOperation;
                     *IFF1 = *IFF2 = 0;
                     Halted = false;
                     GPr[IR].u8 = (byte)((GPr[IR].u8 & 0x80) | ((GPr[IR].u8 + 1) & 0x7F));
@@ -74,10 +88,29 @@ namespace PX86.SEGAGenesisEmulator.Z80
                 }
 
                 ushort pc = (ushort)runState->Address;
+                if (BreakpointCount != 0)
+                {
+                    // Memory watches and traces count here while any is set: a hit of the last
+                    // instruction stops before this one; this one's fetch reads are not watched
+                    // accesses.
+                    if (Debugger.MemoryWatches.HoldZ80 && Debugger.MemoryWatches.Stops(1)) return BreakPointOperation;
+                    Debugger.MemoryWatches.FetchCountZ80 = runState->Count;
+                    Debugger.MemoryWatches.FetchAtZ80 = runState->Address;
+                    BreakpointEntry* breakpoint = BreakpointAt(pc);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {pc:X4}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    Debugger.Trace.Instruction(1, pc);
+                }
                 ref TLB.MapEntry map = ref tlb.table[pc >> 12];
                 switch (map.ramType)
                 {
                     case TLB.RAM_TYPE_RAM:
+                    case TLB.RAM_TYPE_DBGWATCH:
                         break;
                     case TLB.RAM_TYPE_M68000_BANK:
                     {
@@ -87,6 +120,7 @@ namespace PX86.SEGAGenesisEmulator.Z80
                             case TLB.RAM_TYPE_RAM:
                             case TLB.RAM_TYPE_ROM:
                             case TLB.RAM_TYPE_CARTRIDGE:
+                            case TLB.RAM_TYPE_DBGWATCH:
                                 break;
                             default:
                                 LastError = $"Z80 instruction fetch: {pc:X4}; M68000 address={bankAddress:X6}";

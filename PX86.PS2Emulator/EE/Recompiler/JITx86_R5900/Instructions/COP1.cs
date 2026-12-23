@@ -593,6 +593,11 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFpuBinaryToFprFast(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, FpuBinaryOp binOp, uint overflowFlags, uint underflowFlags)
         {
+            if (p.CompileMode == X86CompileMode.Chain)
+            {
+                EmitFpuArithmetic(x, p, ref op, binOp, false, false, p.FPrBase, p.FprOffsetFromBase(op.Fd << FprShift));
+                return;
+            }
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Fs, p.T0, 0);
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Ft, p.T1, 1);
             EmitFpuBinaryXmm(x, binOp);
@@ -604,6 +609,11 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFpuBinaryToFAccFast(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, FpuBinaryOp binOp, uint overflowFlags, uint underflowFlags)
         {
+            if (p.CompileMode == X86CompileMode.Chain)
+            {
+                EmitFpuArithmetic(x, p, ref op, binOp, false, false, p.FAccBase, p.FAccOffsetFromBase(0));
+                return;
+            }
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Fs, p.T0, 0);
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Ft, p.T1, 1);
             EmitFpuBinaryXmm(x, binOp);
@@ -615,6 +625,11 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFpuMulAccumulateToFprFast(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, bool subtract)
         {
+            if (p.CompileMode == X86CompileMode.Chain)
+            {
+                EmitFpuArithmetic(x, p, ref op, FpuBinaryOp.Mul, true, subtract, p.FPrBase, p.FprOffsetFromBase(op.Fd << FprShift));
+                return;
+            }
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Fs, p.T0, 0);
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Ft, p.T1, 1);
             x.Mulss(0, 1);
@@ -631,6 +646,11 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFpuMulAccumulateToFAccFast(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, bool subtract)
         {
+            if (p.CompileMode == X86CompileMode.Chain)
+            {
+                EmitFpuArithmetic(x, p, ref op, FpuBinaryOp.Mul, true, subtract, p.FAccBase, p.FAccOffsetFromBase(0));
+                return;
+            }
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Fs, p.T0, 0);
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Ft, p.T1, 1);
             x.Mulss(0, 1);
@@ -917,39 +937,129 @@ namespace PX86.PS2Emulator.EE
             int done = x.Position;
             x.AddColdPath(exceptional, c =>
             {
-                // Overflow: if ((bits & ~sign) == +inf) { bits = sign | PosFmax; FCR31 |= overflowFlags; }
-                c.MovReg32Reg32(t2, bits);
-                c.And32Imm(t2, 0x7FFFFFFF);
-                c.Cmp32Imm(t2, unchecked((int)PosInfinity));
-                int noOverflow = c.JnzRel32Placeholder();
-                c.And32Imm(bits, unchecked((int)0x80000000u));
-                c.Or32Imm(bits, unchecked((int)PosFmax));
-                c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)overflowFlags));
-                c.PatchRel32(c.JmpRel32Placeholder(), done);
-
-                c.PatchRel32(noOverflow, c.Position);
-                // Underflow: if exp == 0 && mantissa != 0 { bits &= sign; clear stale O; set U/SU. }
-                c.MovReg32Reg32(t2, bits);
-                c.And32Imm(t2, 0x7F800000);
-                c.Cmp32Imm(t2, 0);
-                int noUnderflow = c.JnzRel32Placeholder();
-                c.MovReg32Reg32(t2, bits);
-                c.And32Imm(t2, 0x007FFFFF);
-                c.Cmp32Imm(t2, 0);
-                int zeroMantissa = c.JzRel32Placeholder();
-                c.And32Imm(bits, unchecked((int)0x80000000u));
-                if ((overflowFlags & FpuFlagO) != 0)
-                    c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~FpuFlagO));
-                c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)underflowFlags));
-                c.PatchRel32(c.JmpRel32Placeholder(), done);
-
-                // Zero result: clear both current O and U in one memory RMW where both apply.
-                c.PatchRel32(noUnderflow, c.Position);
-                c.PatchRel32(zeroMantissa, c.Position);
-                if (clearMask != 0)
-                    c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~clearMask));
-                c.PatchRel32(c.JmpRel32Placeholder(), done);
+                EmitNormalizeFpuResultRare(c, t2, bits, fcrBase, fcr31, overflowFlags, underflowFlags, clearMask, done);
             });
+        }
+
+        // Any result bits: the overflow, underflow or zero they are, its flags, then on at done.
+        private static void EmitNormalizeFpuResultRare(X64Emitter c, X64Reg t2, X64Reg bits, X64Reg fcrBase, int fcr31,
+            uint overflowFlags, uint underflowFlags, uint clearMask, int done)
+        {
+            // Overflow: if ((bits & ~sign) == +inf) { bits = sign | PosFmax; FCR31 |= overflowFlags; }
+            c.MovReg32Reg32(t2, bits);
+            c.And32Imm(t2, 0x7FFFFFFF);
+            c.Cmp32Imm(t2, unchecked((int)PosInfinity));
+            int noOverflow = c.JnzRel32Placeholder();
+            c.And32Imm(bits, unchecked((int)0x80000000u));
+            c.Or32Imm(bits, unchecked((int)PosFmax));
+            c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)overflowFlags));
+            c.PatchRel32(c.JmpRel32Placeholder(), done);
+
+            c.PatchRel32(noOverflow, c.Position);
+            // Underflow: if exp == 0 && mantissa != 0 { bits &= sign; clear stale O; set U/SU. }
+            c.MovReg32Reg32(t2, bits);
+            c.And32Imm(t2, 0x7F800000);
+            c.Cmp32Imm(t2, 0);
+            int noUnderflow = c.JnzRel32Placeholder();
+            c.MovReg32Reg32(t2, bits);
+            c.And32Imm(t2, 0x007FFFFF);
+            c.Cmp32Imm(t2, 0);
+            int zeroMantissa = c.JzRel32Placeholder();
+            c.And32Imm(bits, unchecked((int)0x80000000u));
+            if ((overflowFlags & FpuFlagO) != 0)
+                c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~FpuFlagO));
+            c.OrMem32Imm32(fcrBase, fcr31, unchecked((int)underflowFlags));
+            c.PatchRel32(c.JmpRel32Placeholder(), done);
+
+            // Zero result: clear both current O and U in one memory RMW where both apply.
+            c.PatchRel32(noUnderflow, c.Position);
+            c.PatchRel32(zeroMantissa, c.Position);
+            if (clearMask != 0)
+                c.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~clearMask));
+            c.PatchRel32(c.JmpRel32Placeholder(), done);
+        }
+
+        // ADD/SUB/MUL and their accumulating forms in a chain block (denormals are zero, results
+        // flush, round to zero). Only the result is tested: an operand with exponent 255 always
+        // leaves one with exponent 255 (infinity or NaN; a sum or product never loses it), and a
+        // denormal operand already counts as the signed zero it is normalized to. So a result
+        // with any other exponent is the one the normalized operands give. Exponent 255 starts
+        // over from the register bank -- untouched until the result is stored -- with the
+        // operands (and an accumulated product) normalized; exponent 0 is a zero either way.
+        private static void EmitFpuArithmetic(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, FpuBinaryOp binOp,
+            bool accumulate, bool subtract, X64Reg resultBase, int resultDisp)
+        {
+            const uint OverflowFlags = FpuFlagO | FpuFlagSO, UnderflowFlags = FpuFlagU | FpuFlagSU, ClearMask = FpuFlagO | FpuFlagU;
+            X64Reg t0 = p.T0, t1 = p.T1, t2 = p.T2, fprBase = p.FPrBase, fcrBase = p.FCrBase, accBase = p.FAccBase;
+            int fs = p.FprOffsetFromBase(op.Fs << FprShift), ft = p.FprOffsetFromBase(op.Ft << FprShift);
+            int fcr31 = p.FcrOffsetFromBase(FcrOff(31)), acc = p.FAccOffsetFromBase(0);
+            bool operandsNormalized = (p.FpuNormalizedMask & (1u << op.Fs)) != 0 && (p.FpuNormalizedMask & (1u << op.Ft)) != 0;
+
+            if (!X86InstructionSet.FpuOperandCache.TryLoad(x, p, op.Fs, 0))
+                x.MovdXmmFromMem32(0, fprBase, fs);
+            int cached = X86InstructionSet.FpuOperandCache.XmmOf(p, op.Ft);
+            switch (binOp)
+            {
+                case FpuBinaryOp.Add: if (cached >= 0) x.Addss(0, (byte)cached); else x.AddssMem(0, fprBase, ft); break;
+                case FpuBinaryOp.Sub: if (cached >= 0) x.Subss(0, (byte)cached); else x.SubssMem(0, fprBase, ft); break;
+                default: if (cached >= 0) x.Mulss(0, (byte)cached); else x.MulssMem(0, fprBase, ft); break;
+            }
+            if (accumulate)
+            {
+                x.MovdXmmFromMem32(1, accBase, acc);
+                if (subtract) x.Subss(1, 0); else x.Addss(1, 0);
+            }
+            x.MovdReg32FromXmm(t0, accumulate ? (byte)1 : (byte)0);
+            // Exponent 0 or 255 (EmitExceptionalExponentJump's test, on the bits above it).
+            x.Lea32BaseIndexDisp(t2, t0, t0, 0x01000000);
+            x.Shr32Imm(t2, 25);
+            int exceptional = x.JzRel32Placeholder();
+            x.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~ClearMask));
+            int done = x.Position;
+            x.MovMem32(resultBase, resultDisp, t0);
+            x.AddColdPath(exceptional, c =>
+            {
+                if (accumulate || !operandsNormalized)
+                {
+                    c.Test32Imm(t0, 0x7F800000);
+                    int zero = c.JzRel32Placeholder();
+                    c.Mov32(t0, fprBase, fs);
+                    EmitFpuDoubleNormalizeBits(c, t0);
+                    c.MovdXmmFromReg32(0, t0);
+                    c.Mov32(t1, fprBase, ft);
+                    EmitFpuDoubleNormalizeBits(c, t1);
+                    c.MovdXmmFromReg32(1, t1);
+                    EmitFpuBinaryXmm(c, binOp);
+                    c.MovdReg32FromXmm(t0, 0);
+                    if (accumulate)
+                    {
+                        EmitFpuDoubleNormalizeBits(c, t0);
+                        c.MovdXmmFromReg32(0, t0);
+                        c.MovdXmmFromMem32(1, accBase, acc);
+                        if (subtract) c.Subss(1, 0); else c.Addss(1, 0);
+                        c.MovdReg32FromXmm(t0, 1);
+                    }
+                    c.PatchRel32(zero, c.Position);
+                }
+                EmitNormalizeFpuResultRare(c, t2, t0, fcrBase, fcr31, OverflowFlags, UnderflowFlags, ClearMask, done);
+            });
+        }
+
+        // A compare operand in a chain block, normalized without a branch: XMM14 = the largest
+        // float, XMM10 = the largest negative one (the VU clamp's bounds). A signed minimum and an
+        // unsigned one bring exponent 255 down to them and change nothing else; a denormal
+        // compares as zero.
+        private static void EmitLoadFpuCompareOperand(X64Emitter x, X64RegPlan p, int freg, byte xmm)
+        {
+            if (X86InstructionSet.FpuOperandCache.TryLoad(x, p, freg, xmm))
+                return;
+            x.MovdXmmFromMem32(xmm, p.FPrBase, p.FprOffsetFromBase(freg << FprShift));
+            if ((p.FpuNormalizedMask & (1u << freg)) == 0)
+            {
+                x.Pminsd(xmm, 14);
+                x.Pminud(xmm, 10);
+            }
+            X86InstructionSet.FpuOperandCache.RememberRead(x, p, freg, xmm);
         }
 
         private delegate int FpuCompareBranchEmitter(X64Emitter x);
@@ -964,6 +1074,21 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFpuCompareSetC(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, FpuCompareOp cmp)
         {
+            if (p.CompileMode == X86CompileMode.Chain && NativeVu0PackedClampConstants != 0)
+            {
+                // Both operands are finite: never unordered, so the condition is the flag.
+                EmitLoadFpuCompareOperand(x, p, op.Fs, 0);
+                EmitLoadFpuCompareOperand(x, p, op.Ft, 1);
+                x.Ucomiss(0, 1);
+                x.SetccReg8(cmp == FpuCompareOp.Equal ? (byte)0x94 : cmp == FpuCompareOp.LessEqual ? (byte)0x96 : (byte)0x92, p.T0);
+                x.Movzx32FromReg8(p.T0, p.T0);
+                x.Shl32Imm(p.T0, 23);
+                x.Mov32(p.T1, p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)));
+                x.And32Imm(p.T1, unchecked((int)~FpuFlagC));
+                x.Or32RegReg(p.T0, p.T1);
+                x.MovMem32(p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)), p.T0);
+                return;
+            }
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Fs, p.T0, 0);
             EmitLoadFpuDoubleToXmmFastFinite(x, p, op.Ft, p.T1, 1);
             x.Ucomiss(0, 1);

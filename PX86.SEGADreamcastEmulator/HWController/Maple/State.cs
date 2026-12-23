@@ -22,11 +22,12 @@ namespace PX86.SEGADreamcastEmulator.HWController
         {
             writer.Put<uint>([mdstar, mdtsel, mden, mdst, msys, mshtcl, mdapro, mmsel, mtxdad, mrxdad, mrxdbd]);
             writer.Write(dmaDue);
-            for (int port = 0; port < 4; port++)
-            {
-                writer.Write(VmuPresent[port]);
-                if (VmuPresent[port]) writer.Write(Vmu[port]);
-            }
+            lock (vmuLock)
+                for (int port = 0; port < 4; port++)
+                {
+                    writer.Write(VmuPresent[port]);
+                    if (VmuPresent[port]) writer.Write(Vmu[port]);
+                }
         }
 
         internal void ReadState(BinaryReader reader)
@@ -36,13 +37,14 @@ namespace PX86.SEGADreamcastEmulator.HWController
             mdstar = v[0]; mdtsel = v[1]; mden = v[2]; mdst = v[3]; msys = v[4]; mshtcl = v[5];
             mdapro = v[6]; mmsel = v[7]; mtxdad = v[8]; mrxdad = v[9]; mrxdbd = v[10];
             dmaDue = reader.ReadUInt64();
-            for (int port = 0; port < 4; port++)
-            {
-                // The restored card contents replace the attached card's.
-                if (!reader.ReadBoolean()) continue;
-                reader.BaseStream.ReadExactly(Vmu[port]);
-                VmuDirty[port] = true;
-            }
+            lock (vmuLock)
+                for (int port = 0; port < 4; port++)
+                {
+                    // The restored card contents replace the attached card's.
+                    if (!reader.ReadBoolean()) continue;
+                    reader.BaseStream.ReadExactly(Vmu[port]);
+                    VmuDirty[port] = true;
+                }
         }
     }
 }

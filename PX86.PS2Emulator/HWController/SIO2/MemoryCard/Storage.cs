@@ -282,6 +282,13 @@ namespace PX86.PS2Emulator.HWController.SIO2
             dirty = false;
         }
 
+        // A new formatted image file, for no slot yet.
+        internal static void CreateImage(string path)
+        {
+            using FileStream file = new(path, FileMode.CreateNew, FileAccess.Write);
+            file.Write(CreateBlankFormatted8MbCard());
+        }
+
         private void LoadRawImage(string path)
         {
             byte[] data = File.ReadAllBytes(path);
@@ -305,7 +312,7 @@ namespace PX86.PS2Emulator.HWController.SIO2
             dirty = false;
         }
 
-        private void SaveIfDirty()
+        internal void SaveIfDirty()
         {
             if (!dirty)
                 return;

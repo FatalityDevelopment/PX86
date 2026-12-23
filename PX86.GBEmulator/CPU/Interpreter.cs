@@ -8,6 +8,8 @@ namespace PX86.GBEmulator.CPU
         // Execute one CPU boundary directly; no cycle-budget loop or recompiler dispatch.
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             if (runState == null)
                 return -2;
 
@@ -51,9 +53,10 @@ namespace PX86.GBEmulator.CPU
                 return 0;
             }
 
+            if (BreakpointCount != 0) Debugger.Trace.Instruction(0, runState->Address);
             uint instructionIndex = runState->GlobalIndex;
             ushort instructionAddress = runState->Address;
-            byte opcode = bus.Read_CPU(runState->Address);
+            byte opcode = bus.Fetch_CPU(runState->Address);
             if (!HaltBug)
                 runState->Address++;
             HaltBug = false;
@@ -61,7 +64,7 @@ namespace PX86.GBEmulator.CPU
             int fetched = 1;
             if (opcode == 0xCB)
             {
-                extension = bus.Read_CPU(runState->Address++);
+                extension = bus.Fetch_CPU(runState->Address++);
                 fetched = 2;
             }
 
@@ -109,7 +112,7 @@ namespace PX86.GBEmulator.CPU
             while (fetched < width)
             {
                 // STOP's padding byte consumes no additional machine cycle.
-                byte operand = index == SM83.OpIndexes.ASM_STOP ? bus.Read(runState->Address++) : bus.Read_CPU(runState->Address++);
+                byte operand = index == SM83.OpIndexes.ASM_STOP ? bus.Read(runState->Address++) : bus.Fetch_CPU(runState->Address++);
                 bits |= (uint)operand << (fetched++ * 8);
             }
 
@@ -197,12 +200,26 @@ namespace PX86.GBEmulator.CPU
                     runState->Address = (ushort)(0x40 + interrupt * 8);
                     runState->GlobalIndex = runState->Address;
                     bus.Advance(4);
+                    if (Debugger.MemoryWatches.TakeCpuStop()) return BreakPointOperation;
                     continue;
+                }
+
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = BreakpointAt(runState->Address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {runState->Address:X4}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    Debugger.Trace.Instruction(0, runState->Address);
                 }
 
                 uint instructionIndex = runState->GlobalIndex;
                 ushort instructionAddress = runState->Address;
-                byte opcode = bus.Read_CPU(runState->Address);
+                byte opcode = bus.Fetch_CPU(runState->Address);
                 if (!HaltBug)
                     runState->Address++;
                 HaltBug = false;
@@ -210,7 +227,7 @@ namespace PX86.GBEmulator.CPU
                 int fetched = 1;
                 if (opcode == 0xCB)
                 {
-                    extension = bus.Read_CPU(runState->Address++);
+                    extension = bus.Fetch_CPU(runState->Address++);
                     fetched = 2;
                 }
 
@@ -258,7 +275,7 @@ namespace PX86.GBEmulator.CPU
                 while (fetched < width)
                 {
                     // STOP's padding byte consumes no additional machine cycle.
-                    byte operand = index == SM83.OpIndexes.ASM_STOP ? bus.Read(runState->Address++) : bus.Read_CPU(runState->Address++);
+                    byte operand = index == SM83.OpIndexes.ASM_STOP ? bus.Read(runState->Address++) : bus.Fetch_CPU(runState->Address++);
                     bits |= (uint)operand << (fetched++ * 8);
                 }
 
@@ -301,6 +318,7 @@ namespace PX86.GBEmulator.CPU
                     runState->GlobalIndex = runState->Address;
                 if (enableDelay > 0 && --enableDelay == 0)
                     IME = true;
+                if (Debugger.MemoryWatches.TakeCpuStop()) return BreakPointOperation;
             }
             return bus.Cycles - start;
         }

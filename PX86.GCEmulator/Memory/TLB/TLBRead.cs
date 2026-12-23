@@ -19,6 +19,9 @@ namespace PX86.GCEmulator.Memory
             return 0;
         }
 
+        // The bytes of an integer access code (TLB_Read_GEKKO / TLB_Write_GEKKO) for the watches.
+        private static int AccessBytes(int bits) => bits switch { 8 => 1, 16 or 17 or 61 or -16 => 2, _ => 4 };
+
         public int TLB_Read_GEKKO(Processor processor, uint memAddr, int regIndex, int bits)
         {
             // Cache-hit path is one selected-page lookup. Translation, fault
@@ -32,7 +35,7 @@ namespace PX86.GCEmulator.Memory
                 pAddr = memAddr - cached.vBase;
             else
             {
-                int translated = Translate(memAddr, false, false, out translatedEntry, out pAddr);
+                int translated = Translate(memAddr, false, false, out translatedEntry, out pAddr, AccessBytes(bits));
                 if (translated != 0) return translated;
                 memory = ref translatedEntry;
             }
@@ -118,7 +121,7 @@ namespace PX86.GCEmulator.Memory
                         uint tailOffset = pAddr + 1;
                         if ((memAddr & 0xFFF) == 0xFFF)
                         {
-                            result = Translate(memAddr + 1, false, false, out tail, out tailOffset);
+                            result = Translate(memAddr + 1, false, false, out tail, out tailOffset, 1);
                             if (result != 0) return result;
                             if (tail.ramType == RAM_TYPE_HW)
                             {
@@ -145,7 +148,7 @@ namespace PX86.GCEmulator.Memory
                     uint tailOffset = pAddr + 3;
                     if ((memAddr & 0xFFF) > 0xFFC)
                     {
-                        result = Translate(memAddr + 3, false, false, out tail, out tailOffset);
+                        result = Translate(memAddr + 3, false, false, out tail, out tailOffset, -(int)(((memAddr + 3) & 0xFFF) + 1));
                         if (result != 0) return result;
                         if (tail.ramType == RAM_TYPE_HW)
                         {
@@ -186,7 +189,7 @@ namespace PX86.GCEmulator.Memory
                 pAddr = memAddr - cached.vBase;
             else
             {
-                result = Translate(memAddr, false, false, out translatedEntry, out pAddr);
+                result = Translate(memAddr, false, false, out translatedEntry, out pAddr, bits >> 3);
                 if (result != 0) return result;
                 memory = ref translatedEntry;
             }
@@ -204,7 +207,7 @@ namespace PX86.GCEmulator.Memory
                 uint lowOffset = pAddr + 4;
                 if ((memAddr & 0xFFF) == 0xFFC)
                 {
-                    result = Translate(memAddr + 4, false, false, out second, out lowOffset);
+                    result = Translate(memAddr + 4, false, false, out second, out lowOffset, 4);
                     if (result != 0) return result;
                 }
                 uint low;
@@ -250,7 +253,7 @@ namespace PX86.GCEmulator.Memory
                 offset = address - cached.vBase;
             else
             {
-                result = Translate(address, false, false, out translatedEntry, out offset);
+                result = Translate(address, false, false, out translatedEntry, out offset, width);
                 if (result != 0) return result;
                 memory = ref translatedEntry;
             }
@@ -281,7 +284,7 @@ namespace PX86.GCEmulator.Memory
                             uint end = offset + 1;
                             if ((address & 0xFFF) == 0xFFF)
                             {
-                                result = Translate(address + 1, false, false, out next, out end);
+                                result = Translate(address + 1, false, false, out next, out end, 1);
                                 if (result != 0) return result;
                             }
                             if (next.ramType == RAM_TYPE_HW)
@@ -311,7 +314,7 @@ namespace PX86.GCEmulator.Memory
                         uint end = offset + 3;
                         if ((address & 0xFFF) > 0xFFC)
                         {
-                            result = Translate(address + 3, false, false, out next, out end);
+                            result = Translate(address + 3, false, false, out next, out end, -(int)(((address + 3) & 0xFFF) + 1));
                             if (result != 0) return result;
                         }
                         if (next.ramType == RAM_TYPE_HW)
@@ -363,7 +366,7 @@ namespace PX86.GCEmulator.Memory
                     offset = address - cached.vBase;
                 else
                 {
-                    int translated = Translate(address, false, false, out translatedEntry, out offset);
+                    int translated = Translate(address, false, false, out translatedEntry, out offset, width * 2);
                     if (translated != 0) return translated;
                     memory = ref translatedEntry;
                 }
@@ -449,7 +452,7 @@ namespace PX86.GCEmulator.Memory
                     }
                     else
                     {
-                        int translated = Translate(address, false, false, out memory, out offset);
+                        int translated = Translate(address, false, false, out memory, out offset, count - index);
                         if (translated != 0) return translated;
                     }
                 }

@@ -21,6 +21,9 @@ namespace PX86.SEGAGenesisEmulator.M68000
         {
             Array.Clear(RAM.M68000_REGISTERS);
             *runState = default;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(0);
+            BreakpointResume = null;
             SliceCycles = 0;
             SliceOverrun = 0;
 

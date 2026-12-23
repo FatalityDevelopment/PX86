@@ -689,7 +689,18 @@ namespace PX86.N64Emulator
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static bool CanRetainDecoded(X86InstructionSet instructionSet, ref ICacheEntry op)
             {
-                return CanJitDecoded(instructionSet, ref op);
+                if (!CanJitDecoded(instructionSet, ref op))
+                    return false;
+                // A word with a breakpoint is never compiled into a block: arriving at it misses
+                // to ChainRecompile, which handles the breakpoint and runs the word alone.
+                RSP rsp = _rsp;
+                if (rsp.BreakpointCount != 0)
+                {
+                    long index = (ICacheEntry*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref op) - rsp.instructionCache;
+                    if ((ulong)index < 1024 && index != _breakpointHead && rsp.Breakpoints[index].OpType != 0)
+                        return false;
+                }
+                return true;
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

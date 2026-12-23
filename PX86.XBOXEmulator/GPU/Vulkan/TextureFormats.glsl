@@ -78,7 +78,8 @@
                 uvec3 p0=uvec3(pos);
                 uint x=p0.x,y=p0.y;
                 if(bytes>=8u) {
-                    uint bw=(w+3u)/4u,block=address+(p0.z*bw*((h+3u)/4u)+(y/4u)*bw+x/4u)*bytes,sub=(y&3u)*4u+(x&3u);
+                    uint block=address+dxtBlockIndex(p0,w,z)*bytes;
+                    uint sub=(y&3u)*4u+(x&3u);
                     uint co=block+(bytes==8u?0u:8u),c0=readValue(co,2u,false),c1=readValue(co+2u,2u,false);
                     uint selector=(readValue(co+4u,4u,false)>>(sub*2u))&3u;
                     vec4 a=vec4(rgb565(c0),1),b=vec4(rgb565(c1),1),p;

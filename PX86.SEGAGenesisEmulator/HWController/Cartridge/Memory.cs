@@ -10,9 +10,16 @@ namespace PX86.SEGAGenesisEmulator.HWController
                 if (offset % SRAMStride == 0)
                     return sram[offset / SRAMStride];
             }
+            int romOffset = RomOffset(address);
+            return romOffset >= 0 ? rom[romOffset] : (byte)0xFF;
+        }
+
+        // The ROM byte a cartridge address reads under the current banking; -1 past the ROM.
+        public int RomOffset(uint address)
+        {
             if (BankedROM)
-                address = ((uint)romBanks[address >> 19] << 19) | (address & 0x7FFFF);
-            return address < ROMSize ? rom[address] : (byte)0xFF;
+                address = ((uint)romBanks[(address >> 19) & 7] << 19) | (address & 0x7FFFF);
+            return address < ROMSize ? (int)address : -1;
         }
 
         public void Write(uint address, byte value)

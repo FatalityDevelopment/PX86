@@ -27,6 +27,7 @@ namespace PX86.SEGASaturnEmulator.Memory
             {
                 byte* ram = (byte*)ExecRAM;
                 uint a = address & 0x7FFFF;
+                if (Debugger.MemoryWatches.SoundActive) Debugger.MemoryWatches.Test(Debugger.MemoryWatches.Sound, a, bits >> 3, false);
                 switch (bits)
                 {
                     case 8: value = ram[a]; return 0;
@@ -51,6 +52,7 @@ namespace PX86.SEGASaturnEmulator.Memory
             {
                 byte* ram = (byte*)ExecRAM;
                 uint a = address & 0x7FFFF;
+                if (Debugger.MemoryWatches.SoundActive) Debugger.MemoryWatches.Test(Debugger.MemoryWatches.Sound, a, bits >> 3, true, value);
                 switch (bits)
                 {
                     case 8: ram[a] = (byte)value; return 0;

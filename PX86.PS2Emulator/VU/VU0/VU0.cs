@@ -66,6 +66,11 @@ namespace PX86.PS2Emulator.VU.VU0
             // backlog at once, straight past whatever VIF has unpacked so far.
             runState->Count = Cpu.CPr[9];
 
+            // The pipe drained when the program stopped; what the EE's macros left in MAC,
+            // STATUS and CLIP since is what the program reads.
+            if (!Running)
+                FillFlagPipe(v0registers->MAC, v0registers->STATUS);
+
             Running = true;
             Stalled = false;
             MacroPipeClockValid = 0;

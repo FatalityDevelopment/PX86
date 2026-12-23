@@ -556,7 +556,7 @@ namespace PX86.NDSEmulator.ARM7
             uint original = arm7.GPr[baseRegister].u32;
             uint updated = ascending ? original + (uint)(count * 4) : original - (uint)(count * 4);
             uint address = ascending ? original + (before ? 4u : 0) : updated + (before ? 0 : 4u);
-            uint loadedPC = 0;
+            uint loadedPC = 0, loadedBase = original;
 
             int bank = (*arm7.CPSR & 31) switch
             {
@@ -576,12 +576,17 @@ namespace PX86.NDSEmulator.ARM7
                     arm7.banked[register - SP] = value;
                 else if (userRegisters && register >= 8 && register <= 12 && bank == 1)
                     arm7.banked[18 + register - 8] = value;
+                else if (register == baseRegister)
+                    loadedBase = value;
                 else
                     arm7.GPr[register].u32 = value;
 
                 address += 4;
             }
 
+            // A loaded base takes effect once every access is made (a stopped access re-runs it).
+            if ((registers & (1u << baseRegister)) != 0)
+                arm7.GPr[baseRegister].u32 = loadedBase;
             if (writeback && (registers & (1u << baseRegister)) == 0)
                 arm7.GPr[baseRegister].u32 = updated;
 
@@ -1202,8 +1207,8 @@ namespace PX86.NDSEmulator.ARM7
             uint registers = instruction.RegList;
             uint count = (uint)BitOperations.PopCount(registers);
             uint address = arm7.GPr[SP].u32 - count * 4;
-            arm7.GPr[SP].u32 = address;
 
+            // SP moves once every store is made (a stopped store re-runs the instruction).
             for (int register = 0; register < 16; register++)
             {
                 if ((registers & (1u << register)) == 0)
@@ -1213,6 +1218,7 @@ namespace PX86.NDSEmulator.ARM7
                 if (arm7.tlb.TLB_Write(address & ~3u, 32, arm7.GPr[DATA].u32) < 0) return -2;
                 address += 4;
             }
+            arm7.GPr[SP].u32 -= count * 4;
 
             return 0;
         }

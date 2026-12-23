@@ -30,6 +30,7 @@ namespace PX86.Menus
         private const uint Accent = 0x00EFB06A;
         private const uint Divider = 0x00483B32;
         private const int ConsoleStripBottom = 88;
+        private const int HeaderBottom = 21; // Exit, the stream and Settings; the consoles are below.
         private const int ListTop = 125;
         private const int LibraryHeight = 288;
         private int visibleListRows = 6;
@@ -141,6 +142,7 @@ namespace PX86.Menus
         private readonly UIButton consoleSettingsButton;
         private readonly UIButton applicationSettingsButton;
         private readonly UIButton exitButton;
+        private readonly UIButton streamButton;
         private readonly UIButton gameSettingsButton;
         private readonly UIButton addButton;
         private readonly UIButton deleteButton;
@@ -259,6 +261,7 @@ namespace PX86.Menus
         public Action<string>? SystemSettingsRequested;
         public Action? ApplicationSettingsRequested;
         public Action? ExitRequested;
+        public Action? StreamRequested;
         public Action<string, string?>? ActiveGameTitleRequested;
 
         public MainMenu() : base("MainMenu", "Library")
@@ -267,8 +270,9 @@ namespace PX86.Menus
             OpaqueBackground = true;
 
             consoleSettingsButton = new UIButton("Console Settings", new UIRect(471, 120, 158, 25), OpenSystemSettings) { MenuStyle = true };
-            applicationSettingsButton = new UIButton("Settings", new UIRect(538, 3, 95, 27), () => ApplicationSettingsRequested?.Invoke()) { MenuStyle = true };
-            exitButton = new UIButton("Exit", new UIRect(7, 3, 48, 27), () => ExitRequested?.Invoke()) { MenuStyle = true };
+            applicationSettingsButton = new UIButton("Settings", new UIRect(546, 1, 76, 20), () => ApplicationSettingsRequested?.Invoke()) { MenuStyle = true };
+            exitButton = new UIButton("Exit", new UIRect(10, 1, 48, 20), () => ExitRequested?.Invoke()) { MenuStyle = true };
+            streamButton = new UIButton("Go Live", new UIRect(278, 1, 84, 20), () => StreamRequested?.Invoke()) { Light = GoLiveLight };
             gameSettingsButton = new UIButton("Game Settings", new UIRect(471, 147, 158, 25), () => OpenGameSettings()) { MenuStyle = true };
             addButton = new UIButton("Add", new UIRect(471, 183, 158, 25), AddGame) { MenuStyle = true };
             deleteButton = new UIButton("Delete", new UIRect(471, 210, 158, 25), DeleteGame) { MenuStyle = true };
@@ -280,6 +284,7 @@ namespace PX86.Menus
             Add(consoleSettingsButton);
             Add(applicationSettingsButton);
             Add(exitButton);
+            Add(streamButton);
             Add(gameSettingsButton);
             Add(addButton);
             Add(deleteButton);
@@ -404,6 +409,7 @@ namespace PX86.Menus
 
         public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds)
         {
+            UpdateStreamButton();
             if (CrossThreadCMD.ReadAck(out bool succeeded))
             {
                 if (pendingManualInsert.HasValue)
@@ -1295,6 +1301,17 @@ namespace PX86.Menus
             return false;
         }
 
+        private const uint GoLiveLight = 0x0060C860, LiveLight = 0x004848F0, PausedLight = 0x0040B8F0;
+        private void UpdateStreamButton()
+        {
+            GameplayRecorder recorder = GameConsole.Recorder;
+            bool live = recorder.Streaming;
+            streamButton.Caption = !live ? "Go Live" : recorder.Paused ? "Paused" : "Live";
+            streamButton.Light = !live ? GoLiveLight : recorder.Paused ? PausedLight : LiveLight;
+            streamButton.Enabled = live || recorder.CanStartFromLibrary;
+            streamButton.Visible = applicationSettingsButton.Visible && recorder.OfferedInLibrary;
+        }
+
         private void DrawCarousel(UIRenderContext canvas)
         {
             if (consoles.Length == 0) return;
@@ -1312,36 +1329,30 @@ namespace PX86.Menus
                 float cx = 320 + (float)(offset * 126);
                 float w = 56 * scale, h = 43 * scale;
 
-                // Icon, label, selection marker and glow share the same center.
-                // The short gap below the icon keeps the console one visual unit.
+                // Icon, label and glow share the same center; the glow and the brighter,
+                // bold label mark the selected console.
                 if (index == selectedConsole)
-                    canvas.Glow(new UIRect(cx - 80, 0, 160, 80), console.BackColor, (float)Math.Max(0, 1 - distance / 2.5) * (console.Enabled ? 1.0f : 0.45f));
+                    canvas.Glow(new UIRect(cx - 80, 11, 160, 76), console.BackColor, (float)Math.Max(0, 1 - distance / 2.5) * (console.Enabled ? 1.0f : 0.45f));
                 // The highlighted console's own glow brightens; another one lights up in its color.
                 float lit = HighlightOf(ConsoleTarget, index, index == selectedConsole);
                 if (lit > 0)
-                    canvas.Glow(index == selectedConsole ? new UIRect(cx - 95, -8, 190, 96) : new UIRect(cx - 68, 2, 136, 72),
+                    canvas.Glow(index == selectedConsole ? new UIRect(cx - 95, 6, 190, 86) : new UIRect(cx - 68, 14, 136, 70),
                         console.BackColor, lit * (index == selectedConsole ? 1.0f : 0.9f));
-                UIRect artwork = new(cx - w / 2, 4 + (43 - h) / 2, w, h);
+                UIRect artwork = new(cx - w / 2, HeaderBottom + 1 + (43 - h) / 2, w, h);
                 if (console.Artwork == null || console.Artwork.Length == 0 ||
                     !canvas.DrawArtwork($"console:{index}", console.Artwork, artwork, alpha))
                     canvas.Fill(artwork, Mix(Header, Panel, alpha), 4);
 
                 uint ink = Mix(Background, console.Enabled ? MainText : MutedText, visibility);
                 canvas.DrawText(console.Name ?? string.Empty,
-                    new UIRect(cx - 83 * scale, 47, 166 * scale, 20),
+                    new UIRect(cx - 83 * scale, 64, 166 * scale, 20),
                     Math.Max(10, (int)Math.Round(14 * scale)), distance < 0.45, ink);
-
-                if (distance < 0.28)
-                {
-                    canvas.DrawLine(cx - 15, 75, cx + 15, 75, Accent, 2);
-                    canvas.Fill(new UIRect(cx - 2, 80, 4, 4), Accent, 4);
-                }
             }
 
             if (consoles.Length > 1)
             {
-                canvas.DrawText("‹", new UIRect(6, 22, 38, 42), 27, false, SecondaryText);
-                canvas.DrawText("›", new UIRect(596, 22, 38, 42), 27, false, SecondaryText);
+                canvas.DrawText("‹", new UIRect(6, 32, 38, 42), 27, false, SecondaryText);
+                canvas.DrawText("›", new UIRect(596, 32, 38, 42), 27, false, SecondaryText);
             }
         }
 
@@ -2079,17 +2090,17 @@ namespace PX86.Menus
                 PX86.Settings.SetValue("game_library_view_mode", 1u);
                 return true;
             }
-            if (consoles.Length > 1 && canvas.HitTest(new UIRect(0, 0, 45, ConsoleStripBottom), x, y))
+            if (consoles.Length > 1 && canvas.HitTest(new UIRect(0, HeaderBottom, 45, ConsoleStripBottom - HeaderBottom), x, y))
             {
                 ShiftConsole(-1);
                 return true;
             }
-            if (consoles.Length > 1 && canvas.HitTest(new UIRect(595, 0, 45, ConsoleStripBottom), x, y))
+            if (consoles.Length > 1 && canvas.HitTest(new UIRect(595, HeaderBottom, 45, ConsoleStripBottom - HeaderBottom), x, y))
             {
                 ShiftConsole(1);
                 return true;
             }
-            if (consoles.Length > 1 && canvas.HitTest(new UIRect(45, 0, 550, ConsoleStripBottom), x, y))
+            if (consoles.Length > 1 && canvas.HitTest(new UIRect(45, HeaderBottom, 550, ConsoleStripBottom - HeaderBottom), x, y))
             {
                 draggingConsole = true;
                 movedConsole = false;
@@ -2343,7 +2354,7 @@ namespace PX86.Menus
                 {
                     double offset = WrappedDifference(index, displayedConsole);
                     float center = 320 + (float)(offset * 126);
-                    if (!canvas.HitTest(new UIRect(center - 60, 0, 120, ConsoleStripBottom), x, y)) continue;
+                    if (!canvas.HitTest(new UIRect(center - 60, HeaderBottom, 120, ConsoleStripBottom - HeaderBottom), x, y)) continue;
 
                     int steps = Mod(index - selectedConsole, consoles.Length);
                     if (steps > consoles.Length / 2) steps -= consoles.Length;
@@ -2389,7 +2400,7 @@ namespace PX86.Menus
             if (!detailedView && selectedUnresolvedArtwork > 0 && CanRefreshArtwork() && canvas.HitTest(BatchRefreshBounds, x, y)) return true;
             if (canvas.HitTest(SortButtonBounds, x, y)) return ConsoleAvailable() && importingGame == null && savingLibrary == null && gameLibrary.Games.Length > 0;
 
-            if (consoles.Length > 1 && canvas.HitTest(new UIRect(0, 0, 640, ConsoleStripBottom), x, y)) return true;
+            if (consoles.Length > 1 && canvas.HitTest(new UIRect(0, HeaderBottom, 640, ConsoleStripBottom - HeaderBottom), x, y)) return true;
             if (canvas.HitTest(ListViewBounds, x, y)) return true;
             if (canvas.HitTest(DetailedViewBounds, x, y)) return true;
             if (!detailedView && games.Length > 0 && ConsoleAvailable() &&
@@ -2833,6 +2844,7 @@ namespace PX86.Menus
             consoleSettingsButton.Visible = libraryVisible;
             applicationSettingsButton.Visible = libraryVisible && pendingDeleteIndex < 0;
             exitButton.Visible = applicationSettingsButton.Visible;
+            UpdateStreamButton();
             applicationSettingsButton.Enabled = true;
             gameSettingsButton.Visible = libraryVisible;
             addButton.Visible = libraryVisible;

@@ -4,6 +4,8 @@ namespace PX86.GBAEmulator.HWController
     {
         private bool eeprom;
         private int eepromAddressBits;
+        // The game has addressed the chip: its size is known.
+        private bool eepromSized;
         private int eepromCommand;
         private int eepromInputBits;
         private int eepromAddress;
@@ -15,6 +17,7 @@ namespace PX86.GBAEmulator.HWController
         {
             eeprom = present;
             eepromAddressBits = 6;
+            eepromSized = false;
             eepromCommand = 0;
             eepromInputBits = 0;
             eepromAddress = 0;
@@ -40,6 +43,7 @@ namespace PX86.GBAEmulator.HWController
             else
                 return;
 
+            eepromSized = true;
             eepromCommand = 0;
             eepromInputBits = 0;
             eepromAddress = 0;

@@ -5,7 +5,6 @@ using MacroAsm = global::PX86.MacroAsm;
 using EeCpu = global::PX86.PS2Emulator.EE.EE;
 using JitICacheEntry = global::PX86.PS2Emulator.EE.EE.JitICacheEntry;
 using JitXCacheEntry = global::PX86.PS2Emulator.EE.EE.JitXCacheEntry;
-using BreakpointEntry = global::PX86.PS2Emulator.EE.EE.BreakpointEntry;
 
 namespace PX86.PS2Emulator.EE
 {
@@ -71,6 +70,7 @@ namespace PX86.PS2Emulator.EE
             // Starts a compile in the memory 'ee' executes.
             public void Begin(EeCpu cpu, JitICacheEntry* jit, JitXCacheEntry* jitX)
             {
+                global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                 ee = cpu;
                 words = cpu.execRAM;
                 baseAddress = cpu.runState->BaseAddress;

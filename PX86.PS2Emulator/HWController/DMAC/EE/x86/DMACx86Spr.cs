@@ -227,6 +227,7 @@ namespace PX86.PS2Emulator.HWController
                     {
                         // A tag in the scratchpad: CNTS/CNT go on, END ends; its ADDR the destination.
                         x.MovReg64Imm64(R8, spr);
+                        PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.MovReg64Reg64(RCX, R8); x.Add64RegReg(RCX, RDI); }, write: false);
                         x.MovReg32Reg32(RCX, RDI);
                         x.Mov32BaseIndex(RAX, R8, RCX);                        // tag0
                         x.MovMem32(X64Reg.RSP, PTag0, RAX);
@@ -433,6 +434,7 @@ namespace PX86.PS2Emulator.HWController
                         x.Test32Imm(RBP, 0x40);
                         int noTte = x.JzRel32Placeholder();
                         x.MovReg64Imm64(R8, spr);
+                        PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.MovReg64Reg64(RCX, R8); x.Add64RegReg(RCX, RDI); }, write: true);
                         for (int w = 0; w < 4; w++)
                         {
                             x.Mov32(RCX, X64Reg.RSP, PTag0 + w * 4);
@@ -811,6 +813,7 @@ namespace PX86.PS2Emulator.HWController
                 Here(x, discard);
                 x.MovReg64Imm64(RAX, spr);
                 x.Add64RegReg(RAX, RDI);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.MovReg64Reg64(RCX, RAX); }, write: true);
                 x.PxorXmm(0, 0);
                 x.MovdquStore(RAX, 0, 0);
                 x.Add32Imm(RDI, 16);
@@ -979,11 +982,13 @@ namespace PX86.PS2Emulator.HWController
                 int scratch = x.JeRel32Placeholder();
                 x.And32Imm(RCX, 0x1FFFFFFC);
                 x.MovReg64Imm64(RAX, ram);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 4); x.Add64RegReg(RCX, RAX); }, write: false);
                 x.Mov32BaseIndex(RAX, RAX, RCX);
                 ret.Add(x.JmpRel32Placeholder());
                 Here(x, scratch);
                 x.And32Imm(RCX, 0x3FFC);
                 x.MovReg64Imm64(RAX, spr);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 4); x.Add64RegReg(RCX, RAX); }, write: false);
                 x.Mov32BaseIndex(RAX, RAX, RCX);
                 ret.Add(x.JmpRel32Placeholder());
                 Here(x, vu);

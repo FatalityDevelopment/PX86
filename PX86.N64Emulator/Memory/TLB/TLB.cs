@@ -11,6 +11,11 @@ namespace PX86.N64Emulator.Memory
         private const byte Present = 1;
         private const byte Valid = 2;
         private const byte Dirty = 4;
+        // Debugger memory watches cover bytes of the page (Debugger.MemoryWatches): the compiled
+        // fast path's mode masks test these bits, so those accesses take the bus.
+        internal const byte ReadWatched = 8;
+        internal const byte WriteWatched = 16;
+        private const byte WatchFlags = ReadWatched | WriteWatched;
         public const byte Hardware = 0;
         public const byte BackingRAM = 1;
         public const byte BackingROM = 2;
@@ -36,6 +41,22 @@ namespace PX86.N64Emulator.Memory
             *Mode = Kernel;
             bus = processor.bus;
             InitializeTable();
+        }
+
+        // The physical address a 32-bit compatibility address fetches from now, for the debugger:
+        // no fault, no register written. False where nothing is mapped (or, for a write, only for
+        // reading).
+        public bool Peek(ulong address, out uint physical, bool write = false)
+        {
+            uint low = (uint)address;
+            physical = 0;
+            if (address != unchecked((ulong)(long)(int)low) && !(address == low && low < 0x80000000))
+                return false;
+            MapEntry page = table[low >> 12];
+            if ((page.Flags & Present) == 0 || (page.Flags & Valid) == 0 || write && (page.Flags & Dirty) == 0)
+                return false;
+            physical = page.Physical | (low & 0xfff);
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

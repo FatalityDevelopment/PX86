@@ -33,7 +33,7 @@ namespace PX86.XBOXEmulator.DSP
         // resuming the processor never advances the peripheral clock.
         internal int RunSlice(int budget)
         {
-            if (!NativeMode) return RunX(budget);
+            if (Interpreting) return RunX(budget);
             if (!NativeDMARequested && (budget <= 0 || !Running || Waiting)) return 0;
             int ran = RunX86Chain(budget);
             while (ran >= 0 && NativeDMARequested)

@@ -141,11 +141,21 @@ namespace PX86.SEGASaturnEmulator.HWController
             {
                 data = new(RAM.VDP2_VRAM, RAM.SIZE_VDP2_VRAM);
                 offset &= 0x7FFFF;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VDP2, offset, width, false);
+                    if (watch < 0) return watch;
+                }
             }
             else if (offset < 0x180000)
             {
                 data = new(RAM.VDP2_CRAM, RAM.SIZE_VDP2_CRAM);
                 offset &= 0xFFF;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.CRAM, offset, width, false);
+                    if (watch < 0) return watch;
+                }
             }
             else if (offset < 0x1C0000)
             {
@@ -200,12 +210,22 @@ namespace PX86.SEGASaturnEmulator.HWController
                 data = new(RAM.VDP2_VRAM, RAM.SIZE_VDP2_VRAM);
                 offset &= 0x7FFFF;
                 gpuBase = 0;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VDP2, offset, width, true, value);
+                    if (watch < 0) return watch;
+                }
             }
             else if (offset < 0x180000)
             {
                 data = new(RAM.VDP2_CRAM, RAM.SIZE_VDP2_CRAM);
                 offset &= 0xFFF;
                 gpuBase = RAM.SIZE_VDP2_VRAM;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.CRAM, offset, width, true, value);
+                    if (watch < 0) return watch;
+                }
             }
             else if (offset < 0x1C0000)
             {

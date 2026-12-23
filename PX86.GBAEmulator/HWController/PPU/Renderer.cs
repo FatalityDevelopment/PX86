@@ -295,7 +295,14 @@ namespace PX86.GBAEmulator.HWController
                         vblankCount = VBlankStartCount;
                         seconds = (double)elapsed / Stopwatch.Frequency;
                         if (vblankCount >= rateVBlanks && submittedFrames >= rateFrames)
+                        {
                             graphics.SetCaptionRates($"{(submittedFrames - rateFrames) / seconds:0.0} FPS | {(vblankCount - rateVBlanks) / seconds:0.0} VBS");
+                            if (Program.instance != null)
+                            {
+                                Program.instance.RateFps = (submittedFrames - rateFrames) / seconds;
+                                Program.instance.RateVbs = (vblankCount - rateVBlanks) / seconds;
+                            }
+                        }
                         rateTimestamp = rateNow;
                         rateVBlanks = vblankCount;
                         rateFrames = submittedFrames;

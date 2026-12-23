@@ -150,9 +150,7 @@ namespace PX86.PS2Emulator.EE
             VectorUnit0 = vu0;
             JITx86.InitializeEE(this);
 
-            //_v0Ptr = GCHandle.Alloc(VectorUnit0.v0registers, GCHandleType.Pinned);
-            _v0Ptr = GCHandle.Alloc(RAM.CPU_REGISTERS_VU0, GCHandleType.Pinned);
-            vu0RegistersPtr = (VU.VU0.VectorUnit_Registers*)_v0Ptr.AddrOfPinnedObject();
+            vu0RegistersPtr = (VU.VU0.VectorUnit_Registers*)RAM.CPU_REGISTERS_VU0;
 
             x86CtxPtr->Vu0RegistersPtr = vu0RegistersPtr;
         }

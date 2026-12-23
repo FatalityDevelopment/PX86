@@ -14,6 +14,10 @@ namespace PX86.GCEmulator.HWController
             public string Path = string.Empty;
             public bool Folder;
             public bool Dirty;
+            // Changes stay in memory: its file is never written.
+            public bool ReadOnly;
+            // In an empty slot: the card on its way in, when BusyCycles run out (0: at the next reset).
+            public Card? Next;
             public byte Command;
             public byte Status = 0xC1;
             public byte Interrupt;
@@ -28,10 +32,15 @@ namespace PX86.GCEmulator.HWController
         // The EXI controller only accesses the resident flash image.
         public static void OpenMemoryCard(int slot, bool folder, string path)
         {
-            Card card = memoryCards[slot];
-            card.Folder = folder;
-            card.Path = path;
-            card.FileNames.Clear();
+            memoryCards[slot] = ReadCard(slot, folder, path);
+            ResetCardProtocol(slot);
+            SetCardFlashID(slot);
+            RAM.HW_REGS[BASE + slot * 5] |= 0x1000u; // EXI card-inserted indication
+        }
+
+        private static Card ReadCard(int slot, bool folder, string path)
+        {
+            Card card = new() { Folder = folder, Path = path };
             if (folder)
             {
                 Directory.CreateDirectory(path);
@@ -65,47 +74,137 @@ namespace PX86.GCEmulator.HWController
                     card.Dirty = true;
                 }
             }
-            ResetCardProtocol(slot);
-            SetCardFlashID(slot);
-            RAM.HW_REGS[BASE + slot * 5] |= 0x1000u; // EXI card-inserted indication
+            // Cards formatted here for slot 2 once had its number as their device ID.
+            if (Get16(card.Image, 0x20) == 1 && ValidBlockChecksum(card.Image, 0, 0x1FC, 0x1FC))
+            {
+                Put16(card.Image, 0x20, 0);
+                Checksum(card.Image, 0, 0x1FC, 0x1FC);
+            }
+            return card;
         }
 
         public static void CloseMemoryCards()
         {
-            for (int slot = 0; slot < 2; slot++)
+            for (int slot = 0; slot < 2; slot++) FlushMemoryCard(slot);
+        }
+
+        public static void FlushMemoryCard(int slot)
+        {
+            Card card = memoryCards[slot];
+            if (card.Image.Length == 0 || !card.Dirty || card.ReadOnly) return;
+            if (card.Folder)
+                ExportGci(card);
+            else
             {
-                Card card = memoryCards[slot];
-                if (card.Image.Length == 0 || !card.Dirty) continue;
-                if (card.Folder)
-                    ExportGci(card);
-                else
-                {
-                    string? parent = Path.GetDirectoryName(card.Path);
-                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                    string temporary = card.Path + ".tmp";
-                    File.WriteAllBytes(temporary, card.Image);
-                    File.Move(temporary, card.Path, true);
-                }
-                card.Dirty = false;
+                string? parent = Path.GetDirectoryName(card.Path);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                string temporary = card.Path + ".tmp";
+                File.WriteAllBytes(temporary, card.Image);
+                File.Move(temporary, card.Path, true);
             }
+            card.Dirty = false;
+        }
+
+        // The card in a slot (Size 0: none).
+        public static (string Path, bool Folder, int Size, bool ReadOnly) MemoryCard(int slot)
+        {
+            Card card = memoryCards[slot];
+            return (card.Path, card.Folder, card.Image.Length, card.ReadOnly);
+        }
+
+        // A formatted, empty card in a file (or folder) of its own.
+        public static void CreateMemoryCard(int slot, bool folder, string path, int size)
+        {
+            Card card = new() { Folder = folder, Path = path, Image = new byte[size] };
+            FormatCard(card.Image, slot);
+            if (folder)
+            {
+                Directory.CreateDirectory(path);
+                ExportGci(card);
+                return;
+            }
+            using FileStream file = new(path, FileMode.CreateNew, FileAccess.Write);
+            file.Write(card.Image);
+        }
+
+        // Out of a slot, its writes in its file first. The console sees the connection change (EXT)
+        // and its interrupt (EXTINT), if it asked for one.
+        public static void EjectMemoryCard(int slot)
+        {
+            FlushMemoryCard(slot);
+            memoryCards[slot] = new();
+            ResetCardProtocol(slot);
+            CardConnection(slot);
+        }
+
+        private static void CardConnection(int slot)
+        {
+            ref uint status = ref RAM.HW_REGS[BASE + slot * 5];
+            status = (memoryCards[slot].Image.Length != 0 ? status | 0x1000u : status & ~0x1000u) | 0x800u;
+        }
+
+        // Into a slot, whatever is there taken out first. Between the two the console sees the slot
+        // empty for half a second, as when a hand changes the cards. The Dolphin OS holds a card
+        // broken (and offers to format it) when it was not formatted in this slot, unless the
+        // console's SRAM knew it at the boot: such a card waits for the next reset.
+        public static void InsertMemoryCard(int slot, bool folder, string path, bool readOnly, bool game)
+        {
+            Card other = memoryCards[1 - slot];
+            if (string.Equals((other.Next ?? other).Path, path, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("That card is in the other slot.");
+            FlushMemoryCard(slot);
+            Card card = ReadCard(slot, folder, path);
+            if (!folder && !Formatted(card.Image)) throw new InvalidDataException("That is not a memory card image.");
+            card.ReadOnly = readOnly;
+            EjectMemoryCard(slot);
+            if (!game)
+            {
+                memoryCards[slot] = card;
+                SetCardFlashID(slot);
+                CardConnection(slot);
+                return;
+            }
+            memoryCards[slot].Next = card;
+            if (KnownFlashID(card.Image, slot)) memoryCards[slot].BusyCycles = 243000000;
+        }
+
+        // A card's system block, or a card never formatted.
+        private static bool Formatted(byte[] image) =>
+            ValidBlockChecksum(image, 0, 0x1FC, 0x1FC) || image.AsSpan(0, 512).IndexOfAnyExcept(image[0]) < 0 && image[0] is 0 or 0xFF;
+
+        // The flash ID a card was formatted with: its serial number less a sequence from the time.
+        private static void CardFlashID(byte[] header, Span<byte> id)
+        {
+            ulong seed = BinaryPrimitives.ReadUInt64BigEndian(header.AsSpan(12, 8));
+            for (int i = 0; i < 12; i++)
+            {
+                seed = unchecked(seed * 0x41C64E6DuL + 0x3039uL) >> 16;
+                id[i] = unchecked((byte)(header[i] - (byte)seed));
+                seed = (unchecked(seed * 0x41C64E6DuL + 0x3039uL) >> 16) & 0x7FFF;
+            }
+        }
+
+        private static bool KnownFlashID(byte[] header, int slot)
+        {
+            Span<byte> id = stackalloc byte[12];
+            CardFlashID(header, id);
+            return id.SequenceEqual(RAM.SRAM.AsSpan(0x14 + slot * 12, 12));
         }
 
         private static void SetCardFlashID(int slot)
         {
-            byte[] header = memoryCards[slot].Image;
-            ulong seed = BinaryPrimitives.ReadUInt64BigEndian(header.AsSpan(12, 8));
+            Span<byte> id = stackalloc byte[12];
+            CardFlashID(memoryCards[slot].Image, id);
             byte checksum = 0;
             for (int i = 0; i < 12; i++)
             {
-                seed = unchecked(seed * 0x41C64E6DuL + 0x3039uL) >> 16;
-                byte value = unchecked((byte)(header[i] - (byte)seed));
+                byte value = id[i];
                 if (RAM.SRAM[0x14 + slot * 12 + i] != value)
                 {
                     RAM.SRAM[0x14 + slot * 12 + i] = value;
                     SRAMDirty = true;
                 }
                 checksum = unchecked((byte)(checksum + value));
-                seed = (unchecked(seed * 0x41C64E6DuL + 0x3039uL) >> 16) & 0x7FFF;
             }
             byte check = (byte)(checksum ^ 0xFF);
             if (RAM.SRAM[0x3A + slot] != check)
@@ -136,11 +235,15 @@ namespace PX86.GCEmulator.HWController
         {
             Array.Fill(bytes, (byte)0xFF);
             Array.Clear(bytes, 0, 0x20);
-            RandomNumberGenerator.Fill(bytes.AsSpan(0, 12));
             ulong formatSeconds = (ulong)Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 946684800);
             BinaryPrimitives.WriteUInt64BigEndian(bytes.AsSpan(12, 8), formatSeconds * 40500000UL);
-            bytes[0x20] = 0;
-            bytes[0x21] = (byte)slot;
+            // Formatted by this console, with the flash ID its SRAM has for the slot (a new one if none).
+            Span<byte> id = stackalloc byte[12], sequence = stackalloc byte[12];
+            RAM.SRAM.AsSpan(0x14 + slot * 12, 12).CopyTo(id);
+            if (id.IndexOfAnyExcept((byte)0) < 0) RandomNumberGenerator.Fill(id);
+            CardFlashID(bytes, sequence); // of a serial of zeros
+            for (int i = 0; i < 12; i++) bytes[i] = unchecked((byte)(id[i] - sequence[i]));
+            Put16(bytes, 0x20, 0); // device ID: the OS holds any other for a broken card, in both slots
             Put16(bytes, 0x22, (ushort)(bytes.Length / 131072));
             Put16(bytes, 0x24, 0); // Western character set
             Put16(bytes, 0x1FA, 0);
@@ -346,6 +449,12 @@ namespace PX86.GCEmulator.HWController
                     continue;
                 }
                 card.BusyCycles = 0;
+                if (card.Next != null)
+                {
+                    memoryCards[slot] = card.Next;
+                    CardConnection(slot);
+                    continue;
+                }
                 card.Status = (byte)((card.Status & ~0x80) | 1);
                 if (card.Interrupt != 0) RAM.HW_REGS[BASE + slot * 5] |= 2;
             }

@@ -69,6 +69,7 @@ namespace PX86.GCEmulator.HWController
             if ((previous & 0x800) != 0 && (value & 0x800) == 0)
             {
                 RAM.ResolveGpuWrites(0x01000000, 1024);
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(0x01000000, 1024, false);
                 for (int index = 0; index < 512; index++)
                 {
                     uint word = RAM.MAIN_RAM[0x01000000 / 4 + index / 2];

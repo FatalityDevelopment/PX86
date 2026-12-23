@@ -55,6 +55,7 @@ namespace PX86.N64Emulator
                 }
             }
 
+            if (Tracing) Program.instance!.Grpc.Executed(1, State->PC);
             singleIssue = Issue.IsBranch(decoded.Raw32);
             State->PC = (State->PC + 4) & 0xffc;
             execTable[decoded.Index](this, ref decoded);
@@ -65,6 +66,8 @@ namespace PX86.N64Emulator
         public int Exec1(SessionRecorder? sRec = null, bool sRecLoopMode = false, bool sRecAllowInts = true)
         {
             if ((State->Status & 1) != 0) return 1;
+            // A debugger step runs the word a stop held at: its resume is spent.
+            BreakpointResume = null;
             int result = Run(1, true, sRec, sRecLoopMode, sRecAllowInts);
             return result < 0 ? result : 0;
         }
@@ -79,6 +82,11 @@ namespace PX86.N64Emulator
             while (executed < sliceLimit && (State->Status & 1) == 0)
             {
                 uint pc = State->PC;
+                if (!step && BreakpointCount != 0 && Breakpoints[pc >> 2].OpType != 0)
+                {
+                    int handled = HandleBreakpoint(Breakpoints + (pc >> 2));
+                    if (handled < 0) return handled;
+                }
                 ref var first = ref instructionCache[pc >> 2];
                 int result = Decode(pc, ref first);
                 if (result < 0)
@@ -95,6 +103,7 @@ namespace PX86.N64Emulator
                 Issue issue = Issue.Decode(first);
                 ref var next = ref instructionCache[((pc + 4) & 0xffc) >> 2];
                 bool pair = !step && !singleIssue && !taken && pc != 0xffc &&
+                    (BreakpointCount == 0 || Breakpoints[(pc >> 2) + 1].OpType == 0) &&
                     Decode(pc + 4, ref next) == 0 && Issue.CanPair(first, next);
                 if (pair) issue = issue.With(Issue.Decode(next));
 

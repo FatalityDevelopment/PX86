@@ -11,6 +11,24 @@ namespace PX86.PS2Emulator.EE
 {
     public unsafe partial class EE
     {
+        //==================================================================== Performance counters
+        // COP0 register 25 is three registers, selected by the low bits of the instruction:
+        // PCCR (MFPS/MTPS), PCR0 and PCR1 (MFPC/MTPC). PCCR lives in CPr[25]; the counters in
+        // the reserved slots 26 and 27. A counter that is running on processor cycles holds
+        // PCR - COUNT, so it follows COUNT exactly with nothing to update; a stopped one holds
+        // PCR itself. Every write that starts, stops or renumbers COUNT converts between them.
+        public const int PCCR = 25;
+        public const int PCR0 = 26;
+        public const uint PCCR_WRITABLE = 0x800FFBFE;
+
+        // CTE plus the counter's event field, and the value they have when it counts cycles.
+        public static uint PerfEventMask(int n) => n == 0 ? 0x800003E0u : 0x800F8000u;
+        public static uint PerfCyclesEvent(int n) => n == 0 ? 0x80000020u : 0x80008000u;
+        // The counter's EXL/K/S/U enables: with none set it never counts.
+        public static uint PerfModeMask(int n) => n == 0 ? 0x0000001Eu : 0x00007800u;
+
+        private bool PerfCountsCycles(int n) =>
+            (CPr[PCCR] & PerfEventMask(n)) == PerfCyclesEvent(n) && (CPr[PCCR] & PerfModeMask(n)) != 0;
 
         //==================================================================== COP0
         public static int _MFC0(EE cpu, ref R5900.ICacheEntry op){
@@ -46,8 +64,19 @@ namespace PX86.PS2Emulator.EE
                 case 24: // Breakpoint/debug
                     break;
 
-                case 25: // Performance counter area
-                    cpu.GPr[rt].s64_1 = (int)cpu.CPr[25];
+                case PCCR: // Performance counters
+                    if ((op.u32 & 1) == 0)
+                        cpu.GPr[rt].s64_1 = (int)cpu.CPr[PCCR];
+                    else
+                    {
+                        int n = (int)(op.u32 >> 1) & 1;
+                        cpu.GPr[rt].s64_1 = (int)(cpu.CPr[PCR0 + n] + (cpu.PerfCountsCycles(n) ? cpu.CPr[9] : 0));
+                    }
+                    break;
+
+                case PCR0: // Reserved
+                case PCR0 + 1:
+                    cpu.GPr[rt].s64_1 = 0;
                     break;
 
                 default:
@@ -82,6 +111,10 @@ namespace PX86.PS2Emulator.EE
                         cpu.VectorUnit1.runState->Count += countJump;
                     // The EE timers are owed COUNT - LastEECount: the same jump keeps that unchanged.
                     *(uint*)PX86.PS2Emulator.HWController.EETimers.LastEECountAddress += countJump;
+                    // Running performance counters are kept against COUNT too.
+                    for (int n = 0; n < 2; n++)
+                        if (cpu.PerfCountsCycles(n))
+                            cpu.CPr[PCR0 + n] -= countJump;
 
                     cpu.CPr[9] = value;
                     ConsoleOutput.PrintLine(ConsoleColor.Red, $"MTC0 COUNT: {value:X8}");
@@ -107,8 +140,26 @@ namespace PX86.PS2Emulator.EE
                 case 24: // Breakpoint/debug
                     break;
 
-                case 25: // Performance counters
-                    cpu.CPr[25] = value;
+                case PCCR: // Performance counters
+                    if ((op.u32 & 1) == 0)
+                    {
+                        for (int n = 0; n < 2; n++)
+                            if (cpu.PerfCountsCycles(n))
+                                cpu.CPr[PCR0 + n] += cpu.CPr[9];
+                        cpu.CPr[PCCR] = value & PCCR_WRITABLE;
+                        for (int n = 0; n < 2; n++)
+                            if (cpu.PerfCountsCycles(n))
+                                cpu.CPr[PCR0 + n] -= cpu.CPr[9];
+                    }
+                    else
+                    {
+                        int n = (int)(op.u32 >> 1) & 1;
+                        cpu.CPr[PCR0 + n] = value - (cpu.PerfCountsCycles(n) ? cpu.CPr[9] : 0);
+                    }
+                    break;
+
+                case PCR0: // Reserved
+                case PCR0 + 1:
                     break;
 
                 default:

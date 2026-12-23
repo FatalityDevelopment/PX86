@@ -47,18 +47,44 @@ namespace PX86.SEGASaturnEmulator.HWController
             sh2Slave.tlb.onChip = slaveOnChip;
         }
 
+        // A sound advance a 68000 breakpoint stopped (soundResumeStep = 0: none): the clocks
+        // left, the step it was in and the 68000 cycles of that step still to run.
+        internal int soundResumeCycles, soundResumeStep;
+        internal long soundResumeRun;
+
         public int AdvanceSound(int cycles)
         {
             uint clock = vdp2.Clock;
+            bool resume = soundResumeStep != 0;
+            if (resume) cycles = soundResumeCycles;
             while (cycles > 0)
             {
-                int step = Math.Min(cycles, scsp.CyclesUntilSample(clock));
-                soundPhase += (long)step * 11289600;
-                long soundCycles = soundPhase / clock;
-                soundPhase %= clock;
+                int step;
+                long soundCycles;
+                if (resume)
+                {
+                    step = soundResumeStep;
+                    soundCycles = soundResumeRun;
+                    soundResumeStep = 0;
+                    resume = false;
+                }
+                else
+                {
+                    step = Math.Min(cycles, scsp.CyclesUntilSample(clock));
+                    soundPhase += (long)step * 11289600;
+                    soundCycles = soundPhase / clock;
+                    soundPhase %= clock;
+                }
                 if (smpc.SoundEnabled && soundCycles != 0)
                 {
                     long result = m68000.RunX(soundCycles);
+                    if (result == M68000Processor.BreakPointOperation)
+                    {
+                        soundResumeCycles = cycles;
+                        soundResumeStep = step;
+                        soundResumeRun = soundCycles - m68000.BreakpointClocks;
+                        return (int)result;
+                    }
                     if (result < 0) return (int)result;
                 }
                 int sampleResult = scsp.Advance(step, clock);

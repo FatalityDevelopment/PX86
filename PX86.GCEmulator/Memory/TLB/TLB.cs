@@ -49,7 +49,10 @@ namespace PX86.GCEmulator.Memory
             dspDataMapPointer = (MapEntry*)dspDataMapPin.AddrOfPinnedObject();
         }
 
-        public int Translate(uint address, bool write, bool instruction, out MapEntry entry, out uint offset)
+        // watch: a data access's bytes for the debugger's memory watches (0: none; > 0 the
+        // bytes from address, < 0 the -watch bytes ending at it, within its page). A watched
+        // byte returns BreakPointOperation: the Gekko stops before the access.
+        public int Translate(uint address, bool write, bool instruction, out MapEntry entry, out uint offset, int watch = 0)
         {
             offset = 0;
             uint msr = *cpu.MSR;
@@ -72,7 +75,8 @@ namespace PX86.GCEmulator.Memory
                 {
                     offset = address - entry.vBase;
                     ResolveGpuPage(entry.pBase + offset);
-                    return 0;
+                    return watch != 0 && entry.backingIndex == 0 && Debugger.MemoryWatches.Active
+                        ? Debugger.MemoryWatches.Cpu(offset, watch, write) : 0;
                 }
                 fault = entry.mem32 == null ? FAULT_TRANSLATION : FAULT_PROTECTION;
             }
@@ -87,7 +91,8 @@ namespace PX86.GCEmulator.Memory
                 {
                     offset = address - entry.vBase;
                     ResolveGpuPage(entry.pBase + offset);
-                    return 0;
+                    return watch != 0 && entry.backingIndex == 0 && Debugger.MemoryWatches.Active
+                        ? Debugger.MemoryWatches.Cpu(offset, watch, write) : 0;
                 }
             }
 
@@ -205,6 +210,7 @@ namespace PX86.GCEmulator.Memory
                         entry.flags = (entry.flags & (instruction || write ? 5u : 1u)) | (user ? 8u : 0u) | (version << 4);
                         if (!instruction && entry.ramType == RAM_TYPE_HW) entry.flags |= FLAG_SLOW;
                         if (!instruction && GpuPendingPage(physical >> 12)) entry.flags |= FLAG_SLOW;
+                        if (!instruction && WatchedPage(physical >> 12, write)) entry.flags |= FLAG_SLOW;
                         if (write)
                         {
                             if (CodePageMap != null && CodePageMap[physical >> 12] != 0) entry.flags |= FLAG_SLOW;
@@ -213,7 +219,8 @@ namespace PX86.GCEmulator.Memory
                         else if (!instruction) RecordReadAlias(physical >> 12, page);
                         selected[page] = entry;
                         NoteCachedTranslation(page);
-                        return 0;
+                        return watch != 0 && entry.backingIndex == 0 && Debugger.MemoryWatches.Active
+                            ? Debugger.MemoryWatches.Cpu(offset, watch, write) : 0;
                     }
                 }
             }

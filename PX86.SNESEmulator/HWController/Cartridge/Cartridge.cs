@@ -25,6 +25,11 @@ namespace PX86.SNESEmulator.HWController
         public string Title = string.Empty;
         public string? SaveFile;
         public bool Dirty;
+        // A file given in place of the game's own, for this session: taken at the next launch.
+        private (string Path, bool ReadOnly)? nextSave;
+        public bool SaveReadOnly { get; private set; }
+        // The header's chip set says whether a battery keeps the RAM.
+        public bool Battery => SRAMSize != 0 && (Chipset & 15) is 2 or 5 or 6 or 9 or 10;
 
         public Cartridge(Bus memory)
         {
@@ -61,14 +66,15 @@ namespace PX86.SNESEmulator.HWController
 
             string hash = Convert.ToHexString(MD5.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(path))));
             SaveFile = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Super Nintendo", "RomData", hash + ".bin");
+            SaveReadOnly = false;
+            nextSave = null;
             Dirty = false;
             if (SRAMSize == 0 || !File.Exists(SaveFile))
                 return 0;
 
             try
             {
-                using FileStream save = new(SaveFile, FileMode.Open, FileAccess.Read, FileShare.Read);
-                save.ReadExactly(SRAM.AsSpan(0, (int)Math.Min(save.Length, SRAMSize)));
+                ReadSave(SaveFile);
             }
             catch (IOException)
             {
@@ -187,17 +193,51 @@ namespace PX86.SNESEmulator.HWController
             Dirty = false;
         }
 
-        public int Save()
+        private void ReadSave(string path)
         {
-            if (!Dirty || SRAMSize == 0 || SaveFile == null)
-                return 0;
+            using FileStream save = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            save.ReadExactly(SRAM.AsSpan(0, (int)Math.Min(save.Length, SRAMSize)));
+        }
 
+        // The save into its file when it changed (create: or when it has no file yet).
+        public void WriteSave(bool create)
+        {
+            if (SRAMSize == 0 || SaveFile == null || SaveReadOnly) return;
+            if (!Dirty && !(create && !File.Exists(SaveFile))) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(SaveFile)!);
+            using (FileStream file = new(SaveFile, FileMode.Create, FileAccess.Write, FileShare.None))
+                file.Write(SRAM.AsSpan(0, SRAMSize));
+            Dirty = false;
+        }
+
+        public void InsertSave(string path, bool readOnly) => nextSave = (path, readOnly);
+
+        // At a launch, with the console off: the save a debugger gave goes in, the old one to its
+        // own file first (it stays when it cannot be written).
+        public void ChangeSave()
+        {
+            if (nextSave is not { } next) return;
+            nextSave = null;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(SaveFile)!);
-                using (FileStream file = new(SaveFile, FileMode.Create, FileAccess.Write, FileShare.None))
-                    file.Write(SRAM.AsSpan(0, SRAMSize));
+                WriteSave(false);
+                SRAM.AsSpan(0, SRAMSize).Clear();
+                SaveFile = next.Path;
+                SaveReadOnly = next.ReadOnly;
                 Dirty = false;
+                ReadSave(SaveFile);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "SNES cartridge save not changed: " + ex.Message);
+            }
+        }
+
+        public int Save()
+        {
+            try
+            {
+                WriteSave(false);
             }
             catch (IOException)
             {

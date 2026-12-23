@@ -16,7 +16,7 @@ namespace PX86.PS2Emulator.VU.VU1
     {
         // smartV2 Q result due (PendingQValid set, the countdown run out): what SmartAge's
         // CommitQ does -- Q, its D/I STATUS bits into STATUS and the four STATUS pipe
-        // entries, PendingQValid cleared. Two scratch registers.
+        // entries, PendingQValid cleared. Two scratch registers, XMM0 and XMM1.
         private static void EmitInlineCommitQ(X64Emitter x, X64Reg bits, X64Reg tmp)
         {
             x.Mov32(tmp, Reg.State, St.PendingQ);
@@ -27,13 +27,12 @@ namespace PX86.PS2Emulator.VU.VU1
             x.And32Imm(tmp, 0xFCF);
             x.Or32RegReg(tmp, bits);
             x.MovMem32(Reg.Vu, Vu.STATUS, tmp);
-            for (int k = 0; k < 4; k++)
-            {
-                x.Mov32(tmp, Reg.Vu, Vu.StatusPipe + 4 * k);
-                x.And32Imm(tmp, 0xFCF);
-                x.Or32RegReg(tmp, bits);
-                x.MovMem32(Reg.Vu, Vu.StatusPipe + 4 * k, tmp);
-            }
+            x.MovdXmmFromReg32(0, bits);
+            x.Pshufd(0, 0, 0);
+            x.MovdquLoad(1, Reg.Vu, Vu.StatusPipe);
+            x.PandMem(1, Reg.Routines, SmartV2NearStatusKeep);
+            x.PorXmm(1, 0);
+            x.MovdquStore(Reg.Vu, Vu.StatusPipe, 1);
             x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
         }
 
@@ -3762,43 +3761,45 @@ namespace PX86.PS2Emulator.VU.VU1
                     // countdowns, saturating -- with no call. A Q result finishing now (or a
                     // gap past 2^31) calls the routine, which publishes it; nothing has been
                     // written by then.
-                    var slow = new System.Collections.Generic.List<int>(2);
                     x.MovReg64Reg64(RAX, RCX);
                     x.Sub64(RAX, Reg.State, St.SmartAgeCycle);
                     int noGap = x.JbeRel32Placeholder();
                     x.Cmp64Imm(RAX, 0x7FFFFFFF);
-                    slow.Add(x.JaRel32Placeholder());
+                    int longGap = x.JaRel32Placeholder();
                     x.MovMem64(Reg.State, St.SmartAgeCycle, RCX);
-                    x.Mov32(RDX, Reg.State, St.PBusy);
-                    x.Cmp32Imm(RDX, 0);
-                    int pIdle = x.JleRel32Placeholder();
-                    x.Sub32RegReg(RDX, RAX);
-                    int pStill = x.JgRel32Placeholder();
-                    x.Xor32RegReg(RDX, RDX);
-                    x.PatchRel32(pStill, x.Position);
-                    x.MovMem32(Reg.State, St.PBusy, RDX);
-                    x.PatchRel32(pIdle, x.Position);
-                    x.Mov32(RDX, Reg.State, St.QBusy);
-                    x.Cmp32Imm(RDX, 0);
-                    int qIdle = x.JleRel32Placeholder();
-                    x.Sub32RegReg(RDX, RAX);
+                    x.CmpMem32Imm8(Reg.State, St.PBusy, 0);
+                    int pBusy = x.JgRel32Placeholder();
+                    int pAged = x.Position;
+                    int qIdle = -1;
+                    if (!upperReadsQ || lowerAges)       // otherwise Q was just seen busy
+                    {
+                        x.CmpMem32Imm8(Reg.State, St.QBusy, 0);
+                        qIdle = x.JleRel32Placeholder();
+                    }
+                    x.Sub32MemReg(Reg.State, St.QBusy, RAX);
                     int qStill = x.JgRel32Placeholder();
                     // Q runs out: zero it and publish a result that is due.
                     x.MovMem32Imm32(Reg.State, St.QBusy, 0);
                     x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
                     int noResult = x.JzRel32Placeholder();
                     EmitInlineCommitQ(x, RAX, RDX);
-                    x.PatchRel32(noResult, x.Position);
-                    int qDone = x.JmpRel32Placeholder();
-                    x.PatchRel32(qStill, x.Position);
-                    x.MovMem32(Reg.State, St.QBusy, RDX);
-                    x.PatchRel32(qDone, x.Position);
-                    x.PatchRel32(qIdle, x.Position);
-                    int aged = x.JmpRel32Placeholder();
-                    foreach (int j in slow) x.PatchRel32(j, x.Position);
-                    EmitCallRoutine(x, SmartAgeSlot);
-                    x.PatchRel32(aged, x.Position);
-                    x.PatchRel32(noGap, x.Position);
+                    int aged = x.Position;
+                    x.PatchRel32(noResult, aged);
+                    x.PatchRel32(qStill, aged);
+                    if (qIdle >= 0) x.PatchRel32(qIdle, aged);
+                    x.PatchRel32(noGap, aged);
+                    x.AddColdPath(longGap, c =>
+                    {
+                        EmitCallRoutine(c, SmartAgeSlot);
+                        c.PatchRel32(c.JmpRel32Placeholder(), aged);
+                    });
+                    x.AddColdPath(pBusy, c =>
+                    {
+                        c.Sub32MemReg(Reg.State, St.PBusy, RAX);
+                        c.PatchRel32(c.JgRel32Placeholder(), pAged);
+                        c.MovMem32Imm32(Reg.State, St.PBusy, 0);
+                        c.PatchRel32(c.JmpRel32Placeholder(), pAged);
+                    });
                 }
                 else
                     EmitCallRoutine(x, SmartAgeSlot);

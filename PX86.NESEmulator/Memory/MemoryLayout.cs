@@ -10,6 +10,10 @@ namespace PX86.NESEmulator.Memory
         public const int ICACHE = (Palette + RAM.SIZE_Palette + 63) & ~63;
 
         public const int ICACHE_ENTRIES = 0x800 + 0x2000;
-        public static readonly nuint TOTAL = (nuint)(ICACHE + ICACHE_ENTRIES * sizeof(M6502.ICacheEntry));
+        // Debugger breakpoints: one entry per executable byte of work RAM, PRG-RAM and PRG-ROM.
+        public const int BREAKPOINT_WRAM = 0, BREAKPOINT_PRG_RAM = 0x800, BREAKPOINT_PRG_ROM = BREAKPOINT_PRG_RAM + 0x20000;
+        public const int BREAKPOINT_ENTRIES = BREAKPOINT_PRG_ROM + 0x100000;
+        public static readonly int BREAKPOINTS = (ICACHE + ICACHE_ENTRIES * sizeof(M6502.ICacheEntry) + 63) & ~63;
+        public static readonly nuint TOTAL = (nuint)(BREAKPOINTS + BREAKPOINT_ENTRIES * sizeof(BreakpointEntry));
     }
 }

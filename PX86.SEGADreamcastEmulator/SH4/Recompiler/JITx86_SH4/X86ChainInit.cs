@@ -399,6 +399,16 @@ namespace PX86.SEGADreamcastEmulator.SH4
             int exception = x.Position;
             labels[exception] = "exception";
             x.MovReg64Reg64(RSP, frame);
+            // A memory watch's stop in a delay slot holds at the branch, which runs again: its
+            // clock goes back.
+            x.Cmp32Imm(RAX, BreakPointOperation);
+            int notWatchStop = x.JnzRel32Placeholder();
+            x.Test32RegReg(R9, R9);
+            int notSlotStop = x.JlRel32Placeholder();
+            x.MovReg32Reg32(R8, R9);
+            x.Lea64(count, count, -1);
+            x.PatchRel32(notWatchStop, x.Position);
+            x.PatchRel32(notSlotStop, x.Position);
             x.MovMem32(state, RunStateGlobalIndexOffset, R8);
             x.Cmp32Imm(RAX, ExceptionCode);
             int exceptionError = x.JgRel32Placeholder();
@@ -610,6 +620,12 @@ namespace PX86.SEGADreamcastEmulator.SH4
                 toDevice.Add(x.JzRel32Placeholder());
                 x.MovReg32Reg32(RCX, RDX);
                 x.And32Imm(RCX, RAM.SIZE_MAIN_RAM - 1);
+                // A page a write watch covers: the managed store tests it.
+                x.MovReg32Reg32(R8, RCX);
+                x.Shr32Imm(R8, 12);
+                x.MovReg64Imm64(R11, (long)MainWatched);
+                x.TestMem8Imm8BaseIndex(R11, R8, 0, 2);
+                toDevice.Add(x.JnzRel32Placeholder());
                 x.MovReg32Reg32(R8, RCX);
                 x.Shr32Imm(R8, 6);
                 x.MovReg64Imm64(R11, (long)CodeLineTable);

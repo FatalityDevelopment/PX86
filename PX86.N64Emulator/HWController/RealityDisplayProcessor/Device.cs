@@ -68,7 +68,6 @@ namespace PX86.N64Emulator.HWController
                     string? name = Marshal.PtrToStringUTF8((IntPtr)extension.extensionName);
                     hostImport |= name == "VK_EXT_external_memory_host";
                     presentation |= name == "VK_KHR_swapchain";
-                    diagShaderInfoAvailable |= name == "VK_AMD_shader_info"; // DIAG
                 }
                 if (!hostImport || !presentation)
                     continue;
@@ -142,23 +141,15 @@ namespace PX86.N64Emulator.HWController
             var properties13 = new VkPhysicalDeviceVulkan13Properties();
             var properties2 = new VkPhysicalDeviceProperties2 { pNext = &properties13 };
             instanceApi.vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
-            uint wave = 32;
-            string? waveSetting = Environment.GetEnvironmentVariable("PX86_N64_WAVE"); // DIAG: 32, 64 or 0 (driver's choice)
-            if (waveSetting != null && uint.TryParse(waveSetting, out uint parsedWave))
-                wave = parsedWave;
-            tileSubgroupSize = supported13.subgroupSizeControl && wave != 0 &&
+            tileSubgroupSize = supported13.subgroupSizeControl &&
                 (properties13.requiredSubgroupSizeStages & VkShaderStageFlags.Compute) != 0 &&
-                properties13.minSubgroupSize <= wave && wave <= properties13.maxSubgroupSize ? wave : 0u;
+                properties13.minSubgroupSize <= 32 && 32 <= properties13.maxSubgroupSize ? 32u : 0u;
             var enabled13 = new VkPhysicalDeviceVulkan13Features
             {
                 synchronization2 = true,
                 subgroupSizeControl = tileSubgroupSize != 0
             };
-            // DIAG: PX86_N64_SHADERINFO=1 enables VK_AMD_shader_info (register/ISA dump per pipeline).
-            diagShaderInfo = diagShaderInfoAvailable && Environment.GetEnvironmentVariable("PX86_N64_SHADERINFO") == "1";
-            using var deviceExtensions = new VkStringArray(diagShaderInfo
-                ? ["VK_KHR_swapchain", "VK_EXT_external_memory_host", "VK_AMD_shader_info"]
-                : ["VK_KHR_swapchain", "VK_EXT_external_memory_host"]);
+            using var deviceExtensions = new VkStringArray(["VK_KHR_swapchain", "VK_EXT_external_memory_host"]);
             var deviceInfo = new VkDeviceCreateInfo
             {
                 pNext = &enabled13,

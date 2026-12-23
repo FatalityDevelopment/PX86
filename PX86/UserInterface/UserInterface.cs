@@ -81,6 +81,8 @@ namespace PX86
             Register(appSettings);
             mainMenu.ApplicationSettingsRequested = () => Show(appSettings.Name);
             mainMenu.ExitRequested = window.RequestClose;
+            mainMenu.StreamRequested = ShowGoLive;
+            Register(new GoLiveMenu(this));
             window.SetUserInterface(this);
         }
 
@@ -114,6 +116,7 @@ namespace PX86
             {
                 settings.BindWindow(window);
                 consoleSettings.AddConsole(settings);
+                SettingsPage.RegisterPage(type, settings);
             }
             mainMenu.RegisterConsoleActions(type, actions);
         }

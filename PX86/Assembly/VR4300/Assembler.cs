@@ -19,7 +19,7 @@ namespace PX86
             return -1;
         }
 
-        private static readonly string[] OperandFields = ["rs", "rt", "rd", "fd", "fs", "ft", "vd", "vs", "vt", "base", "imm", "rel", "target", "ve", "vo", "sa"];
+        private static readonly string[] OperandFields = ["rs", "rt", "rd", "fd", "fs", "ft", "vd", "vs", "vt", "base", "imm", "rel", "target", "ve", "vo", "sa", "op"];
 
         private static bool ParseValue(string text, out uint value)
         {
@@ -34,6 +34,7 @@ namespace PX86
         {
             if (string.IsNullOrWhiteSpace(strInstruction)) return 0xFFFFFFFFu;
             string text = strInstruction.Trim();
+            if (text.Equals("nop", StringComparison.OrdinalIgnoreCase)) return 0;
             int space = text.IndexOf(' ');
             string name = space < 0 ? text : text.Substring(0, space);
             int index = InstrToIndex(name);
@@ -57,15 +58,22 @@ namespace PX86
                     if (field == "rs" || field == "rt" || field == "rd" || field == "fd" || field == "fs" || field == "ft" || field == "vd" || field == "vs" || field == "vt" || field == "base")
                     {
                         if (register < 0) { valid = false; break; }
+                        // $v0 and $v1 are vector registers only where one belongs.
+                        if (register < 2 && token[1] is 'v' or 'V' && field is "rs" or "rt" or "rd" or "base") register += 2;
                         value = (uint)register;
                     }
                     else if (!ParseValue(token, out value)) { valid = false; break; }
+                    if (field == "target")
+                    {
+                        if ((value & 3) != 0) { valid = false; break; }
+                        value >>= 2;
+                    }
                     int shift;
                     uint mask;
                     switch (field)
                     {
                         case "rs": case "base": shift = 21; mask = 31; break;
-                        case "rt": case "ft": case "vt": shift = 16; mask = 31; break;
+                        case "rt": case "ft": case "vt": case "op": shift = 16; mask = 31; break;
                         case "rd": case "fs": case "vs": shift = 11; mask = 31; break;
                         case "fd": case "vd": case "sa": shift = 6; mask = 31; break;
                         case "imm": case "rel": shift = 0; mask = 0xFFFF; break;

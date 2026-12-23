@@ -113,9 +113,9 @@ namespace PX86.SEGADreamcastEmulator.SH4
                     DecodeCount++;
                 }
 
-                if ((xcache.breakPointOpType | xcache.UserBreak) != 0)
+                if (BreakpointCount != 0)
                 {
-                    if (xcache.breakPointOpType != 0)
+                    if (Breakpoints[rs->GlobalIndex].OpType != 0)
                     {
                         int brt = HandleBreakpoint();
                         if (brt < 0)
@@ -124,8 +124,11 @@ namespace PX86.SEGADreamcastEmulator.SH4
                             return brt;
                         }
                     }
-                    if (xcache.UserBreak != 0 && (sr & SR_BL) == 0 &&
-                        tlb.hw.ubc.InstructionBreak(Position) == 1)
+                    if (Traced && xcache.UserBreak == 0) TraceInstruction();
+                }
+                if (xcache.UserBreak != 0)
+                {
+                    if ((sr & SR_BL) == 0 && tlb.hw.ubc.InstructionBreak(Position) == 1)
                     {
                         // UBC break before execution.
                         ProcessException(EXPEVT_USER_BREAK);
@@ -133,6 +136,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                         cyclesRan++;
                         continue;
                     }
+                    if (Traced) TraceInstruction();
                 }
 
                 int result = xcache.Exec(this, ref icache);
@@ -147,6 +151,15 @@ namespace PX86.SEGADreamcastEmulator.SH4
                     }
                     if (result == FastBootReturn)
                         return result;
+                    if (result == BreakPointOperation)
+                    {
+                        // A memory watch stopped the opcode before its access: it has not run.
+                        rs->Cycle--;
+                        cyclesRan--;
+                        r[PC].u32 = Position;
+                        TraceStop = Position;
+                        return result;
+                    }
                     if (result < 0)
                     {
                         rs->Opcode = raw;
@@ -184,20 +197,14 @@ namespace PX86.SEGADreamcastEmulator.SH4
             return cyclesRan;
         }
 
-        // One opcode, whatever breakpoint it carries (debugger stepping).
+        // One opcode, whatever breakpoint it carries (debugger stepping): a marked opcode runs
+        // instead of stopping.
         public int Exec1()
         {
             SelectRegion();
-            int index = runState->GlobalIndex;
-            XCacheEntry* cache = XCache;
-            byte breakpoint = 0;
-            if ((uint)index < (uint)RegionEntries[runState->Region])
-            {
-                breakpoint = cache[index].breakPointOpType;
-                cache[index].breakPointOpType = cache[index].breakPointResume = 0;
-            }
+            BreakpointResume = Breakpoints + runState->GlobalIndex;
             long result = RunX(1);
-            if (breakpoint != 0) cache[index].breakPointOpType = breakpoint;
+            BreakpointResume = null;
             return result < 0 ? (int)result : 0;
         }
     }

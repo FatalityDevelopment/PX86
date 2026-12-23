@@ -32,7 +32,7 @@ namespace PX86.GCEmulator.HWController
                 data[offset + 14] = card.Interrupt;
                 data[offset + 15] = card.Image.Length != 0 ? (byte)1 : (byte)0;
                 card.Page.CopyTo(data, offset + 16);
-                BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(offset + 144), card.BusyCycles);
+                BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(offset + 144), card.Image.Length != 0 ? card.BusyCycles : 0);
             }
             return data;
         }
@@ -61,7 +61,7 @@ namespace PX86.GCEmulator.HWController
                 int programming = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset + 8));
                 if (position < 0 || position > 0x1000000 || address < 0 || programming < 0 || programming > 128 ||
                     BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(offset + 144)) > 5000 ||
-                    data[offset + 15] != (memoryCards[slot].Image.Length != 0 ? 1 : 0))
+                    data[offset + 15] > 1)
                     throw new InvalidDataException("Invalid GameCube memory card EXI transfer state.");
             }
             channels.CopyTo(Channels);
@@ -69,6 +69,7 @@ namespace PX86.GCEmulator.HWController
             {
                 Card card = memoryCards[slot];
                 int offset = 284 + slot * CardProtocolBytes;
+                if (card.Image.Length == 0) continue;
                 card.Position = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset));
                 card.Address = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset + 4));
                 card.ProgramBytes = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset + 8));
@@ -80,6 +81,13 @@ namespace PX86.GCEmulator.HWController
             }
             data.AsSpan(ChannelStateBytes, 60).CopyTo(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(BASE, 15)));
             data.AsSpan(ChannelStateBytes + 60, 64).CopyTo(RAM.SRAM);
+            // A slot whose card came or went since the state was saved: the console sees it change.
+            for (int slot = 0; slot < 2; slot++)
+                if (data[284 + slot * CardProtocolBytes + 15] != (memoryCards[slot].Image.Length != 0 ? 1 : 0))
+                {
+                    if (memoryCards[slot].Image.Length != 0) ResetCardProtocol(slot);
+                    CardConnection(slot);
+                }
             RTC = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(268));
             RTCCycles = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(272));
             // A restored SRAM image must reach persistent storage even when the

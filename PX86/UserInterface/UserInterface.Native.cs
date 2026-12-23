@@ -46,6 +46,7 @@ namespace PX86
         private const uint DT_WORDBREAK = 0x00000010;
         private const uint DT_VCENTER = 0x00000004;
         private const uint DT_SINGLELINE = 0x00000020;
+        private const uint DT_NOPREFIX = 0x00000800;
         private const uint DT_END_ELLIPSIS = 0x00008000;
         private const int TRANSPARENT = 1;
         private const int NULL_PEN = 8;
@@ -508,6 +509,9 @@ namespace PX86
 
         [DllImport("gdi32.dll")]
         private static extern bool GdiFlush();
+
+        [DllImport("gdi32.dll", EntryPoint = "GetTextExtentExPointW", CharSet = CharSet.Unicode)]
+        private static extern bool GetTextExtentExPoint(IntPtr hdc, string text, int length, int maximum, IntPtr fit, [Out] int[] ends, out long size);
 
         [DllImport("gdi32.dll")]
         private static extern bool DeleteDC(IntPtr hdc);

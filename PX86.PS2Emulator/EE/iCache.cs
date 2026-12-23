@@ -60,13 +60,6 @@ namespace PX86.PS2Emulator.EE
             public int PoolSlot;
         }
 
-        public struct BreakpointEntry
-        {
-            public byte OpType;
-            public byte Flags;
-            public byte Resume;
-        }
-
         // The caches of the memory being executed, switched together (SelectCaches).
         public R5900.ICacheEntry* ICache;
         public XCacheEntry* XCache;
@@ -75,6 +68,9 @@ namespace PX86.PS2Emulator.EE
         public BreakpointEntry* Breakpoints;
         // Words with a breakpoint set: while there are none, nothing reads the breakpoint cache.
         internal int BreakpointCount;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
 
         private const uint ROM0_FIRST = 0, RAM_FIRST = RAM.SIZE_ROM0 / 4, EXPANSION_FIRST = (RAM.SIZE_ROM0 + RAM.SIZE_EE) / 4;
 

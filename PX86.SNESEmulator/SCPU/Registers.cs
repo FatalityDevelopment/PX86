@@ -14,6 +14,8 @@ namespace PX86.SNESEmulator.SCPU
         public const int TMP = 6;
         public const int DATA = 7;
         public const int DMA = 8;
+        // Instruction fetches (opcode, operands, the interrupt's opcode read): memory watches skip them.
+        public const int FETCH = 9;
 
         public const byte FLAG_C = 0x01;
         public const byte FLAG_Z = 0x02;

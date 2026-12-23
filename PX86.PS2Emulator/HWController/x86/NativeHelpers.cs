@@ -56,18 +56,20 @@ namespace PX86.PS2Emulator.HWController.X86
             EeScratchpadPtr = (nuint)RAM.EE_SCRATCHPAD;
             IopRamPtr = (nuint)RAM.IOP;
 
+            // Each transfer primitive is reached through its memory-watch test
+            // (Debugger.MemoryWatches.Hook): a flag load and branch while no watch exists.
             copy = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void>)
-                NativeBuilder.BuildMemoryCopy();
+                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildMemoryCopy(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.Copy);
             nint invalidate = NativeBuilder.InstallCode(PX86.PS2Emulator.EE.JITx86.EmitNativeInvalidateRange(), "native EE invalidate range");
             invalidateEeRange = (delegate* unmanaged[SuppressGCTransition]<nuint, int, int, void>)invalidate;
             copyToEe = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, nuint, void>)
-                NativeBuilder.BuildMemoryCopyToEe(invalidate);
+                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildMemoryCopyToEe(invalidate), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.Copy);
             move = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void>)
-                NativeBuilder.BuildMemoryMove();
+                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildMemoryMove(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.Copy);
             fillSequence = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ulong, nuint, ulong>)
-                NativeBuilder.BuildSequenceFill();
+                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildSequenceFill(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.SequenceFill);
             zeroFill = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, void>)
-                NativeBuilder.BuildZeroFill();
+                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildZeroFill(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.ZeroFill);
             // Index = width slot (32/16/8 => 0/1/2) + (zeroExtend ? 3 : 0).
             for (int widthSlot = 0; widthSlot < 3; widthSlot++)
             {
@@ -225,6 +227,25 @@ namespace PX86.PS2Emulator.HWController.X86
             routine((nuint)source, (nuint)destination, vectors);
         }
 
+        // A range a queued GS download has yet to fill (PS2Vulkan.Downloads) is filled before a
+        // transfer meets it: here, as the routines themselves run without a GC transition.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void Touch(nuint memPtr, uint addr, uint size)
+        {
+            if (PX86.PS2Emulator.GS.PS2Vulkan.DownloadsQueued)
+                PX86.PS2Emulator.GS.PS2Vulkan.TouchDownloads((byte*)memPtr + addr, size);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void TouchCopy(nuint srcMemPtr, uint srcAddr, nuint dstMemPtr, uint dstAddr, uint size)
+        {
+            if (PX86.PS2Emulator.GS.PS2Vulkan.DownloadsQueued)
+            {
+                PX86.PS2Emulator.GS.PS2Vulkan.TouchDownloads((byte*)srcMemPtr + srcAddr, size);
+                PX86.PS2Emulator.GS.PS2Vulkan.TouchDownloads((byte*)dstMemPtr + dstAddr, size);
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         // Every primitive with an EE RAM destination records into DmaTrace. The caller
         // file/line are compile-time constants at each call site (no runtime cost).
@@ -249,6 +270,7 @@ namespace PX86.PS2Emulator.HWController.X86
             [CallerFilePath] string file = "",
             [CallerLineNumber] int line = 0)
         {
+            TouchCopy(srcMemPtr, srcAddr, EeRamPtr, dstAddr, size);
             copyToEe(srcMemPtr, srcAddr, EeRamPtr, dstAddr, size, EeRamCodeCache);
             DmaTrace.Record(dstAddr, size, srcAddr, SourceKind(srcMemPtr), file, line);
             if (DmaTrace.WatchesPtr(EeRamPtr))
@@ -267,7 +289,10 @@ namespace PX86.PS2Emulator.HWController.X86
             where TSource : unmanaged
         {
             fixed (TSource* sourcePtr = source)
+            {
+                TouchCopy((nuint)sourcePtr, sourceByteOffset, EeRamPtr, dstAddr, size);
                 copyToEe((nuint)sourcePtr, sourceByteOffset, EeRamPtr, dstAddr, size, EeRamCodeCache);
+            }
             DmaTrace.Record(dstAddr, size, sourceByteOffset, DmaTrace.SrcHost, file, line);
             if (DmaTrace.WatchesPtr(EeRamPtr))
                 DmaTrace.WatchWrite(dstAddr, size, sourceByteOffset, DmaTrace.SrcHost, file, line);
@@ -294,6 +319,7 @@ namespace PX86.PS2Emulator.HWController.X86
             [CallerFilePath] string file = "",
             [CallerLineNumber] int line = 0)
         {
+            TouchCopy(srcMemPtr, srcAddr, dstMemPtr, dstAddr, size);
             copy(srcMemPtr, srcAddr, dstMemPtr, dstAddr, size);
             if (dstMemPtr == EeRamPtr)
                 DmaTrace.Record(dstAddr, size, srcAddr, SourceKind(srcMemPtr), file, line);
@@ -348,6 +374,7 @@ namespace PX86.PS2Emulator.HWController.X86
             fixed (TSource* sourcePtr = source)
             fixed (TDestination* destinationPtr = destination)
             {
+                TouchCopy((nuint)sourcePtr, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size);
                 copy((nuint)sourcePtr, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size);
             }
 
@@ -379,6 +406,7 @@ namespace PX86.PS2Emulator.HWController.X86
             while (remaining != 0)
             {
                 uint chunk = Math.Min(remaining, Math.Min(sourceSize - src, destinationSize - dst));
+                TouchCopy(sourceBase, src, destinationBase, dst, chunk);
                 copy(sourceBase, src, destinationBase, dst, chunk);
                 if (destinationBase == EeRamPtr)
                     DmaTrace.Record(dst, chunk, src, SourceKind(sourceBase), file, line);
@@ -418,6 +446,7 @@ namespace PX86.PS2Emulator.HWController.X86
                         wordCount - copied,
                         Math.Min(sourceLength - src, destinationLength - dst));
 
+                    TouchCopy((nuint)sourcePtr, (uint)(src << 2), (nuint)destinationPtr, (uint)(dst << 2), (uint)(chunkWords << 2));
                     copy(
                         (nuint)sourcePtr,
                         (uint)(src << 2),
@@ -439,6 +468,7 @@ namespace PX86.PS2Emulator.HWController.X86
         {
             if (size != 0)
             {
+                Touch(destinationBase, destinationByteOffset, size);
                 zeroFill(destinationBase, destinationByteOffset, size);
                 if (destinationBase == EeRamPtr)
                     DmaTrace.Record(destinationByteOffset, size, 0, DmaTrace.SrcZero, file, line);
@@ -464,6 +494,7 @@ namespace PX86.PS2Emulator.HWController.X86
             while (remaining != 0)
             {
                 uint chunk = Math.Min(remaining, destinationSize - offset);
+                Touch(destinationBase, offset, chunk);
                 zeroFill(destinationBase, offset, chunk);
                 if (destinationBase == EeRamPtr)
                     DmaTrace.Record(offset, chunk, 0, DmaTrace.SrcZero, file, line);
@@ -702,6 +733,7 @@ namespace PX86.PS2Emulator.HWController.X86
             uint dstAddr,
             uint size)
         {
+            TouchCopy(srcMemPtr, srcAddr, dstMemPtr, dstAddr, size);
             move(srcMemPtr, srcAddr, dstMemPtr, dstAddr, size);
         }
 
@@ -717,6 +749,7 @@ namespace PX86.PS2Emulator.HWController.X86
             fixed (T* sourcePtr = source)
             fixed (T* destinationPtr = destination)
             {
+                TouchCopy((nuint)sourcePtr, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size);
                 move((nuint)sourcePtr, sourceByteOffset, (nuint)destinationPtr, destinationByteOffset, size);
             }
         }
@@ -747,6 +780,7 @@ namespace PX86.PS2Emulator.HWController.X86
                         size - copied,
                         Math.Min(sourceLength - src, destinationLength - dst));
 
+                    TouchCopy((nuint)sourcePtr, src, (nuint)destinationPtr, dst, chunk);
                     copy((nuint)sourcePtr, src, (nuint)destinationPtr, dst, chunk);
                     copied += chunk;
                 }

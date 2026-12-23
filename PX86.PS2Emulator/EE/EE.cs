@@ -151,6 +151,11 @@ namespace PX86.PS2Emulator.EE
             runState->PollingMode = false;
         }
 
+        // The ee_execution setting: compiled code, else the interpreter.
+        internal bool Recompile = true;
+
+        // Both run to a return address nothing can execute, on the executor the setting selects:
+        // EXC_AddressError_LoadFetch means the call returned, any other result is a failure of its own.
         public int ExecFunction(long cycleLimit, uint funcAddr)
         {
             int rt = 0;
@@ -161,12 +166,15 @@ namespace PX86.PS2Emulator.EE
 
 
             GPr[(int)GprRegs.ra].u32_1 = 0xEEEEEEEE;
-            while (rt >= 0) rt = (int)RunX(cycleLimit);
+            while (rt >= 0) rt = Recompile ? RunX86Chain(cycleLimit) : (int)RunX(cycleLimit);
             StoredPosition1 = Position;
             if (Position != -1) StoredRegDump = regDump();
 
+            // The timers and the VUs were brought up to COUNT: it stays where it is.
+            uint count = CPr[9];
             Position = (int)StoredPosition0;
             RestoreRegisters();
+            CPr[9] = count;
 
             return rt;
         }
@@ -180,12 +188,15 @@ namespace PX86.PS2Emulator.EE
 
             StartManualSyscall(syscallNum);
             CPr[14] = 0xEEEEEEEE;
-            while (rt >= 0) rt = (int)RunX(cycleLimit);
+            while (rt >= 0) rt = Recompile ? RunX86Chain(cycleLimit) : (int)RunX(cycleLimit);
             StoredPosition1 = Position;
             if (Position != -1) StoredRegDump = regDump();
 
+            // The timers and the VUs were brought up to COUNT: it stays where it is.
+            uint count = CPr[9];
             Position = (int)StoredPosition0;
             RestoreRegisters();
+            CPr[9] = count;
 
             return rt;
         }

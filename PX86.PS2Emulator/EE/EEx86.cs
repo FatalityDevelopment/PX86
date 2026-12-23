@@ -25,43 +25,6 @@ namespace PX86.PS2Emulator.EE
         public uint StoredPosition0;
         public int StoredPosition1;
         public string StoredRegDump;
-        public int ExecFunctionX86(long cycleLimit, uint funcAddr)
-        {
-            int rt = 0;
-
-            SaveRegisters();
-            StoredPosition0 = (uint)Position;
-            Position = (int)funcAddr;
-
-
-            GPr[(int)GprRegs.ra].u32_1 = 0xEEEEEEEE;
-            while (rt >= 0) rt = RunX86Chain(cycleLimit);
-            StoredPosition1 = Position;
-            if (Position != -1) StoredRegDump = regDump();
-
-            Position = (int)StoredPosition0;
-            RestoreRegisters();
-
-            return rt;
-        }
-        public int ExecSyscallX86(long cycleLimit, uint syscallNum)
-        {
-            int rt = 0;
-
-            SaveRegisters();
-            StoredPosition0 = (uint)Position;
-
-            StartManualSyscall(syscallNum);
-            CPr[14] = 0xEEEEEEEE;
-            while (rt >= 0) rt = RunX86Chain(cycleLimit);
-            StoredPosition1 = Position;
-            if (Position != -1) StoredRegDump = regDump();
-
-            Position = (int)StoredPosition0;
-            RestoreRegisters();
-
-            return rt;
-        }
 
         public void Setx86Limit(int limit)
         {
@@ -136,6 +99,7 @@ namespace PX86.PS2Emulator.EE
                     // One instruction the recompiler left to the interpreter's handler.
                     R5900.ICacheEntry op;
                     XCacheEntry handler;
+                    global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                     if (!JITx86.DecodeOp(this, runState->GlobalIndex, execRAM[runState->GlobalIndex], runState->BaseAddress, &op, &handler))
                         return breakOnException ? UnknownInstruction : ProcessException(UnknownInstruction);
                     if (op.Index == -2)

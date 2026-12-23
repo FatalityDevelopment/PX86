@@ -144,7 +144,6 @@ namespace PX86
                 case "rt":
                 case "rd":
                 case "base":
-                case "hint":
                     return GetIOPRegStr(rVal);
 
                 // COP0

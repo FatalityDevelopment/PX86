@@ -13,20 +13,22 @@ namespace PX86.GCEmulator
         private const long CpuSliceCycles = 2048;
         private const ulong GekkoClockHz = 486000000UL;
         private readonly GraphicsSystem graphics;
-        private Processor gekko = null!;
-        private DSP.DSP dsp = null!;
+        internal Processor gekko = null!;
+        internal DSP.DSP dsp = null!;
         private GX.GCVulkan renderer = null!;
-        private DOL? executable;
+        internal DOL? executable;
         private bool fastBoot;
         private bool gekkoRecompiler;
         private bool dspRecompiler;
-        private bool initialized;
+        internal bool initialized;
         private bool dspROMsLoaded;
-        private volatile bool paused;
-        private volatile bool running;
+        internal volatile bool paused;
+        internal volatile bool running;
+        // The once-a-second rates of the caption (the debugger's speed report).
+        internal double RateFps, RateVbs;
         private volatile bool limitFPS = true;
         private int limiterRevision;
-        private string gameFile = string.Empty;
+        internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
         private string error = string.Empty;
         private string sramPath = string.Empty;
@@ -34,8 +36,18 @@ namespace PX86.GCEmulator
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
 
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
+
+        internal static Program? instance;
+        // A slice whose DSP part a breakpoint stopped (budget left, -1 = none), with its Gekko
+        // cycles and whether a Gekko breakpoint also stopped it.
+        internal long dspResumeBudget = -1, dspResumeCpuCycles;
+        private bool dspResumeGekkoPause;
+
         public Program(GraphicsSystem graphics)
         {
+            instance = this;
+            Grpc = new Debugger.Grpc(this);
             this.graphics = graphics;
         }
 
@@ -366,6 +378,9 @@ namespace PX86.GCEmulator
                         new Span<uint>(RAM.MAIN_RAM, (int)RAM.SIZE_MAIN_RAM / 4).Clear();
                     }
                     renderer.Reset();
+                    dspResumeBudget = -1;
+                    Debugger.Debugger.ReapplyBreakpoints();
+                    Debugger.MemoryWatches.Rebind();
                     if (pendingState.Length != 0)
                     {
                         string statePath = pendingState;
@@ -489,6 +504,27 @@ namespace PX86.GCEmulator
             }
         }
 
+        private int PauseEmulator()
+        {
+            // The UI overlay borrows this HWND. Release only the
+            // swapchain; the GPU EFB, shaders and console state persist.
+            renderer.Stop();
+            paused = true;
+            GameConsole.Audio.Clear();
+            return 0;
+        }
+
+        // A save or load, while running (the commands below) or paused (the host's command).
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, gekko);
+            if (!SaveStates.SaveState.Load(path, gekko)) return false;
+            dspResumeBudget = -1;
+            Debugger.Debugger.ReapplyBreakpoints();
+            Debugger.MemoryWatches.Rebind();
+            return true;
+        }
+
         public int Restart()
         {
             Stop();
@@ -507,6 +543,7 @@ namespace PX86.GCEmulator
             ulong rateFields = HWController.VI.Fields;
             ulong rateFrames = renderer.PresentedFrames;
             ulong rateDraws = renderer.DrawCount;
+            var debugger = (Debugger.Grpc)Grpc;
 
             //JITx86_Gekko.EnableTraceLog = true;
             //JITx86_DSP.EnableTraceLog = true;
@@ -517,12 +554,7 @@ namespace PX86.GCEmulator
                 {
                     case CrossThreadCMD.CMD.Pause:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        // The UI overlay borrows this HWND. Release only the
-                        // swapchain; the GPU EFB, shaders and console state persist.
-                        renderer.Stop();
-                        paused = true;
-                        GameConsole.Audio.Clear();
-                        return 0;
+                        return PauseEmulator();
                     case CrossThreadCMD.CMD.Stop:
                     case CrossThreadCMD.CMD.Exit:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
@@ -536,7 +568,7 @@ namespace PX86.GCEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(path, gekko))
+                        if (CrossThreadCMD.TransferState(this, path, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GameCube state saved: " + path);
@@ -560,7 +592,7 @@ namespace PX86.GCEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (!SaveStates.SaveState.Load(path, gekko))
+                        if (!CrossThreadCMD.TransferState(this, path, false))
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "GameCube state load failed: " + path);
                         origin = Stopwatch.GetTimestamp();
                         originCycles = gekko.runState->Cycles;
@@ -590,44 +622,118 @@ namespace PX86.GCEmulator
                 // Native cache hits access the CPU-owned mapping directly. Refresh
                 // the RAM write epoch at the start of each execution slice.
                 if (gekkoRecompiler) gekko.runState->WriteEpoch = ++RAM.GX_RAM_WRITE_EPOCH;
-                long cpuCycles = gekkoRecompiler ? gekko.RunX86Chain(CpuSliceCycles) : gekko.RunX(CpuSliceCycles);
-                if (cpuCycles < 0 || (cpuCycles == 0 && !HWController.PE.EfbReadPending))
+                if (gekko.BreakpointRequestsPending) gekko.ApplyBreakpointRequests();
+                if (dsp.BreakpointRequestsPending) dsp.ApplyBreakpointRequests();
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(gekko);
+                Debugger.MemoryWatches.ClearHit();
+                if (debugger.Waiting != null) debugger.ServeWaiting();
+                // A traced CPU runs in its interpreter.
+                bool gekkoNative = gekkoRecompiler && !gekko.Traced, dspNative = dspRecompiler && !dsp.Traced;
+                // A slice whose DSP part a breakpoint stopped finishes before the next starts.
+                bool resumeDsp = dspResumeBudget >= 0;
+                bool breakpointPause = false;
+                long cpuCycles;
+                long dspBudget;
+                if (resumeDsp)
                 {
-                    error = cpuCycles < 0 && !string.IsNullOrWhiteSpace(gekko.LastError) ? gekko.LastError :
-                        $"GameCube Gekko {(gekkoRecompiler ? "native x86-64 chain" : "interpreter")} " +
-                        $"stopped at 0x{gekko.runState->PC:X8}: result={cpuCycles}, " +
-                        $"error={gekko.runState->Error}, cycles={gekko.runState->Cycles - gekko.runState->SliceStart}.";
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, error);
-                    return cpuCycles < 0 ? (int)cpuCycles : Processor.HardwareUnavailable;
+                    cpuCycles = dspResumeCpuCycles;
+                    dspBudget = dspResumeBudget;
+                    dspResumeBudget = -1;
                 }
-                if (metrics)
+                else
                 {
-                    SystemMetrics.GekkoCycles += (ulong)cpuCycles;
-                    phase = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phase);
-                    if (SystemMetrics.Cpu.Latency > 1.0)
+                    ulong sliceStart = gekko.runState->Cycles;
+                    // The instruction a memory watch stopped runs once past its watches first.
+                    long stepped = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(gekko) : 0;
+                    cpuCycles = stepped < 0 ? stepped : gekkoNative ? gekko.RunX86Chain(CpuSliceCycles) : gekko.RunX(CpuSliceCycles);
+                    if (cpuCycles >= 0) cpuCycles += stepped;
+                    if (cpuCycles == Processor.BreakPointOperation)
                     {
-                        SystemMetrics.GekkoSlowSlices++;
-                        SystemMetrics.GekkoSlowSliceMs += SystemMetrics.Cpu.Latency;
+                        // The slice ends at the instruction the Gekko stopped on: the DSP and the
+                        // hardware catch up to it, then the console pauses.
+                        gekko.runState->Error = 0;
+                        cpuCycles = (long)(gekko.runState->Cycles - sliceStart);
+                        breakpointPause = true;
                     }
-                }
+                    if (cpuCycles < 0 || (cpuCycles == 0 && !breakpointPause && !HWController.PE.EfbReadPending))
+                    {
+                        error = cpuCycles < 0 && !string.IsNullOrWhiteSpace(gekko.LastError) ? gekko.LastError :
+                            $"GameCube Gekko {(gekkoNative ? "native x86-64 chain" : "interpreter")} " +
+                            $"stopped at 0x{gekko.runState->PC:X8}: result={cpuCycles}, " +
+                            $"error={gekko.runState->Error}, cycles={gekko.runState->Cycles - gekko.runState->SliceStart}.";
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, error);
+                        return cpuCycles < 0 ? (int)cpuCycles : Processor.HardwareUnavailable;
+                    }
+                    // A memory watch's CDP options (condition, log, hits) may let it run on.
+                    if (breakpointPause && (Grpc.WatchPasses() || Debugger.MemoryWatches.Removed))
+                    {
+                        Debugger.MemoryWatches.ClearHit();
+                        breakpointPause = false;
+                    }
+                    if (metrics)
+                    {
+                        SystemMetrics.GekkoCycles += (ulong)cpuCycles;
+                        phase = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phase);
+                        if (SystemMetrics.Cpu.Latency > 1.0)
+                        {
+                            SystemMetrics.GekkoSlowSlices++;
+                            SystemMetrics.GekkoSlowSliceMs += SystemMetrics.Cpu.Latency;
+                        }
+                    }
 
-                // Preserve the Gekko:DSP 6:1 clock remainder across CPU slices.
-                long dspBudget = (cpuCycles + dspRemainder) / 6;
-                dspRemainder = (cpuCycles + dspRemainder) % 6;
+                    // Preserve the Gekko:DSP 6:1 clock remainder across CPU slices.
+                    dspBudget = (cpuCycles + dspRemainder) / 6;
+                    dspRemainder = (cpuCycles + dspRemainder) % 6;
+                }
                 long dspCycles = 0;
-                if ((RAM.HW_REGS[HWController.DSPInterface.CONTROL] & 4) == 0)
+                if ((RAM.HW_REGS[HWController.DSPInterface.CONTROL] & 4) == 0 || resumeDsp)
                 {
                     if (!dspROMsLoaded)
                     {
                         error = "The game released DSP. Select its instruction and coefficient ROM dumps in GameCube settings.";
                         return Processor.HardwareUnavailable;
                     }
-                    dspCycles = dspRecompiler ? dsp.RunX86Chain(dspBudget) : dsp.RunX(dspBudget);
-                    if (dspCycles < 0)
+                    long left = dspBudget;
+                    while (left > 0)
                     {
-                        error = dsp.LastError;
-                        return (int)dspCycles;
+                        ulong dspStart = dsp.runState->Cycles;
+                        long ran = dspNative ? dsp.RunX86Chain(left) : dsp.RunX(left);
+                        if (ran == DSP.DSP.BreakPointOperation)
+                        {
+                            left -= (long)(dsp.runState->Cycles - dspStart);
+                            // The chain stopped at a marked word: the interpreter runs it (its
+                            // check pauses there, or on resume executes it), then the chain goes on.
+                            if (dspNative)
+                            {
+                                dspStart = dsp.runState->Cycles;
+                                ran = dsp.RunX(1);
+                                left -= (long)(dsp.runState->Cycles - dspStart);
+                            }
+                            if (ran == DSP.DSP.BreakPointOperation)
+                            {
+                                dspResumeBudget = left;
+                                dspResumeCpuCycles = cpuCycles;
+                                // A Gekko breakpoint in the same slice pauses when it resumes.
+                                dspResumeGekkoPause = breakpointPause;
+                                return PauseEmulator();
+                            }
+                            if (ran > 0) continue;
+                            if (ran == 0) break; // held (halted): the chain cannot move either
+                        }
+                        if (ran < 0)
+                        {
+                            error = dsp.LastError;
+                            return (int)ran;
+                        }
+                        left -= (long)(dsp.runState->Cycles - dspStart);
+                        break;
                     }
+                    dspCycles = dspBudget - left;
+                }
+                if (resumeDsp)
+                {
+                    breakpointPause = dspResumeGekkoPause;
+                    dspResumeGekkoPause = false;
                 }
                 if (metrics)
                 {
@@ -646,6 +752,9 @@ namespace PX86.GCEmulator
                     error = "GameCube Vulkan rendering failed: " + renderer.ErrorContext;
                     return presented;
                 }
+                if (breakpointPause) return PauseEmulator();
+                // A device's access hit a memory watch during the slice.
+                if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 
                 if (gekko.runState->Cycles < nextLimiterCheck) continue;
                 nextLimiterCheck = gekko.runState->Cycles + LimiterCheckCycles;
@@ -667,6 +776,8 @@ namespace PX86.GCEmulator
                     ulong draws = renderer.DrawCount;
                     double vbs = (fields - rateFields) / seconds;
                     double fps = (frames - rateFrames) / seconds;
+                    RateFps = fps;
+                    RateVbs = vbs;
                     graphics.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     if (SystemMetrics.Enabled)
                         graphics.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, frames, (draws - rateDraws) / seconds, limitFPS));

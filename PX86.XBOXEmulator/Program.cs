@@ -3,6 +3,7 @@ using System.Diagnostics;
 using PX86.GameDatabase;
 using PX86.XBOXEmulator.GPU;
 using Processor = PX86.XBOXEmulator.CPU.CPU;
+using DSPProcessor = PX86.XBOXEmulator.DSP.DSP;
 
 namespace PX86.XBOXEmulator
 {
@@ -12,27 +13,42 @@ namespace PX86.XBOXEmulator
         private const int HardwareUnavailable = -2;
         private readonly GraphicsSystem gs;
         public SidePanel SidePanel { get; private set; } = null!;
-        private Processor cpu = null!;
-        private HWController.HWController hw = null!;
+        internal Processor cpu = null!;
+        internal HWController.HWController hw = null!;
         private XboxVulkan renderer = null!;
         private const int CpuSliceCycles = Processor.SliceCycles;
         private const long CpuClockNumerator = 2200000000;
         private const long CpuClockDenominator = 3;
-        private bool initialized, paused;
-        private volatile bool running;
+        internal bool initialized, paused;
+        internal volatile bool running;
         public bool LiveControlsPaused => paused;
         private volatile bool limitFPS = true;
-        private string mountedDiscPath = string.Empty;
-        private string gameTitle = string.Empty;
+        internal string mountedDiscPath = string.Empty;
+        internal double RateFps, RateVbs;
+        internal string gameTitle = string.Empty;
         private string executablePath = string.Empty;
         private string error = string.Empty;
         private string eepromPath = string.Empty;
         private string rtcPath = string.Empty;
         private bool rtcLoaded;
 
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
+
         public Program(GraphicsSystem graphics)
         {
             gs = graphics;
+            Grpc = new Debugger.Grpc(this);
+        }
+
+        // A save or load, while running (the commands below) or paused (the host's command). A
+        // load that failed past its checks leaves the machine unusable: the run loop stops then.
+        private int lastStateLoad;
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveCurrentState(path);
+            lastStateLoad = LoadCurrentState(path, true);
+            if (lastStateLoad == 0) dspResumeStage = 0;
+            return lastStateLoad == 0;
         }
 
         public string ReadError() => error;
@@ -75,6 +91,7 @@ namespace PX86.XBOXEmulator
                 renderer.Dispose(); hw.Dispose(); cpu.Dispose(); return;
             }
             hw.Reset();
+            Debugger.MemoryWatches.Rebind(cpu);
             limitFPS = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
             initialized = true;
         }
@@ -273,6 +290,7 @@ namespace PX86.XBOXEmulator
                 }
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 cpu.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind(cpu);
                 hw.smbus.smc.ShortAnimation = fast;
                 ResetDirectLaunch(fast);
                 SetFpsLimit(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
@@ -301,6 +319,8 @@ namespace PX86.XBOXEmulator
                 int reset = cpu.ResetFirmware(bios, mcpx);
                 if (reset < 0) { error = cpu.LastError; return reset; }
                 hw.Reset();
+                dspResumeStage = 0;
+                Debugger.Debugger.ReapplyDSPBreakpoints(hw.apu.gp, hw.apu.ep);
                 if (HWController.EEPROM.Load(eepromPath, hw.pci.Revision, out byte[] eeprom, out error) < 0)
                     return HardwareUnavailable;
                 Array.Copy(eeprom, hw.smbus.EEPROM, 256);
@@ -369,6 +389,52 @@ namespace PX86.XBOXEmulator
             return Start();
         }
 
+        // A slice whose DSP part a breakpoint stopped (stage 0 = none, 1 = GP, 2 = EP): the DSP
+        // budget left, the slice's CPU cycles, and whether a CPU breakpoint also stopped it.
+        internal int dspResumeStage, dspResumeBudget, dspResumeCycles;
+        private bool dspResumeCpuPause;
+
+        private int PauseDSP(int stage, int left, int cycles, bool cpuPause)
+        {
+            dspResumeStage = stage;
+            dspResumeBudget = left;
+            dspResumeCycles = cycles;
+            dspResumeCpuPause = cpuPause;
+            return PauseEmulator();
+        }
+
+        // A DSP's slice budget (left: what is still to run). A marked word the native traces stop
+        // at runs in the interpreter, whose check pauses there or, on resume, executes it.
+        private static int RunDSP(DSPProcessor dsp, ref int left)
+        {
+            int total = 0;
+            while (left > 0)
+            {
+                ulong start = dsp.runState.TotalCycles;
+                int ran = dsp.RunSlice(left);
+                if (ran == DSPProcessor.BreakPointOperation)
+                {
+                    int spent = (int)(dsp.runState.TotalCycles - start);
+                    left -= spent;
+                    total += spent;
+                    if (dsp.Interpreting) return ran;
+                    start = dsp.runState.TotalCycles;
+                    ran = dsp.RunX(1);
+                    spent = (int)(dsp.runState.TotalCycles - start);
+                    left -= spent;
+                    total += spent;
+                    if (ran < 0) return ran;
+                    if (ran > 0) continue;
+                    break; // stopped (waiting): the traces cannot move either
+                }
+                if (ran < 0) return ran;
+                left -= ran;
+                total += ran;
+                break;
+            }
+            return total;
+        }
+
         // IA-32 -> GP -> EP -> SystemAdvance -> GPU. Fixed guest slices.
         private int PauseEmulator()
         {
@@ -417,7 +483,7 @@ namespace PX86.XBOXEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveCurrentState(path))
+                        if (CrossThreadCMD.TransferState(this, path, true))
                         { SidePanel.SaveStateComplete(); ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state saved: " + path); }
                         else
                         { SidePanel.SaveStateFailed(); ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state save failed: " + error); }
@@ -453,7 +519,8 @@ namespace PX86.XBOXEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        int load = LoadCurrentState(path, true);
+                        CrossThreadCMD.TransferState(this, path, false);
+                        int load = lastStateLoad;
                         if (load < 0) return load;
                         if (load != 0) ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state load failed: " + error);
                         else ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state loaded: " + path);
@@ -493,36 +560,77 @@ namespace PX86.XBOXEmulator
                 ulong doubleFaults = cpu.ExceptionCounts[8];
                 if (launchStage != LaunchStage.Off) PollDirectLaunch();
                 if (cpu.BreakpointRequestsPending) cpu.ApplyBreakpointRequests();
-                int cycles = cpu.RunSlice(CpuSliceCycles, hw);
-                if (timed) SystemMetrics.Mark(ref SystemMetrics.Cpu, cycles, phase);
-                if (cycles == Processor.BreakPointOperation) return PauseEmulator();
-                if (cycles < 0)
+                if (hw.ide.FlushPending) hw.ide.ServiceFlush();
+                // A slice whose DSP part a breakpoint stopped finishes before the next starts.
+                int resumeStage = dspResumeStage;
+                dspResumeStage = 0;
+                int cycles;
+                bool breakpointPause;
+                if (resumeStage != 0)
                 {
-                    if (cpu.runState->NativeFailure != 0)
-                        cpu.LastError = $"Xbox native CPU event {cpu.runState->NativeFailure}, vector={cpu.runState->InterruptVector:X2}, fault={cpu.runState->PageFaultCode}, address={cpu.runState->FaultAddress:X8}, CR2={cpu.runState->CR2:X8}.";
-                    error = $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions}: {cpu.LastError}\n" +
-                        cpu.ReadDebugRegisters() + "\n" + cpu.ReadFaultInstruction() + "\n" + cpu.ReadPageFaults() + JITx86_x86ia32.ReadCodeWrites() +
-                        $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState();
-                    return cycles;
+                    cycles = dspResumeCycles;
+                    breakpointPause = dspResumeCpuPause;
                 }
-                if (cpu.ExceptionCounts[8] != doubleFaults)
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox double fault:\n" + cpu.ReadPageFaults() +
-                        $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState());
+                else
+                {
+                    ulong sliceStart = cpu.TotalCycles;
+                    if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(cpu);
+                    Debugger.MemoryWatches.ClearHit();
+                    // The instruction a memory watch stopped runs once past its watches first.
+                    int stepped = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(cpu, hw) : 0;
+                    cycles = stepped < 0 ? stepped : cpu.RunSlice(CpuSliceCycles, hw);
+                    if (cycles >= 0) cycles += stepped;
+                    if (timed) SystemMetrics.Mark(ref SystemMetrics.Cpu, cycles, phase);
+                    // A breakpoint ends the slice at the instruction it stopped on: the DSPs and the
+                    // hardware catch up to it, then the console pauses.
+                    breakpointPause = cycles == Processor.BreakPointOperation;
+                    if (breakpointPause) cycles = (int)(cpu.TotalCycles - sliceStart);
+                    // A memory watch's CDP options (condition, log, hits) may let it run on.
+                    if (breakpointPause && (Grpc.WatchPasses() || Debugger.MemoryWatches.Removed))
+                    {
+                        Debugger.MemoryWatches.ClearHit();
+                        breakpointPause = false;
+                    }
+                    if (cycles < 0)
+                    {
+                        if (cpu.runState->NativeFailure != 0)
+                            cpu.LastError = $"Xbox native CPU event {cpu.runState->NativeFailure}, vector={cpu.runState->InterruptVector:X2}, fault={cpu.runState->PageFaultCode}, address={cpu.runState->FaultAddress:X8}, CR2={cpu.runState->CR2:X8}.";
+                        error = $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions}: {cpu.LastError}\n" +
+                            cpu.ReadDebugRegisters() + "\n" + cpu.ReadFaultInstruction() + "\n" + cpu.ReadPageFaults() + JITx86_x86ia32.ReadCodeWrites() +
+                            $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState();
+                        return cycles;
+                    }
+                    if (cpu.ExceptionCounts[8] != doubleFaults)
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox double fault:\n" + cpu.ReadPageFaults() +
+                            $"Video: vblanks={hw.gpu.VBlankStartCount} frames={renderer.PresentedFrames}\n" + hw.gpu.ReadDebugState());
+                }
 
                 //---------------------------------------------------------------------------------------------------------------- GP / EP Runners
                 phase = timed ? Stopwatch.GetTimestamp() : 0;
                 // Each processor owns its independent guest clock remainder.
                 var gp = hw.apu.gp;
-                int gpCycles = gp.RunSlice(gp.ClockBudget(cycles));
-                if (gpCycles < 0)
+                var ep = hw.apu.ep;
+                if (gp.BreakpointRequestsPending) gp.ApplyBreakpointRequests();
+                if (ep.BreakpointRequestsPending) ep.ApplyBreakpointRequests();
+                int gpCycles = 0;
+                if (resumeStage != 2)
                 {
-                    error = $"Xbox GP DSP PC={gp.GlobalIndex:X6}: {gp.ReadExecutionError(gpCycles)} {gp.LastError}";
-                    return gpCycles;
+                    int gpLeft = resumeStage == 1 ? dspResumeBudget : gp.ClockBudget(cycles);
+                    gpCycles = RunDSP(gp, ref gpLeft);
+                    if (gpCycles == DSPProcessor.BreakPointOperation)
+                        return PauseDSP(1, gpLeft, cycles, breakpointPause);
+                    if (gpCycles < 0)
+                    {
+                        error = $"Xbox GP DSP PC={gp.GlobalIndex:X6}: {gp.ReadExecutionError(gpCycles)} {gp.LastError}";
+                        return gpCycles;
+                    }
                 }
                 if (timed) phase = SystemMetrics.Mark(ref SystemMetrics.Gp, gpCycles, phase);
-                var ep = hw.apu.ep;
                 if (metrics) SystemMetrics.SampleEpEntry(ep);
-                int epCycles = ep.RunSlice(ep.ClockBudget(cycles));
+                int epLeft = resumeStage == 2 ? dspResumeBudget : ep.ClockBudget(cycles);
+                int epCycles = RunDSP(ep, ref epLeft);
+                if (epCycles == DSPProcessor.BreakPointOperation)
+                    return PauseDSP(2, epLeft, cycles, breakpointPause);
                 if (epCycles < 0)
                 {
                     error = $"Xbox EP DSP PC={ep.GlobalIndex:X6}: {ep.ReadExecutionError(epCycles)} {ep.LastError}";
@@ -585,6 +693,8 @@ namespace PX86.XBOXEmulator
                 if (timed)
                     SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
                 if (result < 0) { error = renderer.ErrorContext; return result; }
+                // A device's transfer hit a memory watch during this slice: stop at its end.
+                if (breakpointPause || Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 
                 // Follow PS1/PS2 field pacing. Account actual retired clock units;
                 // no limiter wait occurs inside RunX or on the Vulkan worker.
@@ -650,6 +760,7 @@ namespace PX86.XBOXEmulator
                     double fps = flipRing ? flipFPS : displayFPS;
                     double vbs = (vblanks >= lastVblanks ? vblanks - lastVblanks : 0) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (metrics)
                         gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, vblanks, limitFPS, cpu, hw, renderer.DroppedFrames,
                             renderer.ReadDrawMetrics(seconds), renderer.ReadWorkMetrics(), renderer.ReadScaleMetrics() +

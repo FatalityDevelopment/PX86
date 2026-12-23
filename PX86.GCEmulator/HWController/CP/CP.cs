@@ -54,6 +54,19 @@ namespace PX86.GCEmulator.HWController
             PI.ClearInterrupt(PI.IRQ.CP);
         }
 
+        // GXAbortFrame: what the CP has gathered or half read is dropped. The FIFO's pointers and
+        // the registers stay; the SDK sets the pointers again itself.
+        public static void Abort()
+        {
+            DisableFastBursts();
+            GatherCount = 0;
+            ReadPosition = 32;
+            ListAddress = ListRemaining = 0;
+            VertexCount = 0;
+            Packet = default;
+            ReadStatus();
+        }
+
         public static ushort ReadStatus()
         {
             uint control = RAM.HW_REGS[STATUS_CONTROL] & 0x3F;

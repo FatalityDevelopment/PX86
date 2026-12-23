@@ -9,6 +9,8 @@ namespace PX86.GBAEmulator.CPU
             if (runState == null)
                 return HardwareUnavailable;
 
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
             uint initialAddress = runState->Address;
             uint previousStopAddress = activeRunStopAddress;
             activeRunStopAddress = uint.MaxValue;
@@ -106,6 +108,7 @@ namespace PX86.GBAEmulator.CPU
                 runState->GlobalIndex = RAMIndex(exceptionAddress);
             }
 
+            if (BreakpointCount != 0) Debugger.Trace.Instruction(0, runState->Address);
             bool thumb = (*CPSR & T) != 0;
             uint address = runState->Address;
             uint currentIndex = runState->GlobalIndex;
@@ -286,6 +289,11 @@ namespace PX86.GBAEmulator.CPU
                             activeRunStopAddress = previousStopAddress;
                             return irq;
                         }
+                        if (WatchHold && stopAddress == uint.MaxValue)
+                        {
+                            activeRunStopAddress = previousStopAddress;
+                            return BreakPointOperation;
+                        }
                     }
                     else
                     {
@@ -325,10 +333,32 @@ namespace PX86.GBAEmulator.CPU
                             activeRunStopAddress = previousStopAddress;
                             return irq;
                         }
+                        if (WatchHold && stopAddress == uint.MaxValue)
+                        {
+                            activeRunStopAddress = previousStopAddress;
+                            return BreakPointOperation;
+                        }
                     }
 
                     uint exceptionAddress = runState->Address;
                     runState->GlobalIndex = RAMIndex(exceptionAddress);
+                }
+
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = BreakpointAt(runState->Address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {runState->Address:X8}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0)
+                        {
+                            activeRunStopAddress = previousStopAddress;
+                            return brt;
+                        }
+                    }
+                    Debugger.Trace.Instruction(0, runState->Address);
                 }
 
                 bool thumb = (*CPSR & T) != 0;
@@ -440,6 +470,14 @@ namespace PX86.GBAEmulator.CPU
                 {
                     activeRunStopAddress = previousStopAddress;
                     return result;
+                }
+                // A memory watch hit: the machine holds right after the instruction (outer run only:
+                // a firmware callback's run finishes inside its SWI first).
+                if (WatchHold && stopAddress == uint.MaxValue)
+                {
+                    bus.Advance(this);
+                    activeRunStopAddress = previousStopAddress;
+                    return BreakPointOperation;
                 }
 
                 if (stopAddress != uint.MaxValue && runState->Address == stopAddress)

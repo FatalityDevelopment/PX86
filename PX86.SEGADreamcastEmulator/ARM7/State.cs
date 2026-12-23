@@ -29,6 +29,7 @@ namespace PX86.SEGADreamcastEmulator.ARM7
         internal void ReadState(BinaryReader reader)
         {
             ClearICache();
+            BreakpointResume = null;
             reader.BaseStream.ReadExactly(new Span<byte>(runState, SavedStateBytes));
             // Registers are already restored: same mode, so only the SPSR selection is rebuilt.
             SetStatus(*CPSR);

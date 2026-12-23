@@ -152,6 +152,13 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.ICacheEntry* cache = cpu.RegionCaches[map.backingIndex];
                 if (cache == null) continue;
                 ref Assembly.ICacheEntry op = ref cache[indexInBacking];
+                // A word with a breakpoint is never compiled: it is an exit, and arriving there
+                // runs it in the interpreter (ChainRecompile).
+                if (cpu.BreakpointCount != 0 && cpu.Breakpoints[cache + indexInBacking - cpu.GEKKO_RAM_Cache].OpType != 0)
+                {
+                    if (pc == address) return Gekko.HardwareUnavailable;
+                    continue;
+                }
                 int opIndex = op.Index;
                 if (op.Width != 4 || op.Raw32 != raw)
                 {

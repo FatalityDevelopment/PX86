@@ -8,9 +8,9 @@ namespace PX86.PS2Emulator.HWController
         // Drive read timing, in IOP cycles on the monotonic IOP clock
         // (IOPTimers.IopCycleClock, the sum of COUNT deltas). Raw COUNT is not usable:
         // the guest writes r9 (BDAM), which moves it backwards.
-        // A disc read takes real time: a seek (or a spin-up), the rotational latency,
-        // one sector per sector-read time, and the DMA of each block. Software that
-        // times a read with an IOP timer measures exactly this.
+        // A disc read takes time: a spin-up if the drive stood still, a move of the head
+        // (SetSeekTime) and the rotational latency, one sector per sector-read time, and
+        // the DMA of each block.
         //
         // The drive is rated 4x DVD / 24x CD at full spindle speed. 1x is 675 sectors/s
         // for DVD and 75 for CD. CAV holds the spindle speed constant, so the outer
@@ -31,17 +31,26 @@ namespace PX86.PS2Emulator.HWController
         private const uint DvdSectorsPerSecond = 675u;
         private const uint CdMaxRotationX1 = 497u;
         private const uint DvdMaxRotationX1 = 1515u;
-        private const uint FullSeekCycles = (IopClockHz * 100u) / 1000u;
-        private const uint FastSeekCycles = (IopClockHz * 30u) / 1000u;
         private const uint SpinUpCycles = IopClockHz / 3u;
-        private const uint CdFastSeekDelta = 4371u;
-        private const uint DvdFastSeekDelta = 14764u;
+        private const uint CdLongSeekDelta = 4371u;
+        private const uint DvdLongSeekDelta = 14764u;
+        private const uint MaxSeekMilliseconds = 1000u;
         private const uint CdContiguousSeekDelta = 8u;
         private const uint DvdContiguousSeekDelta = 16u;
         private const uint CdLayerSectors = 360_000u;
         private const uint DvdLayerSectors = 2_298_496u;
         private const int MaxReadAheadSectors = 16;
         private const byte SpindleCav = 0x80;
+
+        // Host setting: the head's travel time, 0 for none. Not part of a save state.
+        private uint longSeekCycles;
+        private uint shortSeekCycles;
+
+        internal void SetSeekTime(uint milliseconds)
+        {
+            longSeekCycles = (IopClockHz / 1000u) * Math.Min(milliseconds, MaxSeekMilliseconds);
+            shortSeekCycles = (longSeekCycles / 10u) * 3u;
+        }
 
         private uint headSector;
         // An engaged disc is already spinning; only a stopped drive pays the spin-up.
@@ -183,7 +192,6 @@ namespace PX86.PS2Emulator.HWController
             }
 
             uint contiguousDelta = dvdMode ? DvdContiguousSeekDelta : CdContiguousSeekDelta;
-            uint fastSeekDelta = dvdMode ? DvdFastSeekDelta : CdFastSeekDelta;
 
             if (!spinning)
             {
@@ -195,7 +203,10 @@ namespace PX86.PS2Emulator.HWController
             else if (delta >= contiguousDelta)
             {
                 CancelReadAhead();
-                seekTime = delta >= fastSeekDelta ? FullSeekCycles : FastSeekCycles;
+                // Never less than half a turn to reach the sector, and the sector itself.
+                uint longSeekDelta = dvdMode ? DvdLongSeekDelta : CdLongSeekDelta;
+                seekTime = Math.Max(delta >= longSeekDelta ? longSeekCycles : shortSeekCycles,
+                    (rotationTime / 2u) + sectorReadTime);
                 isSeeking = true;
             }
             else if (driveSpeedChange == 0)

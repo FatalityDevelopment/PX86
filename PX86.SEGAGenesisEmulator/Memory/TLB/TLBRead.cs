@@ -159,6 +159,12 @@ namespace PX86.SEGAGenesisEmulator.Memory
                         return result;
                     }
 
+                case RAM_TYPE_DBGWATCH:
+                    Debugger.MemoryWatches.Check(this, address, bits >> 3, false, 0);
+                    if (watchType[address >> 12] == RAM_TYPE_CARTRIDGE)
+                        goto case RAM_TYPE_CARTRIDGE;
+                    break;
+
                 case RAM_TYPE_RAM:
                 case RAM_TYPE_ROM:
                     break;

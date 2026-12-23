@@ -195,6 +195,7 @@ namespace PX86.NDSEmulator.Memory
                         pointers[ARM7_HW][0x241] = mem8[0x247];
                         UpdateARM9WRAM(mem8[0x247]);
                         arm7.tlb.Initialize_ARM7_WRAM(mem8[0x247]);
+                        if (arm7.tlb.WatchesMarked) arm7.tlb.MarkWatches(0x3000, 0x3800, true);
                     }
                     if (bankWord != 0x244 || (bankChanges & 0x00FFFFFFu) != 0)
                         UpdateARM9VRAM();
@@ -204,6 +205,7 @@ namespace PX86.NDSEmulator.Memory
                     {
                         pointers[ARM7_HW][0x240] = (byte)(((mem8[0x242] & 0x87) == 0x82 ? 1 : 0) | ((mem8[0x243] & 0x87) == 0x82 ? 2 : 0));
                         arm7.tlb.MapVRAMBanks();
+                        if (arm7.tlb.WatchesMarked) arm7.tlb.MarkWatches(0x6000, 0x7000, true);
                     }
                     return 0;
                 case 0x300:

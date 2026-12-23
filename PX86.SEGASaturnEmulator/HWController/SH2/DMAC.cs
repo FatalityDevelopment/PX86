@@ -112,6 +112,7 @@ namespace PX86.SEGASaturnEmulator.HWController
         {
             if ((DMAOR & 7) != 1)
                 return 0;
+            Debugger.MemoryWatches.Cpu = -1;
 
             // Automatic and SCI requests share the two DMA channels.
             // External DREQ remains inactive with no external request source.

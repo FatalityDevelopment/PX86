@@ -62,6 +62,7 @@ namespace PX86.GCEmulator.HWController
                         int main = (int)(ARAMMainAddress >> 2);
                         int aram = (int)(ARAMAddress >> 2);
                         RAM.ResolveGpuWrites(ARAMMainAddress, 32);
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(ARAMMainAddress, 32, ARAMDirection != 0);
                         if (ARAMDirection != 0)
                         {
                             new ReadOnlySpan<uint>(RAM.ARAM + aram, 8).CopyTo(new Span<uint>(RAM.MAIN_RAM + main, 8));
@@ -131,6 +132,7 @@ namespace PX86.GCEmulator.HWController
 
             RAM.DSP_HW_REGS[DSCR] |= 4;
             RAM.ResolveGpuWrites(main, count);
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(main, count, toMain);
             // Instruction-RAM DMA overwrites physical DSP instruction words.
             // Only words whose value changes invalidate their compiled heads:
             // games re-upload the same microcode, and a block compiled from

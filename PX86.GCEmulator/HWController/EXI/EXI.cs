@@ -33,6 +33,11 @@ namespace PX86.GCEmulator.HWController
             Array.Clear(RAM.HW_REGS, BASE, 15);
             for (int slot = 0; slot < 2; slot++)
             {
+                if (memoryCards[slot].Next is { } card)
+                {
+                    memoryCards[slot] = card;
+                    SetCardFlashID(slot);
+                }
                 ResetCardProtocol(slot);
                 if (memoryCards[slot].Image.Length != 0) RAM.HW_REGS[BASE + slot * 5] |= 0x1000u;
             }

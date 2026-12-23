@@ -578,6 +578,26 @@ namespace PX86.GCEmulator.Gekko
             if (state->CodeBackingIndex == 0)
                 Memory.RAM.ResolveGpuWrites(state->CodePhysicalPage << 12, 0x1000);
             uint headIndex = (state->PC - state->JitVirtualBase) >> 2;
+            // A word with a breakpoint (no block holds one) runs alone in the interpreter, which
+            // performs its breakpoint operation; a pause leaves the chain.
+            if (cpu.BreakpointCount != 0 && headIndex < state->JitInstructionCount &&
+                cpu.Breakpoints[(Assembly.ICacheEntry*)state->JitInstructionCache + headIndex - cpu.GEKKO_RAM_Cache].OpType != 0)
+            {
+                SyncTimeBase(cpu, state);
+                state->BaseAddress = state->PC;
+                state->GlobalIndex = 0;
+                state->MappingValid = false;
+                long ran = cpu.RunX(1);
+                state->PC = unchecked(state->BaseAddress + (state->GlobalIndex << 2));
+                state->CodeValid = false;
+                PublishTimeDeadline(cpu, state);
+                if (ran < 0)
+                {
+                    state->Error = (int)ran;
+                    return 0;
+                }
+                return 1;
+            }
             {
                 uint page = state->PC >> 12;
                 bool translated = (*cpu.MSR & 0x20) != 0;

@@ -75,6 +75,10 @@ public sealed unsafe partial class DSP
                 // Each P address appears once in a trace (the entry guard
                 // checks REP and DO endpoints against its address range).
                 if(seen.Contains(pc))break;
+                // A marked word is never compiled: the trace ends before it, and a head on one
+                // leaves the chain so the scheduler runs it in the interpreter.
+                if(dsp.BreakpointCount!=0 && dsp.Breakpoints[pc].OpType!=0)
+                { if(decoded.Count==0)return BreakPointOperation; break; }
                 ICacheEntry op=default;
                 int decode=PX86.DSP56300.Decode(dsp.pp[pc],pc+1<4096?dsp.pp[pc+1]:0,ref op);
                 if(decode<0 || op.Width<1 || pc+(uint)op.Width>4096)

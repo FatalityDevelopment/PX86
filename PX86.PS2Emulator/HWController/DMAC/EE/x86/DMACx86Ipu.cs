@@ -497,11 +497,15 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Reg64(RCX, R12);
                 x.MovReg32Reg32(R8, R9);
                 x.MovReg32Reg32(R9, RDI);
+                // RDX its pointer, R8D the qwords it may take.
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDownloadCheck(x, () => { x.MovReg64Reg64(RCX, RDX); x.MovReg32Reg32(RDX, R8); x.Shl32Imm(RDX, 4); });
                 x.MovReg64Imm64(RAX, (long)(IpuCells + (from ? 2 : 1)));
                 x.Mov64(RAX, RAX, 0);
                 x.CallReg(RAX);                                              // moved
                 x.Test32RegReg(RAX, RAX);
                 int walked5 = x.JzRel32Placeholder();
+                // EAX qwords moved at the span's pointer ([RSP+48]; 32 more under the check's saves).
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Reg32(RDX, RAX); x.Shl32Imm(RDX, 4); x.Mov64(RCX, X64Reg.RSP, 48 + 32); }, write: from);
                 if (from)
                 {
                     // The drain wrote main RAM: the span it covered, for the code cache.
@@ -671,6 +675,7 @@ namespace PX86.PS2Emulator.HWController
                 int notMain = x.JaeRel32Placeholder();
                 x.And32Imm(RCX, ~3);
                 x.MovReg64Imm64(RAX, ram);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 4); x.Add64RegReg(RCX, RAX); }, write: false);
                 x.Mov32BaseIndexDisp(RAX, RAX, RCX, 0);
                 ret.Add(x.JmpRel32Placeholder());
                 Here(x, notMain);
@@ -681,6 +686,7 @@ namespace PX86.PS2Emulator.HWController
                 Here(x, scratch);
                 x.And32Imm(RCX, 0x3FFC);
                 x.MovReg64Imm64(RAX, spr);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 4); x.Add64RegReg(RCX, RAX); }, write: false);
                 x.Mov32BaseIndexDisp(RAX, RAX, RCX, 0);
                 ret.Add(x.JmpRel32Placeholder());
                 Here(x, bus);

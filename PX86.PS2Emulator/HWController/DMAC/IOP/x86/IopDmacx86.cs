@@ -1268,6 +1268,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Sub32Imm(RDX, 4);
                 x.PatchRel32(x.JmpRel32Placeholder(), zl);
                 Here(x, zDone);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Reg32(RDX, RBX); x.MovReg32Reg32(RCX, RSI); x.Add64RegReg(RCX, R8); }, write: true);
                 x.MovReg32Reg32(RCX, RSI);
                 x.MovReg32Reg32(RDX, RBX);
                 x.MovReg64Imm64(RAX, IopInvalidateNative.Entry);
@@ -1363,6 +1364,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Add32Imm(RCX, 1);
                 x.PatchRel32(x.JmpRel32Placeholder(), loop);
                 Here(x, filled);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Reg32(RDX, RBX); x.Shl32Imm(RDX, 2); x.Lea32(RCX, RSI, 4); x.And32Imm(RCX, 0x001FFFFF); x.Add64RegReg(RCX, R8); }, write: true);
                 // InvalidateIopRange(lowest = madr + 4, bytes)
                 x.Lea32(RCX, RSI, 4);
                 x.And32Imm(RCX, 0x001FFFFF);

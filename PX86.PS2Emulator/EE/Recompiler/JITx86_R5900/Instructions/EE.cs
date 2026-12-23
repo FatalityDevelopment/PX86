@@ -235,9 +235,10 @@ namespace PX86.PS2Emulator.EE
                         return;
                     }
                 }
-                else
+                else if (!AddressAlignment.Proven(p, op.Rs, op.Imm, alignMask))
                 {
                     // The address error exits from the end of the block.
+                    AddressAlignment.Learn(p, op.Rs, op.Imm, alignMask);
                     x.Test32Imm(addr, alignMask);
                     x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                     {
@@ -272,39 +273,7 @@ namespace PX86.PS2Emulator.EE
             else if (!store && FastLoadTable != null &&
                      (op.Rs == 0 || (p.MemoryResolveCacheMask & directBit) == 0))
             {
-                // A single-use load: one table read gives the host address. A page with no
-                // entry (hardware, unmapped) takes the MapEntry walk at the end of the block,
-                // which comes back to the same direct load or goes on to the special load.
-                x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
-                x.Shr32Imm(X64Reg.R10, 12);
-                if (p.CompileMode == X86CompileMode.Chain && FastLoadTableNear(out int fastLoadDisp))
-                    x.Mov64BaseIndexScale8Disp32(X64Reg.R11, X64Reg.RBP, X64Reg.R10, fastLoadDisp);
-                else
-                {
-                    x.MovReg64Imm64(X64Reg.R11, (long)FastLoadTable);
-                    x.Mov64BaseIndexScale8(X64Reg.R11, X64Reg.R11, X64Reg.R10);
-                }
-                x.Test64RegReg(X64Reg.R11, X64Reg.R11);
-                int walk = x.JzRel32Placeholder();
-                x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);          // R11 + RCX = the host address
-                int directLoadAt = x.Position;
-                EmitAddFastMemoryAddress(x, bits);
-                EmitFastLoad(x, p, op.Rt, bits);
-                int kind2Index = x.DeferredMemoryPathCount;
-                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-                {
-                    PendingCount = p.PendingCountCycles,
-                    Kind = 9, Entry = walk, Resume = directLoadAt, Reg = kind2Index + 1,
-                    Store = false, OpIndex = op.iIndex
-                });
-                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-                {
-                    PendingCount = p.PendingCountCycles,
-                    Kind = 2, Entry = 0, Resume = x.Position,
-                    Reg = op.Rt, Bits = bits, Store = false, OpIndex = op.iIndex,
-                    CacheHostPlusOne = GprCache.HostIndexOf(p, op.Rt) + 1,
-                    FastAt = InlineEeHwStorage(bits, store: false) ? directLoadAt : 0
-                });
+                EmitTableLoad(x, p, ref op, bits, cop1: false);
                 return;
             }
             int reuseK1 = -1;
@@ -341,7 +310,10 @@ namespace PX86.PS2Emulator.EE
                     Kind = 2, Entry = specialLoad, ReloadRamType = reuseK1 == FoldedRamType, Resume = x.Position,
                     Reg = op.Rt, Bits = bits, Store = false, OpIndex = op.iIndex,
                     CacheHostPlusOne = GprCache.HostIndexOf(p, op.Rt) + 1,
-                    FastAt = InlineEeHwStorage(bits, store: false) ? fastLoadAt : 0
+                    FastAt = InlineEeHwStorage(bits, store: false) ? fastLoadAt : 0,
+                    WatchAt = bits > 0 ? fastLoadAt : 0,
+                    WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                    WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0,
                 });
                 return;
             }
@@ -394,7 +366,10 @@ namespace PX86.PS2Emulator.EE
                     PendingCount = p.PendingCountCycles,
                 Kind = 2, Entry = specialStore, ReloadRamType = reuseK1 == FoldedRamType, Resume = storeDone,
                 Reg = op.Rt, Bits = bits, Store = true, OpIndex = op.iIndex,
-                FastAt = InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0
+                FastAt = InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0,
+                WatchAt = bits > 0 ? fastStoreAt : 0,
+                WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0,
             });
             p.StoreMapEntryInR10 = false;
             p.PendingMergeStore = false;
@@ -421,9 +396,10 @@ namespace PX86.PS2Emulator.EE
                     return;
                 }
             }
-            else
+            else if (!AddressAlignment.Proven(p, op.Rs, op.Imm, 3))
             {
                 // The address error exits from the end of the block.
+                AddressAlignment.Learn(p, op.Rs, op.Imm, 3);
                 x.Test32Imm(X64Reg.RDX, 3);
                 x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                 {
@@ -438,6 +414,12 @@ namespace PX86.PS2Emulator.EE
             p.PendingMergeStore = false;
             p.StoreMapEntryInR10 = false;
 
+            if (!directReuse && !store && FastLoadTable != null &&
+                (op.Rs == 0 || (p.MemoryResolveCacheMask & directBit) == 0))
+            {
+                EmitTableLoad(x, p, ref op, 32, cop1: true);
+                return;
+            }
             if (directReuse && directSeeded)
             {
                 EmitUseResolvedMemoryBase(x, op.Rs, X64Reg.R9);
@@ -468,7 +450,9 @@ namespace PX86.PS2Emulator.EE
                 {
                     PendingCount = p.PendingCountCycles,
                     Kind = 3, Entry = specialLoad, ReloadRamType = reuseK1 == FoldedRamType, Resume = x.Position,
-                    Reg = op.Ft, Bits = 32, Store = false, OpIndex = op.iIndex
+                    Reg = op.Ft, Bits = 32, Store = false, OpIndex = op.iIndex,
+                    WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                    WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0
                 });
                 return;
             }
@@ -497,7 +481,9 @@ namespace PX86.PS2Emulator.EE
             {
                     PendingCount = p.PendingCountCycles,
                 Kind = 3, Entry = specialStore, ReloadRamType = reuseK1 == FoldedRamType, Resume = storeDone,
-                Reg = op.Ft, Bits = 32, Store = true, OpIndex = op.iIndex
+                Reg = op.Ft, Bits = 32, Store = true, OpIndex = op.iIndex,
+                WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0
             });
             p.StoreMapEntryInR10 = false;
         }
@@ -599,15 +585,12 @@ namespace PX86.PS2Emulator.EE
                 // minus the page's region base -- host = entry + vAddr -- for a page the plain
                 // load path takes (mapped, ramType <= 0: cached or uncached RAM); 0 for any
                 // other, which goes the whole MapEntry way.
-                // Placed within reach of VU0's register base when a slot is free there, so a
-                // chain block (RBP = that base) reads it with no 64-bit address load.
+                // In the range of VU0's register file, so a chain block (RBP = that base)
+                // reads it with no 64-bit address load.
                 if (FastLoadTable == null)
-                    FastLoadTable = NativeVu0Registers != 0
-                        ? (long*)PX86.PS2Emulator.VU.VU0.VU0.AllocNear((void*)NativeVu0Registers, (nuint)table.Length * 8)
-                        : (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)table.Length, 8);
+                    FastLoadTable = (long*)PX86.PS2Emulator.Memory.Vu0NearMemory.Alloc((nuint)table.Length * 8);
                 for (int page = 0; page < table.Length; page++)
-                    FastLoadTable[page] = table[page].mem32 != null && table[page].ramType <= 0
-                        ? (long)table[page].mem32 - table[page].vBase : 0;
+                    FastLoadTable[page] = FastLoadEntryFor(table, page);
                 BuildFastStoreTable(table);
             }
         }
@@ -631,9 +614,7 @@ namespace PX86.PS2Emulator.EE
         private static void BuildFastStoreTable(PX86.PS2Emulator.Memory.TLB.MapEntry[] table)
         {
             if (FastStoreTable == null)
-                FastStoreTable = NativeVu0Registers != 0
-                    ? (long*)PX86.PS2Emulator.VU.VU0.VU0.AllocNear((void*)NativeVu0Registers, (nuint)table.Length * 8)
-                    : (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)table.Length, 8);
+                FastStoreTable = (long*)PX86.PS2Emulator.Memory.Vu0NearMemory.Alloc((nuint)table.Length * 8);
             if (FastStoreTable == null)
                 return;
             // The marks pages already carry (the same union EnsureCodePageTable seeds).
@@ -674,9 +655,9 @@ namespace PX86.PS2Emulator.EE
                 storeCodePageCleared[i] = marked[i];
             // The line marks, near the register base too; a page marked already has every
             // line marked (the lines its words were marked in are not known).
-            if (CodeLineTable == null && NativeVu0Registers != 0)
+            if (CodeLineTable == null)
             {
-                byte* lines = (byte*)PX86.PS2Emulator.VU.VU0.VU0.AllocNear((void*)NativeVu0Registers, (nuint)CodeLineCount);
+                byte* lines = (byte*)PX86.PS2Emulator.Memory.Vu0NearMemory.Alloc((nuint)CodeLineCount);
                 if (lines != null)
                 {
                     for (int i = 0; i < CodePageCount; i++)
@@ -687,6 +668,20 @@ namespace PX86.PS2Emulator.EE
             }
             storePagesByCodePageStart = start;
             storePagesByCodePage = pages;
+        }
+
+        // A page's load and store table entries as BuildFastStoreTable makes them (the debugger
+        // restores a page it stops watching with these).
+        internal static long FastLoadEntryFor(PX86.PS2Emulator.Memory.TLB.MapEntry[] table, int page) =>
+            table[page].mem32 != null && table[page].ramType <= 0 ? (long)table[page].mem32 - table[page].vBase : 0;
+
+        internal static long FastStoreEntryFor(PX86.PS2Emulator.Memory.TLB.MapEntry[] table, int page)
+        {
+            long entry = FastLoadEntryFor(table, page);
+            if (entry != 0 && table[page].ramType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED &&
+                storeCodePageCleared[StoreCodePageOf(table, page)])
+                entry = 0;
+            return entry;
         }
 
         private static int StoreCodePageOf(PX86.PS2Emulator.Memory.TLB.MapEntry[] table, int page) =>
@@ -705,13 +700,78 @@ namespace PX86.PS2Emulator.EE
         private static bool FastStoreTableNear(out int disp)
         {
             long d = (long)FastStoreTable - (long)NativeVu0Registers;
-            if (FastStoreTable != null && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+            if (FastStoreTable != null && NativeVu0Registers != 0 && InNearReach(d))
             {
                 disp = (int)d;
                 return true;
             }
             disp = 0;
             return false;
+        }
+
+        // A single-use load (RDX = the address, checked): one table read gives the host
+        // address. A page with no entry (hardware, unmapped) takes the MapEntry walk at the
+        // end of the block, which comes back to the same direct load or goes on to the
+        // special load.
+        private static void EmitTableLoad(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, int bits, bool cop1)
+        {
+            // A merge load forms its aligned word address and lane shift in R11 and RCX; every
+            // other load addresses the page as RCX + RDX.
+            bool hostInRcx = bits > 0;
+            X64Reg host = hostInRcx ? X64Reg.RCX : X64Reg.R11;
+            X64Reg page = hostInRcx ? X64Reg.RCX : X64Reg.R10;
+            x.MovReg32Reg32(page, X64Reg.RDX);
+            x.Shr32Imm(page, 12);
+            if (p.CompileMode == X86CompileMode.Chain && FastLoadTableNear(out int fastLoadDisp))
+                x.Mov64BaseIndexScale8Disp32(host, X64Reg.RBP, page, fastLoadDisp);
+            else
+            {
+                x.MovReg64Imm64(X64Reg.R11, (long)FastLoadTable);
+                x.Mov64BaseIndexScale8(host, X64Reg.R11, page);
+            }
+            x.Test64RegReg(host, host);
+            int walk = x.JzRel32Placeholder();
+            if (!hostInRcx)
+                x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);      // R11 + RCX = the host address
+            int directLoadAt = x.Position;
+            if (hostInRcx)
+            {
+                p.MemoryHostBase = X64Reg.RCX;
+                p.MemoryHostOffset = X64Reg.RDX;
+            }
+            EmitAddFastMemoryAddress(x, bits);
+            if (cop1) EmitFastLoadCop1(x, p, op.Ft);
+            else EmitFastLoad(x, p, op.Rt, bits);
+            p.MemoryHostBase = X64Reg.R11;
+            p.MemoryHostOffset = X64Reg.RCX;
+            int special = x.DeferredMemoryPathCount + 1;
+            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            {
+                PendingCount = p.PendingCountCycles,
+                Kind = 9, Entry = walk, Resume = directLoadAt, Reg = special, HostInRcx = hostInRcx,
+                RamTypeReg = cop1 ? X64Reg.R9 : X64Reg.R8,
+                Store = false, OpIndex = op.iIndex
+            });
+            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            {
+                PendingCount = p.PendingCountCycles,
+                Kind = (byte)(cop1 ? 3 : 2), Entry = 0, Resume = x.Position, HostInRcx = hostInRcx,
+                Reg = cop1 ? op.Ft : op.Rt, Bits = bits, Store = false, OpIndex = op.iIndex,
+                CacheHostPlusOne = cop1 ? 0 : GprCache.HostIndexOf(p, op.Rt) + 1,
+                FastAt = !cop1 && InlineEeHwStorage(bits, store: false) ? directLoadAt : 0,
+                WatchAt = !cop1 && bits > 0 ? directLoadAt : 0,
+                WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0,
+            });
+        }
+
+        // The rare path's R11 + RCX, where a table load's direct body expects it. No flags.
+        private static void EmitHostForDirectLoad(X64Emitter x, bool hostInRcx)
+        {
+            if (!hostInRcx)
+                return;
+            x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+            x.MovReg64Reg64(X64Reg.RCX, X64Reg.R11);
         }
 
         // A plain store (not a merge store), table first: a page with an entry is the store
@@ -724,12 +784,7 @@ namespace PX86.PS2Emulator.EE
                 BindCodeCachedRams(_ee);
             if (FastStoreTable == null)
                 return false;
-            // Stack stores keep the stack base's resolved lineage: the stack is plain RAM, its
-            // slot stays seeded across the block, and the reloads that follow read through it
-            // with no table load ahead of the store's address.
-            if (op.Rs == 29)
-                return false;
-
+            
             if (op.Rs == 0)
                 x.MovReg32Imm32(X64Reg.RDX, op.Imm);
             else
@@ -748,8 +803,9 @@ namespace PX86.PS2Emulator.EE
                         return true;
                     }
                 }
-                else
+                else if (!AddressAlignment.Proven(p, op.Rs, op.Imm, alignMask))
                 {
+                    AddressAlignment.Learn(p, op.Rs, op.Imm, alignMask);
                     x.Test32Imm(X64Reg.RDX, alignMask);
                     x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                     {
@@ -759,60 +815,81 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
-            x.Shr32Imm(X64Reg.R10, 12);
+            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            x.Shr32Imm(X64Reg.RCX, 12);
             if (p.CompileMode == X86CompileMode.Chain && FastStoreTableNear(out int fastStoreDisp))
-                x.Mov64BaseIndexScale8Disp32(X64Reg.R11, X64Reg.RBP, X64Reg.R10, fastStoreDisp);
+                x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RCX, fastStoreDisp);
             else
             {
                 x.MovReg64Imm64(X64Reg.R11, (long)FastStoreTable);
-                x.Mov64BaseIndexScale8(X64Reg.R11, X64Reg.R11, X64Reg.R10);
+                x.Mov64BaseIndexScale8(X64Reg.RCX, X64Reg.R11, X64Reg.RCX);
             }
-            x.Test64RegReg(X64Reg.R11, X64Reg.R11);
+            x.Test64RegReg(X64Reg.RCX, X64Reg.RCX);
             int walk = x.JzRel32Placeholder();
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);          // R11 + RCX = the host address
-            EmitAddFastMemoryAddress(x, bits);
+            p.MemoryHostBase = X64Reg.RCX;                    // RCX + RDX = the host address
+            p.MemoryHostOffset = X64Reg.RDX;
             if (cop1) EmitFastStoreCop1(x, p, op.Ft);
             else EmitFastStore(x, p, op.Rt, bits);
-            int stored = x.JmpRel32Placeholder();
-
-            // The page has no entry: the single-use MapEntry store.
-            x.PatchRel32(walk, x.Position);
-            p.PendingMergeStore = false;
-            p.StoreMapEntryInR10 = false;
-            X64Reg ramTypeReg = cop1 ? X64Reg.R9 : X64Reg.R8;
-            EmitResolveMapEntryAddressShared(x, p, true, op.iIndex, ramTypeReg, loadRamType: false);
-            if (op.Rs != 0)
-                p.StoreMapEntryInR10 = true;
-            int specialStore = EmitSpecialRamTypeJump(x, FoldedRamType, ramTypeReg);
-            int fastStoreAt = x.Position;
-            EmitAddFastMemoryAddress(x, bits);
-            if (cop1) EmitFastStoreCop1(x, p, op.Ft);
-            else EmitFastStore(x, p, op.Rt, bits);
-            // Cached RAM (0) invalidates; uncached RAM (-1) does not. The store writes no flags.
-            int doneUncachedStore = x.JnzRel32Placeholder();
-            EmitFastStoreInvalidation(x, p, bits, op.Rs, op.Imm);
-            int storeDone = x.Position;
-            x.PatchRel32(doneUncachedStore, storeDone);
-            x.PatchRel32(stored, storeDone);
-            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-            {
-                PendingCount = p.PendingCountCycles,
-                Kind = (byte)(cop1 ? 3 : 2), Entry = specialStore, ReloadRamType = true, Resume = storeDone,
-                Reg = cop1 ? op.Ft : op.Rt, Bits = bits, Store = true, OpIndex = op.iIndex,
-                FastAt = !cop1 && InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0
-            });
+            p.MemoryHostBase = X64Reg.R11;
+            p.MemoryHostOffset = X64Reg.RCX;
+            int resume = x.Position;
+            int rs = op.Rs, rt = op.Rt, ft = op.Ft, opIndex = op.iIndex;
+            short imm = op.Imm;
+            int pendingCount = p.PendingCountCycles;
+            int stopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : opIndex;
+            byte stopBack = (byte)(p.DelaySlotBranchIndex >= 0 ? 1 : 0);
+            // The page has no entry: the MapEntry store, after the block body.
+            x.AddColdPath(walk, _ => EmitTableStoreMiss(x, p, rs, rt, ft, imm, bits, cop1, opIndex,
+                pendingCount, stopIndex, stopBack, resume));
             p.StoreMapEntryInR10 = false;
             p.PendingMergeStore = false;
             return true;
         }
 
+        // EmitTableStore's miss: the single-use MapEntry store, then back to resume. Emitted
+        // once the block body is done, so nothing here may use the register cache as it
+        // stands by then: the value comes from the GPR bank, which every write reaches.
+        private static void EmitTableStoreMiss(X64Emitter x, X64RegPlan p, int rs, int rt, int ft, short imm, int bits,
+            bool cop1, int opIndex, int pendingCount, int stopIndex, byte stopBack, int resume)
+        {
+            int savedPendingCount = p.PendingCountCycles;
+            p.PendingCountCycles = pendingCount;
+            GprCache.Clear(p);
+            p.PendingMergeStore = false;
+            p.StoreMapEntryInR10 = false;
+            X64Reg ramTypeReg = cop1 ? X64Reg.R9 : X64Reg.R8;
+            EmitResolveMapEntryAddressShared(x, p, true, opIndex, ramTypeReg, loadRamType: false);
+            if (rs != 0)
+                p.StoreMapEntryInR10 = true;
+            int specialStore = EmitSpecialRamTypeJump(x, FoldedRamType, ramTypeReg);
+            int fastStoreAt = x.Position;
+            EmitAddFastMemoryAddress(x, bits);
+            if (cop1) EmitFastStoreCop1(x, p, ft);
+            else EmitFastStore(x, p, rt, bits);
+            // Cached RAM (0) invalidates; uncached RAM (-1) does not. The store writes no flags.
+            x.PatchRel32(x.JnzRel32Placeholder(), resume);
+            EmitFastStoreInvalidation(x, p, bits, rs, imm);
+            x.PatchRel32(x.JmpRel32Placeholder(), resume);
+            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            {
+                PendingCount = pendingCount,
+                Kind = (byte)(cop1 ? 3 : 2), Entry = specialStore, ReloadRamType = true, Resume = resume,
+                Reg = cop1 ? ft : rt, Bits = bits, Store = true, OpIndex = opIndex,
+                FastAt = !cop1 && InlineEeHwStorage(bits, store: true) ? fastStoreAt : 0,
+                WatchAt = !cop1 && bits > 0 ? fastStoreAt : 0,
+                WatchStopIndex = stopIndex,
+                WatchStopBack = stopBack,
+            });
+            p.StoreMapEntryInR10 = false;
+            p.PendingCountCycles = savedPendingCount;
+        }
+
         // The table's displacement from VU0's register base (a chain block's RBP), when
         // every entry is within disp32 reach of it.
-        private static bool FastLoadTableNear(out int disp)
+        internal static bool FastLoadTableNear(out int disp)
         {
             long d = (long)FastLoadTable - (long)NativeVu0Registers;
-            if (FastLoadTable != null && NativeVu0Registers != 0 && d > int.MinValue / 2 && d < int.MaxValue / 2)
+            if (FastLoadTable != null && NativeVu0Registers != 0 && InNearReach(d))
             {
                 disp = (int)d;
                 return true;
@@ -993,9 +1070,10 @@ namespace PX86.PS2Emulator.EE
                     // load (cached / uncached RAM) or the special load that follows this path.
                     x.PatchRel32(d.Entry, x.Position);
                     p.PendingCountCycles = d.PendingCount;
-                    EmitResolveMapEntryAddressShared(x, p, false, d.OpIndex, X64Reg.R8);
-                    x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
+                    EmitResolveMapEntryAddressShared(x, p, false, d.OpIndex, d.RamTypeReg);
+                    x.Cmp32Imm(d.RamTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
                     int special = x.JgRel32Placeholder();
+                    EmitHostForDirectLoad(x, d.HostInRcx);
                     x.PatchRel32(x.JmpRel32Placeholder(), d.Resume);
                     // The paired special load (index d.Reg) is emitted right after this one.
                     X64Emitter.DeferredMemoryPath k2 = x.DeferredMemoryPaths[d.Reg];
@@ -1014,14 +1092,9 @@ namespace PX86.PS2Emulator.EE
                     EmitMemoryExceptionExitShared(x, d.OpIndex);
                     continue;
                 }
-                if (d.Kind == 10)
+                if (d.Kind == 11)
                 {
-                    // An LQC2/SQC2 address outside every COP2 region (EmitCop2Address): the bus
-                    // error its inline stub raised -- GlobalIndex the op, EAX the code, no BadVAddr.
-                    if (d.PendingFlagCycle != 0)
-                        x.AddMem64Imm8(X64Reg.RBP, Vu0RegistersFlagCycleOffset, (sbyte)d.PendingFlagCycle);
-                    x.MovEaxImm32(EXC_BusError_Data);
-                    EmitMemoryExceptionExitShared(x, d.OpIndex);
+                    EmitCop2WatchPath(x, p, d);
                     continue;
                 }
                 if (d.Kind == 6)
@@ -1091,10 +1164,13 @@ namespace PX86.PS2Emulator.EE
                     if (d.ReloadRamType)
                         x.Mov32(X64Reg.R8, X64Reg.R10, TlbMapEntryRamTypeOffset);
                     EmitUnmappedBusError(x, p, X64Reg.R8, d);
+                    if (d.WatchAt != 0)
+                        EmitWatchShortcut(x, p, d);
+                    EmitWatchedAddressForFooter(x, X64Reg.R8);
                     if (d.FastAt != 0)
-                        EmitEeHwStorageShortcut(x, d.FastAt, d.Store);
+                        EmitEeHwStorageShortcut(x, d.FastAt, d.Store, d.HostInRcx);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
-                    EmitSlowMemoryCallShared(x, p, d.Reg, d.Bits, d.Store, d.OpIndex);
+                    EmitSlowMemoryCallShared(x, p, d.Reg, d.Bits, d.Store, d.OpIndex, d);
                     X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
                     // The handler wrote Rt to the bank only; the host register the fast
                     // path filled for it is brought level before rejoining.
@@ -1106,8 +1182,9 @@ namespace PX86.PS2Emulator.EE
                     if (d.ReloadRamType)
                         x.Mov32(X64Reg.R9, X64Reg.R10, TlbMapEntryRamTypeOffset);
                     EmitUnmappedBusError(x, p, X64Reg.R9, d);
+                    EmitWatchedAddressForFooter(x, X64Reg.R9);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
-                    EmitSlowCop1MemoryCallShared(x, p, d.Reg, d.Store, d.OpIndex);
+                    EmitSlowCop1MemoryCallShared(x, p, d.Reg, d.Store, d.OpIndex, d);
                     X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
                 }
                 else
@@ -1361,6 +1438,24 @@ namespace PX86.PS2Emulator.EE
                 new SpecialMemoryTarget(-65, NativeVu0DataLoadPtr), new SpecialMemoryTarget(128, NativeVu0DataLoadPtr))
         };
 
+        // The regions plus the watched types, whose target re-translates the virtual address it
+        // is given (EmitWatchedAddressForFooter). Last, so they cost the others nothing.
+        private static SpecialMemoryRegion WatchRegion(int ramType, IntPtr target, int[] widths) =>
+            new(ramType, widths.Select(bits => new SpecialMemoryTarget(bits, target)).ToArray());
+        private static readonly int[] WatchLoadWidths = [8, 9, 16, 17, 32, 33, 64, 128, -32, -33, -64, -65];
+        private static readonly int[] WatchStoreWidths = [8, 16, 32, 64, 128, -32, -33, -64, -65];
+        private static readonly SpecialMemoryRegion[] StoreWatchMemoryRegions = [.. StoreSpecialMemoryRegions,
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED, NativeWatchStorePtr, WatchStoreWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_UNCACHED, NativeWatchStorePtr, WatchStoreWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_SPECIAL, NativeWatchStorePtr, WatchStoreWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_DOWNLOAD, NativeWatchStorePtr, WatchStoreWidths)];
+        private static readonly SpecialMemoryRegion[] LoadWatchMemoryRegions = [.. LoadSpecialMemoryRegions,
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED, NativeWatchLoadPtr, WatchLoadWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_UNCACHED, NativeWatchLoadPtr, WatchLoadWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_SPECIAL, NativeWatchLoadPtr, WatchLoadWidths),
+            WatchRegion(PX86.PS2Emulator.Memory.TLB.RAM_TYPE_DOWNLOAD, NativeWatchLoadPtr, WatchLoadWidths)];
+
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitDirectHardwareTarget(X64Emitter x, X64RegPlan p, long pointer)
         {
@@ -1514,6 +1609,7 @@ namespace PX86.PS2Emulator.EE
             // HLE and VU micro memory use one thunk per direction and therefore still
             // consume width.
             if (region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_HLE ||
+                region.RamType >= PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED ||
                 region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_CODE ||
                 region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU1_CODE ||
                 region.RamType == PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA)
@@ -1530,7 +1626,7 @@ namespace PX86.PS2Emulator.EE
             X64Emitter.IntPatchBuffer[] table = store
                 ? x.SlowMemoryStoreWidthCallPatches
                 : x.SlowMemoryLoadWidthCallPatches;
-            SpecialMemoryRegion[] regions = store ? StoreSpecialMemoryRegions : LoadSpecialMemoryRegions;
+            SpecialMemoryRegion[] regions = store ? StoreWatchMemoryRegions : LoadWatchMemoryRegions;
             // The emitter's own reused list: this ran twice per compile and created a 16 KB
             // patch array each time.
             X64Emitter.IntPatchBuffer managedCallJumps = x.SlowMemoryManagedCallJumps;
@@ -1584,7 +1680,7 @@ namespace PX86.PS2Emulator.EE
             // R11D remain available to the native footer for width/region dispatch.
             x.MovReg64Reg64(X64Reg.RCX, p.GPrBase);
 
-            SpecialMemoryRegion[] regions = store ? StoreSpecialMemoryRegions : LoadSpecialMemoryRegions;
+            SpecialMemoryRegion[] regions = store ? StoreWatchMemoryRegions : LoadWatchMemoryRegions;
 
             Span<int> regionPatches = stackalloc int[regions.Length];
             for (int i = 0; i < regions.Length; i++)
@@ -1631,8 +1727,12 @@ namespace PX86.PS2Emulator.EE
             int vu1Code = x.JeRel32Placeholder();
             x.Cmp32Imm(X64Reg.R11, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_VU0_DATA);
             int vu0Data = x.JeRel32Placeholder();
+            x.Cmp32Imm(X64Reg.R11, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED);
+            int watched = x.JgeRel32Placeholder();
             x.MovEaxImm32(EXC_BusError_Data);
             x.Ret();
+            x.PatchRel32(watched, x.Position);
+            EmitDirectHardwareTarget(x, p, (store ? NativeCop1WatchStorePtr : NativeCop1WatchLoadPtr).ToInt64());
 
             x.PatchRel32(eeHw, x.Position);
             EmitDirectHardwareTarget(x, p, (store ? NativeCop1EeHwStore32Ptr : NativeCop1EeHwLoad32Ptr).ToInt64());
@@ -1702,7 +1802,7 @@ namespace PX86.PS2Emulator.EE
         // handler call. The flags are put back as the common path's ramType test left them
         // (a store's invalidation skip reads them).
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void EmitEeHwStorageShortcut(X64Emitter x, int fastAt, bool store)
+        private static void EmitEeHwStorageShortcut(X64Emitter x, int fastAt, bool store, bool hostInRcx)
         {
             x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_EE_HW);
             int notHw = x.JnzRel32Placeholder();
@@ -1714,6 +1814,7 @@ namespace PX86.PS2Emulator.EE
             x.Movzx32FromMem8BaseIndex(X64Reg.RAX, X64Reg.R10, X64Reg.RAX);
             x.Cmp32Imm(X64Reg.RAX, 0);
             int notStorage = x.JnzRel32Placeholder();
+            EmitHostForDirectLoad(x, hostInRcx);
             x.Cmp32Imm(X64Reg.R8, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED);
             int back = x.JmpRel32Placeholder();
             x.PatchRel32(back, fastAt);
@@ -1722,7 +1823,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void EmitSlowMemoryCallShared(X64Emitter x, X64RegPlan p, int rt, int bits, bool store, int opIndex)
+        private static void EmitSlowMemoryCallShared(X64Emitter x, X64RegPlan p, int rt, int bits, bool store, int opIndex, X64Emitter.DeferredMemoryPath d)
         {
             // Width-specialized footer ABI:
             //   RDX  = pAddr
@@ -1737,12 +1838,13 @@ namespace PX86.PS2Emulator.EE
 
             x.Test32Imm(X64Reg.RAX, -1);
             int ok = x.JgeRel32Placeholder();
+            EmitWatchStopFromCall(x, p, d);
             EmitMemoryExceptionExitShared(x, opIndex);
             x.PatchRel32(ok, x.Position);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static void EmitSlowCop1MemoryCallShared(X64Emitter x, X64RegPlan p, int ft, bool store, int opIndex)
+        private static void EmitSlowCop1MemoryCallShared(X64Emitter x, X64RegPlan p, int ft, bool store, int opIndex, X64Emitter.DeferredMemoryPath d)
         {
             // Footer ABI:
             //   RDX  = pAddr
@@ -1756,8 +1858,130 @@ namespace PX86.PS2Emulator.EE
 
             x.Test32Imm(X64Reg.RAX, -1);
             int ok = x.JgeRel32Placeholder();
+            EmitWatchStopFromCall(x, p, d);
             EmitMemoryExceptionExitShared(x, opIndex);
             x.PatchRel32(ok, x.Position);
+        }
+
+        // ---- Debugger memory watches (Debugger.MemoryWatches) ---------------------------------
+        // Pool header and slot layout: Debugger.MemoryWatches.
+
+        // The pool's displacement from the chain's RBP (VU0's register base).
+        private static int WatchPoolDisp
+        {
+            get
+            {
+                long disp = (long)PX86.PS2Emulator.Debugger.MemoryWatches.Pool - (long)NativeVu0Registers;
+                if (PX86.PS2Emulator.Debugger.MemoryWatches.Pool == null || disp < int.MinValue / 2 || disp > int.MaxValue / 2)
+                    throw new InvalidOperationException("The memory-watch pool is not within reach of the VU0 register base.");
+                return (int)disp;
+            }
+        }
+
+        // A watched page, or one a queued GS download has yet to fill, in the rare path (R8 =
+        // ramType, R10 = MapEntry, R11 = backing, RCX = offset in it): MemoryWatches' access test
+        // decides. RAM the access may go on to goes back to the op's direct access with the RAM
+        // type and flags its store's invalidation test reads; any other page goes on down the
+        // rare path as its own type. A watch hit stops before the access (the resume token lets
+        // it through once on the way back).
+        private static void EmitWatchShortcut(X64Emitter x, X64RegPlan p, X64Emitter.DeferredMemoryPath d)
+        {
+            const int Watched = PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED;
+            int width = PX86.PS2Emulator.Debugger.MemoryWatches.AccessBytes(d.Bits);
+            int widthIndex = System.Numerics.BitOperations.Log2((uint)width);
+            x.Cmp32Imm(X64Reg.R8, Watched);
+            int notWatched = x.JlRel32Placeholder();
+            x.MovEaxImm32(widthIndex | (d.Store ? 8 : 0));
+            x.U8(0xFF); x.U8(0x95);                              // call [rbp + disp32]
+            x.I32(WatchPoolDisp + PX86.PS2Emulator.Debugger.MemoryWatches.AccessTestOffset);
+            x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
+            int stop = x.JlRel32Placeholder();
+            int special = x.JnzRel32Placeholder();
+            EmitHostForDirectLoad(x, d.HostInRcx);
+            x.Test32RegReg(X64Reg.R8, X64Reg.R8);                  // ZF: cached RAM, invalidation runs
+            x.PatchRel32(x.JmpRel32Placeholder(), d.WatchAt);
+
+            x.PatchRel32(stop, x.Position);
+            X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount - d.WatchStopBack);
+            x.MovEaxImm32(BreakPointOperation);
+            EmitMemoryExceptionExitShared(x, d.WatchStopIndex);
+
+            x.PatchRel32(notWatched, x.Position);
+            x.PatchRel32(special, x.Position);
+        }
+
+        // LQC2/SQC2 (Macros.EmitCop2Address): a page the load table has no entry for
+        // runs here. The access goes through NativeCop2WatchAccess (the watch test, then the COP2
+        // region access the inline code makes) with the 16 bytes in the pool's scratch, and comes
+        // back where the inline access left them: LQC2 after its load (XMM0), SQC2 after its store.
+        internal static void AddCop2WatchPath(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, int entry, bool store)
+        {
+            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            {
+                PendingCount = p.PendingCountCycles, Kind = 11, Entry = entry, Resume = x.Position,
+                Reg = op.Ft, Store = store, OpIndex = op.iIndex,
+                WatchStopIndex = p.DelaySlotBranchIndex >= 0 ? p.DelaySlotBranchIndex : op.iIndex,
+                WatchStopBack = p.DelaySlotBranchIndex >= 0 ? 1 : 0
+            });
+        }
+
+        private static void EmitCop2WatchPath(X64Emitter x, X64RegPlan p, X64Emitter.DeferredMemoryPath d)
+        {
+            int scratch = WatchPoolDisp + PX86.PS2Emulator.Debugger.MemoryWatches.ScratchOffset;
+            X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
+            if (d.Store)
+            {
+                x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + (d.Reg << 4));
+                x.MovdquStore(X64Reg.RBP, scratch, 0);
+            }
+            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            x.MovReg32Imm32(X64Reg.RDX, d.Store ? 1 : 0);
+            x.Lea64(X64Reg.R8, X64Reg.RBP, scratch);
+            x.MovReg64Imm64(X64Reg.RAX, (long)NativeCop2WatchAccessPtr);
+            x.SubRspImm32(32);
+            x.CallReg(X64Reg.RAX);
+            x.AddRspImm32(32);
+            x.Test32Imm(X64Reg.RAX, -1);
+            int failed = x.JlRel32Placeholder();
+            X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
+            if (!d.Store)
+                x.MovdquLoad(0, X64Reg.RBP, scratch);
+            x.PatchRel32(x.JmpRel32Placeholder(), d.Resume);
+            x.PatchRel32(failed, x.Position);
+            x.Cmp32Imm(X64Reg.RAX, BreakPointOperation);
+            int exception = x.JnzRel32Placeholder();
+            if (d.WatchStopBack != 0)
+                X86BlockEmitter.EmitRetireCount(x, p, -d.WatchStopBack);
+            EmitMemoryExceptionExitShared(x, d.WatchStopIndex);
+            x.PatchRel32(exception, x.Position);
+            EmitMemoryExceptionExitShared(x, d.OpIndex);
+        }
+
+        // A watched page the shortcut did not take (merge widths, COP1) goes to the footer's
+        // watch target, which re-translates: it gets the virtual address (RDX) where the other
+        // targets get the backing offset.
+        private static void EmitWatchedAddressForFooter(X64Emitter x, X64Reg ramTypeReg)
+        {
+            x.Cmp32Imm(ramTypeReg, PX86.PS2Emulator.Memory.TLB.RAM_TYPE_WATCH_CACHED);
+            int notWatched = x.JlRel32Placeholder();
+            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
+            x.PatchRel32(notWatched, x.Position);
+        }
+
+        // A managed accessor's watch stop (EAX = BreakPointOperation): the stop instruction,
+        // the branch's retired cycle taken back when it is a delay slot (the pending cycles were
+        // retired before the call).
+        private static void EmitWatchStopFromCall(X64Emitter x, X64RegPlan p, X64Emitter.DeferredMemoryPath d)
+        {
+            if (d.WatchStopIndex == d.OpIndex && d.WatchStopBack == 0)
+                return;
+            x.Cmp32Imm(X64Reg.RAX, BreakPointOperation);
+            int other = x.JnzRel32Placeholder();
+            if (d.WatchStopBack != 0)
+                X86BlockEmitter.EmitRetireCount(x, p, -d.WatchStopBack);
+            x.MovEaxImm32(BreakPointOperation);
+            EmitMemoryExceptionExitShared(x, d.WatchStopIndex);
+            x.PatchRel32(other, x.Position);
         }
 
         
@@ -1841,7 +2065,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFastLoadCop1(X64Emitter x, X64RegPlan p, int ft)
         {
-            x.Mov32BaseIndex(X64Reg.RAX, X64Reg.R11, X64Reg.RCX);
+            x.Mov32BaseIndex(X64Reg.RAX, p.MemoryHostBase, p.MemoryHostOffset);
             x.MovMem32(p.FPrBase, p.FprOffsetFromBase(ft << X64RegPlan.RegisterFloatShift), X64Reg.RAX);
         }
 
@@ -1849,7 +2073,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastStoreCop1(X64Emitter x, X64RegPlan p, int ft)
         {
             x.Mov32(X64Reg.RAX, p.FPrBase, p.FprOffsetFromBase(ft << X64RegPlan.RegisterFloatShift));
-            x.MovMem32BaseIndex(X64Reg.R11, X64Reg.RCX, X64Reg.RAX);
+            x.MovMem32BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, X64Reg.RAX);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1869,7 +2093,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_8(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Movsx64FromMem8BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Movsx64FromMem8BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1878,7 +2102,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_9(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Movzx32FromMem8BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Movzx32FromMem8BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1887,7 +2111,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_16(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Movsx64FromMem16BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Movsx64FromMem16BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1896,7 +2120,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_17(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Movzx32FromMem16BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Movzx32FromMem16BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1905,7 +2129,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_32(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Movsxd64FromMem32BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Movsxd64FromMem32BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1914,7 +2138,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_33(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Mov32BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Mov32BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1923,7 +2147,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastLoad_64(X64Emitter x, X64RegPlan p, int rt)
         {
             X64Reg dst = GprCache.TargetFor(p, rt);
-            x.Mov64BaseIndex(dst, X64Reg.R11, X64Reg.RCX);
+            x.Mov64BaseIndex(dst, p.MemoryHostBase, p.MemoryHostOffset);
             GprCache.Write64(x, p, rt, dst);
             return;
         }
@@ -1931,7 +2155,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitFastLoad_128(X64Emitter x, X64RegPlan p, int rt)
         {
-            x.MovdquLoadBaseIndex(0, X64Reg.R11, X64Reg.RCX);
+            x.MovdquLoadBaseIndex(0, p.MemoryHostBase, p.MemoryHostOffset);
             x.MovdquStore(p.GPrBase, GprOff(rt), 0);
             return;
         }
@@ -2029,11 +2253,11 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastStore_8(X64Emitter x, X64RegPlan p, int rt)
         {
             if (rt == 0)
-                x.MovMem8Imm8BaseIndex(X64Reg.R11, X64Reg.RCX, 0);
+                x.MovMem8Imm8BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
             else
             {
                 GprCache.Read32(x, p, X64Reg.RAX, rt);
-                x.MovMem8FromReg8BaseIndex(X64Reg.R11, X64Reg.RCX, X64Reg.RAX);
+                x.MovMem8FromReg8BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, X64Reg.RAX);
             }
             return;
         }
@@ -2046,7 +2270,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 x.MovReg32Imm32(X64Reg.RAX, 0);
             else
                 GprCache.Read32(x, p, X64Reg.RAX, rt);
-            x.MovMem16FromReg16BaseIndex(X64Reg.R11, X64Reg.RCX, X64Reg.RAX);
+            x.MovMem16FromReg16BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, X64Reg.RAX);
             return;
         }
 
@@ -2054,9 +2278,9 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastStore_32(X64Emitter x, X64RegPlan p, int rt)
         {
             if (rt == 0)
-                x.MovMem32Imm32BaseIndex(X64Reg.R11, X64Reg.RCX, 0);
+                x.MovMem32Imm32BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
             else
-                x.MovMem32BaseIndex(X64Reg.R11, X64Reg.RCX, GprCache.Source64(x, p, rt, wide: false));
+                x.MovMem32BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, GprCache.Source64(x, p, rt, wide: false));
             return;
         }
 
@@ -2064,9 +2288,9 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastStore_64(X64Emitter x, X64RegPlan p, int rt)
         {
             if (rt == 0)
-                x.MovMem64Imm32BaseIndex(X64Reg.R11, X64Reg.RCX, 0);
+                x.MovMem64Imm32BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
             else
-                x.MovMem64BaseIndex(X64Reg.R11, X64Reg.RCX, GprCache.Source64(x, p, rt, wide: true));
+                x.MovMem64BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, GprCache.Source64(x, p, rt, wide: true));
             return;
         }
 
@@ -2077,7 +2301,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 x.PxorXmm(0, 0);
             else
                 x.MovdquLoad(0, p.GPrBase, GprOff(rt));
-            x.MovdquStoreBaseIndex(X64Reg.R11, X64Reg.RCX, 0);
+            x.MovdquStoreBaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
             return;
         }
 
@@ -2219,7 +2443,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 // The written line (64 bytes: every width here stays inside one) never held
                 // code either: no cacheValid word to test.
                 long lineDisp = (long)CodeLineTable - (long)NativeVu0Registers;
-                if (CodeLineTable != null && lineDisp > int.MinValue / 2 && lineDisp < int.MaxValue / 2)
+                if (CodeLineTable != null && InNearReach(lineDisp))
                 {
                     x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
                     x.Shr32Imm(X64Reg.R11, 6);

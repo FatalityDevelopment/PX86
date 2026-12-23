@@ -6,6 +6,7 @@ namespace PX86.GBEmulator.HWController
     {
         public const ushort Right = 1, Left = 2, Up = 4, Down = 8, A = 16, B = 32, Select = 64, Start = 128;
         private readonly Bus bus;
+        // The host's: keyboard or pad.
         internal int buttons;
         private byte previous = 15;
         public readonly Keyboard keyboard;
@@ -20,14 +21,14 @@ namespace PX86.GBEmulator.HWController
 
         public void Reset()
         {
-            buttons = 0;
+            buttons = InjectedMask = InjectedPressed = 0;
             previous = 15;
             WakeRequested = false;
         }
 
         public byte Read()
         {
-            int keys = Volatile.Read(ref buttons);
+            int keys = Live;
             int result = 15;
             if ((bus.Registers[0] & 0x10) == 0) result &= ~(keys & 15);
             if ((bus.Registers[0] & 0x20) == 0) result &= ~((keys >> 4) & 15);
@@ -44,10 +45,25 @@ namespace PX86.GBEmulator.HWController
             if (!Pads.Active) ApplyButtons(value);
         }
 
+        // Buttons a debugger holds (CDP Input), as pad bits: InjectedMask overrides the host's with
+        // InjectedPressed.
+        internal int InjectedMask, InjectedPressed;
+        // What the port holds, the debugger's part included.
+        internal int Live => (Volatile.Read(ref buttons) & ~Volatile.Read(ref InjectedMask)) | (Volatile.Read(ref InjectedPressed) & Volatile.Read(ref InjectedMask));
+
+        internal void Inject(int mask, int pressed)
+        {
+            int old = Live;
+            Volatile.Write(ref InjectedPressed, pressed);
+            Volatile.Write(ref InjectedMask, mask);
+            if ((Live & ~old) != 0) WakeRequested = true;
+        }
+
         private void ApplyButtons(int value)
         {
-            int old = Interlocked.Exchange(ref buttons, value);
-            if ((value & ~old) != 0) WakeRequested = true;
+            int old = Live;
+            Volatile.Write(ref buttons, value);
+            if ((Live & ~old) != 0) WakeRequested = true;
         }
 
         // Read the host pad once per frame, before the frame's joypad edge check.

@@ -34,6 +34,7 @@ namespace PX86.GCEmulator.Gekko
         public void Reset()
         {
             JITx86_Gekko.Invalidate(this);
+            ResetBreakpoints();
             Array.Clear(RAM.CPU_REGISTERS_GEKKO);
             Array.Clear(state);
             new Span<uint>(RAM.LOCKED_CACHE, (int)RAM.SIZE_LOCKED_CACHE / 4).Clear();

@@ -88,6 +88,22 @@ namespace PX86
             navigator.Draw(canvas);
         }
 
+        // The x position of every character, and of the end, in the font DrawHostText uses.
+        internal static int[] MeasureHostText(string text, int fontHeight)
+        {
+            int[] positions = new int[text.Length + 1];
+            if (text.Length == 0) return positions;
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            IntPtr font = CreateFont(-fontHeight, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI");
+            IntPtr old = SelectObject(dc, font);
+            int[] ends = new int[text.Length];
+            if (GetTextExtentExPoint(dc, text, text.Length, 0, IntPtr.Zero, ends, out _)) ends.CopyTo(positions, 1);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            DeleteDC(dc);
+            return positions;
+        }
+
         internal static void DrawHostText(IntPtr hdc, string text, int left, int top, int right, int bottom, int fontHeight, bool bold, uint color = 0x00F5F5F5, bool alignLeft = false, bool multiline = false, bool alignRight = false)
         {
             if (string.IsNullOrEmpty(text))
@@ -102,6 +118,7 @@ namespace PX86
             RECT bounds = new RECT { left = left, top = top, right = right, bottom = bottom };
 
             uint flags = multiline ? DT_WORDBREAK : (alignLeft ? 0u : alignRight ? DT_RIGHT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+            flags |= DT_NOPREFIX; // An ampersand is text, not a shortcut mark.
             DrawText(hdc, text, text.Length, ref bounds, flags);
 
             SetBkMode(hdc, oldMode);

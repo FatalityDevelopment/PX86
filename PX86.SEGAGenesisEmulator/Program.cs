@@ -18,18 +18,53 @@ namespace PX86.SEGAGenesisEmulator
         internal Hardware hw = null!;
         private VDPVulkan renderer = null!;
         private volatile bool limit = true;
-        private volatile bool paused;
-        private volatile bool running;
+        internal volatile bool paused;
+        internal volatile bool running;
         public bool LiveControlsPaused => paused;
-        private string loadedGameFile = string.Empty;
+        internal string loadedGameFile = string.Empty;
         private string pendingState = string.Empty;
         public string ErrorMessageString = string.Empty;
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
 
+        internal static Program? instance;
+        // The 68000 cycles of a slice whose Z80 part stopped at a breakpoint (0 = none).
+        private long z80SliceCycles;
+        public PX86.Grpc.GrpcAdapter Grpc { get; }
+        // The once-a-second caption rates (the debugger's speed call).
+        internal double RateFps, RateVbs;
+
         public Program(GraphicsSystem graphics)
         {
             gs = graphics;
+            instance = this;
+            Grpc = new Debugger.Grpc(this);
+        }
+
+        private int PauseEmulator()
+        {
+            if (hw.cartridge.Flush() < 0)
+            {
+                ErrorMessageString = hw.cartridge.Error;
+                return -2;
+            }
+            renderer.Stop();
+            paused = true;
+            GameConsole.Audio.Clear();
+            return 0;
+        }
+
+        // A save or load, while running (the commands below) or paused (the host's command).
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, this);
+            renderer.Reset();
+            if (!SaveStates.SaveState.Load(path, this)) return false;
+            z80SliceCycles = 0;
+            Debugger.Debugger.ReapplyBreakpoints();
+            Debugger.MemoryWatches.Rebind(this);
+            GameConsole.Audio.Clear();
+            return true;
         }
 
         public string ReadError() => ErrorMessageString;
@@ -207,13 +242,17 @@ namespace PX86.SEGAGenesisEmulator
             ErrorMessageString = string.Empty;
             if (!paused)
             {
+                hw.cartridge.ChangeSave();
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+                z80SliceCycles = 0;
                 int result = hw.Reset();
                 if (result < 0)
                 {
                     ErrorMessageString = hw.LastError;
                     return result;
                 }
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind(this);
                 if (renderer != null) renderer.Reset();
                 if (pendingState.Length != 0)
                 {
@@ -279,15 +318,7 @@ namespace PX86.SEGAGenesisEmulator
                 {
                     case CrossThreadCMD.CMD.Pause:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (hw.cartridge.Flush() < 0)
-                        {
-                            ErrorMessageString = hw.cartridge.Error;
-                            return -2;
-                        }
-                        renderer.Stop();
-                        paused = true;
-                        GameConsole.Audio.Clear();
-                        return 0;
+                        return PauseEmulator();
                     case CrossThreadCMD.CMD.Stop:
                     case CrossThreadCMD.CMD.Exit:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
@@ -301,7 +332,7 @@ namespace PX86.SEGAGenesisEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(path, this))
+                        if (CrossThreadCMD.TransferState(this, path, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "Genesis state saved: " + path);
@@ -325,10 +356,8 @@ namespace PX86.SEGAGenesisEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        renderer.Reset();
-                        if (SaveStates.SaveState.Load(path, this))
+                        if (CrossThreadCMD.TransferState(this, path, false))
                         {
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "Genesis state loaded: " + path);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "Genesis state load failed: " + path);
@@ -358,27 +387,51 @@ namespace PX86.SEGAGenesisEmulator
                 long stamp = measure ? Stopwatch.GetTimestamp() : 0;
                 long countM68000 = measure ? m68000.runState->Count : 0;
                 long countZ80 = measure ? z80.runState->Count : 0;
-                z80.synchronizedCount = 0;
-                long result = m68000.RunX(CpuSliceCycles);
-                if (result < 0)
+                // A slice whose Z80 part a breakpoint stopped finishes before the next starts.
+                long sliceCycles = z80SliceCycles != 0 ? z80SliceCycles : CpuSliceCycles;
+                bool breakpointPause = false;
+                long result = 0;
+                if (Debugger.Debugger.Pending) Debugger.Debugger.ApplyRequests();
+                if (Debugger.MemoryWatches.Pending) Debugger.MemoryWatches.BeginSlice(this);
+                if (z80SliceCycles == 0)
                 {
-                    ErrorMessageString = m68000.LastError + $"; PC={m68000.Position:X6}";
-                    if (result == -2)
+                    z80.synchronizedCount = 0;
+                    result = m68000.RunX(CpuSliceCycles);
+                    if (result == M68000Processor.BreakPointOperation)
                     {
-                        ErrorMessageString += $"; {(m68000.tlb.LastAccessWrite ? "WRITE" : "READ")}" +
-                            $"={m68000.tlb.LastAccessAddress:X6}/{m68000.tlb.LastAccessWidth}bit" +
-                            $" TYPE={m68000.tlb.LastAccessType}" +
-                            $" A0={m68000.GPr[M68000Processor.A0].u32:X8}" +
-                            $" A1={m68000.GPr[M68000Processor.A1].u32:X8}" +
-                            $" BUSREQ={hw.cpuio.BusRequest} BUSACK={hw.cpuio.BusGranted}" +
-                            $" RESET={hw.cpuio.ResetAsserted}";
+                        // The slice ends at the instruction the 68000 stopped on: the Z80 and the
+                        // hardware catch up to it, so resuming starts a fresh slice there.
+                        sliceCycles = m68000.SliceCycles;
+                        m68000.SliceCycles = 0;
+                        breakpointPause = true;
+                        result = 0;
                     }
-                    return (int)result;
-                }
+                    if (result < 0)
+                    {
+                        ErrorMessageString = m68000.LastError + $"; PC={m68000.Position:X6}";
+                        if (result == -2)
+                        {
+                            ErrorMessageString += $"; {(m68000.tlb.LastAccessWrite ? "WRITE" : "READ")}" +
+                                $"={m68000.tlb.LastAccessAddress:X6}/{m68000.tlb.LastAccessWidth}bit" +
+                                $" TYPE={m68000.tlb.LastAccessType}" +
+                                $" A0={m68000.GPr[M68000Processor.A0].u32:X8}" +
+                                $" A1={m68000.GPr[M68000Processor.A1].u32:X8}" +
+                                $" BUSREQ={hw.cpuio.BusRequest} BUSACK={hw.cpuio.BusGranted}" +
+                                $" RESET={hw.cpuio.ResetAsserted}";
+                        }
+                        return (int)result;
+                    }
 
-                if (measure)
-                    stamp = SystemMetrics.Mark(ref SystemMetrics.M68000, m68000.runState->Count - countM68000, stamp);
-                result = z80.Synchronize(CpuSliceCycles * 7 / 15);
+                    if (measure)
+                        stamp = SystemMetrics.Mark(ref SystemMetrics.M68000, m68000.runState->Count - countM68000, stamp);
+                }
+                z80SliceCycles = 0;
+                result = z80.Synchronize(sliceCycles * 7 / 15);
+                if (result == Z80Processor.BreakPointOperation)
+                {
+                    z80SliceCycles = sliceCycles;
+                    return PauseEmulator();
+                }
                 if (result < 0)
                 {
                     ErrorMessageString = z80.LastError + $"; PC={z80.Position:X4}";
@@ -387,7 +440,7 @@ namespace PX86.SEGAGenesisEmulator
 
                 if (measure)
                     stamp = SystemMetrics.Mark(ref SystemMetrics.Z80, z80.runState->Count - countZ80, stamp);
-                result = hw.SystemAdvance(CpuSliceCycles * 7);
+                result = hw.SystemAdvance((int)(sliceCycles * 7));
                 if (result < 0)
                 {
                     ErrorMessageString = hw.LastError;
@@ -395,7 +448,10 @@ namespace PX86.SEGAGenesisEmulator
                 }
                 if (measure)
                     SystemMetrics.Mark(ref SystemMetrics.Hardware, -1, stamp);
-                scheduledCycles += CpuSliceCycles;
+                scheduledCycles += sliceCycles;
+                // Accesses of the slice's last instructions, or a device's.
+                if (Debugger.MemoryWatches.Touched) breakpointPause |= Debugger.MemoryWatches.Stops(-1);
+                if (breakpointPause) return PauseEmulator();
 
                 if (scheduledCycles < nextLimiterCheck) continue;
                 nextLimiterCheck = scheduledCycles + hw.cpuio.MasterClock / 7 / 200;
@@ -411,6 +467,7 @@ namespace PX86.SEGAGenesisEmulator
                     double fps = (renderer.PresentedFrames - rateFrames) / seconds;
                     double vbs = (hw.vdp.Frames - rateVBlanks) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (measure)
                         gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, hw.vdp.Frames,
                             m68000.runState->Count - rateM68000, z80.runState->Count - rateZ80,

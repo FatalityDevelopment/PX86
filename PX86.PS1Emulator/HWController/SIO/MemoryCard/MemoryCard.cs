@@ -2,10 +2,16 @@ namespace PX86.PS1Emulator.HWController
 {
     public sealed partial class MemoryCard : IDisposable
     {
-        private const int Size = 0x20000;
+        internal const int Size = 0x20000;
         private readonly byte[] memory = new byte[Size];
         private readonly byte[] writeSector = new byte[128];
         private bool inserted, dirty;
+        internal bool Inserted => inserted;
+        internal string StoragePath => inserted ? storagePath : string.Empty;
+        internal bool FolderMode => folderMode;
+        // What the game writes stays in this card until it leaves the slot, never in its file.
+        internal bool ReadOnly { get; init; }
+        internal string Error { get; private set; } = string.Empty;
         private byte command, flag = 8, previous, checksum, writeResult;
         private int position, sector;
 
@@ -15,6 +21,9 @@ namespace PX86.PS1Emulator.HWController
             command = previous = checksum = writeResult = 0;
             sector = 0;
         }
+
+        // A card put in during a transfer answers from the next one on.
+        internal void SitOut() => position = -1;
 
         public byte Transfer(byte input, out bool acknowledge)
         {

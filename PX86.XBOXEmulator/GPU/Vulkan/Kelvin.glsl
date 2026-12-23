@@ -25,6 +25,12 @@
                 return result&(0xffffffffu>>((4u-bytes)*8u));
             }
             vec4 argb(uint word) { return unpackUnorm4x8(word).bgra; }
+            // DXT volume textures store the depth slices of each 4x4 block
+            // together. A 2D level or cube face has just one slice.
+            uint dxtBlockIndex(uvec3 pos,uint width,uint depth) {
+                uint blocksPerRow=(width+3u)/4u;
+                return ((pos.y/4u)*blocksPerRow+pos.x/4u)*depth+pos.z;
+            }
             uint spreadMorton(uint v) {
                 v=(v|(v<<8u))&0x00ff00ffu;
                 v=(v|(v<<4u))&0x0f0f0f0fu;

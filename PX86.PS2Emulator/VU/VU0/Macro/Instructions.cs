@@ -270,6 +270,7 @@ namespace PX86.PS2Emulator.VU.VU0
             }
             else
             {
+                global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                 backing = RAM.EE;
                 index = (addr & 0x01FFFFFFu) >> 2;
             }
@@ -361,6 +362,7 @@ namespace PX86.PS2Emulator.VU.VU0
             }
             else
             {
+                global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                 backing = RAM.EE;
                 index = (addr & 0x01FFFFFFu) >> 2;
             }

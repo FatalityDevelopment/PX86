@@ -33,11 +33,27 @@ namespace PX86.SNESEmulator.HWController
         internal static readonly PX86.Input.ControllerPorts Pads = new(PX86.Menus.ConsoleSettings.SuperNintendo.Console, PX86.Menus.ConsoleSettings.SuperNintendo.Pad);
         // Pad bits for each layout control, in SuperNintendo.Pad order.
         private static readonly uint[] PadBits = [A, B, X, Y, L, R, Select, Start, Up, Down, Left, Right];
-        private ushort Live(int port) => Pads.Active ? (ushort)Pads.Buttons(port, PadBits) : Buttons[port];
+        // Buttons a debugger holds (CDP Input), as pad bits: InjectedMask overrides the host's with
+        // InjectedPressed.
+        internal readonly int[] InjectedMask = new int[2], InjectedPressed = new int[2];
 
+        internal void Inject(int port, int mask, int pressed)
+        {
+            Volatile.Write(ref InjectedPressed[port], pressed);
+            Volatile.Write(ref InjectedMask[port], mask);
+        }
+
+        // What a port holds, the debugger's part included.
+        internal ushort Live(int port)
+        {
+            int held = Pads.Active ? (int)Pads.Buttons(port, PadBits) : Buttons[port], mask = Volatile.Read(ref InjectedMask[port]);
+            return (ushort)((held & ~mask) | (Volatile.Read(ref InjectedPressed[port]) & mask));
+        }
         public void Reset()
         {
             Array.Clear(Buttons);
+            Array.Clear(InjectedMask);
+            Array.Clear(InjectedPressed);
             Array.Clear(AutoResult);
             Array.Clear(latched);
             Array.Clear(position);

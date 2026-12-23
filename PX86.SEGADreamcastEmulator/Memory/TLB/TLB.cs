@@ -24,6 +24,15 @@ namespace PX86.SEGADreamcastEmulator.Memory
         // UBC operand break armed on the page: the access runs on the page beneath,
         // then the break conditions are checked.
         public const int RAM_TYPE_WATCH = 10;
+        // A debugger memory watch covers bytes of this RAM page (Debugger.MemoryWatches): the
+        // access is tested, then runs as on plain RAM.
+        public const int RAM_TYPE_DBGWATCH = 11;
+        // Bus masters (DMA, Maple, store queues) access through Bus_Read/Bus_Write: their watch
+        // hits stop the console at the end of the slice, not before the access.
+        private bool busAccess;
+        // The test of a watched page's access: 0 to go on, BreakPointOperation to stop before it.
+        private int DebugWatch(ref MapEntry entry, uint address, int bits, bool write, uint value = 0) =>
+            Debugger.MemoryWatches.Check(entry.mem8 + (address - entry.vBase), bits >> 3, write, busAccess ? -1 : cpu, value);
 
         public const int CPU_SH4 = 0, CPU_ARM7 = 1;
 

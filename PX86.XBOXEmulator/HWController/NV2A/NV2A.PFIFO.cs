@@ -48,6 +48,7 @@ namespace PX86.XBOXEmulator.HWController
                         dest[0] = dmaWord0;
                         if (words == 4) { dest[1] = dmaWord1; dest[2] = dmaWord2; dest[3] = dmaWord3; }
                     }
+                    if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(dmaAddress, words * 4, true);
                     ram.NotifyDMAWrite(dmaAddress, words * 4);
                     Volatile.Write(ref dmaWords, 0);
                     if (dmaNotifyInterrupt)
@@ -516,6 +517,7 @@ namespace PX86.XBOXEmulator.HWController
                     uint physical = semaphore & ~3u;
                     if ((semaphore & 1) == 0 || physical > PX86.XBOXEmulator.Memory.RAM.SIZE_RAM - 4) return -2;
                     bool bigEndian = (pfifo[DMA_FETCH / 4] & 0x80000000) != 0;
+                    if (method == 0x68 && PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(physical, 4, false);
                     fixed (byte* memory = ram.MainRAM)
                     {
                         ref uint word = ref *(uint*)(memory + physical);
@@ -580,6 +582,7 @@ namespace PX86.XBOXEmulator.HWController
                 {
                     // A guest-clock event schedules the retry; the console owns the read.
                     fifoAcquireRetry = false;
+                    if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(fifoAcquireAddress, 4, false);
                     fixed (byte* memory = ram.MainRAM)
                     {
                         uint actual = Volatile.Read(ref *(uint*)(memory + fifoAcquireAddress));
@@ -636,6 +639,7 @@ namespace PX86.XBOXEmulator.HWController
                         // GPU-generated command data must be visible before fetching it.
                         // This is a conservative overlap check, not a guessed FIFO delay.
                         uint fetch = address + get;
+                        if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(fetch, 4, false);
                         int writeCount = surfaceWriteCounts[SurfaceSlots];
                         if (safeWriteCount != writeCount || fetch < safeBegin || fetch + 4u > safeEnd)
                         {

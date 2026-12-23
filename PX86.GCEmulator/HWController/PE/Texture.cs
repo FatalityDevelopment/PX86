@@ -23,6 +23,7 @@ namespace PX86.GCEmulator.HWController
                 return Gekko.Gekko.HardwareUnavailable;
             }
             RAM.ResolveGpuWrites(source, split ? bytes * 2u : bytes);
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(source, split ? bytes * 2u : bytes, false);
 
             if (!split)
             {

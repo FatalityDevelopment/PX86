@@ -9,6 +9,7 @@ namespace PX86.N64Emulator.HWController
         {
             uint initialDram = Registers[0] & 0x00ffffff;
             uint total = remaining;
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.DeviceAccess(initialDram, total, !toCartridge);
             while (remaining != 0)
             {
                 // ROM-to-RDRAM copies dominate PI traffic. Both buffers are

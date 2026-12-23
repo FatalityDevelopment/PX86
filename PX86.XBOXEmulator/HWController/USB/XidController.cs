@@ -89,7 +89,33 @@ namespace PX86.XBOXEmulator.HWController
             BinaryPrimitives.WriteInt16LittleEndian(report[18..], StickAxis(port, RightDown, RightUp));
         }
 
+        // Controls a debugger holds (CDP Input), in Grpc.Controls order: bit i of InjectedMask
+        // overrides control i with InjectedValues (buttons 0..255; sticks 0..255, 128 centred).
+        // LastReport is what each port reported last, for the debugger to read.
+        internal static readonly uint[] InjectedMask = new uint[4];
+        internal static readonly byte[,] InjectedValues = new byte[4, 20];
+        internal static readonly byte[][] LastReport = [new byte[20], new byte[20], new byte[20], new byte[20]];
+
         internal void ReadReport(Span<byte> report)
+        {
+            ReadHostReport(report);
+            uint mask = (uint)port < 4 ? InjectedMask[port] : 0;
+            if (mask != 0)
+            {
+                for (int i = 0; i < 8; i++)
+                    if ((mask & (1u << i)) != 0)
+                        report[2] = InjectedValues[port, i] != 0 ? (byte)(report[2] | (1 << i)) : (byte)(report[2] & ~(1 << i));
+                for (int i = 8; i < 16; i++)
+                    if ((mask & (1u << i)) != 0) report[4 + i - 8] = InjectedValues[port, i];
+                for (int i = 16; i < 20; i++)
+                    if ((mask & (1u << i)) != 0)
+                        BinaryPrimitives.WriteInt16LittleEndian(report[(12 + (i - 16) * 2)..],
+                            (short)Math.Clamp((InjectedValues[port, i] - 128) * 256 * (i is 17 or 19 ? -1 : 1), -32768, 32767));
+            }
+            if ((uint)port < 4) report[..Math.Min(20, report.Length)].CopyTo(LastReport[port]);
+        }
+
+        private void ReadHostReport(Span<byte> report)
         {
             if (Pads.Active) { ReadPadReport(report); return; }
             lock (inputSync)

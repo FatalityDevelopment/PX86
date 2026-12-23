@@ -28,7 +28,7 @@ namespace PX86.NDSEmulator.ARM7
                 bool thumb = (status & T) != 0;
                 int width = thumb ? 2 : 4;
                 ref TLB.MapEntry entry = ref tlb.table[address >> 12];
-                if (entry.ramType != TLB.RAM_TYPE_CACHED && entry.ramType != TLB.RAM_TYPE_ROM)
+                if (entry.ramType != TLB.RAM_TYPE_CACHED && entry.ramType != TLB.RAM_TYPE_ROM && entry.ramType != TLB.RAM_TYPE_DBGWATCH)
                 {
                     LastError = $"ARM7 instruction fetch: {address:X8}";
                     return -2;
@@ -37,6 +37,18 @@ namespace PX86.NDSEmulator.ARM7
                 uint word = thumb ? entry.mem16[offset >> 1] : entry.mem32[offset >> 2];
                 int region = entry.region;
                 int physicalIndex = (int)(offset >> 1);
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = RegionBreakpoints[region] + physicalIndex;
+                    if (breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X8}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    if (tracing) TraceInstruction(address);
+                }
                 ref ICacheEntry icache = ref RegionCaches[region][physicalIndex];
                 ref XCacheEntry xcache = ref RegionXCaches[region][physicalIndex];
                 if (icache.Width != width || icache.Raw32 != word)
@@ -92,6 +104,7 @@ namespace PX86.NDSEmulator.ARM7
                 if (result < 0)
                 {
                     runState->Address = address;
+                    if (Debugger.MemoryWatches.StoppedCpu == 1) return BreakPointOperation;
                     LastError = $"ARM7 execution: {address:X8} = {word:X8} {(thumb ? ARM7TDMI.DisassembleThumb((ushort)word) : ARM7TDMI.Disassemble(word))} ({result})";
                     return result;
                 }

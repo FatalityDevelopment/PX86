@@ -168,7 +168,7 @@ namespace PX86
             if (index == -1)
                 return "Uknown instruction";
             if (index == -2)
-                return "MACRO";
+                return MacroAsm.Disassemble(u32);
 
             if (Instructions[index].RegisterCount == 0)
                 return Instructions[index].Instruction.ToLower();

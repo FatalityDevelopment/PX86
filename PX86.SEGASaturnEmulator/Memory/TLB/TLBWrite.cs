@@ -14,6 +14,13 @@ namespace PX86.SEGASaturnEmulator.Memory
                     case RAM_TYPE_DATA_RAM:
                         pAddr &= RAM.SIZE_SH2_DATA_RAM - 1;
                         goto case RAM_TYPE_RAM;
+                    case RAM_TYPE_DBGWATCH:
+                    {
+                        int watch = Debugger.MemoryWatches.Check(this, address, bits >> 3, true, value);
+                        if (watch < 0) return watch;
+                        if (watchType[address >> 16] == RAM_TYPE_RAM) goto case RAM_TYPE_RAM;
+                        break;
+                    }
                     case RAM_TYPE_RAM:
                         switch (bits)
                         {

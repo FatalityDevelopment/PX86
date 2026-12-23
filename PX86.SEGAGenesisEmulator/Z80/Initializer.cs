@@ -23,6 +23,8 @@ namespace PX86.SEGAGenesisEmulator.Z80
         {
             Array.Clear(RAM.Z80_REGISTERS);
             *runState = default;
+            BreakpointCount = Debugger.Trace.Held(1);
+            BreakpointResume = null;
             SliceCycles = 0;
             instructionClocks = 0;
 

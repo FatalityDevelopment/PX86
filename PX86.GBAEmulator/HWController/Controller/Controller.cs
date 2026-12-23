@@ -10,7 +10,19 @@ namespace PX86.GBAEmulator.HWController
         public const ushort Right = 16, Left = 32, Up = 64, Down = 128, R = 256, L = 512;
 
         public readonly Keyboard keyboard;
+        // The host's: keyboard or pad (active low, as KEYINPUT).
         public ushort Keys = 0x3ff;
+        // Buttons a debugger holds (CDP Input), as pad bits: InjectedMask overrides the host's with
+        // InjectedPressed.
+        internal int InjectedMask, InjectedPressed;
+        // What the port holds (active high), the debugger's part included.
+        internal int Live => (~Keys & 0x3ff & ~Volatile.Read(ref InjectedMask)) | (Volatile.Read(ref InjectedPressed) & Volatile.Read(ref InjectedMask));
+
+        internal void Inject(int mask, int pressed)
+        {
+            Volatile.Write(ref InjectedPressed, pressed);
+            Volatile.Write(ref InjectedMask, mask);
+        }
 
         public Controller(Bus memory)
         {
@@ -40,9 +52,8 @@ namespace PX86.GBAEmulator.HWController
         {
             int control = bus.ReadRegister16(0x132);
             int mask = control & 0x3ff;
-            bool match = (control & 0x8000) != 0
-                ? (~Keys & mask) == mask && mask != 0
-                : (~Keys & mask) != 0;
+            int held = Live & mask;
+            bool match = (control & 0x8000) != 0 ? held == mask && mask != 0 : held != 0;
 
             if ((control & 0x4000) != 0 && match)
                 bus.cpuio.Request(12);

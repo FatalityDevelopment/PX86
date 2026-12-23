@@ -446,6 +446,7 @@ namespace PX86.PS2Emulator.HWController
                 // ProcessIopTag
                 x.Mov32(RSI, R13, D9Tadr);
                 x.MovReg64Imm64(RDI, iopRam);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.MovReg32Reg32(RCX, RSI); x.And32Imm(RCX, 0x001FFFF0); x.Add64RegReg(RCX, RDI); }, write: false);
                 void IopWord(X64Reg dst, int disp)
                 {
                     x.Lea32(RAX, RSI, disp);
@@ -890,6 +891,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Test64RegReg(R8, R8);
                 int noMem = x.JzRel32Placeholder();
                 x.Add64RegReg(R8, R9);
+                PX86.PS2Emulator.Debugger.MemoryWatches.EmitDmaCheck(x, () => { x.MovReg32Imm32(RDX, 16); x.MovReg64Reg64(RCX, R8); }, write: false);
                 x.Mov32(RBX, R8, 0);
                 x.Mov32(RDI, R8, 4);
                 x.Mov64(RAX, R8, 8);

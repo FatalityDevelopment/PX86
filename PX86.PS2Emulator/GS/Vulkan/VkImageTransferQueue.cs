@@ -114,12 +114,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // The front end on the worker: queues come back from jobs it runs.
                     while (!available.Wait(0))
                         if (!Consumer.RunOneGpuJobInline())
-                            System.Threading.Thread.Yield();
+                            System.Threading.Thread.SpinWait(20);
                 }
                 else
                 {
-                    Consumer?.WakeGpuWorker();
-                    available.Wait();
+                    while (!available.Wait(0))
+                    {
+                        Consumer?.WakeGpuWorker();
+                        System.Threading.Thread.SpinWait(20);
+                    }
                 }
                 RentWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;
             }

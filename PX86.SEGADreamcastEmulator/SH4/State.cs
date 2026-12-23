@@ -34,6 +34,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
         internal void ReadState(BinaryReader reader)
         {
             ClearICache();
+            BreakpointResume = null;
             uint position = reader.ReadUInt32();
             reader.BaseStream.ReadExactly(new Span<byte>(runState, SavedStateBytes));
             Position = position;

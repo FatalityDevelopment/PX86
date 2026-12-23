@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using PX86.PS2Emulator.EE;
+using PX86.PS2Emulator.Memory;
 using static PX86.PS2Emulator.EE.JITx86;
 using static PX86.PS2Emulator.EE.JITx86.X64Reg;
 
@@ -35,10 +36,11 @@ namespace PX86.PS2Emulator.HWController
         // DmaRequestNative.
         private const int RSequence = 0x00, RChannel = 0x08, RMadr = 0x0C, RQwc = 0x10, RChcr = 0x14, RTadr = 0x18,
             RSadr = 0x1C, RStarted = 0x20, RForceCompleteOnly = 0x24, RCompletionScheduled = 0x28,
-            RHandlerExecuting = 0x34, RVifChainResume = 0x38, RSize = 0x60;
+            RHandlerExecuting = 0x34, RVifChainResume = 0x38, RVifChainMfifoResume = 0x3C,
+            RVifChainSkipTte = 0x40, RVifChainTagAddr = 0x58, RSize = 0x60;
         // DmacRuntimeState.
         private const int NActive = 0x00, NMfifoDrain = 0x50, NEnable = 0x54, NPendingCount = 0xB0;
-        private const int CHCR = 0x00, MADR = 0x10, QWC = 0x20, TADR = 0x30, SADR = 0x80;
+        private const int CHCR = 0x00, MADR = 0x10, QWC = 0x20, TADR = 0x30, ASR0 = 0x40, SADR = 0x80;
         private const int DCtrl = 0xE000, DStat = 0xE010, DPcr = 0xE020, DEnable = 0xF520;
 
         private static int S(string f) => (int)Marshal.OffsetOf<Dmac.DmacState>(f);
@@ -638,6 +640,8 @@ namespace PX86.PS2Emulator.HWController
                 // Running: only a stop is taken.
                 var done = new List<int>();
                 x.Test32Imm(RDX, 0x100); done.Add(x.JnzRel32Placeholder());
+                EmitSuspendVifChain(x);
+                x.Mov32(RAX, R9, CHCR);
                 x.And32Imm(RAX, ~0x100);
                 x.MovMem32(R9, CHCR, RAX);
                 x.MovReg32Reg32(RCX, RBX);
@@ -825,6 +829,94 @@ namespace PX86.PS2Emulator.HWController
                     HandlerTable[ch] = ManagedHandlerStub;
             EventQueueNative.RegisterKind(CompleteEventKind, b + entries["CompleteEvent"]);
             EventQueueNative.RegisterKind(AtomicResumeEventKind, b + entries["AtomicEvent"]);
+        }
+
+        // A stop only suspends a channel: the next start goes on from its registers. A VIF
+        // chain waiting between a tag's own VIF words, which VIF has taken, and its payload
+        // is past that tag, so the registers move past it as the tag's read leaves them:
+        // MADR and QWC on the payload, TADR on the tag after it, CALL and RET through the
+        // ASRs. Left on the tag, the next start sent its VIF words a second time. An END
+        // keeps TADR (a program that appends to a chain rewrites that tag and starts again).
+        // EBX the channel, R9 its registers. RAX, RCX, RDX, R8, R10, R11.
+        private static void EmitSuspendVifChain(X64Emitter x)
+        {
+            var none = new List<int>();
+            x.Cmp32Imm(RBX, 1); none.Add(x.JaRel32Placeholder());
+            EmitActiveTest(x, RBX, none);
+            EmitBlock(x, RBX, R10);
+            x.CmpMem32Imm8(R10, RVifChainResume, 0); none.Add(x.JzRel32Placeholder());
+            x.CmpMem32Imm8(R10, RVifChainMfifoResume, 0); none.Add(x.JnzRel32Placeholder());
+            x.CmpMem32Imm8(R10, RVifChainSkipTte, 0); none.Add(x.JzRel32Placeholder());
+
+            // The tag: EAX its low word, R11 ADDR, ECX where it is.
+            x.Mov32(RCX, R10, RVifChainTagAddr);
+            x.MovReg32Reg32(RDX, RCX);
+            x.Cmp32Imm(RDX, 0x01FFFFF0);
+            int spr = x.JaRel32Placeholder();
+            x.MovReg64Imm64(R8, (long)RAM.EE);
+            int read = x.JmpRel32Placeholder();
+            Here(x, spr);
+            x.Cmp32Imm(RDX, 0x10000000); none.Add(x.JbRel32Placeholder());
+            x.And32Imm(RDX, 0x3FF0);
+            x.MovReg64Imm64(R8, (long)RAM.EE_SCRATCHPAD);
+            Here(x, read);
+            x.Mov32BaseIndex(RAX, R8, RDX);
+            x.Mov32BaseIndexDisp(R11, R8, RDX, 4);
+            EmitAlign(x, R11, R11);
+
+            // EDX the qword after the tag, R10 the one after a payload that follows it.
+            EmitIncrementImm(x, RCX, 16, RDX);
+            x.MovReg32Reg32(R8, RAX);
+            x.And32Imm(R8, 0xFFFF);
+            x.MovMem32(R9, QWC, R8);
+            x.Shl32Imm(R8, 4);
+            EmitIncrementReg(x, RDX, R8, R10);
+            x.Shr32Imm(RAX, 28);
+            x.And32Imm(RAX, 7);
+
+            // REFE, REF and REFS: the payload at ADDR, the next tag right after this one.
+            var refs = new List<int>();
+            foreach (int id in new[] { 0, 3, 4 })
+            {
+                x.Cmp32Imm(RAX, id);
+                refs.Add(x.JeRel32Placeholder());
+            }
+            x.MovMem32(R9, MADR, RDX);
+            var next = new List<int>();
+            x.Cmp32Imm(RAX, 7); none.Add(x.JeRel32Placeholder());
+            x.Cmp32Imm(RAX, 1);
+            int cnt = x.JeRel32Placeholder();
+            x.Cmp32Imm(RAX, 2);
+            next.Add(x.JeRel32Placeholder());
+            x.Mov32(R8, R9, CHCR);
+            x.MovReg32Reg32(RDX, R8);
+            x.And32Imm(RDX, 0x30);                                    // ASP * 16: the ASR's offset
+            x.Add64RegReg(RDX, R9);
+            x.Cmp32Imm(RAX, 6);
+            int ret = x.JeRel32Placeholder();
+            // CALL: ASR[ASP] = the tag after the payload, on to ADDR.
+            x.Test32Imm(R8, 0x20); none.Add(x.JnzRel32Placeholder());
+            x.MovMem32(RDX, ASR0, R10);
+            x.Add32Imm(R8, 0x10);
+            x.MovMem32(R9, CHCR, R8);
+            Here(x, next);
+            x.MovMem32(R9, TADR, R11);
+            none.Add(x.JmpRel32Placeholder());
+            // RET: back to ASR[ASP - 1]; with none it ends the chain.
+            Here(x, ret);
+            x.Test32Imm(R8, 0x30); none.Add(x.JzRel32Placeholder());
+            x.Sub32Imm(R8, 0x10);
+            x.MovMem32(R9, CHCR, R8);
+            x.Mov32(RAX, RDX, ASR0 - 0x10);
+            x.MovMem32(R9, TADR, RAX);
+            none.Add(x.JmpRel32Placeholder());
+            Here(x, cnt);
+            x.MovMem32(R9, TADR, R10);
+            none.Add(x.JmpRel32Placeholder());
+            Here(x, refs);
+            x.MovMem32(R9, MADR, R11);
+            x.MovMem32(R9, TADR, RDX);
+            Here(x, none);
         }
 
         // dst = the channel's registers in the window.

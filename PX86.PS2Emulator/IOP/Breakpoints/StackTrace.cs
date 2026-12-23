@@ -18,11 +18,14 @@ namespace PX86.PS2Emulator.IOP
             if (runState == null || GPr == null)
                 return string.Empty;
 
+            return StackTrace((uint)Position, GPr[(int)GprRegs.sp].u32, GPr[(int)GprRegs.ra].u32, frames);
+        }
+
+        // The calls that lead to 'pc', from any thread's registers there.
+        internal string StackTrace(uint pc, uint sp, uint returnAddress, List<(uint Entry, uint PC, uint SP, uint Size)>? frames)
+        {
             StringBuilder trace = new();
             HashSet<(uint PC, uint SP)> visited = new();
-            uint pc = (uint)Position;
-            uint sp = GPr[(int)GprRegs.sp].u32;
-            uint returnAddress = GPr[(int)GprRegs.ra].u32;
             int remainingInstructions = 65536;
 
             for (int depth = 0; depth < 1024 && visited.Add((pc, sp)); depth++)

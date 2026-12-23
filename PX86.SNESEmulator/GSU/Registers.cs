@@ -25,6 +25,12 @@ namespace PX86.SNESEmulator.GSU
         private System.Runtime.InteropServices.GCHandle registerPin;
         public Register* GPr;
         private PX86.GSU.ICacheEntry* decodeCache;
+        // The breakpoint cache (MemoryLayout.BREAKPOINT_GSU_*), read only while any is set.
+        public BreakpointEntry* Breakpoints;
+        internal int BreakpointCount;
+        // The breakpoint the GSU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         private RuntimeState* runState;
         private struct RuntimeState
         {

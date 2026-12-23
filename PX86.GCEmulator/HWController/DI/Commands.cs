@@ -110,6 +110,7 @@ namespace PX86.GCEmulator.HWController
                             Disc!.Read((long)(PendingOffset + completed), bytes);
                         uint address = PendingAddress + completed;
                         RAM.ResolveGpuWrites(address, (uint)count);
+                        if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(address, (uint)count, true);
                         int first = (int)(address >> 2);
                         for (int i = 0; i < count / 4; i++)
                             RAM.MAIN_RAM[first + i] = BinaryPrimitives.ReadUInt32BigEndian(bytes[(i * 4)..]);

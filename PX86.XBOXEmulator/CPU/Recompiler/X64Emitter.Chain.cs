@@ -478,6 +478,15 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             StateI(12816, (uint)CPU.GpuResultSync);
             exits.Add(Jump());
+            // A guest access reached a watched byte (Debugger.MemoryWatches): the
+            // instruction has not executed; publish the retired prefix and leave
+            // the chain; the console stops before it.
+            labels[CPU.MemoryWatch] = Position;
+            StateMem(0x89, 9, 92); // BusAddress: the physical RAM offset
+            RR(0x29, 10, 14);
+            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
+            StateI(12816, (uint)CPU.MemoryWatch);
+            exits.Add(Jump());
             // An armed execution hook: the instruction at R15 has not run.
             // Publish the retired prefix; the console services the hook and
             // the chain resumes at whatever PC the service leaves.
@@ -610,12 +619,13 @@ namespace PX86.XBOXEmulator.CPU
             GroupI(4, 10, RAM.RAM_MASK);
             {
                 // Writes: no compiled code, watched surface, pending GPU
-                // result or GPU source on the page. Reads: no pending GPU result.
+                // result, GPU source or write watch on the page. Reads: no pending
+                // GPU result or read watch.
                 Emit(0x4C, 0x89, 0x7C, 0x24, 0x18); // MOV [RSP+18h],R15 (linear page)
                 Mov(15, 10); ShiftI(15, 5, 12);
                 Emit(0x4C, 0x89, 0x7C, 0x24, 0x10); // MOV [RSP+10h],R15 (physical page)
                 StateMem(0x8B, 13, 112, true);
-                Emit(0x43, 0xF6, 0x44, 0x3D, 0x00, write ? (byte)0x1B : (byte)0x08); // TEST BYTE [R13+R15],flags
+                Emit(0x43, 0xF6, 0x44, 0x3D, 0x00, write ? (byte)0x5B : (byte)0x28); // TEST BYTE [R13+R15],flags
                 done.Add(Jcc(5));
                 Emit(0x4C, 0x8B, 0x7C, 0x24, 0x18); // MOV R15,[RSP+18h]
             }
@@ -638,7 +648,7 @@ namespace PX86.XBOXEmulator.CPU
                 Emit(0xF0, 0x83, 0x0C, 0x24, 0x00); // LOCK OR DWORD [RSP],0
                 Emit(0x4C, 0x8B, 0x7C, 0x24, 0x10);
                 StateMem(0x8B, 13, 112, true);
-                Emit(0x43, 0xF6, 0x44, 0x3D, 0x00, 0x1B);
+                Emit(0x43, 0xF6, 0x44, 0x3D, 0x00, 0x5B);
                 filled = Jcc(4);
                 Emit(0x4C, 0x8B, 0x7C, 0x24, 0x18);
                 Emit(0x4B, 0xC7, 0x84, 0xFC); U32(CPU.FastWriteOffset); U32(0); // MOV QWORD [R12+R15*8+table],0

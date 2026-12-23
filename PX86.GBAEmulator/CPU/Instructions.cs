@@ -1094,6 +1094,10 @@ namespace PX86.GBAEmulator.CPU
 
             if ((raw & 0x400000) != 0)
             {
+                // Only the CPSR's T bit is out of reach: a nested interrupt's handler puts back
+                // the interrupted code's Thumb state here.
+                if ((raw & 0x10000) != 0)
+                    mask |= T;
                 if (cpu.SPSR != null)
                     *cpu.SPSR = (*cpu.SPSR & ~mask) | (value & mask);
             }

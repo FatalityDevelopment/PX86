@@ -24,10 +24,12 @@ namespace PX86.GBAEmulator
             ("VRAM", 0x06000000u, RAM.SIZE_VRAM, 0),
             ("OAM", 0x07000000u, RAM.SIZE_OAM, 0),
             ("CPU Registers", 0x00000000u, RAM.CPU_REGISTERS.Length * 1, 0),
+            ("Save", 0x0E000000u, bus.cartridge.Save.Length, 0),
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) =>
-            processor == 0 && cpu != null && cpu.runState != null ? cpu.Position : ulong.MaxValue;
+            processor != 0 || cpu == null || cpu.runState == null ? ulong.MaxValue
+                : Debugger.MemoryWatches.Asking(out uint pc) ? pc : cpu.Position;
 
         byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
         {
@@ -88,6 +90,10 @@ namespace PX86.GBAEmulator
                     if ((ulong)offset + (uint)length > (ulong)RAM.CPU_REGISTERS.Length * 1) return [];
                     Buffer.BlockCopy(RAM.CPU_REGISTERS, (int)offset, data, 0, length);
                     return data;
+                case 7:
+                    if ((ulong)offset + (uint)length > (ulong)bus.cartridge.Save.Length) return [];
+                    Buffer.BlockCopy(bus.cartridge.Save, (int)offset, data, 0, length);
+                    return data;
                 default: return [];
             }
         }
@@ -146,6 +152,11 @@ namespace PX86.GBAEmulator
                     if ((ulong)offset + (uint)data.Length > (ulong)RAM.CPU_REGISTERS.Length * 1) return false;
                     Buffer.BlockCopy(data, 0, RAM.CPU_REGISTERS, (int)offset, data.Length);
                     return true;
+                case 7:
+                    if ((ulong)offset + (uint)data.Length > (ulong)bus.cartridge.Save.Length) return false;
+                    Buffer.BlockCopy(data, 0, bus.cartridge.Save, (int)offset, data.Length);
+                    bus.cartridge.Dirty = true;
+                    return true;
                 default: return false;
             }
         }
@@ -193,14 +204,14 @@ namespace PX86.GBAEmulator
             return false;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
-            List<(int Processor, uint Address, byte Type, byte Flags)> entries = new();
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new();
             lock (Debugger.Debugger.BreakPointLock)
             {
                 for (int i = 0; i < Debugger.Debugger.BreakPoints.Length; i++)
                     foreach (var point in Debugger.Debugger.BreakPoints[i])
-                        entries.Add((i, point.Key, point.Value.Type, point.Value.Flags));
+                        entries.Add((i, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
             }
             entries.Sort((a, b) => a.Processor != b.Processor ? a.Processor.CompareTo(b.Processor) : a.Address.CompareTo(b.Address));
             return entries.ToArray();
@@ -220,6 +231,13 @@ namespace PX86.GBAEmulator
             if (offset + 4 > data.Length) return "truncated";
             uint word = (uint)(data[offset] | data[offset + 1] << 8 | data[offset + 2] << 16 | data[offset + 3] << 24);
             return ARM7TDMI.Disassemble(word);
+        }
+
+        string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, uint address, string isa, out int width)
+        {
+            width = isa == "thumb" ? 2 : 4;
+            if (offset < 0 || offset + width > data.Length) return "truncated";
+            return width == 2 ? ARM7TDMI.DisassembleThumb(BitConverter.ToUInt16(data, offset)) : ARM7TDMI.Disassemble(BitConverter.ToUInt32(data, offset));
         }
     }
 }

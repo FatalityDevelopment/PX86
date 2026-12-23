@@ -8,7 +8,7 @@ namespace PX86.SNESEmulator.SCPU
 
             // Interrupt entry includes an opcode read without advancing PC
             // and one internal cycle before the stack/vector accesses.
-            result = bus.Read_SCPU(this, ((uint)*PBR << 16) | GPr[PC].u16, TMP, 8);
+            result = bus.Read_SCPU(this, ((uint)*PBR << 16) | GPr[PC].u16, FETCH, 8);
             if (result < 0) return result;
             runState->Count += 6;
 

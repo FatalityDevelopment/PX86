@@ -26,7 +26,8 @@ namespace PX86.NESEmulator
         ];
 
         ulong IConsoleDebugger.ExecutionPC(int processor) =>
-            processor == 0 && cpu != null && cpu.runState != null ? cpu.PC : ulong.MaxValue;
+            processor != 0 || cpu == null || cpu.runState == null ? ulong.MaxValue
+                : Debugger.MemoryWatches.Asking(out uint pc) ? pc : cpu.PC;
 
         byte[] IConsoleDebugger.ReadExecution(int processor, ulong address, int length)
         {
@@ -170,14 +171,14 @@ namespace PX86.NESEmulator
             }
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
-            List<(int Processor, uint Address, byte Type, byte Flags)> entries = new();
+            List<(int Processor, int Space, uint Address, byte Type, byte Flags)> entries = new();
             lock (Debugger.Debugger.BreakPointLock)
             {
                 for (int i = 0; i < Debugger.Debugger.BreakPoints.Length; i++)
                     foreach (var point in Debugger.Debugger.BreakPoints[i])
-                        entries.Add((i, point.Key, point.Value.Type, point.Value.Flags));
+                        entries.Add((i, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags));
             }
             entries.Sort((a, b) => a.Processor != b.Processor ? a.Processor.CompareTo(b.Processor) : a.Address.CompareTo(b.Address));
             return entries.ToArray();

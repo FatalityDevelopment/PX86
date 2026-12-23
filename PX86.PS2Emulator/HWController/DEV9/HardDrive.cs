@@ -244,6 +244,16 @@ namespace PX86.PS2Emulator.HWController
 
         }
 
+        internal string StoragePath => hddDirectoryPath.Length != 0 ? hddDirectoryPath : hddImagePath;
+
+        // A new empty drive image, which takes no more room than what is written to it.
+        internal static void CreateImage(string path, long size)
+        {
+            using FileStream file = new(path, FileMode.CreateNew, FileAccess.ReadWrite);
+            DeviceIoControl(file.SafeFileHandle, FsctlSetSparse, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+            file.SetLength(size);
+        }
+
         private const uint FsctlSetSparse = 0x000900C4;
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
@@ -785,7 +795,7 @@ namespace PX86.PS2Emulator.HWController
             AbortAtaCommand();
         }
 
-        private bool FlushStorage()
+        internal bool FlushStorage()
         {
             if (directoryDrive != null && !directoryDrive.Flush()) return false;
             hddImageStream?.Flush(true);

@@ -11,6 +11,8 @@ namespace PX86.SNESEmulator.SMP
         public const int PC = 4;
         public const int TMP = 5;
         public const int DATA = 6;
+        // Instruction fetches: memory watches skip them.
+        public const int FETCH = 7;
 
         public const byte FLAG_C = 0x01;
         public const byte FLAG_Z = 0x02;

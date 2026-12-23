@@ -196,6 +196,7 @@ namespace PX86.XBOXEmulator.HWController
             {
                 uint descriptor = c.BDL + (uint)c.CIV * 8;
                 if (descriptor < c.BDL || descriptor > Memory.RAM.SIZE_RAM - 8) return -2;
+                if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(descriptor, 8, false);
                 c.Address = *(uint*)(memory + descriptor) & ~1u;
                 uint flags = *(uint*)(memory + descriptor + 4);
                 c.IOC = (flags & 0x80000000u) != 0;
@@ -220,6 +221,7 @@ namespace PX86.XBOXEmulator.HWController
                 c.PIV = (byte)((c.CIV + 1) & 31);
             }
             if (c.Count == 0 || c.Address > Memory.RAM.SIZE_RAM - 2) return -2;
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(c.Address, 2, false);
             sample = *(short*)(memory + c.Address);
             c.Address += 2;
             if (--c.Count == 0)

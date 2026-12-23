@@ -181,6 +181,7 @@ namespace PX86.N64Emulator.HWController
         {
             if ((Status & 1u) != 0)
                 return *(uint*)(RAM.SPDMEMPtr + (position & 0xfff));
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.DeviceAccess(position, 4, false);
             return position <= RAM.InstalledRDRAMSize - 4
                 ? *(uint*)(RAM.RDRAMPtr + position) : 0;
         }
@@ -263,7 +264,6 @@ namespace PX86.N64Emulator.HWController
                     }
                 }
                 Commands++;
-                RdpImageLog.Command(this, opcode, word0, word1); // DIAG
                 switch (opcode)
                 {
                     case 0x00:

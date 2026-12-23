@@ -42,6 +42,7 @@ namespace PX86.NDSEmulator.HWController
             fixed (byte* frame = FrameState)
             {
                 ushort* dst = (ushort*)(vram + destBank * 0x20000);
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.DeviceAccess((byte*)(dst + to), Math.Min(width, 0x10000 - to) * 2, true);
                 if ((control & 0x60000000) == 0x20000000)
                 {
                     if ((control & 0x02000000) != 0)

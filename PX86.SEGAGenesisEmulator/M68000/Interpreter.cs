@@ -8,6 +8,7 @@ namespace PX86.SEGAGenesisEmulator.M68000
         public long RunX(long cycles)
         {
             SliceCycles = 0;
+            Debugger.MemoryWatches.Cpu = 0;
             // Clocks of the last instruction that extended past the previous slice.
             long cyclesRan = SliceOverrun;
             while (cyclesRan < cycles)
@@ -29,6 +30,13 @@ namespace PX86.SEGAGenesisEmulator.M68000
                 int level = vdp.InterruptLevel;
                 if (level > ((*SR & I) >> 8))
                 {
+                    // A memory watch the last instruction hit holds the machine right after it.
+                    if (Debugger.MemoryWatches.Hold68000 && Debugger.MemoryWatches.Stops(0))
+                    {
+                        Debugger.MemoryWatches.Cpu = -1;
+                        SliceOverrun = 0;
+                        return BreakPointOperation;
+                    }
                     Cycles = 0;
                     int status = EnterException(24 + level, runState->Address, level);
                     if (status < 0)
@@ -51,10 +59,38 @@ namespace PX86.SEGAGenesisEmulator.M68000
                 }
                 ref TLB.MapEntry entry = ref tlb.table[address >> 12];
                 if (entry.ramType != TLB.RAM_TYPE_RAM && entry.ramType != TLB.RAM_TYPE_ROM &&
-                    entry.ramType != TLB.RAM_TYPE_CARTRIDGE)
+                    entry.ramType != TLB.RAM_TYPE_CARTRIDGE && entry.ramType != TLB.RAM_TYPE_DBGWATCH)
                 {
                     LastError = $"M68000 instruction fetch: {address:X6}";
                     return -2;
+                }
+                if (BreakpointCount != 0)
+                {
+                    // Memory watches and traces count here while any is set: a hit of the last
+                    // instruction stops before this one; this one's fetch reads are not watched
+                    // accesses.
+                    if (Debugger.MemoryWatches.Hold68000 && Debugger.MemoryWatches.Stops(0))
+                    {
+                        Debugger.MemoryWatches.Cpu = -1;
+                        SliceOverrun = 0;
+                        return BreakPointOperation;
+                    }
+                    Debugger.MemoryWatches.FetchCount68000 = runState->Count;
+                    Debugger.MemoryWatches.FetchAt68000 = runState->Address;
+                    BreakpointEntry* breakpoint = BreakpointAt(address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {address:X6}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0)
+                        {
+                            Debugger.MemoryWatches.Cpu = -1;
+                            SliceOverrun = 0;
+                            return brt;
+                        }
+                    }
+                    Debugger.Trace.Instruction(0, address);
                 }
                 int fetchResult = tlb.TLB_Read(address, 16, out uint word);
                 if (fetchResult < 0)
@@ -94,6 +130,7 @@ namespace PX86.SEGAGenesisEmulator.M68000
             }
             SliceCycles = 0;
             SliceOverrun = cyclesRan - cycles;
+            Debugger.MemoryWatches.Cpu = -1;
             return cycles;
         }
 

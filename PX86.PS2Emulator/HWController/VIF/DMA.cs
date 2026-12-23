@@ -59,15 +59,15 @@ namespace PX86.PS2Emulator.HWController
         private static uint ReadDma32(uint addr)
         {
             if (IsSprDmaAddress(addr))
-                return RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2];
+                return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2]);
 
             addr &= 0x1FFFFFFFu;
             if (addr <= DmaMainMask)
-                return RAM.EE[addr >> 2];
+                return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE[addr >> 2]);
             if (addr < 0x10000000u)
                 return 0;
             if (addr < 0x10004000u)
-                return RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2];
+                return global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.EE_SCRATCHPAD[(addr & DmaScratchMask) >> 2]);
             throw new Dmac.DmaBusErrorException();
         }
     }

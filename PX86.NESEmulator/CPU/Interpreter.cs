@@ -12,6 +12,8 @@ namespace PX86.NESEmulator.CPU
                 return -2;
 
             runState->GlobalIndex = runState->Address;
+            // A debugger step runs the opcode a pause stopped at: its resume is spent.
+            BreakpointResume = null;
 
             if (Jammed)
                 return -2;
@@ -37,10 +39,11 @@ namespace PX86.NESEmulator.CPU
                 runState->GlobalIndex = runState->Address;
             }
 
+            if (BreakpointCount != 0) Debugger.Trace.Instruction(0, runState->Address);
             long beginning = bus.Cycles;
             long dmaBeginning = bus.DMAStallCycles;
             uint instructionIndex = runState->GlobalIndex;
-            byte opcode = bus.Read_CPU(runState->Address++);
+            byte opcode = bus.Fetch_CPU(runState->Address++);
             int width = instructionWidths[opcode];
             if (width == 0)
             {
@@ -50,9 +53,9 @@ namespace PX86.NESEmulator.CPU
 
             uint raw = opcode;
             if (width > 1)
-                raw |= (uint)bus.Read_CPU(runState->Address++) << 8;
+                raw |= (uint)bus.Fetch_CPU(runState->Address++) << 8;
             if (width > 2)
-                raw |= (uint)bus.Read_CPU(runState->Address++) << 16;
+                raw |= (uint)bus.Fetch_CPU(runState->Address++) << 16;
 
             uint ramIndex = instructionIndex < 0x2000 ? instructionIndex & 0x7ffu
                 : instructionIndex >= 0x6000 && instructionIndex < 0x8000 ? 0x800u + instructionIndex - 0x6000u
@@ -143,12 +146,26 @@ namespace PX86.NESEmulator.CPU
                     P = (byte)((P | Interrupt | Unused) & ~Break);
                     runState->Address = (ushort)(bus.Read(vector) | bus.Read(vector + 1) << 8);
                     runState->GlobalIndex = runState->Address;
+                    if (Debugger.MemoryWatches.TakeCpuStop()) return BreakPointOperation;
+                }
+
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = BreakpointAt(runState->Address);
+                    if (breakpoint != null && breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {runState->Address:X4}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    Debugger.Trace.Instruction(0, runState->Address);
                 }
 
                 long beginning = bus.Cycles;
                 long dmaBeginning = bus.DMAStallCycles;
                 uint instructionIndex = runState->GlobalIndex;
-                byte opcode = bus.Read_CPU(runState->Address++);
+                byte opcode = bus.Fetch_CPU(runState->Address++);
                 int width = instructionWidths[opcode];
                 if (width == 0)
                 {
@@ -158,9 +175,9 @@ namespace PX86.NESEmulator.CPU
 
                 uint raw = opcode;
                 if (width > 1)
-                    raw |= (uint)bus.Read_CPU(runState->Address++) << 8;
+                    raw |= (uint)bus.Fetch_CPU(runState->Address++) << 8;
                 if (width > 2)
-                    raw |= (uint)bus.Read_CPU(runState->Address++) << 16;
+                    raw |= (uint)bus.Fetch_CPU(runState->Address++) << 16;
 
                 uint ramIndex = instructionIndex < 0x2000 ? instructionIndex & 0x7ffu
                     : instructionIndex >= 0x6000 && instructionIndex < 0x8000 ? 0x800u + instructionIndex - 0x6000u
@@ -220,6 +237,7 @@ namespace PX86.NESEmulator.CPU
                 int remaining = expected - (int)(bus.Cycles - beginning - (bus.DMAStallCycles - dmaBeginning));
                 if (remaining > 0)
                     bus.Advance(remaining);
+                if (Debugger.MemoryWatches.TakeCpuStop()) return BreakPointOperation;
             }
             return 0;
         }

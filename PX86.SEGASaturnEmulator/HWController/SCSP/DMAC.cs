@@ -21,6 +21,9 @@ namespace PX86.SEGASaturnEmulator.HWController
             bool toMemory = (control & 0x2000) != 0;
             bool gate = (control & 0x4000) != 0;
             int result = 0;
+            // The transfer is the SCSP's access, not the sound CPU's that started it.
+            int accessor = Debugger.MemoryWatches.Cpu;
+            Debugger.MemoryWatches.Cpu = -1;
             for (; length != 0; length--)
             {
                 uint byteAddress = memory << 1;
@@ -29,6 +32,7 @@ namespace PX86.SEGASaturnEmulator.HWController
                     uint value = ReadWord(register << 1, 0xFFFF);
                     if (gate)
                         value = 0;
+                    if (Debugger.MemoryWatches.SoundActive) Debugger.MemoryWatches.Test(Debugger.MemoryWatches.Sound, byteAddress, 2, true, value);
                     if (byteAddress < RAM.SIZE_SCSP_RAM)
                     {
                         RAM.SCSP_RAM[byteAddress] = (byte)(value >> 8);
@@ -37,6 +41,7 @@ namespace PX86.SEGASaturnEmulator.HWController
                 }
                 else
                 {
+                    if (Debugger.MemoryWatches.SoundActive) Debugger.MemoryWatches.Test(Debugger.MemoryWatches.Sound, byteAddress, 2, false);
                     uint value = gate || byteAddress >= RAM.SIZE_SCSP_RAM ? 0u :
                         (uint)(RAM.SCSP_RAM[byteAddress] << 8 | RAM.SCSP_RAM[byteAddress + 1]);
                     result = WriteWord(register << 1, value, 0xFFFF);
@@ -48,6 +53,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             }
             registers[0x416 / 2] &= 0xEFFF;
             dmaActive = false;
+            Debugger.MemoryWatches.Cpu = accessor;
             RaisePending(0x10);
             return result;
         }

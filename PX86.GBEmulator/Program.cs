@@ -21,6 +21,8 @@ namespace PX86.GBEmulator
         private PPUVulkan renderer = null!;
         internal volatile bool paused;
         internal volatile bool running;
+        // Frames (vertical blanks) per second, measured once a second.
+        internal double RateFps, RateVbs;
         private volatile bool limit;
 
         public SidePanel SidePanel = null!;
@@ -70,6 +72,7 @@ namespace PX86.GBEmulator
             cpu = new MainCPU(bus);
             cpu.Init();
             Debugger.Debugger.cpu = cpu;
+            Debugger.MemoryWatches.Init();
 
             SidePanel = new SidePanel("Game Boy Panel", "GB");
             SidePanel.AddStateButton("Playback", [
@@ -189,6 +192,14 @@ namespace PX86.GBEmulator
             }
         }
 
+        private int PauseEmulator()
+        {
+            paused = true;
+            GameConsole.Audio.Clear();
+            Save();
+            return 0;
+        }
+
         public int Start()
         {
             if (bus == null || cpu == null)
@@ -219,10 +230,12 @@ namespace PX86.GBEmulator
             }
             if (!paused)
             {
+                bus.cartridge.ChangeSave();
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bus.Reset(false);
                 cpu.Reset(false);
                 renderer.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
             }
 
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "GameBoy"));
@@ -271,6 +284,8 @@ namespace PX86.GBEmulator
             long origin = Stopwatch.GetTimestamp();
             long startCycles = bus.BaseCycles;
             ulong frames = bus.ppu.Frames;
+            long rateTime = origin;
+            ulong rateFrames = frames;
 
             string commandFile;
             long result;
@@ -361,7 +376,15 @@ namespace PX86.GBEmulator
                         break;
                 }
 
+                if (Debugger.Debugger.Pending) Debugger.Debugger.ApplyRequests();
+                Debugger.MemoryWatches.Slice();
                 result = cpu.RunX(cpuCycleLimit);
+                if (Debugger.MemoryWatches.Touched)
+                {
+                    if (Debugger.MemoryWatches.Stops()) return PauseEmulator();
+                    if (result == CPU.CPU.BreakPointOperation) result = 0;
+                }
+                if (result == CPU.CPU.BreakPointOperation) return PauseEmulator();
                 if (result < 0) return -2;
 
                 if (renderer.Result < 0)
@@ -375,6 +398,14 @@ namespace PX86.GBEmulator
                     continue;
 
                 frames = bus.ppu.Frames;
+                long now = Stopwatch.GetTimestamp();
+                if (frames < rateFrames) rateFrames = frames;
+                if (now - rateTime >= Stopwatch.Frequency)
+                {
+                    RateFps = RateVbs = (frames - rateFrames) * (double)Stopwatch.Frequency / (now - rateTime);
+                    rateTime = now;
+                    rateFrames = frames;
+                }
                 if (!limit)
                 {
                     wasLimited = false;

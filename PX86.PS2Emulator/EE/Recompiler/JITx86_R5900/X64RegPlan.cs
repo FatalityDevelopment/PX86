@@ -90,13 +90,14 @@ namespace PX86.PS2Emulator.EE
         public uint Vu0SmartNotedVf;
         public bool Vu0SmartParkCleared;
         public int Vu0SmartNoteProducer = -1;
-        // Compile-time, chain blocks: XMM9 / XMM11 hold the clamped bits of the VF registers
+        // Compile-time, chain blocks: XMM9 / XMM11 / XMM8 hold the clamped bits of the VF registers
         // in Vu0ClampSlotVf (-1 none), copied there by a macro that clamped them for an
         // operand. Valid through an unbroken run ending at Vu0ClampSlotProducer -- macros and
         // VU0-neutral ops, no VU0 gate or start in between, each VF a macro writes dropped
-        // -- so a later operand read of the same VF is one register move. Vu0ClampSlotWant:
+        // (XMM8's by any instruction but a macro) -- so a later operand read of the same VF
+        // needs no load. Vu0ClampSlotWant:
         // the VF registers macros ahead read (set by the builder; only those take a slot).
-        public readonly int[] Vu0ClampSlotVf = { -1, -1 };
+        public readonly int[] Vu0ClampSlotVf = { -1, -1, -1 };
         public int Vu0ClampSlotProducer = -1;
         public uint Vu0ClampSlotWant;
         // For each VF in Vu0ClampSlotWant: how many instructions ahead its next read is.
@@ -107,18 +108,32 @@ namespace PX86.PS2Emulator.EE
         public int Vu0Xmm0Reg = -1;
         public int Vu0Xmm0Producer = -1;
         public int Vu0Xmm0In = -1;
-        // Compile-time, chain blocks: VU0 flag-cycle advances of earlier macros not yet
-        // added to Vu0Registers.FlagCycle. Only carried from a macro to the macro emitted
-        // right after it (Vu0FlagCycleMayDefer, set by the builder); every reader in a macro
-        // body adds it in register (LoadVu0FlagCycle), a gate gets it added first, and a
-        // macro's bus-error path adds it before the exception.
-        public int Vu0PendingFlagCycle;
-        public bool Vu0FlagCycleMayDefer;
+        // Compile-time, chain blocks: the lanes (bit 0 = x) whose sticky conditions a run of
+        // flag-dead macros has collected in XMM5/XMM7 and not yet added to STATUS (0 none), and
+        // whether they may stay there past the current macro: the builder emits another macro
+        // that leaves both alone right after it (MacroArithmetic.KeepsSticky).
+        public int Vu0StickyLanes;
+        public bool Vu0StickyMayCarry;
+        // This macro's whole ACC write is itself overwritten before anything reads it from
+        // memory: only the next macro reads it, and takes it from XMM0. It is not stored.
+        public bool Vu0AccStoreDead;
         // Write-through guest GPR cache (JITx86.GprCache): the guest GPR each cache host
         // register holds (-1 none), the instruction that left the mapping, the next victim,
         // and the guests written through the cache by the instruction being emitted.
         public readonly int[] GprCacheGuest = { -1, -1 };
         public int GprCacheProducer = -1;
+        // Proven low address bits per guest GPR (AddressAlignment): four bits each, which of
+        // them are known and their value, and the copy a control instruction's delay slot uses.
+        public System.UInt128 AlignKnown;
+        public System.UInt128 AlignValue;
+        public int AlignProducer = -1;
+        public System.UInt128 AlignSnapshotKnown;
+        public System.UInt128 AlignSnapshotValue;
+        public int AlignSnapshotIndex = -1;
+        // Where the direct load/store body finds its host address: the page's backing and the
+        // offset added to it.
+        public X64Reg MemoryHostBase = X64Reg.R11;
+        public X64Reg MemoryHostOffset = X64Reg.RCX;
         public int GprCacheVictim;
         public uint GprCacheWrittenMask;
         // Guests the next straight-line instructions may read; a write outside it is not
@@ -151,13 +166,10 @@ namespace PX86.PS2Emulator.EE
         // Compile-time only: the architectural MAC mirror is overwritten by the next
         // arithmetic macro before any observer. Flag-pipe publication still occurs.
         public bool SuppressVu0MacMirrorWrite;
-        // This flag-writing macro's MAC/STATUS publication and flag-pipe entry are dead:
-        // four more flag writers follow in straight-line, VU0-idle code before anything
-        // that can read the flags. Only its sticky STATUS bits are kept.
+        // This flag-writing macro's MAC and its Z/S conditions in STATUS are dead: another flag
+        // writer follows in straight-line code before anything that can read them. Only its
+        // sticky STATUS bits are kept.
         public bool Vu0FlagsDead;
-        // Flag-pipe slots the dead writers skipped; the next live publication (or an
-        // explicit flush) advances NextFlagWrite by this many first.
-        public int Vu0PendingFlagAdvance;
         // Memory emission: the access being emitted is a merge store (SWL/SWR/SDL/SDR),
         // whose shifts take R10; and R10 still holds this store's MapEntry at its
         // invalidation test (a single-use store that skipped seeding its ICache slot).
@@ -347,16 +359,22 @@ namespace PX86.PS2Emulator.EE
             Vu0SmartNoteProducer = -1;
             Vu0ClampSlotVf[0] = -1;
             Vu0ClampSlotVf[1] = -1;
+            Vu0ClampSlotVf[2] = -1;
             Vu0ClampSlotProducer = -1;
             Vu0ClampSlotWant = 0;
             Vu0Xmm0Reg = -1;
             Vu0Xmm0Producer = -1;
             Vu0Xmm0In = -1;
-            Vu0PendingFlagCycle = 0;
-            Vu0FlagCycleMayDefer = false;
+            Vu0StickyLanes = 0;
+            Vu0StickyMayCarry = false;
+            Vu0AccStoreDead = false;
             GprCacheGuest[0] = -1;
             GprCacheGuest[1] = -1;
             GprCacheProducer = -1;
+            AlignProducer = -1;
+            AlignSnapshotIndex = -1;
+            MemoryHostBase = X64Reg.R11;
+            MemoryHostOffset = X64Reg.RCX;
             GprCacheVictim = 0;
             GprCacheWrittenMask = 0;
             GprCacheWantMask = 0xFFFFFFFFu;
@@ -411,7 +429,6 @@ namespace PX86.PS2Emulator.EE
             SuppressVu0DestWrite = false;
             SuppressVu0MacMirrorWrite = false;
             Vu0FlagsDead = false;
-            Vu0PendingFlagAdvance = 0;
             UseTlbMapBase = false;
             UseTlbMapPointer = false;
             RuntimeStatePtr = 0;

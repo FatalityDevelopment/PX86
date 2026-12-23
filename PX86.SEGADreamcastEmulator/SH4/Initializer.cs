@@ -34,6 +34,15 @@ namespace PX86.SEGADreamcastEmulator.SH4
             GPr[FPSCR].u32 = 0x00040001u;
             GPr[VBR].u32 = 0;
             FaultContext = string.Empty;
+            // The breakpoint cache keeps only what the debugger sets again after this reset.
+            BreakpointResume = null;
+            if (BreakpointCount != 0)
+            {
+                new Span<BreakpointEntry>(SH4_BIOS_Breakpoints, MemoryLayout.SH4_ICACHE_ENTRIES).Clear();
+                BreakpointCount = 0;
+                Traced = false;
+            }
+            TraceStop = 1;
             ClearICache();
             Position = 0xA0000000u;
         }

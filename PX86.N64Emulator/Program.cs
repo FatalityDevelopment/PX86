@@ -13,9 +13,6 @@ namespace PX86.N64Emulator
 
         public static Program? instance;
 
-        // DIAG: PX86_N64_RENDER_SIZE overrides the render_size setting (for measurements).
-        private static string RenderSizeSetting() =>
-            Environment.GetEnvironmentVariable("PX86_N64_RENDER_SIZE") ?? Settings.GetString("render_size", "Nintendo 64");
         private const int CPUCycleLimit = 2040;
         // The CPU slice while the RSP runs. Register handoffs are exact at any slice
         // length (RcpSync); this bounds when an unpolled RSP interrupt reaches the CPU.
@@ -27,6 +24,10 @@ namespace PX86.N64Emulator
         private RDPVulkan renderer = null!;
         internal string loadedGameFile = string.Empty;
         internal volatile bool paused;
+        // The last once-a-second rates (the caption's), for the remote debugger.
+        internal double RateFps, RateVbs;
+        // The RSP stopped at a breakpoint inside this CPU slice: the machine pauses after it.
+        private bool rspBreakpointHeld;
         internal volatile bool running;
         private volatile bool limitFPS = true;
         private int audioSampleRate;
@@ -52,7 +53,7 @@ namespace PX86.N64Emulator
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
-            renderer.SetRenderSize(RenderSizeSetting());
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             bus.pif.controller.keyboard.LoadBindings();
@@ -105,7 +106,7 @@ namespace PX86.N64Emulator
             SidePanel = new SidePanel("Nintendo 64", "N64");
             SetupSidePanel();
             renderer = new RDPVulkan(gs, bus.vi, bus.dpc, bus.mi);
-            renderer.SetRenderSize(RenderSizeSetting());
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             int result = ShaderBuild.Of("N64", 17, renderer.Init);
@@ -241,10 +242,13 @@ namespace PX86.N64Emulator
                 RAM.InstalledRDRAMSize = Settings.GetString("expansion_pak_enabled", "Nintendo 64") == "0"
                     ? 0x400000u : RAM.RDRAMSize;
                 bus.pif.ControllerPakEnabled = Settings.GetString("controller_1_pak", "Nintendo 64") == "Controller Pak";
+                bus.pif.ControllerPakChanged = false;
+                if (!bus.cartridge.TakeNextSave())
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "N64 save not changed: " + bus.cartridge.Error);
                 bus.Reset();
                 cpu.tlb.ConfigureRDRAM();
                 renderer.InvalidateTMEM();
-                if (renderer.ResetGraphics(RenderSizeSetting()) < 0)
+                if (renderer.ResetGraphics(Settings.GetString("render_size", "Nintendo 64")) < 0)
                 {
                     ErrorMessageString = "N64 graphics reset failed: " + renderer.ErrorContext;
                     return CPU.HardwareUnavailable;
@@ -255,6 +259,8 @@ namespace PX86.N64Emulator
                     ErrorMessageString = "N64 IPL3 cartridge initialization failed.";
                     return CPU.HardwareUnavailable;
                 }
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind();
                 if (pendingState.Length != 0)
                 {
                     string path = pendingState;
@@ -268,7 +274,7 @@ namespace PX86.N64Emulator
                 }
             }
 
-            renderer.SetRenderSize(RenderSizeSetting());
+            renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
             if (renderer.Activate() < 0)
@@ -288,7 +294,6 @@ namespace PX86.N64Emulator
             GameConsole.Audio.Clear();
             audioSampleRate = 0;
             limitFPS = Settings.GetString("fps_limiter_enabled", "Nintendo 64") != "0";
-            if (Environment.GetEnvironmentVariable("PX86_N64_NOLIMIT") == "1") limitFPS = false; // DIAG
             gs.SetCaptionPlaying("[N64] " + bus.cartridge.Title);
             if (SystemMetrics.Enabled)
                 gs.ShowMetrics();
@@ -323,9 +328,17 @@ namespace PX86.N64Emulator
         }
 
         // Crash captures use the same format as ordinary save states, before Vulkan is stopped.
+        private int PauseEmulator()
+        {
+            paused = true;
+            GameConsole.Audio.Stop();
+            gs.SetCaptionRates(string.Empty);
+            renderer.Stop();
+            return 0;
+        }
+
         private int Crash(int errorCode)
         {
-            Diagnostics.StopHangLocator(); // DIAG: snapshot compression must not trigger a false hang report.
             if (bus.cartridge.ROMSize != 0)
             {
                 string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Nintendo 64", "MemoryDumps");
@@ -372,14 +385,9 @@ namespace PX86.N64Emulator
             rcpRemainder = 0;
             long videoRemainder = 0;
 
-            Diagnostics.StartHangLocator(cpu, bus); // DIAG
-            Profiler.Start(); // DIAG
             while (true)
             {
                 if (debuggerWritesQueued) ApplyDebuggerMemoryWrites();
-                // Only this thread writes the counter; the watchdog only needs to see it move.
-                Diagnostics.Iterations++; // DIAG
-                Diagnostics.Phase = Diagnostics.PhaseCommands; // DIAG
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -409,6 +417,7 @@ namespace PX86.N64Emulator
                         bool loaded = CrossThreadCMD.TransferState(this, path, false);
                         if (loaded)
                         {
+                            Debugger.MemoryWatches.Rebind();
                             lastVBlank = vi.Frames;
                             frameCount = 0;
                             rateFrames = 0;
@@ -452,7 +461,6 @@ namespace PX86.N64Emulator
 
                 // Each execution engine returns the work it actually performed.
                 // All hardware clock domains and failures are owned here.
-                Diagnostics.Phase = Diagnostics.PhaseCpu; // DIAG
                 bool metrics = SystemMetrics.Enabled;
                 long phaseStart = metrics ? FastClock.Now() : 0;
                 // CPU/RSP handoffs (SP/DPC/MI register accesses, the semaphore included)
@@ -466,14 +474,31 @@ namespace PX86.N64Emulator
                 nestedRcpTicks = 0;
                 nestedRdpTicks = 0;
                 cpu.runState->SliceTicks = 0;
+                if (cpu.BreakpointRequestsPending) cpu.ApplyBreakpointRequests();
+                if (bus.sp.Processor.BreakpointRequestsPending) bus.sp.Processor.ApplyBreakpointRequests();
                 RcpSync.Owner = this;
-                long cpuCycles = cpu.RunX86Chain(cpuBudget);
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(cpu);
+                Debugger.MemoryWatches.ClearHit();
+                uint countStart = (uint)cpu.CPr[CPU.Count];
+                int phaseStarted = cpu.runState->CountPhase;
+                // The instruction a memory watch stopped runs once past its watches first.
+                long cpuCycles = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(cpu) : 0;
+                if (cpuCycles == 0) cpuCycles = cpu.RunX86Chain(cpuBudget);
+                // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
+                // ends at that instruction, which runs first in the next.
+                if (cpuCycles == CPU.BreakPointOperation && !rspBreakpointHeld && Grpc.WatchPasses())
+                    cpuCycles = Math.Clamp((long)((uint)cpu.CPr[CPU.Count] - countStart) * 2 + cpu.runState->CountPhase - phaseStarted, 1, cpuBudget);
                 RcpSync.Owner = null;
                 if (rcpFault < 0)
                 {
                     int fault = rcpFault;
                     rcpFault = 0;
                     return Crash(fault);
+                }
+                if (cpuCycles == CPU.BreakPointOperation || rspBreakpointHeld)
+                {
+                    rspBreakpointHeld = false;
+                    return PauseEmulator();
                 }
                 if (cpuCycles < 0)
                 {
@@ -501,7 +526,6 @@ namespace PX86.N64Emulator
                     phaseStart -= syncTicks;
                 }
 
-                Diagnostics.Phase = Diagnostics.PhaseRsp; // DIAG
                 // RSP time belongs to the RCP clock domain. Work unexecuted
                 // at a DPC submission remains pending until the RDP consumes it.
                 // The RCP already has the cycles synchronized inside the slice.
@@ -517,9 +541,8 @@ namespace PX86.N64Emulator
                     phaseStart = rspEnd;
                 }
 
-                Diagnostics.Phase = Diagnostics.PhaseRdp; // DIAG
                 // Service submitted commands before executing more RSP work.
-                if (renderer.ExecuteRDP() < 0 || renderer.SyncPending && renderer.PollSync(cpuCycles) < 0)
+                if (renderer.ExecuteRDP() < 0)
                 {
                     ErrorMessageString = "N64 RDP execution failed: " + renderer.ErrorContext;
                     return Crash(CPU.HardwareUnavailable);
@@ -527,7 +550,6 @@ namespace PX86.N64Emulator
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Rdp, -1, phaseStart);
 
-                Diagnostics.Phase = Diagnostics.PhaseVi; // DIAG
                 // VI and AI share the cartridge region's video clock.
                 long videoNumerator = cpuCycles * vi.VideoClock + videoRemainder;
                 long videoCycles = videoNumerator / CPUClockHz;
@@ -543,7 +565,6 @@ namespace PX86.N64Emulator
                 }
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vi, -1, phaseStart);
-                Diagnostics.Phase = Diagnostics.PhaseAi; // DIAG
                 if (ai.Running() && videoCycles > 0)
                 {
                     int sampleRate = ai.SampleRate();
@@ -566,12 +587,13 @@ namespace PX86.N64Emulator
 
                 if (metrics)
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Ai, -1, phaseStart);
+                // A device's access hit a memory watch during the slice.
+                if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 
                 if (lastVBlank == vi.Frames)
                     continue;
 
                 lastVBlank = vi.Frames;
-                RdpImageLog.FrameBoundary(); // DIAG
                 // Count new guest output independently of repeated or skipped host presents.
                 uint currentOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                 ulong currentWrites = renderer.ScanoutWrites;
@@ -580,7 +602,6 @@ namespace PX86.N64Emulator
                 scanoutOrigin = currentOrigin;
                 scanoutWrites = currentWrites;
 
-                Diagnostics.Phase = Diagnostics.PhasePresent; // DIAG
                 if (renderer.Present() < 0)
                 {
                     ErrorMessageString = "N64 Vulkan presentation failed: " + renderer.ErrorContext;
@@ -596,13 +617,13 @@ namespace PX86.N64Emulator
                     double fps = (frameCount - rateFrames) / seconds;
                     double vbs = (lastVBlank - rateVBlanks) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (SystemMetrics.Enabled)
                     {
                         double presents = (renderer.PresentedFrames - ratePresents) / seconds;
                         double fullSyncs = (renderer.FullSyncs - rateFullSyncs) / seconds;
                         string metricsText = SystemMetrics.Build(seconds, vbs, fps, frameCount, limitFPS, presents, fullSyncs);
                         gs.SetMetrics(metricsText);
-                        Diagnostics.LogMetrics(metricsText); // DIAG
                     }
                     rateFrames = frameCount;
                     rateVBlanks = vi.Frames;
@@ -611,7 +632,6 @@ namespace PX86.N64Emulator
                     rateTime = rateNow;
                 }
 
-                Diagnostics.Phase = Diagnostics.PhasePacing; // DIAG
                 if (!limitFPS)
                 {
                     frameTime = rateNow;
@@ -649,7 +669,6 @@ namespace PX86.N64Emulator
         public void Stop(bool restarting = false)
         {
             while (pendingDebuggerWrites.TryDequeue(out _)) { }
-            Diagnostics.StopHangLocator(); // DIAG
             if (renderer != null)
                 renderer.Stop();
             gs.ClearConsoleCallbacks();

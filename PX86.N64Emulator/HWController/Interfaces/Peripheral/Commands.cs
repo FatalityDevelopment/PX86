@@ -129,12 +129,14 @@ namespace PX86.N64Emulator.HWController
                 if (channel < 4 && controller.PortConnected(channel))
                 {
                     // A controller is present on this port; the Controller Pak is on port 1.
-                    bool pak = channel == 0 && ControllerPakEnabled;
+                    ControllerPak? pak = channel == 0 && ControllerPakEnabled ? Pak : null;
                     if ((command == 0x00 || command == 0xff) && replyLength >= 3)
                     {
                         data[ROMSize + (replyPosition ^ 3)] = 0x05;
                         data[ROMSize + ((replyPosition + 1) ^ 3)] = 0x00;
-                        data[ROMSize + ((replyPosition + 2) ^ 3)] = pak ? (byte)0x01 : (byte)0x02;
+                        // Bit 0: a pak is in; bit 1: none, or another since the last status.
+                        data[ROMSize + ((replyPosition + 2) ^ 3)] = pak == null ? (byte)0x02 : ControllerPakChanged ? (byte)0x03 : (byte)0x01;
+                        if (pak != null) ControllerPakChanged = false;
                         answered = true;
                     }
                     else if (command == 0x01 && replyLength >= 4)
@@ -146,7 +148,7 @@ namespace PX86.N64Emulator.HWController
                         data[ROMSize + ((replyPosition + 3) ^ 3)] = (byte)(state >> 24);
                         answered = true;
                     }
-                    else if (pak && (command == 0x02 || command == 0x03) &&
+                    else if (pak != null && (command == 0x02 || command == 0x03) &&
                              sendLength >= (command == 0x02 ? 3 : 35) &&
                              replyLength >= (command == 0x02 ? 33 : 1))
                     {
@@ -158,8 +160,8 @@ namespace PX86.N64Emulator.HWController
                         if (command == 0x02)
                         {
                             bytes.Clear();
-                            if (validAddress && blockAddress < controllerPak.Length)
-                                controllerPak.AsSpan(blockAddress, 32).CopyTo(bytes);
+                            if (validAddress && blockAddress < pak.Data.Length)
+                                pak.Data.AsSpan(blockAddress, 32).CopyTo(bytes);
                             for (int i = 0; i < 32; i++)
                                 data[ROMSize + ((replyPosition + i) ^ 3)] = bytes[i];
                             data[ROMSize + ((replyPosition + 32) ^ 3)] = validAddress
@@ -169,10 +171,10 @@ namespace PX86.N64Emulator.HWController
                         {
                             for (int i = 0; i < 32; i++)
                                 bytes[i] = data[ROMSize + ((commandPosition + 3 + i) ^ 3)];
-                            if (validAddress && blockAddress < controllerPak.Length)
+                            if (validAddress && blockAddress < pak.Data.Length)
                             {
-                                bytes.CopyTo(controllerPak.AsSpan(blockAddress, 32));
-                                controllerPakDirty = true;
+                                bytes.CopyTo(pak.Data.AsSpan(blockAddress, 32));
+                                pak.Dirty = true;
                             }
                             data[ROMSize + (replyPosition ^ 3)] = validAddress
                                 ? ControllerPakDataCrc(bytes) : (byte)0xff;

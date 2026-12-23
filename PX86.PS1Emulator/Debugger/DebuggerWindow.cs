@@ -165,11 +165,11 @@ namespace PX86.PS1Emulator
             return false;
         }
 
-        (int Processor, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
+        (int Processor, int Space, uint Address, byte Type, byte Flags)[] IConsoleDebugger.Breakpoints()
         {
             lock (Debugger.Debugger.BreakPointLock)
                 return Debugger.Debugger.BreakPoints[0].OrderBy(point => point.Key)
-                    .Select(point => (0, point.Key, point.Value.Type, point.Value.Flags)).ToArray();
+                    .Select(point => (0, (int)(point.Key >> 32), (uint)point.Key, point.Value.Type, point.Value.Flags)).ToArray();
         }
 
         string IConsoleDebugger.Disassemble(int processor, byte[] data, int offset, out int width)

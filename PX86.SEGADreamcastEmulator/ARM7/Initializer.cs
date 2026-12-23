@@ -39,6 +39,14 @@ namespace PX86.SEGADreamcastEmulator.ARM7
             *CPSR = MODE_SVC | I | F;
             SPSR = &GPr[SPSR_SVC].u32;
             FaultContext = string.Empty;
+            // The breakpoint cache keeps only what the debugger sets again after this reset.
+            BreakpointResume = null;
+            if (BreakpointCount != 0)
+            {
+                new Span<BreakpointEntry>(Breakpoints, MemoryLayout.ARM7_ICACHE_ENTRIES).Clear();
+                BreakpointCount = 0;
+                Traced = false;
+            }
             ClearICache();
         }
     }

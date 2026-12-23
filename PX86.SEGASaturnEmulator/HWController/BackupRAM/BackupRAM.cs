@@ -4,16 +4,24 @@ namespace PX86.SEGASaturnEmulator.HWController
 {
     public sealed unsafe partial class BackupRAM
     {
-        public bool Dirty { get; private set; }
+        // Written by the emulation thread, taken by whichever thread saves.
+        private volatile bool dirty;
+        public bool Dirty { get => dirty; private set => dirty = value; }
+        private readonly object saveLock = new();
         private string fileName = string.Empty;
+        internal string FileName => fileName;
+        internal bool ReadOnly { get; private set; }
         internal bool Loaded => fileName.Length != 0;
         internal bool PerGame { get; private set; }
         public string Error { get; private set; } = string.Empty;
 
-        public int Load(string directory, bool perGame)
+        public int Load(string selected, bool perGame, bool readOnly)
         {
-            string selected = Path.Combine(directory, "BackupRAM.bin");
-            if (string.Equals(fileName, selected, StringComparison.OrdinalIgnoreCase)) return 0;
+            if (string.Equals(fileName, selected, StringComparison.OrdinalIgnoreCase))
+            {
+                ReadOnly = readOnly;
+                return 0;
+            }
             int saved = Save();
             if (saved < 0) return saved;
             Error = string.Empty;
@@ -34,43 +42,57 @@ namespace PX86.SEGASaturnEmulator.HWController
                 }
                 else
                 {
-                    Array.Clear(RAM.BACKUP_RAM);
-                    // A new internal device has the standard filesystem signature
-                    // in the first 64-byte header block; the second is zeroed.
-                    ReadOnlySpan<byte> signature = "BackUpRam Format"u8;
-                    for (int offset = 0; offset < 64; offset += signature.Length)
-                        signature.CopyTo(RAM.BACKUP_RAM.AsSpan(offset));
+                    Format(RAM.BACKUP_RAM);
                     Dirty = true;
                 }
                 fileName = selected;
                 PerGame = perGame;
+                ReadOnly = readOnly;
                 return 0;
             }
             catch (IOException e) { Error = e.Message; return -2; }
             catch (UnauthorizedAccessException e) { Error = e.Message; return -2; }
+        }
+
+        internal static void Format(Span<byte> data)
+        {
+            data.Clear();
+            // A new internal device has the standard filesystem signature
+            // in the first 64-byte header block; the second is zeroed.
+            ReadOnlySpan<byte> signature = "BackUpRam Format"u8;
+            for (int offset = 0; offset < 64; offset += signature.Length)
+                signature.CopyTo(data[offset..]);
         }
 
         internal void Unload()
         {
             fileName = string.Empty;
             Dirty = false;
-            PerGame = false;
+            PerGame = ReadOnly = false;
         }
 
         public int Save()
         {
-            if (!Loaded || !Dirty) return 0;
-            try
+            lock (saveLock)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(fileName)!);
-                string temporary = fileName + ".tmp";
-                File.WriteAllBytes(temporary, RAM.BACKUP_RAM);
-                File.Move(temporary, fileName, true);
+                if (!Loaded || !Dirty || ReadOnly) return 0;
+                // A write of the game's from here on belongs to the next save.
                 Dirty = false;
-                return 0;
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(fileName)!);
+                    string temporary = fileName + ".tmp";
+                    File.WriteAllBytes(temporary, RAM.BACKUP_RAM);
+                    File.Move(temporary, fileName, true);
+                    return 0;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    Dirty = true;
+                    Error = e.Message;
+                    return -2;
+                }
             }
-            catch (IOException e) { Error = e.Message; return -2; }
-            catch (UnauthorizedAccessException e) { Error = e.Message; return -2; }
         }
 
         public int Read(uint address, int bits, out uint value)

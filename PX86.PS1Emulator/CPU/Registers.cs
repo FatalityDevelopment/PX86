@@ -95,6 +95,7 @@ namespace PX86.PS1Emulator.CPU
                 }
                 ICache = execRAM == RAM.MainRAM ? CPU_RAM_Cache : CPU_ROM0_Cache;
                 XCache = execRAM == RAM.MainRAM ? CPU_RAM_XCache : CPU_ROM0_XCache;
+                Breakpoints = execRAM == RAM.MainRAM ? CPU_RAM_Breakpoints : CPU_ROM0_Breakpoints;
                 runState->GlobalAddress = value;
                 runState->GlobalIndex = (int)(gi >> 2);
                 runState->GlobalMaxIndex = ExecWords(execRAM) - 1;

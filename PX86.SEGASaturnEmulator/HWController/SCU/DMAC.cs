@@ -156,6 +156,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             while (cycles > 0)
             {
                 if (activeDMA < 0 || CPUBusDMAActive != cpuBus) return 0;
+                Debugger.MemoryWatches.Cpu = -1;
                 int index = activeDMA;
                 ref DMAChannel channel = ref dma[index];
                 if (!channel.Loaded)

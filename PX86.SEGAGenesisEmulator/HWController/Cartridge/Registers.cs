@@ -24,6 +24,10 @@ namespace PX86.SEGAGenesisEmulator.HWController
         public string Hash { get; private set; } = string.Empty;
         private bool saveDirty;
         private string savePath = string.Empty;
+        internal string SavePath => savePath;
+        // The file inserted for the next launch, and whether the present one may be written.
+        private (string Path, bool ReadOnly)? nextSave;
+        internal bool SaveReadOnly { get; private set; }
         private byte* rom;
         private byte* sram;
         private System.Runtime.InteropServices.GCHandle romPin;

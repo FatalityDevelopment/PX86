@@ -16,7 +16,7 @@ namespace PX86.XBOXEmulator.GPU
             internal VkDescriptorSet Set;
             internal NV2A.SurfaceTransfer Transfer;
             internal SurfaceInterval Watch;
-            internal bool Valid;
+            internal bool Valid, Imported;
         }
         private readonly EnhancedDepth[,] enhancedDepth = new EnhancedDepth[3, DepthCacheCount];
         private readonly int[] enhancedDepthNext = new int[3];
@@ -81,6 +81,7 @@ namespace PX86.XBOXEmulator.GPU
             (retainedDepth, entry.Transfer) = (entry.Transfer, retainedDepth);
             (depthWatch, entry.Watch) = (entry.Watch, depthWatch);
             (retainedDepthValid, entry.Valid) = (entry.Valid, retainedDepthValid);
+            (retainedDepthImported, entry.Imported) = (entry.Imported, retainedDepthImported);
         }
         private static bool SameDepthTarget(in NV2A.SurfaceTransfer a, in NV2A.SurfaceTransfer b) =>
             a.Alpha == b.Alpha && a.Width == b.Width && a.Height == b.Height && SameSurface(in a.Source, in b.Source);

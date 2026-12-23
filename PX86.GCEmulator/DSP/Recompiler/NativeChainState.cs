@@ -18,7 +18,7 @@ namespace PX86.GCEmulator.DSP
             if (cycles <= 0) return 0;
             if (NativeChain == null && !InitializeNativeChain()) return HardwareUnavailable;
             long retired = NativeChain((nint)nativeState, cycles);
-            if (retired < 0)
+            if (retired < 0 && retired != BreakPointOperation)
                 LastError = string.IsNullOrEmpty(LastError) ?
                     $"DSP native recompiler error {retired} at 0x{unchecked((ushort)(runState->BaseAddress + runState->GlobalIndex)):X4}." : LastError;
             return retired;

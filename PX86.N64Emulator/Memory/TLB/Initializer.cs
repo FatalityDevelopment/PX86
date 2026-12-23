@@ -27,7 +27,7 @@ namespace PX86.N64Emulator.Memory
                 MapEntry page = physicalTable[physical >> 12];
                 page.Physical = physical;
                 page.Access = access;
-                page.Flags = Present | Valid | Dirty;
+                page.Flags = (byte)(Present | Valid | Dirty | (page.Flags & WatchFlags));
                 table[(uint)address >> 12] = page;
             }
         }
@@ -58,7 +58,7 @@ namespace PX86.N64Emulator.Memory
                 backing.Physical = physical;
                 backing.Memory = direct ? RAM.RDRAMPtr + physical : null;
                 backing.Type = direct ? BackingRAM : Hardware;
-                backing.Flags = Valid | Dirty;
+                backing.Flags = (byte)(Valid | Dirty | (backing.Flags & WatchFlags));
 
                 MapEntry kernelPage = backing;
                 kernelPage.Flags |= Present;
@@ -88,7 +88,6 @@ namespace PX86.N64Emulator.Memory
 
         public void Invalidate()
         {
-            long diagStart = System.Diagnostics.Stopwatch.GetTimestamp(); Diagnostics.CountTlbInvalidate++; // DIAG
             foreach (int index in mappedPages)
                 table[index] = default;
             mappedPages.Clear();
@@ -106,7 +105,6 @@ namespace PX86.N64Emulator.Memory
                 RecordBuilt(asid);
             }
             Changed();
-            Diagnostics.TlbInvalidateTicks += System.Diagnostics.Stopwatch.GetTimestamp() - diagStart; // DIAG
         }
 
         public void Refresh()
@@ -116,7 +114,6 @@ namespace PX86.N64Emulator.Memory
                 Invalidate();
                 return;
             }
-            long diagStart = System.Diagnostics.Stopwatch.GetTimestamp(); Diagnostics.CountTlbRefresh++; // DIAG
             byte asid = (byte)cpu.CPr[CPU.EntryHi];
             uint changed = 0;
             for (int i = 0; i < Entries.Length; i++)
@@ -126,10 +123,7 @@ namespace PX86.N64Emulator.Memory
                     changed |= 1u << i;
             }
             if (changed == 0)
-            {
-                Diagnostics.TlbRefreshTicks += System.Diagnostics.Stopwatch.GetTimestamp() - diagStart; // DIAG
                 return;
-            }
 
             // Unmap every page an old or new mapping of a changed entry covers...
             for (int i = 0; i < Entries.Length; i++)
@@ -160,33 +154,7 @@ namespace PX86.N64Emulator.Memory
             }
             RecordBuilt(asid);
             Changed();
-            Diagnostics.TlbRefreshTicks += System.Diagnostics.Stopwatch.GetTimestamp() - diagStart; // DIAG
-            if (VerifyRefresh) VerifyAgainstRebuild(); // DIAG
         }
-
-        // DIAG: PX86_N64_TLB_VERIFY=1 compares every incremental refresh with a full rebuild.
-        private static readonly bool VerifyRefresh = Environment.GetEnvironmentVariable("PX86_N64_TLB_VERIFY") == "1";
-        internal static long VerifyChecks, VerifyMismatches;
-        private void VerifyAgainstRebuild()
-        {
-            var pages = new Dictionary<int, MapEntry>();
-            foreach (int index in mappedPages)
-                pages[index] = table[index];
-            var extended = new Dictionary<ulong, MapEntry>(extendedTable);
-            Invalidate();
-            VerifyChecks++;
-            bool same = pages.Count == mappedPages.Count && extended.Count == extendedTable.Count;
-            if (same)
-                foreach (var kv in pages)
-                    if (!mappedPages.Contains(kv.Key) || !Equal(kv.Value, table[kv.Key])) { same = false; break; }
-            if (same)
-                foreach (var kv in extended)
-                    if (!extendedTable.TryGetValue(kv.Key, out MapEntry e) || !Equal(kv.Value, e)) { same = false; break; }
-            if (!same)
-                VerifyMismatches++;
-        }
-        private static bool Equal(in MapEntry a, in MapEntry b) =>
-            a.Memory == b.Memory && a.Physical == b.Physical && a.Flags == b.Flags && a.Access == b.Access && a.Type == b.Type;
 
         private static bool Visible(in Entry entry, byte asid) =>
             entry.Defined != 0 && ((entry.EntryLo0 & entry.EntryLo1 & 1) != 0 || (byte)entry.EntryHi == asid);
@@ -293,7 +261,7 @@ namespace PX86.N64Emulator.Memory
                     MapEntry page = physicalAddress <= 0x1fffffff
                         ? physicalTable[(uint)physicalAddress >> 12] : default;
                     page.Physical = (uint)physicalAddress;
-                    page.Flags = flags;
+                    page.Flags = (byte)(flags | (page.Flags & WatchFlags));
                     Classify(virtualAddress, out int tableIndex, out bool extended,
                         out byte tableAccess, out byte extendedAccess);
                     if (tableIndex >= 0)

@@ -39,18 +39,34 @@ namespace PX86
 
         public string FailureReason = string.Empty;
 
+        internal readonly VulkanCapture Capture = new();
+        // Without a window: draws into images of its own, for capture only.
+        private bool offscreen;
+        private readonly VkDeviceMemory[] offscreenMemory = new VkDeviceMemory[FrameCount];
+
+        internal bool CreateOffscreen(int width, int height)
+        {
+            offscreen = true;
+            return Create(IntPtr.Zero, width, height);
+        }
+
         public bool Create(IntPtr hwnd, int width, int height)
         {
             try
             {
                 Check(vkInitialize(), "vkInitialize");
                 CreateInstance();
-                var surfaceInfo = new VkWin32SurfaceCreateInfoKHR { hinstance = Marshal.GetHINSTANCE(typeof(UIVulkan).Module), hwnd = hwnd };
-                Check(instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+                if (!offscreen)
+                {
+                    var surfaceInfo = new VkWin32SurfaceCreateInfoKHR { hinstance = Marshal.GetHINSTANCE(typeof(UIVulkan).Module), hwnd = hwnd };
+                    Check(instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+                }
                 CreateDevice();
                 CreateFrames();
-                CreateSwapchain(width, height);
+                if (offscreen) CreateOffscreenImages(width, height);
+                else CreateSwapchain(width, height);
                 CreateGraphics();
+                if (!offscreen) GameConsole.Recorder.Library = Capture;
                 return true;
             }
             catch (Exception ex)
@@ -87,6 +103,7 @@ namespace PX86
             for (uint i = 0; i < count; i++)
             {
                 if ((families[i].queueFlags & VkQueueFlags.Graphics) == 0) continue;
+                if (offscreen) return (int)i;
                 instanceApi.vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, out VkBool32 supported);
                 if (supported) return (int)i;
             }
@@ -136,7 +153,7 @@ namespace PX86
                 enabledExtensionCount = extensions.Length,
                 ppEnabledExtensionNames = extensions,
             };
-            Check(instanceApi.vkCreateDevice(physicalDevice, in deviceInfo, out device), "vkCreateDevice(UI)");
+            Check(Capture.CreateDevice(instanceApi, physicalDevice, in deviceInfo, out device), "vkCreateDevice(UI)");
             api = new VkDeviceApi(instanceApi, device);
             api.vkGetDeviceQueue(queueFamily, 0, out queue);
         }
@@ -201,6 +218,8 @@ namespace PX86
             foreach (VkPresentModeKHR candidate in modes)
                 if (candidate == VkPresentModeKHR.Mailbox) mode = candidate;
 
+            required = Capture.Configure(instanceApi, physicalDevice, api, caps, format.format, new VkExtent2D(w, h), required);
+
             uint imageCount = Math.Max(caps.minImageCount + 1, 3);
             if (caps.maxImageCount != 0) imageCount = Math.Min(imageCount, caps.maxImageCount);
             var info = new VkSwapchainCreateInfoKHR
@@ -236,6 +255,18 @@ namespace PX86
                 checked((ulong)UIVulkanCanvas.TextureAtlasWidth * UIVulkanCanvas.TextureAtlasHeight * 4)));
             CreateGraphicsTargets();
             swapchainDirty = false;
+        }
+
+        private void CreateOffscreenImages(int requestedWidth, int requestedHeight)
+        {
+            width = requestedWidth;
+            height = requestedHeight;
+            VkImageUsageFlags usage = VkImageUsageFlags.TransferSrc | VkImageUsageFlags.ColorAttachment;
+            var caps = new VkSurfaceCapabilitiesKHR { supportedUsageFlags = usage };
+            Capture.Configure(instanceApi, physicalDevice, api, caps, UIFormat, new VkExtent2D((uint)width, (uint)height), usage);
+            swapchainImages = new VkImage[FrameCount];
+            for (int i = 0; i < FrameCount; i++) swapchainImages[i] = CreateDrawImage(width, height, usage, out offscreenMemory[i]);
+            CreateUploadBuffers(checked((ulong)UIVulkanCanvas.TextureAtlasWidth * UIVulkanCanvas.TextureAtlasHeight * 4));
         }
 
         private uint FindMemoryType(uint typeBits)
@@ -325,6 +356,13 @@ namespace PX86
             foreach (VkSemaphore semaphore in presentSemaphores)
                 if (semaphore != VkSemaphore.Null) api.vkDestroySemaphore(semaphore);
             presentSemaphores = Array.Empty<VkSemaphore>();
+            if (offscreen)
+                for (int i = 0; i < swapchainImages.Length; i++)
+                {
+                    if (swapchainImages[i] != VkImage.Null) api.vkDestroyImage(swapchainImages[i]);
+                    if (offscreenMemory[i] != VkDeviceMemory.Null) api.vkFreeMemory(offscreenMemory[i]);
+                    offscreenMemory[i] = VkDeviceMemory.Null;
+                }
             swapchainImages = Array.Empty<VkImage>();
             if (swapchain != VkSwapchainKHR.Null) api.vkDestroySwapchainKHR(swapchain);
             swapchain = VkSwapchainKHR.Null;
@@ -354,6 +392,8 @@ namespace PX86
         {
             if (device != VkDevice.Null)
             {
+                if (GameConsole.Recorder.Library == Capture) GameConsole.Recorder.Library = null;
+                Capture.Dispose();
                 api.vkDeviceWaitIdle();
                 DestroyGraphics();
                 DestroyUploadBuffers();

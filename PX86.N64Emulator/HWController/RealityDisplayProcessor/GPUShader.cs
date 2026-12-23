@@ -1,6 +1,5 @@
 using System;
 using System.Runtime.CompilerServices;
-using System.Linq;
 
 namespace PX86.N64Emulator.HWController
 {
@@ -137,13 +136,8 @@ void main() {
             "#define NO_TEXTURE\n#define NO_DEPTH\n"
         ];
 
-        // DIAG: PX86_N64_TILE_DEFINES (comma list) adds #defines to every tile shader, for timing ablations.
-        private static readonly string DiagTileDefines = string.Concat(
-            (Environment.GetEnvironmentVariable("PX86_N64_TILE_DEFINES") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(name => "#define " + name.Trim() + "\n"));
-
         public static int CompileRDPTiles(int variant, out byte[] spirv, out string error) =>
-            CompileShader(RDPTileCompute.Replace("#version 450", "#version 450\n" + DiagTileDefines + TileVariantDefines[variant]), out spirv, out error);
+            CompileShader(RDPTileCompute.Replace("#version 450", "#version 450\n" + TileVariantDefines[variant]), out spirv, out error);
 
         public static int CompileRDPFills(out byte[] spirv, out string error) => CompileShader(RDPFillCompute, out spirv, out error);
 
@@ -267,7 +261,7 @@ void main() {
         public static int CompileEnhancedRDPTiles(bool localNative, int variant, out byte[] spirv, out string error)
         {
             string header = (localNative ? "#version 450\n#define ENHANCED\n#define ENHANCED_READONLY_NATIVE\n" :
-                "#version 450\n#define ENHANCED\n") + DiagTileDefines + TileVariantDefines[variant];
+                "#version 450\n#define ENHANCED\n") + TileVariantDefines[variant];
             return CompileShader(RDPTileCompute.Replace("#version 450", header), out spirv, out error);
         }
 

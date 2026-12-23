@@ -168,6 +168,8 @@ namespace PX86
         private static readonly string[] Address16 = ["BX+SI", "BX+DI", "BP+SI", "BP+DI", "SI", "DI", "BP", "BX"];
         private static string Hex(uint value, int bytes) => "$" + value.ToString("X" + (bytes * 2));
         private static string Disp(int value) => value < 0 ? "-" + Hex(unchecked((uint)-value), 1) : "+" + Hex((uint)value, 1);
+        // The memory a string instruction reads is in DS unless a prefix says otherwise.
+        private static string SourceSegment(in ICacheEntry op) => op.Segment switch { 0x26 => "ES: ", 0x2E => "CS: ", 0x36 => "SS: ", 0x3E => "DS: ", 0x64 => "FS: ", 0x65 => "GS: ", _ => "" };
         private static string Operand(in ICacheEntry op, int width, bool lea = false)
         {
             if (op.Memory == 0) return GetRegStr(op.Rm, width);
@@ -210,10 +212,12 @@ namespace PX86
             byte c = op.Opcode;
             int w = op.Width;
             string reg = GetRegStr(op.Reg, w), rm = Operand(op, w), imm = Hex(op.Immediate, op.ImmediateSize);
+            // These extend their byte to the operand size: with its sign, it is not taken for a 128 to 255.
+            if (op.Extended == 0 && c is 0x6A or 0x6B or 0x83 && (sbyte)op.Immediate < 0) imm = "-" + Hex((uint)-(sbyte)op.Immediate, 1);
             if (op.Index is OpIndexes.ASM_CPUID or OpIndexes.ASM_RDTSC or OpIndexes.ASM_RDMSR or OpIndexes.ASM_WRMSR or OpIndexes.ASM_STD) return name;
-            if (op.Index is OpIndexes.ASM_INS or OpIndexes.ASM_OUTS or OpIndexes.ASM_CMPS or OpIndexes.ASM_LODS or OpIndexes.ASM_MOVS or OpIndexes.ASM_SCAS or OpIndexes.ASM_STOS) return prefix + name + (w == 8 ? "B" : w == 16 ? "W" : "D");
+            if (op.Index is OpIndexes.ASM_INS or OpIndexes.ASM_OUTS or OpIndexes.ASM_CMPS or OpIndexes.ASM_LODS or OpIndexes.ASM_MOVS or OpIndexes.ASM_SCAS or OpIndexes.ASM_STOS) return (op.Index is OpIndexes.ASM_INS or OpIndexes.ASM_SCAS or OpIndexes.ASM_STOS ? "" : SourceSegment(op)) + prefix + name + (w == 8 ? "B" : w == 16 ? "W" : "D");
             if (op.Index is OpIndexes.ASM_PUSHA or OpIndexes.ASM_POPA) return name + (op.OperandSize == 32 ? "D" : "");
-            if (op.Index == OpIndexes.ASM_XLAT) return "XLATB";
+            if (op.Index == OpIndexes.ASM_XLAT) return SourceSegment(op) + "XLATB";
             if (op.Index is OpIndexes.ASM_AAA or OpIndexes.ASM_AAS or OpIndexes.ASM_DAA or OpIndexes.ASM_DAS) return prefix + name;
             if (op.Index is OpIndexes.ASM_AAD or OpIndexes.ASM_AAM) return prefix + name + (op.Immediate == 10 ? "" : " " + imm);
             if (op.Index == OpIndexes.ASM_INT) return name + " " + imm;
@@ -225,10 +229,14 @@ namespace PX86
             if (op.Index is OpIndexes.ASM_LDS or OpIndexes.ASM_LES or OpIndexes.ASM_LSS or OpIndexes.ASM_LFS or OpIndexes.ASM_LGS) return name + " " + reg + ", " + Operand(op, w, true);
             if (op.Index is OpIndexes.ASM_CLI or OpIndexes.ASM_CLD or OpIndexes.ASM_HLT or OpIndexes.ASM_WBINVD or OpIndexes.ASM_INVD) return name;
             if (op.Index == OpIndexes.ASM_MOVCR) return "MOV " + (c == 0x20 ? GetRegStr(op.Rm) + ", CR" + op.Reg : "CR" + op.Reg + ", " + GetRegStr(op.Rm));
-            if (op.Index is OpIndexes.ASM_IN or OpIndexes.ASM_OUT) return name + " " + (op.ImmediateSize == 0 ? "DX" : imm);
+            if (op.Index is OpIndexes.ASM_IN or OpIndexes.ASM_OUT)
+            {
+                string port = op.ImmediateSize == 0 ? "DX" : imm;
+                return name + " " + (op.Index == OpIndexes.ASM_IN ? GetRegStr(0, w) + ", " + port : port + ", " + GetRegStr(0, w));
+            }
             if (op.Index is OpIndexes.ASM_PUSHSEG or OpIndexes.ASM_POPSEG)
                 return (op.Index == OpIndexes.ASM_PUSHSEG ? "PUSH " : "POP ") + SegmentNames[op.Reg];
-            if (op.Index is OpIndexes.ASM_PUSHF or OpIndexes.ASM_POPF) return name + (op.OperandSize == 32 ? "D" : "");
+            if (op.Index is OpIndexes.ASM_PUSHF or OpIndexes.ASM_POPF or OpIndexes.ASM_IRET) return name + (op.OperandSize == 32 ? "D" : "");
             if (op.Index is OpIndexes.ASM_LTR or OpIndexes.ASM_LLDT or OpIndexes.ASM_LMSW) return name + " " + Operand(op, 16);
             if (op.Index is OpIndexes.ASM_SLDT or OpIndexes.ASM_STR or OpIndexes.ASM_SMSW) return name + " " + Operand(op, op.Memory != 0 ? 16 : op.OperandSize);
             if (op.Index is OpIndexes.ASM_SGDT or OpIndexes.ASM_SIDT or OpIndexes.ASM_LGDT or OpIndexes.ASM_LIDT or OpIndexes.ASM_INVLPG) return name + " " + Operand(op, w, true);
@@ -255,7 +263,7 @@ namespace PX86
                 return prefix + name + " " + GetRegStr(0, w) + ", " + imm;
             }
             if (c is >= 0x40 and <= 0x5F) return prefix + name + " " + GetRegStr(c & 7, w);
-            if (c is 0x68 or 0x6A) return prefix + name + " " + imm;
+            if (c is 0x68 or 0x6A) return prefix + name + (op.OperandSize == 16 ? " WORD " : " ") + imm;
             if (c is 0x69 or 0x6B) return prefix + name + " " + reg + ", " + rm + ", " + imm;
             if ((c is >= 0x80 and <= 0x83) || (c is 0xC6 or 0xC7)) return prefix + name + " " + rm + ", " + imm;
             if (c is >= 0x84 and <= 0x8B) return prefix + name + " " + ((c & 2) == 0 || (c is 0x86 or 0x87) ? rm + ", " + reg : reg + ", " + rm);
@@ -279,9 +287,13 @@ namespace PX86
             {
                 if (op.Memory != 0) return name + " " + rm;
                 if (op.Index == OpIndexes.ASM_FNSTSW && op.ModRM == 0xE0) return name + " AX";
+                // D8 leaves the result in ST(0), DC in ST(i).
+                if (op.Index is OpIndexes.ASM_FADD or OpIndexes.ASM_FMUL or OpIndexes.ASM_FSUB or OpIndexes.ASM_FSUBR or OpIndexes.ASM_FDIV or OpIndexes.ASM_FDIVR)
+                    return name + (op.Opcode == 0xD8 ? " ST(0), " + rm : " " + rm + ", ST(0)");
                 return form.u32Mask == 0xF8FF ? name + " " + rm : name;
             }
             if (op.HasModRM == 0 || op.Index == OpIndexes.ASM_SFENCE) return name;
+            if (op.Index == OpIndexes.ASM_MOVPS) name = "MOVUPS";
             if (op.Index == OpIndexes.ASM_MOVLPS && op.Mod == 3) name = "MOVHLPS";
             if (op.Index == OpIndexes.ASM_MOVHPS && op.Mod == 3) name = "MOVLHPS";
             string operands = form.RegKind == 4 ? rm : form.WritesMemory != 0 ? rm + ", " + Reg(op.Reg, form.RegKind) : Reg(op.Reg, form.RegKind) + ", " + rm;

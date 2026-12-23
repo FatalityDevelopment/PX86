@@ -41,7 +41,8 @@ namespace PX86.SEGADreamcastEmulator.ARM7.Recompiler
         internal static byte* CodeWords;
         // Per instruction: the heads of the blocks that hold it.
         private static readonly SharedJIT.OwnerStore ARM7Owners = new SharedJIT.OwnerStore();
-        private static readonly byte[] _codePages = new byte[RAM.SIZE_AICA_RAM >> 12];
+        // Wave memory pages compiled code was made of.
+        internal static readonly byte[] CodePages = new byte[RAM.SIZE_AICA_RAM >> 12];
 
         public static void InitializeARM7(ARM7 cpu)
         {
@@ -62,10 +63,10 @@ namespace PX86.SEGADreamcastEmulator.ARM7.Recompiler
             if (CodeWords == null) return;
             ARM7Owners.ReleaseAll();
             SharedJIT.JITx86ExecutableMemory.ReleaseGroup(SharedJIT.JITx86ExecutableMemory.PoolGroupARM7);
-            for (int page = 0; page < _codePages.Length; page++)
+            for (int page = 0; page < CodePages.Length; page++)
             {
-                if (_codePages[page] == 0) continue;
-                _codePages[page] = 0;
+                if (CodePages[page] == 0) continue;
+                CodePages[page] = 0;
                 new Span<byte>(CodeWords + page * CachePageEntries, CachePageEntries).Clear();
                 SharedJIT.SetWaveStorePages(page, true);
             }
@@ -76,8 +77,8 @@ namespace PX86.SEGADreamcastEmulator.ARM7.Recompiler
         {
             CodeWords[index] = 1;
             int page = index / CachePageEntries;
-            if (_codePages[page] != 0) return;
-            _codePages[page] = 1;
+            if (CodePages[page] != 0) return;
+            CodePages[page] = 1;
             SharedJIT.SetWaveStorePages(page, false);
         }
 

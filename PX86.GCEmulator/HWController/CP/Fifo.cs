@@ -50,6 +50,7 @@ namespace PX86.GCEmulator.HWController
         {
             int word = (int)(address >> 2);
             RAM.ResolveGpuWrites(address, 32);
+            if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(address, 32, true);
             // Commit the eight guest FIFO words as packed numeric uints.
             // No per-byte readback: the gather buffer already contains all
             // 32 bytes in guest order, including mixed-width store bursts.
@@ -164,6 +165,7 @@ namespace PX86.GCEmulator.HWController
                     int word = (int)(ListAddress >> 2);
                     int length = (int)Math.Min(ListRemaining, 1024u);
                     RAM.ResolveGpuWrites(ListAddress, (uint)length);
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(ListAddress, (uint)length, false);
                     BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + word, length / 4),
                         new Span<uint>(list, length / 4));
                     int position = 0;
@@ -226,6 +228,7 @@ namespace PX86.GCEmulator.HWController
                         bytes = Math.Min(bytes, breakpoint - address);
                     int length = (int)bytes;
                     RAM.ResolveGpuWrites(address, bytes);
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(address, bytes, false);
                     BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + (int)(address >> 2), length / 4),
                         new Span<uint>(list, length / 4));
                     int batchResult = Decode(list, length, out int batchConsumed);

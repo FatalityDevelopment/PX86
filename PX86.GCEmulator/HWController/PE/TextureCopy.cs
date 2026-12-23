@@ -75,6 +75,7 @@ namespace PX86.GCEmulator.HWController
             {
                 uint bytes = rowBytes * (uint)rows;
                 RAM.MarkGXMainRamWrite(destination, bytes);
+                if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(destination, bytes, true);
                 if (HWController.Gekko.runState->ReservationValid &&
                     HWController.Gekko.runState->ReservationAddress + 32 > destination &&
                     HWController.Gekko.runState->ReservationAddress < destination + bytes)
@@ -86,6 +87,7 @@ namespace PX86.GCEmulator.HWController
                 {
                     uint rowAddress = destination + (uint)row * stride;
                     RAM.MarkGXMainRamWrite(rowAddress, rowBytes);
+                    if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(rowAddress, rowBytes, true);
                     if (HWController.Gekko.runState->ReservationValid &&
                         HWController.Gekko.runState->ReservationAddress + 32 > rowAddress &&
                         HWController.Gekko.runState->ReservationAddress < rowAddress + rowBytes)

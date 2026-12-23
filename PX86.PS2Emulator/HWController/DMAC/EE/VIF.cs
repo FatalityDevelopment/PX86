@@ -416,6 +416,16 @@ namespace PX86.PS2Emulator.HWController
             uint addr = AlignDmaAddress(madr);
             uint remainingQwords = qwc;
 
+            // Into main RAM, the drain may follow the GS's own stream (PS2Vulkan.Downloads).
+            if (gs != null && !IsSprDmaAddress(addr) && addr < DmaMainSize && qwc <= (DmaMainSize - addr) >> 4 &&
+                gs.TryQueueDownload(addr, qwc))
+            {
+                RAM.HW_REGS[(DMA1_BASE + MADR) >> 2] = IncrementDmaAddress(addr, qwc << 4);
+                RAM.HW_REGS[(DMA1_BASE + QWC) >> 2] = 0;
+                return;
+            }
+            global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
+
             while (remainingQwords != 0)
             {
                 bool scratch = IsSprDmaAddress(addr) || (addr >= 0x10000000u && addr < 0x10004000u);
@@ -971,6 +981,7 @@ namespace PX86.PS2Emulator.HWController
                 uint byteOffset = addr;
                 if (byteOffset + byteCount <= DmaMainSize)
                 {
+                    global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                     if (deferDrain)
                         hw.gif.WritePath3Fifo128BulkFromWordsDeferred(RAM.EE, (int)(byteOffset >> 2), (int)qwc);
                     else

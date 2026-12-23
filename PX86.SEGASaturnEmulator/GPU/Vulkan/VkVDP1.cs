@@ -59,9 +59,10 @@ namespace PX86.SEGASaturnEmulator.GPU
             if (Result < 0) return Result;
             lock (frameSync)
             {
-                if (!renderRunning || stopped) return -2;
+                if (!renderRunning || stopped && batch.Kind is not (5 or 6)) return -2;
                 InvalidateVDP1Readback();
                 videoBatches.Enqueue(batch);
+                if (batch.Kind is 5 or 6) stateBatches++;
                 if (batch.Kind == 0) queuedDeviceFrames++;
             }
             frameSignal.Set();

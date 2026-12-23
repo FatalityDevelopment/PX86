@@ -16,6 +16,8 @@ namespace PX86.NDSEmulator.Memory
         public const int RAM_TYPE_SLOT2_HIGH = 10;
         public const int RAM_TYPE_SLOT2_ROM = 11;
         public const int RAM_TYPE_SLOT2_ROM_SLOW = 12;
+        // A memory page a debugger watch covers (its own type in watchType).
+        public const int RAM_TYPE_DBGWATCH = 13;
 
         public const int MAIN_RAM = 0, SHARED_WRAM = 1, ARM7_WRAM = 2, ARM9_BIOS = 3, ARM7_BIOS = 4;
         private const int ARM9_HW = 5, ARM7_HW = 6;
@@ -47,6 +49,8 @@ namespace PX86.NDSEmulator.Memory
         public int LastAccessWidth;
         public bool LastAccessWrite;
         public int LastAccessType;
+        // Watched pages are marked in the tables; DeviceAccess: the accesses now are a device's.
+        internal bool WatchesMarked, DeviceAccess;
 
         public void Init(ARM9.ARM9 arm9, ARM7.ARM7 arm7, IPC ipc, SPI spi, Cartridge cartridge, PPU ppu)
         {

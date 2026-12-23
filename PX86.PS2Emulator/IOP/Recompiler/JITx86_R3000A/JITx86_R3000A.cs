@@ -48,6 +48,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static readonly object TraceLock = new object();
         private static IOP _iop = null!;
+        // The breakpoint word IopChainRecompile is compiling alone: the scanner admits only it.
+        internal static int _breakpointHead = -1;
         // Owner-array pins are kept PER CACHE and persist for the process. The
         // native store-invalidation footer always tears down the RAM cache (it is
         // emitted for RAM_TYPE_CACHED writes), so RAM's blockOwners pointers must
@@ -269,6 +271,34 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static readonly long _sifWrite8Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&SifWrite8;
         private static readonly long _sifWrite16Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&SifWrite16;
         private static readonly long _sifWrite32Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&SifWrite32;
+
+        // A watched page (Debugger.MemoryWatches): the managed IOP accessor at the virtual
+        // address (the access path hands it over instead of the offset), which tests the watch
+        // and performs the access as the page's own type.
+        internal static readonly long _watchRead8SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchRead8S;
+        internal static readonly long _watchRead8UPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchRead8U;
+        internal static readonly long _watchRead16SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchRead16S;
+        internal static readonly long _watchRead16UPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchRead16U;
+        internal static readonly long _watchRead32Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchRead32;
+        internal static readonly long _watchReadLwlPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchReadLwl;
+        internal static readonly long _watchReadLwrPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchReadLwr;
+        internal static readonly long _watchWrite8Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchWrite8;
+        internal static readonly long _watchWrite16Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchWrite16;
+        internal static readonly long _watchWrite32Ptr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchWrite32;
+        internal static readonly long _watchWriteSwlPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchWriteSwl;
+        internal static readonly long _watchWriteSwrPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&WatchWriteSwr;
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchRead8S(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, 8);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchRead8U(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, 9);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchRead16S(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, 16);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchRead16U(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, 17);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchRead32(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, 32);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchReadLwl(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, -32);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchReadLwr(Register32* g, uint a, int r) => _iop.tlb.TLB_Read_IOP(_iop, a, r & 31, -33);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchWrite8(Register32* g, uint a, int r) => _iop.tlb.TLB_Write_IOP(_iop, a, r & 31, 8);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchWrite16(Register32* g, uint a, int r) => _iop.tlb.TLB_Write_IOP(_iop, a, r & 31, 16);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchWrite32(Register32* g, uint a, int r) => _iop.tlb.TLB_Write_IOP(_iop, a, r & 31, 32);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchWriteSwl(Register32* g, uint a, int r) => _iop.tlb.TLB_Write_IOP(_iop, a, r & 31, -32);
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int WatchWriteSwr(Register32* g, uint a, int r) => _iop.tlb.TLB_Write_IOP(_iop, a, r & 31, -33);
 
         private static readonly long _hwRead8SPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&HwRead8S;
         private static readonly long _hwRead8UPtr = (long)(delegate* unmanaged[Cdecl]<Register32*, uint, int, int>)&HwRead8U;
@@ -1622,7 +1652,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         // Wait/polling loop detection for up-branch spin loops, performed at
         // scan time instead of in the run loop.  Source of truth:
         // IOP/WaitWatcher.cs DetectPollingLoop — the allowed-op set, the raw==0
-        // nop skip, the distance window, and the flag/range writes are identical.
+        // nop skip, the distance window, the carried-register test and the flag writes
+        // are identical.
         private static void TryMarkPollingLoop(IOP iop, IopDecodedOps cache, int targetIndex, int branchIndex, int delayIndex)
         {
             if (iop == null || cache == null ||
@@ -1675,10 +1706,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
             }
 
+            if (PollingLoopCarriesGprState(cache, targetIndex, delayIndex))
+                return;
+
             for (int i = targetIndex; i <= delayIndex; i++)
             {
                 cache.Jit[i].isPolling = true;
             }
+        }
+
+        private static bool PollingLoopCarriesGprState(IopDecodedOps cache, int start, int end)
+        {
+            uint* words = stackalloc uint[WaitMaxLoopDistance + 2];
+            for (int i = start; i <= end; i++)
+                words[i - start] = cache[i].u32;
+            return IOP.PollingLoopCarriesGprState(new System.ReadOnlySpan<uint>(words, end - start + 1));
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int Hle_PRINTF() => _iop != null ? _iop.BP_PRINTF() : 1;

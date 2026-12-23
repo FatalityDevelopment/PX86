@@ -102,6 +102,23 @@ namespace PX86.GCEmulator.Gekko
                     }
                 }
 
+                if (BreakpointCount != 0)
+                {
+                    BreakpointEntry* breakpoint = Breakpoints + (selectedInstructionPointer + runState->GlobalIndex - GEKKO_RAM_Cache);
+                    if (breakpoint->OpType != 0)
+                    {
+                        if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
+                            ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Hit: {runState->BaseAddress + (runState->GlobalIndex << 2):X8}");
+                        int brt = HandleBreakpoint(breakpoint);
+                        if (brt < 0) return brt;
+                    }
+                    if (Traced)
+                    {
+                        uint address = runState->BaseAddress + (runState->GlobalIndex << 2);
+                        if (address != traceRepeat) Program.instance!.Grpc.Executed(0, address);
+                        traceRepeat = 1;
+                    }
+                }
                 ref Assembly.ICacheEntry instruction = ref selectedInstructionPointer[runState->GlobalIndex];
                 ref XCacheEntry execution = ref selectedExecutionPointer[runState->GlobalIndex];
 
@@ -149,6 +166,7 @@ namespace PX86.GCEmulator.Gekko
                 int result = execution.Exec(this, ref instruction);
                 if (result != 0)
                 {
+                    if (result < 0 && Traced) traceRepeat = runState->BaseAddress + (runState->GlobalIndex << 2);
                     // Leave the load and its destination uncommitted. Hardware
                     // advances after RunX returns; the cached handler resumes it.
                     if (result == HardwarePending)

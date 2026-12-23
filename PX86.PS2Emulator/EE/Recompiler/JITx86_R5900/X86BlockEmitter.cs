@@ -587,26 +587,6 @@ namespace PX86.PS2Emulator.EE
             p.Vu0FlagStateCacheActive = false;
         }
 
-        // Safety net for the dead-flag elision: advance NextFlagWrite by the slots dead
-        // writers skipped. The liveness walk guarantees a live writer applies them first,
-        // so this normally emits nothing.
-        internal static void EmitFlushVu0PendingFlagAdvance(X64Emitter x, X64RegPlan p)
-        {
-            // Safety net: flag-cycle advances a macro carried to the next one.
-            if (p.Vu0PendingFlagCycle != 0)
-            {
-                x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
-                p.Vu0PendingFlagCycle = 0;
-            }
-            if (p.Vu0PendingFlagAdvance == 0)
-                return;
-            x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersNextFlagWriteOffset);
-            x.Add32Imm(X64Reg.RAX, p.Vu0PendingFlagAdvance);
-            x.And32Imm(X64Reg.RAX, 3);
-            x.MovMem32(X64Reg.RBP, Vu0RegistersNextFlagWriteOffset, X64Reg.RAX);
-            p.Vu0PendingFlagAdvance = 0;
-        }
-
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void EmitFlushVu0FlagStateCacheRun(X64Emitter x, X64RegPlan p)
         {
@@ -720,9 +700,9 @@ namespace PX86.PS2Emulator.EE
         {
             x.Movzx32FromMem16(X64Reg.RDX, entry, ChainIsPollingOffset);
             x.Cmp32Imm(X64Reg.RDX, 0x100);
-            int keep = x.JeRel32Placeholder();
+            int keep = x.JccRel8Placeholder(0x84);
             x.MovMem8FromReg8(runState, RunStatePollingModeOffset, X64Reg.RDX);
-            x.PatchRel32(keep, x.Position);
+            x.PatchRel8(keep, x.Position);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -744,6 +724,28 @@ namespace PX86.PS2Emulator.EE
         // A block may be entered: every gate set but cantJIT, which is clear.
         internal static readonly int DispatchGatesOpen = 0x01010101 & ~(0xFF << (8 * (ChainCantJitOffset - DispatchGatesOffset)));
 
+        // The gates of the target entry in R10, each a short jump out: returns how many.
+        private static int EmitDispatchGates(X64Emitter x, System.Span<int> gates)
+        {
+            if (DispatchGatesPacked)
+            {
+                // cacheValid/cantJIT/isBlockHead/isBlockJit are four adjacent bools:
+                // enterable is exactly DispatchGatesOpen in the dword they share.
+                x.CmpMem32Imm32(X64Reg.R10, DispatchGatesOffset, DispatchGatesOpen);
+                gates[0] = x.JccRel8Placeholder(0x85);
+                return 1;
+            }
+            x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
+            gates[0] = x.JccRel8Placeholder(0x84);
+            x.TestMem8Imm8(X64Reg.R10, ChainCantJitOffset, 1);
+            gates[1] = x.JccRel8Placeholder(0x85);
+            x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
+            gates[2] = x.JccRel8Placeholder(0x84);
+            x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
+            gates[3] = x.JccRel8Placeholder(0x84);
+            return 4;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitKnownChainExit(X64Emitter x, X64RegPlan p, int result, int chainLink, int targetIndex)
         {
@@ -758,8 +760,6 @@ namespace PX86.PS2Emulator.EE
                 throw new InvalidOperationException($"Chain block compiled without known-entry ChainLink{chainLink} pointer.");
 
             EmitKnownEntryPointer(x, p, targetIndex);
-            int toLink = -1, irqMature = -1, overBudget = -1;
-            int gateInvalid = -1, gateCannotJit = -1, gateNotJit = -1, gateNotHead = -1;
             if (result >= 0)
             {
                 // The known link's normal path, done here: the same interrupt recognition,
@@ -769,50 +769,28 @@ namespace PX86.PS2Emulator.EE
                 // block, so its own jump predicts. Anything the link would do more than
                 // dispatch for -- a mature IRQ, the budget, a target to recompile or
                 // interpret -- goes to the link unchanged with R10 already set.
-                irqMature = EmitMatureInterruptTest(x);
+                int irqMature = EmitMatureInterruptTest(x, near: true);
 
                 x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
-                overBudget = x.JnsRel32Placeholder();
+                int overBudget = x.JccRel8Placeholder(0x89);
 
                 if (chainLink != 0)
                 {
                     x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-                    int skipPolling = x.JnzRel32Placeholder();
+                    int skipPolling = x.JccRel8Placeholder(0x85);
                     EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-                    x.PatchRel32(skipPolling, x.Position);
+                    x.PatchRel8(skipPolling, x.Position);
                 }
 
-                if (DispatchGatesPacked)
-                {
-                    // cacheValid/cantJIT/isBlockHead/isBlockJit are four adjacent bools:
-                    // enterable is exactly DispatchGatesOpen in the dword they share.
-                    x.CmpMem32Imm32(X64Reg.R10, DispatchGatesOffset, DispatchGatesOpen);
-                    gateInvalid = x.JnzRel32Placeholder();
-                }
-                else
-                {
-                    x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
-                    gateInvalid = x.JzRel32Placeholder();
-                    x.TestMem8Imm8(X64Reg.R10, ChainCantJitOffset, 1);
-                    gateCannotJit = x.JnzRel32Placeholder();
-                    x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
-                    gateNotJit = x.JzRel32Placeholder();
-                    x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
-                    gateNotHead = x.JzRel32Placeholder();
-                }
-                x.Mov64(X64Reg.RAX, X64Reg.R10, ChainDelegatePtrOffset);
-                x.JmpReg(X64Reg.RAX);
+                System.Span<int> gates = stackalloc int[4];
+                int gateCount = EmitDispatchGates(x, gates);
+                x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
 
-                toLink = x.Position;
-                x.PatchRel32(irqMature, toLink);
-                x.PatchRel32(overBudget, toLink);
-                x.PatchRel32(gateInvalid, toLink);
-                if (!DispatchGatesPacked)
-                {
-                    x.PatchRel32(gateCannotJit, toLink);
-                    x.PatchRel32(gateNotJit, toLink);
-                    x.PatchRel32(gateNotHead, toLink);
-                }
+                int toLink = x.Position;
+                x.PatchRel8(irqMature, toLink);
+                x.PatchRel8(overBudget, toLink);
+                for (int i = 0; i < gateCount; i++)
+                    x.PatchRel8(gates[i], toLink);
             }
             x.MovEaxImm32(result);
             x.JmpAbsoluteRel32(target);
@@ -950,27 +928,28 @@ namespace PX86.PS2Emulator.EE
         // COUNT has reached InterruptExecCount. Returns the jump taken when it is mature;
         // falls through otherwise.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static int EmitMatureInterruptTest(X64Emitter x)
+        // near: the caller's target lies within a short jump (PatchRel8).
+        private static int EmitMatureInterruptTest(X64Emitter x, bool near = false)
         {
             int skipA, skipB = -1;
             if (InterruptFlagsPacked)
             {
                 x.CmpMem16Imm8(X64Reg.RSI, RunStatePendingInterruptOffset, 1);
-                skipA = x.JnzRel32Placeholder();
+                skipA = x.JccRel8Placeholder(0x85);
             }
             else
             {
                 x.TestMem8Imm8(X64Reg.RSI, RunStatePendingInterruptOffset, 1);
-                skipA = x.JzRel32Placeholder();
+                skipA = x.JccRel8Placeholder(0x84);
                 x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-                skipB = x.JnzRel32Placeholder();
+                skipB = x.JccRel8Placeholder(0x85);
             }
             // Mature when COUNT - InterruptExecCount is non-negative (modular).
             x.Cmp32(ChainCountReg, X64Reg.RSI, RunStateInterruptExecCountOffset);
-            int mature = x.JnsRel32Placeholder();
-            x.PatchRel32(skipA, x.Position);
+            int mature = near ? x.JccRel8Placeholder(0x89) : x.JnsRel32Placeholder();
+            x.PatchRel8(skipA, x.Position);
             if (skipB >= 0)
-                x.PatchRel32(skipB, x.Position);
+                x.PatchRel8(skipB, x.Position);
             return mature;
         }
 
@@ -998,9 +977,9 @@ namespace PX86.PS2Emulator.EE
             int invalidated = x.JzRel32Placeholder();
 
             x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-            int skipPolling = x.JnzRel32Placeholder();
+            int skipPolling = x.JccRel8Placeholder(0x85);
             EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-            x.PatchRel32(skipPolling, x.Position);
+            x.PatchRel8(skipPolling, x.Position);
             int toLabel = x.JmpRel32Placeholder();
 
             x.PatchRel32(overBudget, x.Position);
@@ -1031,9 +1010,9 @@ namespace PX86.PS2Emulator.EE
             x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
             int invalidated = x.JzRel32Placeholder();
             x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-            int skipPolling = x.JnzRel32Placeholder();
+            int skipPolling = x.JccRel8Placeholder(0x85);
             EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-            x.PatchRel32(skipPolling, x.Position);
+            x.PatchRel8(skipPolling, x.Position);
 
             // R9D = rs (non-zero here). ECX = cycles to the nearest back-edge test that fails:
             // the budget, or a pending interrupt (outside a handler) maturing -- both > 0, the
@@ -1112,9 +1091,9 @@ namespace PX86.PS2Emulator.EE
             x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
             int invalidated = x.JzRel32Placeholder();
             x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-            int skipPolling = x.JnzRel32Placeholder();
+            int skipPolling = x.JccRel8Placeholder(0x85);
             EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-            x.PatchRel32(skipPolling, x.Position);
+            x.PatchRel8(skipPolling, x.Position);
 
             // ECX = cycles to the nearest back-edge test that fails: the budget, or a pending
             // interrupt (outside a handler) maturing -- both > 0, the tests having just passed.
@@ -1227,45 +1206,31 @@ namespace PX86.PS2Emulator.EE
                 // mispredicted; a given return site goes to few places. A region change,
                 // a mature IRQ, the budget or a target to recompile or interpret goes to
                 // the link, which commits again (the same values) and handles it.
-                int toLink = x.Position;
-                var toLinks = new System.Collections.Generic.List<int>(5);
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RSI, RunStateOldRamOffset);
                 x.Cmp8RegMem(X64Reg.RDX, X64Reg.RSI, RunStateNewRamOffset);
-                toLinks.Add(x.JnzRel32Placeholder());
+                int regionChange = x.JnzRel32Placeholder();
                 x.Mov32(X64Reg.RDX, X64Reg.RSI, RunStateNewBaseAddressOffset);
                 x.MovMem32(X64Reg.RSI, RunStateBaseAddressOffset, X64Reg.RDX);
                 x.Mov32(X64Reg.R9, X64Reg.RSI, RunStateGlobalNewIndexOffset);
                 x.MovMem32(X64Reg.RSI, RunStateGlobalIndexOffset, X64Reg.R9);
-                toLinks.Add(EmitMatureInterruptTest(x));
+                int irqMature = EmitMatureInterruptTest(x, near: true);
                 x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
-                toLinks.Add(x.JnsRel32Placeholder());
+                int overBudget = x.JccRel8Placeholder(0x89);
                 x.Imul64RegRegImm32(X64Reg.R10, X64Reg.R9, ICacheEntrySize);
                 x.Add64(X64Reg.R10, X64Reg.RSI, RunStateICachePtrOffset);
                 x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-                int skipPolling = x.JnzRel32Placeholder();
+                int skipPolling = x.JccRel8Placeholder(0x85);
                 EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-                x.PatchRel32(skipPolling, x.Position);
-                if (DispatchGatesPacked)
-                {
-                    x.CmpMem32Imm32(X64Reg.R10, DispatchGatesOffset, DispatchGatesOpen);
-                    toLinks.Add(x.JnzRel32Placeholder());
-                }
-                else
-                {
-                    x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
-                    toLinks.Add(x.JzRel32Placeholder());
-                    x.TestMem8Imm8(X64Reg.R10, ChainCantJitOffset, 1);
-                    toLinks.Add(x.JnzRel32Placeholder());
-                    x.TestMem8Imm8(X64Reg.R10, ChainIsBlockJitOffset, 1);
-                    toLinks.Add(x.JzRel32Placeholder());
-                    x.TestMem8Imm8(X64Reg.R10, ICacheIsBlockHeadOffset, 1);
-                    toLinks.Add(x.JzRel32Placeholder());
-                }
-                x.Mov64(X64Reg.RAX, X64Reg.R10, ChainDelegatePtrOffset);
-                x.JmpReg(X64Reg.RAX);
-                toLink = x.Position;
-                foreach (int j in toLinks)
-                    x.PatchRel32(j, toLink);
+                x.PatchRel8(skipPolling, x.Position);
+                System.Span<int> gates = stackalloc int[4];
+                int gateCount = EmitDispatchGates(x, gates);
+                x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
+                int toLink = x.Position;
+                x.PatchRel32(regionChange, toLink);
+                x.PatchRel8(irqMature, toLink);
+                x.PatchRel8(overBudget, toLink);
+                for (int i = 0; i < gateCount; i++)
+                    x.PatchRel8(gates[i], toLink);
             }
             x.MovEaxImm32(0);
             EmitReturnEaxBlock(x, p, 3);
@@ -1371,6 +1336,20 @@ namespace PX86.PS2Emulator.EE
             // ERET returns success in the interpreter; retire exactly its decoded cost
             // after the architectural state transition and before leaving the instruction.
             EmitRetireCount(x, p, instructionCycles);
+
+            // Returning to a misaligned address is an instruction-fetch address error there,
+            // as JR's is (ExecSyscall ends its syscall with one).
+            x.Test32Imm(p.T0, 3);
+            int aligned = x.JzRel32Placeholder();
+            LoadRunStatePtr(x, p, p.T1);
+            x.Mov32(p.T2, p.T1, RunStateNewBaseAddressOffset);
+            x.MovMem32(p.T1, RunStateBaseAddressOffset, p.T2);
+            x.Mov32(p.T2, p.T1, RunStateGlobalNewIndexOffset);
+            x.MovMem32(p.T1, RunStateGlobalIndexOffset, p.T2);
+            x.MovEaxImm32(EXC_AddressError_LoadFetch);
+            x.JmpToNegativeReturnRel32Placeholder();
+            x.PatchRel32(aligned, x.Position);
+
             EmitRuntimePathCommitFromNewIndex(x, p, 5);
             EmitReturnBlock(x, p, 0, 3);
         }

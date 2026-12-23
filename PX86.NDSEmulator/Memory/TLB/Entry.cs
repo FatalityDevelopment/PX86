@@ -13,6 +13,8 @@ namespace PX86.NDSEmulator.Memory
             [FieldOffset(12)] public byte* mem8;
             [FieldOffset(12)] public ushort* mem16;
             [FieldOffset(12)] public uint* mem32;
+            // RAM_TYPE_DBGWATCH: the page's own type (Debugger/TLBWatches.cs).
+            [FieldOffset(20)] public int watchType;
         }
 
         public readonly MapEntry[] table = new MapEntry[1 << 20];

@@ -5,6 +5,9 @@ namespace PX86
 {
     public static unsafe partial class RSP
     {
+        // A vector load's or store's offset field counts units of what it moves: 1 to 16 bytes.
+        public static int VectorShift(uint word) => ((word >> 11) & 31) switch { 0 => 0, 1 => 1, 2 => 2, 3 or 6 or 7 => 3, _ => 4 };
+
         public static string Disassemble(uint word)
         {
             if (word == 0) return "nop";
@@ -19,8 +22,8 @@ namespace PX86
                 int fs = rd, ft = rt, fd = (int)((word >> 6) & 31);
                 int vs = rd, vt = rt, vd = fd;
                 int e = form.Kind == 2 ? (int)((word >> 7) & 15) : (int)((word >> 21) & 15);
-                int off = unchecked((sbyte)((int)(word << 25) >> 25));
-                text = text.Replace("{base}", GetRegStr(rs)).Replace("{vo}", off.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                int off = (int)(word << 25) >> 25 << VectorShift(word);
+                text = text.Replace("{base}", GetRegStr(rs)).Replace("{vo}", (off < 0 ? "-$" : "$") + Math.Abs(off).ToString("X"));
                 text = text.Replace("{vd}", "$v" + vd).Replace("{vs}", "$v" + vs).Replace("{vt}", "$v" + vt).Replace("{ve}", e.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{fd}", "$f" + fd).Replace("{fs}", "$f" + fs).Replace("{ft}", "$f" + ft);
                 bool coprocessorReg = form.Syntax.StartsWith("mfc", StringComparison.Ordinal) ||
@@ -34,7 +37,7 @@ namespace PX86
                 text = text.Replace("{sa}", ((word >> 6) & 31).ToString(System.Globalization.CultureInfo.InvariantCulture));
                 text = text.Replace("{imm}", "$" + ((ushort)word).ToString("X4"));
                 text = text.Replace("{rel}", "$" + ((ushort)word).ToString("X4"));
-                text = text.Replace("{target}", "$" + (word & 0x03FFFFFFu).ToString("X7"));
+                text = text.Replace("{target}", "$" + ((word & 0x03FFFFFFu) << 2).ToString("X8"));
                 return text;
             }
             return "illegal";

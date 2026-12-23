@@ -111,6 +111,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
             }
             if ((code & 0x0F) == 0)
             {
+                if (Debugger.MemoryWatches.VideoActive)
+                    Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VRAM, (uint)(address & 0xFFFE), 2, false);
                 byte* vram = RAM.VRAM;
                 readBuffer = (ushort)((vram[address & 0xFFFE] << 8) | vram[address | 1]);
                 address += Registers[15];
@@ -123,6 +125,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
             commandPending = false;
             value = 0;
             byte* vram = RAM.VRAM, cram = RAM.CRAM, vsram = RAM.VSRAM;
+            if (Debugger.MemoryWatches.VideoActive)
+                Debugger.MemoryWatches.TestPort(code, address, false, 0);
             switch (code & 0x0F)
             {
                 case 0:
@@ -157,6 +161,8 @@ namespace PX86.SEGAGenesisEmulator.HWController
                 dmaFill = value;
             }
             byte* vram = RAM.VRAM, cram = RAM.CRAM, vsram = RAM.VSRAM;
+            if (Debugger.MemoryWatches.VideoActive)
+                Debugger.MemoryWatches.TestPort(code, address, true, value);
             switch (code & 0x0F)
             {
                 case 1:

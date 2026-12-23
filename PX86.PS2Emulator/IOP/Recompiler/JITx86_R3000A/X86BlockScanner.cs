@@ -729,6 +729,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     }
                 }
 
+                if (PollingLoopCarriesGprState(cache, targetIndex, delayIndex))
+                    return;
+
                 for (int i = targetIndex; i <= delayIndex; i++)
                 {
                     cache.Jit[i].isPolling = true;
@@ -750,6 +753,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static bool CanRetainDecoded(X86InstructionSet instructionSet, ref ICacheEntry op)
             {
+                // A word with a breakpoint is never compiled into a block: arriving at it misses
+                // to IopChainRecompile, which handles the breakpoint and runs the word alone.
+                IOP iop = _iop;
+                if (iop.BreakpointCount != 0 && op.iIndex != _breakpointHead && iop.Breakpoints[op.iIndex].OpType != 0)
+                    return false;
                 return CanJitDecoded(instructionSet, ref op);
             }
 

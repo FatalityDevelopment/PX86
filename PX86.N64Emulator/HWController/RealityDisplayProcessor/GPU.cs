@@ -964,35 +964,6 @@ namespace PX86.N64Emulator.HWController
             return failed != 0 ? -2 : 0;
         }
 
-        // DIAG: register usage (and ISA) of every compute pipeline, to dumps/n64_shaders*.txt.
-        private bool diagShaderInfoAvailable, diagShaderInfo;
-        private int diagShaderIndex;
-        private readonly object diagShaderLock = new();
-        private void DiagShaderInfo(VkPipeline pipeline, string name)
-        {
-            try
-            {
-                string root = System.IO.Path.Combine(Environment.CurrentDirectory, "dumps");
-                System.IO.Directory.CreateDirectory(root);
-                VkShaderStatisticsInfoAMD stats;
-                nuint size = (nuint)sizeof(VkShaderStatisticsInfoAMD);
-                VkResult r = api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)0, &size, &stats);
-                string line = $"#{diagShaderIndex} {name}: {r} vgpr {stats.numPhysicalVgprs}/{stats.numAvailableVgprs} used {stats.resourceUsage.numUsedVgprs} " +
-                    $"sgpr used {stats.resourceUsage.numUsedSgprs} lds {stats.resourceUsage.ldsUsageSizeInBytes} scratch {stats.resourceUsage.scratchMemUsageInBytes}";
-                System.IO.File.AppendAllText(System.IO.Path.Combine(root, "n64_shaders.txt"), line + Environment.NewLine);
-                nuint textSize = 0;
-                if (api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)2, &textSize, null) == VkResult.Success && textSize != 0)
-                {
-                    byte[] text = new byte[(int)textSize];
-                    fixed (byte* t = text)
-                        api.vkGetShaderInfoAMD(pipeline, VkShaderStageFlags.Compute, (VkShaderInfoTypeAMD)2, &textSize, t);
-                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(root, $"n64_shader_{diagShaderIndex}_{name.Replace(' ', '_')}.txt"), text);
-                }
-            }
-            catch { }
-            diagShaderIndex++;
-        }
-
         // Subgroup size required of the tile pipelines (0: the driver's choice); see CreateDevice.
         private uint tileSubgroupSize;
 
@@ -1022,10 +993,7 @@ namespace PX86.N64Emulator.HWController
                 }
             }
             if (result == VkResult.Success)
-            {
-                if (diagShaderInfo) lock (diagShaderLock) DiagShaderInfo(pipeline, name); // DIAG
                 return 0;
-            }
 
             ErrorContext = $"N64 Vulkan RDP {name} pipeline creation failed: {result}.";
             return -2;
@@ -1942,7 +1910,6 @@ namespace PX86.N64Emulator.HWController
                     if (used + bytes > UploadBytes || frozen == snapshotRegions.Length)
                         return -1;
                     Buffer.MemoryCopy(RAM.RDRAMPtr + start, staging + used, bytes, bytes);
-                    Diagnostics.FrozenBytes += (long)bytes; // DIAG
                     snapshotRegions[frozen++] = new VkBufferCopy { srcOffset = slotBase + used, dstOffset = start, size = bytes };
                     used += bytes;
                     start = next;
@@ -2004,40 +1971,6 @@ namespace PX86.N64Emulator.HWController
         // Query pairs surround a dispatch and its existing dependency barrier.
         // Work remains on the same Vulkan queue and is harvested after the
         // original fence, without changing any guest-visible completion event.
-        // DIAG: the shape of each sampled dispatch's segment, for the slow-dispatch log.
-        internal readonly string?[] DiagDispatchInfo = new string?[CommandSlots * RdpGpuProfileMaxDispatches];
-        private string? diagSegment;
-        private string DescribeSegment(in RDPSegment segment, int index, int total)
-        {
-            uint ops = segment.End - segment.First, tiles = 0, maxBin = 0, sumBin = 0;
-            if (segment.BinBase != uint.MaxValue)
-            {
-                uint* binWords = (uint*)(stagingMapped + SlotBytes * (ulong)slot + OperationBytes);
-                tiles = segment.BinTiles;
-                for (uint t = 0; t < tiles; t++)
-                {
-                    uint n = binWords[segment.BinBase + t * 3 + 2];
-                    sumBin += n;
-                    maxBin = Math.Max(maxBin, n);
-                }
-            }
-            else
-                tiles = segment.TilesX * segment.TilesY;
-            int tris = 0, rects = 0, fills = 0, loads = 0, eight = 0, thirtyTwo = 0;
-            for (uint i = segment.First; i < segment.End; i++)
-            {
-                ref DPC.DrawOperation op = ref dpc.Operations[i];
-                if (op.Kind == DPC.OperationLoad) { loads++; continue; }
-                if (op.Kind == DPC.OperationTriangle) tris++;
-                else if (op.Kind == DPC.OperationFill) fills++;
-                else rects++;
-                if (op.Size == 1) eight++;
-                if (op.Size == 3) thirtyTwo++;
-            }
-            return $"seg {index + 1}/{total} ops {ops} (tri {tris} rect {rects} fill {fills} load {loads} 8b {eight} 32b {thirtyTwo}) " +
-                $"tiles {tiles} ({segment.TilesX}x{segment.TilesY}) bins sum {sumBin} max {maxBin} variant {segmentVariants[index]} scale {renderScale}";
-        }
-
         private uint BeginRdpDispatchProfile(bool enabled, uint batchBase, int count)
         {
             if (!enabled || count >= RdpGpuProfileMaxDispatches)
@@ -2057,7 +1990,6 @@ namespace PX86.N64Emulator.HWController
             }
             api.vkCmdWriteTimestamp2(command, VkPipelineStageFlags2.AllCommands, rdpGpuQueries, query + 1u);
             rdpGpuProfileKinds[slot * RdpGpuProfileMaxDispatches + count] = kind;
-            DiagDispatchInfo[slot * RdpGpuProfileMaxDispatches + count] = diagSegment; // DIAG
             count++;
         }
 
@@ -2073,7 +2005,7 @@ namespace PX86.N64Emulator.HWController
             if (metrics) SystemMetrics.RdpInternalScale = renderScale;
             bool measureGpu = metrics && rdpGpuQueries != VkQueryPool.Null;
             uint gpuQuery = (uint)slot * RdpGpuTimestampsPerSlot;
-            bool sampleDispatches = measureGpu && (++rdpGpuProfileCounter % (Diagnostics.GpuProfileAll ? 1 : 32)) == 0; // DIAG: every batch
+            bool sampleDispatches = measureGpu && (++rdpGpuProfileCounter % 32) == 0;
             int profileCount = 0;
             rdpGpuProfileCounts[slot] = 0;
             if (measureGpu)
@@ -2089,7 +2021,6 @@ namespace PX86.N64Emulator.HWController
             fixed (bool* loadPointer = segmentLoads)
             fixed (byte* variantPointer = segmentVariants)
                 segmentCount = RDPSegments.Build(dpc.Operations, count, segmentPointer, loadPointer, variantPointer);
-            Diagnostics.CountBatches++; Diagnostics.CountSegments += segmentCount; Diagnostics.CountOps += count; for (int sl = 0; sl < segmentCount; sl++) if (segmentLoads[sl]) Diagnostics.CountLoadSegments++; // DIAG
 
             if (metrics)
                 phaseStart = SystemMetrics.Mark(ref SystemMetrics.RdpSegments, -1, phaseStart);
@@ -2119,9 +2050,7 @@ namespace PX86.N64Emulator.HWController
             {
                 // Asynchronous: the inputs as they are now, so the CPU/RSP may write RDRAM
                 // while the batch waits to run.
-                long diagFreeze = System.Diagnostics.Stopwatch.GetTimestamp(); // DIAG
                 int frozen = asyncRdp && uploadCount >= 0 ? FreezeRDRAMUploads(uploadCount) : -1;
-                Diagnostics.FreezeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - diagFreeze; if (frozen < 0) Diagnostics.FreezeFailed++; else Diagnostics.FrozenRegions += frozen; // DIAG
                 if (frozen < 0)
                 {
                     lastBatchSync = true;
@@ -2213,7 +2142,6 @@ namespace PX86.N64Emulator.HWController
             for (int s = 0; s < segmentCount; s++)
             {
                 RDPSegment segment = segments[s];
-                if (sampleDispatches) diagSegment = DescribeSegment(in segment, s, segmentCount); // DIAG
                 api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0,
                     (uint)sizeof(RDPSegment), &segment);
                 if (segmentLoads[s])
@@ -2485,7 +2413,6 @@ namespace PX86.N64Emulator.HWController
 
         private void RecordPresentation(uint imageIndex)
         {
-            DiagRecordFrameDump((int)MathF.Ceiling(scanoutWidth * renderFactor), (int)MathF.Ceiling(scanoutHeight * renderFactor)); // DIAG
             var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
             var barrier = new VkImageMemoryBarrier2
             {

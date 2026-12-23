@@ -80,6 +80,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                     ICache = RegionCaches[target.region];
                     runState->Region = target.region;
                     XCache = RegionXCaches[target.region];
+                    Breakpoints = RegionBreakpoints[target.region];
                     execRAM = target.mem16;
                     uint regionOffset = physical - target.vBase;
                     runState->BaseAddress = value - regionOffset;
@@ -106,6 +107,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                 ICache = RegionCaches[region];
                 runState->Region = region;
                 XCache = RegionXCaches[region];
+                Breakpoints = RegionBreakpoints[region];
                 uint offset = value - entry.vBase;
                 execRAM = entry.mem16;
                 runState->BaseAddress = entry.vBase;

@@ -36,10 +36,18 @@ namespace PX86.SEGASaturnEmulator.HWController
         private static readonly uint[] PadBits =
             [0x400, 0x100, 0x200, 0x40, 0x20, 0x10, 0x8, 0x80, 0x800, 0x1000, 0x2000, 0x4000, 0x8000];
 
+        // Buttons a debugger holds (CDP Input), as pad bits: InjectedMask overrides them with
+        // InjectedPressed.
+        internal readonly int[] InjectedMask = new int[2], InjectedPressed = new int[2];
+
         // A port's pressed buttons; the keyboard drives port 1 in keyboard mode.
-        private bool PortConnected(int port) => Pads.Active ? Pads.Connected(port) : port == 0;
-        private ushort PortButtons(int port) =>
-            Pads.Active ? (ushort)Pads.Buttons(port, PadBits) : port == 0 ? Volatile.Read(ref buttons) : (ushort)0;
+        internal bool PortConnected(int port) => Pads.Active ? Pads.Connected(port) : port == 0;
+        internal ushort PortButtons(int port)
+        {
+            int pressed = Pads.Active ? (int)Pads.Buttons(port, PadBits) : port == 0 ? Volatile.Read(ref buttons) : 0;
+            int mask = Volatile.Read(ref InjectedMask[port]);
+            return (ushort)((pressed & ~mask) | (Volatile.Read(ref InjectedPressed[port]) & mask));
+        }
 
         // TH and TR select one of four nibbles on the standard digital pad. Lines not
         // driven by the SH2 are pulled high; TL is high for this pad. No pad: all high.

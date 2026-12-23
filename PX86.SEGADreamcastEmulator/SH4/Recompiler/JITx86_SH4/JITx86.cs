@@ -176,6 +176,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
         // Main RAM as the bus shows it: seven 512 MB aliases of four 16 MB mirrors.
         private static void SetStorePages(int codePage, long host)
         {
+            if ((MainWatched[codePage] & 2) != 0) host = 0;     // a write watch keeps it off
             for (uint alias = 0; alias < 7; alias++)
                 for (uint mirror = 0; mirror < 4; mirror++)
                 {
@@ -193,6 +194,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
         {
             if (FastStoreTable == null || _sh4 == null) return;
             long host = (long)_sh4.tlb.physical[0x00800].mem8;
+            if ((WaveWatched[codePage] & 2) != 0) plain = false;  // a write watch keeps it off
             for (uint alias = 0; alias < 7; alias++)
                 for (uint mirror = 0; mirror < 4; mirror++)
                 {
@@ -418,7 +420,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
             // Blocks are compiled for system RAM and the boot ROM, the regions whose writers
             // all invalidate. Code anywhere else, and an opcode with a breakpoint, runs in the
             // interpreter.
-            entry.canJIT = _region != 0 && _xcache[index].breakPointOpType == 0;
+            entry.canJIT = _region != 0 && _sh4.RegionBreakpoints[_region][index].OpType == 0;
             if (op < 0)
             {
                 // Not an instruction: it raises.

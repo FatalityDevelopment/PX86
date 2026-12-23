@@ -60,19 +60,13 @@ namespace PX86.XBOXEmulator.CPU
 
     public sealed unsafe partial class CPU
     {
-        public struct BreakpointEntry
-        {
-            public byte OpType;
-            public byte Flags; // BPFlags
-        }
-
         internal JitCacheEntry* RAM_JitCache, ROM_JitCache;
         internal BreakpointEntry* RAM_Breakpoints, ROM_Breakpoints;
         // Addresses with a breakpoint set: while there are none, nothing reads the breakpoint cache.
         internal int BreakpointCount;
-        // The breakpoint this CPU paused at, physical address + 1 (0 = none): arriving there
-        // again after the pause continues instead of pausing again.
-        internal uint BreakpointResume;
+        // The breakpoint this CPU paused at (null = none): arriving there again on resume runs its
+        // opcode instead of pausing again.
+        internal BreakpointEntry* BreakpointResume;
         internal JitHead* JitHeads;
         internal byte* JitOwners;
 

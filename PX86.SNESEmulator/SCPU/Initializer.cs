@@ -22,6 +22,7 @@ namespace PX86.SNESEmulator.SCPU
             *runState = default;
 
             decodeCache = (W65C816.ICacheEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.SCPU_ICACHE);
+            Breakpoints = (BreakpointEntry*)(UnifiedMemory.Base + Memory.MemoryLayout.BREAKPOINTS);
             InitializeExecTable();
             // Reset is performed after the host loads a cartridge.
         }
@@ -37,6 +38,9 @@ namespace PX86.SNESEmulator.SCPU
             // WRAM instructions self-validate their raw bytes; no cache clear is needed.
             Array.Clear(RAM.CPU_REGISTERS_SCPU);
             *runState = default;
+            // The launch clear emptied the breakpoint cache; the debugger sets its records again.
+            BreakpointCount = Debugger.Trace.Held(0);
+            BreakpointResume = null;
             runState->Emulation = true;
             *P = FLAG_I | FLAG_M | FLAG_X;
             GPr[S].u16 = 0x01FF;

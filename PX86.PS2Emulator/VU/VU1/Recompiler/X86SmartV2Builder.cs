@@ -2241,10 +2241,16 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
                     int pipesIdleTail = x.Position;
                     bool predictedWait = !live && fWait[fc] != 0;
+                    System.Collections.Generic.List<int> waitJumps = null;
                     if (predictedWait)
                         x.Xor32RegReg(RAX, RAX);          // waited 0 cycles: the live stub below
-                    int pipesIdleDone = x.JmpRel32Placeholder();
-                    x.PatchRel32(pipesBusy, x.Position);
+                    // In a compiled copy the busy case is out of line, and the idle case runs on.
+                    int pipesIdleDone = live || predictedWait ? x.JmpRel32Placeholder() : -1;
+                    if (live)
+                    {
+                        x.PatchRel32(pipesBusy, x.Position);
+                        Busy();
+                    }
 
                     // Ageing is lazy: a countdown stays above zero until something ages it, so
                     // a pipe that finished long ago still reads busy here. When this pair's own
@@ -2252,6 +2258,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     // (no Q result due), the routine would only zero / shorten the countdowns
                     // and return a wait of 0: done here, ending as the idle path ends. A real
                     // wait, a Q result to publish or a gap past 2^31 calls the routine.
+                    void Busy()
                     {
                         var slow = new System.Collections.Generic.List<int>(6);
                         x.Mov64(RCX, Reg.State, St.SmartEventLimit);
@@ -2300,29 +2307,34 @@ namespace PX86.PS2Emulator.VU.VU1
                         EmitInlineCommitQ(x, RAX, RDX);
                         x.PatchRel32(noResult, x.Position);
                         x.PatchRel32(x.JmpRel32Placeholder(), pipesIdleTail);
-                        foreach (int j in slow) x.PatchRel32(j, x.Position);
+                        if (live)
+                            foreach (int j in slow) x.PatchRel32(j, x.Position);
+                        else
+                            waitJumps = slow;
                     }
 
-                    x.Mov64(RDX, Reg.State, St.SmartLimit);
-                    x.Mov64(RAX, Reg.State, St.SmartEventLimit);
-                    x.Sub64RegReg(RAX, R10);
-                    x.Sub64RegReg(RDX, RAX);
-                    x.Cmp64Imm(RDX, 1);
-                    preIssueBudgetPatch[v] = x.JbRel32Placeholder();
-                    x.Add64Imm(RDX, -1);
-                    x.Mov64(RCX, Reg.State, St.SmartEventLimit);
-                    x.Sub64RegReg(RCX, R10);
-                    EmitCallRoutine(x, qInterlock ? SmartWaitQSlot : SmartWaitPSlot);
-                    x.Cmp64Imm(RAX, -1);
-                    preIssueInterlockPatch[v] = x.JeRel32Placeholder();
-
-                    if (live)
+                    void Wait()
                     {
-                        // SmartWaitQ/P ages Q/P by RAX cycles in one helper call. Those are
-                        // real VU cycles too: age the run-time FMAC pipe by the same amount.
-                        EmitSmartAgeFmacByWaitInRax(x);
-                        x.Sub64RegReg(R10, RAX);
-                        livePostWait[i] = x.Position;
+                        x.Mov64(RDX, Reg.State, St.SmartLimit);
+                        x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RAX, R10);
+                        x.Sub64RegReg(RDX, RAX);
+                        x.Cmp64Imm(RDX, 1);
+                        preIssueBudgetPatch[v] = x.JbRel32Placeholder();
+                        x.Add64Imm(RDX, -1);
+                        x.Mov64(RCX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RCX, R10);
+                        EmitCallRoutine(x, qInterlock ? SmartWaitQSlot : SmartWaitPSlot);
+                        x.Cmp64Imm(RAX, -1);
+                        preIssueInterlockPatch[v] = x.JeRel32Placeholder();
+
+                        if (live)
+                        {
+                            // SmartWaitQ/P ages Q/P by RAX cycles in one helper call. Those are
+                            // real VU cycles too: age the run-time FMAC pipe by the same amount.
+                            EmitSmartAgeFmacByWaitInRax(x);
+                            x.Sub64RegReg(R10, RAX);
+                            livePostWait[i] = x.Position;
                     }
                     else if (predictedWait)
                     {
@@ -2340,9 +2352,24 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.Test64RegReg(RAX, RAX);
                         waitedPatch[fc] = x.JnzRel32Placeholder();
                     }
+                    }
+                    if (live)
+                        Wait();
+                    else
+                    {
+                        // Busy pipes and the wait itself are out of line (EmitColdPaths).
+                        int waited = x.Position;
+                        x.AddColdPath(pipesBusy, _ =>
+                        {
+                            Busy();
+                            foreach (int j in waitJumps) x.PatchRel32(j, x.Position);
+                            Wait();
+                            x.PatchRel32(x.JmpRel32Placeholder(), waited);
+                        });
+                    }
                     if (predictedWait)
                         waitedIdlePatch[fc] = pipesIdleDone;
-                    else
+                    else if (pipesIdleDone >= 0)
                         x.PatchRel32(pipesIdleDone, x.Position);
                 }
 
@@ -2457,6 +2484,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     jumpPos.Add(x.JmpRel32Placeholder()); jumpPair.Add(onward); jumpKind.Add(0);
                 }
             }
+            x.EmitColdPaths();
             _smartPipeLive = true;
 
             // ---- cold pass --------------------------------------------------------
@@ -3165,6 +3193,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 }
             }
 
+            x.EmitColdPaths();
             int stubsPos = x.Position;
             for (int k = 0; k < jumpPos.Count; k++)
             {

@@ -40,9 +40,8 @@ namespace PX86.PS2Emulator.HWController
             internal static int* BatchRegion;
             internal static GifRuntimeState* Gif;
             internal static bool Available;
-            // The emitted MPG: VU1 micro memory, its decode cache and smartV2's view of it.
+            // The emitted MPG: VU1 micro memory and smartV2's view of it.
             internal static uint* Vu1Code;
-            internal static byte* Vu1ICache;
             internal static uint* Seen;
             // VU1's smartV2 sync entry (SyncVu1ToEe's call on smartV2), 0 until its chain is built.
             internal static readonly long* Vu1SmartV2SyncCell = (long*)NativeMemory.AllocZeroed(8);
@@ -50,9 +49,8 @@ namespace PX86.PS2Emulator.HWController
             internal static long Vu1CatalogComplete, Vu1CatalogEnsure;
             // VU0: its run state (0: none linked), its smartV2 sync entry (0 until its chain is built).
             internal static PX86.PS2Emulator.VU.VU0.VU0.RuntimeState* Vu0Run;
-            // The emitted VIF0 MPG: VU0 micro memory, its decode cache, smartV2's view, the batch.
+            // The emitted VIF0 MPG: VU0 micro memory, smartV2's view, the batch.
             internal static uint* Vu0Code;
-            internal static byte* Vu0ICache;
             internal static uint* Vu0Seen;
             internal static int* Vu0BatchRegion;
             internal static PX86.PS2Emulator.VU.VU0.VectorUnit_Registers* Vu0Regs;
@@ -61,9 +59,9 @@ namespace PX86.PS2Emulator.HWController
             internal static bool Vu0Available;
             // VU0 smartV2's row table (set as its chain is built; 0 until then).
             internal static readonly long* Vu0RowsCell = (long*)NativeMemory.AllocZeroed(8);
-            private static GCHandle vu0CodePin, vu0IcachePin;
+            private static GCHandle vu0CodePin;
             internal static readonly long* Vu0SmartV2SyncCell = (long*)NativeMemory.AllocZeroed(8);
-            private static GCHandle codePin, icachePin;
+            private static GCHandle codePin;
 
             internal static void Capture()
             {
@@ -76,15 +74,12 @@ namespace PX86.PS2Emulator.HWController
                 if (vu0 != null)
                 {
                     Vu0Run = vu0.runState;
-                    if (vu0.CodeMem != null && vu0.CodeMem.Length == 0x400 && vu0.VU_ICache != null && vu0.VU_ICache.Length >= 0x200 &&
+                    if (vu0.CodeMem != null && vu0.CodeMem.Length == 0x400 &&
                         vu0.v0registers != null && unitCommit[0] != 0)
                     {
                         if (vu0CodePin.IsAllocated && !ReferenceEquals(vu0CodePin.Target, vu0.CodeMem)) vu0CodePin.Free();
                         if (!vu0CodePin.IsAllocated) vu0CodePin = GCHandle.Alloc(vu0.CodeMem, GCHandleType.Pinned);
-                        if (vu0IcachePin.IsAllocated && !ReferenceEquals(vu0IcachePin.Target, vu0.VU_ICache)) vu0IcachePin.Free();
-                        if (!vu0IcachePin.IsAllocated) vu0IcachePin = GCHandle.Alloc(vu0.VU_ICache, GCHandleType.Pinned);
                         Vu0Code = (uint*)vu0CodePin.AddrOfPinnedObject();
-                        Vu0ICache = (byte*)vu0IcachePin.AddrOfPinnedObject();
                         VifMicroProgramCache cache0 = Vif.GetVu0MicroProgramCache(vu0);
                         Vu0Seen = cache0.SmartV2Vu0SeenPointer;
                         Vu0BatchRegion = cache0.SmartV2Vu0BatchRegionSlot;
@@ -107,14 +102,11 @@ namespace PX86.PS2Emulator.HWController
                 Rows = vu1.SmartV2_Table;
                 BatchRegion = Vif.GetVu1MicroProgramCache(vu1).SmartV2BatchRegionSlot;
                 Gif = gif.runState;
-                if (vu1.CodeMem == null || vu1.CodeMem.Length != 0x1000 || vu1.VU_ICache == null || vu1.VU_ICache.Length < 0x800)
+                if (vu1.CodeMem == null || vu1.CodeMem.Length != 0x1000)
                     return;
                 if (codePin.IsAllocated && !ReferenceEquals(codePin.Target, vu1.CodeMem)) codePin.Free();
                 if (!codePin.IsAllocated) codePin = GCHandle.Alloc(vu1.CodeMem, GCHandleType.Pinned);
-                if (icachePin.IsAllocated && !ReferenceEquals(icachePin.Target, vu1.VU_ICache)) icachePin.Free();
-                if (!icachePin.IsAllocated) icachePin = GCHandle.Alloc(vu1.VU_ICache, GCHandleType.Pinned);
                 Vu1Code = (uint*)codePin.AddrOfPinnedObject();
-                Vu1ICache = (byte*)icachePin.AddrOfPinnedObject();
                 Seen = Vif.GetVu1MicroProgramCache(vu1).SmartV2SeenPointer;
                 Vu1CatalogComplete = Vif.GetVu1MicroProgramCache(vu1).SmartV2CompleteUploadEntry;
                 Vu1CatalogEnsure = Vif.GetVu1MicroProgramCache(vu1).SmartV2EnsureFastEntry;
@@ -633,10 +625,19 @@ namespace PX86.PS2Emulator.HWController
                          nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.TBitPending),
                          nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.DBitPending) })
                 x.MovMem32Imm32(R9, V0(latch), 0);
-            // FillFlagPipe(MAC, STATUS & 0xC0).
-            x.Mov32(R10, RDX, rMac);
             x.Mov32(R11, RDX, rStatus);
             x.And32Imm(R11, 0xC0);
+            int started = x.JmpRel32Placeholder();
+            x.PatchRel32(resume, x.Position);
+            x.Mov32(RAX, RDX, rPosition);
+            x.Shr32Imm(RAX, 1);
+            x.And32Imm(RAX, 0x1FF);
+            x.MovMem32(RDX, rTpc, RAX);
+            x.MovMem32Imm32(R9, V0(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.MacroPipeClockValid)), 0);
+            x.Mov32(R11, RDX, rStatus);
+            x.PatchRel32(started, x.Position);
+            // FillFlagPipe: MAC, and STATUS (a continue) or its sticky Z/S (a start) in R11D.
+            x.Mov32(R10, RDX, rMac);
             x.Mov32(RCX, RDX, rClip);
             x.Mov64(RAX, RDX, rFlagCycle);
             for (int i = 0; i < 4; i++)
@@ -654,14 +655,6 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(RDX, rCClip, RCX);
             x.MovMem64(RDX, rCFlagReady, RAX);
             x.MovMem64(RDX, rCClipReady, RAX);
-            int started = x.JmpRel32Placeholder();
-            x.PatchRel32(resume, x.Position);
-            x.Mov32(RAX, RDX, rPosition);
-            x.Shr32Imm(RAX, 1);
-            x.And32Imm(RAX, 0x1FF);
-            x.MovMem32(RDX, rTpc, RAX);
-            x.MovMem32Imm32(R9, V0(nameof(PX86.PS2Emulator.VU.VU0.VU0.RuntimeState.MacroPipeClockValid)), 0);
-            x.PatchRel32(started, x.Position);
             // The clock levelled with the EE; Running; VPU_STAT's low byte busy.
             x.MovReg64Imm64(RAX, (long)Vif.EeCountAddress);
             x.Mov32(RAX, RAX, 0);
@@ -702,8 +695,9 @@ namespace PX86.PS2Emulator.HWController
 
         // ---- MPG (VIF1, smartV2): the command and its whole payload ----
         // ProcessCommand's MPG (ExecuteQueuedVu with nothing queued, VU1 not busy) and the
-        // payload words after it (WriteVuCodeWords: each word stored, its pair's decode
-        // invalidated -- smartV2 folds no hash and withdraws no pair), then the completion of
+        // payload words after it (WriteVuCodeWords: each word stored; the
+        // interpreter's decode of a pair is checked against its words when it runs, so nothing
+        // is invalidated here -- smartV2 folds no hash and withdraws no pair), then the completion of
         // the last word: the upload compared with smartV2's view of micro memory (what
         // SmartV2CompleteUpload's TakeChangedWords compares) -- unchanged, it only ends the
         // upload batch; changed, the managed completion (NativeVif1MpgComplete), called here
@@ -748,11 +742,9 @@ namespace PX86.PS2Emulator.HWController
             x.Shl32Imm(R8, 1);
             x.And32Imm(R8, 0xFFF);                                       // first word
             x.MovMem32(RBP, SpillMpgStart, R8);
-            // The words, two at a time (a pair: the start is even): stored, the pair's decode
-            // invalidated, the difference from smartV2's view gathered in R11. RDI and R12 are
+            // The words, two at a time (a pair: the start is even): stored, and the
+            // difference from smartV2's view gathered in R11. RDI and R12 are
             // spilled for the loop; micro memory wraps once at most (a second segment from 0).
-            int icacheStride = Marshal.SizeOf<Vu1.VU_ICacheEntry>();
-            int validOffset = (int)Marshal.OffsetOf<Vu1.VU_ICacheEntry>(nameof(Vu1.VU_ICacheEntry.Valid));
             x.MovMem64(RBP, SpillKernel, RDI);
             x.MovMem64(RBP, SpillSlotsSave, R12);
             x.MovReg32Reg32(R10, RDI);
@@ -772,27 +764,21 @@ namespace PX86.PS2Emulator.HWController
             x.Add64RegReg(RCX, R12);
             x.MovReg64Imm64(RDX, (long)VuSyncContext.Seen);
             x.Add64RegReg(RDX, R12);
-            x.Imul64RegRegImm32(RDI, R8, icacheStride);
-            x.MovReg64Imm64(R12, (long)VuSyncContext.Vu1ICache + validOffset);
-            x.Add64RegReg(RDI, R12);
             x.MovReg32Reg32(R8, RAX);
             int pairLoop = x.Position;
             x.Mov64(RAX, R10, 0);
             x.MovMem64(RCX, 0, RAX);                                     // code
             x.Xor64(RAX, RDX, 0);
             x.Or64RegReg(R11, RAX);                                      // differs from the view
-            x.MovMem8Imm8(RDI, 0, 0);                                    // VU_ICache[pair].Valid
             x.Add64Imm(R10, 8);
             x.Add64Imm(RCX, 8);
             x.Add64Imm(RDX, 8);
-            x.Add64Imm(RDI, icacheStride);
             x.Sub32Imm(R8, 1);
             x.PatchRel32(x.JnzRel32Placeholder(), pairLoop);
             x.Test32Imm(R9, -1);
             int copied = x.JzRel32Placeholder();
             x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu1Code);
             x.MovReg64Imm64(RDX, (long)VuSyncContext.Seen);
-            x.MovReg64Imm64(RDI, (long)VuSyncContext.Vu1ICache + validOffset);
             x.MovReg32Reg32(R8, R9);
             x.Xor32RegReg(R9, R9);
             x.PatchRel32(x.JmpRel32Placeholder(), pairLoop);
@@ -912,22 +898,15 @@ namespace PX86.PS2Emulator.HWController
         }
 
         // MPG payload words, R10D of them (> 0) from R8, stored to VU1 micro memory from word
-        // R11D on (wrapping at its end), each one's pair decode invalidated: WriteVuCodeWords
+        // R11D on (wrapping at its end): WriteVuCodeWords
         // outside smartVU and the CD cache. Leaves R11D the word after the run. RAX, RCX,
         // RDX, R8, R9, R10 scratch.
         internal static void EmitMpgWordRun(X64Emitter x)
         {
-            int icacheStride = Marshal.SizeOf<Vu1.VU_ICacheEntry>();
-            int validOffset = (int)Marshal.OffsetOf<Vu1.VU_ICacheEntry>(nameof(Vu1.VU_ICacheEntry.Valid));
             x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu1Code);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1ICache + validOffset);
             int loop = x.Position;
             x.Mov32(RAX, R8, 0);
             x.MovMem32BaseIndexScale4(RCX, R11, RAX);
-            x.MovReg32Reg32(R9, R11);
-            x.Shr32Imm(R9, 1);
-            x.Imul64RegRegImm32(R9, R9, icacheStride);
-            x.MovMem8Imm8BaseIndex(RDX, R9, 0);
             x.Add64Imm(R8, 4);
             x.Add32Imm(R11, 1);
             x.And32Imm(R11, 0xFFF);
@@ -936,7 +915,7 @@ namespace PX86.PS2Emulator.HWController
         }
 
         // ---- MPG (VIF0, VU0 on smartV2): EmitMpg with VU0's micro memory (0x400 words), its
-        // decode cache, smartV2's view of it and its upload batch; VU0's busy bit the wait. ----
+        // smartV2's view of it and its upload batch; VU0's busy bit the wait. ----
         private static void EmitMpgVu0(X64Emitter x, List<int> exits)
         {
             const int SpillMpgWords = SpillWords, SpillMpgStart = SpillWordIndex, SpillSlotsSave = SpillDone;
@@ -970,11 +949,9 @@ namespace PX86.PS2Emulator.HWController
             x.Shl32Imm(R8, 1);
             x.And32Imm(R8, 0x3FF);                                       // first word
             x.MovMem32(RBP, SpillMpgStart, R8);
-            // The words, two at a time (a pair: the start is even): stored, the pair's decode
-            // invalidated, the difference from smartV2's view gathered in R11. RDI and R12 are
+            // The words, two at a time (a pair: the start is even): stored, and the
+            // difference from smartV2's view gathered in R11. RDI and R12 are
             // spilled for the loop; micro memory wraps once at most (a second segment from 0).
-            int icacheStride = Marshal.SizeOf<PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry>();
-            int validOffset = (int)Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry>(nameof(PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry.Valid));
             x.MovMem64(RBP, SpillKernel, RDI);
             x.MovMem64(RBP, SpillSlotsSave, R12);
             x.MovReg32Reg32(R10, RDI);
@@ -994,27 +971,21 @@ namespace PX86.PS2Emulator.HWController
             x.Add64RegReg(RCX, R12);
             x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu0Seen);
             x.Add64RegReg(RDX, R12);
-            x.Imul64RegRegImm32(RDI, R8, icacheStride);
-            x.MovReg64Imm64(R12, (long)VuSyncContext.Vu0ICache + validOffset);
-            x.Add64RegReg(RDI, R12);
             x.MovReg32Reg32(R8, RAX);
             int pairLoop = x.Position;
             x.Mov64(RAX, R10, 0);
             x.MovMem64(RCX, 0, RAX);                                     // code
             x.Xor64(RAX, RDX, 0);
             x.Or64RegReg(R11, RAX);                                      // differs from the view
-            x.MovMem8Imm8(RDI, 0, 0);                                    // VU_ICache[pair].Valid
             x.Add64Imm(R10, 8);
             x.Add64Imm(RCX, 8);
             x.Add64Imm(RDX, 8);
-            x.Add64Imm(RDI, icacheStride);
             x.Sub32Imm(R8, 1);
             x.PatchRel32(x.JnzRel32Placeholder(), pairLoop);
             x.Test32Imm(R9, -1);
             int copied = x.JzRel32Placeholder();
             x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu0Code);
             x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu0Seen);
-            x.MovReg64Imm64(RDI, (long)VuSyncContext.Vu0ICache + validOffset);
             x.MovReg32Reg32(R8, R9);
             x.Xor32RegReg(R9, R9);
             x.PatchRel32(x.JmpRel32Placeholder(), pairLoop);
@@ -1146,22 +1117,15 @@ namespace PX86.PS2Emulator.HWController
         }
 
         // MPG payload words, R10D of them (> 0) from R8, stored to VU0 micro memory from word
-        // R11D on (wrapping at its end), each one's pair decode invalidated: WriteVuCodeWords
+        // R11D on (wrapping at its end): WriteVuCodeWords
         // outside smartVU and the CD cache. Leaves R11D the word after the run. RAX, RCX,
         // RDX, R8, R9, R10 scratch.
         internal static void EmitMpgWordRunVu0(X64Emitter x)
         {
-            int icacheStride = Marshal.SizeOf<PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry>();
-            int validOffset = (int)Marshal.OffsetOf<PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry>(nameof(PX86.PS2Emulator.VU.VU0.VU0.VU_ICacheEntry.Valid));
             x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu0Code);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu0ICache + validOffset);
             int loop = x.Position;
             x.Mov32(RAX, R8, 0);
             x.MovMem32BaseIndexScale4(RCX, R11, RAX);
-            x.MovReg32Reg32(R9, R11);
-            x.Shr32Imm(R9, 1);
-            x.Imul64RegRegImm32(R9, R9, icacheStride);
-            x.MovMem8Imm8BaseIndex(RDX, R9, 0);
             x.Add64Imm(R8, 4);
             x.Add32Imm(R11, 1);
             x.And32Imm(R11, 0x3FF);

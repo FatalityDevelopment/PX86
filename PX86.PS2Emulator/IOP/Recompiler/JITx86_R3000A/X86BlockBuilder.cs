@@ -915,12 +915,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (op.Rs != 0) p.MemoryBaseUses[op.Rs & 31]++;
                     dynamicMemoryOps++;
                 }
-                for (int reg = 1; reg < 32; reg++)
-                {
-                    int minimumUses = p.CompileMode == X86CompileMode.Chain ? 1 : 2;
-                    if (p.MemoryBaseUses[reg] >= minimumUses)
-                        p.MemoryResolveCacheMask |= 1u << reg;
-                }
+                // No base reuse: a reused MapEntry's range check spans its whole region, so an
+                // access could reach a debugger-watched page (Debugger.MemoryWatches) unseen;
+                // every access resolves its own page.
 
                 // Chain mode already owns RBP as the permanent TLB-map base, so every
                 // dynamic memory op should use it. Standalone blocks still require enough

@@ -80,6 +80,8 @@ namespace PX86.NDSEmulator.Memory
                     break;
                 case RAM_TYPE_CACHED:
                     break;
+                case RAM_TYPE_DBGWATCH:
+                    return WatchedRead(ref entry, address, aligned, bits, out value);
                 default:
                     LastAccessAddress = address;
                     LastAccessWidth = bits;

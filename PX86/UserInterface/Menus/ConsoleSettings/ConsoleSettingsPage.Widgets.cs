@@ -43,6 +43,7 @@ namespace PX86.Menus.ConsoleSettings
             public bool FolderOnly;
             public bool StoreVirtualKeys;
             public bool Masked;
+            public int TextLimit = 180;
             public string ModeKey = string.Empty;
             public string DefaultFolder = string.Empty;
             public bool ExpansionPack;
@@ -63,7 +64,10 @@ namespace PX86.Menus.ConsoleSettings
         private const uint ButtonFace = 0x004D3D2C;
         private const uint ButtonEdge = 0x007B6853;
         private const float InputX = 160;
-        private static readonly UIRect ContentBounds = new(20, 46, 456, 373);
+        private const float ContentX = 20;
+        private UIRect ContentBounds => new(ContentX, 46, 456, ContentHeight);
+        // A page in a smaller panel shows fewer rows at once.
+        protected virtual int ContentHeight => 373;
         private readonly List<Row> rows = new();
         private readonly List<Row> sections = new();
         private readonly Dictionary<string, string> defaults = new(StringComparer.Ordinal);
@@ -93,11 +97,13 @@ namespace PX86.Menus.ConsoleSettings
         private string notice = string.Empty;
 
         protected void Section(string title) => AddRow(new Row { Type = Kind.Section, Label = title, Height = 45 });
-        protected void Spacer(int height) => AddRow(new Row { Type = Kind.Spacer, Height = Math.Max(0, height) });
+        protected void Spacer(int height, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Spacer, Height = Math.Max(0, height), VisibleWhen = visible });
         protected void UseSectionTabs() => sectionTabs = true;
         protected void Subsection(string title, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Subsection, Label = title, Height = 40, VisibleWhen = visible });
         protected void Heading(string title, Func<bool>? visible = null, string hint = "") => AddRow(new Row { Type = Kind.Heading, Label = title, Hint = hint, Height = 28, VisibleWhen = visible });
         protected void Note(string text, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Note, Label = text, Height = 24, VisibleWhen = visible });
+        // Text that changes while the page is open.
+        protected void Note(Func<string> text, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Note, Caption = text, Height = 24, VisibleWhen = visible });
 
         protected void Toggle(string key, string label, bool initial = false, Func<bool>? enabled = null, Func<bool>? visible = null, string hint = "")
         {
@@ -130,6 +136,12 @@ namespace PX86.Menus.ConsoleSettings
         {
             Register(key, initial);
             AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options, GroupHeaders = headers ?? [] });
+        }
+
+        protected void Dropdown(string key, string label, string initial, Func<string[]> options, Func<bool> enabled, Func<bool> visible)
+        {
+            Register(key, initial);
+            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options, EnabledWhen = enabled, VisibleWhen = visible });
         }
 
         protected void Dropdown(string key, string label, string initial, Func<string[]> options, Action add, string addLabel, string listKey)
@@ -167,18 +179,18 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.IPv4Override, Key = key, AuxKey = enabledKey, Label = label, VisibleWhen = visible });
         }
 
-        protected void TextField(string key, string label, string initial = "", Func<bool>? visible = null, bool masked = false)
+        protected void TextField(string key, string label, string initial = "", Func<bool>? visible = null, bool masked = false, int limit = 180)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.TextField, Key = key, Label = label, VisibleWhen = visible, Masked = masked });
+            AddRow(new Row { Type = Kind.TextField, Key = key, Label = label, VisibleWhen = visible, Masked = masked, TextLimit = masked ? 2048 : limit });
         }
 
         // Shared selectable two-column list, using the same settings layout and scrolling.
         protected void EntryList(string firstColumn, string secondColumn, Func<(string First, string Second)[]> items,
-            Func<int> selectedIndex, Action<int> selectItem)
+            Func<int> selectedIndex, Action<int> selectItem, Func<bool>? visible = null)
         {
             AddRow(new Row { Type = Kind.EntryList, Label = firstColumn, Hint = secondColumn,
-                ListItems = items, SelectedIndex = selectedIndex, SelectItem = selectItem });
+                ListItems = items, SelectedIndex = selectedIndex, SelectItem = selectItem, VisibleWhen = visible });
         }
 
         // Native PX86-rendered checked list; the keys are stable console IDs.
@@ -252,10 +264,11 @@ namespace PX86.Menus.ConsoleSettings
             AddRow(new Row { Type = Kind.Slider, Key = key, Label = label, DefaultNumber = initial, Maximum = maximum, EnabledWhen = enabled, VisibleWhen = visible });
         }
 
-        protected void Number(string key, string label, ulong initial = 0)
+        // maximum 0: any value.
+        protected void Number(string key, string label, ulong initial = 0, int maximum = 0, Func<bool>? enabled = null, string hint = "")
         {
             Register(key, initial.ToString());
-            AddRow(new Row { Type = Kind.Number, Key = key, Label = label });
+            AddRow(new Row { Type = Kind.Number, Key = key, Label = label, Maximum = maximum, EnabledWhen = enabled, Hint = hint });
         }
 
         protected void Bindings(Func<bool> visible, params (string Label, string Key)[] bindings)
@@ -537,7 +550,7 @@ namespace PX86.Menus.ConsoleSettings
                         canvas.DrawText(row.Hint, new UIRect(159, y + 5, 295, 19), 9, false, MutedText, true);
                     return;
                 case Kind.Note:
-                    canvas.DrawText(row.Label, new UIRect(51, y + 3, 403, 18), 10, false, MutedText, true);
+                    canvas.DrawText(row.Caption?.Invoke() ?? row.Label, new UIRect(51, y + 3, 403, 18), 10, false, MutedText, true);
                     return;
                 case Kind.EntryList:
                     DrawEntryList(canvas, row, y);
@@ -581,9 +594,7 @@ namespace PX86.Menus.ConsoleSettings
             if (row.Type == Kind.HexOverride)
             {
                 canvas.DrawTextRight(row.Label + ":", new UIRect(28, y + 6, 124, 23), 11, false, ink);
-                string hex = Value(row.Key);
-                if (hex.Length == 0 && editing != row) hex = "XX-XX-XX-XX-XX-XX-XX-XX";
-                DrawField(canvas, new UIRect(InputX, y + 4, 215, 25), editing == row && selectAll ? "" : hex, editing == row, enabled, 10);
+                DrawEditField(canvas, row, row.Key, y, enabled);
                 DrawCheck(canvas, new UIRect(384, y + 9, 16, 16), IsOn(row.AuxKey), enabled);
                 canvas.DrawText("Enabled", new UIRect(404, y + 6, 51, 22), 10, false, ink, true);
                 return;
@@ -610,31 +621,31 @@ namespace PX86.Menus.ConsoleSettings
                     DrawSlider(canvas, row, y, enabled);
                     break;
                 case Kind.Number:
-                    DrawField(canvas, new UIRect(InputX, y + 4, 129, 25), editing == row && selectAll ? "" : Value(row.Key), editing == row, enabled);
+                    DrawEditField(canvas, row, row.Key, y, enabled);
+                    if (row.Hint.Length > 0)
+                        canvas.DrawText(row.Hint, new UIRect(InputX + 137, y + 6, 170, 22), 9, false, MutedText, true);
                     break;
                 case Kind.NumberPair:
-                    DrawField(canvas, new UIRect(InputX, y + 4, 102, 25), editing == row && editingValueKey == row.Key && selectAll ? "" : Value(row.Key), editing == row && editingValueKey == row.Key, enabled);
+                    DrawEditField(canvas, row, row.Key, y, enabled);
                     canvas.DrawText("x", new UIRect(267, y + 6, 15, 20), 11, false, ink);
-                    DrawField(canvas, new UIRect(286, y + 4, 102, 25), editing == row && editingValueKey == row.AuxKey && selectAll ? "" : Value(row.AuxKey), editing == row && editingValueKey == row.AuxKey, enabled);
+                    DrawEditField(canvas, row, row.AuxKey, y, enabled);
                     break;
                 case Kind.IPv4Override:
                     for (int i = 0; i < 4; i++)
                     {
                         string octet = $"{row.Key}.{i}";
                         float x = 160 + i * 51;
-                        DrawField(canvas, new UIRect(x, y + 4, 39, 25), editing == row && editingValueKey == octet && selectAll ? "" : Value(octet), editing == row && editingValueKey == octet, enabled, 10, centerText: true);
+                        DrawEditField(canvas, row, octet, y, enabled);
                         if (i != 3) canvas.DrawText(".", new UIRect(x + 42, y + 6, 9, 22), 12, true, ink);
                     }
                     DrawCheck(canvas, new UIRect(371, y + 9, 16, 16), IsOn(row.AuxKey), enabled);
                     canvas.DrawText("Enabled", new UIRect(392, y + 6, 72, 22), 10, false, ink, true);
                     break;
                 case Kind.TextField:
-                    string fieldText = editing == row && selectAll ? "" : Value(row.Key);
-                    if (row.Masked && fieldText.Length != 0) fieldText = "••••••••";
-                    DrawField(canvas, new UIRect(InputX, y + 4, 303, 25), fieldText, editing == row, enabled, 10);
+                    DrawEditField(canvas, row, row.Key, y, enabled);
                     break;
                 case Kind.NumberToggle:
-                    DrawField(canvas, new UIRect(InputX, y + 4, 115, 25), editing == row && selectAll ? "" : Value(row.Key), editing == row, enabled);
+                    DrawEditField(canvas, row, row.Key, y, enabled);
                     DrawCheck(canvas, new UIRect(293, y + 9, 16, 16), IsOn(row.AuxKey), enabled);
                     canvas.DrawText("Enabled", new UIRect(316, y + 6, 71, 22), 11, false, ink, true);
                     break;
@@ -745,7 +756,7 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         private static UIRect PositionField(Row row, float y, int index) =>
-            new(ContentBounds.X + row.Positions[index].X, y + row.Positions[index].Y + 14, 64, 23);
+            new(ContentX + row.Positions[index].X, y + row.Positions[index].Y + 14, 64, 23);
 
         private void DrawPositionedBindings(UIRenderContext canvas, Row row, float y, uint ink)
         {
@@ -772,7 +783,7 @@ namespace PX86.Menus.ConsoleSettings
             canvas.DrawTextRight($"{level}%", new UIRect(414, y + 5, 48, 23), 10, false, ink);
         }
 
-        private static float StickGroupX(int side) => ContentBounds.X + 10 + side * 228;
+        private static float StickGroupX(int side) => ContentX + 10 + side * 228;
         private static UIRect StickLevelBounds(float y, int side) => new(StickGroupX(side) + 73, y + 30, 93, 21);
         private static UIRect StickPartialKeyBounds(float y, int side) => new(StickGroupX(side) + 1, y + 31, 64, 23);
         private static UIRect StickPartialLevelBounds(float y, int side) => new(StickGroupX(side) + 79, y + 31, 83, 23);
@@ -944,7 +955,7 @@ namespace PX86.Menus.ConsoleSettings
                     section.Top >= 0 && section.Top <= displayedScroll + 30 && (i + 1 == sections.Count || sections[i + 1].Top > displayedScroll + 30);
                 if (active) canvas.Tint(new UIRect(493, top, 122, 26), Accent, 43);
                 string sidebarLabel = section.Label == "Advanced Settings" ? "Advanced" : section.Label;
-                canvas.DrawText(sidebarLabel, new UIRect(500, top + 2, 112, 22), 11, active, active ? MainText : SecondaryText, true);
+                canvas.DrawText(sidebarLabel, new UIRect(500, top + 2, 112, 22), sidebarLabel.Length > 18 ? 9 : 11, active, active ? MainText : SecondaryText, true);
             }
         }
 
@@ -1020,7 +1031,7 @@ namespace PX86.Menus.ConsoleSettings
                         return true;
                     case Kind.HexOverride:
                         if (px >= 381) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
-                        else BeginEdit(row);
+                        else BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.ScreenLayout:
                         for (int option = 0; option < row.Options.Length; option++)
@@ -1055,10 +1066,10 @@ namespace PX86.Menus.ConsoleSettings
                         SetSlider(row, px, false);
                         return true;
                     case Kind.Number:
-                        BeginEdit(row);
+                        BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.NumberPair:
-                        BeginEdit(row, px < 279 ? row.Key : row.AuxKey);
+                        BeginEdit(canvas, row, px, rowY, px < 279 ? row.Key : row.AuxKey);
                         return true;
                     case Kind.IPv4Override:
                         if (px >= 370) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
@@ -1067,17 +1078,17 @@ namespace PX86.Menus.ConsoleSettings
                             for (int octet = 0; octet < 4; octet++)
                                 if (px >= 160 + octet * 51 && px < 199 + octet * 51)
                                 {
-                                    BeginEdit(row, $"{row.Key}.{octet}");
+                                    BeginEdit(canvas, row, px, rowY, $"{row.Key}.{octet}");
                                     break;
                                 }
                         }
                         return true;
                     case Kind.TextField:
-                        BeginEdit(row);
+                        BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.NumberToggle:
                         if (px >= 284) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
-                        else BeginEdit(row);
+                        else BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.ActionToggle:
                         if (px >= 283) Set(row.Key, IsOn(row.Key) ? "0" : "1");
@@ -1301,16 +1312,6 @@ namespace PX86.Menus.ConsoleSettings
         private static bool Contains(UIRect bounds, float x, float y) =>
             x >= bounds.X && x < bounds.X + bounds.Width && y >= bounds.Y && y < bounds.Y + bounds.Height;
 
-        private void BeginEdit(Row row, string? key = null)
-        {
-            editing = row;
-            editingValueKey = key ?? row.Key;
-            editOriginal = Value(editingValueKey);
-            selectAll = true;
-            capturing = null;
-            captureKeys.Clear();
-        }
-
         private void FinishEdit(bool accept)
         {
             if (editing == null) return;
@@ -1327,6 +1328,7 @@ namespace PX86.Menus.ConsoleSettings
                 if (row.Type == Kind.NumberToggle && proposed.Length == 0) { }
                 else if (!uint.TryParse(proposed, out uint number)) accept = false;
                 else if (row.Type == Kind.NumberPair && (number < (editingValueKey == row.Key ? 320 : 200) || number > 16384)) accept = false;
+                else if (row.Type == Kind.Number && row.Maximum > 0 && number > row.Maximum) accept = false;
                 else if (row.Type == Kind.NumberToggle && (number < 1 || number > 65535)) accept = false;
             }
             Set(editingValueKey, accept ? proposed : editOriginal);
@@ -1412,64 +1414,15 @@ namespace PX86.Menus.ConsoleSettings
             if (editing == null) return false;
             if (key == 27) { FinishEdit(false); return true; }
             if (key == 13) { FinishEdit(true); return true; }
-            if (controlDown && key == 65) { selectAll = true; return true; }
-            if (controlDown && key == 86)
-            {
-                string? text = UserInterface.ReadClipboardText();
-                if (text != null) AppendEdit(text);
-                return true;
-            }
-            if (key == 8)
-            {
-                string value = Value(editingValueKey);
-                Set(editingValueKey, selectAll ? string.Empty : value.Length > 0 ? value[..^1] : string.Empty, false);
-                selectAll = false;
-                return true;
-            }
-            if (key == 46) { Set(editingValueKey, string.Empty, false); selectAll = false; return true; }
+            EditKey(key, controlDown);
             return true;
         }
 
         public virtual bool OnSettingsCharacter(char ch)
         {
             if (editing == null) return false;
-            if (!char.IsControl(ch)) AppendEdit(ch.ToString());
+            if (!char.IsControl(ch)) InsertEdit(ch.ToString());
             return true;
-        }
-
-        private void AppendEdit(string input)
-        {
-            if (editing == null) return;
-            Row row = editing;
-            string previous = selectAll ? string.Empty : Value(editingValueKey);
-            selectAll = false;
-            if (row.Type == Kind.IPv4Override)
-            {
-                string digits = new((previous + input).Where(c => c >= '0' && c <= '9').Take(3).ToArray());
-                Set(editingValueKey, digits, false);
-            }
-            else if (row.Type == Kind.TextField)
-            {
-                string text = new((previous + input).Where(c => !char.IsControl(c) && c != '"' && c != '\r' && c != '\n').Take(row.Masked ? 2048 : 180).ToArray());
-                Set(editingValueKey, text, false);
-            }
-            else if (row.Type == Kind.Number || row.Type == Kind.NumberPair || row.Type == Kind.NumberToggle)
-            {
-                string digits = new((previous + input).Where(c => c >= '0' && c <= '9').Take(20).ToArray());
-                Set(editingValueKey, digits, false);
-            }
-            else if (row.Type == Kind.HexOverride)
-            {
-                string hex = new((previous + input).Where(Uri.IsHexDigit).Take(16).ToArray());
-                hex = hex.ToUpperInvariant();
-                StringBuilder formatted = new();
-                for (int i = 0; i < hex.Length; i++)
-                {
-                    if (i > 0 && (i & 1) == 0) formatted.Append('-');
-                    formatted.Append(hex[i]);
-                }
-                Set(row.Key, formatted.ToString(), false);
-            }
         }
 
         private static string KeyCaption(string value)

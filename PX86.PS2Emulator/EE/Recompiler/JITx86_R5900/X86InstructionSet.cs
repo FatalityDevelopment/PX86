@@ -113,6 +113,16 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public bool TryEmit(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
         {
+            AddressAlignment.Enter(p);
+            bool emitted = TryEmitOp(x, p, ref op);
+            if (emitted)
+                AddressAlignment.Advance(p, ref op);
+            return emitted;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private bool TryEmitOp(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
+        {
             int index = op.Index;
             if (index == -2)
             {
@@ -160,12 +170,9 @@ namespace PX86.PS2Emulator.EE
                 p.GprCacheProducer = -1;
                 p.FpuNormalizedProducer = -1;
                 FpuOperandCache.Clear(p);
-                // The gate may run VU0, which reads the flag cycle: earlier advances land first.
-                if (gateRuns && p.Vu0PendingFlagCycle != 0)
-                {
-                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
-                    p.Vu0PendingFlagCycle = 0;
-                }
+                // Sticky bits are only carried to a macro whose gate does not run (safety net).
+                if (gateRuns)
+                    MacroArithmetic.FlushSticky(x, p);
                 if (gateRuns)
                     EmitVu0MacroGate(x, p, ref op, gate, macroIndex);
                 // smartV2 VU0 re-enters fast code only after checking what the EE may have
@@ -178,6 +185,7 @@ namespace PX86.PS2Emulator.EE
                 {
                     p.Vu0ClampSlotVf[0] = -1;
                     p.Vu0ClampSlotVf[1] = -1;
+                    p.Vu0ClampSlotVf[2] = -1;
                 }
                 p.Vu0ClampSlotProducer = -1;
                 bool xmm0Stands = !gateRuns && p.CompileMode == X86CompileMode.Chain &&
@@ -195,13 +203,17 @@ namespace PX86.PS2Emulator.EE
                 p.Vu0SmartNoteProducer = -1;
                 if (Vu0RunsSmartV2)
                 {
-                    uint vfBits = PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32) & ~p.Vu0SmartNotedVf;
+                    // An FMAC result of a chain block is always in range (MacroArithmetic): its VF
+                    // cannot come to hold raw bits.
+                    uint vfBits = p.CompileMode == X86CompileMode.Chain && X86BlockBuilder.MacroSupportsFlagStateCache(macroIndex)
+                        ? 0u
+                        : PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32) & ~p.Vu0SmartNotedVf;
                     // Off RBP (VU0's register base) when the run state is within reach of it.
                     long rawDelta = (long)&_ee.VectorUnit0.runState->SmartVfMaybeRaw - (long)NativeVu0Registers;
                     long parkDelta = (long)&_ee.VectorUnit0.runState->ParkRow - (long)NativeVu0Registers;
                     bool near = NativeVu0Registers != 0 &&
-                        rawDelta > int.MinValue / 2 && rawDelta < int.MaxValue / 2 &&
-                        parkDelta > int.MinValue / 2 && parkDelta < int.MaxValue / 2;
+                        InNearReach(rawDelta) &&
+                        InNearReach(parkDelta);
                     if (vfBits != 0)
                     {
                         p.Vu0SmartNotedVf |= vfBits;
@@ -249,6 +261,13 @@ namespace PX86.PS2Emulator.EE
                 {
                     // A VF this macro writes no longer matches its clamped copy.
                     uint writes = PX86.PS2Emulator.VU.VU0.VU0.MacroVfWriteMask(macroIndex, op.u32);
+                    // A macro that says nothing of what it wrote (no FMAC, no move) may have
+                    // written raw bits there; what is known of the other registers stands.
+                    if (p.Vu0ClampProducer < 0)
+                    {
+                        p.Vu0ClampedVf &= ~writes;
+                        p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                    }
                     for (int sl = 0; sl < p.Vu0ClampSlotVf.Length; sl++)
                         if (p.Vu0ClampSlotVf[sl] >= 0 && (writes & (1u << p.Vu0ClampSlotVf[sl])) != 0)
                             p.Vu0ClampSlotVf[sl] = -1;
@@ -260,49 +279,11 @@ namespace PX86.PS2Emulator.EE
                 {
                     p.Vu0ClampSlotVf[0] = -1;
                     p.Vu0ClampSlotVf[1] = -1;
+                    p.Vu0ClampSlotVf[2] = -1;
                     p.Vu0Xmm0Reg = -1;
                 }
-                if (emitted)
-                {
-
-                    // Macro-mode VU0 instructions run inline with the EE's own stream, not
-                    // through VU0's micro-mode Run() loop -- the only other place flagCycle
-                    // ever advances. Without this, a game using VU0 purely in macro mode
-                    // (never dispatching a micro program via VCALLMS/VCALLMSR) leaves
-                    // flagCycle frozen forever, so the 4-cycle-delayed flag/CLIP pipe's
-                    // readyCycle (flagCycle+4, set by every VCLIP/flag-setting macro op)
-                    // can never satisfy readyCycle<=flagCycle -- the ready-instance lookup
-                    // then always falls back to ring slot 0, completely decoupled from the
-                    // CLIP/flag result this macro op just computed. Interpreter-side fix is
-                    // EE.cs's MacroTable dispatch calling VU0.AdvanceFlagCycle(); this is the
-                    // equivalent native increment for JIT-compiled macro ops (most of which,
-                    // e.g. VCLIP, have their own emitter here and never go through that
-                    // interpreter dispatch path at all).
-                    // VDIV/VSQRT/VRSQRT genuinely take 7/7/13 real cycles, not 1 like
-                    // ordinary ALU macro ops (see EE.cs's interpreter dispatch sites for
-                    // the same weighting) -- macroIndex is compile-time-known here, so
-                    // this is just a different constant baked into the same load/add/store,
-                    // not a runtime branch or call.
-                    int flagCycleAdvance =
-                        macroIndex == global::PX86.OpIndexes.ASM_MACRO_VDIV ||
-                        macroIndex == global::PX86.OpIndexes.ASM_MACRO_VSQRT ? 7 :
-                        macroIndex == global::PX86.OpIndexes.ASM_MACRO_VRSQRT ? 13 : 1;
-                    // Carried to the next macro when the builder emits it right after this one
-                    // (bounded so one ADD imm8 always settles it).
-                    int advance = p.Vu0PendingFlagCycle + flagCycleAdvance;
-                    if (p.Vu0FlagCycleMayDefer && p.CompileMode == X86CompileMode.Chain && advance <= 64)
-                        p.Vu0PendingFlagCycle = advance;
-                    else
-                    {
-                        x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)advance);
-                        p.Vu0PendingFlagCycle = 0;
-                    }
-                }
-                else if (p.Vu0PendingFlagCycle != 0)
-                {
-                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, (sbyte)p.Vu0PendingFlagCycle);
-                    p.Vu0PendingFlagCycle = 0;
-                }
+                if (p.Vu0StickyLanes != 0 && !(emitted && p.Vu0StickyMayCarry))
+                    MacroArithmetic.FlushSticky(x, p);
                 return emitted;
             }
 
@@ -344,6 +325,7 @@ namespace PX86.PS2Emulator.EE
                 p.Vu0ClampSlotProducer = -1;
             }
             p.Vu0Xmm0Producer = -1;
+            p.Vu0ClampSlotVf[2] = -1; // XMM8 is COP1's here
 
             // GPR cache: trusted only straight from the previous instruction.
             if (p.GprCacheProducer < 0 || p.GprCacheProducer != p.CurrentInstructionIndex - 1)
@@ -554,6 +536,15 @@ namespace PX86.PS2Emulator.EE
                 return false;
             }
 
+            // The XMM register holding the operand, or -1.
+            internal static int XmmOf(X64RegPlan p, int freg)
+            {
+                if (p.CompileMode == X86CompileMode.Chain)
+                    for (int i = 0; i < 2; i++)
+                        if (p.FpuOperandCacheGuest[i] == freg) return FirstXmm + i;
+                return -1;
+            }
+
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static int AllocateSlot(X64RegPlan p, int freg)
             {
@@ -680,7 +671,7 @@ namespace PX86.PS2Emulator.EE
             // The run state off RBP (VU0's register base, which every macro addresses from)
             // when it lies within a 32-bit displacement of it: no 64-bit address to load.
             long rbpDelta = vu0State - (long)NativeVu0Registers;
-            bool rbpState = sharedState && rbpDelta > int.MinValue / 2 && rbpDelta < int.MaxValue / 2;
+            bool rbpState = sharedState && InNearReach(rbpDelta);
             X64Reg stBase = rbpState ? X64Reg.RBP : X64Reg.R11;
             int stDisp = rbpState ? (int)rbpDelta : 0;
             if (rbpState)
@@ -695,8 +686,39 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.LoadVu0RunningPtr(x, X64Reg.R11);
                 x.TestMem8Imm8(X64Reg.R11, 0, 1);
             }
-            int vu0Idle = x.JzRel32Placeholder();
+            // VU0 running is the rare case: everything it takes is out of line, after the
+            // block body (X64Emitter.AddColdPath), with the plan as it stands here.
+            int vu0Active = x.JnzRel32Placeholder();
+            int gateDone = x.Position;
+            uint opWord = op.u32;
+            int delaySlotBranchIndex = p.DelaySlotBranchIndex;
+            int currentInstructionIndex = p.CurrentInstructionIndex;
+            int pendingCountCycles = p.PendingCountCycles;
+            x.AddColdPath(vu0Active, _ =>
+            {
+                int savedBranchIndex = p.DelaySlotBranchIndex;
+                int savedInstructionIndex = p.CurrentInstructionIndex;
+                int savedPendingCount = p.PendingCountCycles;
+                p.DelaySlotBranchIndex = delaySlotBranchIndex;
+                p.CurrentInstructionIndex = currentInstructionIndex;
+                p.PendingCountCycles = pendingCountCycles;
+                EmitVu0MacroGateActive(x, p, opWord, gate, macroIndex, interlock, sharedState, rbpState,
+                    stBase, stDisp, countOff, gateRowOff, vu0State);
+                // VU0's flag pipe ages by the macro too. Only a program still running can tell:
+                // a start fills the pipe at whatever the clock then reads.
+                if (gate != MacroGateFinish)
+                    x.AddMem64Imm8(X64Reg.RBP, JITx86.Vu0RegistersFlagCycleOffset, 1);
+                x.PatchRel32(x.JmpRel32Placeholder(), gateDone);
+                p.DelaySlotBranchIndex = savedBranchIndex;
+                p.CurrentInstructionIndex = savedInstructionIndex;
+                p.PendingCountCycles = savedPendingCount;
+            });
+        }
 
+        // The gate with VU0 running (R11 = its run state when that is not off RBP).
+        private static void EmitVu0MacroGateActive(X64Emitter x, X64RegPlan p, uint opWord, byte gate, int macroIndex,
+            bool interlock, bool sharedState, bool rbpState, X64Reg stBase, int stDisp, int countOff, int gateRowOff, long vu0State)
+        {
             if (gate == MacroGateFinish)
             {
                 X86BlockEmitter.EmitPublishChainCount(x, p);
@@ -747,7 +769,7 @@ namespace PX86.PS2Emulator.EE
                 if (!interlock && Vu0RunsSmartV2 && PX86.PS2Emulator.VU.VU0.VU0_V2.TouchDistance != null &&
                     NativeVu0Position != 0)
                 {
-                    uint word = op.u32;
+                    uint word = opWord;
                     if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_QMTC2 ||
                         macroIndex == global::PX86.OpIndexes.ASM_MACRO_QMFC2)
                         transferRegister = (int)((word >> 11) & 31u);
@@ -767,7 +789,7 @@ namespace PX86.PS2Emulator.EE
                 int parkedWrite = -1;
                 if (Vu0RunsSmartV2 && NativeVu0Position != 0)
                 {
-                    uint word = op.u32;
+                    uint word = opWord;
                     if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_QMTC2)
                         parkedWrite = (int)((word >> 11) & 31u);
                     else if (macroIndex == global::PX86.OpIndexes.ASM_MACRO_LQC2)
@@ -814,7 +836,7 @@ namespace PX86.PS2Emulator.EE
                     x.And32Imm(X64Reg.RDX, PX86.PS2Emulator.VU.VU0.VU0_V2.PairIndexMask << 1);
                     x.Shl32Imm(X64Reg.RDX, 5);
                     long tdDelta = (long)PX86.PS2Emulator.VU.VU0.VU0_V2.TouchDistance + transferRegister - (long)NativeVu0Registers;
-                    if (rbpState && tdDelta > int.MinValue / 2 && tdDelta < int.MaxValue / 2)
+                    if (rbpState && InNearReach(tdDelta))
                         x.Movzx32FromMem8BaseIndexDisp(X64Reg.RDX, X64Reg.RBP, X64Reg.RDX, (int)tdDelta);
                     else
                     {
@@ -992,8 +1014,6 @@ namespace PX86.PS2Emulator.EE
                 if (vu0UntouchedNotParked >= 0)
                     x.PatchRel32(vu0UntouchedNotParked, x.Position);
             }
-
-            x.PatchRel32(vu0Idle, x.Position);
         }
 
         // ALU instructions whose emitters compute only in the plan's working register (T0)

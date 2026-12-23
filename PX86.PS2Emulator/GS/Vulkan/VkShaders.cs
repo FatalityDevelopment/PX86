@@ -44,7 +44,7 @@ layout(std140, set = 0, binding = 0) uniform DrawConstants {
     uvec4 u_texSource;  // x/y = target source offset, z = immutable CLUT snapshot uint offset
     uvec4 u_blend;     // GS ALPHA A, B, C, D
     uvec4 u_blend2;    // x=FIX, y=flags (readDst|PABE<<1|FBA<<2|COLCLAMP<<3|DATE<<4|DATM<<5|DITHER<<6|ABE<<7), z=partial FBMSK, w=frame PSM
-    uvec4 u_dimx;      // x=DIMX lo32, y=DIMX hi32
+    uvec4 u_dimx;      // x=DIMX lo32, y=DIMX hi32, zw=bound-target offset of a snapped sprite's corners
     uvec4 u_depth;     // x=ZPSM, y=fragment depth clamp, z=AA1 interior Z, w=shader write masks (bit 8 on; pass mask | AFAIL pass-2 mask << 4)
     vec4 u_resolution; // x=internal resolution scale (target images are their GS size times it), y=point/line centre shift, z=sprites snap to native pixels, w unused
 };
@@ -78,6 +78,30 @@ bool UseLinearFilter(float q)
         return u_rtTex.z != 0u;
     uint mmin = u_rtTex.w;
     return mmin == 1u || mmin == 4u || mmin == 5u;
+}
+
+// Texel position of an ST coordinate: S/Q and T/Q in texels.
+// A nearest read whose coordinate is the same all over the primitive picks one texel, and
+// games compute S = position * Q with arithmetic that rounds toward zero: the exact quotient
+// is then a hair below the texel edge, where the GS picks the texel before it, while a
+// rounded division lands on the edge and picks the next one. Such a coordinate reaches here
+// exactly as the game sent it, so its side of the edge n is decided from the exact sign of
+// S * size - n * Q (Q split in two so that every product is exact).
+vec2 StqTexel(vec3 stq, vec2 size)
+{
+    float q = stq.z == 0.0 ? 1.0 : stq.z;
+    vec2 uv = stq.xy / q * size;
+    if (all(equal(fwidth(stq), vec3(0.0))) && !UseLinearFilter(q))
+    {
+        vec2 n = round(uv);
+        float qHigh = uintBitsToFloat(floatBitsToUint(q) & 0xFFFFF000u);
+        precise vec2 high = stq.xy * size - n * qHigh;
+        precise vec2 side = high - n * (q - qHigh);
+        side *= sign(q);
+        if (abs(uv.x - n.x) < 0.001) uv.x = side.x < 0.0 ? n.x - 0.03125 : n.x;
+        if (abs(uv.y - n.y) < 0.001) uv.y = side.y < 0.0 ? n.y - 0.03125 : n.y;
+    }
+    return uv;
 }
 
 // CT16/CT16S render targets store bit 15 as 0/1 alpha. A 16-bit TEX0 read
@@ -125,9 +149,9 @@ vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 ditherPix)
     // split into its Cs and Cd coefficients here, per pixel (PABE, As above 0x80 and every
     // A/B/D choice included), and the blender produces Cs*|sa| (+|-) Cd*|da| with
     // o.rgb = Cs*|sa| and src1 = |da|: the draw's blend op carries the signs, which the
-    // renderer only picks when they cannot change across the draw -- and only where every
-    // coefficient is 0 or +-1, so the sum is a whole byte and the blender's rounding is the
-    // GS's truncation. 0x200: the blend state's own factors do the equation, and the pixel
+    // renderer only picks when they cannot change across the draw -- and only where Cd's
+    // coefficient is 0 or +-1. Cs's term is rounded here as the GS's shift rounds it (down,
+    // so a subtracted one up): both terms are whole bytes and so is their sum. 0x200: the blend state's own factors do the equation, and the pixel
     // leaves as the plain source.
     if ((u_blend2.y & 0x100u) != 0u)
     {
@@ -144,7 +168,9 @@ vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 ditherPix)
             alpha |= 128;
         da = abs(da);
         gsBlendSrc1 = vec4(da, da, da, 0.0);
-        return vec4(vec3(rgb) * (1.0 / 255.0) * abs(sa), float(alpha) / 255.0);
+        vec3 term = vec3(rgb) * abs(sa);
+        term = sa < 0.0 ? ceil(term) : floor(term);
+        return vec4(term * (1.0 / 255.0), float(alpha) / 255.0);
     }
 
     uvec4 old = uvec4(round(clamp(dst, vec4(0.0), vec4(1.0)) * 255.0));
@@ -450,13 +476,11 @@ void WriteGsDepth()
 
         public const string TfxVert = @"#version 450
 " + DrawConstantsGlsl + @"
-layout(location = 0) in ivec2 a_pos_fixed; // native GS 12.4 fixed-point target coordinates
+layout(location = 0) in ivec2 a_xy;         // native GS 12.4 fixed-point target coordinates << 8; low byte: x = fog, y = AA1 corner 1..3
 layout(location = 1) in uint a_z;           // raw GS Z
 layout(location = 2) in uvec4 a_color;      // GS bytes: r,g,b,a (a: 0x80 = 1.0)
 layout(location = 3) in vec3 a_stq;
 layout(location = 4) in uvec2 a_uv_fixed;   // native GS 10.4 fixed-point texel coordinates
-layout(location = 5) in uint a_fog;
-layout(location = 6) in vec3 a_bary;
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out float v_fog;
@@ -468,6 +492,7 @@ layout(location = 6) flat out uint v_alphaPass; // the draw's firstInstance: 0=s
 
 void main()
 {
+    ivec2 a_pos_fixed = a_xy >> 8;
     vec2 a_pos = vec2(a_pos_fixed) * (1.0 / 16.0) + vec2(u_rtScale.w);
     // A point or line covers one GS pixel across: centred on its image pixels.
     if (u_misc.w <= 1u)
@@ -494,10 +519,13 @@ void main()
     gl_PointSize = 1.0;
 #endif
     v_color = vec4(vec3(a_color.rgb) / 255.0, float(a_color.a) / 128.0);
-    v_fog = float(a_fog) / 255.0;
+    v_fog = float(a_xy.x & 0xFF) / 255.0;
     v_stq = a_stq;
     v_uv = a_uv;
-    v_bary = a_bary;
+    // A sprite's corner in bound-target pixels; an AA1 triangle's barycentric corner.
+    int corner = a_xy.y & 3;
+    v_bary = u_misc.w == 3u ? vec3(vec2(a_pos_fixed) * (1.0 / 16.0) + vec2(u_dimx.zw), 0.0)
+        : vec3(corner == 1, corner == 2, corner == 3);
     v_alphaPass = uint(gl_InstanceIndex);
 }";
 
@@ -651,7 +679,18 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
     int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
     int hiy = max(loy, int(ceil((float(tv + 1) - 0.003125) * GS_SCALE)) - 1);
-    return HiResRtFetch(clamp(lox + off.x, lox, hix), clamp(loy + off.y, loy, hiy));
+    // A coordinate that does not move reads one texel for the whole primitive, so its image
+    // pixels must not show through as a pattern: along that axis take the texel's mean.
+    bvec2 still = equal(fwidth(uvTexel), vec2(0.0));
+    int reads = any(still) ? 4 : 1;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < reads; i++)
+    {
+        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(lox + off.x, lox, hix);
+        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(loy + off.y, loy, hiy);
+        sum += HiResRtFetch(px, py);
+    }
+    return reads == 1 ? sum : sum * 0.25;
 }
 
 vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
@@ -673,6 +712,44 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
 
     vec2 dx = dFdx(source);
     vec2 dy = dFdy(source);
+    // A 1:1 sprite reading half a texel off its own pixels averages each GS pixel with its
+    // neighbour: a softening filter one pixel wide, not a move. Its neighbour here is the next
+    // render pixel. Half a GS pixel is several render pixels, and blended with the picture it
+    // came from it would double every edge.
+    if (u_misc.w == 3u)
+    {
+        vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
+        vec2 part = fract(off);
+        if (abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02)
+            source.x += 0.5 - part.x * GS_SCALE;
+        if (abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02)
+            source.y += 0.5 - part.y * GS_SCALE;
+    }
+    // A sprite stretching a small image to several times its size (the last step of a glow
+    // or blur chain): the picture is what the GS interpolates between the image's texels, a
+    // GS pixel apart. Interpolated between render pixels, the shrunken copy keeps the
+    // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
+    // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
+    // around its sample point. (A step of nothing is one texel read as a flat colour.)
+    if (u_misc.w == 3u && GS_SCALE > 1.0 &&
+        max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
+        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01)
+    {
+        vec2 texel = source / GS_SCALE;
+        vec2 base = floor(texel);
+        vec2 weight = floor((texel - base) * 16.0) / 16.0;
+        vec4 smoothSum = vec4(0.0);
+        [[dont_unroll]] for (int i = 0; i < 16; i++)
+        {
+            vec2 corner = vec2(float(i & 1), float((i >> 1) & 1));
+            vec2 part = vec2(float((i >> 2) & 1), float(i >> 3)) * 0.5 - vec2(0.25);
+            vec2 w = mix(vec2(1.0) - weight, weight, corner);
+            ivec2 at = ivec2(floor((base + corner + part) * GS_SCALE + vec2(0.5)));
+            smoothSum += HiResRtFetch(HiResTexel(at.x, ox, texW, wms, minu, maxu),
+                HiResTexel(at.y, oy, texH, wmt, minv, maxv)) * (w.x * w.y * 0.25);
+        }
+        return smoothSum;
+    }
     // Each destination physical fragment advances by this many source-image
     // pixels along the X/Y texture axis. 1:1 copies have footprint (1,1).
     vec2 footprint = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
@@ -799,11 +876,7 @@ void main()
         if ((u_clamp.w & 2u) != 0u)
             uvTexel = v_uv;
         else
-        {
-            float q = v_stq.z == 0.0 ? 1.0 : v_stq.z;
-            uvTexel = vec2(v_stq.x / q * float(u_tex0.w & 0xFFFFu),
-                           v_stq.y / q * float(u_tex0.w >> 16));
-        }
+            uvTexel = StqTexel(v_stq, vec2(u_tex0.w & 0xFFFFu, u_tex0.w >> 16));
         // Snapping a sprite's corners preserves GS coverage, but its texture must
         // still advance at every physical fragment. Quantizing texture coordinates
         // back to the native GS sample repeats one low-resolution texel across the
@@ -930,11 +1003,9 @@ vec4 SafeRtFetch(ivec2 p)
     vec4 c = texelFetch(u_rtTexture, clamp(p, ivec2(0), sz - ivec2(1)), 0);
     return ExpandResident16Texa(c);
 }
-#if defined(GS_INTERLOCK) || defined(GS_DEPTH_ONLY)
+#ifdef GS_INTERLOCK
 // The bound target, read and written in the pixel-ordered critical section: fragments of
 // overlapping primitives (and later draws) see each other's results in primitive order.
-// (GS_DEPTH_ONLY: the Z half of a split batch -- it writes no colour, so it does not touch
-// it; declared for the shared pipeline layout.)
 layout(set = 2, binding = 0, rgba8) uniform coherent image2D u_target;
 // The batch-depth image (VkHardwareRenderer.EnsureBatchZImage): Z bits and batch number.
 layout(set = 2, binding = 1, rg32ui) uniform coherent uimage2D u_batchZ;
@@ -943,7 +1014,7 @@ layout(set = 2, binding = 0) uniform sampler2D u_feedback;  // bound RT (DATE / 
 #endif
 #ifdef GS_INTERLOCK
 // Early tests: depth is tested (and written) before the shader, as no Z-writing draw that
-// can discard comes here (a split batch writes its Z in a GS_DEPTH_ONLY draw instead).
+// can discard writes its Z here (a split batch keeps it in u_batchZ, BatchDepthFrag).
 layout(pixel_interlock_ordered) in;
 layout(early_fragment_tests) in;
 #endif
@@ -955,12 +1026,12 @@ layout(location = 3) in vec2 v_uv;
 layout(location = 4) noperspective in vec3 v_bary;
 layout(location = 6) flat in uint v_alphaPass;
 
-#if defined(GS_INTERLOCK) || defined(GS_DEPTH_ONLY)
+#ifdef GS_INTERLOCK
 vec4 o_color;
 #else
 layout(location = 0) out vec4 o_color;
 #endif
-#if defined(GS_DUAL_SOURCE) && !defined(GS_INTERLOCK) && !defined(GS_DEPTH_ONLY)
+#if defined(GS_DUAL_SOURCE) && !defined(GS_INTERLOCK)
 layout(location = 0, index = 1) out vec4 o_color1;
 #endif
 
@@ -1310,7 +1381,18 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
     int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
     int hiy = max(loy, int(ceil((float(tv + 1) - 0.003125) * GS_SCALE)) - 1);
-    return HiResRtFetch(clamp(lox + off.x, lox, hix), clamp(loy + off.y, loy, hiy));
+    // A coordinate that does not move reads one texel for the whole primitive, so its image
+    // pixels must not show through as a pattern: along that axis take the texel's mean.
+    bvec2 still = equal(fwidth(uvTexel), vec2(0.0));
+    int reads = any(still) ? 4 : 1;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < reads; i++)
+    {
+        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(lox + off.x, lox, hix);
+        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(loy + off.y, loy, hiy);
+        sum += HiResRtFetch(px, py);
+    }
+    return reads == 1 ? sum : sum * 0.25;
 }
 
 vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
@@ -1332,6 +1414,44 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
 
     vec2 dx = dFdx(source);
     vec2 dy = dFdy(source);
+    // A 1:1 sprite reading half a texel off its own pixels averages each GS pixel with its
+    // neighbour: a softening filter one pixel wide, not a move. Its neighbour here is the next
+    // render pixel. Half a GS pixel is several render pixels, and blended with the picture it
+    // came from it would double every edge.
+    if (u_misc.w == 3u)
+    {
+        vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
+        vec2 part = fract(off);
+        if (abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02)
+            source.x += 0.5 - part.x * GS_SCALE;
+        if (abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02)
+            source.y += 0.5 - part.y * GS_SCALE;
+    }
+    // A sprite stretching a small image to several times its size (the last step of a glow
+    // or blur chain): the picture is what the GS interpolates between the image's texels, a
+    // GS pixel apart. Interpolated between render pixels, the shrunken copy keeps the
+    // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
+    // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
+    // around its sample point. (A step of nothing is one texel read as a flat colour.)
+    if (u_misc.w == 3u && GS_SCALE > 1.0 &&
+        max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
+        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01)
+    {
+        vec2 texel = source / GS_SCALE;
+        vec2 base = floor(texel);
+        vec2 weight = floor((texel - base) * 16.0) / 16.0;
+        vec4 smoothSum = vec4(0.0);
+        [[dont_unroll]] for (int i = 0; i < 16; i++)
+        {
+            vec2 corner = vec2(float(i & 1), float((i >> 1) & 1));
+            vec2 part = vec2(float((i >> 2) & 1), float(i >> 3)) * 0.5 - vec2(0.25);
+            vec2 w = mix(vec2(1.0) - weight, weight, corner);
+            ivec2 at = ivec2(floor((base + corner + part) * GS_SCALE + vec2(0.5)));
+            smoothSum += HiResRtFetch(HiResTexel(at.x, ox, texW, wms, minu, maxu),
+                HiResTexel(at.y, oy, texH, wmt, minv, maxv)) * (w.x * w.y * 0.25);
+        }
+        return smoothSum;
+    }
     // Each destination physical fragment advances by this many source-image
     // pixels along the X/Y texture axis. 1:1 copies have footprint (1,1).
     vec2 footprint = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
@@ -1461,10 +1581,7 @@ void main()
         if ((u_clamp.w & 2u) != 0u) // FST: raw UV texels
             uvTexel = v_uv;
         else
-        {
-            uvTexel = vec2(v_stq.x / textureQ * float(u_tex0.w & 0xFFFFu),
-                           v_stq.y / textureQ * float(u_tex0.w >> 16));
-        }
+            uvTexel = StqTexel(v_stq, vec2(u_tex0.w & 0xFFFFu, u_tex0.w >> 16));
         // Snapping a sprite's corners preserves GS coverage, but its texture must
         // still advance at every physical fragment. Quantizing texture coordinates
         // back to the native GS sample repeats one low-resolution texel across the
@@ -1589,10 +1706,6 @@ void main()
         else if (mode == 1u) { if (!pass) discard; }
         else { if (pass) discard; }
     }
-#ifdef GS_DEPTH_ONLY
-    // The fragment survived its test: its Z is written (late test) and nothing else.
-    return;
-#endif
 
     ivec2 pix = ivec2(gl_FragCoord.xy);
     bool needDst = (u_blend2.y & 1u) != 0u;
@@ -1603,9 +1716,9 @@ void main()
     beginInvocationInterlockARB();
     dst = imageLoad(u_target, pix);
     bool keep = true;
-    // A split batch: the Z its earlier primitives wrote here (its own number), tested as the
-    // GS tests it -- the fixed-function early test already passed the Z from before the batch,
-    // which every Z the batch writes can only advance from.
+    // The Z that split batches wrote here and the depth buffer does not hold yet (tagged with
+    // their number), tested as the GS tests it -- the fixed-function early test already passed
+    // the Z from before them, which every Z they write can only advance from.
     bool batchZWrite = false;
     uint batchNumber = uint(u_resolution.w);
     if ((u_depth.w & 0x1000u) != 0u)
@@ -1621,7 +1734,7 @@ void main()
         }
         batchZWrite = (u_depth.w & (afailFragment ? 0x4000u : 0x2000u)) != 0u;
     }
-#elif !defined(GS_DEPTH_ONLY)
+#else
     if (needDst)
         dst = texelFetch(u_feedback, pix, 0);
 #endif
@@ -1664,11 +1777,40 @@ void main()
             imageStore(u_batchZ, pix, uvec4(floatBitsToUint(gl_FragCoord.z), batchNumber, 0u, 0u));
     }
     endInvocationInterlockARB();
-#elif defined(GS_DUAL_SOURCE) && !defined(GS_DEPTH_ONLY)
+#elif defined(GS_DUAL_SOURCE)
     o_color1 = gsBlendSrc1;
 #endif
 }";
 
+
+        // The Z that split interlocked batches kept in the batch-depth image, written to the
+        // depth buffer: one triangle over the pass, scissored to the batches' bounds. The batch
+        // number arrives as the draw's first instance.
+        public const string BatchDepthVert = @"#version 450
+layout(location = 0) flat out uint v_number;
+void main()
+{
+    v_number = uint(gl_InstanceIndex);
+    gl_Position = vec4(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0, 0.5, 1.0);
+}";
+
+        // Read inside the critical section: in the same pixel order as the interlocked draws
+        // around it. With a draw outside that order between them, the ones after it were not
+        // held behind the ones before it.
+        public const string BatchDepthFrag = @"#version 450
+#extension GL_ARB_fragment_shader_interlock : require
+layout(pixel_interlock_ordered) in;
+layout(set = 2, binding = 1, rg32ui) uniform coherent readonly uimage2D u_batchZ;
+layout(location = 0) flat in uint v_number;
+void main()
+{
+    beginInvocationInterlockARB();
+    uvec2 zs = imageLoad(u_batchZ, ivec2(gl_FragCoord.xy)).xy;
+    endInvocationInterlockARB();
+    if (zs.y != v_number)
+        discard;
+    gl_FragDepth = uintBitsToFloat(zs.x);
+}";
 
         // Host->local IMAGE transfer: one invocation per destination pixel; the raw
         // HWREG qword stream is unpacked per PSM exactly like the CPU/DX paths.

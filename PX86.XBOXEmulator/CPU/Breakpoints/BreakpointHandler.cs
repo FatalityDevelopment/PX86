@@ -12,25 +12,23 @@ namespace PX86.XBOXEmulator.CPU
             that one instruction alone (the single-step tail), as the PS2 interpreter wrapper does.
         */
         private const uint BPCColor = 0xFF4D9D;
-        public const byte BP_Pause      = 0x01;
-        public const byte BP_RegDump    = 0x02;
-        public const byte BP_StackTrace = 0x03;
-        public const byte BP_MemDump    = 0x04;
 
-        // Set breakpoints by the address they were set at (linear, or physical when no
-        // paging translation was given), for the debugger list and the launch reapply.
-        private readonly Dictionary<uint, (uint Physical, byte Type, byte Flags)> breakpointList = new();
-        private readonly ConcurrentQueue<(uint Address, byte Type, byte Flags)> breakpointRequests = new();
+        // Set breakpoints by the address they were set at, for the debugger list and the launch
+        // reapply: a linear address, or (bit 32 set) a physical one given as such.
+        private readonly Dictionary<ulong, (uint Physical, byte Type, byte Flags)> breakpointList = new();
+        private readonly ConcurrentQueue<(ulong Key, byte Type, byte Flags)> breakpointRequests = new();
         private volatile int breakpointRequestCount;
-        internal bool BreakpointRequestsPending => breakpointRequestCount != 0;
+        internal bool BreakpointRequestsPending => breakpointRequestCount != 0 || Tracing != traceWanted;
 
-        internal (int Processor, uint Address, byte Type, byte Flags)[] Breakpoints()
+        internal (int Processor, int Space, uint Address, byte Type, byte Flags)[] Breakpoints()
         {
             lock (breakpointList)
-                return breakpointList.Select(b => (0, b.Key, b.Value.Type, b.Value.Flags)).ToArray();
+                return breakpointList.Select(b => (0, b.Key >> 32 == 0 ? 0 : b.Value.Physical >= RAM.FLASH_BASE ? 3 : 2,
+                    b.Key >> 32 != 0 && b.Value.Physical >= RAM.FLASH_BASE ? b.Value.Physical - RAM.FLASH_BASE : (uint)b.Key,
+                    b.Value.Type, b.Value.Flags)).ToArray();
         }
 
-        private BreakpointEntry* BreakpointAt(uint physical) =>
+        internal BreakpointEntry* BreakpointAt(uint physical) =>
             physical < RAM.SIZE_RAM ? RAM_Breakpoints + physical :
             physical >= RAM.FLASH_BASE ? ROM_Breakpoints + (physical - RAM.FLASH_BASE) : null;
 
@@ -49,18 +47,26 @@ namespace PX86.XBOXEmulator.CPU
             Interlocked.Increment(ref breakpointRequestCount);
         }
 
+        // The same, at a physical address (main RAM, or the flash at FLASH_BASE), whatever maps it.
+        public void SetPhysicalBreakpoint(uint physical, byte breakType, byte breakFlags)
+        {
+            breakpointRequests.Enqueue(((1UL << 32) | physical, breakType, breakFlags));
+            Interlocked.Increment(ref breakpointRequestCount);
+        }
+
         internal void ApplyBreakpointRequests()
         {
             while (breakpointRequests.TryDequeue(out var request))
             {
                 Interlocked.Decrement(ref breakpointRequestCount);
-                ApplyBreakpoint(request.Address, request.Type, request.Flags);
+                ApplyBreakpoint(request.Key, request.Type, request.Flags);
             }
+            if (Tracing != traceWanted) ApplyTrace();
         }
 
         // Linear to physical by reading the guest page tables (32-bit, 4 KB and 4 MB pages):
         // no TLB fill, no fault, no guest state change. False when it is not mapped.
-        private bool BreakpointPhysical(uint address, out uint physical)
+        internal bool BreakpointPhysical(uint address, out uint physical)
         {
             physical = address;
             if (Paging)
@@ -82,16 +88,21 @@ namespace PX86.XBOXEmulator.CPU
             return physical < RAM.SIZE_RAM || physical >= RAM.FLASH_BASE;
         }
 
-        private void ApplyBreakpoint(uint address, byte breakType, byte breakFlags)
+        private void ApplyBreakpoint(ulong key, byte breakType, byte breakFlags)
         {
             // A clear uses the physical address the breakpoint was set at.
-            uint physical;
+            uint address = (uint)key, physical;
             bool mapped;
             lock (breakpointList)
             {
-                if (breakType == 0 && breakpointList.TryGetValue(address, out var set))
+                if (breakType == 0 && breakpointList.TryGetValue(key, out var set))
                 {
                     physical = set.Physical;
+                    mapped = true;
+                }
+                else if (key >> 32 != 0)
+                {
+                    physical = address;
                     mapped = true;
                 }
                 else mapped = BreakpointPhysical(address, out physical);
@@ -105,11 +116,11 @@ namespace PX86.XBOXEmulator.CPU
             BreakpointCount += (breakType != 0 ? 1 : 0) - (breakpoint->OpType != 0 ? 1 : 0);
             breakpoint->OpType = breakType;
             breakpoint->Flags = breakFlags;
-            if (BreakpointResume == physical + 1) BreakpointResume = 0;
+            if (BreakpointResume == breakpoint) BreakpointResume = null;
             lock (breakpointList)
             {
-                if (breakType != 0) breakpointList[address] = (physical, breakType, breakFlags);
-                else breakpointList.Remove(address);
+                if (breakType != 0) breakpointList[key] = (physical, breakType, breakFlags);
+                else breakpointList.Remove(key);
             }
             // Compiled code holding the address is withdrawn; the next arrival misses to Recompile.
             JITx86_x86ia32.DropCode(physical);
@@ -121,11 +132,55 @@ namespace PX86.XBOXEmulator.CPU
                 ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Cleared: {address:X8}");
         }
 
+        // A debugger step is running: the breakpoint path ends the chain after its tail.
+        internal bool DebugStep;
+
+        // One instruction while paused (the emulation thread is idle). The PC is marked for this
+        // arrival as a breakpoint already resumed, so the chain's entry misses to Recompile and
+        // runs it alone (the single-step tail); DebugStep has the chain leave right after it.
+        internal int StepInstruction(HWController.HWController hw)
+        {
+            if (BreakpointRequestsPending) ApplyBreakpointRequests();
+            if (!BreakpointPhysical(PC, out uint physical)) return HardwareUnavailable;
+            BreakpointEntry* entry = BreakpointAt(physical);
+            if (entry == null) return HardwareUnavailable;
+            bool marked = entry->OpType != 0;
+            if (!marked)
+            {
+                entry->OpType = BPOperation.Pause;
+                entry->Flags = (byte)BPFlags.PauseEmulator;
+                BreakpointCount++;
+                JITx86_x86ia32.DropCode(physical);
+            }
+            DebugStep = true;
+            uint pc = PC;
+            ulong retired = RetiredInstructions;
+            int ran, tries = 0;
+            // One that leaves the native code before it ran (a miss, a service) meets its own mark
+            // again on the way back: it is still to run.
+            do
+            {
+                BreakpointResume = entry;
+                ran = RunSlice(1, hw);
+            }
+            while (ran == BreakPointOperation && PC == pc && RetiredInstructions == retired &&
+                !Debugger.MemoryWatches.Stopped && ++tries < 8);
+            DebugStep = false;
+            if (!marked)
+            {
+                entry->OpType = 0;
+                entry->Flags = 0;
+                BreakpointCount--;
+            }
+            if (BreakpointResume == entry) BreakpointResume = null;
+            return ran;
+        }
+
         // A fresh launch cleared the breakpoint cache with the rest of Unified Memory.
         internal void ReapplyBreakpoints()
         {
             BreakpointCount = 0;
-            BreakpointResume = 0;
+            BreakpointResume = null;
             lock (breakpointList)
                 foreach (var breakpoint in breakpointList.Values)
                 {
@@ -147,10 +202,16 @@ namespace PX86.XBOXEmulator.CPU
 
             switch (breakpoint.OpType)
             {
-                case BP_Pause: //------------------------- System pause
+                case BPOperation.Pause: //------------------------- System pause
                     if (CanResume(physical)) return 0;
+                    // Its CDP options (condition, log, hits) may let it run on.
+                    if (GameConsole.ActiveConsole?.Grpc?.BreakpointPasses(0) == true)
+                    {
+                        BreakpointResume = null;
+                        return 0;
+                    }
                     return BreakPointOperation;
-                case BP_RegDump: //------------------------- Register dump
+                case BPOperation.RegDump: //------------------------- Register dump
                     {
                         if (pause && CanResume(physical))
                             return 0;
@@ -168,7 +229,7 @@ namespace PX86.XBOXEmulator.CPU
 
                         return pause ? BreakPointOperation : 0;
                     }
-                case BP_StackTrace: //------------------------- Stack trace
+                case BPOperation.StackTrace: //------------------------- Stack trace
                     {
                         if (pause && CanResume(physical))
                             return 0;
@@ -186,7 +247,7 @@ namespace PX86.XBOXEmulator.CPU
 
                         return pause ? BreakPointOperation : 0;
                     }
-                case BP_MemDump: //------------------------- Memory dump
+                case BPOperation.MemDump: //------------------------- Memory dump
                     {
                         if (pause && CanResume(physical))
                             return 0;
@@ -215,12 +276,13 @@ namespace PX86.XBOXEmulator.CPU
         // The first arrival pauses; arriving again after the pause continues.
         private bool CanResume(uint physical)
         {
-            if (BreakpointResume == physical + 1)
+            BreakpointEntry* entry = BreakpointAt(physical);
+            if (BreakpointResume == entry)
             {
-                BreakpointResume = 0;
+                BreakpointResume = null;
                 return true;
             }
-            BreakpointResume = physical + 1;
+            BreakpointResume = entry;
             return false;
         }
 
@@ -228,10 +290,11 @@ namespace PX86.XBOXEmulator.CPU
             $"PC={PC:X8} EIP={EIP:X8}\n" + ReadDebugRegisters();
 
         // The stack from ESP, then the EBP frame chain, through the current translation.
-        private string StackTrace()
+        internal string StackTrace(List<(uint Entry, uint PC, uint SP, uint Size)>? frames = null)
         {
             StringBuilder text = new();
             uint esp = GPr[4], ebp = GPr[5];
+            frames?.Add((0, PC, esp, 0));
             text.AppendLine($"ESP={esp:X8} EBP={ebp:X8}");
             for (int i = 0; i < 16; i++)
                 if (ReadStack(esp + (uint)i * 4, out uint value)) text.AppendLine($"  [ESP+{i * 4:X2}] {value:X8}");
@@ -240,6 +303,7 @@ namespace PX86.XBOXEmulator.CPU
             {
                 if (!ReadStack(ebp + 4, out uint returnAddress) || !ReadStack(ebp, out uint next)) break;
                 text.AppendLine($"  #{depth} return={returnAddress:X8} frame={ebp:X8}");
+                frames?.Add((0, returnAddress, ebp + 8, next > ebp ? next - ebp : 0));
                 if (next <= ebp) break;
                 ebp = next;
             }

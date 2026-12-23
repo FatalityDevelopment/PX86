@@ -33,6 +33,17 @@ namespace PX86.PS2Emulator.Memory
         // types, so the EE JIT's one ramType test diverts it to the rare path, which raises
         // the bus error the separate null test used to; Translate still checks mem32 first.
         public const int RAM_TYPE_UNMAPPED = 13;
+        // EE table only: cached / uncached RAM a debugger memory watch covers (Debugger
+        // MemoryWatches). Positive, so every access to the page takes the rare path, where the
+        // watch bitmap is tested; anything else about the page is its RAM type's.
+        public const int RAM_TYPE_WATCH_CACHED = 14;
+        public const int RAM_TYPE_WATCH_UNCACHED = 15;
+        // Any other watched page (device registers, GS, VU memory): its own type is kept with
+        // the watch bitmaps and restored after the test.
+        public const int RAM_TYPE_WATCH_SPECIAL = 16;
+        // EE table only: a main RAM page a queued GS download has yet to fill
+        // (GS PS2Vulkan.Downloads). The first access to its range fills it.
+        public const int RAM_TYPE_DOWNLOAD = 17;
         public TLB(int cpu)
         {
             // Designed after the indexing table I made for the disassembler.

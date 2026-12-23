@@ -713,7 +713,7 @@ namespace PX86.PS2Emulator.VU.VU0
             vu.SmartV2_Table = _smartV2Rows;
             PX86.PS2Emulator.HWController.VIFx86.VuSyncContext.Vu0RowsCell[0] = (long)_smartV2Rows;
             // Near VU0's registers: the EE's macro gate reads a row off that one base register.
-            TouchDistance = (byte*)VU0.AllocNear(vu.v0registers, (nuint)((PairIndexMask + 2) * TouchDistanceStride));
+            TouchDistance = (byte*)PX86.PS2Emulator.Memory.Vu0NearMemory.Alloc((nuint)((PairIndexMask + 2) * TouchDistanceStride));
             _touchKeep = (byte*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * TouchDistanceStride));
             _spinRows = (byte*)NativeMemory.AllocZeroed((nuint)(SpinRowCapacity * TouchDistanceStride));
             ParkCond = (uint*)NativeMemory.AllocZeroed((nuint)((PairIndexMask + 1) * 4));
@@ -1727,13 +1727,13 @@ namespace PX86.PS2Emulator.VU.VU0
                     for (int lane = 0; lane < 4; lane++)
                         x.Code.AddI32(unchecked((int)broadcast[c]));
             }
-            // MAC lane masks (SmartV2ConstMacLanes): per DEST mask, the bytes of the packed
+            // MAC lane masks (SmartV2ConstMacLanes): per DEST mask, bit 7 of the bytes of the packed
             // Z|S|U|O flag vector that belong to written lanes (byte k is lane k & 3, w
             // first, as the reversed MAC nibbles have it). The U bytes are always zero:
             // under FTZ nothing underflows, and EmitMacBits packs a second O copy there.
             for (int mask = 0; mask < 16; mask++)
                 for (int k = 0; k < 16; k++)
-                    x.Code.Add(((mask >> (k & 3)) & 1) != 0 && (k >> 2) != 2 ? (byte)0xFF : (byte)0);
+                    x.Code.Add(((mask >> (k & 3)) & 1) != 0 && (k >> 2) != 2 ? (byte)0x80 : (byte)0);
             // SmartV2ConstVf0: VF00 itself, (0, 0, 0, 1) -- x first in memory.
             x.Code.AddI32(0); x.Code.AddI32(0); x.Code.AddI32(0); x.Code.AddI32(0x3F800000);
             // ConstAlign: the FMAC adder alignment vectors.

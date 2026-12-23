@@ -7,7 +7,8 @@ namespace PX86.NDSEmulator.HWController
     {
         internal void MarkRestored()
         {
-            Path = StoragePath(romDataPath, DeviceType);
+            // A chip of other hardware than the file in its place is kept in memory alone.
+            Path = sessionFile == null ? StoragePath(romDataPath, DeviceType) : sessionType == DeviceType ? sessionFile : string.Empty;
             Selection = "Save state";
             Dirty = dataSize != 0;
         }

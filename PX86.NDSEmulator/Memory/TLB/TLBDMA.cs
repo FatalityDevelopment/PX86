@@ -57,6 +57,9 @@ namespace PX86.NDSEmulator.Memory
                 case RAM_TYPE_SLOT2_ROM: case RAM_TYPE_SLOT2_ROM_SLOW:
                     value = ReadSlot2ROM(source, bytes * 8, src.ramType == RAM_TYPE_SLOT2_ROM_SLOW);
                     break;
+                case RAM_TYPE_DBGWATCH:
+                    value = WatchedDMARead(ref src, source, srcOffset, bytes);
+                    break;
                 case RAM_TYPE_CACHED: case RAM_TYPE_ROM:
                     value = bytes == 4 ? *(uint*)(src.mem8 + srcOffset) : *(ushort*)(src.mem8 + srcOffset);
                     break;
@@ -102,6 +105,9 @@ namespace PX86.NDSEmulator.Memory
                     if (bytes == 4) *(uint*)(dst.mem8 + dstOffset) = value;
                     else *(ushort*)(dst.mem8 + dstOffset) = (ushort)value;
                     InvalidateDMARange(dst.region, dstOffset, bytes);
+                    break;
+                case RAM_TYPE_DBGWATCH:
+                    WatchedDMAWrite(ref dst, destination, dstOffset, bytes, value);
                     break;
                 case RAM_TYPE_ARM9_HW:
                     result = HW_Write_ARM9(dstOffset, dst.mem8, bytes * 8, value, true);

@@ -214,6 +214,8 @@ namespace PX86.PS2Emulator.HWController
             if (!ValidMemory(cbp, first) || (first < packet.Length && !ValidMemory(second, packet.Length - first))) return false;
             if (!copy) return true;
             Span<byte> ram = RAM.Bytes(RAM.IOP, RAM.SIZE_IOP);
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + cbp, (uint)first, write);
+            if (first < packet.Length) global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + second, (uint)(packet.Length - first), write);
             if (write)
             {
                 packet[..first].CopyTo(ram.Slice((int)cbp, first));
@@ -233,9 +235,10 @@ namespace PX86.PS2Emulator.HWController
         }
 
         private static bool ValidMemory(uint address, int bytes) => (ulong)address + (uint)bytes <= 0x200000;
-        private static uint ReadWord(uint address) => RAM.IOP[address >> 2];
+        private static uint ReadWord(uint address) => global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaRead32(&RAM.IOP[address >> 2]);
         private static void WriteWord(uint address, uint value)
         {
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + (address & ~3u), 4, true);
             RAM.IOP[address >> 2] = value;
             Invalidate(address, 4);
         }

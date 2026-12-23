@@ -251,6 +251,9 @@ internal sealed class RtmpClient : ICaptureOutput
         }
     }
 
+    // The picture now comes from another encoder.
+    internal void Configure(byte[] config, long time) =>
+        Send(6, 9, streamId, (uint)(time / 48), [0x17, 0, 0, 0, 0], config);
     public void Video(byte[] sample, long time, bool key) =>
         Send(6, 9, streamId, (uint)(time / 48), [(byte)(key ? 0x17 : 0x27), 1, 0, 0, 0], sample);
     public void Audio(byte[] sample, long time) =>

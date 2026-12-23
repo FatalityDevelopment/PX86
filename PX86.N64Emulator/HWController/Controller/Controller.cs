@@ -31,8 +31,23 @@ namespace PX86.N64Emulator.HWController
 
         public bool PortConnected(int port) => Pads.Active ? Pads.Connected(port) : port == 0;
 
-        // A port's state in the State layout. The stick reaches 80 units, as the keyboard's does.
+        // Controls a debugger holds on port 1 (CDP Input), in the State layout: the mask in the high
+        // half, their values in the low. LastState is what the port reported last, for it to read.
+        private long injected;
+        internal volatile int LastState;
+        internal void Inject(int mask, int value) => Interlocked.Exchange(ref injected, (long)mask << 32 | (uint)value);
+
         public int PortState(int port)
+        {
+            int state = HostState(port);
+            if (port != 0) return state;
+            long held = Interlocked.Read(ref injected);
+            int mask = (int)(held >> 32);
+            return LastState = state & ~mask | (int)held & mask;
+        }
+
+        // A port's state in the State layout. The stick reaches 80 units, as the keyboard's does.
+        private int HostState(int port)
         {
             if (!Pads.Active) return port == 0 ? State : 0;
             Pads.Poll();

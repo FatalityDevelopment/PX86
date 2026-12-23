@@ -115,7 +115,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void EmitPublishGlobalIndex(X64Emitter x, X64RegPlan p, int value)
+            internal static void EmitPublishGlobalIndex(X64Emitter x, X64RegPlan p, int value)
             {
                 // Both standalone blocks and chains publish directly to the
                 // architectural runtime state; no separate per-cache end slot.

@@ -6,8 +6,10 @@ namespace PX86.N64Emulator.Debugger
     public static unsafe class Debugger
     {
         internal static readonly object BreakPointLock = new();
-        // CPU selectors: 0 = VR4300, 1 = RSP. Preserve the supplied addresses.
-        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
+        // CPU selectors: 0 = VR4300, 1 = RSP. Keyed (ulong)space << 32 | address: space 0 = a CPU
+        // address, 3 = an RDRAM offset, 4 = an SP memory offset (DMEM then IMEM) (Grpc.Spaces
+        // order).
+        internal static readonly Dictionary<ulong, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
         internal static CPU? cpu;
         internal static RSP? rsp;
@@ -15,7 +17,13 @@ namespace PX86.N64Emulator.Debugger
         public static bool CpuStep(int cpuIndex)
         {
             if (cpuIndex == 0)
-                return cpu != null && cpu.runState != null && cpu.Exec1() == 0;
+            {
+                if (cpu == null || cpu.runState == null) return false;
+                if (MemoryWatches.Dirty) MemoryWatches.Apply(cpu);
+                MemoryWatches.ClearHit();
+                // The instruction a memory watch stopped runs once past its watches.
+                return (MemoryWatches.Stopped ? MemoryWatches.StepPastStop(cpu) : cpu.Tracing ? cpu.TraceStep() : cpu.Exec1()) == 0;
+            }
             if (cpuIndex == 1)
                 return rsp != null && rsp.Exec1() == 0;
 
@@ -37,44 +45,67 @@ namespace PX86.N64Emulator.Debugger
             }
         }
 
-        public static bool ReapplyBreakpoints()
-        {
-            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
-            lock (BreakPointLock)
-            {
-                foreach (var breakpoints in BreakPoints)
-                {
-                    if (breakpoints.Count != 0)
-                        return false;
-                }
-            }
-            return true;
-        }
-
         public static int ResetSystem()
         {
             return Program.instance?.Restart() ?? -2;
         }
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
+        // Sets (type 0 clears) one record in the breakpoint cache. False: nothing executes there.
+        private static bool Install(int cpuIndex, ulong key, byte bpType, byte bpFlags)
+        {
+            uint address = (uint)key;
+            if (cpuIndex == 1)
+                return rsp != null && key >> 32 == 0 && address < 0x1000 && rsp.SetBreakpoint(address, bpType, bpFlags);
+            if (cpuIndex != 0 || cpu == null) return false;
+            return (key >> 32) switch
+            {
+                0 => cpu.SetBreakpoint(unchecked((ulong)(long)(int)address), bpType, bpFlags),
+                3 => address < RAM.RDRAMSize && cpu.SetPhysicalBreakpoint((int)(address >> 2), bpType, bpFlags),
+                4 => address < (uint)(CPU.SPICacheEntries << 2) && cpu.SetPhysicalBreakpoint(CPU.RDRAMICacheEntries + (int)(address >> 2), bpType, bpFlags),
+                _ => false
+            };
+        }
+
+        // A launch emptied the cache: every record goes back in.
+        public static bool ReapplyBreakpoints()
+        {
+            lock (BreakPointLock)
+            {
+                bool all = true;
+                for (int cpu = 0; cpu < BreakPoints.Length; cpu++)
+                    foreach (var breakpoint in BreakPoints[cpu])
+                        all &= Install(cpu, breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
+                return all;
+            }
+        }
+
+        public static bool SetBreakPoint(int cpuIndex, ulong key, byte bpType, byte bpFlags)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
-            // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
+            {
+                if (!Install(cpuIndex, key, bpType, bpFlags))
+                    return false;
+                BreakPoints[cpuIndex][key] = (bpType, bpFlags);
+            }
 
             return true;
         }
 
-        public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
+        public static bool ClearBreakPoint(int cpuIndex, ulong key)
         {
             if ((uint)cpuIndex >= (uint)BreakPoints.Length)
                 return false;
 
             lock (BreakPointLock)
-                return BreakPoints[cpuIndex].Remove(vAddr);
+            {
+                if (!BreakPoints[cpuIndex].Remove(key))
+                    return false;
+                Install(cpuIndex, key, 0, 0);
+                return true;
+            }
         }
 
         public static bool ClearAllBreakPoints(int cpuIndex)
@@ -83,7 +114,11 @@ namespace PX86.N64Emulator.Debugger
                 return false;
 
             lock (BreakPointLock)
+            {
+                foreach (ulong key in BreakPoints[cpuIndex].Keys)
+                    Install(cpuIndex, key, 0, 0);
                 BreakPoints[cpuIndex].Clear();
+            }
 
             return true;
         }

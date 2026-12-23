@@ -1052,6 +1052,7 @@ namespace PX86.PS2Emulator.EE
         {
             if (ee.execRAM == null || (uint)index >= (uint)RAM.Words(ee.execRAM))
                 return false;
+            global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
             return DecodeOp(ee, index, ee.execRAM[index], ee.runState->BaseAddress, _fallbackOp, _fallbackHandler);
         }
 

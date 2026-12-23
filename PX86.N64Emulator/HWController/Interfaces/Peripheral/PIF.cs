@@ -13,11 +13,23 @@ namespace PX86.N64Emulator.HWController
         private readonly GCHandle pin;
         public readonly byte* Memory;
         public readonly Controller controller = new();
-        public bool ControllerPakEnabled;
-        private readonly byte[] controllerPak = new byte[0x8000];
-        private bool controllerPakDirty;
-        private readonly string controllerPakPath = Path.Combine(AppContext.BaseDirectory,
+        // The accessory chosen for controller 1 is a Controller Pak; the pak in it (null: out).
+        public volatile bool ControllerPakEnabled;
+        internal volatile ControllerPak? Pak = new(DefaultControllerPak, false);
+        // Set when a pak goes in while the console runs: the controller's next status says so once.
+        internal volatile bool ControllerPakChanged;
+        private readonly object flushLock = new();
+        internal static string DefaultControllerPak => Path.Combine(AppContext.BaseDirectory,
             "Devices", "Consoles", "Nintendo 64", "ControllerPaks", "Port1.mpk");
+        internal const int ControllerPakSize = 0x8000;
+
+        internal sealed class ControllerPak(string path, bool readOnly)
+        {
+            internal readonly byte[] Data = new byte[ControllerPakSize];
+            internal readonly string Path = path;
+            internal readonly bool ReadOnly = readOnly;
+            internal volatile bool Dirty;
+        }
         public string Error = string.Empty;
         public bool Loaded;
 
@@ -74,18 +86,26 @@ namespace PX86.N64Emulator.HWController
         public bool LoadControllerPak()
         {
             Error = string.Empty;
-            if (!File.Exists(controllerPakPath))
-                return true;
+            return !File.Exists(DefaultControllerPak) || InsertControllerPak(DefaultControllerPak, false);
+        }
+
+        // The pak in a file goes in, whole at once for the console running meanwhile; the one there
+        // is written first.
+        internal bool InsertControllerPak(string path, bool readOnly)
+        {
+            if (!FlushControllerPak()) return false;
             try
             {
-                using FileStream file = new(controllerPakPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (file.Length != controllerPak.Length)
+                using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (file.Length != ControllerPakSize)
                 {
-                    Error = "N64 Controller Pak must contain 32768 bytes: " + controllerPakPath;
+                    Error = "N64 Controller Pak must contain 32768 bytes: " + path;
                     return false;
                 }
-                file.ReadExactly(controllerPak);
-                controllerPakDirty = false;
+                ControllerPak pak = new(path, readOnly);
+                file.ReadExactly(pak.Data);
+                Pak = pak;
+                ControllerPakChanged = true;
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -95,21 +115,28 @@ namespace PX86.N64Emulator.HWController
             }
         }
 
+        // From any thread, as Cartridge.Flush.
         public bool FlushControllerPak()
         {
-            if (!controllerPakDirty)
-                return true;
-            try
+            lock (flushLock)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(controllerPakPath)!);
-                File.WriteAllBytes(controllerPakPath, controllerPak);
-                controllerPakDirty = false;
-                return true;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Error = ex.Message;
-                return false;
+                if (Pak is not { Dirty: true, ReadOnly: false } pak)
+                    return true;
+                pak.Dirty = false;
+                Interlocked.MemoryBarrier();
+                try
+                {
+                    byte[] data = (byte[])pak.Data.Clone();
+                    Directory.CreateDirectory(Path.GetDirectoryName(pak.Path)!);
+                    File.WriteAllBytes(pak.Path, data);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    pak.Dirty = true;
+                    Error = ex.Message;
+                    return false;
+                }
             }
         }
 

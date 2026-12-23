@@ -193,9 +193,14 @@ namespace PX86.XBOXEmulator.CPU
         // A checked copy being emitted on first use (CPU.SlowEmit): its
         // descriptor and whether guest FP was resident.
         internal const int SlowDescriptorOffset = LinkGenerationOffset + 16, SlowFPOffset = LinkGenerationOffset + 24;
-        internal const int StateAllocation = LinkGenerationOffset + 64;
+        // Memory watches (Debugger.MemoryWatches): per physical RAM page the offset of its watch
+        // slot in the pool (0: not watched), the pool's address, and the pass armed for the
+        // instruction a watch stopped (its PC | 1 << 32 while it runs once).
+        internal const int WatchDirectoryOffset = LinkGenerationOffset + 64;
+        internal const int WatchPoolOffset = WatchDirectoryOffset + (RAM.SIZE_RAM >> 12) * 4, WatchPassOffset = WatchPoolOffset + 8;
+        internal const int StateAllocation = WatchPassOffset + 64;
         internal const uint ArithmeticFlags = 0x8D5;
-        internal const int BudgetEnd = 0, CompileMiss = 1, InvalidatePage = 2, CodeWrite = 3, TraceBoundary = 4, BusRead = 5, TailComplete = 6, PageMiss = 7, BusWrite = 8, DivideFault = 9, SplitAccess = 10, SplitWrite = 11, MSRFault = 12, CPUIDFault = 13, ModeChanged = 14, TranslationChanged = 15, ControlFault = 16, DebugFault = 17, PortRead = 18, PortWrite = 19, DescriptorWrite = 20, DescriptorFault = 21, HaltFault = 22, FlagsFault = 23, PortWriteResume = 24, StackWrite = 25, SoftwareInterrupt = 26, Halted = 27, InterruptBoundary = 28, GuestFault = 29, FPControlUnavailable = 30, NativeDataRefill = 31, PageFaultFallback = 32, NativeCodeCheck = 33, NativeSplitFault = 34, NativeMemoryUnavailable = 35, FastFillRead = 36, FastFillWrite = 37, ChainResolve = 38, GpuResultSync = 39, PCHook = 40, FastMissRead = 41, FastMissWrite = 42, FastMissGroup = 43, SlowEmit = 44, ServiceCount = 45;
+        internal const int BudgetEnd = 0, CompileMiss = 1, InvalidatePage = 2, CodeWrite = 3, TraceBoundary = 4, BusRead = 5, TailComplete = 6, PageMiss = 7, BusWrite = 8, DivideFault = 9, SplitAccess = 10, SplitWrite = 11, MSRFault = 12, CPUIDFault = 13, ModeChanged = 14, TranslationChanged = 15, ControlFault = 16, DebugFault = 17, PortRead = 18, PortWrite = 19, DescriptorWrite = 20, DescriptorFault = 21, HaltFault = 22, FlagsFault = 23, PortWriteResume = 24, StackWrite = 25, SoftwareInterrupt = 26, Halted = 27, InterruptBoundary = 28, GuestFault = 29, FPControlUnavailable = 30, NativeDataRefill = 31, PageFaultFallback = 32, NativeCodeCheck = 33, NativeSplitFault = 34, NativeMemoryUnavailable = 35, FastFillRead = 36, FastFillWrite = 37, ChainResolve = 38, GpuResultSync = 39, PCHook = 40, FastMissRead = 41, FastMissWrite = 42, FastMissGroup = 43, SlowEmit = 44, MemoryWatch = 45, ServiceCount = 46;
         public const int UnknownInstruction = -1, HardwareUnavailable = -2;
         public const int BreakPointOperation = -4, UnknownBreakPointOperation = -5;
     }

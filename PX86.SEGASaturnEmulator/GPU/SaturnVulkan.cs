@@ -23,6 +23,8 @@ namespace PX86.SEGASaturnEmulator.GPU
         private Thread renderThread = null!;
         private volatile bool renderRunning;
         private volatile bool stopped;
+        // Save state transfers queued: a paused console serves them, and all before them, unpresented.
+        private int stateBatches;
         
         private int renderError;
         public int Result => Volatile.Read(ref renderError);
@@ -194,6 +196,7 @@ namespace PX86.SEGASaturnEmulator.GPU
                     pendingFrame = false;
                     InvalidateVDP1Readback();
                     videoBatches.Clear();
+                    stateBatches = 0;
                     queuedDeviceFrames = 0;
                 }
 
@@ -340,8 +343,9 @@ namespace PX86.SEGASaturnEmulator.GPU
                             bool skipPresentation = false;
                             lock (frameSync)
                             {
-                                if (stopped || videoBatches.Count == 0) continue;
+                                if (videoBatches.Count == 0 || stopped && stateBatches == 0) continue;
                                 batch = videoBatches.Dequeue();
+                                if (batch.Kind is 5 or 6) stateBatches--;
                                 if (batch.Kind == 0)
                                 {
                                     --queuedDeviceFrames;
@@ -350,6 +354,7 @@ namespace PX86.SEGASaturnEmulator.GPU
                                     // just because the producer remains ahead.
                                     skipPresentation = queuedDeviceFrames != 0 &&
                                         now - lastPresentationAttempt < Stopwatch.Frequency / 60;
+                                    skipPresentation |= stopped;
                                     if (!skipPresentation) lastPresentationAttempt = now;
                                 }
                             }

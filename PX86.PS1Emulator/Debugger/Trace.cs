@@ -1,0 +1,40 @@
+using System.Runtime.CompilerServices;
+
+namespace PX86.PS1Emulator.CPU
+{
+    // The execution trace. RunX's one test of BreakpointCount is what finds it, so a CPU that is
+    // not traced runs exactly as before.
+    public unsafe partial class CPU
+    {
+        // In BreakpointCount while the CPU is traced: more than there can be breakpoints.
+        private const int TraceBias = 1 << 24;
+        private bool tracing;
+        // The last instruction traced, and whether it only runs again now: a memory watch stopped it.
+        private int traced;
+        private bool tracedAgain;
+
+        internal void SetTracing(bool on)
+        {
+            lock (Debugger.Debugger.BreakPointLock)
+            {
+                if (tracing == on) return;
+                traced = -1;
+                tracedAgain = false;
+                tracing = on;
+                BreakpointCount += on ? TraceBias : -TraceBias;
+            }
+        }
+
+        internal void RunsAgain() => tracedAgain = tracing && traced == Position;
+
+        // Out of line: its code would only spread RunX's.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void TraceInstruction()
+        {
+            bool again = tracedAgain && traced == Position;
+            tracedAgain = false;
+            traced = Position;
+            if (!again) Program.instance?.Grpc.Executed(0, (uint)Position);
+        }
+    }
+}

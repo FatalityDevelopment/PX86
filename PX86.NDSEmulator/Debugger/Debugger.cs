@@ -1,39 +1,88 @@
+using PX86.NDSEmulator.Memory;
+using ARM9Processor = PX86.NDSEmulator.ARM9.ARM9;
+using ARM7Processor = PX86.NDSEmulator.ARM7.ARM7;
+
 namespace PX86.NDSEmulator.Debugger
 {
-    // The backend is a placeholder. Version and host audio commands are handled
-    // by its remote adapter; hardware commands must wait for the console core.
-    // TODO: Link the implemented processor/TLB/renderer/input owners when available.
-    // Define register/CPU selectors, loaded-game metadata and completion callbacks
-    // before adding memory, execution control, save states or debugger services.
-    public static class Debugger
+    // Breakpoint records and stepping. CPU selectors: 0 = ARM9, 1 = ARM7. Keyed (ulong)space << 32
+    // | address: space 0 = a CPU address; ARM9: 2 = main RAM, 3 = shared WRAM, 4 = ITCM, 5 = its
+    // BIOS offsets; ARM7: 6 = main RAM, 7 = shared WRAM, 8 = ARM7 WRAM, 9 = its BIOS offsets
+    // (Grpc.Spaces index + 1). The interpreters read the caches between instructions: a record
+    // goes in at once, as the PS2 debugger's do.
+    public static unsafe class Debugger
     {
         internal static readonly object BreakPointLock = new();
-        // CPU selectors: 0 = ARM9, 1 = ARM7 (reserved for the cores). Preserve the supplied addresses.
-        internal static readonly Dictionary<uint, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
+        internal static readonly Dictionary<ulong, (byte Type, byte Flags)>[] BreakPoints = [new(), new()];
 
+        // One instruction: a marked one runs instead of stopping on it.
         public static bool CpuStep(int cpuIndex)
         {
-            // This backend has no executable CPU yet.
+            Program? backend = Program.instance;
+            if (backend == null || !backend.paused || backend.running || backend.arm9 == null || CrossThreadCMD.UI_MSG_READY ||
+                CrossThreadCMD.GameCMD != (int)CrossThreadCMD.CMD.None)
+                return false;
+            // The instruction a memory watch stopped runs once past its watches.
+            if (cpuIndex == MemoryWatches.StoppedCpu) return MemoryWatches.StepPastStop(backend) >= 0;
+            if (cpuIndex == 0)
+            {
+                ARM9Processor cpu = backend.arm9;
+                cpu.BreakpointResume = cpu.BreakpointAt(cpu.Position);
+                long ran = cpu.RunX(1);
+                cpu.BreakpointResume = null;
+                return ran >= 0 || MemoryWatches.StoppedCpu == 0;
+            }
+            if (cpuIndex == 1)
+            {
+                ARM7Processor cpu = backend.arm7;
+                cpu.BreakpointResume = cpu.BreakpointAt(cpu.Position);
+                long ran = cpu.RunX(1);
+                cpu.BreakpointResume = null;
+                return ran >= 0 || MemoryWatches.StoppedCpu == 1;
+            }
             return false;
         }
 
-        public static void CpuStepOver(int cpuIndex)
+        // Sets (type 0 clears) one record in a CPU's breakpoint cache. False: nothing executes there.
+        private static bool Install(Program backend, int cpuIndex, ulong key, byte bpType, byte bpFlags)
         {
-            // This backend has no executable CPU yet.
+            uint address = (uint)key;
+            int space = (int)(key >> 32);
+            if (cpuIndex == 0 && backend.arm9 != null)
+                return space switch
+                {
+                    0 => backend.arm9.SetBreakpoint(address, bpType, bpFlags),
+                    2 => backend.arm9.SetPhysicalBreakpoint(0, (int)(address >> 1), bpType, bpFlags),
+                    3 => backend.arm9.SetPhysicalBreakpoint(1, (int)(address >> 1), bpType, bpFlags),
+                    4 => backend.arm9.SetPhysicalBreakpoint(7, (int)(address >> 1), bpType, bpFlags),
+                    5 => backend.arm9.SetPhysicalBreakpoint(3, (int)(address >> 1), bpType, bpFlags),
+                    _ => false
+                };
+            if (cpuIndex == 1 && backend.arm7 != null)
+                return space switch
+                {
+                    0 => backend.arm7.SetBreakpoint(address, bpType, bpFlags),
+                    6 => backend.arm7.SetPhysicalBreakpoint(0, (int)(address >> 1), bpType, bpFlags),
+                    7 => backend.arm7.SetPhysicalBreakpoint(1, (int)(address >> 1), bpType, bpFlags),
+                    8 => backend.arm7.SetPhysicalBreakpoint(2, (int)(address >> 1), bpType, bpFlags),
+                    9 => backend.arm7.SetPhysicalBreakpoint(4, (int)(address >> 1), bpType, bpFlags),
+                    _ => false
+                };
+            return false;
         }
 
+        // A launch emptied the caches: every record goes back in.
         public static bool ReapplyBreakpoints()
         {
-            // Keep the managed records across reset. CPU breakpoint setters are not implemented yet.
+            Program? backend = Program.instance;
+            if (backend == null) return false;
             lock (BreakPointLock)
             {
-                foreach (var breakpoints in BreakPoints)
-                {
-                    if (breakpoints.Count != 0)
-                        return false;
-                }
+                bool all = true;
+                for (int cpu = 0; cpu < BreakPoints.Length; cpu++)
+                    foreach (var breakpoint in BreakPoints[cpu])
+                        all &= Install(backend, cpu, breakpoint.Key, breakpoint.Value.Type, breakpoint.Value.Flags);
+                return all;
             }
-            return true;
         }
 
         public static int ResetSystem()
@@ -41,37 +90,47 @@ namespace PX86.NDSEmulator.Debugger
             return Program.instance?.Restart() ?? -2;
         }
 
-        public static bool SetBreakPoint(int cpuIndex, uint vAddr, byte bpType, byte bpFlags)
+        public static bool SetBreakPoint(int cpuIndex, ulong key, byte bpType, byte bpFlags)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            Program? backend = Program.instance;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length || backend == null)
                 return false;
-
-            // Management only; installing the CPU breakpoint remains unwired.
             lock (BreakPointLock)
-                BreakPoints[cpuIndex][vAddr] = (bpType, bpFlags);
-
+            {
+                // Before a launch there is no cache yet: the record waits for ReapplyBreakpoints.
+                if (backend.arm9 != null && !Install(backend, cpuIndex, key, bpType, bpFlags))
+                    return false;
+                BreakPoints[cpuIndex][key] = (bpType, bpFlags);
+            }
             return true;
         }
 
-        public static bool ClearBreakPoint(int cpuIndex, uint vAddr)
+        public static bool ClearBreakPoint(int cpuIndex, ulong key)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            Program? backend = Program.instance;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length || backend == null)
                 return false;
-
             lock (BreakPointLock)
-                return BreakPoints[cpuIndex].Remove(vAddr);
+            {
+                if (!BreakPoints[cpuIndex].Remove(key))
+                    return false;
+                Install(backend, cpuIndex, key, 0, 0);
+            }
+            return true;
         }
 
         public static bool ClearAllBreakPoints(int cpuIndex)
         {
-            if ((uint)cpuIndex >= (uint)BreakPoints.Length)
+            Program? backend = Program.instance;
+            if ((uint)cpuIndex >= (uint)BreakPoints.Length || backend == null)
                 return false;
-
             lock (BreakPointLock)
+            {
+                foreach (ulong key in BreakPoints[cpuIndex].Keys)
+                    Install(backend, cpuIndex, key, 0, 0);
                 BreakPoints[cpuIndex].Clear();
-
+            }
             return true;
         }
-
     }
 }

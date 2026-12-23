@@ -67,6 +67,7 @@ namespace PX86.SNESEmulator.GSU
             clockSelect = reader.ReadByte();
             backupRAM = reader.ReadByte();
             pipeline = reader.ReadByte();
+            PipelineAddress = NotFollowed;
             romBuffer = reader.ReadByte();
             romDelay = reader.ReadInt32();
             ramDelay = reader.ReadInt32();

@@ -25,6 +25,8 @@ namespace PX86.SNESEmulator
         internal volatile bool paused;
         internal volatile bool running;
         private volatile bool LimitFPS;
+        // The caption's once-a-second rates (Grpc Fps/Vbs).
+        internal double RateFps, RateVbs;
         private Bus bus = null!;
         private MainCPU scpu = null!;
         private AudioCPU smp = null!;
@@ -54,6 +56,7 @@ namespace PX86.SNESEmulator
         {
             if (save) return SaveStates.SaveState.Save(path, scpu, smp, bus, renderer);
             if (!SaveStates.SaveState.Load(path, scpu, smp, bus, renderer)) return false;
+            Debugger.MemoryWatches.Rebind();
             GameConsole.Audio.Clear();
             return true;
         }
@@ -211,6 +214,12 @@ namespace PX86.SNESEmulator
             }
         }
 
+        private int PauseEmulator()
+        {
+            paused = true;
+            return 0;
+        }
+
         public int Start()
         {
             if (bus == null || scpu == null || smp == null)
@@ -233,8 +242,11 @@ namespace PX86.SNESEmulator
                 return MainCPU.HardwareUnavailable;
             }
 
+            // Unless the debugger looks on, the GSU's instructions are not followed from here.
+            if (bus.gsu.BreakpointCount == 0) bus.gsu.PipelineAddress = GSU.GSUProcessor.NotFollowed;
             if (!paused)
             {
+                bus.cartridge.ChangeSave();
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 bus.dmac.Reset();
                 bus.gsu.Reset();
@@ -249,6 +261,8 @@ namespace PX86.SNESEmulator
                 }
 
                 smp.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind();
 
                 result = renderer.Reset();
                 if (result < 0)
@@ -325,6 +339,7 @@ namespace PX86.SNESEmulator
                     case (int)CrossThreadCMD.CMD.Restarted:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         Debugger.Debugger.ReapplyBreakpoints();
+                        Debugger.MemoryWatches.Rebind();
                         break;
                     case (int)CrossThreadCMD.CMD.MemoryDump:
                     {
@@ -399,7 +414,13 @@ namespace PX86.SNESEmulator
                         break;
                 }
 
+                if (Debugger.Debugger.Pending) Debugger.Debugger.ApplyRequests();
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply();
+                Debugger.MemoryWatches.ClearHit();
                 scpuRan = scpu.RunX(cpuCycleLimit);
+                if (scpuRan == MainCPU.BreakPointOperation) return PauseEmulator();
+                // Its own memory watch hits are settled here, before the slice's other units make theirs.
+                if (Debugger.MemoryWatches.Touched) Debugger.MemoryWatches.Stops();
                 if (scpuRan < 0)
                 {
                     ErrorMessageString = "SNES S-CPU execution failed.\r\n" + bus.dmac.ErrorContext + "\r\n" + scpu.GetExceptionDetails((int)scpuRan);
@@ -421,6 +442,7 @@ namespace PX86.SNESEmulator
                 if (bus.cartridge.SuperFX)
                 {
                     gsuResult = bus.gsu.Synchronize(scpu.runState->Count);
+                    if (gsuResult == GSU.GSUProcessor.BreakPointOperation) return PauseEmulator();
                     if (gsuResult < 0)
                     {
                         ErrorMessageString = $"SNES GSU execution failed (code {gsuResult}): PC={bus.gsu.GPr[15].u16:X4} PBR={bus.gsu.programBank:X2} SFR={bus.gsu.status:X4} OPCODE={bus.gsu.pipeline:X2}.\r\n" + scpu.GetExceptionDetails((int)gsuResult);
@@ -444,12 +466,16 @@ namespace PX86.SNESEmulator
                 if (audioBudget > 0)
                 {
                     smpRan = smp.RunX(audioBudget);
+                    if (smpRan == SMP.SMP.BreakPointOperation) return PauseEmulator();
                     if (smpRan < 0)
                     {
                         ErrorMessageString = "SNES SMP execution failed.\r\n" + smp.GetExceptionDetails((int)smpRan);
                         return (int)smpRan;
                     }
                 }
+
+                // A CPU held after its instruction, or a device hit a memory watch, during the slice.
+                if (Debugger.MemoryWatches.Touched && Debugger.MemoryWatches.Stops()) return PauseEmulator();
 
                 // Match the PS2 VBlank-based limiter. SNES uses its actual
                 // master-clock / frame-cycle ratio instead of a rounded 60 Hz.

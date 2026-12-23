@@ -8,7 +8,7 @@ namespace PX86.NDSEmulator.HWController
             if (position != 0) position = position == 2 ? 0 : 2;
             if ((input & 0x80) != 0)
             {
-                int sample = contact;
+                int sample = CurrentSample;
                 bool pressed = (sample & 0x01000000) != 0;
                 result = ((input >> 4) & 7) switch
                 {

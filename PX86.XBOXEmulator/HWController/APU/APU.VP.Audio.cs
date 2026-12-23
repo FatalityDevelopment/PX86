@@ -43,6 +43,7 @@ namespace PX86.XBOXEmulator.HWController
         {
             value = 0;
             if ((uint)bytes > 4 || address > Memory.RAM.SIZE_RAM - (uint)bytes) return -2;
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess((uint)address, bytes, false);
             fixed (byte* backing = ram.MainRAM)
             {
                 byte* p = backing + (int)address;
@@ -425,8 +426,8 @@ namespace PX86.XBOXEmulator.HWController
             // kept and mixed once the guest has unlocked the voice.
             for (int i = 0; i < count; i++)
                 if (voiceLocked[frameVoices[i]]) return 1;
-            // Linked buffered PCM channel pairs have individual buffer bases
-            // but share a frame stride and playback position. Validate the
+            // Linked PCM channel pairs have individual buffer bases or stream
+            // descriptors but share a frame stride and position. Validate the
             // entire group before mixing: advancing the leading voice first
             // must not cause the follower to start at the next frame.
             uint leader = 0xFFFF;
@@ -436,15 +437,14 @@ namespace PX86.XBOXEmulator.HWController
                 if (i == 0 || frameLists[i] != frameLists[i - 1]) leader = 0xFFFF;
                 if (VoiceRead(voice, 4, out uint format) < 0) return -2;
                 if ((format & 0x00400000) == 0) { leader = voice; continue; }
-                // The firmware programs a separate BA for each channel pair,
-                // identical pitch and cursor, and LINKED on pairs after the
-                // first. Stream/ADPCM linkage and differing clocks are not
-                // covered by that buffered PCM case.
+                // For streams VoiceFrame gets the extent from each SSL entry.
+                // Leave the channel offsets and completion notifiers per voice.
+                bool stream = (format & 0x01000000) != 0;
                 uint leaderFormat = 0, leaderPosition = 0;
                 if (VoiceRead(voice, 0x58, out uint position) < 0 ||
                     VoiceRead(voice, 0x5C, out uint end) < 0 ||
                     VoiceRead(voice, 0x7C, out uint pitch) < 0) return -2;
-                bool compatible = leader != 0xFFFF && (format & 0x01200000) == 0 && (format >> 30) != 2;
+                bool compatible = leader != 0xFFFF && (format & 0x00200000) == 0 && (format >> 30) != 2;
                 if (compatible)
                 {
                     if (VoiceRead(leader, 4, out leaderFormat) < 0 ||
@@ -458,9 +458,12 @@ namespace PX86.XBOXEmulator.HWController
                         VoiceRead(voice, 0x10, out uint filterEnv) < 0 || VoiceRead(leader, 0x10, out uint leaderFilterEnv) < 0 ||
                         VoiceRead(voice, 0x14, out uint filterRates) < 0 || VoiceRead(leader, 0x14, out uint leaderFilterRates) < 0 ||
                         VoiceRead(voice, 0x18, out uint misc) < 0 || VoiceRead(leader, 0x18, out uint leaderMisc) < 0) return -2;
-                    compatible = ((format ^ leaderFormat) & 0xF33F0000) == 0 &&
-                        ((position ^ leaderPosition) & 0xFFFFFF) == 0 && end == leaderEnd &&
-                        ((loop ^ leaderLoop) & 0xFFFFFF) == 0 && ((pitch ^ leaderPitch) & 0xFFFF0000) == 0 &&
+                    bool sameSourceTiming = stream
+                        ? ((format ^ leaderFormat) & 0x00800000) == 0 && streamIndex[voice] == streamIndex[leader] &&
+                          streamSegment[voice] == streamSegment[leader] && ((end ^ leaderEnd) & 0xFF000000) == 0
+                        : end == leaderEnd && ((loop ^ leaderLoop) & 0xFFFFFF) == 0;
+                    compatible = sameSourceTiming && ((format ^ leaderFormat) & 0xF33F0000) == 0 &&
+                        ((position ^ leaderPosition) & 0xFFFFFF) == 0 && ((pitch ^ leaderPitch) & 0xFFFF0000) == 0 &&
                         ((env ^ leaderEnv) & 0xFF000000) == 0 && ((state ^ leaderState) & 0x0F040000) == 0 &&
                         filterEnv == leaderFilterEnv && filterRates == leaderFilterRates && ((misc ^ leaderMisc) & 0xFFF) == 0 &&
                         ((counts ^ leaderCounts) & 0xFFFF0000) == 0 && pitchPhase[voice] == pitchPhase[leader] &&

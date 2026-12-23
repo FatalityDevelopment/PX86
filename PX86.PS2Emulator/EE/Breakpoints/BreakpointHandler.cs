@@ -23,25 +23,8 @@ namespace PX86.PS2Emulator.EE
         /*
             Break Point Operations - Handled by the interpreter to not mess up the JIT recompiler
         */
-        [Flags]
-        public enum BPFlags : byte
-        {
-            None = 0,
-            PauseEmulator = 1 << 0,     // Bit 1
-            ConsoleOutput = 1 << 1,     // Bit 2
-            FileOutput = 1 << 2,        // Bit 3
-            RemoteCallback = 1 << 3,      // Bit 4
-            Reserved5 = 1 << 4,         // Bit 5
-            Reserved6 = 1 << 5,         // Bit 6
-            Reserved7 = 1 << 6,         // Bit 7
-            Reserved8 = 1 << 7          // Bit 8
-        }
 
         private uint BPCColor = 0xFF4D9D;
-        public const byte BP_Pause      = 0x01;
-        public const byte BP_RegDump    = 0x02;
-        public const byte BP_StackTrace = 0x03;
-        public const byte BP_MemDump    = 0x04;
 
         public int HandleBreakpoint()
         {
@@ -49,10 +32,16 @@ namespace PX86.PS2Emulator.EE
 
             switch (breakpoint.OpType)
             {
-                case BP_Pause: //------------------------- System pause
+                case BPOperation.Pause: //------------------------- System pause
                     if (CanResume()) return 0;
+                    // Its CDP options (condition, log, hits) may let it run on.
+                    if (GameConsole.ActiveConsole?.Grpc?.BreakpointPasses(0) == true)
+                    {
+                        BreakpointResume = null;
+                        return 0;
+                    }
                     return BreakPointOperation;
-                case BP_RegDump: //------------------------- Register dump
+                case BPOperation.RegDump: //------------------------- Register dump
                     {
                         byte flags = breakpoint.Flags;
 
@@ -79,7 +68,7 @@ namespace PX86.PS2Emulator.EE
 
                         return pause ? BreakPointOperation : 0;
                     }
-                case BP_StackTrace: //------------------------- Stack trace
+                case BPOperation.StackTrace: //------------------------- Stack trace
                     {
                         byte flags = breakpoint.Flags;
 
@@ -106,7 +95,7 @@ namespace PX86.PS2Emulator.EE
 
                         return pause ? BreakPointOperation : 0;
                     }
-                case BP_MemDump: //------------------------- Memory dump
+                case BPOperation.MemDump: //------------------------- Memory dump
                     {
                         byte flags = breakpoint.Flags;
 
@@ -147,11 +136,14 @@ namespace PX86.PS2Emulator.EE
         }
         private bool CanResume()
         {
-            ref BreakpointEntry breakpoint = ref Breakpoints[runState->GlobalIndex];
-
-            breakpoint.Resume = (byte)(1 - breakpoint.Resume);
-            if (breakpoint.Resume == 0) return true;
-
+            // A pausing breakpoint stops once; on resume its opcode runs.
+            BreakpointEntry* entry = Breakpoints + runState->GlobalIndex;
+            if (BreakpointResume == entry)
+            {
+                BreakpointResume = null;
+                return true;
+            }
+            BreakpointResume = entry;
             return false;
         }
         private string TryNextFileName(string fileName)
@@ -179,6 +171,14 @@ namespace PX86.PS2Emulator.EE
             uint* ptr = null;
 
             if (!CachesLive || tlb.TranslateAddress(address, ref bAddr, ref pAddr, ref backing, ref ptr) != 0)
+                return;
+            SetPhysicalBreakpoint(backing, pAddr, breakType, breakFlags);
+        }
+
+        // The breakpoint at a byte offset of executable memory (main RAM, ROM0, expansion RAM).
+        public unsafe void SetPhysicalBreakpoint(uint* backing, uint pAddr, byte breakType, byte breakFlags)
+        {
+            if (!CachesLive)
                 return;
 
             BreakpointEntry* breakpoints;
@@ -214,26 +214,14 @@ namespace PX86.PS2Emulator.EE
             BreakpointCount += (breakType != 0 ? 1 : 0) - (breakpoint.OpType != 0 ? 1 : 0);
             breakpoint.OpType = breakType;
             breakpoint.Flags = breakFlags;
-            breakpoint.Resume = 0;
+            if (BreakpointResume == breakpoints + index) BreakpointResume = null;
             jit[index].cantJIT = true;
             InvalidateCache(index, backing);
 
             if (breakType != 0)
-                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Set: {address:X8} Cache: {cacheName}");
+                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Set: {cacheName}+{pAddr:X8}");
             else
-                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Cleared: {address:X8}");
-        }
-
-        public byte SetBreakpointFlag(byte flags, BPFlags flag, bool enabled = true)
-        {
-            return enabled
-                ? (byte)(flags | (byte)flag)
-                : (byte)(flags & ~(byte)flag);
-        }
-
-        public bool HasBreakpointFlag(byte flags, BPFlags flag)
-        {
-            return flag != BPFlags.None && (flags & (byte)flag) == (byte)flag;
+                ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Cleared: {cacheName}+{pAddr:X8}");
         }
     }
 }

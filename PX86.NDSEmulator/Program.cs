@@ -15,7 +15,7 @@ namespace PX86.NDSEmulator
 {
     public sealed unsafe partial class Program : IConsoleBackend
     {
-        public GrpcAdapter Grpc { get; } = new Debugger.Grpc();
+        public GrpcAdapter Grpc { get; }
 
         public static Program? instance;
 
@@ -26,12 +26,13 @@ namespace PX86.NDSEmulator
         private const int CpuSliceCycles = 128;
         private const long ARM9Clock = 67027964;
         private volatile bool limit = true;
-        private volatile bool paused;
-        private volatile bool running;
+        internal volatile bool paused;
+        internal volatile bool running;
         public bool LiveControlsPaused => paused;
-        private Hardware hw = null!;
+        internal Hardware hw = null!;
         private PPUVulkan renderer = null!;
         internal string loadedGameFile = string.Empty;
+        internal double RateFps, RateVbs;
         private string pendingState = string.Empty;
         private string gameTitle = string.Empty;
         private enum BootMode { Full, Fast, BIOS }
@@ -45,6 +46,7 @@ namespace PX86.NDSEmulator
         {
             instance = this;
             gs = graphics;
+            Grpc = new Debugger.Grpc(this);
         }
 
         public string ReadError() => ErrorMessageString;
@@ -335,11 +337,15 @@ namespace PX86.NDSEmulator
                 {
                     string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(loadedGameFile))));
                     string backupPath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "RomData", hash + ".bin");
+                    // A save the debugger put in for this run, by its own path and hardware.
+                    string backupType = Settings.GetString("backup_type", ConsoleName) ?? Backup.Automatic;
+                    hw.cartridge.backup.UseFile(Settings.GetString("backup_path", ConsoleName), backupType,
+                        Settings.GetString("backup_read_only", ConsoleName) == "1");
                     // Quick Play restores the recorded hardware, even if the ROM's
                     // backup declaration is ambiguous or the manual setting changed.
                     int backupResult = pendingState.Length != 0
                         ? hw.cartridge.backup.PrepareStateLoad(backupPath)
-                        : hw.cartridge.LoadBackup(backupPath, Settings.GetString("backup_type", ConsoleName) ?? Backup.Automatic);
+                        : hw.cartridge.LoadBackup(backupPath, backupType);
                     if (backupResult < 0)
                     {
                         ErrorMessageString = hw.cartridge.backup.Error;
@@ -364,6 +370,8 @@ namespace PX86.NDSEmulator
                 arm9.Reset();
                 arm7.Reset();
                 hw.Reset();
+                Debugger.Debugger.ReapplyBreakpoints();
+                Debugger.MemoryWatches.Rebind(this);
                 limit = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
                 if (renderer != null) renderer.Reset(coldStart);
                 if (pendingState.Length != 0)
@@ -437,6 +445,37 @@ namespace PX86.NDSEmulator
             return result;
         }
 
+        private int PauseEmulator()
+        {
+            if (hw.cartridge.backup.Flush() < 0)
+            {
+                ErrorMessageString = hw.cartridge.backup.Error;
+                return -2;
+            }
+            hw.spi.touchscreen.Release();
+            renderer.Stop();
+            if (renderer.Result < 0)
+            {
+                ErrorMessageString = "Nintendo DS Vulkan: " + renderer.ErrorContext;
+                return -2;
+            }
+            paused = true;
+            GameConsole.Audio.Clear();
+            return 0;
+        }
+
+        // A save or load, while running (the commands below) or paused (the host's command).
+        bool IConsoleBackend.TransferState(string path, bool save)
+        {
+            if (save) return SaveStates.SaveState.Save(path, hw);
+            renderer.Reset();
+            if (!SaveStates.SaveState.Load(path, hw)) return false;
+            Debugger.Debugger.ReapplyBreakpoints();
+            Debugger.MemoryWatches.Rebind(this);
+            GameConsole.Audio.Clear();
+            return true;
+        }
+
         private int RunEmulator()
         {
             long origin = Stopwatch.GetTimestamp();
@@ -457,21 +496,7 @@ namespace PX86.NDSEmulator
                 {
                     case CrossThreadCMD.CMD.Pause:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (hw.cartridge.backup.Flush() < 0)
-                        {
-                            ErrorMessageString = hw.cartridge.backup.Error;
-                            return -2;
-                        }
-                        hw.spi.touchscreen.Release();
-                        renderer.Stop();
-                        if (renderer.Result < 0)
-                        {
-                            ErrorMessageString = "Nintendo DS Vulkan: " + renderer.ErrorContext;
-                            return -2;
-                        }
-                        paused = true;
-                        GameConsole.Audio.Clear();
-                        return 0;
+                        return PauseEmulator();
                     case CrossThreadCMD.CMD.Stop:
                     case CrossThreadCMD.CMD.Exit:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
@@ -485,7 +510,7 @@ namespace PX86.NDSEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        if (SaveStates.SaveState.Save(path, hw))
+                        if (CrossThreadCMD.TransferState(this, path, true))
                         {
                             SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state saved: " + path);
@@ -510,10 +535,8 @@ namespace PX86.NDSEmulator
                     {
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
-                        renderer.Reset();
-                        if (SaveStates.SaveState.Load(path, hw))
+                        if (CrossThreadCMD.TransferState(this, path, false))
                         {
-                            GameConsole.Audio.Clear();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state loaded: " + path);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "NDS state load failed: " + path);
@@ -543,7 +566,21 @@ namespace PX86.NDSEmulator
                 bool measure = SystemMetrics.Enabled;
                 long stamp = measure ? Stopwatch.GetTimestamp() : 0;
                 arm9.tlb.LastAccessWidth = 0;
-                long result = arm9.RunX(CpuSliceCycles);
+                if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(this);
+                Debugger.MemoryWatches.ClearHit();
+                // The instruction a memory watch stopped runs once past its watches first.
+                long result = Debugger.MemoryWatches.StoppedCpu >= 0 ? Debugger.MemoryWatches.StepPastStop(this) : 0;
+                long started = arm9.runState->Count;
+                if (result >= 0) result = arm9.RunX(CpuSliceCycles);
+                // A memory watch's CDP options (condition, log, hits) may let the CPU run on: past
+                // that instruction, for the rest of the slice.
+                while (result == ARM9Processor.BreakPointOperation && Grpc.WatchPasses())
+                {
+                    result = Debugger.MemoryWatches.StepPastStop(this, one: true);
+                    long left = CpuSliceCycles - (arm9.runState->Count - started);
+                    if (result >= 0 && left > 0) result = arm9.RunX(left);
+                }
+                if (result == ARM9Processor.BreakPointOperation) return PauseEmulator();
                 if (result < 0)
                 {
                     ErrorMessageString = arm9.LastError;
@@ -559,7 +596,15 @@ namespace PX86.NDSEmulator
                 }
                 if (measure) { long t = Stopwatch.GetTimestamp(); ticks9 += t - stamp; stamp = t; }
                 arm7.tlb.LastAccessWidth = 0;
+                started = arm7.runState->Count;
                 result = arm7.RunX(CpuSliceCycles / 2);
+                while (result == ARM7Processor.BreakPointOperation && Grpc.WatchPasses())
+                {
+                    result = Debugger.MemoryWatches.StepPastStop(this, one: true);
+                    long left = CpuSliceCycles / 2 - (arm7.runState->Count - started);
+                    if (result >= 0 && left > 0) result = arm7.RunX(left);
+                }
+                if (result == ARM7Processor.BreakPointOperation) return PauseEmulator();
                 if (result < 0)
                 {
                     ErrorMessageString = arm7.LastError;
@@ -581,6 +626,8 @@ namespace PX86.NDSEmulator
                 }
                 if (hw.ppu.Frames != frame)
                     renderer.QueueFrame();
+                // A device's access hit a memory watch during the slice.
+                if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
                 if (measure) ticksHW += Stopwatch.GetTimestamp() - stamp;
                 scheduledCycles += CpuSliceCycles;
 
@@ -602,6 +649,7 @@ namespace PX86.NDSEmulator
                     double vbs = (vblanks - rateVBlanks) / seconds;
                     double fps = (frames - rateFrames) / seconds;
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = fps; RateVbs = vbs;
                     if (SystemMetrics.Enabled)
                         gs.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, count9 - rateARM9, count7 - rateARM7,
                             limit, arm9, arm7, hw, ticks9, ticks7, ticksHW,

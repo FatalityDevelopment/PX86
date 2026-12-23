@@ -195,18 +195,27 @@ namespace PX86.PS2Emulator.EE
             // Kind 2: where the op's direct access begins, for an EE hardware access the
             // rare path finds is plain storage (0 = none).
             public int FastAt;
+            // Kind 2 plain widths: the direct access a watched
+            // RAM page's access goes back to when the watch bitmap passes it (0 = none).
+            public int WatchAt;
+            // The instruction a watch hit stops on -- the op, or the branch whose
+            // delay slot it is -- and the cycles retired past that point (the branch's).
+            public int WatchStopIndex;
+            public int WatchStopBack;
             // Kind 1 from a reused base's range check: 1 + the index of the op's special
             // (hardware) path, which the resolve sends a ramType > CACHED page to (0 = none).
             public int SpecialPlusOne;
-            // Kind 10: VU0 flag-cycle advances still pending at the op (added before the
+            // Kind 11: VU0 flag-cycle advances still pending at the op (added before the
             // exception, as each earlier macro would have added its own).
-            public int PendingFlagCycle;
             // Kind 2/3: the common path tested ramType in the MapEntry (R10) without loading
             // it; the rare path loads it into its register first.
             public bool ReloadRamType;
             // Kind 1: the op computed its address in ECX (no RDX copy); ECX is vAddr - the
             // slot's vBase at the range check, so the resolve first rebuilds RDX = vAddr.
             public bool AddrInRcx;
+            // Kind 9 and its Kind 2: the direct load addresses the page as RCX + RDX (RDX the
+            // virtual address); a rare path that resolved R11 + RCX moves it there first.
+            public bool HostInRcx;
         }
 
         public readonly DeferredMemoryPath[] DeferredMemoryPaths = new DeferredMemoryPath[8192];
@@ -436,6 +445,26 @@ namespace PX86.PS2Emulator.EE
                 Code[pos + 3] = (byte)(value >> 24);
             }
         }
+
+        // A short jump to a label known to lie within 127 bytes. ccOpcode: the near form's
+        // second byte (0x80-0x8F).
+        public int JccRel8Placeholder(byte ccOpcode)
+        {
+            U8((byte)(ccOpcode - 0x10));
+            U8(0);
+            return Position - 1;
+        }
+
+        public void PatchRel8(int rel8Pos, int targetPos)
+        {
+            int distance = targetPos - (rel8Pos + 1);
+            if (distance < sbyte.MinValue || distance > sbyte.MaxValue)
+                throw new InvalidOperationException($"Short jump out of range ({distance}).");
+            Code[rel8Pos] = (byte)distance;
+        }
+
+        // The conditional near jump whose placeholder this is, taken on the opposite condition.
+        public void InvertJccRel32(int rel32Pos) => Code[rel32Pos - 1] ^= 1;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void PatchRel32(int rel32Pos, int targetPos)
@@ -1906,6 +1935,13 @@ namespace PX86.PS2Emulator.EE
 
         // or dword [base + disp], src
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Sub32MemReg(X64Reg baseReg, int disp, X64Reg src)
+        {
+            Rex(false, src, baseReg);
+            U8(0x29);
+            ModRmDisp32(Low3(src), baseReg, disp);
+        }
+
         public void Or32MemReg(X64Reg baseReg, int disp, X64Reg src)
         {
             Rex(false, src, baseReg);
@@ -2102,6 +2138,10 @@ namespace PX86.PS2Emulator.EE
         public void Subss(byte dstXmm, byte srcXmm) => XmmRegOp(0xF3, 0x5C, dstXmm, srcXmm);
         public void Mulss(byte dstXmm, byte srcXmm) => XmmRegOp(0xF3, 0x59, dstXmm, srcXmm);
 
+        public void AddssMem(byte dstXmm, X64Reg baseReg, int disp) => XmmMemOp(0xF3, 0x58, dstXmm, baseReg, disp);
+        public void SubssMem(byte dstXmm, X64Reg baseReg, int disp) => XmmMemOp(0xF3, 0x5C, dstXmm, baseReg, disp);
+        public void MulssMem(byte dstXmm, X64Reg baseReg, int disp) => XmmMemOp(0xF3, 0x59, dstXmm, baseReg, disp);
+
         public void Addps(byte dstXmm, byte srcXmm) => XmmRegOp(0x00, 0x58, dstXmm, srcXmm);
         public void Subps(byte dstXmm, byte srcXmm) => XmmRegOp(0x00, 0x5C, dstXmm, srcXmm);
         public void Mulps(byte dstXmm, byte srcXmm) => XmmRegOp(0x00, 0x59, dstXmm, srcXmm);
@@ -2260,13 +2300,86 @@ namespace PX86.PS2Emulator.EE
             U8(imm);
         }
 
-        // The FMAC adder alignment (see VU1_JITx86.AlignAddends) in VEX forms: no register
-        // copies, one mask for both addends. Per lane the addend with the smaller exponent
-        // shifts by d = |e_a - e_b| and keeps ~(d > 23 << 23) & cvttps2dq(-2^d); the other
-        // keeps everything -- bit for bit the SSE sequence's (d >= 24 << 23) zeroing and keep
-        // mask per addend (d = max(e_other - e_self, 0) there), as d is a multiple of 1 << 23
-        // and the mask for d = 0 is all ones. Constants at constBase: +eOff 0x7F800000,
-        // +negOff -1.0f, +zeroOff 0, +c23Off 23 << 23 (each four lanes).
+        public void Vandps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x54, dst, src1, src2);
+        public void Vaddps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x58, dst, src1, src2);
+        public void Vmulps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x59, dst, src1, src2);
+        public void Vsubps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x5C, dst, src1, src2);
+        public void Vpcmpgtd(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0x66, dst, src1, src2);
+        public void Vpxor(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xEF, dst, src1, src2);
+        public void VpminsdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(2, 1, 0x39, dst, src1, b, disp);
+        public void VpminudMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(2, 1, 0x3B, dst, src1, b, disp);
+        public void VpacksswbMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0x63, dst, src1, b, disp);
+        // blendvps dst, src: src's lanes where XMM0's sign bits are set (SSE4.1).
+        public void Blendvps(byte dst, byte src) => XmmReg38Op(0x14, dst, src);
+        public void Orps(byte dstXmm, byte srcXmm) => XmmRegOp(0x00, 0x56, dstXmm, srcXmm);
+        public void VmulpsMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 0, 0x59, dst, src1, b, disp);
+        public void VbroadcastssMem(byte dst, X64Reg b, int disp) => VexRRM(2, 1, 0x18, dst, 0, b, disp);
+        // VBLENDPS dst, src1, [b + disp], imm: the memory's lane i where imm bit i is set.
+        public void VblendpsMem(byte dst, byte src1, X64Reg b, int disp, byte imm)
+        {
+            VexRRM(3, 1, 0x0C, dst, src1, b, disp);
+            U8(imm);
+        }
+        // VCMPEQPS dst, src1, [b + disp].
+        public void VcmpeqpsMem(byte dst, byte src1, X64Reg b, int disp)
+        {
+            VexRRM(1, 0, 0xC2, dst, src1, b, disp);
+            U8(0);
+        }
+        // VPCMPEQD dst, src1, [b + disp].
+        public void VpcmpeqdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0x76, dst, src1, b, disp);
+        // VBLENDVPS dst, whenClear, whenSet, mask: per lane by the mask's sign bit.
+        public void Vblendvps(byte dst, byte whenClear, byte whenSet, byte mask)
+        {
+            VexRRR(3, 1, 0x4A, dst, whenClear, whenSet);
+            U8((byte)(mask << 4));
+        }
+
+        // The keep mask of the FMAC adder alignment (see VU1_JITx86.AlignAddends). Per lane
+        // the addend with the smaller exponent shifts by d = |e_a - e_b| and keeps
+        // ~(d > 23 << 23) & cvttps2dq(-2^d) (d is a multiple of 1 << 23; all ones for d = 0);
+        // the other keeps everything. mask = that keep mask, sign = e_a - e_b (negative where
+        // a is the smaller). Constants at constBase: +eOff 0x7F800000, +negOff -1.0f,
+        // +c23Off 23 << 23 (each four lanes).
+        private void AlignMaskAvx(byte a, byte b, byte t1, byte mask, byte sign, X64Reg constBase,
+            int eOff, int negOff, int c23Off)
+        {
+            VpandMem(t1, a, constBase, eOff);
+            VpandMem(mask, b, constBase, eOff);
+            Vpsubd(sign, t1, mask);
+            Vpabsd(mask, sign);
+            VpcmpgtdMem(t1, mask, constBase, c23Off);
+            VpadddMem(mask, mask, constBase, negOff);
+            Vcvttps2dq(mask, mask);
+            Vpandn(mask, t1, mask);
+        }
+
+        // dst = a + b through the aligned adder. Addition commutes, so the pair is sorted by
+        // exponent and only the smaller addend masked. a and b are left alone (dst may be either, or t1).
+        public void AddAlignedAvx(byte dst, byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
+            int eOff, int negOff, int c23Off)
+        {
+            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, negOff, c23Off);
+            Vblendvps(t1, b, a, t3);     // the smaller
+            Vandps(t1, t1, t2);
+            Vblendvps(t2, a, b, t3);     // the larger
+            Vaddps(dst, t2, t1);
+        }
+
+        // dst = a - b through the aligned adder; a and b are left alone (dst may be either, or t1).
+        public void SubAlignedAvx(byte dst, byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
+            int eOff, int negOff, int c23Off)
+        {
+            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, negOff, c23Off);
+            Vandps(t1, a, t2);
+            Vblendvps(t1, a, t1, t3);
+            Vandps(t2, b, t2);
+            Vblendvps(t2, t2, b, t3);
+            Vsubps(dst, t1, t2);
+        }
+
+        // The alignment alone, for callers that add afterwards: both addends in place, one
+        // mask for both, no register copies.
         public void AlignAddendsAvx(byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
             int eOff, int negOff, int zeroOff, int c23Off)
         {

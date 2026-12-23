@@ -508,11 +508,15 @@ namespace PX86
             // Reuse the same 16 MB managed/mapped staging surfaces. Per-frame
             // painting does not allocate a new full-screen bitmap or GDI HDC.
             PrepareAtlas(canvas, out int rows);
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
-            if (acquired == VkResult.NotReady || acquired == VkResult.Timeout) return;
-            if (acquired == VkResult.ErrorOutOfDateKHR) { swapchainDirty = true; return; }
-            if (acquired != VkResult.Success && acquired != VkResult.SuboptimalKHR) Check(acquired, "vkAcquireNextImageKHR(UI GPU)");
-            if (acquired == VkResult.SuboptimalKHR) swapchainDirty = true;
+            uint imageIndex = (uint)slot;
+            if (!offscreen)
+            {
+                VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out imageIndex);
+                if (acquired == VkResult.NotReady || acquired == VkResult.Timeout) return;
+                if (acquired == VkResult.ErrorOutOfDateKHR) { swapchainDirty = true; return; }
+                if (acquired != VkResult.Success && acquired != VkResult.SuboptimalKHR) Check(acquired, "vkAcquireNextImageKHR(UI GPU)");
+                if (acquired == VkResult.SuboptimalKHR) swapchainDirty = true;
+            }
 
 
             Check(api.vkResetCommandPool(commandPools[slot], VkCommandPoolResetFlags.None), "vkResetCommandPool(UI GPU)");
@@ -607,25 +611,27 @@ namespace PX86
                 api.vkCmdDraw(cmd, 6, 1, 0, 0);
             }
             api.vkCmdEndRendering(cmd);
-            ImageBarrier(cmd, swapchainImages[imageIndex], VkImageLayout.ColorAttachmentOptimal, VkImageLayout.PresentSrcKHR,
-                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None);
+            if (!Capture.TryPresentHost(cmd, swapchainImages[imageIndex], offscreen ? VkImageLayout.TransferSrcOptimal : VkImageLayout.PresentSrcKHR) && !offscreen)
+                ImageBarrier(cmd, swapchainImages[imageIndex], VkImageLayout.ColorAttachmentOptimal, VkImageLayout.PresentSrcKHR,
+                    VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                    VkPipelineStageFlags2.None, VkAccessFlags2.None);
             Check(api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(UI GPU)");
 
             ulong value = submittedFrames + 1;
             var acquireWait = new VkSemaphoreSubmitInfo { semaphore = acquireSemaphores[slot], stageMask = VkPipelineStageFlags2.ColorAttachmentOutput | VkPipelineStageFlags2.Copy };
             var signals = stackalloc VkSemaphoreSubmitInfo[2];
-            signals[0] = new VkSemaphoreSubmitInfo { semaphore = presentSemaphores[imageIndex], stageMask = VkPipelineStageFlags2.AllCommands };
-            signals[1] = new VkSemaphoreSubmitInfo { semaphore = timeline, value = value, stageMask = VkPipelineStageFlags2.AllCommands };
+            signals[0] = new VkSemaphoreSubmitInfo { semaphore = timeline, value = value, stageMask = VkPipelineStageFlags2.AllCommands };
+            if (!offscreen) signals[1] = new VkSemaphoreSubmitInfo { semaphore = presentSemaphores[imageIndex], stageMask = VkPipelineStageFlags2.AllCommands };
             var commandInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
             var submit = new VkSubmitInfo2
             {
-                waitSemaphoreInfoCount = 1, pWaitSemaphoreInfos = &acquireWait,
+                waitSemaphoreInfoCount = offscreen ? 0u : 1, pWaitSemaphoreInfos = &acquireWait,
                 commandBufferInfoCount = 1, pCommandBufferInfos = &commandInfo,
-                signalSemaphoreInfoCount = 2, pSignalSemaphoreInfos = signals,
+                signalSemaphoreInfoCount = offscreen ? 1u : 2, pSignalSemaphoreInfos = signals,
             };
-            Check(api.vkQueueSubmit2(queue, submit, VkFence.Null), "vkQueueSubmit2(UI GPU)");
+            Check(Capture.Submit(api, queue, submit, VkFence.Null), "vkQueueSubmit2(UI GPU)");
             submittedFrames = value;
+            if (offscreen) return;
             VkResult present = api.vkQueuePresentKHR(queue, presentSemaphores[imageIndex], swapchain, imageIndex);
             if (present == VkResult.ErrorOutOfDateKHR || present == VkResult.SuboptimalKHR)
                 swapchainDirty = true;

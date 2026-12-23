@@ -174,6 +174,11 @@ namespace PX86.SEGASaturnEmulator.HWController
             if (offset < 0x80000)
             {
                 if (offset + width > RAM.SIZE_VDP1_VRAM) return -2;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VDP1, offset, width, false);
+                    if (watch < 0) return watch;
+                }
                 byte* p = RAM.VDP1_VRAM;
                 byte* b = p + offset;
                 switch (width)
@@ -237,6 +242,11 @@ namespace PX86.SEGASaturnEmulator.HWController
             if (offset < 0x80000)
             {
                 if (offset + width > RAM.SIZE_VDP1_VRAM) return -2;
+                if (Debugger.MemoryWatches.VideoActive)
+                {
+                    int watch = Debugger.MemoryWatches.Test(Debugger.MemoryWatches.VDP1, offset, width, true, value);
+                    if (watch < 0) return watch;
+                }
                 if (packetCount != 0)
                 {
                     int flush = FlushDraws();

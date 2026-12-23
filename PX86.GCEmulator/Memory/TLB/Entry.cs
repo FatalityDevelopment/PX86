@@ -74,7 +74,7 @@ namespace PX86.GCEmulator.Memory
         {
             for (int page = 0; page < physicalWriteTable.Length; page++)
                 if (physicalWriteTable[page].mem32 != null && physicalWriteTable[page].ramType != RAM_TYPE_HW &&
-                    !GpuPendingPage((uint)page))
+                    !GpuPendingPage((uint)page) && !WatchedPage((uint)page, true))
                     physicalWriteTable[page].flags &= ~FLAG_SLOW;
             InvalidateDataTranslations();
         }
@@ -84,6 +84,26 @@ namespace PX86.GCEmulator.Memory
         // and stores take the software path, whose Translate() resolves the copy.
         private static bool GpuPendingPage(uint physicalPage) =>
             physicalPage < RAM.GX_RAM_PAGE_COUNT && RAM.GpuPendingPages[physicalPage] != 0;
+        // A debugger memory watch covers bytes of this main RAM page (Debugger.MemoryWatches):
+        // its read (or write) views keep FLAG_SLOW, so every access takes Translate's watch test.
+        private static bool WatchedPage(uint physicalPage, bool write) =>
+            physicalPage < Debugger.MemoryWatches.PageCount &&
+            (Debugger.MemoryWatches.Pages[physicalPage] & (write ? Debugger.MemoryWatches.WritePage : Debugger.MemoryWatches.ReadPage)) != 0;
+
+        // The watched bits of a main RAM page changed: its physical views again, from what keeps a
+        // page slow (device, compiled code, pending EFB copy, watch). Translated entries are
+        // refilled by the caller's InvalidateDataTranslations.
+        internal void RefreshWatchPage(uint physicalPage)
+        {
+            ref MapEntry read = ref physicalReadTable[physicalPage];
+            ref MapEntry write = ref physicalWriteTable[physicalPage];
+            if (read.mem32 == null || read.ramType == RAM_TYPE_HW) return;
+            bool pending = GpuPendingPage(physicalPage);
+            bool code = CodePageMap != null && CodePageMap[physicalPage] != 0;
+            read.flags = pending || WatchedPage(physicalPage, false) ? read.flags | FLAG_SLOW : read.flags & ~FLAG_SLOW;
+            write.flags = pending || code || WatchedPage(physicalPage, true) ? write.flags | FLAG_SLOW : write.flags & ~FLAG_SLOW;
+        }
+
         // Translated read entries filled per physical page, as for writes.
         private readonly uint[] readAliases = new uint[(1 << 20) * 2];
         private readonly bool[] readAliasOverflow = new bool[1 << 20];
@@ -108,13 +128,14 @@ namespace PX86.GCEmulator.Memory
         {
             physicalPage &= 0xFFFFF;
             bool code = CodePageMap != null && CodePageMap[physicalPage] != 0;
+            bool readWatched = WatchedPage(physicalPage, false), writeSlow = code || WatchedPage(physicalPage, true);
             if (physicalReadTable[physicalPage].ramType != RAM_TYPE_HW)
             {
-                physicalReadTable[physicalPage].flags &= ~FLAG_SLOW;
-                if (!code) physicalWriteTable[physicalPage].flags &= ~FLAG_SLOW;
+                if (!readWatched) physicalReadTable[physicalPage].flags &= ~FLAG_SLOW;
+                if (!writeSlow) physicalWriteTable[physicalPage].flags &= ~FLAG_SLOW;
             }
-            SetAliasFlags(readAliases, table, physicalPage, true, clear: true);
-            SetAliasFlags(writeAliases, writeTable, physicalPage, !code, clear: true);
+            SetAliasFlags(readAliases, table, physicalPage, !readWatched, clear: true);
+            SetAliasFlags(writeAliases, writeTable, physicalPage, !writeSlow, clear: true);
         }
 
         private void SetAliasFlags(uint[] aliases, MapEntry[] view, uint physicalPage, bool apply, bool clear = false)

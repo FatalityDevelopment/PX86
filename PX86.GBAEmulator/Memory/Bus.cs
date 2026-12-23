@@ -11,13 +11,15 @@ namespace PX86.GBAEmulator.Memory
         public byte* mem8;
         public int pBase;
         public byte ramType;
+        // A page holding watched bytes is Watched (Debugger.MemoryWatches); its own type is here.
+        public byte watchType;
     }
 
     public sealed unsafe partial class Bus : IDisposable
     {
         public const byte Unmapped = 0, Bios = 1, WorkRAM = 2, InternalRAM = 3;
         public const byte Hardware = 4, PaletteRAM = 5, VideoRAM = 6, ObjectRAM = 7;
-        public const byte ROM = 8, SaveRAM = 9;
+        public const byte ROM = 8, SaveRAM = 9, Watched = 10;
 
         public readonly MapEntry[] table = new MapEntry[0x10000];
         private readonly List<GCHandle> pins = new();
@@ -121,7 +123,8 @@ namespace PX86.GBAEmulator.Memory
             }
         }
 
-        public void Reset()
+        // count: the CPU's cycle count the devices start at. The firmware's own reset keeps it running.
+        public void Reset(long count = 0)
         {
             new Span<byte>(RAM.EWRAM, RAM.SIZE_EWRAM).Clear();
             new Span<byte>(RAM.IWRAM, RAM.SIZE_IWRAM).Clear();
@@ -130,11 +133,11 @@ namespace PX86.GBAEmulator.Memory
             new Span<byte>(RAM.OAM, RAM.SIZE_OAM).Clear();
             Array.Clear(Registers);
 
-            clock = 0;
+            clock = count;
             soundEventClock = -1;
             prefetchAddress = 0;
             prefetchCount = prefetchPhase = 0;
-            prefetchClock = 0;
+            prefetchClock = count;
             OpenBus = 0;
             BIOSLatch = 0;
             cpuio.Reset();
@@ -144,6 +147,7 @@ namespace PX86.GBAEmulator.Memory
             timers.Reset();
             apu.Reset();
             ppu.Reset();
+            controllers.Inject(0, 0);
         }
 
         // Recalculate cartridge wait states only when WAITCNT changes.
@@ -262,7 +266,9 @@ namespace PX86.GBAEmulator.Memory
             }
 
             ref MapEntry entry = ref table[(aligned >> 12) & 0xffff];
-            switch (entry.ramType)
+            byte type = entry.ramType;
+            if (type == Watched) type = Debugger.MemoryWatches.Read(cpu, ref entry, address, aligned, bits, register, instruction);
+            switch (type)
             {
                 case Bios:
                     if (cpu.runState->Address < 0x4000)
@@ -315,7 +321,7 @@ namespace PX86.GBAEmulator.Memory
                     break;
 
                 default:
-                    int mask = entry.ramType is PaletteRAM or ObjectRAM ? 0x3ff : 0xfff;
+                    int mask = type is PaletteRAM or ObjectRAM ? 0x3ff : 0xfff;
                     byte* pointer = entry.mem8 + entry.pBase + (aligned & (uint)mask);
                     value = bits == 32 ? *(uint*)pointer : bits == 16 ? *(ushort*)pointer : *pointer;
                     break;
@@ -349,43 +355,45 @@ namespace PX86.GBAEmulator.Memory
             uint value = cpu.GPr[register].u32;
             uint aligned = bits == 32 ? address & ~3u : bits == 16 ? address & ~1u : address;
             ref MapEntry entry = ref table[aligned >> 12];
+            byte type = entry.ramType;
+            if (type == Watched) type = Debugger.MemoryWatches.Write(cpu, ref entry, address, aligned, bits, register);
 
-            if (entry.ramType == ROM && bits == 16 && cartridge.IsEEPROM(address))
+            if (type == ROM && bits == 16 && cartridge.IsEEPROM(address))
             {
                 cartridge.WriteEEPROM(value, cpu.runState->Count);
                 return 0;
             }
 
-            if (entry.ramType == Hardware)
+            if (type == Hardware)
             {
                 WriteHardware(cpu, aligned, value, bits);
                 return 0;
             }
 
-            if (entry.ramType == SaveRAM)
+            if (type == SaveRAM)
             {
                 int shift = (int)(address & (uint)(bits / 8 - 1)) * 8;
                 cartridge.WriteSave(address, (byte)(value >> shift));
                 return 0;
             }
 
-            if (entry.ramType is Unmapped or Bios or ROM)
+            if (type is Unmapped or Bios or ROM)
                 return 0;
-            if (bits == 8 && entry.ramType == ObjectRAM)
+            if (bits == 8 && type == ObjectRAM)
                 return 0;
 
-            if (bits == 8 && entry.ramType == VideoRAM &&
+            if (bits == 8 && type == VideoRAM &&
                 entry.pBase + (aligned & 0xFFF) >= ((Registers[0] & 7) >= 3 ? 0x14000 : 0x10000))
                 return 0;
 
-            if (bits == 8 && entry.ramType is PaletteRAM or VideoRAM)
+            if (bits == 8 && type is PaletteRAM or VideoRAM)
             {
                 aligned &= ~1u;
                 value = (value & 255) * 0x101;
                 bits = 16;
             }
 
-            int mask = entry.ramType is PaletteRAM or ObjectRAM ? 0x3ff : 0xfff;
+            int mask = type is PaletteRAM or ObjectRAM ? 0x3ff : 0xfff;
             byte* pointer = entry.mem8 + entry.pBase + (aligned & (uint)mask);
             if (bits == 32)
                 *(uint*)pointer = value;

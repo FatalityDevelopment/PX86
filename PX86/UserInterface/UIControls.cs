@@ -114,6 +114,8 @@ namespace PX86
         public Action? Callback;
         public bool MenuStyle;
         public bool Compact;
+        public uint? Light; // A status light before the caption; both are centered.
+        private (string Caption, int Width, float Text) measured;
 
         public UIButton(string caption, UIRect bounds, Action? callback = null) : base(bounds)
         {
@@ -127,6 +129,18 @@ namespace PX86
             {
                 canvas.DrawLine(Bounds.X + 19, Bounds.Y + Bounds.Height / 2,
                     Bounds.X + Bounds.Width - 19, Bounds.Y + Bounds.Height / 2, 0x00483B32, 1);
+                return;
+            }
+            if (Light is uint light)
+            {
+                canvas.DrawMenuButton(string.Empty, Bounds, hovered && Enabled, Enabled, bar: false);
+                if (measured.Caption != Caption || measured.Width != canvas.PixelWidth)
+                    measured = (Caption, canvas.PixelWidth, canvas.TextOffsets(Caption, 13)[^1]);
+                float x = Bounds.X + (Bounds.Width - measured.Text - 15) / 2, y = Bounds.Y + Bounds.Height / 2;
+                uint color = Enabled ? light : 0x00746C66u;
+                canvas.Fill(new UIRect(x + 1, y - 3.5f, 8, 8), color, 8);
+                canvas.DrawText(Caption, new UIRect(x + 15, Bounds.Y, measured.Text + 4, Bounds.Height), 13, false,
+                    !Enabled ? 0x00746C66u : hovered ? 0x00F8D5AEu : 0x00E8DED2u, true);
                 return;
             }
             if (MenuStyle) canvas.DrawMenuButton(Caption, Bounds, hovered && Enabled, Enabled, Compact);

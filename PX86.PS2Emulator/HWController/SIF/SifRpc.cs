@@ -1065,7 +1065,10 @@ namespace PX86.PS2Emulator.HWController
         private static uint Read32(uint addr, bool eeMemory)
         {
             if (eeMemory)
+            {
+                global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                 return RAM.EE[(addr & 0x01FFFFFFu) >> 2];
+            }
 
             return RAM.IOP[(addr & 0x001FFFFFu) >> 2];
         }

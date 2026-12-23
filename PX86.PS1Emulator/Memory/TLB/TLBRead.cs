@@ -33,6 +33,18 @@ namespace PX86.PS1Emulator.Memory
                 return Processor.EXC_BusError_Data;
             }
 
+            // A memory watch on these bytes stops the CPU before the access (a misaligned
+            // access raises its address error first).
+            if (Debugger.MemoryWatches.Active && ramType != RAM_TYPE_HW)
+            {
+                int width = bits is 8 or 9 ? 1 : bits is 16 or 17 ? 2 : 4;
+                uint at = bits < 0 ? pAddr & ~3u : pAddr;
+                if (bits < 0 || (memAddr & (uint)(width - 1)) == 0)
+                {
+                    int watched = Debugger.MemoryWatches.Check(mem8 + at, width, false);
+                    if (watched != 0) return watched;
+                }
+            }
             bool isHwRead = ramType == RAM_TYPE_HW;
 
             switch (bits)

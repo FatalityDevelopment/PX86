@@ -74,9 +74,14 @@ namespace PX86.PS2Emulator.HWController
             Rpc.Reset();
         }
 
-        internal static uint ReadFromEE(uint addr) => RAM.EE[(addr & 0x01FFFFFF) >> 2];
+        internal static uint ReadFromEE(uint addr)
+        {
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.EE + (addr & 0x01FFFFFC), 4, false);
+            return RAM.EE[(addr & 0x01FFFFFF) >> 2];
+        }
         internal static void WriteToEE(uint addr, uint value, [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
         {
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.EE + (addr & 0x01FFFFFC), 4, true);
             RAM.EE[(addr & 0x01FFFFFF) >> 2] = value;
             InvalidateEeRange(addr, 4);
             DmaTrace.Record(addr, 4, value, DmaTrace.SrcWord, file, line);
@@ -99,10 +104,15 @@ namespace PX86.PS2Emulator.HWController
                 PX86.PS2Emulator.HWController.X86.NativeHelpers.InvalidateEeRam(0u, (remaining + 3u) >> 2);
         }
 
-        internal static uint ReadFromIOP(uint addr) => RAM.IOP[(addr & 0x001FFFFF) >> 2];
+        internal static uint ReadFromIOP(uint addr)
+        {
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + (addr & 0x001FFFFC), 4, false);
+            return RAM.IOP[(addr & 0x001FFFFF) >> 2];
+        }
         internal static void WriteToIOP(uint addr, uint value, [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
         {
             uint masked = addr & 0x001FFFFF;
+            global::PX86.PS2Emulator.Debugger.MemoryWatches.DmaAccess((byte*)RAM.IOP + (masked & ~3u), 4, true);
             RAM.IOP[masked >> 2] = value;
             InvalidateIopRange(masked, 4);
             DmaTrace.NoteWord(RAM.IOP, masked, 4, value, file, line);
@@ -124,6 +134,7 @@ namespace PX86.PS2Emulator.HWController
             if (cmdData == 0 || cmdData > 0x01FFFFE0u)
                 return;
 
+            global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
             uint sregsPtr = RAM.EE[((cmdData + 0x1Cu) & 0x01FFFFFFu) >> 2] & 0x01FFFFFFu;
             if (sregsPtr == 0 || sregsPtr > 0x01FFFF80u)
                 return;
