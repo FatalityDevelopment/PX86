@@ -156,311 +156,318 @@ namespace PX86.PS2Emulator.Memory
                     u32 = (mem32[wordAddr >> 2] & ~laneMask) | ((lane << laneShift) & laneMask);
                 }
 
-                switch (wordAddr)
-                {
-                    case 0x0000:
-                    case 0x0010:
-                    case 0x0020:
-                    case 0x0030: // Timer0 COUNT/MODE/COMP/HOLD
-                    case 0x0800:
-                    case 0x0810:
-                    case 0x0820:
-                    case 0x0830: // Timer1
-                    case 0x1000:
-                    case 0x1010:
-                    case 0x1020:
-                    case 0x1030: // Timer2
-                    case 0x1800:
-                    case 0x1810:
-                    case 0x1820:
-                    case 0x1830: // Timer3
-                        EETimers.Write32(wordAddr, u32);
-                        break;
+                HW_Write_EE32(cpu, wordAddr, u32, mem32);
+            }
+        }
 
-                    case 0x2000: // IPU_CMD
-                    case 0x2010: // IPU_CTRL / STATUS
-                    case 0x7010: // IPU FIFO/table
-                        IPU.Write32Static(wordAddr, u32);
-                        break;
+        // One whole 32-bit register write: what every store above comes down to, and what
+        // SWC1 is outright -- the bus does not know which register file the word came from.
+        public unsafe void HW_Write_EE32(EE.EE cpu, uint wordAddr, uint u32, uint* mem32)
+        {
+            switch (wordAddr)
+            {
+                case 0x0000:
+                case 0x0010:
+                case 0x0020:
+                case 0x0030: // Timer0 COUNT/MODE/COMP/HOLD
+                case 0x0800:
+                case 0x0810:
+                case 0x0820:
+                case 0x0830: // Timer1
+                case 0x1000:
+                case 0x1010:
+                case 0x1020:
+                case 0x1030: // Timer2
+                case 0x1800:
+                case 0x1810:
+                case 0x1820:
+                case 0x1830: // Timer3
+                    EETimers.Write32(wordAddr, u32);
+                    break;
 
-                    case 0x3000:
-                    case 0x3010:
-                    case 0x3020:
-                    case 0x3040:
-                    case 0x3050:
-                    case 0x3060:
-                    case 0x3070:
-                    case 0x3080:
-                    case 0x3090:
-                    case 0x30A0:
-                    case 0x6000:
-                        Gif.Write32(wordAddr, u32);
-                        break;
+                case 0x2000: // IPU_CMD
+                case 0x2010: // IPU_CTRL / STATUS
+                case 0x7010: // IPU FIFO/table
+                    IPU.Write32Static(wordAddr, u32);
+                    break;
 
-                    // VIF0 registers / FIFO
-                    case 0x3800:
-                    case 0x3810:
-                    case 0x3820:
-                    case 0x3830:
-                    case 0x3840:
-                    case 0x3850:
-                    case 0x3860:
-                    case 0x3870:
-                    case 0x3880:
-                    case 0x3890:
-                    case 0x38A0:
-                    case 0x38B0:
-                    case 0x38C0:
-                    case 0x38D0:
-                    case >= 0x3900 and <= 0x3970 when (wordAddr & 0xFu) == 0:
-                    case 0x4000: // VIF0 FIFO
-                        Vif.Write32(wordAddr, u32);
-                        break;
+                case 0x3000:
+                case 0x3010:
+                case 0x3020:
+                case 0x3040:
+                case 0x3050:
+                case 0x3060:
+                case 0x3070:
+                case 0x3080:
+                case 0x3090:
+                case 0x30A0:
+                case 0x6000:
+                    Gif.Write32(wordAddr, u32);
+                    break;
 
-                    // VIF1 registers / FIFO
-                    case 0x3C00:
-                    case 0x3C10:
-                    case 0x3C20:
-                    case 0x3C30:
-                    case 0x3C40:
-                    case 0x3C50:
-                    case 0x3C60:
-                    case 0x3C70:
-                    case 0x3C80:
-                    case 0x3C90:
-                    case 0x3CA0:
-                    case 0x3CB0:
-                    case 0x3CC0:
-                    case 0x3CD0:
-                    case 0x3CE0:
-                    case >= 0x3D00 and <= 0x3D70 when (wordAddr & 0xFu) == 0:
-                    case 0x5000: // VIF1 FIFO
-                        Vif.Write32(wordAddr, u32);
-                        break;
+                // VIF0 registers / FIFO
+                case 0x3800:
+                case 0x3810:
+                case 0x3820:
+                case 0x3830:
+                case 0x3840:
+                case 0x3850:
+                case 0x3860:
+                case 0x3870:
+                case 0x3880:
+                case 0x3890:
+                case 0x38A0:
+                case 0x38B0:
+                case 0x38C0:
+                case 0x38D0:
+                case >= 0x3900 and <= 0x3970 when (wordAddr & 0xFu) == 0:
+                case 0x4000: // VIF0 FIFO
+                    Vif.Write32(wordAddr, u32);
+                    break;
 
-                    // DMA channel fields, non-CHCR stores
-                    case 0x8010:
-                    case 0x9010:
-                    case 0xA010:
-                    case 0xB010:
-                    case 0xB410:
-                    case 0xC010:
-                    case 0xC410:
-                    case 0xC810:
-                    case 0xD010:
-                    case 0xD410:
+                // VIF1 registers / FIFO
+                case 0x3C00:
+                case 0x3C10:
+                case 0x3C20:
+                case 0x3C30:
+                case 0x3C40:
+                case 0x3C50:
+                case 0x3C60:
+                case 0x3C70:
+                case 0x3C80:
+                case 0x3C90:
+                case 0x3CA0:
+                case 0x3CB0:
+                case 0x3CC0:
+                case 0x3CD0:
+                case 0x3CE0:
+                case >= 0x3D00 and <= 0x3D70 when (wordAddr & 0xFu) == 0:
+                case 0x5000: // VIF1 FIFO
+                    Vif.Write32(wordAddr, u32);
+                    break;
+
+                // DMA channel fields, non-CHCR stores
+                case 0x8010:
+                case 0x9010:
+                case 0xA010:
+                case 0xB010:
+                case 0xB410:
+                case 0xC010:
+                case 0xC410:
+                case 0xC810:
+                case 0xD010:
+                case 0xD410:
+                    {
+                        // MADR
+                        if (wordAddr == 0xD010 || wordAddr == 0xD410)
                         {
-                            // MADR
-                            if (wordAddr == 0xD010 || wordAddr == 0xD410)
-                            {
-                                mem32[wordAddr >> 2] = u32 & 0x7FFFFFFFu; // SPR channels clear MSB
-                            }
-                            else
-                                mem32[wordAddr >> 2] = u32;
-                            break;
+                            mem32[wordAddr >> 2] = u32 & 0x7FFFFFFFu; // SPR channels clear MSB
                         }
-
-                    case 0x8020:
-                    case 0x9020:
-                    case 0xA020:
-                    case 0xB020:
-                    case 0xB420:
-                    case 0xC020:
-                    case 0xC420:
-                    case 0xC820:
-                    case 0xD020:
-                    case 0xD420:
-                        // QWC
-                        mem32[wordAddr >> 2] = u32 & 0xFFFFu;
+                        else
+                            mem32[wordAddr >> 2] = u32;
                         break;
+                    }
 
-                    case 0x8030:
-                    case 0x9030:
-                    case 0xA030:
-                    case 0xB030:
-                    case 0xB430:
-                    case 0xC030:
-                    case 0xC430:
-                    case 0xC830:
-                    case 0xD030:
-                    case 0xD430:
-                        // TADR
-                        mem32[wordAddr >> 2] = u32;
-                        break;
+                case 0x8020:
+                case 0x9020:
+                case 0xA020:
+                case 0xB020:
+                case 0xB420:
+                case 0xC020:
+                case 0xC420:
+                case 0xC820:
+                case 0xD020:
+                case 0xD420:
+                    // QWC
+                    mem32[wordAddr >> 2] = u32 & 0xFFFFu;
+                    break;
 
-                    case 0x8040:
-                    case 0x9040:
-                    case 0xA040:
-                    case 0xB040:
-                    case 0xB440:
-                    case 0xC040:
-                    case 0xC440:
-                    case 0xC840:
-                    case 0xD040:
-                    case 0xD440:
-                        // ASR0
-                        mem32[wordAddr >> 2] = u32;
-                        break;
+                case 0x8030:
+                case 0x9030:
+                case 0xA030:
+                case 0xB030:
+                case 0xB430:
+                case 0xC030:
+                case 0xC430:
+                case 0xC830:
+                case 0xD030:
+                case 0xD430:
+                    // TADR
+                    mem32[wordAddr >> 2] = u32;
+                    break;
 
-                    case 0x8050:
-                    case 0x9050:
-                    case 0xA050:
-                    case 0xB050:
-                    case 0xB450:
-                    case 0xC050:
-                    case 0xC450:
-                    case 0xC850:
-                    case 0xD050:
-                    case 0xD450:
-                        // ASR1
-                        mem32[wordAddr >> 2] = u32;
-                        break;
+                case 0x8040:
+                case 0x9040:
+                case 0xA040:
+                case 0xB040:
+                case 0xB440:
+                case 0xC040:
+                case 0xC440:
+                case 0xC840:
+                case 0xD040:
+                case 0xD440:
+                    // ASR0
+                    mem32[wordAddr >> 2] = u32;
+                    break;
 
-                    case 0x8080:
-                    case 0x9080:
-                    case 0xA080:
-                    case 0xB080:
-                    case 0xB480:
-                    case 0xC080:
-                    case 0xC480:
-                    case 0xC880:
-                    case 0xD080:
-                    case 0xD480:
-                        // SADR
-                        mem32[wordAddr >> 2] = u32 & 0x3FF0u;
-                        break;
+                case 0x8050:
+                case 0x9050:
+                case 0xA050:
+                case 0xB050:
+                case 0xB450:
+                case 0xC050:
+                case 0xC450:
+                case 0xC850:
+                case 0xD050:
+                case 0xD450:
+                    // ASR1
+                    mem32[wordAddr >> 2] = u32;
+                    break;
 
-                    case 0x8000: // DMA0 VIF0 CHCR
-                    case 0x9000: // DMA1 VIF1 CHCR
-                    case 0xA000: // DMA2 GIF CHCR
-                    case 0xB000: // DMA3 fromIPU CHCR
-                    case 0xB400: // DMA4 toIPU CHCR
-                    case 0xC000: // EE DMA5 SIF0 CHCR
-                    case 0xC400: // EE DMA6 SIF1 CHCR
-                    case 0xC800: // EE DMA7 SIF2 CHCR
-                    case 0xD000: // DMA8 SPR from
-                    case 0xD400: // DMA9 SPR to
+                case 0x8080:
+                case 0x9080:
+                case 0xA080:
+                case 0xB080:
+                case 0xB480:
+                case 0xC080:
+                case 0xC480:
+                case 0xC880:
+                case 0xD080:
+                case 0xD480:
+                    // SADR
+                    mem32[wordAddr >> 2] = u32 & 0x3FF0u;
+                    break;
+
+                case 0x8000: // DMA0 VIF0 CHCR
+                case 0x9000: // DMA1 VIF1 CHCR
+                case 0xA000: // DMA2 GIF CHCR
+                case 0xB000: // DMA3 fromIPU CHCR
+                case 0xB400: // DMA4 toIPU CHCR
+                case 0xC000: // EE DMA5 SIF0 CHCR
+                case 0xC400: // EE DMA6 SIF1 CHCR
+                case 0xC800: // EE DMA7 SIF2 CHCR
+                case 0xD000: // DMA8 SPR from
+                case 0xD400: // DMA9 SPR to
+                    {
+                        int channel = wordAddr switch
                         {
-                            int channel = wordAddr switch
-                            {
-                                0x8000 => 0,
-                                0x9000 => 1,
-                                0xA000 => 2,
-                                0xB000 => 3,
-                                0xB400 => 4,
-                                0xC000 => 5,
-                                0xC400 => 6,
-                                0xC800 => 7,
-                                0xD000 => 8,
-                                0xD400 => 9,
-                                _ => -1
-                            };
+                            0x8000 => 0,
+                            0x9000 => 1,
+                            0xA000 => 2,
+                            0xB000 => 3,
+                            0xB400 => 4,
+                            0xC000 => 5,
+                            0xC400 => 6,
+                            0xC800 => 7,
+                            0xD000 => 8,
+                            0xD400 => 9,
+                            _ => -1
+                        };
 
-                            Dmac.WriteChannelControl(channel, u32);
-                            break;
-                        }
+                        Dmac.WriteChannelControl(channel, u32);
+                        break;
+                    }
 
-                    case 0xF000: // INTC_STAT
+                case 0xF000: // INTC_STAT
 
-                        mem32[wordAddr >> 2] &= ~u32;
-                        Intc.CheckInterrupt();
+                    mem32[wordAddr >> 2] &= ~u32;
+                    Intc.CheckInterrupt();
+
+                    break;
+                case 0xF010: // INTC_MASK
+                    mem32[wordAddr >> 2] ^= (ushort)u32;
+                    Intc.CheckInterrupt();
+                    break;
+
+                // SBUS / unknown F-region direct stores
+                case 0xF100:
+                case 0xF120:
+                case 0xF130:
+                case 0xF140:
+                case 0xF150:
+                    mem32[wordAddr >> 2] = u32;
+                    break;
+
+                case 0xF200:
+                case 0xF210:
+                case 0xF220:
+                case 0xF230:
+                case 0xF240:
+                case 0xF260:
+                    Sif.WriteEeRegister32(wordAddr, u32);
+                    break;
+                case 0xF410:
+                    break;
+                case 0xF430: // MCH_RICM
+                    {
+                        uint cmd = (u32 >> 16) & 0xFFF;
+                        uint sbc = (u32 >> 6) & 0xF;
+                        uint drd_busy = (mem32[0xF440 >> 2] >> 7) & 1;
+
+                        // Reset sdevid only on INIT (0x21) with sbc==1 AND MCH_DRD not busy
+                        if (cmd == 0x21 && sbc == 1 && drd_busy == 0)
+                            Dram.RDRAM_SDevID = 0;
+
+                        mem32[wordAddr >> 2] = u32 & ~0x80000000u;
+                        break;
+                    }
+                case 0xF440: // MCH_DRD
+                    mem32[wordAddr >> 2] = u32;
+                    break;
+
+                // Memory controller / RDRAM setup direct-ish stores
+                case 0xF400:
+                case 0xF420:
+                case 0xF450:
+                case 0xF460:
+                case 0xF480:
+                case 0xF490:
+                    mem32[wordAddr >> 2] = u32;
+                    break;
+
+
+                //---------------------------------------------------------------------- DMAC
+                case 0xE000: // D_CTRL
+                    {
+                        Dmac.WriteControl(u32);
 
                         break;
-                    case 0xF010: // INTC_MASK
-                        mem32[wordAddr >> 2] ^= (ushort)u32;
-                        Intc.CheckInterrupt();
+                    }
+
+                case 0xE100: // DMAC_FAKESTAT
+                case 0xE010: // DMAC_STAT
+                    Dmac.WriteStat(u32, (uint)cpu.Position);
+                    break;
+
+                case 0xE020: // D_PCR
+                    {
+                        Dmac.WritePriorityControl(u32);
+
                         break;
+                    }
+                case 0xE030: // D_SQWC
+                case 0xE040: // D_RBSR
+                case 0xE050: // D_RBOR
+                case 0xE060: // D_STADR
+                    mem32[wordAddr >> 2] = u32;
+                    break;
+                // DMAC enable/suspend area
+                case 0xF500:
+                case 0xF510:
+                    mem32[wordAddr >> 2] = u32;
+                    break;
 
-                    // SBUS / unknown F-region direct stores
-                    case 0xF100:
-                    case 0xF120:
-                    case 0xF130:
-                    case 0xF140:
-                    case 0xF150:
-                        mem32[wordAddr >> 2] = u32;
-                        break;
+                case 0xF520: // DMAC_ENABLE read-only
+                    break;
 
-                    case 0xF200:
-                    case 0xF210:
-                    case 0xF220:
-                    case 0xF230:
-                    case 0xF240:
-                    case 0xF260:
-                        Sif.WriteEeRegister32(wordAddr, u32);
-                        break;
-                    case 0xF410:
-                        break;
-                    case 0xF430: // MCH_RICM
-                        {
-                            uint cmd = (u32 >> 16) & 0xFFF;
-                            uint sbc = (u32 >> 6) & 0xF;
-                            uint drd_busy = (mem32[0xF440 >> 2] >> 7) & 1;
+                case 0xF590: // DMAC_ENABLEW
+                    Dmac.WriteEnable(u32);
+                    break;
 
-                            // Reset sdevid only on INIT (0x21) with sbc==1 AND MCH_DRD not busy
-                            if (cmd == 0x21 && sbc == 1 && drd_busy == 0)
-                                Dram.RDRAM_SDevID = 0;
-
-                            mem32[wordAddr >> 2] = u32 & ~0x80000000u;
-                            break;
-                        }
-                    case 0xF440: // MCH_DRD
-                        mem32[wordAddr >> 2] = u32;
-                        break;
-
-                    // Memory controller / RDRAM setup direct-ish stores
-                    case 0xF400:
-                    case 0xF420:
-                    case 0xF450:
-                    case 0xF460:
-                    case 0xF480:
-                    case 0xF490:
-                        mem32[wordAddr >> 2] = u32;
-                        break;
-
-
-                    //---------------------------------------------------------------------- DMAC
-                    case 0xE000: // D_CTRL
-                        {
-                            Dmac.WriteControl(u32);
-
-                            break;
-                        }
-
-                    case 0xE100: // DMAC_FAKESTAT
-                    case 0xE010: // DMAC_STAT
-                        Dmac.WriteStat(u32, (uint)cpu.Position);
-                        break;
-
-                    case 0xE020: // D_PCR
-                        {
-                            Dmac.WritePriorityControl(u32);
-
-                            break;
-                        }
-                    case 0xE030: // D_SQWC
-                    case 0xE040: // D_RBSR
-                    case 0xE050: // D_RBOR
-                    case 0xE060: // D_STADR
-                        mem32[wordAddr >> 2] = u32;
-                        break;
-                    // DMAC enable/suspend area
-                    case 0xF500:
-                    case 0xF510:
-                        mem32[wordAddr >> 2] = u32;
-                        break;
-
-                    case 0xF520: // DMAC_ENABLE read-only
-                        break;
-
-                    case 0xF590: // DMAC_ENABLEW
-                        Dmac.WriteEnable(u32);
-                        break;
-
-                    default:
-                        //ConsoleOutput.PrintLine(ConsoleColor.White, $"UNHANDLED HW WRITE 32: {wordAddr:X4} <= {u32:X8}");
-                        mem32[wordAddr >> 2] = u32;
-                        break;
-                }
+                default:
+                    //ConsoleOutput.PrintLine(ConsoleColor.White, $"UNHANDLED HW WRITE 32: {wordAddr:X4} <= {u32:X8}");
+                    mem32[wordAddr >> 2] = u32;
+                    break;
             }
         }
 

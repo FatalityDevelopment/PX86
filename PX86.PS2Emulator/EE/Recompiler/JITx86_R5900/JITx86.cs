@@ -1167,7 +1167,8 @@ namespace PX86.PS2Emulator.EE
         internal static readonly IntPtr NativeVu0WaitProgramPtr = (IntPtr)(delegate* unmanaged[Cdecl]<int>)&NativeVu0WaitProgram;
 
         internal static readonly IntPtr NativeCop1EeHwLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1EeHwLoad32;
-        internal static readonly IntPtr NativeCop1EeHwStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1EeHwStore32;
+        internal static readonly IntPtr NativeCop1EeHwStore32Ptr = PX86.PS2Emulator.HWController.SprKickX86.BuildStore32(
+            (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1EeHwStore32, valueShift: 2);
         internal static readonly IntPtr NativeCop1GsLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1GsLoad32;
         internal static readonly IntPtr NativeCop1GsStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1GsStore32;
         internal static readonly IntPtr NativeCop1IopHwLoad32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<RegisterFloat*, uint, int, int>)&NativeCop1IopHwLoad32;
@@ -1229,10 +1230,10 @@ namespace PX86.PS2Emulator.EE
         internal static readonly IntPtr NativeGsStore32Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore32;
         internal static readonly IntPtr NativeGsStore64Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore64;
         internal static readonly IntPtr NativeGsStore128Ptr = (IntPtr)(delegate* unmanaged[Cdecl]<Register128*, uint, int, int>)&NativeGsStore128;
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwLoad32(RegisterFloat* f, uint a, int r) { PX86.PS2Emulator.HWController.Vif.FlushMirrorAt(a); PX86.PS2Emulator.HWController.Gif.FlushMirrorAt(a); f[r].u32 = PX86.PS2Emulator.Memory.RAM.HW_REGS[a >> 2]; return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwStore32(RegisterFloat* f, uint a, int r) { return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = PX86.PS2Emulator.Memory.RAM.GS_REGS[a >> 2]; return 0; }
-        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsStore32(RegisterFloat* f, uint a, int r) { return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwLoad32(RegisterFloat* f, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) f[r].u32 = _ee.tlb.HW_Read_EE32(a & 0xFFFCu, h, out _, out _); return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1EeHwStore32(RegisterFloat* f, uint a, int r) { fixed(uint* h=PX86.PS2Emulator.Memory.RAM.HW_REGS) _ee.tlb.HW_Write_EE32(_ee, a & 0xFFFCu, f[r].u32, h); return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = PX86.PS2Emulator.GS.PS2Vulkan.Read32Static(a); return 0; }
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1GsStore32(RegisterFloat* f, uint a, int r) { PX86.PS2Emulator.GS.PS2Vulkan.Write32Static(a, f[r].u32); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1IopHwLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = NativeReadIopHw(a, 2); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1IopHwStore32(RegisterFloat* f, uint a, int r) { NativeWriteIopHw(a, f[r].u32, 2); return 0; }
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })] private static int NativeCop1CdvdLoad32(RegisterFloat* f, uint a, int r) { f[r].u32 = PX86.PS2Emulator.HWController.Cdvd.ReadStatic(a, 2); return 0; }

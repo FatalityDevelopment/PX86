@@ -394,9 +394,9 @@ namespace PX86.PS2Emulator.Memory
 
 
             if (isHwWrite)
-                ConsoleOutput.PrintLine(ConsoleColor.Red, $"COP1 HW Write64R needed. Addr:{memAddr:X8}->{cpu.FPr[regIndex].u32:X4}");
+                HW_Write_EE32(cpu, pAddr & 0xFFFCu, cpu.FPr[regIndex].u32, mem32);
             else if (isGsWrite)
-                ConsoleOutput.PrintLine(ConsoleColor.Red, $"COP1 GS Write64R needed. Addr:{memAddr:X8}->{cpu.FPr[regIndex].u32:X4}");
+                global::PX86.PS2Emulator.GS.PS2Vulkan.Write32Static(pAddr, cpu.FPr[regIndex].u32);
             else
             {
                 mem32[pAddr >> 2] = cpu.FPr[regIndex].u32;

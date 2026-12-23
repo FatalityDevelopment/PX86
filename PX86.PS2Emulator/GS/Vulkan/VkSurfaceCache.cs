@@ -46,6 +46,19 @@ namespace PX86.PS2Emulator.GS.Vulkan
             for (int i = 0; i < regions.Count; i++)
             {
                 ResolveRegion old = regions[i];
+                // Inside a region that writes at least the same bytes: nothing to add. The
+                // other way round the old region goes. A target nothing reads back otherwise
+                // kept every alpha-only draw beside the full-screen region holding them all,
+                // and each later draw was compared with thousands of them.
+                if (region.X0 >= old.X0 && region.Y0 >= old.Y0 && region.X1 <= old.X1 && region.Y1 <= old.Y1 &&
+                    (region.Channels & ~old.Channels) == 0)
+                    return;
+                if (old.X0 >= region.X0 && old.Y0 >= region.Y0 && old.X1 <= region.X1 && old.Y1 <= region.Y1 &&
+                    (old.Channels & ~region.Channels) == 0)
+                {
+                    regions.RemoveAt(i--);
+                    continue;
+                }
                 // Same pixels: both byte masks can be materialized together.
                 if (old.X0 == region.X0 && old.Y0 == region.Y0 &&
                     old.X1 == region.X1 && old.Y1 == region.Y1)
@@ -58,11 +71,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         old.X0 <= region.X1 && region.X0 <= old.X1;
                     bool sameColumns = old.X0 == region.X0 && old.X1 == region.X1 &&
                         old.Y0 <= region.Y1 && region.Y0 <= old.Y1;
-                    bool oldInside = old.X0 >= region.X0 && old.Y0 >= region.Y0 &&
-                        old.X1 <= region.X1 && old.Y1 <= region.Y1;
-                    bool newInside = region.X0 >= old.X0 && region.Y0 >= old.Y0 &&
-                        region.X1 <= old.X1 && region.Y1 <= old.Y1;
-                    if (!sameRows && !sameColumns && !oldInside && !newInside)
+                    if (!sameRows && !sameColumns)
                         continue;
                 }
                 region.X0 = Math.Min(region.X0, old.X0);

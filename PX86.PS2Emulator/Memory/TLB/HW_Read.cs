@@ -100,278 +100,7 @@ namespace PX86.PS2Emulator.Memory
             {
                 uint wordAddr = (loAddr & ~3u) + ((uint)w << 2);
 
-                device = false;
-                known = true;
-
-                switch (wordAddr)
-                {
-                    // ====================================================
-                    // EE Timers
-                    // ====================================================
-                    case 0x0000:
-                    case 0x0010:
-                    case 0x0020:
-                    case 0x0030:
-                    case 0x0800:
-                    case 0x0810:
-                    case 0x0820:
-                    case 0x0830:
-                    case 0x1000:
-                    case 0x1010:
-                    case 0x1020:
-                    case 0x1030:
-                    case 0x1800:
-                    case 0x1810:
-                    case 0x1820:
-                    case 0x1830:
-                        word = EETimers.Read32(wordAddr);
-                        device = true;
-                        break;
-
-                    case 0x2000: // IPU_CMD
-                    case 0x2004: // IPU_CMD.BUSY
-                    case 0x2010: // IPU_CTRL / IPU_STAT
-                    case 0x2020: // IPU_BP (bit position)
-                    case 0x2030: // IPU_TOP
-                    case 0x2034: // IPU_TOP.BUSY
-                    case 0x7000: // IPU Out FIFO (read side)
-                        word = HWController.IPU.Read32Static(wordAddr);
-                        device = true;
-                        break;
-
-                    case 0x7010: // IPU In FIFO (write side) -- reads fall back to storage
-                        break;
-
-                    // ====================================================
-                    // GIF
-                    // ====================================================
-                    case 0x3000:
-                    case 0x3010:
-                    case 0x3020:
-                    case 0x3040:
-                    case 0x3050:
-                    case 0x3060:
-                    case 0x3070:
-                    case 0x3080:
-                    case 0x3090:
-                    case 0x30A0:
-                    case 0x6000:
-                        word = Gif.Read32(wordAddr);
-                        device = true;
-                        break;
-
-                    // ====================================================
-                    // VIF0 / VIF1 registers and FIFOs
-                    // ====================================================
-                    case >= 0x3800 and <= 0x3970 when (wordAddr & 0xFu) == 0:
-                    case >= 0x3C00 and <= 0x3D70 when (wordAddr & 0xFu) == 0:
-                    case 0x4000: // VIF0 FIFO
-                    case 0x5000: // VIF1 FIFO
-                        word = Vif.Read32(wordAddr);
-                        device = true;
-                        break;
-
-                    // ====================================================
-                    // EE DMA channel registers
-                    // ====================================================
-                    case 0x8000:
-                    case 0x8010:
-                    case 0x8020:
-                    case 0x8030:
-                    case 0x8040:
-                    case 0x8050:
-                    case 0x8080:
-                    case 0x9000:
-                    case 0x9010:
-                    case 0x9020:
-                    case 0x9030:
-                    case 0x9040:
-                    case 0x9050:
-                    case 0x9080:
-                    case 0xA000:
-                    case 0xA010:
-                    case 0xA020:
-                    case 0xA030:
-                    case 0xA040:
-                    case 0xA050:
-                    case 0xA080:
-                    case 0xB000:
-                    case 0xB010:
-                    case 0xB020:
-                    case 0xB030:
-                    case 0xB040:
-                    case 0xB050:
-                    case 0xB080:
-                    case 0xB400:
-                    case 0xB410:
-                    case 0xB420:
-                    case 0xB430:
-                    case 0xB440:
-                    case 0xB450:
-                    case 0xB480:
-                    case 0xC000:
-                    case 0xC010:
-                    case 0xC020:
-                    case 0xC030:
-                    case 0xC040:
-                    case 0xC050:
-                    case 0xC080:
-                    case 0xC400:
-                    case 0xC410:
-                    case 0xC420:
-                    case 0xC430:
-                    case 0xC440:
-                    case 0xC450:
-                    case 0xC480:
-                    case 0xC800:
-                    case 0xC810:
-                    case 0xC820:
-                    case 0xC830:
-                    case 0xC840:
-                    case 0xC850:
-                    case 0xC880:
-                    case 0xD000:
-                    case 0xD010:
-                    case 0xD020:
-                    case 0xD030:
-                    case 0xD040:
-                    case 0xD050:
-                    case 0xD080:
-                    case 0xD400:
-                    case 0xD410:
-                    case 0xD420:
-                    case 0xD430:
-                    case 0xD440:
-                    case 0xD450:
-                    case 0xD480:
-                        break;
-
-                    // ====================================================
-                    // EE DMAC global
-                    // ====================================================
-                    case 0xE000: // D_CTRL
-                    case 0xE010: // D_STAT
-                    case 0xE020: // D_PCR
-                    case 0xE030: // D_SQWC
-                    case 0xE040: // D_RBSR
-                    case 0xE050: // D_RBOR
-                    case 0xE060: // D_STADR
-                    case 0xE100: // fake/stat mirror if you use it
-                        break;
-
-                    // ====================================================
-                    // EE INTC -- only fifteen sources exist
-                    // ====================================================
-                    case 0xF000: // INTC_STAT
-                    case 0xF010: // INTC_MASK
-                        word = mem32[wordAddr >> 2] & 0x00007FFFu;
-                        device = true;
-                        break;
-
-                    // ====================================================
-                    // SBUS / SIF / F-region
-                    // ====================================================
-                    case 0xF100:
-                    case 0xF120:
-                    case 0xF140:
-                    case 0xF150:
-                        break;
-
-                    case 0xF200: // SIF_MSCOM
-                    case 0xF210: // SIF_SMCOM
-                    case 0xF220: // SIF_MSFLG
-                    case 0xF230: // SIF_SMFLG
-                    case 0xF240: // SIF_CTRL / SBUS_F240
-                    case 0xF260:
-                        word = Sif.ReadEeRegister32(wordAddr);
-                        device = true;
-                        break;
-
-                    // ====================================================
-                    // MCH / RDRAM controller
-                    // ====================================================
-                    case 0xF420:
-                        break;
-
-                    case 0xF130:
-                    case 0xF400:
-                    case 0xF410:
-                    case 0xF430: // MCH_RICM
-                        word = 0;
-                        device = true;
-                        break;
-
-                    case 0xF440: // MCH_DRD
-                        {
-                            uint ricm = mem32[0xF430 >> 2];
-                            uint cmd = (ricm >> 16) & 0xFFF;
-                            uint sbc = (ricm >> 6) & 0xF;
-                            uint ret = 0;
-
-                            if (sbc == 0)
-                            {
-                                switch (cmd)
-                                {
-                                    case 0x21: // INIT
-                                        if (Dram.RDRAM_SDevID < Dram.RDRAM_Devices)
-                                        {
-                                            Dram.RDRAM_SDevID++;
-                                            ret = 0x1F;
-                                        }
-                                        else
-                                        {
-                                            ret = 0;
-                                        }
-                                        break;
-                                    case 0x23: // CNFGA
-                                        ret = 0x0D0D;
-                                        break;
-                                    case 0x24: // CNFGB
-                                        ret = 0x0090;
-                                        break;
-                                    case 0x40: // DEVID
-                                        ret = ricm & 0x1F;
-                                        break;
-                                }
-                            }
-
-                            word = ret;
-                            device = true;
-                            break;
-                        }
-
-                    case 0xF450:
-                    case 0xF460:
-                    case 0xF480:
-                    case 0xF490:
-                        break;
-
-                    // ====================================================
-                    // DMAC enable / suspend area
-                    // ====================================================
-                    case 0xF500:
-                    case 0xF510:
-                        break;
-
-                    case 0xF520: // DMAC_ENABLE
-                        word = Dmac.ReadEnable();
-                        device = true;
-                        break;
-
-                    case 0xF590: // DMAC_ENABLEW is write-only
-                        word = 0;
-                        device = true;
-                        break;
-
-                    default:
-                        known = false;
-                        break;
-                }
-
-                if (!device)
-                    word = mem32[wordAddr >> 2];
-
-
+                word = HW_Read_EE32(wordAddr, mem32, out device, out known);
                 assembled |= (ulong)word << (w << 5);
             }
 
@@ -417,18 +146,293 @@ namespace PX86.PS2Emulator.Memory
             }
         }
 
+        // One whole 32-bit register read: what every load above comes down to, and what
+        // LWC1 is outright. device = the value came from a device, not from storage.
+        public uint HW_Read_EE32(uint wordAddr, uint* mem32, out bool device, out bool known)
+        {
+            uint word = 0;
+            device = false;
+            known = true;
+
+            switch (wordAddr)
+            {
+                // ====================================================
+                // EE Timers
+                // ====================================================
+                case 0x0000:
+                case 0x0010:
+                case 0x0020:
+                case 0x0030:
+                case 0x0800:
+                case 0x0810:
+                case 0x0820:
+                case 0x0830:
+                case 0x1000:
+                case 0x1010:
+                case 0x1020:
+                case 0x1030:
+                case 0x1800:
+                case 0x1810:
+                case 0x1820:
+                case 0x1830:
+                    word = EETimers.Read32(wordAddr);
+                    device = true;
+                    break;
+
+                case 0x2000: // IPU_CMD
+                case 0x2004: // IPU_CMD.BUSY
+                case 0x2010: // IPU_CTRL / IPU_STAT
+                case 0x2020: // IPU_BP (bit position)
+                case 0x2030: // IPU_TOP
+                case 0x2034: // IPU_TOP.BUSY
+                case 0x7000: // IPU Out FIFO (read side)
+                    word = HWController.IPU.Read32Static(wordAddr);
+                    device = true;
+                    break;
+
+                case 0x7010: // IPU In FIFO (write side) -- reads fall back to storage
+                    break;
+
+                // ====================================================
+                // GIF
+                // ====================================================
+                case 0x3000:
+                case 0x3010:
+                case 0x3020:
+                case 0x3040:
+                case 0x3050:
+                case 0x3060:
+                case 0x3070:
+                case 0x3080:
+                case 0x3090:
+                case 0x30A0:
+                case 0x6000:
+                    word = Gif.Read32(wordAddr);
+                    device = true;
+                    break;
+
+                // ====================================================
+                // VIF0 / VIF1 registers and FIFOs
+                // ====================================================
+                case >= 0x3800 and <= 0x3970 when (wordAddr & 0xFu) == 0:
+                case >= 0x3C00 and <= 0x3D70 when (wordAddr & 0xFu) == 0:
+                case 0x4000: // VIF0 FIFO
+                case 0x5000: // VIF1 FIFO
+                    word = Vif.Read32(wordAddr);
+                    device = true;
+                    break;
+
+                // ====================================================
+                // EE DMA channel registers
+                // ====================================================
+                case 0x8000:
+                case 0x8010:
+                case 0x8020:
+                case 0x8030:
+                case 0x8040:
+                case 0x8050:
+                case 0x8080:
+                case 0x9000:
+                case 0x9010:
+                case 0x9020:
+                case 0x9030:
+                case 0x9040:
+                case 0x9050:
+                case 0x9080:
+                case 0xA000:
+                case 0xA010:
+                case 0xA020:
+                case 0xA030:
+                case 0xA040:
+                case 0xA050:
+                case 0xA080:
+                case 0xB000:
+                case 0xB010:
+                case 0xB020:
+                case 0xB030:
+                case 0xB040:
+                case 0xB050:
+                case 0xB080:
+                case 0xB400:
+                case 0xB410:
+                case 0xB420:
+                case 0xB430:
+                case 0xB440:
+                case 0xB450:
+                case 0xB480:
+                case 0xC000:
+                case 0xC010:
+                case 0xC020:
+                case 0xC030:
+                case 0xC040:
+                case 0xC050:
+                case 0xC080:
+                case 0xC400:
+                case 0xC410:
+                case 0xC420:
+                case 0xC430:
+                case 0xC440:
+                case 0xC450:
+                case 0xC480:
+                case 0xC800:
+                case 0xC810:
+                case 0xC820:
+                case 0xC830:
+                case 0xC840:
+                case 0xC850:
+                case 0xC880:
+                case 0xD000:
+                case 0xD010:
+                case 0xD020:
+                case 0xD030:
+                case 0xD040:
+                case 0xD050:
+                case 0xD080:
+                case 0xD400:
+                case 0xD410:
+                case 0xD420:
+                case 0xD430:
+                case 0xD440:
+                case 0xD450:
+                case 0xD480:
+                    break;
+
+                // ====================================================
+                // EE DMAC global
+                // ====================================================
+                case 0xE000: // D_CTRL
+                case 0xE010: // D_STAT
+                case 0xE020: // D_PCR
+                case 0xE030: // D_SQWC
+                case 0xE040: // D_RBSR
+                case 0xE050: // D_RBOR
+                case 0xE060: // D_STADR
+                case 0xE100: // fake/stat mirror if you use it
+                    break;
+
+                // ====================================================
+                // EE INTC -- only fifteen sources exist
+                // ====================================================
+                case 0xF000: // INTC_STAT
+                case 0xF010: // INTC_MASK
+                    word = mem32[wordAddr >> 2] & 0x00007FFFu;
+                    device = true;
+                    break;
+
+                // ====================================================
+                // SBUS / SIF / F-region
+                // ====================================================
+                case 0xF100:
+                case 0xF120:
+                case 0xF140:
+                case 0xF150:
+                    break;
+
+                case 0xF200: // SIF_MSCOM
+                case 0xF210: // SIF_SMCOM
+                case 0xF220: // SIF_MSFLG
+                case 0xF230: // SIF_SMFLG
+                case 0xF240: // SIF_CTRL / SBUS_F240
+                case 0xF260:
+                    word = Sif.ReadEeRegister32(wordAddr);
+                    device = true;
+                    break;
+
+                // ====================================================
+                // MCH / RDRAM controller
+                // ====================================================
+                case 0xF420:
+                    break;
+
+                case 0xF130:
+                case 0xF400:
+                case 0xF410:
+                case 0xF430: // MCH_RICM
+                    word = 0;
+                    device = true;
+                    break;
+
+                case 0xF440: // MCH_DRD
+                    {
+                        uint ricm = mem32[0xF430 >> 2];
+                        uint cmd = (ricm >> 16) & 0xFFF;
+                        uint sbc = (ricm >> 6) & 0xF;
+                        uint ret = 0;
+
+                        if (sbc == 0)
+                        {
+                            switch (cmd)
+                            {
+                                case 0x21: // INIT
+                                    if (Dram.RDRAM_SDevID < Dram.RDRAM_Devices)
+                                    {
+                                        Dram.RDRAM_SDevID++;
+                                        ret = 0x1F;
+                                    }
+                                    else
+                                    {
+                                        ret = 0;
+                                    }
+                                    break;
+                                case 0x23: // CNFGA
+                                    ret = 0x0D0D;
+                                    break;
+                                case 0x24: // CNFGB
+                                    ret = 0x0090;
+                                    break;
+                                case 0x40: // DEVID
+                                    ret = ricm & 0x1F;
+                                    break;
+                            }
+                        }
+
+                        word = ret;
+                        device = true;
+                        break;
+                    }
+
+                case 0xF450:
+                case 0xF460:
+                case 0xF480:
+                case 0xF490:
+                    break;
+
+                // ====================================================
+                // DMAC enable / suspend area
+                // ====================================================
+                case 0xF500:
+                case 0xF510:
+                    break;
+
+                case 0xF520: // DMAC_ENABLE
+                    word = Dmac.ReadEnable();
+                    device = true;
+                    break;
+
+                case 0xF590: // DMAC_ENABLEW is write-only
+                    word = 0;
+                    device = true;
+                    break;
+
+                default:
+                    known = false;
+                    break;
+            }
+
+            if (!device)
+                word = mem32[wordAddr >> 2];
+
+            return word;
+        }
+
         // ==============================================================================
         //  The FPU's view of the EE hardware space.
         //
-        //  LWC1 from a hardware address reads the register file as plain storage -- it
-        //  does not go to the devices for a live value. That is what this path has
-        //  always done, in both the interpreter and the recompiler, and it is kept
-        //  deliberately: routing it through HW_Read_EE's device switch would start
-        //  draining FIFOs and recomputing IPU state on an FPU load.
+        //  LWC1 is a 32-bit bus read like LW: the device answers it with the live value.
         // ==============================================================================
         public void HW_Read_COP1(EE.EE cpu, uint pAddr, uint* mem32, int regIndex)
         {
-            cpu.FPr[regIndex].u32 = mem32[pAddr >> 2];
+            cpu.FPr[regIndex].u32 = HW_Read_EE32(pAddr & 0xFFFCu, mem32, out _, out _);
         }
 
         // ==============================================================================

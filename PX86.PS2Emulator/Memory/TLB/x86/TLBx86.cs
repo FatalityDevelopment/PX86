@@ -17,8 +17,8 @@ namespace PX86.PS2Emulator.Memory
         // implementation until that module entry is wired.
         public delegate* unmanaged<int> HWx86_Read_EE;
 
-        // COP1 hardware-space access is deliberately separate from the EE device reader:
-        // LWC1 sees register backing and must not drain/recompute live devices.
+        // COP1 hardware-space reader (LWC1). Not built: LWC1 goes through JITx86's
+        // NativeCop1EeHwLoad32, the same register read as LW.
         public delegate* unmanaged<int> HWx86_Read_COP1;
 
         // IOP SBUS/SIF mirror RAMTYPE.  The emitted body directly encodes HW_Read_IOP's
@@ -35,7 +35,8 @@ namespace PX86.PS2Emulator.Memory
         // implementation when no module-native pointer is available here.
         public delegate* unmanaged<int> HWx86_Write_EE;
 
-        // SWC1 hardware stores are currently unimplemented on the managed path as well.
+        // COP1 hardware-space writer (SWC1). Not built: SWC1 goes through SprKickX86's
+        // store32 for the FPRs, the same register write as SW.
         public delegate* unmanaged<int> HWx86_Write_COP1;
 
         // IOP SBUS/SIF mirror writer.  Direct emitted switch; six live SBUS words retain

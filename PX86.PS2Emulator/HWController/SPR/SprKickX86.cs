@@ -91,7 +91,9 @@ namespace PX86.PS2Emulator.HWController
         // The EE DMAC's registers are the native DMAC's: CHCR (start/stop), MADR/QWC/TADR/
         // ASR0/ASR1/SADR, D_CTRL, D_STAT, D_PCR, D_SQWC/RBSR/RBOR/STADR, D_ENABLEW. Any other
         // register is its device's (the managed store, with the arguments it was given).
-        internal static IntPtr BuildStore32(IntPtr managed)
+        // valueShift: log2 of the register file's stride -- 4 for the GPRs (SW), 2 for the
+        // FPRs (SWC1, with RCX = the FPR bank and R8 = ft).
+        internal static IntPtr BuildStore32(IntPtr managed, int valueShift = 4)
         {
             IntcNative.Build();
             DmacNative.Build();
@@ -104,8 +106,8 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg32Reg32(RAX, RDX);
             x.And32Imm(RAX, 0xFFFF);                                        // the register's offset
             x.MovReg32Reg32(R9, R8);
-            x.Shl64Imm(R9, 4);
-            x.Mov32BaseIndex(R9, RCX, R9);                                  // the value: GPr[rt].u32
+            x.Shl64Imm(R9, (byte)valueShift);
+            x.Mov32BaseIndex(R9, RCX, R9);                                  // the value: GPr[rt].u32 / FPr[ft].u32
             x.MovReg64Imm64(R10, hw);
 
             // ---- a channel's registers (0x8000-0xD4FF) ----
@@ -183,7 +185,7 @@ namespace PX86.PS2Emulator.HWController
             x.JmpReg(RAX);
 
             IntPtr code = JITx86ExecutableMemory.Allocate(x, x.Code.Count);
-            JITx86ExecutableMemory.NameRegionLabels(code, "EE HW store32", new[] { "store32" }, new[] { 0 });
+            JITx86ExecutableMemory.NameRegionLabels(code, valueShift == 4 ? "EE HW store32" : "EE HW store32 COP1", new[] { "store32" }, new[] { 0 });
             return code;
         }
 

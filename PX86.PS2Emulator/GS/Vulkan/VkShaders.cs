@@ -1220,10 +1220,13 @@ vec4 SampleGsTextureFiltered(vec2 uvTexel, float q, bool mipActive, bool linear)
     {
         uint mmin = u_rtTex.w;
         float lod = clamp(rawLod, 0.0, float(min(u_lod.y, 6u)));
-        level0 = uint(floor(lod));
+        // MMIN 2 and 4 read the one level nearest to LOD, 3 and 5 the two around it. A game
+        // uploads only the levels its distance selects, so the level below holds other data.
+        bool betweenLevels = mmin == 3u || mmin == 5u;
+        level0 = uint(floor(betweenLevels ? lod : lod + 0.5));
         level1 = min(level0 + 1u, min(u_lod.y, 6u));
         linearWithin = mmin == 4u || mmin == 5u;
-        twoLevels = (mmin == 3u || mmin == 5u) && level1 != level0;
+        twoLevels = betweenLevels && level1 != level0;
         lodFrac = fract(lod);
     }
 

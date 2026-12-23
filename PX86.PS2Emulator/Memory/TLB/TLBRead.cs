@@ -277,7 +277,12 @@ namespace PX86.PS2Emulator.Memory
             }
             if (ramType == RAM_TYPE_VU0_DATA)
                 global::PX86.PS2Emulator.HWController.Vif.SyncVu0ToEe();
-            HW_Read_COP1(cpu, pAddr, mem32, regIndex);
+            if (ramType == RAM_TYPE_EE_HW)
+                HW_Read_COP1(cpu, pAddr, mem32, regIndex);
+            else if (ramType == RAM_TYPE_GS)
+                cpu.FPr[regIndex].u32 = global::PX86.PS2Emulator.GS.PS2Vulkan.Read32Static(pAddr);
+            else
+                cpu.FPr[regIndex].u32 = mem32[pAddr >> 2];
             return 0;
         }
 
