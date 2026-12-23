@@ -73,12 +73,6 @@ namespace PX86.GCEmulator.HWController
                             switch (deviceAddress >> 20)
                             {
                                 case 0: case 1:
-                                    if (!IPLLoaded)
-                                    {
-                                        RAM.HW_REGS[index + CONTROL] &= ~1u;
-                                        LastError = $"EXI IPL ROM read at 0x{deviceAddress:X6} requires an IPL image (including its font data).";
-                                        return Gekko.Gekko.HardwareUnavailable;
-                                    }
                                     input = (byte)(RAM.IPL[deviceAddress >> 2] >> ((3 - (int)(deviceAddress & 3)) * 8));
                                     break;
                                 case 8:

@@ -21,7 +21,15 @@ namespace PX86.SNESEmulator.SMP
             ushort position = (ushort)runState->GlobalIndex;
             if (BreakpointCount != 0) Debugger.Trace.Instruction(1, position);
             long before = runState->Count;
-            int fetch = bus.Read_SMP(this, position, FETCH, 8);
+            int fetch;
+            if (position >= IPLReset && bus.AudioIPL)
+            {
+                fetch = RunIPL();
+                if (fetch < 0) return fetch;
+                bus.AdvanceAudioTimers(runState->Count - before);
+                return 0;
+            }
+            fetch = bus.Read_SMP(this, position, FETCH, 8);
             if (fetch < 0) return fetch;
             byte opcode = GPr[FETCH].u8;
 
@@ -130,7 +138,16 @@ namespace PX86.SNESEmulator.SMP
                     Debugger.Trace.Instruction(1, position);
                 }
                 long before = runState->Count;
-                int fetch = bus.Read_SMP(this, position, FETCH, 8);
+                int fetch;
+                if (position >= IPLReset && bus.AudioIPL)
+                {
+                    fetch = RunIPL();
+                    if (fetch < 0) return fetch;
+                    bus.AdvanceAudioTimers(runState->Count - before);
+                    if (WatchHold) break;
+                    continue;
+                }
+                fetch = bus.Read_SMP(this, position, FETCH, 8);
                 if (fetch < 0) return fetch;
                 byte opcode = GPr[FETCH].u8;
 

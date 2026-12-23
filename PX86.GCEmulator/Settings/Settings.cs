@@ -6,7 +6,18 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class GameCube : ConsoleSettingsPage
     {
         public const string Console = "GameCube";
+        // Off: the replacements in PX86.GCEmulator.HLE. A user who had files before this setting
+        // existed keeps them.
+        public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("ipl_file", Console)) ||
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("dsp_rom_file", Console)) ||
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("dsp_coef_file", Console));
+
+        // Full Boot runs the console's own boot program, which only the file has.
+        public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("ipl_file", Console));
+
         public const string DefaultSettings = """
+        use_bios = 0
         ipl_file =
         dsp_rom_file =
         dsp_coef_file =
@@ -95,9 +106,11 @@ namespace PX86.Menus.ConsoleSettings
         public GameCube() : base(Console, "GameCube Settings")
         {
             Section("System");
-            PathChoice("ipl_file", "IPL ROM", defaultFolder: "BIOS");
-            PathChoice("dsp_rom_file", "DSP Instruction ROM", defaultFolder: "BIOS");
-            PathChoice("dsp_coef_file", "DSP Coefficient ROM", defaultFolder: "BIOS");
+            Toggle("use_bios", "Use BIOS");
+            PathChoice("ipl_file", "IPL ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            PathChoice("dsp_rom_file", "DSP Instruction ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            PathChoice("dsp_coef_file", "DSP Coefficient ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            Note("Off: PX86's own replacements start games directly, no files needed. The GameCube menu and Full Boot need the IPL ROM. A file left empty is replaced as well. A save state only loads with the choice it was made with.");
 
             Section("Memory Cards");
             Choice("mc0_mode", "Slot 1 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
@@ -159,6 +172,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            if (PX86.Settings.GetString("use_bios", Console) == null) Set("use_bios", UseBIOS ? "1" : "0");
 
             // Reuse saved keys from the earlier UI. Normal OnDeselected persists the
             // migrated settings through the shared settings system; no extra file API.

@@ -59,7 +59,7 @@ namespace PX86.SNESEmulator
                 {
                     if (smp == null || smp.runState == null || at > 0xFFFF) break;
                     bytes[count++] = bus.AudioIPL && at >= 0xFFC0
-                        ? SMP.SMP.IPLROM[at & 63] : RAM.ARAM[at];
+                        ? SMP.SMP.IPLView[at & 63] : RAM.ARAM[at];
                 }
                 else if (processor == 2)
                 {

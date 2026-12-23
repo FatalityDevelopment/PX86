@@ -35,7 +35,9 @@ namespace PX86.NDSEmulator.HWController
                 }
                 if (cartridge.CopyBootCode(source9, ram + dest9 - 0x02000000, size9, true) < 0)
                 {
-                    LastError = $"Nintendo DS Fast Boot ARM9 secure-area decryption failed at ROM {source9:X8}.";
+                    LastError = PX86.Menus.ConsoleSettings.NintendoDS.UseBIOS
+                        ? $"Nintendo DS Fast Boot ARM9 secure-area decryption failed at ROM {source9:X8}."
+                        : "This game dump is encrypted, and the key is in the console's ARM7 BIOS. Turn on Use BIOS in the Nintendo DS settings and select the files, or use a decrypted dump.";
                     return -2;
                 }
                 if (dest7 < 0x03800000 && dest7 >= 0x037F8000)

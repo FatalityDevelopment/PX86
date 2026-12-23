@@ -205,6 +205,9 @@ namespace PX86.NDSEmulator.Memory
                     {
                         pointers[ARM7_HW][0x240] = (byte)(((mem8[0x242] & 0x87) == 0x82 ? 1 : 0) | ((mem8[0x243] & 0x87) == 0x82 ? 2 : 0));
                         arm7.tlb.MapVRAMBanks();
+                        // While a bank is the ARM7's, only its own stores and DMA write it, and
+                        // those invalidate. What the ARM9 or display capture wrote before counts here.
+                        arm7.InvalidateICacheVRAM();
                         if (arm7.tlb.WatchesMarked) arm7.tlb.MarkWatches(0x6000, 0x7000, true);
                     }
                     return 0;

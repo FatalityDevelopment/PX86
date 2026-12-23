@@ -348,6 +348,9 @@ namespace PX86.SEGADreamcastEmulator.HWController
         }
 
         //================================================================ GD-DMA
+        // The host closed the channel: a transfer still waiting for the drive's data does not start.
+        internal void DisarmDMA() => dmaArmed = false;
+
         // SB_GDST start: stream the requested bytes of the pending read into system
         // memory; the end interrupts follow after the transfer time.
         internal int StartDMA()
@@ -688,15 +691,15 @@ namespace PX86.SEGADreamcastEmulator.HWController
                     }
                     else if (type == 3)
                     {
-                        // Pause playback.
-                        if (audioStatus == AudioPlaying) audioStatus = AudioPaused;
-                        driveState = StatePause;
-                    }
-                    else
-                    {
                         // Stop.
                         audioStatus = AudioNone;
                         driveState = StateStandby;
+                    }
+                    else if (type == 4)
+                    {
+                        // Pause playback.
+                        if (audioStatus == AudioPlaying) audioStatus = AudioPaused;
+                        driveState = StatePause;
                     }
                     Finish(true);
                     return;
@@ -712,7 +715,8 @@ namespace PX86.SEGADreamcastEmulator.HWController
                     int fad = (packet[1] & 1) != 0
                         ? packet[2] * 4500 + packet[3] * 75 + packet[4]
                         : packet[2] << 16 | packet[3] << 8 | packet[4];
-                    int count = packet[8] << 16 | packet[9] << 8 | packet[10];
+                    // CD_READ2 has a 16-bit count, and in its place the sector the next read will want.
+                    int count = op == 0x31 ? packet[6] << 8 | packet[7] : packet[8] << 16 | packet[9] << 8 | packet[10];
                     int select = packet[1] >> 4, expected = (packet[1] >> 1) & 7;
                     if (select == 0) select = 2;
                     // Expected type: 1 CD-DA, 2 mode 1, 3 form 1, 4 form 2, 5 formless; 0 from the first sector.

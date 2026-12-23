@@ -78,9 +78,10 @@ namespace PX86
             if (string.IsNullOrWhiteSpace(text)) return true;
             foreach (string part in text.Split(','))
             {
-                int reg = GetRegVal(part.Trim());
-                if (reg < 0) return false;
-                mask |= 1u << reg;
+                int range = part.IndexOf('-');
+                int reg = GetRegVal(range < 0 ? part : part[..range]), last = range < 0 ? reg : GetRegVal(part[(range + 1)..]);
+                if (reg < 0 || last < reg) return false;
+                for (; reg <= last; reg++) mask |= 1u << reg;
             }
             return true;
         }

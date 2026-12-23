@@ -160,7 +160,7 @@ namespace PX86.NDSEmulator.Memory
                         new Span<ARM7.ARM7.XCacheEntry>(arm7.RegionXCaches[region] + first, entries).Clear();
                     }
                     break;
-                case ARM7_WRAM:
+                case ARM7_WRAM: case VRAM:
                     if (arm7.DecodedPages[region][offset >> 12])
                     {
                         new Span<ARM7TDMI.ICacheEntry>(arm7.RegionCaches[region] + first, entries).Clear();

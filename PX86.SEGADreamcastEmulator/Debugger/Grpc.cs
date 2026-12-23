@@ -118,7 +118,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     public override void TraceExecution(int processor, bool on) => Debugger.TraceExecution(processor, on);
 
     public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
-        (PX86.Menus.ConsoleSettings.SEGADreamcast.Console, [("bios", "bios_file", null), ("flash", "flash_file", null)]);
+        (PX86.Menus.ConsoleSettings.SEGADreamcast.Console, [("bios", "bios_file", "use_bios")]);
     public override bool InstallsBreakpoints => true;
     public override int BreakpointCpu
     {

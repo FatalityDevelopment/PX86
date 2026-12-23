@@ -178,9 +178,13 @@ namespace PX86.NDSEmulator.SaveStates
                     int version;
                     using (var reader = new BinaryReader(format.Open())) version = reader.ReadInt32();
                     if (version != 1 && version != FormatVersion) return false;
-                    if (!MatchesIdentity(zip, "rom", hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize)) ||
-                        !MatchesIdentity(zip, "bios9", new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS)) ||
-                        !MatchesIdentity(zip, "bios7", new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS))) return false;
+                    if (!MatchesIdentity(zip, "rom", hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize))) return false;
+                    if (!MatchesIdentity(zip, "bios9", new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS)) ||
+                        !MatchesIdentity(zip, "bios7", new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS)))
+                    {
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with another BIOS (see Use BIOS in the Nintendo DS settings).");
+                        return false;
+                    }
                     for (int i = 0; i < Sections.Length; i++)
                     {
                         original[i] = Dump(Sections[i], hw);

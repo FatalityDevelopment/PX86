@@ -22,6 +22,8 @@ namespace PX86.NDSEmulator.Memory
 
         public const int SIZE_VRAM = 0xA4000;
         public static readonly byte* VRAM = UnifiedMemory.Base + MemoryLayout.VRAM;
+        // VRAM banks C and D, the two the ARM7 can map (and execute from) at 06000000h.
+        public const int ARM7_VRAM_OFFSET = 0x40000, SIZE_ARM7_VRAM = 0x40000;
         public const int SIZE_PALETTE = 0x800;
         public static readonly byte* Palette = UnifiedMemory.Base + MemoryLayout.Palette;
         public const int SIZE_OAM = 0x800;

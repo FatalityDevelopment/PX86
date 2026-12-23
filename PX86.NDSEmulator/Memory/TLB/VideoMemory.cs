@@ -6,6 +6,8 @@ namespace PX86.NDSEmulator.Memory
     {
         // One physical backing allocation contains all nine VRAM banks. CPU
         // page mappings change on VRAMCNT writes, never on ordinary accesses.
+        // A page the ARM7 maps to one bank is ordinary memory it can execute:
+        // RAM_TYPE_CACHED, region VRAM, offsets from bank C.
         private static readonly int[] BankOffset = [0, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000, 0x98000, 0xA0000];
         private static readonly int[] BankSize = [0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000, 0x8000, 0x4000];
         private static readonly int[] BankRegister = [0x240, 0x241, 0x242, 0x243, 0x244, 0x245, 0x246, 0x248, 0x249];
@@ -100,11 +102,21 @@ namespace PX86.NDSEmulator.Memory
                         uint page = (mirror + (uint)offset) >> 12;
                         ref MapEntry entry = ref mapping[page];
                         byte* pointer = pointers[VRAM] + BankOffset[bank] + offset;
-                        videoPages[entry.region + bank] = pointer;
+                        int banks = (int)(page - 0x6000) * 9;
+                        videoPages[banks + bank] = pointer;
                         if (entry.mem8 == null && entry.ramType == RAM_TYPE_VIDEO)
+                        {
                             entry.mem8 = pointer;
+                            if (cpu == 0) continue;
+                            entry.mem8 = pointers[VRAM] + RAM.ARM7_VRAM_OFFSET;
+                            entry.vBase = (page << 12) - (uint)(pointer - entry.mem8);
+                            entry.ramType = RAM_TYPE_CACHED;
+                            entry.region = VRAM;
+                        }
                         else
                         {
+                            entry.vBase = page << 12;
+                            entry.region = banks;
                             entry.ramType = RAM_TYPE_VIDEO_OVERLAP;
                             entry.mem8 = null;
                         }

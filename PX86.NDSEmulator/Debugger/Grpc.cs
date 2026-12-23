@@ -145,7 +145,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     }
 
     public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
-        (PX86.Menus.ConsoleSettings.NintendoDS.Console, [("arm9-bios", "bios9_file", null), ("arm7-bios", "bios7_file", null), ("firmware", "firmware_file", null)]);
+        (PX86.Menus.ConsoleSettings.NintendoDS.Console, [("arm9-bios", "bios9_file", "use_bios"), ("arm7-bios", "bios7_file", "use_bios"), ("firmware", "firmware_file", "use_bios")]);
     public override bool InstallsBreakpoints => true;
     public override int BreakpointCpu
     {
@@ -172,15 +172,17 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         BreakpointEntry* entry = processor == 0 ? backend.arm9.BreakpointAt(address) : processor == 1 ? backend.arm7.BreakpointAt(address) : null;
         if (entry == null) return 0;
         BreakpointEntry*[] regions = processor == 0 ? backend.arm9.RegionBreakpoints : backend.arm7.RegionBreakpoints;
-        // Region -> space key (ARM9 regions 0, 1, 7, 3; ARM7 regions 0, 1, 2, 4).
-        ReadOnlySpan<int> keys = processor == 0 ? [2, 3, 0, 5, 0, 0, 0, 4, 0] : [6, 7, 8, 0, 9];
+        // Region -> space key (ARM9 regions 0, 1, 7, 3; ARM7 regions 0, 1, 2, 4, 9).
+        ReadOnlySpan<int> keys = processor == 0 ? [2, 3, 0, 5, 0, 0, 0, 4, 0] : [6, 7, 8, 0, 9, 0, 0, 0, 0, 12];
         for (int region = 0; region < regions.Length && region < keys.Length; region++)
         {
             BreakpointEntry* first = regions[region];
             if (first == null || keys[region] == 0 || entry < first) continue;
             long index = entry - first;
             int entries = processor == 0 ? ARM9.ARM9.RegionEntries[region] : ARM7.ARM7.RegionEntries[region];
-            if (index < entries) return ((ulong)keys[region] << 32) | ((ulong)index << 1);
+            if (index >= entries) continue;
+            ulong offset = ((ulong)index << 1) + (keys[region] == 12 ? (ulong)RAM.ARM7_VRAM_OFFSET : 0);
+            return ((ulong)keys[region] << 32) | offset;
         }
         return 0;
     }

@@ -65,6 +65,8 @@ namespace PX86.NDSEmulator.Debugger
                     7 => backend.arm7.SetPhysicalBreakpoint(1, (int)(address >> 1), bpType, bpFlags),
                     8 => backend.arm7.SetPhysicalBreakpoint(2, (int)(address >> 1), bpType, bpFlags),
                     9 => backend.arm7.SetPhysicalBreakpoint(4, (int)(address >> 1), bpType, bpFlags),
+                    // The whole of VRAM, of which the ARM7 executes banks C and D.
+                    12 => backend.arm7.SetPhysicalBreakpoint(Memory.TLB.VRAM, ((int)address - Memory.RAM.ARM7_VRAM_OFFSET) >> 1, bpType, bpFlags),
                     _ => false
                 };
             return false;

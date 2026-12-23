@@ -113,7 +113,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     }
 
     public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
-        ("GameCube", [("ipl", "ipl_file", null), ("dsp-rom", "dsp_rom_file", null), ("dsp-coef", "dsp_coef_file", null)]);
+        ("GameCube", [("ipl", "ipl_file", "use_bios"), ("dsp-rom", "dsp_rom_file", "use_bios"), ("dsp-coef", "dsp_coef_file", "use_bios")]);
     public override bool InstallsBreakpoints => true;
     public override int BreakpointCpu
     {

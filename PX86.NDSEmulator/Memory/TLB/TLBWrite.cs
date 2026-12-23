@@ -73,7 +73,7 @@ namespace PX86.NDSEmulator.Memory
                 case ITCM:
                     arm9.InvalidateICacheWrite(entry.region, (int)pAddr);
                     break;
-                case ARM7_WRAM:
+                case ARM7_WRAM: case VRAM:
                     arm7.InvalidateICacheWrite(entry.region, (int)pAddr);
                     break;
             }

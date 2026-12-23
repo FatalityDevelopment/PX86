@@ -169,7 +169,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
             2 => new ReadOnlySpan<byte>(RAM.WRAM, RAM.SIZE_WRAM),
             3 => cartridge.SRAM.AsSpan(0, cartridge.SRAMSize),
             4 => new ReadOnlySpan<byte>(RAM.ARAM, RAM.SIZE_ARAM),
-            5 => SMP.SMP.IPLROM,
+            5 => SMP.SMP.IPLView,
             6 => cartridge.ROM.AsSpan(0, cartridge.ROMSize),
             7 => cartridge.SRAM.AsSpan(0, cartridge.SRAMSize),
             8 => new ReadOnlySpan<byte>(RAM.VRAM, RAM.SIZE_VRAM),

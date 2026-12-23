@@ -33,6 +33,8 @@ namespace PX86.SEGADreamcastEmulator.HWController
 
         public string Error { get; private set; } = string.Empty;
         private bool failed;
+        // The system reset itself (SB_SFRES) during the last slice; cleared by whoever acts on it.
+        public bool Restarted;
 
         public HWController(SH4Processor sh4, ARM7Processor arm7)
         {
@@ -73,6 +75,7 @@ namespace PX86.SEGADreamcastEmulator.HWController
         {
             Error = string.Empty;
             failed = false;
+            Restarted = false;
             RAM.Bytes(RAM.MAIN_RAM).Clear();
             RAM.Bytes(RAM.AICA_RAM).Clear();
             SoftReset();
@@ -118,6 +121,7 @@ namespace PX86.SEGADreamcastEmulator.HWController
             {
                 holly.resetRequested = false;
                 SoftReset();
+                Restarted = true;
                 return 0;
             }
             events.Advance(sh4.runState->Cycle);

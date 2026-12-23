@@ -10,7 +10,7 @@ namespace PX86.NDSEmulator
             ui?.RegisterConsole(Consoles.NDS, "Nintendo DS", "Console-12.png", new PX86.Menus.ConsoleSettings.NintendoDS(),
             [
                 new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 4),
-                new ConsoleMenuAction("Play (Full Boot)", "full_boot", 4),
+                new ConsoleMenuAction("Play (Full Boot)", "full_boot", 4) { Available = () => PX86.Menus.ConsoleSettings.NintendoDS.FullBoot },
                 new ConsoleMenuAction("────────", ""),
                 new ConsoleMenuAction("Quick Play", "quick_play", 4),
                 new ConsoleMenuAction("────────", ""),

@@ -283,6 +283,57 @@ namespace PX86.NDSEmulator
             return result;
         }
 
+        // The user's BIOS and firmware files, or the replacements for them.
+        private bool LoadBIOS()
+        {
+            if (!PX86.Menus.ConsoleSettings.NintendoDS.UseBIOS)
+            {
+                if (bootMode == BootMode.BIOS)
+                {
+                    ErrorMessageString = "The Nintendo DS menu is part of the console's firmware. Turn on Use BIOS in the Nintendo DS settings and select the BIOS and firmware files.";
+                    return false;
+                }
+                // The replacement has no boot program: the game starts directly.
+                if (bootMode == BootMode.Full && pendingState.Length == 0) bootMode = BootMode.Fast;
+                HLE.BIOS.ARM9Image.CopyTo(new Span<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS));
+                HLE.BIOS.ARM7Image.CopyTo(new Span<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS));
+                hw.firmware.Load(new MemoryStream(HLE.FirmwareImage.Create()));
+                return true;
+            }
+            string? bios9 = Settings.GetString("bios9_file", ConsoleName);
+            string? bios7 = Settings.GetString("bios7_file", ConsoleName);
+            string? firmwareFile = Settings.GetString("firmware_file", ConsoleName);
+            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "BIOS");
+            if (string.IsNullOrWhiteSpace(bios9)) bios9 = Path.Combine(directory, "bios9.bin");
+            if (string.IsNullOrWhiteSpace(bios7)) bios7 = Path.Combine(directory, "bios7.bin");
+            if (string.IsNullOrWhiteSpace(firmwareFile)) firmwareFile = Path.Combine(directory, "firmware.bin");
+            try
+            {
+                using FileStream bios9Stream = new(Path.GetFullPath(bios9, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                using FileStream bios7Stream = new(Path.GetFullPath(bios7, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                using FileStream firmwareStream = new(Path.GetFullPath(firmwareFile, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (bios9Stream.Length != RAM.SIZE_ARM9_BIOS || bios7Stream.Length != RAM.SIZE_ARM7_BIOS)
+                {
+                    ErrorMessageString = "Nintendo DS requires a 4 KiB ARM9 BIOS and a 16 KiB ARM7 BIOS.";
+                    return false;
+                }
+                if (firmwareStream.Length != 0x40000 && firmwareStream.Length != 0x80000)
+                {
+                    ErrorMessageString = "Nintendo DS requires 256 or 512 KiB DS/DS Lite firmware.";
+                    return false;
+                }
+                bios9Stream.ReadExactly(new Span<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS));
+                bios7Stream.ReadExactly(new Span<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS));
+                hw.firmware.Load(firmwareStream);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                ErrorMessageString = "Nintendo DS BIOS/firmware load failed: " + ex.Message;
+                return false;
+            }
+            return true;
+        }
+
         private int StartSession()
         {
             if (arm9 == null || arm7 == null || hw == null)
@@ -301,37 +352,7 @@ namespace PX86.NDSEmulator
             if (!paused)
             {
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
-                string? bios9 = Settings.GetString("bios9_file", ConsoleName);
-                string? bios7 = Settings.GetString("bios7_file", ConsoleName);
-                string? firmwareFile = Settings.GetString("firmware_file", ConsoleName);
-                string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, "BIOS");
-                if (string.IsNullOrWhiteSpace(bios9)) bios9 = Path.Combine(directory, "bios9.bin");
-                if (string.IsNullOrWhiteSpace(bios7)) bios7 = Path.Combine(directory, "bios7.bin");
-                if (string.IsNullOrWhiteSpace(firmwareFile)) firmwareFile = Path.Combine(directory, "firmware.bin");
-                try
-                {
-                    using FileStream bios9Stream = new(Path.GetFullPath(bios9, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using FileStream bios7Stream = new(Path.GetFullPath(bios7, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using FileStream firmwareStream = new(Path.GetFullPath(firmwareFile, AppContext.BaseDirectory), FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (bios9Stream.Length != RAM.SIZE_ARM9_BIOS || bios7Stream.Length != RAM.SIZE_ARM7_BIOS)
-                    {
-                        ErrorMessageString = "Nintendo DS requires a 4 KiB ARM9 BIOS and a 16 KiB ARM7 BIOS.";
-                        return -2;
-                    }
-                    if (firmwareStream.Length != 0x40000 && firmwareStream.Length != 0x80000)
-                    {
-                        ErrorMessageString = "Nintendo DS requires 256 or 512 KiB DS/DS Lite firmware.";
-                        return -2;
-                    }
-                    bios9Stream.ReadExactly(new Span<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS));
-                    bios7Stream.ReadExactly(new Span<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS));
-                    hw.firmware.Load(firmwareStream);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-                {
-                    ErrorMessageString = "Nintendo DS BIOS/firmware load failed: " + ex.Message;
-                    return -2;
-                }
+                if (!LoadBIOS()) return -2;
 
                 if (bootMode != BootMode.BIOS)
                 {

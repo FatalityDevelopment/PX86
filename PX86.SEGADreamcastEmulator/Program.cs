@@ -29,7 +29,10 @@ namespace PX86.SEGADreamcastEmulator
         private int fastBootMode;
         private volatile bool settingsPending;
         private readonly Dictionary<string, string> appliedSettings = new(StringComparer.OrdinalIgnoreCase);
-        private string biosPath = string.Empty, flashPath = string.Empty;
+        // The BIOS file in use: null none, empty the replacement (HLE).
+        private string? biosPath;
+        private bool flashReady;
+        internal bool ReplacementBios => biosPath is { Length: 0 };
         // SH4 clocks per CPU slice; devices advance after each slice.
         private const int CpuSliceCycles = 256;
         private const long SH4ClockRate = 200_000_000L;
@@ -222,13 +225,19 @@ namespace PX86.SEGADreamcastEmulator
         internal static string DeviceDirectory(string device) =>
             Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName, device);
 
+        // A BIOS setting's file; empty: replaced.
+        private static string BiosFile(Dictionary<string, string> values, string name) =>
+            PX86.Menus.ConsoleSettings.SEGADreamcast.UseBIOS ? AbsolutePath(Setting(values, name)) : string.Empty;
+
         private bool LoadBios(string file)
         {
-            biosPath = string.Empty;
+            biosPath = null;
             if (file.Length == 0)
             {
-                ErrorMessageString = "Select a 2 MiB Dreamcast BIOS in console settings.";
-                return false;
+                HLE.BIOS.Image.CopyTo(RAM.Bytes(RAM.BIOS));
+                sh4.InvalidateCacheRange(TLB.REGION_BIOS, 0, RAM.SIZE_BIOS);
+                biosPath = file;
+                return true;
             }
             if (!File.Exists(file) || new FileInfo(file).Length != RAM.SIZE_BIOS)
             {
@@ -238,6 +247,7 @@ namespace PX86.SEGADreamcastEmulator
             try
             {
                 File.ReadAllBytes(file).CopyTo(RAM.Bytes(RAM.BIOS));
+                sh4.InvalidateCacheRange(TLB.REGION_BIOS, 0, RAM.SIZE_BIOS);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -250,21 +260,17 @@ namespace PX86.SEGADreamcastEmulator
 
         private bool LoadFlash(Dictionary<string, string> values)
         {
-            flashPath = string.Empty;
-            string file = AbsolutePath(Setting(values, "flash_file"));
-            if (file.Length == 0)
-            {
-                ErrorMessageString = "Select a 128 KiB Dreamcast flash ROM in console settings.";
-                return false;
-            }
             int region = Array.IndexOf(["Japan", "USA", "Europe"], Setting(values, "console_region"));
             int broadcast = Array.IndexOf(["NTSC", "PAL", "PAL-M", "PAL-N"], Setting(values, "broadcast"));
-            if (!hw.flash.Load(file, Path.Combine(DeviceDirectory("Flash"), Path.GetFileName(file)), region, broadcast, out string error))
+            // Automatic follows the disc.
+            if (region < 0) region = BootLoader.IP.Region(hw.disc);
+            if (broadcast < 0) broadcast = region == 2 ? 1 : 0;
+            if (!hw.flash.Load(Path.Combine(DeviceDirectory("Flash"), "Generated.bin"), region, broadcast, out string error))
             {
                 ErrorMessageString = error;
                 return false;
             }
-            flashPath = file;
+            HLE.SystemFlash.SetLanguage(RAM.Bytes(RAM.FLASH), Math.Max(0, Array.IndexOf(PX86.Menus.ConsoleSettings.SEGADreamcast.Languages, Setting(values, "language", "English"))));
             return true;
         }
 
@@ -281,14 +287,11 @@ namespace PX86.SEGADreamcastEmulator
             // The ROMs of a running or paused machine stay.
             if (!running && !paused)
             {
-                string selectedBios = AbsolutePath(Setting(values, "bios_file"));
-                if (selectedBios != biosPath || selectedBios.Length == 0)
+                string selectedBios = BiosFile(values, "bios_file");
+                if (selectedBios != biosPath)
                     LoadBios(selectedBios);
-                if (flashPath.Length == 0 || Changed(values, "flash_file", "console_region", "broadcast"))
-                {
-                    if (!hw.flash.Save(out string error)) ErrorMessageString = error;
-                    LoadFlash(values);
-                }
+                if (!hw.flash.Save(out string error)) ErrorMessageString = error;
+                flashReady = LoadFlash(values);
             }
 
             hw.bsc.CableType = Setting(values, "video_cable") switch
@@ -310,7 +313,7 @@ namespace PX86.SEGADreamcastEmulator
             SelectExecution();
 
             foreach ((string key, string value) in values)
-                if (running || paused ? key is not ("flash_file" or "console_region" or "broadcast") : true)
+                if (running || paused ? key is not ("console_region" or "broadcast") : true)
                     appliedSettings[key] = value;
             settingsPending = false;
         }
@@ -348,10 +351,10 @@ namespace PX86.SEGADreamcastEmulator
             }
             // Settings may have been saved while this backend was initialized but stopped.
             LoadSettings();
-            if (biosPath.Length == 0 || flashPath.Length == 0)
+            if (biosPath == null || !flashReady)
             {
                 if (ErrorMessageString.Length == 0)
-                    ErrorMessageString = "Dreamcast BIOS or flash ROM is not configured.";
+                    ErrorMessageString = "The Dreamcast BIOS or flash ROM could not be loaded.";
                 return -2;
             }
             if (freshBoot || !paused)
@@ -398,6 +401,13 @@ namespace PX86.SEGADreamcastEmulator
         //============================================================================================================================================================== Start Emulator
         public int Start()
         {
+            // The replacement BIOS has no boot program and no menu: the disc starts directly.
+            if (!paused && pendingState.Length == 0 && initialized && BiosFile(ReadConsoleSettings(), "bios_file").Length == 0)
+            {
+                if (hw.disc.Path.Length != 0) return FastStart(hw.disc.Path, 0);
+                ErrorMessageString = "The Dreamcast menu is part of the console's BIOS. Turn on Use BIOS in the SEGA Dreamcast settings and select the file.";
+                return -2;
+            }
             if (!paused) fastBootEnabled = false;
 
             int prepared = PrepareLaunch(false);
@@ -456,7 +466,7 @@ namespace PX86.SEGADreamcastEmulator
                 return prepared;
             }
 
-            int result = RunFastBoot();
+            int result = ReplacementBios ? SH4Processor.FastBootReturn : RunFastBoot();
             if (result == SH4Processor.FastBootReturn)
             {
                 result = ExecBootFile(gameFile, mode);
@@ -479,15 +489,10 @@ namespace PX86.SEGADreamcastEmulator
         // The disc's IP.BIN and boot file, or the executable, in place of the boot ROM's own loading.
         private int ExecBootFile(string file, int mode)
         {
-            ConsoleOutput.PrintLine(ConsoleColor.Magenta, "Boot ROM system call caught for fast boot");
+            if (ReplacementBios) HLE.BIOS.Start(hw);
+            else ConsoleOutput.PrintLine(ConsoleColor.Magenta, "Boot ROM system call caught for fast boot");
             uint entry = BootLoader.IP.Entry;
             int loaded = mode == 0 ? BootLoader.IP.Load(hw.disc, out string error) : BootLoader.IP.LoadExecutable(file, out entry, out error);
-            if (loaded == BootLoader.IP.FullBoot)
-            {
-                // Not a direct boot: the boot ROM continues its normal start-up.
-                ConsoleOutput.PrintLine(ConsoleColor.Magenta, "Dreamcast fast boot: " + error);
-                return 0;
-            }
             if (loaded < 0)
             {
                 ErrorMessageString = "Dreamcast fast boot: " + error;
@@ -707,6 +712,12 @@ namespace PX86.SEGADreamcastEmulator
                     ErrorMessageString = sh4.GetExceptionDetails(result, hw.Error);
                     return result;
                 }
+                // A program reset the console: the replacement BIOS starts it again.
+                if (hw.Restarted)
+                {
+                    hw.Restarted = false;
+                    if (ReplacementBios && (result = ExecBootFile(gameFile, fastBootMode)) < 0) return result;
+                }
                 if (renderer!.Result < 0)
                 {
                     ErrorMessageString = renderer.ErrorContext;
@@ -874,7 +885,7 @@ namespace PX86.SEGADreamcastEmulator
                     new ConsoleMenuAction("Swap Disc", "swap_game", 1),
                     new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
                     new ConsoleMenuAction("Boot ELF", "boot_file", 2),
-                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1) { Available = () => PX86.Menus.ConsoleSettings.SEGADreamcast.FullBoot },
                     new ConsoleMenuAction("────────", ""),
                     new ConsoleMenuAction("Quick Play", "quick_play", 1),
                     new ConsoleMenuAction("────────", ""),

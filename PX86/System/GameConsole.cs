@@ -171,6 +171,8 @@ namespace PX86
         public readonly string AlternateCommand;
         public readonly string ExecutableCommand;
         public readonly string FilePatterns;
+        // Whether the console's settings allow the action now; without one, always.
+        public Func<bool>? Available { get; init; }
 
         public ConsoleMenuAction(string caption, string command, byte mediaMask = 0, string alternateCaption = "", string alternateCommand = "", string executableCommand = "", string filePatterns = "")
         {

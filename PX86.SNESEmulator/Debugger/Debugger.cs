@@ -115,8 +115,10 @@ namespace PX86.SNESEmulator.Debugger
                     ushort address = smp.GPr[SMP.SMP.PC].u16;
                     if (address >= 0xf0 && address <= 0xff)
                         return;
-                    byte opcode = smp.bus.AudioIPL && address >= 0xffc0
-                        ? SMP.SMP.IPLROM[address & 63] : RAM.ARAM[address];
+                    // The boot service is not code to skip through.
+                    if (smp.bus.AudioIPL && address >= 0xffc0)
+                        return;
+                    byte opcode = RAM.ARAM[address];
                     smp.GPr[SMP.SMP.PC].u16 += SPC700.DecodeTable[opcode].Width;
                     smp.runState->GlobalIndex = smp.GPr[SMP.SMP.PC].u16;
                     break;

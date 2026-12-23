@@ -22,7 +22,8 @@ namespace PX86.NDSEmulator.Memory
         public const int MAIN_RAM = 0, SHARED_WRAM = 1, ARM7_WRAM = 2, ARM9_BIOS = 3, ARM7_BIOS = 4;
         private const int ARM9_HW = 5, ARM7_HW = 6;
         public const int ITCM = 7, DTCM = 8;
-        private const int VRAM = 9, PALETTE = 10, OAM = 11;
+        public const int VRAM = 9;
+        private const int PALETTE = 10, OAM = 11;
         public readonly MapEntry[] writeTable;
         public readonly MapEntry[] fetchTable;
         private readonly MapEntry[] dmaTable;

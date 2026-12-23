@@ -21,7 +21,6 @@ namespace PX86.GCEmulator
         private bool gekkoRecompiler;
         private bool dspRecompiler;
         internal bool initialized;
-        private bool dspROMsLoaded;
         internal volatile bool paused;
         internal volatile bool running;
         // The once-a-second rates of the caption (the debugger's speed report).
@@ -286,6 +285,7 @@ namespace PX86.GCEmulator
         public bool EjectGame()
         {
             if (!initialized || running) return false;
+            executable = null;
             return HWController.DI.SetDisc(string.Empty);
         }
 
@@ -308,6 +308,16 @@ namespace PX86.GCEmulator
         {
             if (paused)
                 directBoot = fastBoot;
+            else if (!directBoot && !PX86.Menus.ConsoleSettings.GameCube.UseBIOS)
+            {
+                if (executable == null)
+                {
+                    error = "The GameCube menu is part of the console's IPL ROM. Turn on Use BIOS in the GameCube settings and select the file.";
+                    return Processor.HardwareUnavailable;
+                }
+                // The replacement has no boot program: the game starts directly.
+                directBoot = true;
+            }
             if (!initialized)
             {
                 error = "GameCube is not initialized.";
@@ -328,12 +338,13 @@ namespace PX86.GCEmulator
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
                 try
                 {
-                    // ROMs are selected through the existing console settings API.
+                    // The user's ROM files, or the replacements for them (HLE).
                     // Fast Boot runs the selected DOL directly; Full Boot and
-                    // Boot BIOS execute IPL. DSP ROMs are needed when released.
-                    string? iplPath = Settings.GetString("ipl_file", ConsoleName);
-                    string? iromPath = Settings.GetString("dsp_rom_file", ConsoleName);
-                    string? dromPath = Settings.GetString("dsp_coef_file", ConsoleName);
+                    // Boot BIOS execute IPL.
+                    bool useBIOS = PX86.Menus.ConsoleSettings.GameCube.UseBIOS;
+                    string? iplPath = useBIOS ? Settings.GetString("ipl_file", ConsoleName) : null;
+                    string? iromPath = useBIOS ? Settings.GetString("dsp_rom_file", ConsoleName) : null;
+                    string? dromPath = useBIOS ? Settings.GetString("dsp_coef_file", ConsoleName) : null;
                     byte[] ipl = string.IsNullOrWhiteSpace(iplPath) ? [] : File.ReadAllBytes(Path.GetFullPath(iplPath, AppContext.BaseDirectory));
                     byte[] irom = string.IsNullOrWhiteSpace(iromPath) ? [] : File.ReadAllBytes(Path.GetFullPath(iromPath, AppContext.BaseDirectory));
                     byte[] drom = string.IsNullOrWhiteSpace(dromPath) ? [] : File.ReadAllBytes(Path.GetFullPath(dromPath, AppContext.BaseDirectory));
@@ -344,8 +355,7 @@ namespace PX86.GCEmulator
                     if (!directBoot && ipl.Length == 0)
                         throw new InvalidDataException("Select a GameCube IPL ROM in console settings to use Full Boot or Boot BIOS.");
                     new Span<uint>(RAM.IPL, (int)RAM.SIZE_IPL / 4).Clear();
-                    Array.Clear(RAM.DSP_IROM);
-                    Array.Clear(RAM.DSP_DROM);
+                    HLE.DspROM.Load(RAM.DSP_IROM, RAM.DSP_DROM);
                     for (int i = 0; i < ipl.Length / 4; i++)
                         RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
                     // Save states identify the IPL by its dump as loaded.
@@ -360,12 +370,14 @@ namespace PX86.GCEmulator
                         for (int i = 0x100 / 4; i < 0x1B0000 / 4; i++)
                             RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
                     }
+                    else
+                        HLE.Font.Load(RAM.IPL);
                     for (int i = 0; i < irom.Length / 2; i++)
                         RAM.DSP_IROM[i] = BinaryPrimitives.ReadUInt16BigEndian(irom.AsSpan(i * 2));
                     for (int i = 0; i < drom.Length / 2; i++)
                         RAM.DSP_DROM[i] = BinaryPrimitives.ReadUInt16BigEndian(drom.AsSpan(i * 2));
                     HWController.EXI.IPLLoaded = ipl.Length != 0;
-                    dspROMsLoaded = irom.Length != 0 && drom.Length != 0;
+                    DSP.JITx86_DSP.InvalidateInstructionWrite(dsp, 1, 0, RAM.DSP_IROM.Length);
                     if (directBoot)
                         executable!.Boot(gekko, HWController.DI.Disc);
                     else
@@ -688,11 +700,6 @@ namespace PX86.GCEmulator
                 long dspCycles = 0;
                 if ((RAM.HW_REGS[HWController.DSPInterface.CONTROL] & 4) == 0 || resumeDsp)
                 {
-                    if (!dspROMsLoaded)
-                    {
-                        error = "The game released DSP. Select its instruction and coefficient ROM dumps in GameCube settings.";
-                        return Processor.HardwareUnavailable;
-                    }
                     long left = dspBudget;
                     while (left > 0)
                     {
@@ -876,7 +883,7 @@ namespace PX86.GCEmulator
                 new ConsoleMenuAction("Swap Disc", "swap_game", 1),
                 new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
                 new ConsoleMenuAction("Boot DOL", "boot_file", 2),
-                new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1) { Available = () => PX86.Menus.ConsoleSettings.GameCube.FullBoot },
                 new ConsoleMenuAction("────────", ""),
                 new ConsoleMenuAction("Quick Play", "quick_play", 1),
                 new ConsoleMenuAction("────────", ""),

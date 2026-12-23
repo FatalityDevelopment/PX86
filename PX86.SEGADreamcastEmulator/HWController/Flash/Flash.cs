@@ -2,7 +2,7 @@ using PX86.SEGADreamcastEmulator.Memory;
 
 namespace PX86.SEGADreamcastEmulator.HWController
 {
-    // 128 KiB system flash (JEDEC command set, 16 KiB sectors). Programming and
+    // 128 KiB system flash (JEDEC command set; sectors of 64, 32, 8, 8 and 16 KiB). Programming and
     // erasure complete immediately, so status polling reads the final data.
     public sealed partial class Flash
     {
@@ -80,7 +80,15 @@ namespace PX86.SEGADreamcastEmulator.HWController
                         eraseSetup = false;
                         if (data == 0x30)
                         {
-                            RAM.Bytes(RAM.FLASH).Slice((int)(offset & ~0x3FFFu), 0x4000).Fill(0xFF);
+                            (int start, int size) = offset switch
+                            {
+                                < 0x10000 => (0, 0x10000),
+                                < 0x18000 => (0x10000, 0x8000),
+                                < 0x1A000 => (0x18000, 0x2000),
+                                < 0x1C000 => (0x1A000, 0x2000),
+                                _ => (0x1C000, 0x4000)
+                            };
+                            RAM.Bytes(RAM.FLASH).Slice(start, size).Fill(0xFF);
                             Dirty = true;
                             return 0;
                         }

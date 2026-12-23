@@ -7,7 +7,17 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class NintendoDS : ConsoleSettingsPage
     {
         public const string Console = "Nintendo DS";
+        // Off: the replacements in PX86.NDSEmulator.HLE. A user who had files before this setting
+        // existed keeps them.
+        public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios9_file", Console)) ||
+            System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", Console, "BIOS", "bios9.bin"));
+
+        // Full Boot runs the console's own boot program, which only the files have.
+        public static bool FullBoot => UseBIOS && new[] { "bios9_file", "bios7_file", "firmware_file" }.All(file => !string.IsNullOrWhiteSpace(PX86.Settings.GetString(file, Console)));
+
         public const string DefaultSettings = """
+        use_bios = 0
         bios9_file =
         bios7_file =
         firmware_file =
@@ -101,9 +111,11 @@ namespace PX86.Menus.ConsoleSettings
         public NintendoDS() : base(Console, "Nintendo DS Settings")
         {
             Section("System");
-            PathChoice("bios9_file", "ARM9 BIOS", fileNameOnly: true, defaultFolder: "BIOS");
-            PathChoice("bios7_file", "ARM7 BIOS", fileNameOnly: true, defaultFolder: "BIOS");
-            PathChoice("firmware_file", "Firmware", fileNameOnly: true, defaultFolder: "BIOS");
+            Toggle("use_bios", "Use BIOS");
+            PathChoice("bios9_file", "ARM9 BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            PathChoice("bios7_file", "ARM7 BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            PathChoice("firmware_file", "Firmware", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            Note("Off: PX86's own replacement starts games directly, no files needed. The DS menu, Full Boot and encrypted game dumps need the files. A save state only loads with the choice it was made with.");
 
             Dropdown("backup_type", "Cartridge Backup", "Automatic", PX86.NDSEmulator.HWController.Backup.Types);
             Note("Automatic identifies backup hardware from the four-character ROM header code. Unknown devices require manual selection. Manual selection overrides detection on restart. Each device type and capacity has its own RomData file. Save states restore their recorded hardware.");
@@ -149,6 +161,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            if (PX86.Settings.GetString("use_bios", Console) == null) Set("use_bios", UseBIOS ? "1" : "0");
         }
     }
 }

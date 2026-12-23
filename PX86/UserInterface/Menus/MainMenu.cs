@@ -2923,6 +2923,7 @@ namespace PX86.Menus
                         (discControl ? (discInserted || selectedDisc) :
                          swapControl ? (discInserted && selectedDisc) :
                          discBoot ? (discInserted || selectedDisc) : mediaMatches) &&
+                        (action.Available?.Invoke() ?? true) &&
                         (action.Command != "quick_play" || quickSlots.Length != 0);
                     item.Button.Caption = discControl && discInserted ? "Eject Disc" : action.Caption;
                     item.Button.Compact = discControl || swapControl;
@@ -3508,7 +3509,7 @@ namespace PX86.Menus
         {
             if (!ConsoleAvailable() || (Consoles)consoles[selectedConsole].ConsoleType != type) return;
 
-            if (action.Command.Length == 0 || discSequenceActive) return;
+            if (action.Command.Length == 0 || discSequenceActive || action.Available?.Invoke() == false) return;
             GameEntry? game = CurrentGame();
             if (action.Command == "quick_play" && (quickSlot < 0 || quickSlots.Length == 0)) return;
             string mountedDisc = InsertedDisc(type);

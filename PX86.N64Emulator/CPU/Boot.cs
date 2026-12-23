@@ -4,6 +4,15 @@ namespace PX86.N64Emulator
 {
     public sealed unsafe partial class CPU
     {
+        // The key a CIC 6105 cartridge's boot code decrypts its next stage with: it XORs that
+        // stage with these eight words of SP IMEM, then branches on RA's sign past the ciphertext.
+        // Such a cartridge cannot start with any other values.
+        private static readonly uint[] Cic6105Key =
+        [
+            0x3c0dbfc0, 0x8da807fc, 0x25ad07c0, 0x31080080,
+            0x5500fffc, 0x3c0dbfc0, 0x8da80024, 0x3c0bb000
+        ];
+
         // IPL1/IPL2 handoff to the cartridge's own IPL3. The PIF ROM is not
         // executed: its register setup and initial SP DMEM transfer occur here.
         public int BootCartridge()
@@ -57,16 +66,10 @@ namespace PX86.N64Emulator
             GPr[29].u64 = 0xffffffffa4001ff0UL; // sp
             GPr[31].u64 = 0xffffffffa4001550UL; // ra: the PIF boot's return into IMEM
 
-            // The PIF boot code's last words in SP IMEM. The CIC 6105 IPL3 XORs its
-            // next stage with IMEM, then branches on RA's sign past the ciphertext.
-            uint[] pifImem =
-            {
-                0x3c0dbfc0, 0x8da807fc, 0x25ad07c0, 0x31080080,
-                0x5500fffc, 0x3c0dbfc0, 0x8da80024, 0x3c0bb000
-            };
-            for (int i = 0; i < pifImem.Length; i++)
-                RAM.SP_IMEM[i] = pifImem[i];
-            JITx86_RSP.InvalidateImemWrite(0, (uint)(pifImem.Length * 4));
+            // SP IMEM as the console leaves it for the cartridge: the decryption key.
+            for (int i = 0; i < Cic6105Key.Length; i++)
+                RAM.SP_IMEM[i] = Cic6105Key[i];
+            JITx86_RSP.InvalidateImemWrite(0, (uint)(Cic6105Key.Length * 4));
 
             CPr[Random] = 31;
             CPr[Status] = 0x34000000;

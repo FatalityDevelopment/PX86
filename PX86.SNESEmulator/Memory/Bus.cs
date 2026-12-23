@@ -958,7 +958,7 @@ namespace PX86.SNESEmulator.Memory
 
                         default:
                             value = AudioIPL && memAddr >= 0xFFC0
-                                ? AudioCPU.IPLROM[memAddr & 63] : RAM.ARAM[memAddr];
+                                ? AudioCPU.IPLView[memAddr & 63] : RAM.ARAM[memAddr];
                             if (Debugger.MemoryWatches.AramActive && !(AudioIPL && memAddr >= 0xFFC0))
                                 Debugger.MemoryWatches.SmpByte(cpu, memAddr, false, regIndex, value);
                             break;

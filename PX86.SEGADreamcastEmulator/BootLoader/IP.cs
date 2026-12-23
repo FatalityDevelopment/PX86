@@ -17,9 +17,8 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
         internal const uint EntrySR = 0x700000F0, EntryFPSCR = 0x00040001;
         internal const uint EntryGBR = 0x8C000000, EntryVBR = 0x8C00F400, EntryStack = 0x8C00F400;
 
-        // Load: the disc needs the boot ROM's own start-up.
-        internal const int FullBoot = -3;
-        internal const string WindowsCE = "Windows CE disc: boots through the boot ROM.";
+        // A Windows CE disc's boot file starts with a header sector, which goes here instead.
+        internal const uint HeaderAddress = 0x8CE01000;
 
         private static uint Little32(ReadOnlySpan<byte> data, int p) =>
             (uint)data[p] | (uint)data[p + 1] << 8 | (uint)data[p + 2] << 16 | (uint)data[p + 3] << 24;
@@ -28,18 +27,27 @@ namespace PX86.SEGADreamcastEmulator.BootLoader
         {
             int result = ReadBootstrap(disc, out DiscImage.Track? track, out bool gd, out byte[] ip, out error);
             if (result < 0) return result;
-            // Windows CE titles need their own IP.BIN bootstrap, which only the boot ROM's
-            // full start-up can run (peripheral field bit 0 at 0x38).
-            if (uint.TryParse(System.Text.Encoding.ASCII.GetString(ip, 0x38, 7), System.Globalization.NumberStyles.HexNumber, null, out uint peripherals) && (peripherals & 1u) != 0)
-            {
-                error = WindowsCE;
-                return FullBoot;
-            }
             ip.CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(LoadAddress & 0x00FFFFFF)..]);
             result = ReadBootFile(disc, track!, gd, ip, out _, out byte[] file, out error);
             if (result < 0) return result;
+            // Bit 0 of the peripheral field (0x38): a Windows CE program.
+            if (uint.TryParse(System.Text.Encoding.ASCII.GetString(ip, 0x38, 7), System.Globalization.NumberStyles.HexNumber, null, out uint peripherals) &&
+                (peripherals & 1u) != 0 && file.Length > SectorSize)
+            {
+                file.AsSpan(0, SectorSize).CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(HeaderAddress & 0x00FFFFFF)..]);
+                file = file[SectorSize..];
+            }
             file.CopyTo(RAM.Bytes(RAM.MAIN_RAM)[(int)(FirstRead & 0x00FFFFFF)..]);
             return 0;
+        }
+
+        // The region the disc may run in (the area field at 0x30): 1 USA before 2 Europe before
+        // 0 Japan. Without a readable disc, USA.
+        internal static int Region(DiscImage disc)
+        {
+            if (disc.Tracks.Count == 0 || ReadBootstrap(disc, out _, out _, out byte[] ip, out _) < 0) return 1;
+            string areas = System.Text.Encoding.ASCII.GetString(ip, 0x30, 8);
+            return areas.Contains('U') ? 1 : areas.Contains('E') ? 2 : areas.Contains('J') ? 0 : 1;
         }
 
         // The boot track and its first 16 sectors (IP.BIN).

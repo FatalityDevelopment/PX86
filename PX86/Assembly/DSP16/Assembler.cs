@@ -22,13 +22,15 @@ namespace PX86
             string text = strInstruction.Trim(); int space = text.IndexOf(' ');
             string name = space >= 0 ? text.Substring(0, space) : text;
             int index = InstrToIndex(name); if (index < 0) return uint.MaxValue;
-            if (space < 0)
-            {
-                for (int i = 0; i < EncodingForms.Length; i++) if (EncodingForms[i].Index == index && EncodingForms[i].Width == 1) return EncodingForms[i].Value;
-                return uint.MaxValue;
-            }
-            string[] args = text.Substring(space + 1).Split(',');
-            if (args.Length < 1 || args.Length > 2) return uint.MaxValue;
+            if (space < 0) return AssembleOperands(index, string.Empty);
+            string operands = text.Substring(space + 1).Trim();
+            uint raw = AssembleWords(index, operands.Split(','));
+            return raw != uint.MaxValue ? raw : AssembleOperands(index, operands);
+        }
+        // The disassembler's form: the instruction's own words.
+        private static uint AssembleWords(int index, string[] args)
+        {
+            if (args.Length > 2) return uint.MaxValue;
             if (!ushort.TryParse(args[0].Trim().TrimStart('#', '$'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort word) || Fetch(word) != index) return uint.MaxValue;
             if (WidthPtr[word] == 1 && args.Length == 1) return word;
             if (WidthPtr[word] == 2 && args.Length == 2 && ushort.TryParse(args[1].Trim().TrimStart('#', '$'), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort next)) return (uint)word | (uint)next << 16;

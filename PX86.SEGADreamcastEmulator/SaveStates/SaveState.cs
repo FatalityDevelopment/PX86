@@ -68,7 +68,7 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                         using BinaryWriter writer = new(media);
                         writer.Write(Path.GetFileName(gameFile));
                         writer.Write(new FileInfo(gameFile).Length);
-                        writer.Write(SHA256.HashData(RAM.Bytes(RAM.BIOS)));
+                        writer.Write(BiosIdentity(console));
                         writer.Write(Path.GetFileName(console.MountedDiscPath ?? string.Empty));
                         writer.Flush();
                         WriteEntry(zip, "media", media.ToArray());
@@ -85,6 +85,10 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                 return false;
             }
         }
+
+        // The replacement's program lies in main RAM, so in the state: any version of it will do.
+        private static byte[] BiosIdentity(Program console) =>
+            SHA256.HashData(console.ReplacementBios ? "PX86 replacement BIOS"u8 : RAM.Bytes(RAM.BIOS));
 
         public static bool Load(string path, Program console, string gameFile)
         {
@@ -121,8 +125,12 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                     if (media == null) return false;
                     using BinaryReader reader = new(new MemoryStream(media, false));
                     if (!reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
-                        reader.ReadInt64() != new FileInfo(gameFile).Length ||
-                        !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(RAM.Bytes(RAM.BIOS)))) return false;
+                        reader.ReadInt64() != new FileInfo(gameFile).Length) return false;
+                    if (!reader.ReadBytes(32).AsSpan().SequenceEqual(BiosIdentity(console)))
+                    {
+                        console.ErrorMessageString = "The save state was made with another BIOS (see Use BIOS in the SEGA Dreamcast settings).";
+                        return false;
+                    }
                     if (!reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
                     {
                         console.ErrorMessageString = "Insert the disc used by this save state before loading.";

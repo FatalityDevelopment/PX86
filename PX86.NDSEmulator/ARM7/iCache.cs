@@ -34,16 +34,19 @@ namespace PX86.NDSEmulator.ARM7
         public static readonly BreakpointEntry* ARM7_SHARED_WRAM_Breakpoints = ARM7_RAM_Breakpoints + RAM.SIZE_MAIN_RAM / 2;
         public static readonly BreakpointEntry* ARM7_WRAM_Breakpoints = ARM7_SHARED_WRAM_Breakpoints + RAM.SIZE_SHARED_WRAM / 2;
         public static readonly BreakpointEntry* ARM7_BIOS7_Breakpoints = ARM7_WRAM_Breakpoints + RAM.SIZE_ARM7_WRAM / 2;
+        public static readonly ICacheEntry* ARM7_VRAM_Cache = ARM7_BIOS7_Cache + RAM.SIZE_ARM7_BIOS / 2;
+        public static readonly XCacheEntry* ARM7_VRAM_XCache = ARM7_BIOS7_XCache + RAM.SIZE_ARM7_BIOS / 2;
+        public static readonly BreakpointEntry* ARM7_VRAM_Breakpoints = ARM7_BIOS7_Breakpoints + RAM.SIZE_ARM7_BIOS / 2;
         internal static readonly int[] RegionEntries =
         [
-            RAM.SIZE_MAIN_RAM / 2, RAM.SIZE_SHARED_WRAM / 2, RAM.SIZE_ARM7_WRAM / 2, 0, RAM.SIZE_ARM7_BIOS / 2
+            RAM.SIZE_MAIN_RAM / 2, RAM.SIZE_SHARED_WRAM / 2, RAM.SIZE_ARM7_WRAM / 2, 0, RAM.SIZE_ARM7_BIOS / 2, 0, 0, 0, 0, RAM.SIZE_ARM7_VRAM / 2
         ];
 
         private void InitICache()
         {
-            RegionCaches = [ARM7_RAM_Cache, ARM7_SHARED_WRAM_Cache, ARM7_WRAM_Cache, null, ARM7_BIOS7_Cache];
-            RegionXCaches = [ARM7_RAM_XCache, ARM7_SHARED_WRAM_XCache, ARM7_WRAM_XCache, null, ARM7_BIOS7_XCache];
-            RegionBreakpoints = [ARM7_RAM_Breakpoints, ARM7_SHARED_WRAM_Breakpoints, ARM7_WRAM_Breakpoints, null, ARM7_BIOS7_Breakpoints];
+            RegionCaches = [ARM7_RAM_Cache, ARM7_SHARED_WRAM_Cache, ARM7_WRAM_Cache, null, ARM7_BIOS7_Cache, null, null, null, null, ARM7_VRAM_Cache];
+            RegionXCaches = [ARM7_RAM_XCache, ARM7_SHARED_WRAM_XCache, ARM7_WRAM_XCache, null, ARM7_BIOS7_XCache, null, null, null, null, ARM7_VRAM_XCache];
+            RegionBreakpoints = [ARM7_RAM_Breakpoints, ARM7_SHARED_WRAM_Breakpoints, ARM7_WRAM_Breakpoints, null, ARM7_BIOS7_Breakpoints, null, null, null, null, ARM7_VRAM_Breakpoints];
             DecodedPages = new bool[RegionEntries.Length][];
             for (int i = 0; i < RegionEntries.Length; i++)
                 DecodedPages[i] = new bool[(RegionEntries[i] + 2047) >> 11];
@@ -55,6 +58,19 @@ namespace PX86.NDSEmulator.ARM7
             new Span<XCacheEntry>(ARM7_RAM_XCache, MemoryLayout.ARM7_ICACHE_ENTRIES).Clear();
             foreach (bool[] pages in DecodedPages) Array.Clear(pages);
             CacheCounter = RecacheCounter = 0;
+        }
+
+        // The ARM7's VRAM banks were remapped: drops what was decoded in them.
+        internal void InvalidateICacheVRAM()
+        {
+            bool[] pages = DecodedPages[TLB.VRAM];
+            for (int page = 0; page < pages.Length; page++)
+            {
+                if (!pages[page]) continue;
+                new Span<ICacheEntry>(ARM7_VRAM_Cache + page * 2048, 2048).Clear();
+                new Span<XCacheEntry>(ARM7_VRAM_XCache + page * 2048, 2048).Clear();
+                pages[page] = false;
+            }
         }
 
         public void InvalidateICacheWrite(int region, int offset)

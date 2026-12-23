@@ -65,7 +65,14 @@ namespace PX86.SEGADreamcastEmulator.HWController
                 case 0x005F7404: gdstar = value & 0x1FFFFFE0u; return 0;
                 case 0x005F7408: gdlen = value & 0x01FFFFFEu; return 0;
                 case 0x005F740C: gddir = value & 1u; return 0;
-                case 0x005F7414: gden = value & 1u; if (gden == 0) gdst = 0; return 0;
+                case 0x005F7414: 
+                    gden = value & 1u;
+                    if (gden == 0)
+                    {
+                        gdst = 0;
+                        hw.gdrom.DisarmDMA();
+                    }
+                    return 0;
                 case 0x005F7418:
                     gdst = value & 1u;
                     if (gdst != 0 && gden != 0) return hw.gdrom.StartDMA();

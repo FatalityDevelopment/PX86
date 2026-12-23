@@ -229,10 +229,16 @@ namespace PX86.GCEmulator.SaveStates
                     states[index] = state;
                 }
                 if (!(RAM.IPLStateHash ?? SHA256.HashData(new Span<byte>(RAM.IPL, (int)RAM.SIZE_IPL))).AsSpan().SequenceEqual(states[2]))
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with another IPL ROM (see Use BIOS in the GameCube settings).");
                     return false;
+                }
                 if (!SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_IROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(0, 32)) ||
                     !SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_DROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(32, 32)))
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with other DSP ROMs (see Use BIOS in the GameCube settings).");
                     return false;
+                }
                 for (int stack = 0; stack < 4; stack++)
                     if (states[3][DSP.DSP.StackDepthOffset + stack] > (stack == 0 ? 8 : 4))
                         return false;

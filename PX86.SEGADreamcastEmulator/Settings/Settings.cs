@@ -5,12 +5,21 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class SEGADreamcast : ConsoleSettingsPage
     {
         public const string Console = "SEGA Dreamcast";
+        // Off: the replacements in PX86.SEGADreamcastEmulator.HLE. A user who had a BIOS before this
+        // setting existed keeps it.
+        public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
+        // Full Boot runs the console's own boot program, which only the file has.
+        public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
         public const string DefaultSettings = """
+        use_bios = 0
         bios_file =
-        flash_file =
         video_cable = Composite
-        console_region = Flash ROM
-        broadcast = Flash ROM
+        console_region = Automatic
+        broadcast = Automatic
+        language = English
         vmu = Controller 1
         key_a = K
         key_b = L
@@ -69,12 +78,14 @@ namespace PX86.Menus.ConsoleSettings
         public SEGADreamcast() : base(Console, "SEGA Dreamcast Settings")
         {
             Section("System");
-            PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
-            PathChoice("flash_file", "Flash ROM", fileNameOnly: true, defaultFolder: "BIOS");
+            Toggle("use_bios", "Use BIOS");
+            PathChoice("bios_file", "BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            Note("Off: PX86's own replacement starts games directly, no file needed. The Dreamcast menu and Full Boot need the BIOS. A save state only loads with the choice it was made with.");
             Dropdown("video_cable", "Video Cable", "Composite", ["Composite", "RGB", "VGA"]);
-            Dropdown("console_region", "Region", "Flash ROM", ["Flash ROM", "Japan", "USA", "Europe"]);
-            Dropdown("broadcast", "Broadcast", "Flash ROM", ["Flash ROM", "NTSC", "PAL", "PAL-M", "PAL-N"]);
-            Note("Region and broadcast override the flash ROM's factory settings, which games read to decide whether they may run.");
+            Dropdown("console_region", "Region", "Automatic", ["Automatic", "Japan", "USA", "Europe"]);
+            Dropdown("broadcast", "Broadcast", "Automatic", ["Automatic", "NTSC", "PAL", "PAL-M", "PAL-N"]);
+            Dropdown("language", "Language", "English", Languages);
+            Note("Games read the region to decide whether they may run. Automatic is USA and NTSC unless the disc is only for Japan or Europe. The language here also replaces the one set in the Dreamcast menu.");
             Dropdown("vmu", "VMU (Expansion Slot 1)", "Controller 1", ["None", "Controller 1", "All Controllers"]);
             Note("VMU contents are kept per controller port; save states need a mounted disc.");
 
@@ -125,6 +136,9 @@ namespace PX86.Menus.ConsoleSettings
             Choice("arm7_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
         }
 
+        // In the order of the console's own numbers for them.
+        public static readonly string[] Languages = ["Japanese", "English", "German", "French", "Spanish", "Italian"];
+
         private static readonly string[] RenderSizeGroups = ["Dimensional", "Standard", "Pixel Count"];
 
         // Same render-size families as the other consoles. Native keeps the exact
@@ -172,6 +186,10 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            if (PX86.Settings.GetString("use_bios", Console) == null) Set("use_bios", UseBIOS ? "1" : "0");
+            // The earlier name of the choice.
+            foreach (string key in new[] { "console_region", "broadcast" })
+                if (PX86.Settings.GetString(key, Console) == "Flash ROM") Set(key, "Automatic");
         }
     }
 }

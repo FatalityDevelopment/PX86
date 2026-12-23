@@ -19,7 +19,7 @@ namespace PX86.NDSEmulator.Memory
 
         // One decode entry and one handler per halfword each processor can execute.
         public const int ARM9_ICACHE_ENTRIES = (RAM.SIZE_MAIN_RAM + RAM.SIZE_SHARED_WRAM + RAM.SIZE_ARM9_BIOS + RAM.SIZE_ITCM) / 2;
-        public const int ARM7_ICACHE_ENTRIES = (RAM.SIZE_MAIN_RAM + RAM.SIZE_SHARED_WRAM + RAM.SIZE_ARM7_WRAM + RAM.SIZE_ARM7_BIOS) / 2;
+        public const int ARM7_ICACHE_ENTRIES = (RAM.SIZE_MAIN_RAM + RAM.SIZE_SHARED_WRAM + RAM.SIZE_ARM7_WRAM + RAM.SIZE_ARM7_BIOS + RAM.SIZE_ARM7_VRAM) / 2;
         public const int ARM9_ICACHE = (ARM7_HW_REGS + RAM.SIZE_ARM7_HW_REGS + 63) & ~63;
         public static readonly int ARM9_XCACHE = (ARM9_ICACHE + ARM9_ICACHE_ENTRIES * sizeof(ARM946ES.ICacheEntry) + 63) & ~63;
         public static readonly int ARM7_ICACHE = (ARM9_XCACHE + ARM9_ICACHE_ENTRIES * sizeof(ARM9.ARM9.XCacheEntry) + 63) & ~63;
