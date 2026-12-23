@@ -108,10 +108,6 @@ namespace PX86.GCEmulator.Memory
             if (result < 0 && GpuResolveError == 0) GpuResolveError = result;
         }
 
-        // SHA-256 of the IPL dump as loaded (scrambled), which save states
-        // record; RAM.IPL itself holds the descrambled ROM.
-        public static byte[]? IPLStateHash;
-
         // For DMA engines and state restores. Not called from the CPU store path.
         public static void MarkGXMainRamWrite(uint address, uint bytes)
         {

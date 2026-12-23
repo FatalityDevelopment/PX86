@@ -10,7 +10,7 @@ namespace PX86.PS2Emulator.SaveStates
     // own raw binary layout through DumpState()/LoadState().
     //
     // format.sbin holds the archive version; each entry is SHA256(state) + state.
-    // Only the current version loads.
+    // Version 2 had no BIOS entry: those states continue on the BIOS in use.
     //
     // Recompiled code is never saved. EE and IOP blocks recompile on their own from
     // the restored RAM. VU0 CDI pairs are republished by VIF0's catalog restore and
@@ -23,7 +23,7 @@ namespace PX86.PS2Emulator.SaveStates
     // window across the entire archive write.
     public static class SaveState
     {
-        private const int FormatVersion = 2;
+        private const int FormatVersion = 3;
 
         public static bool Save(string path)
         {
@@ -59,6 +59,7 @@ namespace PX86.PS2Emulator.SaveStates
             byte[] spu2Data;
             byte[] gsData;
             byte[] hwControllerData;
+            byte[] biosData;
 
             try
             {
@@ -73,6 +74,7 @@ namespace PX86.PS2Emulator.SaveStates
                 // Cycles the timers hold back belong in the counters saved below.
                 HWController.EETimers.instance?.Settle();
                 HWController.IOPTimers.instance?.Settle();
+                biosData = Program.instance.DumpBios();
                 eeData = ee.DumpState();
                 iopData = iop.DumpState();
 
@@ -127,6 +129,7 @@ namespace PX86.PS2Emulator.SaveStates
                 {
                     using (var version = new BinaryWriter(zip.CreateEntry("format.sbin").Open()))
                         version.Write(FormatVersion);
+                    WriteEntry(zip, "bios", biosData, CompressionLevel.Fastest);
                     WriteEntry(zip, "ee", eeData);
                     WriteEntry(zip, "iop", iopData);
 
@@ -210,6 +213,7 @@ namespace PX86.PS2Emulator.SaveStates
             byte[] spu2Data;
             byte[] gsData;
             byte[] hwControllerData;
+            byte[] biosData = null;
 
             try
             {
@@ -225,12 +229,21 @@ namespace PX86.PS2Emulator.SaveStates
                         using var reader = new BinaryReader(format.Open());
                         version = reader.ReadInt32();
                     }
-                    if (version != FormatVersion)
+                    if (version is not (2 or FormatVersion))
                     {
                         PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[SaveState] {path}: archive format {version} is not {FormatVersion}; state was not loaded.");
                         return false;
                     }
 
+                    if (version == FormatVersion)
+                    {
+                        biosData = ReadEntry(zip, "bios");
+                        if (biosData == null || biosData.Length != Program.BiosStateSize)
+                        {
+                            PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[SaveState] {path}: missing or damaged BIOS data; state was not loaded.");
+                            return false;
+                        }
+                    }
                     eeData = ReadEntry(zip, "ee");
                     iopData = ReadEntry(zip, "iop");
 
@@ -296,6 +309,7 @@ namespace PX86.PS2Emulator.SaveStates
 
                 // Restore architectural/core memory state first.
                 HWController.Sio2.instance.FlushDirectoryWritesForStateLoad();
+                if (biosData != null) Program.instance.RestoreBios(biosData);
                 ee.LoadState(eeData);
                 iop.LoadState(iopData);
 
@@ -341,9 +355,9 @@ namespace PX86.PS2Emulator.SaveStates
             return true;
         }
 
-        private static void WriteEntry(ZipArchive zip, string name, byte[] data)
+        private static void WriteEntry(ZipArchive zip, string name, byte[] data, CompressionLevel level = CompressionLevel.Optimal)
         {
-            ZipArchiveEntry entry = zip.CreateEntry(name + ".sbin", CompressionLevel.Optimal);
+            ZipArchiveEntry entry = zip.CreateEntry(name + ".sbin", level);
             using Stream es = entry.Open();
             es.Write(System.Security.Cryptography.SHA256.HashData(data));
             es.Write(data, 0, data.Length);

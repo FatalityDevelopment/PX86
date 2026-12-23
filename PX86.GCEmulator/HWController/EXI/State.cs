@@ -40,8 +40,8 @@ namespace PX86.GCEmulator.HWController
         public static void LoadState(byte[] data)
         {
             if (data.Length != SavedStateSize || BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(272)) >= 486000000 ||
-                data[280] > 1 || data[281] != (IPLLoaded ? 1 : 0))
-                throw new InvalidDataException("Invalid EXI state or different IPL availability.");
+                data[280] > 1 || data[281] > 1)
+                throw new InvalidDataException("Invalid EXI state.");
             ReadOnlySpan<Channel> channels = MemoryMarshal.Cast<byte, Channel>(data.AsSpan(0, ChannelStateBytes));
             for (int i = 0; i < 3; i++)
             {

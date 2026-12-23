@@ -40,7 +40,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     ];
 
     public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
-        (PX86.Menus.ConsoleSettings.SEGASaturn.Console, [("bios", "bios_file", null)]);
+        (PX86.Menus.ConsoleSettings.SEGASaturn.Console, [("bios", "bios_file", "use_bios")]);
     public override bool InstallsBreakpoints => true;
     public override int BreakpointCpu
     {
@@ -122,7 +122,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         BreakpointEntry* entry = cpu.BreakpointAt(address);
         if (entry == null) return 0;
         long index = entry - cpu.Breakpoints;
-        return index >= MemoryLayout.SH2_ICACHE_ENTRIES - RAM.SIZE_SH2_DATA_RAM / 2 ? 0 // the CPU's own data array
+        return index >= MemoryLayout.BREAKPOINT_VDP1_VRAM ? 0 // VDP1 VRAM and the CPU's own data array
             : index >= MemoryLayout.BREAKPOINT_SCSP_RAM ? (5UL << 32) | (ulong)((index - MemoryLayout.BREAKPOINT_SCSP_RAM) << 1)
             : index >= MemoryLayout.BREAKPOINT_HIGH_RAM ? (4UL << 32) | (ulong)((index - MemoryLayout.BREAKPOINT_HIGH_RAM) << 1)
             : index >= MemoryLayout.BREAKPOINT_LOW_RAM ? (3UL << 32) | (ulong)((index - MemoryLayout.BREAKPOINT_LOW_RAM) << 1)

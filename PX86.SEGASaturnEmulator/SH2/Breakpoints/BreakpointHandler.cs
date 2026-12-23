@@ -43,7 +43,7 @@ namespace PX86.SEGASaturnEmulator.SH2
             ref TLB.MapEntry entry = ref tlb.table[address >> 16];
             int region = entry.region;
             if (region == 0) return null;
-            uint offset = region == 5 ? address & (uint)(RAM.SIZE_SH2_DATA_RAM - 1) : address - entry.vBase;
+            uint offset = region >= 5 ? address & (uint)(RegionEntries[region] * 2 - 1) : address - entry.vBase;
             if ((offset >> 1) >= (uint)RegionEntries[region]) return null;
             return Breakpoints + (RegionCaches[region] - SH2_BIOS_Cache) + (offset >> 1);
         }

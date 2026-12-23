@@ -165,11 +165,9 @@ namespace PX86.SEGASaturnEmulator.HWController
             int texWidth = (int)((words[5] >> 8) & 63) * 8;
             int texHeight = (int)(words[5] & 255);
             if (type < 4 && (texWidth == 0 || texHeight == 0)) return 0;
-            if (type < 4 && ((mode >> 3) & 7) > 5)
-            {
-                Error = $"VDP1 unknown texture color mode at {commandAddress:X5}.";
-                return -2;
-            }
+            // Color modes 6 and 7 do not exist. A list without an end runs on into whatever
+            // follows it in VRAM, so any command word can come up here.
+            if (type < 4 && ((mode >> 3) & 7) > 5) return 0;
             if (type == 0)
             {
                 xy[2] = xy[0] + texWidth - 1; xy[3] = xy[1];
@@ -181,17 +179,20 @@ namespace PX86.SEGASaturnEmulator.HWController
                 int zoom = (int)((ctrl >> 8) & 15);
                 if (zoom != 0)
                 {
+                    // Each axis has its own zoom point; one without it spans its two coordinates.
                     int horizontal = zoom & 3, vertical = zoom >> 2;
-                    if (horizontal == 0 || vertical == 0)
-                    {
-                        Error = $"VDP1 unknown zoom point {zoom:X}.";
-                        return -2;
-                    }
                     int width = xy[2] + 1, height = xy[3] + 1;
-                    if (width <= 0 || height <= 0) return 0;
-                    xy[0] -= horizontal == 2 ? width / 2 : horizontal == 3 ? width - 1 : 0;
-                    xy[1] -= vertical == 2 ? height / 2 : vertical == 3 ? height - 1 : 0;
-                    xy[4] = xy[0] + width - 1; xy[5] = xy[1] + height - 1;
+                    if ((horizontal != 0 && width <= 0) || (vertical != 0 && height <= 0)) return 0;
+                    if (horizontal != 0)
+                    {
+                        xy[0] -= horizontal == 2 ? width / 2 : horizontal == 3 ? width - 1 : 0;
+                        xy[4] = xy[0] + width - 1;
+                    }
+                    if (vertical != 0)
+                    {
+                        xy[1] -= vertical == 2 ? height / 2 : vertical == 3 ? height - 1 : 0;
+                        xy[5] = xy[1] + height - 1;
+                    }
                 }
                 xy[2] = xy[4]; xy[3] = xy[1]; xy[6] = xy[0]; xy[7] = xy[5];
             }

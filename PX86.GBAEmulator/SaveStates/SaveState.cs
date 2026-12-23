@@ -145,6 +145,8 @@ namespace PX86.GBAEmulator.SaveStates
                     WriteEntry(zip, "dmac", dmaData);
                     WriteEntry(zip, "cpuio", ioData);
                     WriteEntry(zip, "rom", romHash);
+                    // A state made on a BIOS file continues on it, whatever is in use.
+                    if (cpu.UseBIOS) WriteEntry(zip, "bios", RAM.BIOS);
                 }
                 File.Move(temporary, path, true);
                 return true;
@@ -156,7 +158,7 @@ namespace PX86.GBAEmulator.SaveStates
         public static bool Load(string path, MainCPU cpu, Bus bus)
         {
             if (!File.Exists(path)) return false;
-            byte[]? cpuData, memoryData, cartridgeData, ppuData, apuData, controllerData, timerData, dmaData, ioData, romHash;
+            byte[]? cpuData, memoryData, cartridgeData, ppuData, apuData, controllerData, timerData, dmaData, ioData, romHash, bios;
             try
             {
                 using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -176,6 +178,7 @@ namespace PX86.GBAEmulator.SaveStates
                 dmaData = ReadEntry(zip, "dmac");
                 ioData = ReadEntry(zip, "cpuio");
                 romHash = ReadEntry(zip, "rom");
+                bios = ReadEntry(zip, "bios");
                 if (cpuData == null || memoryData == null || cartridgeData == null ||
                     ppuData == null || apuData == null || controllerData == null ||
                     timerData == null || dmaData == null || ioData == null || romHash == null ||
@@ -194,6 +197,17 @@ namespace PX86.GBAEmulator.SaveStates
             catch (InvalidDataException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
 
+            bool needsBIOS = MainCPU.StateUsesBIOS(cpuData);
+            if (needsBIOS)
+            {
+                // Older states do not hold it: the one in use, else the settings' file.
+                if (bios?.Length == RAM.BIOS.Length) bios.CopyTo(RAM.BIOS, 0);
+                else if (!bus.BIOSLoaded && bus.LoadBIOS(Program.BIOSFile()) < 0)
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "This older save state does not hold its BIOS, and there is none in the GameBoy Advance settings.");
+                    return false;
+                }
+            }
             bus.LoadState(memoryData);
             bus.cartridge.LoadState(cartridgeData);
             bus.ppu.LoadState(ppuData);

@@ -12,6 +12,7 @@ namespace PX86
         public GraphicsSystem(Window window)
         {
             this.window = window ?? throw new ArgumentNullException(nameof(window));
+            GameConsole.Recorder.Cursor = window.CapturedCursor;
         }
 
         // The window is created on a separate thread, so the native handles

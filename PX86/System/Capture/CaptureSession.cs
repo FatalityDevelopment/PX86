@@ -116,7 +116,12 @@ internal sealed class CaptureSession(string console, StreamDestination? destinat
                     if (packet.Header != null) live?.Configure(packet.Header, packet.Time);
                     if (packet.Video) output.Video(packet.Data, packet.Time, packet.Key);
                     else output.Audio(packet.Data, packet.Time);
-                    if (!started) { started = true; signal(); }
+                    if (!started)
+                    {
+                        started = true;
+                        signal();
+                        if (path != null) ConsoleOutput.PrintLine(ConsoleColor.Green, "Recording started: " + path);
+                    }
                 }
             }
         }

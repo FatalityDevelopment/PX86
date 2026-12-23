@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PX86.SEGADreamcastEmulator.HLE
+namespace PX86.SEGADreamcastEmulator.HLE.NoBios
 {
     // The replacement for the font in the boot ROM, drawn with a font of this PC: 288 narrow
     // characters (12x24: ASCII, Latin-1, half-width Japanese), then the 7056 wide ones of JIS X 0208

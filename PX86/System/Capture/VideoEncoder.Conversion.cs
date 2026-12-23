@@ -10,6 +10,17 @@ internal sealed unsafe partial class VideoEncoder
     private VkDescriptorSetLayout descriptorLayout;
     private VkDescriptorPool descriptorPool;
     private VkDescriptorSet descriptor;
+    private static readonly Dictionary<CaptureCursor.Shape, uint[]> CursorImages = new[] { CaptureCursor.Shape.Reticle, CaptureCursor.Shape.Stylus }
+        .ToDictionary(kind => kind, CaptureCursor.Pixels);
+    private CaptureCursor.Shape cursorLoaded;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Params
+    {
+        public uint Srgb;
+        public float CursorStep;        // cursor pixels for one video pixel, 0: no cursor
+        public float CursorX, CursorY;  // its top left corner in the video
+    }
 
     // One invocation owns four pixels in each of two rows. All stores
     // are whole words, including the two interleaved NV12 chroma samples.
@@ -18,10 +29,23 @@ internal sealed unsafe partial class VideoEncoder
         layout(local_size_x=8,local_size_y=8) in;
         layout(binding=0,rgba8) readonly uniform image2D source;
         layout(binding=1,std430) writeonly buffer Output { uint words[]; };
-        layout(push_constant) uniform Params { uint srgb; };
+        layout(binding=2,std430) readonly buffer Cursor { uint cursor[]; };
+        layout(push_constant) uniform Params { uint srgb; float cursorStep; vec2 cursorAt; };
+        vec4 cursorPixel(ivec2 p) {
+            if(any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,ivec2(32)))) return vec4(0);
+            return unpackUnorm4x8(cursor[p.y*32+p.x]);
+        }
         vec3 sampleRgb(ivec2 p) {
             vec3 v=imageLoad(source,p).rgb;
             if (srgb!=0) v=mix(1.055*pow(v,vec3(1./2.4))-.055,12.92*v,lessThanEqual(v,vec3(.0031308)));
+            if (cursorStep!=0) {
+                vec2 at=(vec2(p)+.5-cursorAt)*cursorStep-.5;
+                if (all(greaterThan(at,vec2(-1)))&&all(lessThan(at,vec2(32)))) {
+                    ivec2 q=ivec2(floor(at)); vec2 f=at-vec2(q);
+                    vec4 c=mix(mix(cursorPixel(q),cursorPixel(q+ivec2(1,0)),f.x),mix(cursorPixel(q+ivec2(0,1)),cursorPixel(q+ivec2(1,1)),f.x),f.y);
+                    v=v*(1.-c.a)+c.rgb;
+                }
+            }
             return v;
         }
         uint luma(vec3 v) { return uint(round(16.+219.*dot(v,vec3(.2126,.7152,.0722)))); }
@@ -54,30 +78,32 @@ internal sealed unsafe partial class VideoEncoder
     {
         if (ShaderCompiler.Compile(Conversion, "capture_nv12", ShaderKind.Compute, true, out byte[] code, out string error) < 0)
             throw new InvalidOperationException(error);
-        var bindings = stackalloc VkDescriptorSetLayoutBinding[2];
-        var sizes = stackalloc VkDescriptorPoolSize[2];
-        for (uint i = 0; i < 2; i++)
+        var bindings = stackalloc VkDescriptorSetLayoutBinding[3];
+        var sizes = stackalloc VkDescriptorPoolSize[3];
+        for (uint i = 0; i < 3; i++)
         {
             var type = i == 0 ? VkDescriptorType.StorageImage : VkDescriptorType.StorageBuffer;
             bindings[i] = new() { binding = i, descriptorType = type, descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute };
             sizes[i] = new() { type = type, descriptorCount = 1 };
         }
-        var dl = new VkDescriptorSetLayoutCreateInfo { bindingCount = 2, pBindings = bindings };
+        var dl = new VkDescriptorSetLayoutCreateInfo { bindingCount = 3, pBindings = bindings };
         Check(api.vkCreateDescriptorSetLayout(&dl, out descriptorLayout));
         var setLayout = descriptorLayout;
-        var push = new VkPushConstantRange { stageFlags = VkShaderStageFlags.Compute, size = 4 };
+        var push = new VkPushConstantRange { stageFlags = VkShaderStageFlags.Compute, size = (uint)sizeof(Params) };
         var pl = new VkPipelineLayoutCreateInfo { setLayoutCount = 1, pSetLayouts = &setLayout, pushConstantRangeCount = 1, pPushConstantRanges = &push };
         Check(api.vkCreatePipelineLayout(&pl, out layout));
-        var dp = new VkDescriptorPoolCreateInfo { maxSets = 1, poolSizeCount = 2, pPoolSizes = sizes };
+        var dp = new VkDescriptorPoolCreateInfo { maxSets = 1, poolSizeCount = 3, pPoolSizes = sizes };
         Check(api.vkCreateDescriptorPool(&dp, out descriptorPool));
         var da = new VkDescriptorSetAllocateInfo { descriptorPool = descriptorPool, descriptorSetCount = 1, pSetLayouts = &setLayout };
         Check(api.vkAllocateDescriptorSets(in da, out descriptor));
         var image = new VkDescriptorImageInfo { imageView = rgbaView, imageLayout = VkImageLayout.General };
         var buffer = new VkDescriptorBufferInfo { buffer = packed, range = ulong.MaxValue };
-        var writes = stackalloc VkWriteDescriptorSet[2];
+        var cursor = new VkDescriptorBufferInfo { buffer = cursorPixels, range = ulong.MaxValue };
+        var writes = stackalloc VkWriteDescriptorSet[3];
         writes[0] = new() { dstSet = descriptor, descriptorCount = 1, descriptorType = VkDescriptorType.StorageImage, pImageInfo = &image };
         writes[1] = new() { dstSet = descriptor, dstBinding = 1, descriptorCount = 1, descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &buffer };
-        api.vkUpdateDescriptorSets(2, writes, 0, null);
+        writes[2] = new() { dstSet = descriptor, dstBinding = 2, descriptorCount = 1, descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &cursor };
+        api.vkUpdateDescriptorSets(3, writes, 0, null);
         fixed (byte* data = code)
         fixed (byte* entry = "main\0"u8)
         {
@@ -135,7 +161,22 @@ internal sealed unsafe partial class VideoEncoder
         public VkOffset3D Left, Right;
     }
 
-    private void Convert(VkCommandBuffer cmd, VkImage source, VkExtent2D extent, VkFormat format, bool attachment, VkImageLayout finalLayout)
+    // One frame is in flight at a time (Record), so no earlier dispatch still reads the buffer.
+    private void LoadCursor(VkCommandBuffer cmd, CaptureCursor.Shape kind)
+    {
+        fixed (uint* pixels = CursorImages[kind])
+            api.vkCmdUpdateBuffer(cmd, cursorPixels, 0, CaptureCursor.Size * CaptureCursor.Size * 4, pixels);
+        var written = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.AllTransfer, srcAccessMask = VkAccessFlags2.TransferWrite,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader, dstAccessMask = VkAccessFlags2.ShaderStorageRead
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &written };
+        api.vkCmdPipelineBarrier2(cmd, &dependency);
+        cursorLoaded = kind;
+    }
+
+    private void Convert(VkCommandBuffer cmd, VkImage source, VkExtent2D extent, VkFormat format, bool attachment, VkImageLayout finalLayout, in CaptureCursor cursor)
     {
         Barrier(cmd, source, attachment ? VkImageLayout.ColorAttachmentOptimal : VkImageLayout.TransferDstOptimal,
             VkImageLayout.TransferSrcOptimal);
@@ -161,8 +202,17 @@ internal sealed unsafe partial class VideoEncoder
         api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, pipeline);
         var set = descriptor;
         api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, layout, 0, 1, &set, 0, null);
-        uint srgb = format is VkFormat.R8G8B8A8Srgb or VkFormat.B8G8R8A8Srgb ? 1u : 0;
-        api.vkCmdPushConstants(cmd, layout, VkShaderStageFlags.Compute, 0, 4, &srgb);
+        var values = new Params { Srgb = format is VkFormat.R8G8B8A8Srgb or VkFormat.B8G8R8A8Srgb ? 1u : 0 };
+        if (cursor.Kind != CaptureCursor.Shape.None)
+        {
+            if (cursor.Kind != cursorLoaded) LoadCursor(cmd, cursor.Kind);
+            // Window pixels, to the presented image's, to the video's.
+            double size = scale * w / cursor.WindowWidth;
+            values.CursorStep = (float)(1 / size);
+            values.CursorX = (float)(x + cursor.Left * size);
+            values.CursorY = (float)(y + cursor.Top * size);
+        }
+        api.vkCmdPushConstants(cmd, layout, VkShaderStageFlags.Compute, 0, (uint)sizeof(Params), &values);
         api.vkCmdDispatch(cmd, (coded.width + 31) / 32, (coded.height + 15) / 16, 1);
         var copyBarrier = new VkMemoryBarrier2
         {

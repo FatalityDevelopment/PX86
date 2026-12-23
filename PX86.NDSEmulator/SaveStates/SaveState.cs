@@ -13,13 +13,18 @@ namespace PX86.NDSEmulator.SaveStates
     public static unsafe class SaveState
     {
 
-        private const int FormatVersion = 2;
-        private static readonly string[] Sections = ["memory", "arm9", "arm7", "arm9-cpuio", "arm7-cpuio", "arm9-timers", "arm7-timers", "arm9-dma", "arm7-dma", "division", "sqrt", "rtc", "wifi", "spu", "ipc", "spi", "power", "touch", "firmware", "cartridge", "backup", "controller", "ppu", "geometry"];
+        private const int FormatVersion = 3; // Before: only hashes of the BIOSes (bios9, bios7)
+        private static readonly string[] Sections = ["bios", "memory", "arm9", "arm7", "arm9-cpuio", "arm7-cpuio", "arm9-timers", "arm7-timers", "arm9-dma", "arm7-dma", "division", "sqrt", "rtc", "wifi", "spu", "ipc", "spi", "power", "touch", "firmware", "cartridge", "backup", "controller", "ppu", "geometry"];
 
         private static void WriteSection(BinaryWriter w, string section, Hardware hw)
         {
             switch (section)
             {
+                // A state continues on the BIOS it was made with, whichever is in use.
+                case "bios":
+                    StateData.Write(w, RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS);
+                    StateData.Write(w, RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS);
+                    break;
                 case "memory":
                     StateData.Write(w, RAM.MainRAM, RAM.SIZE_MAIN_RAM);
                     StateData.Write(w, RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM);
@@ -88,6 +93,10 @@ namespace PX86.NDSEmulator.SaveStates
             using var r = new BinaryReader(stream);
             switch (section)
             {
+                case "bios":
+                    StateData.Read(r, RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS);
+                    StateData.Read(r, RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS);
+                    break;
                 case "memory":
                     StateData.Read(r, RAM.MainRAM, RAM.SIZE_MAIN_RAM);
                     StateData.Read(r, RAM.SharedWRAM, RAM.SIZE_SHARED_WRAM);
@@ -145,10 +154,6 @@ namespace PX86.NDSEmulator.SaveStates
                     Span<byte> identity = stackalloc byte[32];
                     SHA256.HashData(hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize), identity);
                     WriteEntry(zip, "rom", identity);
-                    SHA256.HashData(new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS), identity);
-                    WriteEntry(zip, "bios9", identity);
-                    SHA256.HashData(new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS), identity);
-                    WriteEntry(zip, "bios7", identity);
                     foreach (string section in Sections)
                     {
                         StateBuffer buffer = Dump(section, hw);
@@ -177,21 +182,21 @@ namespace PX86.NDSEmulator.SaveStates
                     if (format == null || format.Length != 4) return false;
                     int version;
                     using (var reader = new BinaryReader(format.Open())) version = reader.ReadInt32();
-                    if (version != 1 && version != FormatVersion) return false;
+                    if (version is < 1 or > FormatVersion) return false;
                     if (!MatchesIdentity(zip, "rom", hw.cartridge.ROM.AsSpan(0, hw.cartridge.ROMSize))) return false;
-                    if (!MatchesIdentity(zip, "bios9", new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS)) ||
-                        !MatchesIdentity(zip, "bios7", new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS)))
-                    {
-                        ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with another BIOS (see Use BIOS in the Nintendo DS settings).");
-                        return false;
-                    }
                     for (int i = 0; i < Sections.Length; i++)
                     {
                         original[i] = Dump(Sections[i], hw);
                         int expectedLength = original[i].Length;
                         if (version == 1 && Sections[i] == "ppu") expectedLength -= 64;
+                        if (version < 3 && Sections[i] == "bios")
+                        {
+                            if (FindBios(zip, out incoming[i])) continue;
+                            ConsoleOutput.PrintLine(ConsoleColor.Red, "This older save state does not hold its BIOS, and the files it was made with are not those in the Nintendo DS settings.");
+                            return false;
+                        }
                         if (!ReadEntry(zip, Sections[i], out incoming[i]) ||
-                            (Sections[i] is not ("cartridge" or "backup") && incoming[i].Length != expectedLength)) return false;
+                            (Sections[i] is not ("cartridge" or "backup" or "firmware") && incoming[i].Length != expectedLength)) return false;
                     }
                 }
                 catch (IOException) { return false; }
@@ -225,6 +230,27 @@ namespace PX86.NDSEmulator.SaveStates
                     incoming[i].Release();
                     original[i].Release();
                 }
+            }
+        }
+
+        // The BIOSes of a state that holds only their hashes: those in use, the replacements, or the settings' files.
+        private static bool FindBios(ZipArchive zip, out StateBuffer buffer)
+        {
+            buffer = default;
+            byte[]? arm9 = Find("bios9", new ReadOnlySpan<byte>(RAM.ARM9_BIOS, RAM.SIZE_ARM9_BIOS).ToArray(), HLE.NoBios.BIOS.ARM9Image.ToArray(), Program.BIOSFile("bios9"));
+            byte[]? arm7 = Find("bios7", new ReadOnlySpan<byte>(RAM.ARM7_BIOS, RAM.SIZE_ARM7_BIOS).ToArray(), HLE.NoBios.BIOS.ARM7Image.ToArray(), Program.BIOSFile("bios7"));
+            if (arm9?.Length != RAM.SIZE_ARM9_BIOS || arm7?.Length != RAM.SIZE_ARM7_BIOS) return false;
+            buffer = new(arm9.Length + arm7.Length);
+            arm9.CopyTo(buffer.Data!, 0);
+            arm7.CopyTo(buffer.Data!, arm9.Length);
+            return true;
+
+            byte[]? Find(string name, byte[] current, byte[] replacement, string file)
+            {
+                if (MatchesIdentity(zip, name, current)) return current;
+                if (MatchesIdentity(zip, name, replacement)) return replacement;
+                byte[] selected = File.Exists(file) ? File.ReadAllBytes(file) : [];
+                return MatchesIdentity(zip, name, selected) ? selected : null;
             }
         }
 

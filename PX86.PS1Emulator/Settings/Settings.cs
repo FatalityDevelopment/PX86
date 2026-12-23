@@ -5,7 +5,16 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class Playstation1 : ConsoleSettingsPage
     {
         public const string Console = "Playstation 1";
+        // Off: the replacement in PX86.PS1Emulator.HLE.NoBios. A user who had a BIOS before this setting
+        // existed keeps it.
+        public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
+        // Full Boot runs the console's own boot program, which only the file has.
+        public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
         public const string DefaultSettings = """
+        use_bios = 0
         bios_file =
         mc0_mode = Folder Mode
         mc0_path =
@@ -58,6 +67,7 @@ namespace PX86.Menus.ConsoleSettings
         key_off_cross = K
         key_off_square = J
         key_off_analog = VKDC
+        left_stick_dpad = 0
         controller2_enabled = 0
         p2_key_select =
         p2_key_start =
@@ -159,7 +169,9 @@ namespace PX86.Menus.ConsoleSettings
             const int stickRight = stickLeft + keyWidth + 56;
 
             Section("System");
-            PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
+            Toggle("use_bios", "Use BIOS");
+            PathChoice("bios_file", "BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            Note("Off: PX86's own replacement starts games directly, no file needed. The PlayStation menu and Full Boot need the BIOS.");
 
             Section("Controller");
             InputMode(Pad);
@@ -203,6 +215,8 @@ namespace PX86.Menus.ConsoleSettings
             DualStickPartials("key_left_stick_partial", "left_stick_partial_level",
                 "key_right_stick_partial", "right_stick_partial_level", ShowAnalogKeys);
             ControllerPortRows();
+            Toggle("left_stick_dpad", "Digital Mode: Analog to D-Pad", false, visible: () => ControllersMode);
+            Note("Works while Analog is off, for games that do not know the analog controller.", () => ControllersMode);
 
             // Keyboard player 2. In Controllers mode both ports are set under Controller.
             Section("Controller 2");
@@ -319,6 +333,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = customizeKeys2 = false;
             LoadSettings(DefaultSettings);
+            if (PX86.Settings.GetString("use_bios", Console) == null) Set("use_bios", UseBIOS ? "1" : "0");
         }
     }
 }

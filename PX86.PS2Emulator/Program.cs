@@ -56,7 +56,9 @@ namespace PX86.PS2Emulator
         private bool expansionKernelValid = true;
         private bool expansionInitialized;
         private int expansionTick;
+        // The BIOS file in use, or StateBios.
         private string biosPath = string.Empty;
+        private const string StateBios = "save state";
         internal string gameFile = string.Empty;
         internal string gameTitle = string.Empty;
         private string pendingState = string.Empty;
@@ -259,6 +261,7 @@ namespace PX86.PS2Emulator
 
         private bool LoadBios(string selectedPath)
         {
+            biosPath = string.Empty;
             if (string.IsNullOrWhiteSpace(selectedPath))
             {
                 error = "Select a PlayStation 2 BIOS in the console settings.";
@@ -310,9 +313,54 @@ namespace PX86.PS2Emulator
             return true;
         }
 
+        internal static readonly int BiosStateSize =
+            (int)RAM.SIZE_ROM0 + (int)RAM.SIZE_ROM1 + (int)RAM.SIZE_ROM2 + (int)RAM.SIZE_EROM + sizeof(uint);
+
+        // The console's ROMs and its mechacon version (its NVRAM belongs to the drive).
+        internal byte[] DumpBios()
+        {
+            byte[] data = new byte[BiosStateSize];
+            int offset = 0;
+            RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0).CopyTo(data);
+            offset += (int)RAM.SIZE_ROM0;
+            foreach (uint[] rom in (ReadOnlySpan<uint[]>)[RAM.ROM1, RAM.ROM2, RAM.EROM])
+            {
+                Buffer.BlockCopy(rom, 0, data, offset, rom.Length * 4);
+                offset += rom.Length * 4;
+            }
+            BitConverter.TryWriteBytes(data.AsSpan(offset), hw.cdvd.MechaconVersion);
+            return data;
+        }
+
+        // A save state continues on the BIOS it was made with, before its processors and drive are
+        // restored. The next launch takes the settings' again.
+        internal void RestoreBios(byte[] data)
+        {
+            int offset = (int)RAM.SIZE_ROM0;
+            uint mechacon = BitConverter.ToUInt32(data, BiosStateSize - sizeof(uint));
+            // By ROM0: programs write to the other ROMs' addresses, and those keep it.
+            bool same = mechacon == hw.cdvd.MechaconVersion && data.AsSpan(0, offset).SequenceEqual(RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0));
+            foreach (uint[] rom in (ReadOnlySpan<uint[]>)[RAM.ROM1, RAM.ROM2, RAM.EROM])
+            {
+                Buffer.BlockCopy(data, offset, rom, 0, rom.Length * 4);
+                offset += rom.Length * 4;
+            }
+            if (same) return;
+            // The NVRAM file is the replaced BIOS's own.
+            hw.cdvd.ReleaseNvramFile();
+            data.AsSpan(0, (int)RAM.SIZE_ROM0).CopyTo(RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0));
+            hw.FILEIO.Reset();
+            hw.cdvd.SelectBios(mechacon);
+            ee.ResetCache(ee.EE_ROM0_JitCache, ee.EE_ROM0_JitXCache);
+            ee.ResetCache(ee.EE_ROM0_Cache, ee.EE_ROM0_XCache);
+            iop.ResetCache(iop.IOP_ROM0_JitCache);
+            iop.ResetCache(iop.IOP_ROM0_Cache, iop.IOP_ROM0_XCache);
+            biosPath = StateBios;
+        }
+
         // Device configuration is applied during Init or at the scheduler boundary
         // following a committed PX86 settings change; never from Start().
-        internal void LoadSettings()
+        internal void LoadSettings(bool coldStart = false)
         {
             // First: what is asked for from here on is for the next time.
             settingsPending = false;
@@ -326,7 +374,8 @@ namespace PX86.PS2Emulator
                 PX86.Menus.ConsoleSettings.Playstation2.RenderLinesOf(Setting(values, "render_size"));
 
             string selectedBios = AbsolutePath(Setting(values, "bios_file"));
-            if (selectedBios != biosPath && !running)
+            // The ROMs of a running or paused machine stay (a restart arrives here still running).
+            if (selectedBios != biosPath && (coldStart || !running && !paused))
                 LoadBios(selectedBios);
 
             if (Changed(values, "console_id_override", "console_id_override_enabled") &&
@@ -680,7 +729,7 @@ namespace PX86.PS2Emulator
             // Settings may have been saved from the main menu while this backend was
             // initialized but stopped. Apply them before the next launch/reset.
             if (freshBoot || !paused) debugger.ApplyAtReset();
-            LoadSettings();
+            LoadSettings(freshBoot || !paused);
             if (!expansionKernelValid)
             {
                 if (error.Length == 0)
@@ -801,7 +850,8 @@ namespace PX86.PS2Emulator
         //============================================================================================================================================================== Start Emulator
         public int Start()
         {
-            fastBootEnabled = false;
+            // A resumed game keeps the way it was launched, for Restart.
+            if (!paused) fastBootEnabled = false;
 
             int prepared = PrepareLaunch(false);
             if (prepared != 0)

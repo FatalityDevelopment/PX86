@@ -10,7 +10,14 @@ namespace PX86.SEGASaturnEmulator.SaveStates
     {
         // Version 6: SCSP slot engine state (earlier SCSP state is not convertible).
         // Version 7: CD block play start and repeat state.
-        private const int FormatVersion = 8;
+        // Version 9: the BIOS itself. Version 8 has only its hash.
+        // Version 10: the cache line an SH-2 loops in.
+        private const int FormatVersion = 10;
+
+        // What a state holds of the memories, before the devices.
+        private const int MemorySize = 2 * 0x5C + 0x50 + 2 * RAM.SIZE_SH2_DATA_RAM + RAM.SIZE_LOW_RAM + RAM.SIZE_HIGH_RAM +
+            RAM.SIZE_BACKUP_RAM + RAM.SIZE_VDP1_VRAM + RAM.SIZE_VDP2_VRAM + RAM.SIZE_VDP2_CRAM + RAM.SIZE_SCSP_RAM +
+            RAM.SIZE_CD_BUFFER + RAM.SIZE_SCU_DSP_PROGRAM_RAM + RAM.SIZE_SCU_DSP_DATA_RAM;
 
         public static bool Save(string path, Program console, string gameFile)
         {
@@ -31,7 +38,8 @@ namespace PX86.SEGASaturnEmulator.SaveStates
                     writer.Write(FormatVersion);
                     writer.Write(Path.GetFileName(gameFile));
                     writer.Write(new FileInfo(gameFile).Length);
-                    writer.Write(SHA256.HashData(new ReadOnlySpan<byte>(RAM.BIOS, RAM.SIZE_BIOS)));
+                    writer.Write(console.ReplacementBios);
+                    writer.Write(new ReadOnlySpan<byte>(RAM.BIOS, RAM.SIZE_BIOS));
                     writer.Write(Path.GetFileName(console.MountedDiscPath ?? string.Empty));
                     writer.Write(console.hw.backupRAM.PerGame);
                     writer.Write(width);
@@ -80,6 +88,19 @@ namespace PX86.SEGASaturnEmulator.SaveStates
             }
         }
 
+        // The BIOS of a version 8 state: the one in use, the replacement, or the settings' file.
+        private static byte[]? FindBios(ReadOnlySpan<byte> hash, Program console, out bool replacement)
+        {
+            replacement = false;
+            foreach (byte[]? image in new[] { new ReadOnlySpan<byte>(RAM.BIOS, RAM.SIZE_BIOS).ToArray(), HLE.NoBios.BIOS.Image, Program.SettingsBios(out _) })
+                if (image != null && hash.SequenceEqual(SHA256.HashData(image)))
+                {
+                    replacement = image.AsSpan().SequenceEqual(HLE.NoBios.BIOS.Image);
+                    return image;
+                }
+            return null;
+        }
+
         public static bool Load(string path, Program console, string gameFile)
         {
             console.ErrorMessageString = "Invalid or incompatible Saturn save state.";
@@ -100,10 +121,26 @@ namespace PX86.SEGASaturnEmulator.SaveStates
                 using MemoryStream payload = new(bytes, false);
                 using BinaryReader reader = new(payload);
                 int version = reader.ReadInt32();
-                if (version != FormatVersion ||
+                if (version is not (8 or 9 or FormatVersion) ||
                     !reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
-                    reader.ReadInt64() != new FileInfo(gameFile).Length ||
-                    !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(new ReadOnlySpan<byte>(RAM.BIOS, RAM.SIZE_BIOS)))) return false;
+                    reader.ReadInt64() != new FileInfo(gameFile).Length) return false;
+                bool replacementBios;
+                byte[]? bios;
+                if (version == 8)
+                {
+                    bios = FindBios(reader.ReadBytes(32), console, out replacementBios);
+                    if (bios == null)
+                    {
+                        console.ErrorMessageString = "This older save state does not hold its BIOS, and the file it was made with is not the one in the SEGA Saturn settings.";
+                        return false;
+                    }
+                }
+                else
+                {
+                    replacementBios = reader.ReadBoolean();
+                    bios = reader.ReadBytes(RAM.SIZE_BIOS);
+                    if (bios.Length != RAM.SIZE_BIOS) return false;
+                }
                 if (!reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
                 {
                     console.ErrorMessageString = "Insert the disc used by this save state before loading.";
@@ -116,6 +153,9 @@ namespace PX86.SEGASaturnEmulator.SaveStates
                 if (width < 1 || width > 704 || height < 1 || height > 512) return false;
                 uint[] video = new uint[SaturnVulkan.StateWords];
                 payload.ReadExactly(MemoryMarshal.AsBytes(video.AsSpan()));
+                // The machine changes from here on.
+                if (payload.Length - payload.Position < MemorySize) return false;
+                console.SetBios(bios, replacementBios);
                 payload.ReadExactly(RAM.SH2_MASTER_REGISTERS);
                 payload.ReadExactly(RAM.SH2_SLAVE_REGISTERS);
                 payload.ReadExactly(RAM.M68000_REGISTERS);
@@ -131,7 +171,7 @@ namespace PX86.SEGASaturnEmulator.SaveStates
                 payload.ReadExactly(new Span<byte>(RAM.CD_BUFFER, RAM.SIZE_CD_BUFFER));
                 payload.ReadExactly(new Span<byte>(RAM.SCU_DSP_PROGRAM_RAM, RAM.SIZE_SCU_DSP_PROGRAM_RAM));
                 payload.ReadExactly(new Span<byte>(RAM.SCU_DSP_DATA_RAM, RAM.SIZE_SCU_DSP_DATA_RAM));
-                console.hw.LoadState(reader);
+                console.hw.LoadState(reader, version);
                 if (payload.Position != payload.Length) return false;
                 if (console.renderer!.LoadState(video, width, height) < 0)
                 {

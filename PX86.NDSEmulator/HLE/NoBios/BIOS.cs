@@ -1,6 +1,6 @@
 using PX86.NDSEmulator.Memory;
 
-namespace PX86.NDSEmulator.HLE
+namespace PX86.NDSEmulator.HLE.NoBios
 {
     // The replacement for the ARM9 and ARM7 BIOS files: exception vectors, the interrupt
     // dispatcher and the software interrupt services, written from their documented behaviour and

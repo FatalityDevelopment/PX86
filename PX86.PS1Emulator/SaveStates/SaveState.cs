@@ -8,7 +8,8 @@ namespace PX86.PS1Emulator.SaveStates
 {
     public static unsafe class SaveState
     {
-        private const int FormatVersion = 10;
+        private const int FormatVersion = 11; // up to 10: only a hash of the BIOS
+        private static Span<byte> Bios => new(RAM.ROM0, (int)RAM.SIZE_ROM0);
 
         public static bool Save(string path, Program console, string gameFile)
         {
@@ -27,7 +28,7 @@ namespace PX86.PS1Emulator.SaveStates
                     writer.Write(FormatVersion);
                     writer.Write(Path.GetFileName(gameFile));
                     writer.Write(new FileInfo(gameFile).Length);
-                    writer.Write(SHA256.HashData(new Span<byte>(RAM.ROM0, (int)RAM.SIZE_ROM0)));
+                    writer.Write(Bios); // the state goes on running on it, whatever BIOS the settings ask for
                     writer.Write(Path.GetFileName(console.MountedDiscPath ?? string.Empty));
 
                     //------------------------------- Processor and memory
@@ -81,8 +82,20 @@ namespace PX86.PS1Emulator.SaveStates
             }
         }
 
+        // The BIOS of a state that holds only its hash: the one in use or the settings' file.
+        private static byte[]? FindBios(ReadOnlySpan<byte> hash)
+        {
+            if (hash.SequenceEqual(SHA256.HashData(Bios))) return Bios.ToArray();
+            byte[]? file = Program.ReadBiosFile(out _);
+            return file != null && hash.SequenceEqual(SHA256.HashData(file)) ? file : null;
+        }
+
+        // A load that failed had begun to replace the machine: it cannot go on.
+        internal static bool MachineLost { get; private set; }
+
         public static bool Load(string path, Program console, string gameFile)
         {
+            MachineLost = false;
             try
             {
                 byte[] bytes;
@@ -104,9 +117,17 @@ namespace PX86.PS1Emulator.SaveStates
                 int version = reader.ReadInt32();
                 if (version is < 1 or > FormatVersion ||
                     !reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
-                    reader.ReadInt64() != new FileInfo(gameFile).Length ||
-                    !reader.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(new Span<byte>(RAM.ROM0, (int)RAM.SIZE_ROM0))))
+                    reader.ReadInt64() != new FileInfo(gameFile).Length)
+                {
+                    console.ErrorMessageString = "The save state belongs to another game.";
                     return false;
+                }
+                byte[]? bios = version >= 11 ? reader.ReadBytes((int)RAM.SIZE_ROM0) : FindBios(reader.ReadBytes(32));
+                if (bios == null || bios.Length != RAM.SIZE_ROM0)
+                {
+                    console.ErrorMessageString = "This older save state does not hold its BIOS, and the file it was made with is not the one in the Playstation 1 settings.";
+                    return false;
+                }
                 if (version >= 10 && !reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
                 {
                     console.ErrorMessageString = "Insert the disc used by this save state before loading.";
@@ -120,9 +141,11 @@ namespace PX86.PS1Emulator.SaveStates
                     state.GlobalMaxIndex < -1 || state.GlobalMaxIndex >= (state.OldRam == 1 ? RAM.SIZE_RAM / 4 : RAM.SIZE_ROM0 / 4) ||
                     state.LoadReg is < 0 or > 31 || state.NextLoadReg is < 0 or > 31)
                     return false;
+                MachineLost = true;
                 if (console.renderer.Reset() < 0)
                     return false;
-                cpu.Reset();
+                bios.CopyTo(Bios);
+                cpu.Reset(); // drops everything decoded
                 *cpu.runState = state;
                 cpu.execRAM = state.OldRam == 1 ? RAM.MainRAM : RAM.ROM0;
                 cpu.newRAM = state.NewRam == 1 ? RAM.MainRAM : RAM.ROM0;
@@ -168,6 +191,7 @@ namespace PX86.PS1Emulator.SaveStates
                     return false;
                 Debugger.Debugger.ReapplyBreakpoints();
                 GameConsole.Audio.Clear();
+                MachineLost = false;
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)

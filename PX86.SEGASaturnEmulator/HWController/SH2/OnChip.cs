@@ -57,6 +57,11 @@ namespace PX86.SEGASaturnEmulator.HWController
             DVCR = 0;
         }
 
+        // The user break controller (hardware breakpoints for development): programs clear it at
+        // start-up. It keeps its reset value of zero and raises no breaks.
+        private static bool UserBreak(uint address, int bits) =>
+            address >= 0xFFFFFF40u && address <= 0xFFFFFF7Fu && bits is 8 or 16 or 32;
+
         public int Read(uint address, int bits, out uint value)
         {
             value = 0;
@@ -71,6 +76,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             // Reserved longwords in the DMAC register aperture have no device state.
             if (bits == 32 && (address is 0xFFFFFFA4u or 0xFFFFFFACu or 0xFFFFFFB4u or 0xFFFFFFB8u or 0xFFFFFFBCu))
                 return 0;
+            if (UserBreak(address, bits)) return 0;
             if (address is 0xFFFFFE71u or 0xFFFFFE72u or >= 0xFFFFFF80u and <= 0xFFFFFFB0u)
                 return ReadDMA(address, bits, out value);
             if (address >= 0xFFFFFE10u && address <= 0xFFFFFE19u)
@@ -141,6 +147,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             // Reserved longwords in the DMAC register aperture have no device state.
             if (bits == 32 && (address is 0xFFFFFFA4u or 0xFFFFFFACu or 0xFFFFFFB4u or 0xFFFFFFB8u or 0xFFFFFFBCu))
                 return 0;
+            if (UserBreak(address, bits)) return 0;
             if (address is 0xFFFFFE71u or 0xFFFFFE72u or >= 0xFFFFFF80u and <= 0xFFFFFFB0u)
                 return WriteDMA(address, bits, value);
             if (address >= 0xFFFFFE10u && address <= 0xFFFFFE19u)

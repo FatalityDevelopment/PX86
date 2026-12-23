@@ -2,7 +2,7 @@ using PX86.SEGADreamcastEmulator.Memory;
 
 namespace PX86.SEGADreamcastEmulator.HWController
 {
-    // The flash ROM's file: generated the first time (HLE.SystemFlash), then kept with what programs
+    // The flash ROM's file: generated the first time (HLE.NoBios.SystemFlash), then kept with what programs
     // and the Dreamcast menu write.
     public sealed partial class Flash
     {
@@ -17,8 +17,8 @@ namespace PX86.SEGADreamcastEmulator.HWController
             try
             {
                 bool persisted = File.Exists(file) && new FileInfo(file).Length == RAM.SIZE_FLASH;
-                byte[] image = persisted ? File.ReadAllBytes(file) : HLE.SystemFlash.Create();
-                HLE.SystemFlash.SetRegion(image, region, broadcast);
+                byte[] image = persisted ? File.ReadAllBytes(file) : HLE.NoBios.SystemFlash.Create();
+                HLE.NoBios.SystemFlash.SetRegion(image, region, broadcast);
                 image.CopyTo(RAM.Bytes(RAM.FLASH));
                 copyPath = file;
                 Dirty = !persisted;

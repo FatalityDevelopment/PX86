@@ -147,8 +147,8 @@ namespace PX86
                     IsWindowVisible(rightOverlay.hwnd) && GetWindowRect(rightOverlay.hwnd, out RECT ratesRect))
                     rightLimit = Math.Min(rightLimit, ratesRect.left - edge);
 
-                // Keep the game text centered on the main window, and shorten
-                // it with an ellipsis if it would collide with the FPS/VBS region.
+                // Keep the game text centered on the main window, drawn smaller
+                // if it would collide with the FPS/VBS region.
                 int maxWidth = (rightLimit - middle) * 2;
                 width = Math.Min(width, maxWidth);
                 x = middle - width / 2;
@@ -195,8 +195,8 @@ namespace PX86
                         IntPtr oldFont = font != IntPtr.Zero ? SelectObject(dc, font) : IntPtr.Zero;
                         SetBkMode(dc, TRANSPARENT);
                         SetTextColor(dc, (uint)(active ? 0x00FFFFFF : 0x00888888));
-                        DrawText(dc, text, -1, ref rect,
-                            (centered ? DT_CENTER | DT_END_ELLIPSIS : DT_RIGHT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        HostText.Draw(dc, text, rect.left, rect.top, rect.right, rect.bottom,
+                            centered ? HostText.Align.Center : HostText.Align.Right);
                         if (oldFont != IntPtr.Zero)
                             SelectObject(dc, oldFont);
                     }

@@ -32,6 +32,7 @@ namespace PX86.SEGASaturnEmulator.SH2
                 ref TLB.MapEntry entry = ref tlb.table[value >> 16];
                 int region = entry.region;
                 GPr[PC].u32 = value;
+                heldLine = -1;
                 if ((value & 1u) != 0 || region == 0)
                 {
                     runState->BaseAddress = value;
@@ -45,11 +46,12 @@ namespace PX86.SEGASaturnEmulator.SH2
                 uint offset = value - entry.vBase;
                 execRAM = entry.mem16;
                 uint fetchBase = entry.vBase;
-                // The data array repeats every 4 KiB inside its mapped page.
-                if (region == 5)
+                // The data array repeats every 4 KiB inside its mapped page. VDP1 VRAM is mapped as
+                // a device, from the start of its area.
+                if (region >= 5)
                 {
-                    fetchBase = value & ~(uint)(RAM.SIZE_SH2_DATA_RAM - 1);
-                    offset = value & (uint)(RAM.SIZE_SH2_DATA_RAM - 1);
+                    offset = value & (uint)(RegionEntries[region] * 2 - 1);
+                    fetchBase = value - offset;
                 }
                 runState->BaseAddress = fetchBase;
                 runState->GlobalIndex = (int)(offset >> 1);

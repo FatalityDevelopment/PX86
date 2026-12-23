@@ -6,7 +6,7 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class GameCube : ConsoleSettingsPage
     {
         public const string Console = "GameCube";
-        // Off: the replacements in PX86.GCEmulator.HLE. A user who had files before this setting
+        // Off: the replacements in PX86.GCEmulator.HLE.NoBios. A user who had files before this setting
         // existed keeps them.
         public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("ipl_file", Console)) ||
@@ -110,7 +110,7 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("ipl_file", "IPL ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
             PathChoice("dsp_rom_file", "DSP Instruction ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
             PathChoice("dsp_coef_file", "DSP Coefficient ROM", enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
-            Note("Off: PX86's own replacements start games directly, no files needed. The GameCube menu and Full Boot need the IPL ROM. A file left empty is replaced as well. A save state only loads with the choice it was made with.");
+            Note("Off: PX86's own replacements start games directly, no files needed. The GameCube menu and Full Boot need the IPL ROM. A file left empty is replaced as well.");
 
             Section("Memory Cards");
             Choice("mc0_mode", "Slot 1 Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);

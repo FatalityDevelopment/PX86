@@ -20,7 +20,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     ];
 
     public override (string Console, (string Name, string Key, string? Enable)[] Files) Firmware =>
-        (PX86.Menus.ConsoleSettings.Playstation1.Console, [("bios", "bios_file", null)]);
+        (PX86.Menus.ConsoleSettings.Playstation1.Console, [("bios", "bios_file", "use_bios")]);
     public override bool InstallsBreakpoints => true;
     public override int BreakpointCpu
     {

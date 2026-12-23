@@ -195,6 +195,10 @@ namespace PX86.GBAEmulator
             return 0;
         }
 
+        internal static string BIOSFile() =>
+            Settings.GetString("bios_file", "GameBoy Advance") is { } file && !string.IsNullOrWhiteSpace(file) ? file :
+            Path.Combine("Devices", "Consoles", "GameBoy Advance", "BIOS", "gba_bios.bin");
+
         public int Start()
         {
             if (bus == null || cpu == null)
@@ -224,11 +228,7 @@ namespace PX86.GBAEmulator
                 bool useBIOS = Settings.GetString("use_bios", "GameBoy Advance") == "1";
                 if (useBIOS)
                 {
-                    string bios = Settings.GetString("bios_file", "GameBoy Advance") ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(bios))
-                        bios = Path.Combine("Devices", "Consoles", "GameBoy Advance", "BIOS", "gba_bios.bin");
-
-                    if (bus.LoadBIOS(bios) < 0)
+                    if (bus.LoadBIOS(BIOSFile()) < 0)
                     {
                         ErrorMessageString = "GBA BIOS is enabled, but the selected 16 KB BIOS could not be loaded.";
                         return -2;

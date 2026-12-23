@@ -1,4 +1,4 @@
-namespace PX86.NDSEmulator.HLE
+namespace PX86.NDSEmulator.HLE.NoBios
 {
     // Lays out ARM source for the replacement BIOS: labels, literal words and data around the
     // instructions the shared ARM assembler encodes.

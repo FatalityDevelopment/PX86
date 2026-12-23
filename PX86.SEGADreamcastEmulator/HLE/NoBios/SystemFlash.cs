@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace PX86.SEGADreamcastEmulator.HLE
+namespace PX86.SEGADreamcastEmulator.HLE.NoBios
 {
     // A flash ROM made from nothing: the factory block with the region, the system configuration
     // (language, stereo sound) and empty partitions for what games store.

@@ -1,4 +1,4 @@
-namespace PX86.NDSEmulator.HLE
+namespace PX86.NDSEmulator.HLE.NoBios
 {
     // The replacement for the firmware flash: the user's settings (which games read for the
     // language, the name and the touch screen's calibration) and the wireless block, generated

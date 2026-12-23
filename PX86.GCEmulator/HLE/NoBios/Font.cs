@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
-namespace PX86.GCEmulator.HLE
+namespace PX86.GCEmulator.HLE.NoBios
 {
     // The replacement for the console font that games read from the IPL ROM: the characters 20-FF
     // drawn with a font of this PC, in the ROM's sheet format and packing.

@@ -1,6 +1,6 @@
 using System.Globalization;
 
-namespace PX86.GCEmulator.HLE
+namespace PX86.GCEmulator.HLE.NoBios
 {
     // The replacement for the DSP's instruction ROM and coefficient ROM. Game programs jump and
     // call to fixed addresses in the instruction ROM, so the routines sit at those addresses:

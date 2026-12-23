@@ -9,11 +9,12 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
     // exactly that owner's state: each module owns its layout through DumpState()/LoadState(),
     // and a processor or device dumps the memory that belongs to it.
     //
-    // format.sbin holds the archive version, media.sbin what the state was saved with; each
+    // format.sbin holds the archive version, media.sbin what the state was saved with, bios.sbin
+    // the BIOS it runs on, so that it loads whatever BIOS is in use (a byte: the replacement); each
     // entry is SHA256(state) + state. Recompiled code is never saved.
     public static class SaveState
     {
-        private const int FormatVersion = 2;
+        private const int FormatVersion = 3; // 2: only a hash of the BIOS
 
         // Every state owner, in restore order: processors first, then the SH4's modules, then the bus.
         private static (string Name, Func<byte[]> Dump, Action<byte[]> Load)[] Modules(HWController.HWController hw) =>
@@ -73,6 +74,7 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                         writer.Flush();
                         WriteEntry(zip, "media", media.ToArray());
                     }
+                    WriteEntry(zip, "bios", [console.ReplacementBios ? (byte)1 : (byte)0, .. RAM.Bytes(RAM.BIOS)]);
                     foreach ((string name, byte[] data) in modules)
                         WriteEntry(zip, name, data);
                 }
@@ -86,9 +88,20 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
             }
         }
 
-        // The replacement's program lies in main RAM, so in the state: any version of it will do.
         private static byte[] BiosIdentity(Program console) =>
-            SHA256.HashData(console.ReplacementBios ? "PX86 replacement BIOS"u8 : RAM.Bytes(RAM.BIOS));
+            console.ReplacementBios ? ReplacementIdentity : SHA256.HashData(RAM.Bytes(RAM.BIOS));
+
+        private static readonly byte[] ReplacementIdentity = SHA256.HashData("PX86 replacement BIOS"u8);
+
+        // The BIOS of a state that holds only its hash: the replacement, the one in use, or the settings' file.
+        private static byte[]? FindBios(ReadOnlySpan<byte> hash)
+        {
+            if (hash.SequenceEqual(ReplacementIdentity)) return HLE.NoBios.BIOS.Image;
+            byte[] current = RAM.Bytes(RAM.BIOS).ToArray();
+            if (hash.SequenceEqual(SHA256.HashData(current))) return current;
+            byte[]? file = Program.SettingsBios();
+            return file != null && hash.SequenceEqual(SHA256.HashData(file)) ? file : null;
+        }
 
         public static bool Load(string path, Program console, string gameFile)
         {
@@ -98,11 +111,13 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                 // The entire archive is read and checked before any emulator state changes: a
                 // damaged late entry must not leave a half-loaded machine.
                 Dictionary<string, byte[]> modules = [];
-                byte[]? format1 = null;
+                byte[]? format1 = null, bios = null;
+                bool replacementBios;
                 using (FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (ZipArchive zip = new(fs, ZipArchiveMode.Read))
                 {
                     byte[]? media;
+                    byte[]? savedBios = null;
                     ZipArchiveEntry? format = zip.GetEntry("format.sbin");
                     if (format == null)
                     {
@@ -113,7 +128,14 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                     else
                     {
                         using BinaryReader version = new(format.Open());
-                        if (format.Length != sizeof(int) || version.ReadInt32() != FormatVersion) return false;
+                        if (format.Length != sizeof(int)) return false;
+                        int number = version.ReadInt32();
+                        if (number is not (2 or FormatVersion)) return false;
+                        if (number == FormatVersion)
+                        {
+                            savedBios = ReadEntry(zip, "bios");
+                            if (savedBios == null || savedBios.Length != RAM.SIZE_BIOS + 1) return false;
+                        }
                         media = ReadEntry(zip, "media");
                         foreach (var module in Modules(console.hw))
                         {
@@ -126,9 +148,12 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                     using BinaryReader reader = new(new MemoryStream(media, false));
                     if (!reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
                         reader.ReadInt64() != new FileInfo(gameFile).Length) return false;
-                    if (!reader.ReadBytes(32).AsSpan().SequenceEqual(BiosIdentity(console)))
+                    byte[] biosHash = reader.ReadBytes(32);
+                    replacementBios = savedBios != null ? savedBios[0] != 0 : biosHash.AsSpan().SequenceEqual(ReplacementIdentity);
+                    bios = savedBios != null ? savedBios[1..] : FindBios(biosHash);
+                    if (bios == null)
                     {
-                        console.ErrorMessageString = "The save state was made with another BIOS (see Use BIOS in the SEGA Dreamcast settings).";
+                        console.ErrorMessageString = "This older save state does not hold its BIOS, and the file it was made with is not the one in the SEGA Dreamcast settings.";
                         return false;
                     }
                     if (!reader.ReadString().Equals(Path.GetFileName(console.MountedDiscPath ?? string.Empty), StringComparison.OrdinalIgnoreCase))
@@ -137,6 +162,8 @@ namespace PX86.SEGADreamcastEmulator.SaveStates
                         return false;
                     }
                 }
+                // Before the processors: their load drops everything decoded or compiled.
+                console.RestoreBios(bios, replacementBios);
                 if (format1 != null) Format1.Restore(console.hw, format1);
                 else Restore(console.hw, name => modules[name]);
                 // The GPU drops its upscaled targets; the next frame re-uploads all of texture memory.

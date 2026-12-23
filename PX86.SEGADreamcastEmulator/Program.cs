@@ -29,10 +29,11 @@ namespace PX86.SEGADreamcastEmulator
         private int fastBootMode;
         private volatile bool settingsPending;
         private readonly Dictionary<string, string> appliedSettings = new(StringComparer.OrdinalIgnoreCase);
-        // The BIOS file in use: null none, empty the replacement (HLE).
+        // The BIOS file in use: null none, empty the replacement (HLE), StateBios a save state's.
         private string? biosPath;
+        private const string StateBios = "save state";
         private bool flashReady;
-        internal bool ReplacementBios => biosPath is { Length: 0 };
+        internal bool ReplacementBios { get; private set; }
         // SH4 clocks per CPU slice; devices advance after each slice.
         private const int CpuSliceCycles = 256;
         private const long SH4ClockRate = 200_000_000L;
@@ -232,9 +233,10 @@ namespace PX86.SEGADreamcastEmulator
         private bool LoadBios(string file)
         {
             biosPath = null;
-            if (file.Length == 0)
+            ReplacementBios = file.Length == 0;
+            if (ReplacementBios)
             {
-                HLE.BIOS.Image.CopyTo(RAM.Bytes(RAM.BIOS));
+                HLE.NoBios.BIOS.Image.CopyTo(RAM.Bytes(RAM.BIOS));
                 sh4.InvalidateCacheRange(TLB.REGION_BIOS, 0, RAM.SIZE_BIOS);
                 biosPath = file;
                 return true;
@@ -258,6 +260,22 @@ namespace PX86.SEGADreamcastEmulator
             return true;
         }
 
+        // A save state continues on the BIOS it was made with. The next launch takes the settings' again.
+        internal void RestoreBios(byte[] image, bool replacement)
+        {
+            if (replacement == ReplacementBios && RAM.Bytes(RAM.BIOS).SequenceEqual(image)) return;
+            image.CopyTo(RAM.Bytes(RAM.BIOS));
+            ReplacementBios = replacement;
+            biosPath = StateBios;
+        }
+
+        // The settings' BIOS file, whether or not it is in use; null when there is none.
+        internal static byte[]? SettingsBios()
+        {
+            string file = AbsolutePath(Setting(ReadConsoleSettings(), "bios_file"));
+            return File.Exists(file) && new FileInfo(file).Length == RAM.SIZE_BIOS ? File.ReadAllBytes(file) : null;
+        }
+
         private bool LoadFlash(Dictionary<string, string> values)
         {
             int region = Array.IndexOf(["Japan", "USA", "Europe"], Setting(values, "console_region"));
@@ -270,7 +288,7 @@ namespace PX86.SEGADreamcastEmulator
                 ErrorMessageString = error;
                 return false;
             }
-            HLE.SystemFlash.SetLanguage(RAM.Bytes(RAM.FLASH), Math.Max(0, Array.IndexOf(PX86.Menus.ConsoleSettings.SEGADreamcast.Languages, Setting(values, "language", "English"))));
+            HLE.NoBios.SystemFlash.SetLanguage(RAM.Bytes(RAM.FLASH), Math.Max(0, Array.IndexOf(PX86.Menus.ConsoleSettings.SEGADreamcast.Languages, Setting(values, "language", "English"))));
             return true;
         }
 
@@ -489,7 +507,7 @@ namespace PX86.SEGADreamcastEmulator
         // The disc's IP.BIN and boot file, or the executable, in place of the boot ROM's own loading.
         private int ExecBootFile(string file, int mode)
         {
-            if (ReplacementBios) HLE.BIOS.Start(hw);
+            if (ReplacementBios) HLE.NoBios.BIOS.Start(hw);
             else ConsoleOutput.PrintLine(ConsoleColor.Magenta, "Boot ROM system call caught for fast boot");
             uint entry = BootLoader.IP.Entry;
             int loaded = mode == 0 ? BootLoader.IP.Load(hw.disc, out string error) : BootLoader.IP.LoadExecutable(file, out entry, out error);

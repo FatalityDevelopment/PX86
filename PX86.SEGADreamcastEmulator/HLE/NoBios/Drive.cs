@@ -1,4 +1,4 @@
-namespace PX86.SEGADreamcastEmulator.HLE
+namespace PX86.SEGADreamcastEmulator.HLE.NoBios
 {
     // The replacement BIOS's GD-ROM functions. A program queues one request, then calls the server
     // until the request is complete; the server runs the request on a stack of its own and returns

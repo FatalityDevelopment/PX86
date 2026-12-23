@@ -14,8 +14,9 @@ namespace PX86.PS1Emulator.CPU
         public long RunX(long cycles)
         {
             long cyclesRan = 0;
+            MemoryWait = 0;
             runState->PollingMode = false;
-            while (cyclesRan < cycles)
+            while (cyclesRan + MemoryWait < cycles)
             {
                 byte doJump = runState->isBranching;
                 if (runState->GlobalMaxIndex >= 0 && (uint)runState->GlobalIndex > (uint)runState->GlobalMaxIndex)
@@ -137,7 +138,7 @@ namespace PX86.PS1Emulator.CPU
                 {
                     if (breakOnException || rt < EXC_Overflow || rt == UnknownInstruction)
                     {
-                        WatchStopCycles = cyclesRan;
+                        WatchStopCycles = cyclesRan + MemoryWait;
                         return rt;
                     }
                     ProcessException(rt);
@@ -210,6 +211,7 @@ namespace PX86.PS1Emulator.CPU
                     runState->GlobalIndex++;
                 cyclesRan++;
             }
+            cyclesRan += MemoryWait;
             PerformanceCounter += cyclesRan;
             return cyclesRan;
         }

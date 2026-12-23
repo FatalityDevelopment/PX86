@@ -5,7 +5,7 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class SEGADreamcast : ConsoleSettingsPage
     {
         public const string Console = "SEGA Dreamcast";
-        // Off: the replacements in PX86.SEGADreamcastEmulator.HLE. A user who had a BIOS before this
+        // Off: the replacements in PX86.SEGADreamcastEmulator.HLE.NoBios. A user who had a BIOS before this
         // setting existed keeps it.
         public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
@@ -80,7 +80,7 @@ namespace PX86.Menus.ConsoleSettings
             Section("System");
             Toggle("use_bios", "Use BIOS");
             PathChoice("bios_file", "BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
-            Note("Off: PX86's own replacement starts games directly, no file needed. The Dreamcast menu and Full Boot need the BIOS. A save state only loads with the choice it was made with.");
+            Note("Off: PX86's own replacement starts games directly, no file needed. The Dreamcast menu and Full Boot need the BIOS.");
             Dropdown("video_cable", "Video Cable", "Composite", ["Composite", "RGB", "VGA"]);
             Dropdown("console_region", "Region", "Automatic", ["Automatic", "Japan", "USA", "Europe"]);
             Dropdown("broadcast", "Broadcast", "Automatic", ["Automatic", "NTSC", "PAL", "PAL-M", "PAL-N"]);

@@ -341,43 +341,10 @@ namespace PX86.GCEmulator
                     // The user's ROM files, or the replacements for them (HLE).
                     // Fast Boot runs the selected DOL directly; Full Boot and
                     // Boot BIOS execute IPL.
-                    bool useBIOS = PX86.Menus.ConsoleSettings.GameCube.UseBIOS;
-                    string? iplPath = useBIOS ? Settings.GetString("ipl_file", ConsoleName) : null;
-                    string? iromPath = useBIOS ? Settings.GetString("dsp_rom_file", ConsoleName) : null;
-                    string? dromPath = useBIOS ? Settings.GetString("dsp_coef_file", ConsoleName) : null;
-                    byte[] ipl = string.IsNullOrWhiteSpace(iplPath) ? [] : File.ReadAllBytes(Path.GetFullPath(iplPath, AppContext.BaseDirectory));
-                    byte[] irom = string.IsNullOrWhiteSpace(iromPath) ? [] : File.ReadAllBytes(Path.GetFullPath(iromPath, AppContext.BaseDirectory));
-                    byte[] drom = string.IsNullOrWhiteSpace(dromPath) ? [] : File.ReadAllBytes(Path.GetFullPath(dromPath, AppContext.BaseDirectory));
-                    if ((ipl.Length != 0 && ipl.Length != RAM.SIZE_IPL) ||
-                        (irom.Length != 0 && irom.Length != RAM.SIZE_DSP_IROM) ||
-                        (drom.Length != 0 && drom.Length != RAM.SIZE_DSP_DROM))
-                        throw new InvalidDataException("Expected a 2 MiB IPL, 8 KiB DSP instruction ROM and 4 KiB DSP coefficient ROM.");
-                    if (!directBoot && ipl.Length == 0)
+                    Memory.Roms roms = Memory.Roms.Read(PX86.Menus.ConsoleSettings.GameCube.UseBIOS);
+                    if (!directBoot && !roms.HasIPL)
                         throw new InvalidDataException("Select a GameCube IPL ROM in console settings to use Full Boot or Boot BIOS.");
-                    new Span<uint>(RAM.IPL, (int)RAM.SIZE_IPL / 4).Clear();
-                    HLE.DspROM.Load(RAM.DSP_IROM, RAM.DSP_DROM);
-                    for (int i = 0; i < ipl.Length / 4; i++)
-                        RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
-                    // Save states identify the IPL by its dump as loaded.
-                    RAM.IPLStateHash = System.Security.Cryptography.SHA256.HashData(
-                        new Span<byte>(RAM.IPL, (int)RAM.SIZE_IPL));
-                    if (ipl.Length != 0)
-                    {
-                        // IPL dumps are stored scrambled from 0x100; the console
-                        // reads the ROM through its descrambler (BS1 executes it,
-                        // EXI copies BS2 and the fonts' region from it).
-                        DescrambleIPL(ipl.AsSpan(0x100, 0x1AFF00));
-                        for (int i = 0x100 / 4; i < 0x1B0000 / 4; i++)
-                            RAM.IPL[i] = BinaryPrimitives.ReadUInt32BigEndian(ipl.AsSpan(i * 4));
-                    }
-                    else
-                        HLE.Font.Load(RAM.IPL);
-                    for (int i = 0; i < irom.Length / 2; i++)
-                        RAM.DSP_IROM[i] = BinaryPrimitives.ReadUInt16BigEndian(irom.AsSpan(i * 2));
-                    for (int i = 0; i < drom.Length / 2; i++)
-                        RAM.DSP_DROM[i] = BinaryPrimitives.ReadUInt16BigEndian(drom.AsSpan(i * 2));
-                    HWController.EXI.IPLLoaded = ipl.Length != 0;
-                    DSP.JITx86_DSP.InvalidateInstructionWrite(dsp, 1, 0, RAM.DSP_IROM.Length);
+                    roms.Use(dsp);
                     if (directBoot)
                         executable!.Boot(gekko, HWController.DI.Disc);
                     else
@@ -463,42 +430,6 @@ namespace PX86.GCEmulator
             {
                 running = false;
                 if (!paused) Stop();
-            }
-        }
-
-        // The GameCube IPL ROM descrambler: an XOR keystream from three LFSRs.
-        private static void DescrambleIPL(Span<byte> data)
-        {
-            byte accumulator = 0;
-            int bits = 0;
-            ushort t = 0x2953, u = 0xD9C2, v = 0x3FF1;
-            int x = 1;
-            for (int index = 0; index < data.Length;)
-            {
-                int t0 = t & 1, t1 = (t >> 1) & 1;
-                int u0 = u & 1, u1 = (u >> 1) & 1;
-                int v0 = v & 1;
-                x ^= t1 ^ v0;
-                x ^= u0 | u1;
-                x ^= (t0 ^ u1 ^ v0) & (t0 ^ u0);
-                if (t0 == u0)
-                {
-                    v >>= 1;
-                    if (v0 != 0) v ^= 0xB3D0;
-                }
-                if (t0 == 0)
-                {
-                    u >>= 1;
-                    if (u0 != 0) u ^= 0xFB10;
-                }
-                t >>= 1;
-                if (t0 != 0) t ^= 0xA740;
-                accumulator = (byte)(accumulator * 2 + x);
-                if (++bits == 8)
-                {
-                    data[index++] ^= accumulator;
-                    bits = 0;
-                }
             }
         }
 

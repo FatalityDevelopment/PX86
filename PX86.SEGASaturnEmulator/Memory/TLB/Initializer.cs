@@ -27,6 +27,14 @@ namespace PX86.SEGASaturnEmulator.Memory
             MapRegion(RAM.SCSP_RAM, RAM.SIZE_SCSP_RAM, 0x05A00000u, 0x100000u, RAM_TYPE_RAM, 4);
             MapHardware(0x05B00000u, 0x100000u);
             MapHardware(0x05C00000u, 0x00400000u);
+            // Programs also run from VDP1 VRAM. The VDP1 itself still takes every access.
+            for (uint alias = 0; alias < AliasCount; alias++)
+                for (uint offset = 0; offset < RAM.SIZE_VDP1_VRAM; offset += 0x10000u)
+                {
+                    ref MapEntry video = ref table[((alias << 29) + 0x05C00000u + offset) >> 16];
+                    video.region = 6;
+                    video.mem8 = RAM.VDP1_VRAM;
+                }
             // A28/A27 do not reach the external bus. Populate the other
             // three 128 MiB mirrors in each cache/cache-through area once.
             // Keep virtual bases so instruction fetch preserves the guest PC.

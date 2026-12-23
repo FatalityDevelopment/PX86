@@ -34,6 +34,9 @@ namespace PX86.PS1Emulator
         bool IConsoleBackend.TransferState(string path, bool save) =>
             save ? SaveStates.SaveState.Save(path, this, gameFile) : SaveStates.SaveState.Load(path, this, gameFile);
         private string pendingState = string.Empty;
+        // The replacement BIOS (HLE) is what the settings ask for.
+        private static bool ReplacementBios => !PX86.Menus.ConsoleSettings.Playstation1.UseBIOS || BiosFile.Length == 0;
+        private static string BiosFile => Settings.GetString("bios_file", ConsoleName)?.Trim() ?? string.Empty;
 
         public Program(GraphicsSystem graphics)
         {
@@ -226,7 +229,38 @@ namespace PX86.PS1Emulator
         }
         public void SetFpsLimit(bool enabled) => limitFPS = enabled;
 
-        private int PrepareLaunch(bool freshBoot)
+        // The settings' BIOS file, whether or not it is in use; null with the reason when it cannot be.
+        internal static byte[]? ReadBiosFile(out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                string path = Path.GetFullPath(BiosFile, AppContext.BaseDirectory);
+                if (new FileInfo(path).Length == RAM.SIZE_ROM0) return File.ReadAllBytes(path);
+                error = "PlayStation BIOS must be exactly 512 KiB.";
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                error = e.Message;
+            }
+            return null;
+        }
+
+        // Every launch takes the BIOS the settings ask for; a save state then brings its own.
+        private bool LoadBios(EXE? exe)
+        {
+            if (ReplacementBios)
+            {
+                HLE.NoBios.BIOS.Install(exe?.Events ?? 0x10, exe?.Threads ?? 4, exe?.Stack ?? 0x801FFF00);
+                return true;
+            }
+            byte[]? bios = ReadBiosFile(out ErrorMessageString);
+            if (bios == null) return false;
+            bios.CopyTo(new Span<byte>(RAM.ROM0, bios.Length));
+            return true;
+        }
+
+        private int PrepareLaunch(bool freshBoot, EXE? exe = null)
         {
             if (!initialized)
             {
@@ -237,28 +271,8 @@ namespace PX86.PS1Emulator
             if (freshBoot || !paused)
             {
                 UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
-                string? selected = Settings.GetString("bios_file", ConsoleName);
-                if (string.IsNullOrWhiteSpace(selected))
-                {
-                    ErrorMessageString = "Select a 512 KiB PlayStation BIOS in console settings.";
+                if (!LoadBios(exe) && (freshBoot || pendingState.Length == 0))
                     return Processor.NotImplementedYet;
-                }
-                try
-                {
-                    string path = Path.GetFullPath(selected, AppContext.BaseDirectory);
-                    byte[] bios = File.ReadAllBytes(path);
-                    if (bios.Length != RAM.SIZE_ROM0)
-                    {
-                        ErrorMessageString = "PlayStation BIOS must be exactly 512 KiB.";
-                        return Processor.NotImplementedYet;
-                    }
-                    bios.CopyTo(new Span<byte>(RAM.ROM0, bios.Length));
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
-                {
-                    ErrorMessageString = e.Message;
-                    return Processor.NotImplementedYet;
-                }
                 renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
                 int gpuResult = renderer.Reset();
                 if (gpuResult < 0)
@@ -310,6 +324,13 @@ namespace PX86.PS1Emulator
 
         public int Start()
         {
+            // The replacement BIOS has no menu: the disc starts directly.
+            if (!paused && pendingState.Length == 0 && initialized && ReplacementBios)
+            {
+                if (hw.cdrom.HasDisc) return FastStart(mountedDiscPath, 0);
+                ErrorMessageString = "The PlayStation menu is part of the console's BIOS. Turn on Use BIOS in the Playstation 1 settings and select the file.";
+                return -1;
+            }
             if (!paused) fastBootEnabled = false;
 
             int prepared = PrepareLaunch(false);
@@ -347,7 +368,7 @@ namespace PX86.PS1Emulator
 
             EXE? exe = null;
             string error = string.Empty;
-            if (mode == 1 && !EXE.BootEXE(file, out exe, out error))
+            if (mode == 1 ? !EXE.BootEXE(file, out exe, out error) : !EXE.BootDisk(file, out exe, out error))
             {
                 ErrorMessageString = error;
                 return -1;
@@ -358,7 +379,8 @@ namespace PX86.PS1Emulator
             SidePanel.SetActiveGameFileName(gameFile);
             pendingState = string.Empty;
 
-            int prepared = PrepareLaunch(true);
+            bool replacement = ReplacementBios;
+            int prepared = PrepareLaunch(true, exe);
             if (prepared != 0)
                 return prepared;
 
@@ -370,16 +392,9 @@ namespace PX86.PS1Emulator
                 return fastResult;
             }
 
-            if ((mode == 0 && !EXE.BootDisk(gameFile, out exe, out error)) || exe == null)
-            {
-                ErrorMessageString = error;
-                running = false;
-                Stop();
-                return -1;
-            }
-
-            hw.cdrom.Init();
-            cpu.ExecPS1(exe);
+            // The BIOS file stops where it would play its intro; the replacement has set up the drive.
+            if (!replacement) hw.cdrom.Init();
+            cpu.ExecPS1(exe!);
             ConsoleOutput.PrintLine(ConsoleColor.Green, $"[BOOT EXE] {exe.PathName} Entry=0x{exe.EntryPoint:X8}");
             int result = RunEmulator();
             running = false;
@@ -528,7 +543,9 @@ namespace PX86.PS1Emulator
                             if (!CrossThreadCMD.TransferState(this, message, false))
                             {
                                 ErrorMessageString = "PS1 state load failed: " + message + " " + ErrorMessageString;
-                                return Processor.CriticalError;
+                                if (SaveStates.SaveState.MachineLost) return Processor.CriticalError;
+                                ConsoleOutput.PrintLine(ConsoleColor.Red, ErrorMessageString);
+                                break;
                             }
                             Debugger.MemoryWatches.Rebind();
 
@@ -752,7 +769,7 @@ namespace PX86.PS1Emulator
                     new ConsoleMenuAction("Insert Disc", "insert_game", 1),
                     new ConsoleMenuAction("Swap Disc", "swap_game", 1),
                     new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
-                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1) { Available = () => PX86.Menus.ConsoleSettings.Playstation1.FullBoot },
                     new ConsoleMenuAction("────────", ""),
                     new ConsoleMenuAction("Quick Play", "quick_play", 1),
                     new ConsoleMenuAction("────────", ""),

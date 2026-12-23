@@ -7,7 +7,7 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class NintendoDS : ConsoleSettingsPage
     {
         public const string Console = "Nintendo DS";
-        // Off: the replacements in PX86.NDSEmulator.HLE. A user who had files before this setting
+        // Off: the replacements in PX86.NDSEmulator.HLE.NoBios. A user who had files before this setting
         // existed keeps them.
         public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios9_file", Console)) ||
@@ -115,7 +115,7 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("bios9_file", "ARM9 BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
             PathChoice("bios7_file", "ARM7 BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
             PathChoice("firmware_file", "Firmware", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
-            Note("Off: PX86's own replacement starts games directly, no files needed. The DS menu, Full Boot and encrypted game dumps need the files. A save state only loads with the choice it was made with.");
+            Note("Off: PX86's own replacement starts games directly, no files needed. The DS menu, Full Boot and encrypted game dumps need the files.");
 
             Dropdown("backup_type", "Cartridge Backup", "Automatic", PX86.NDSEmulator.HWController.Backup.Types);
             Note("Automatic identifies backup hardware from the four-character ROM header code. Unknown devices require manual selection. Manual selection overrides detection on restart. Each device type and capacity has its own RomData file. Save states restore their recorded hardware.");

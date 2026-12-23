@@ -99,7 +99,7 @@ namespace PX86.SEGASaturnEmulator.SH2
                 raw = (ushort)((raw << 8) | (raw >> 8));
                 ref ICacheEntry icache = ref ICache[runState->GlobalIndex];
                 ref XCacheEntry xcache = ref XCache[runState->GlobalIndex];
-                if (icache.Width != 2 || icache.Raw32 != raw)
+                if ((icache.Width != 2 || icache.Raw32 != raw) && !(FromHeldLine(ref raw) && icache.Width == 2 && icache.Raw32 == raw))
                 {
                     int index = ISA.Fetch(raw, out byte form);
                     if (index < 0)
@@ -141,7 +141,12 @@ namespace PX86.SEGASaturnEmulator.SH2
                     uint target = runState->DelayTarget;
                     uint offset = unchecked(target - runState->BaseAddress);
                     if ((offset & 1u) == 0 && (offset >> 1) <= (uint)runState->GlobalMaxIndex)
+                    {
+                        int line = (int)(offset >> 4);
+                        if (line != runState->GlobalIndex >> 3) heldLine = -1;
+                        else if (line != heldLine) HoldLine(line);
                         runState->GlobalIndex = (int)(offset >> 1);
+                    }
                     else
                     {
                         uint origin = Position;

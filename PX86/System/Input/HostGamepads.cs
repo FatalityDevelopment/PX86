@@ -7,7 +7,9 @@ namespace PX86.Input
     // Host gamepads, read through the two APIs Windows ships with every install:
     // XInput (Xbox-layout pads, and pads that present as one) and WinMM joysticks
     // (every other HID game controller). A WinMM joystick that XInput already
-    // reports is left out, so one physical pad is listed once.
+    // reports is left out, so one physical pad is listed once. Sony's PS4 and PS5
+    // pads are WinMM joysticks with a known layout: their inputs carry the names
+    // printed on the pad, and L2/R2 give their travel.
     public readonly record struct HostGamepad(string Id, string Name);
 
     public enum HostInputType : byte { None, Button, AxisPositive, AxisNegative, Hat }
@@ -27,6 +29,8 @@ namespace PX86.Input
         public uint Buttons;
         public int Hat;
         public readonly float[] Axes = new float[AxisCount];
+        // The joystick has the last two axes.
+        internal bool HasTriggerAxes;
 
         public void Clear()
         {
@@ -83,7 +87,7 @@ namespace PX86.Input
         }
     }
 
-    public enum HostDeviceKind { None, XInput, WinMM }
+    public enum HostDeviceKind { None, XInput, WinMM, DualShock4, DualSense }
 
     // Keyboard keys a pad control can also be bound to (for a control the pad lacks).
     // Stored as "VKxx", the same form keyboard bindings use for a virtual-key code.
@@ -144,18 +148,62 @@ namespace PX86.Input
             ["RS Right"] = "Z+", ["RS Left"] = "Z-", ["RS Up"] = "R-", ["RS Down"] = "R+",
         };
 
-        public static HostDeviceKind KindOf(string? id) =>
-            id == null ? HostDeviceKind.None :
-            id.StartsWith(XInputPrefix, StringComparison.Ordinal) ? HostDeviceKind.XInput :
-            id.StartsWith(WinMMPrefix, StringComparison.Ordinal) ? HostDeviceKind.WinMM : HostDeviceKind.None;
+        // ---- PS4 and PS5 pads ----
+        // Buttons in the order the pads report them. L2 and R2 (6 and 7) are read as axes.
+        private static readonly string[] DualShock4Buttons =
+            ["Square", "Cross", "Circle", "Triangle", "L1", "R1", "", "", "Share", "Options", "L3", "R3", "PS", "Touchpad"];
+        private static readonly string[] DualSenseButtons =
+            ["Square", "Cross", "Circle", "Triangle", "L1", "R1", "", "", "Create", "Options", "L3", "R3", "PS", "Touchpad", "Mute"];
+        // As WinMM gives them: a stick's down is positive.
+        private static readonly (string Positive, string Negative)[] SonyAxes =
+            [("LS Right", "LS Left"), ("LS Down", "LS Up"), ("RS Right", "RS Left"), ("RS Down", "RS Up"), ("L2", ""), ("R2", "")];
+        private const int SonyL2Button = 6, SonyR2Button = 7;
+
+        private static bool IsSony(HostDeviceKind kind) => kind is HostDeviceKind.DualShock4 or HostDeviceKind.DualSense;
+        private static string[] SonyButtons(HostDeviceKind kind) => kind == HostDeviceKind.DualSense ? DualSenseButtons : DualShock4Buttons;
+
+        private static HostDeviceKind JoystickKind(ushort vendor, ushort product) => (vendor, product) switch
+        {
+            (0x054C, 0x05C4 or 0x09CC or 0x0BA0) => HostDeviceKind.DualShock4, // Both models and the USB wireless adapter.
+            (0x054C, 0x0CE6 or 0x0DF2) => HostDeviceKind.DualSense,            // DualSense and DualSense Edge.
+            _ => HostDeviceKind.WinMM
+        };
+
+        private static string SonyDefault(HostDeviceKind kind, string xinputName) => xinputName switch
+        {
+            "A" => "Cross", "B" => "Circle", "X" => "Square", "Y" => "Triangle",
+            "LB" => "L1", "RB" => "R1", "LT" => "L2", "RT" => "R2",
+            "Back" => SonyButtons(kind)[8], "Start" => "Options", "LS Click" => "L3", "RS Click" => "R3", "Guide" => "PS",
+            _ => xinputName
+        };
+
+        public static HostDeviceKind KindOf(string? id)
+        {
+            if (id == null) return HostDeviceKind.None;
+            if (id.StartsWith(XInputPrefix, StringComparison.Ordinal)) return HostDeviceKind.XInput;
+            if (!id.StartsWith(WinMMPrefix, StringComparison.Ordinal)) return HostDeviceKind.None;
+            var (vendor, product, _) = JoystickId(id);
+            return JoystickKind(vendor, product);
+        }
+
+        private static (ushort Vendor, ushort Product, int Instance) JoystickId(string id)
+        {
+            string[] parts = id[WinMMPrefix.Length..].Split(':');
+            if (parts.Length != 3) return default;
+            _ = ushort.TryParse(parts[0], System.Globalization.NumberStyles.HexNumber, null, out ushort vendor);
+            _ = ushort.TryParse(parts[1], System.Globalization.NumberStyles.HexNumber, null, out ushort product);
+            _ = int.TryParse(parts[2], out int instance);
+            return (vendor, product, instance);
+        }
 
         // Defaults are declared with XInput names; a generic pad gets the translated name.
         public static string DefaultFor(HostDeviceKind kind, string xinputName) =>
             kind == HostDeviceKind.WinMM ? WinMMDefaults.GetValueOrDefault(xinputName, string.Empty) :
+            IsSony(kind) ? SonyDefault(kind, xinputName) :
             kind == HostDeviceKind.XInput ? xinputName : string.Empty;
 
         public static bool IsTriggerAxis(HostDeviceKind kind, HostInput input) =>
-            kind == HostDeviceKind.XInput && input.Type == HostInputType.AxisPositive && input.Index >= 4;
+            (kind == HostDeviceKind.XInput || IsSony(kind)) && input.Type == HostInputType.AxisPositive && input.Index >= 4;
 
         public static string NameOf(HostDeviceKind kind, HostInput input)
         {
@@ -163,14 +211,16 @@ namespace PX86.Input
             {
                 case HostInputType.Button:
                     if (kind == HostDeviceKind.XInput) return input.Index < XInputButtons.Length ? XInputButtons[input.Index] : string.Empty;
+                    if (IsSony(kind) && input.Index < SonyButtons(kind).Length) return SonyButtons(kind)[input.Index];
                     return "Button " + (input.Index + 1);
                 case HostInputType.Hat:
-                    return input.Index < 4 ? (kind == HostDeviceKind.XInput ? XInputHat : WinMMHat)[input.Index] : string.Empty;
+                    return input.Index < 4 ? (kind == HostDeviceKind.WinMM ? WinMMHat : XInputHat)[input.Index] : string.Empty;
                 case HostInputType.AxisPositive:
                 case HostInputType.AxisNegative:
                     if (input.Index >= HostPadState.AxisCount) return string.Empty;
                     bool positive = input.Type == HostInputType.AxisPositive;
                     if (kind == HostDeviceKind.XInput) return positive ? XInputAxes[input.Index].Positive : XInputAxes[input.Index].Negative;
+                    if (IsSony(kind)) return positive ? SonyAxes[input.Index].Positive : SonyAxes[input.Index].Negative;
                     return WinMMAxisNames[input.Index] + (positive ? "+" : "-");
                 default:
                     return string.Empty;
@@ -194,7 +244,23 @@ namespace PX86.Input
                 }
                 return default;
             }
-            if (kind == HostDeviceKind.WinMM)
+            if (IsSony(kind))
+            {
+                // "Share" and "Create" are the same button of the two pads.
+                int button = name is "Share" or "Create" ? 8 : Array.IndexOf(SonyButtons(kind), name);
+                if (button >= 0) return new HostInput(HostInputType.Button, (byte)button);
+                int hat = Array.IndexOf(XInputHat, name);
+                if (hat >= 0) return new HostInput(HostInputType.Hat, (byte)hat);
+                for (int i = 0; i < SonyAxes.Length; i++)
+                {
+                    if (SonyAxes[i].Positive == name) return new HostInput(HostInputType.AxisPositive, (byte)i);
+                    if (SonyAxes[i].Negative.Length > 0 && SonyAxes[i].Negative == name) return new HostInput(HostInputType.AxisNegative, (byte)i);
+                }
+                // Bindings stored before these pads had their own layout use the general names below.
+                if (name == "Button 7") return new HostInput(HostInputType.AxisPositive, 4);
+                if (name == "Button 8") return new HostInput(HostInputType.AxisPositive, 5);
+            }
+            if (kind == HostDeviceKind.WinMM || IsSony(kind))
             {
                 if (name.StartsWith("Button ", StringComparison.Ordinal) && int.TryParse(name.AsSpan(7), out int number) && number is >= 1 and <= 32)
                     return new HostInput(HostInputType.Button, (byte)(number - 1));
@@ -256,6 +322,14 @@ namespace PX86.Input
                 // XInput pads also appear as WinMM joysticks (with merged triggers). Skip that view.
                 if (xinputIds.Contains(vidPid) || (xinputIds.Count > 0 && !XInput.HasVendorQuery && name.Contains("XBOX", StringComparison.OrdinalIgnoreCase)))
                     continue;
+                // Windows calls every Sony pad "Wireless Controller".
+                name = JoystickKind(vendor, product) switch
+                {
+                    HostDeviceKind.DualShock4 => "PS4 Controller",
+                    HostDeviceKind.DualSense => "PS5 Controller",
+                    _ => name
+                };
+                if (instance > 0) name += $" {instance + 1}";
                 devices.Add(new HostGamepad($"{WinMMPrefix}{vendor:X4}:{product:X4}:{instance}", name));
             }
             return devices;
@@ -280,16 +354,8 @@ namespace PX86.Input
                 Kind = KindOf(id);
                 if (Kind == HostDeviceKind.XInput)
                     slot = int.TryParse(id.AsSpan(XInputPrefix.Length), out int parsed) ? Math.Clamp(parsed, 0, 3) : 0;
-                else if (Kind == HostDeviceKind.WinMM)
-                {
-                    string[] parts = id[WinMMPrefix.Length..].Split(':');
-                    if (parts.Length == 3)
-                    {
-                        _ = ushort.TryParse(parts[0], System.Globalization.NumberStyles.HexNumber, null, out vendor);
-                        _ = ushort.TryParse(parts[1], System.Globalization.NumberStyles.HexNumber, null, out product);
-                        _ = int.TryParse(parts[2], out instance);
-                    }
-                }
+                else if (Kind != HostDeviceKind.None)
+                    (vendor, product, instance) = JoystickId(id);
             }
 
             public void Poll(HostPadState state)
@@ -300,8 +366,8 @@ namespace PX86.Input
                     XInput.Poll(slot, state);
                     return;
                 }
-                if (Kind != HostDeviceKind.WinMM) { state.Clear(); return; }
-                if (joystick >= 0 && WinMM.Poll(joystick, state)) return;
+                if (Kind == HostDeviceKind.None) { state.Clear(); return; }
+                if (joystick >= 0 && PollJoystick(state)) return;
                 // The joystick id of a device changes when pads are plugged in or removed.
                 // Look it up again, at most twice a second while it is missing.
                 state.Clear();
@@ -309,8 +375,40 @@ namespace PX86.Input
                 if (now < retryAt) return;
                 retryAt = now + 500;
                 joystick = WinMM.Find(vendor, product, instance);
-                if (joystick >= 0) WinMM.Poll(joystick, state);
+                if (joystick >= 0) PollJoystick(state);
             }
+
+            private bool PollJoystick(HostPadState state)
+            {
+                if (!WinMM.Poll(joystick, state)) return false;
+                if (IsSony(Kind)) triggersSwapped = SonyTriggers(state, triggersSwapped);
+                return true;
+            }
+
+            // R2 before L2, until a pull shows otherwise.
+            private bool triggersSwapped = true;
+        }
+
+        // Turns the last two axes into L2 and R2 travel, 0..1. The pads also report both
+        // triggers as buttons, which tells which axis is which trigger: a pull of one alone
+        // moves only its own axis. The result is the order to use from then on.
+        internal static bool SonyTriggers(HostPadState state, bool swapped)
+        {
+            const float Moved = 0.02f;
+            bool left = (state.Buttons >> SonyL2Button & 1) != 0, right = (state.Buttons >> SonyR2Button & 1) != 0;
+            float first = (state.Axes[4] + 1f) * 0.5f, second = (state.Axes[5] + 1f) * 0.5f;
+            if (!state.HasTriggerAxes)
+            {
+                first = left ? 1f : 0f;
+                second = right ? 1f : 0f;
+                swapped = false;
+            }
+            else if (left != right && first > Moved != second > Moved)
+                swapped = left != first > Moved;
+            state.Axes[4] = swapped ? second : first;
+            state.Axes[5] = swapped ? first : second;
+            state.Buttons &= ~(1u << SonyL2Button | 1u << SonyR2Button);
+            return swapped;
         }
 
         // ---- XInput ----
@@ -441,6 +539,8 @@ namespace PX86.Input
 
             // Axis ranges per joystick id, read with the device caps.
             private static readonly uint[][] ranges = new uint[MaxJoysticks][];
+            private static readonly bool[] triggerAxes = new bool[MaxJoysticks];
+            private const uint HasUAndV = 0x4 | 0x8;
 
             public static bool TryGetDevice(int id, out ushort vendor, out ushort product, out string name)
             {
@@ -454,6 +554,7 @@ namespace PX86.Input
                 product = caps.Pid;
                 ranges[id] = [caps.XMin, caps.XMax, caps.YMin, caps.YMax, caps.ZMin, caps.ZMax,
                     caps.RMin, caps.RMax, caps.UMin, caps.UMax, caps.VMin, caps.VMax];
+                triggerAxes[id] = (caps.Caps & HasUAndV) == HasUAndV;
                 name = OemName(vendor, product) ?? (string.IsNullOrWhiteSpace(caps.Name) ? "Game Controller" : caps.Name.Trim());
                 return true;
             }
@@ -475,6 +576,7 @@ namespace PX86.Input
                 if (ranges[id] == null && !TryGetDevice(id, out _, out _, out _)) return false;
                 uint[] range = ranges[id];
                 pad.Connected = true;
+                pad.HasTriggerAxes = triggerAxes[id];
                 pad.Buttons = info.Buttons;
                 pad.Axes[0] = Normalize(info.X, range[0], range[1]);
                 pad.Axes[1] = Normalize(info.Y, range[2], range[3]);

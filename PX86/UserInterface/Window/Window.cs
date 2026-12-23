@@ -544,6 +544,20 @@ namespace PX86
             thread.Start();
         }
 
+        private const byte ReticleHotSpot = 16, StylusHotX = 3, StylusHotY = 28;
+
+        // The game cursor as WM_SETCURSOR shows it now, for the recorder. Called by the renderer.
+        internal CaptureCursor CapturedCursor()
+        {
+            var gameCursor = OnGameCursor;
+            if (gameCursor == null || !GetCursorPos(out POINT point) || WindowFromPoint(point) != hwnd ||
+                !ScreenToClient(hwnd, ref point) || !gameCursor(point.x, point.y) ||
+                !GetClientRect(hwnd, out RECT client) || client.right <= 0 || client.bottom <= 0) return default;
+            return GameCursorStylus
+                ? new(CaptureCursor.Shape.Stylus, point.x - StylusHotX, point.y - StylusHotY, client.right, client.bottom)
+                : new(CaptureCursor.Shape.Reticle, point.x - ReticleHotSpot, point.y - ReticleHotSpot, client.right, client.bottom);
+        }
+
         private static IntPtr CreateGameCursor(string name, byte hotX, byte hotY)
         {
             using Stream? png = typeof(Window).Assembly.GetManifestResourceStream($"PX86.Resources.Cursors.{name}.png");
@@ -613,8 +627,8 @@ namespace PX86
 
             if (!hidden)
             {
-                gameReticleCursor = CreateGameCursor("TargetReticle", 16, 16);
-                stylusCursor = CreateGameCursor("Stylus", 3, 28);
+                gameReticleCursor = CreateGameCursor("TargetReticle", ReticleHotSpot, ReticleHotSpot);
+                stylusCursor = CreateGameCursor("Stylus", StylusHotX, StylusHotY);
                 if (startBorderless)
                 {
                     FitBorderlessWindow();

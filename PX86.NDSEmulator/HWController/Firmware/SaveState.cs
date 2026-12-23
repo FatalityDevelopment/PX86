@@ -19,7 +19,9 @@ namespace PX86.NDSEmulator.HWController
         }
         internal void ReadState(BinaryReader r)
         {
-            if (r.ReadInt32() != Data.Length) throw new InvalidDataException("Firmware size differs");
+            int size = r.ReadInt32();
+            if (size is not (0x40000 or 0x80000)) throw new InvalidDataException("Invalid firmware size");
+            SelectSize(size);
             StateData.Read(r, Data);
             StateData.Read(r, page);
             command = r.ReadByte();

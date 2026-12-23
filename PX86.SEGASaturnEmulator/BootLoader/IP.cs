@@ -8,10 +8,13 @@ namespace PX86.SEGASaturnEmulator.BootLoader
         // Work RAM-H layout used by the BIOS disc boot.
         internal const uint LoadAddress = 0x06002000;
         internal const uint SystemIDCopy = 0x06000C00;
+        // The header's sizes, stacks (master, slave) and 1st read address, which the
+        // kernel keeps: the slave starts on the stack found here.
+        private const uint BootValuesCopy = 0x060002A0;
         // System ID (0x100) and security code (0xD00) precede the area codes
         // and the application initial program.
         internal const uint AreaCodeEntry = LoadAddress + 0xE00;
-        internal const uint MasterStack = LoadAddress;
+        private const uint MasterStack = LoadAddress;
         private const int MaximumSize = 0x8000;
         // CD block HIRQ: writing 0 to a bit acknowledges it.
         private const uint CDBlockHIRQ = 0x25890008;
@@ -22,14 +25,25 @@ namespace PX86.SEGASaturnEmulator.BootLoader
         private static uint Little32(ReadOnlySpan<byte> data, int p) =>
             (uint)data[p] | (uint)data[p + 1] << 8 | (uint)data[p + 2] << 16 | (uint)data[p + 3] << 24;
 
-        // The kernel's disc boot: IP.BIN to 0x06002000, its system ID to the
+        // The kernel's disc boot: the system area to 0x06002000, its system ID to the
         // kernel copy, and the first root-directory file to the 1st read address.
-        internal static int Load(DiscImage disc, TLB tlb, out uint firstRead, out string error)
+        internal static int Load(DiscImage disc, TLB tlb, out uint firstRead, out uint stack, out string error)
         {
-            int result = ReadIP(disc, out byte[] ip, out firstRead, out error);
+            stack = MasterStack;
+            int result = ReadIP(disc, out _, out firstRead, out error);
             if (result < 0) return result;
+            // All 16 sectors, whatever the header's size: discs keep code past it.
+            byte[] ip = new byte[MaximumSize];
+            for (int i = 0; i < MaximumSize / SectorSize; i++)
+                if (disc.ReadSector(disc.Tracks[0].Start + i, ip.AsSpan(i * SectorSize, SectorSize)) < 0)
+                {
+                    error = "system area read failed.";
+                    return -2;
+                }
+            if (Big32(ip, 0xE8) != 0) stack = Big32(ip, 0xE8);
             result = Write(tlb, LoadAddress, ip);
             if (result >= 0) result = Write(tlb, SystemIDCopy, ip.AsSpan(0, 0x100));
+            if (result >= 0) result = Write(tlb, BootValuesCopy, ip.AsSpan(0xE0, 0x20));
             if (result < 0)
             {
                 error = "IP bus write failed.";

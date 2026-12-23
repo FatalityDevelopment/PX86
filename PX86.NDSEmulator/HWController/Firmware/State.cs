@@ -7,7 +7,12 @@ namespace PX86.NDSEmulator.HWController
 
         internal void Load(System.IO.Stream stream)
         {
-            int size = (int)stream.Length;
+            SelectSize((int)stream.Length);
+            stream.ReadExactly(Data);
+        }
+
+        private void SelectSize(int size)
+        {
             if (size == 0x40000)
             {
                 if (firmware256.Length == 0) firmware256 = new byte[0x40000];
@@ -18,7 +23,6 @@ namespace PX86.NDSEmulator.HWController
                 if (firmware512.Length == 0) firmware512 = new byte[0x80000];
                 Data = firmware512;
             }
-            stream.ReadExactly(Data);
         }
         public bool IsLite => Data.Length > 0x1D && Data[0x1D] != 0xFF && (Data[0x1D] & 0x20) != 0;
         private byte command;

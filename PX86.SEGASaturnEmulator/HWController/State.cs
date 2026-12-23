@@ -26,12 +26,12 @@ namespace PX86.SEGASaturnEmulator.HWController
 
         }
 
-        internal void LoadState(BinaryReader reader)
+        internal void LoadState(BinaryReader reader, int version)
         {
             soundPhase = reader.ReadInt64();
             DevelopmentSwitchPort = reader.ReadBoolean();
-            sh2Master.LoadState(reader);
-            sh2Slave.LoadState(reader);
+            sh2Master.LoadState(reader, version);
+            sh2Slave.LoadState(reader, version);
             m68000.LoadState(reader);
             masterOnChip.LoadState(reader);
             slaveOnChip.LoadState(reader);

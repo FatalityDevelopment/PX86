@@ -1,4 +1,4 @@
-namespace PX86.SEGADreamcastEmulator.HLE
+namespace PX86.SEGADreamcastEmulator.HLE.NoBios
 {
     // Lays out SH4 source for the replacement BIOS: labels, literal words and data around the
     // instructions the shared SH4 assembler encodes.

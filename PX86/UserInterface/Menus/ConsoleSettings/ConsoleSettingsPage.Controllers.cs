@@ -174,7 +174,7 @@ namespace PX86.Menus.ConsoleSettings
             int port = row.DefaultNumber;
             uint ink = enabled ? SecondaryText : MutedText;
             int labelFont = row.Label.Length >= 20 ? 9 : row.Label.Length >= 17 ? 10 : 11;
-            canvas.DrawTextRight(row.Label + ":", new UIRect(28, y + 6, 124, 23), labelFont, false, ink);
+            canvas.DrawTextRight(row.Label + ":", LabelBounds(y), labelFont, false, ink);
             bool assigned = PortDevice(port).Length > 0;
             string caption = PortCaption(port);
             DrawField(canvas, PortField(y), caption, pickerPort == port, enabled && assigned, caption.Length > 20 ? 9 : 11);

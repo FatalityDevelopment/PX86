@@ -24,6 +24,8 @@ namespace PX86.SEGASaturnEmulator
         private const int CpuSliceCycles = 256;
         private bool retainedLoaded;
         private bool fastBoot;
+        // The boot ROM is PX86's own (HLE.NoBios.BIOS), which starts the disc's program itself.
+        internal bool ReplacementBios { get; private set; }
         private string gameTitle = string.Empty;
 
         public bool LiveControlsPaused => paused;
@@ -229,37 +231,58 @@ namespace PX86.SEGASaturnEmulator
             return false;
         }
 
-        private int Reset()
+        // The settings' BIOS file, whether or not it is in use; null and the reason when there is none.
+        internal static byte[]? SettingsBios(out string error)
         {
-            UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
-            Debugger.Debugger.CachesCleared(this);
+            error = string.Empty;
             string? selected = Settings.GetString("bios_file", ConsoleName);
             if (string.IsNullOrWhiteSpace(selected))
             {
-                ErrorMessageString = "Select a 512 KiB Saturn BIOS in console settings.";
-                return -2;
+                error = "Select a 512 KiB Saturn BIOS in console settings.";
+                return null;
             }
             try
             {
                 byte[] bios = File.ReadAllBytes(Path.GetFullPath(selected, AppContext.BaseDirectory));
-                if (bios.Length != RAM.SIZE_BIOS)
-                {
-                    ErrorMessageString = "Invalid BIOS size: " + bios.Length;
-                    return -2;
-                }
-                bios.CopyTo(new Span<byte>(RAM.BIOS, RAM.SIZE_BIOS));
-                // The v1.003 development-kit firmware expects a physical active-low
-                // configuration switch port. Model the target with all options off.
-                // Retail firmware retains the unpopulated CS0 bus response.
-                hw.DevelopmentSwitchPort = Convert.ToHexString(
-                    System.Security.Cryptography.SHA256.HashData(bios)) ==
-                    "CC1E1B7F88F1C6E6FC35994BAE2C2292E06FDAE258C79EB26A1F1391E72914A8";
+                if (bios.Length == RAM.SIZE_BIOS) return bios;
+                error = "Invalid BIOS size: " + bios.Length;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                ErrorMessageString = e.Message;
-                return -2;
+                error = e.Message;
             }
+            return null;
+        }
+
+        // The boot ROM of a launch, or the one a save state was made with (until the next launch).
+        // The processors drop their decoded instructions at the reset or state load that follows.
+        internal void SetBios(byte[] image, bool replacement)
+        {
+            image.CopyTo(new Span<byte>(RAM.BIOS, RAM.SIZE_BIOS));
+            ReplacementBios = replacement;
+            // The v1.003 development-kit firmware expects a physical active-low
+            // configuration switch port. Model the target with all options off.
+            // Retail firmware retains the unpopulated CS0 bus response.
+            hw.DevelopmentSwitchPort = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(image)) ==
+                "CC1E1B7F88F1C6E6FC35994BAE2C2292E06FDAE258C79EB26A1F1391E72914A8";
+        }
+
+        private int Reset()
+        {
+            UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+            Debugger.Debugger.CachesCleared(this);
+            if (PX86.Menus.ConsoleSettings.SEGASaturn.UseBIOS)
+            {
+                byte[]? bios = SettingsBios(out string error);
+                if (bios == null)
+                {
+                    ErrorMessageString = error;
+                    return -2;
+                }
+                SetBios(bios, false);
+            }
+            else SetBios(HLE.NoBios.BIOS.Image, true);
             string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName);
             if (!retainedLoaded)
             {
@@ -360,7 +383,17 @@ namespace PX86.SEGASaturnEmulator
                 Debugger.Debugger.ReapplyBreakpoints();
                 Debugger.MemoryWatches.Rebind(this);
                 // Restarts repeat the session's boot mode. A state load replaces the boot.
-                hw.smpc.FastBootPending = fastBoot && pendingState.Length == 0;
+                hw.smpc.FastBootPending = fastBoot && pendingState.Length == 0 && !ReplacementBios;
+                if (ReplacementBios && pendingState.Length == 0)
+                {
+                    if (hw.disc.Path.Length == 0)
+                    {
+                        ErrorMessageString = "The Saturn menu is part of the console's BIOS. Turn on Use BIOS in the SEGA Saturn settings and select the file.";
+                        return -2;
+                    }
+                    int started = ExecuteDisc();
+                    if (started < 0) return started;
+                }
             }
             limitFPS = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
             ApplyLiveSettings(limitFPS);
@@ -427,7 +460,9 @@ namespace PX86.SEGASaturnEmulator
             return result;
         }
 
-        private const int DualSH2Quantum = 32;
+        // How far one SH-2 runs before the other catches up. Programs hand work over with a few
+        // instructions between two writes: in one long turn the other never sees the first of them.
+        private const int DualSH2Quantum = 16;
 
         private int RunProcessorBusSlice(int clocks)
         {
@@ -660,6 +695,12 @@ namespace PX86.SEGASaturnEmulator
                         ErrorMessageString = hw.smpc.Error;
                         return result;
                     }
+                    // The program restarted the console: the replacement starts the disc again.
+                    if (resetting && !hw.smpc.SystemResetPending && ReplacementBios)
+                    {
+                        result = ExecuteDisc();
+                        if (result < 0) return result;
+                    }
                 }
                 if (!resetting)
                 {
@@ -774,18 +815,19 @@ namespace PX86.SEGASaturnEmulator
             }
         }
 
-        // Fast boot handoff at the kernel's first SNDON: perform the kernel's
-        // disc boot and enter the disc's area code / initial program.
+        // The kernel's disc boot, entering the disc's area code / initial program: with the BIOS at
+        // the fast boot handoff (its first SNDON), with the replacement from the start.
         private int ExecuteDisc()
         {
-            int result = IP.Load(hw.disc, sh2Master.tlb, out uint firstRead, out string error);
+            if (ReplacementBios) HLE.NoBios.BIOS.Start(hw);
+            int result = IP.Load(hw.disc, sh2Master.tlb, out uint firstRead, out uint stack, out string error);
             if (result < 0)
             {
                 ErrorMessageString = "Saturn Fast Boot: " + error;
                 return result;
             }
-            sh2Master.ExecuteIP(IP.AreaCodeEntry, IP.MasterStack);
-            ConsoleOutput.PrintLine(ConsoleColor.Magenta, $"SMPC SNDON Caught For FastBoot: IP={IP.LoadAddress:X8} 1st read={firstRead:X8}");
+            sh2Master.ExecuteIP(IP.AreaCodeEntry, stack);
+            ConsoleOutput.PrintLine(ConsoleColor.Magenta, $"{(ReplacementBios ? "Disc boot" : "SMPC SNDON Caught For FastBoot")}: IP={IP.LoadAddress:X8} 1st read={firstRead:X8}");
             return 0;
         }
 

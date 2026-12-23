@@ -1,4 +1,4 @@
-namespace PX86.NDSEmulator.HLE
+namespace PX86.NDSEmulator.HLE.NoBios
 {
     // The replacement BIOS code. A service is entered in system mode with the caller's R0-R3 and
     // interrupt mask; it returns results in R0, R1 and R3 and keeps R4-R11. R2, R12 and LR are the

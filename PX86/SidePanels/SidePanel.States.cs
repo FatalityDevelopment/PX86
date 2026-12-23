@@ -704,7 +704,8 @@ namespace PX86
                 string name = slot.Occupied ? (string.IsNullOrWhiteSpace(slot.Name) ? "Saved State" : slot.Name) : "<empty>";
                 RECT caption = new RECT { left = 16, top = y + 3, right = area.right - 16, bottom = y + StateRowHeight - 3 };
                 SetTextColor(target, i == stateSelectedSlot ? StateAccent : (slot.Occupied ? ColorForeground : ColorMuted));
-                DrawText(target, "Slot " + (i + 1) + ":  " + (stateEditHwnd != IntPtr.Zero && i == stateSelectedSlot ? string.Empty : name), -1, ref caption, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                HostText.Draw(target, "Slot " + (i + 1) + ":  " + (stateEditHwnd != IntPtr.Zero && i == stateSelectedSlot ? string.Empty : name),
+                    caption.left, caption.top, caption.right, caption.bottom, HostText.Align.Left);
             }
 
             if (stateSelectedSlot >= 0)

@@ -87,6 +87,8 @@ namespace PX86.SEGASaturnEmulator.HWController
                 }
                 return 0;
             }
+            // The DMA status register is read-only.
+            if (offset == 0x7C) return 0;
             if (offset >= 0x60) return -2;
             int index = (int)(offset >> 5);
             ref DMAChannel channel = ref dma[index];
@@ -268,8 +270,11 @@ namespace PX86.SEGASaturnEmulator.HWController
                         uint to = destinationB ? channel.Destination : dst + transferred;
                         uint bytes = length - transferred >= 2 && ((from | to) & 1) == 0 ? 2u : 1u;
                         int width = (int)(bytes * 8);
-                        int tail = tlb.TLB_Read(from, width, out uint value);
+                        // Devices are read 16 bits at a time: an odd byte is its half of one.
+                        bool half = bytes == 1 && !sourceMemory;
+                        int tail = tlb.TLB_Read(half ? from & ~1u : from, half ? 16 : width, out uint value);
                         if (tail < 0) return tail;
+                        if (half) value = (from & 1) == 0 ? value >> 8 & 0xFF : value & 0xFF;
                         tail = tlb.TLB_Write(to, width, value);
                         if (tail < 0) return tail;
                         transferred += bytes;

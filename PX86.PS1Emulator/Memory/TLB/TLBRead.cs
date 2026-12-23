@@ -46,6 +46,7 @@ namespace PX86.PS1Emulator.Memory
                 }
             }
             bool isHwRead = ramType == RAM_TYPE_HW;
+            if (mem8 == (byte*)RAM.MainRAM) cpu.MemoryWait += Processor.MainRamWait;
 
             switch (bits)
             {

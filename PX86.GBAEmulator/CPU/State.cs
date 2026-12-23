@@ -21,6 +21,9 @@ namespace PX86.GBAEmulator.CPU
             return stream.ToArray();
         }
 
+        // The UseBIOS flag behind the registers, the run position and the three run flags.
+        internal static bool StateUsesBIOS(byte[] data) => data[Memory.RAM.CPU_REGISTERS.Length + 19] != 0;
+
         public void LoadState(byte[] data)
         {
             using var stream = new MemoryStream(data, false);

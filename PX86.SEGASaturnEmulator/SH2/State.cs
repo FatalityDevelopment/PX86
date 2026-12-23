@@ -12,9 +12,11 @@ namespace PX86.SEGASaturnEmulator.SH2
             writer.Write(runState->DelayTarget);
             writer.Write(runState->isBranching);
             writer.Write(runState->Sleeping);
+            writer.Write(heldLine);
+            foreach (ushort raw in held) writer.Write(raw);
         }
 
-        internal void LoadState(BinaryReader reader)
+        internal void LoadState(BinaryReader reader, int version)
         {
             ClearICache();
             Position = reader.ReadUInt32();
@@ -23,6 +25,9 @@ namespace PX86.SEGASaturnEmulator.SH2
             runState->DelayTarget = reader.ReadUInt32();
             runState->isBranching = reader.ReadByte();
             runState->Sleeping = reader.ReadBoolean();
+            if (version < 10) return;
+            heldLine = reader.ReadInt32();
+            for (int i = 0; i < held.Length; i++) held[i] = reader.ReadUInt16();
         }
     }
 }

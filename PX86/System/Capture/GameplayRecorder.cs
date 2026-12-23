@@ -36,6 +36,8 @@ namespace PX86
         private volatile string notice = "";
         // The running game's renderer, and the menus'.
         internal volatile VulkanCapture? Source, Library;
+        // Where the game's cursor is over the host window (any thread).
+        internal Func<CaptureCursor>? Cursor;
         // The host window: the caption and the side panel show these states.
         internal Action? Changed;
 

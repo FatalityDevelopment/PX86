@@ -220,7 +220,21 @@ namespace PX86.SEGASaturnEmulator.HWController
                 };
                 return 0;
             }
-            if (offset < 0x100000 || offset >= 0x180000 || width != 2) return -2;
+            if (offset < 0x100000 || offset >= 0x180000) return -2;
+            // The register bus is 16-bit: a byte is a lane of its word, a long is two words.
+            if (width == 1)
+            {
+                int status = Read(address & ~1u, 2, out value);
+                value = (address & 1) == 0 ? value >> 8 : value & 0xFF;
+                return status;
+            }
+            if (width == 4)
+            {
+                int status = Read(address, 2, out uint high);
+                if (status >= 0) status = Read(address + 2, 2, out value);
+                value |= high << 16;
+                return status;
+            }
             uint reg = offset & 0x1F;
             switch (reg)
             {
@@ -299,6 +313,8 @@ namespace PX86.SEGASaturnEmulator.HWController
                     if (drawing) registers[9] = registers[10];
                     drawing = false;
                     return 0;
+                // The status registers are read-only.
+                case 0x10: case 0x12: case 0x14: case 0x16: return 0;
                 default: return -2;
             }
         }

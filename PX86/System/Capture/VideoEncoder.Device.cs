@@ -13,7 +13,7 @@ internal sealed unsafe partial class VideoEncoder : IDisposable
     private readonly List<VkDeviceMemory> allocations = [];
     private VkImage rgba, input, dpb;
     private VkImageView rgbaView, inputView, dpbView;
-    private VkBuffer packed, bitstream;
+    private VkBuffer packed, bitstream, cursorPixels;
     private VkDeviceMemory output;
     private void* bytes;
     private VkQueue queue;
@@ -55,6 +55,7 @@ internal sealed unsafe partial class VideoEncoder : IDisposable
             Image(VideoSupport.Nv12, VideoSupport.InputUsage, 1, &list, out input, out inputView);
             Image(VideoSupport.Nv12, VkImageUsageFlags.VideoEncodeDpbKHR, 2, &list, out dpb, out dpbView);
             Buffer(width * coded.height * 3ul / 2, VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferSrc, null, out packed);
+            Buffer(CaptureCursor.Size * CaptureCursor.Size * 4, VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, null, out cursorPixels);
             output = Buffer(capacity, VkBufferUsageFlags.VideoEncodeDstKHR, &list, out bitstream);
             void* mapped;
             Check(api.vkMapMemory(output, 0, capacity, 0, &mapped));
@@ -125,12 +126,12 @@ internal sealed unsafe partial class VideoEncoder : IDisposable
     }
 
     internal bool Record(VkCommandBuffer graphics, VkImage source, VkExtent2D extent, VkFormat format,
-        bool attachment, long pts, bool forceKey, VkImageLayout finalLayout = VkImageLayout.PresentSrcKHR)
+        bool attachment, long pts, bool forceKey, VkImageLayout finalLayout = VkImageLayout.PresentSrcKHR, CaptureCursor cursor = default)
     {
         if (Interlocked.CompareExchange(ref state, 1, 0) != 0) { Interlocked.Increment(ref Dropped); return false; }
         timestamp = pts;
         keyframe = forceKey || !initialized || frameNumber >= 2 * fps;
-        Convert(graphics, source, extent, format, attachment, finalLayout);
+        Convert(graphics, source, extent, format, attachment, finalLayout, cursor);
         return true;
     }
 
@@ -212,6 +213,7 @@ internal sealed unsafe partial class VideoEncoder : IDisposable
         if (descriptorPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(descriptorPool);
         if (descriptorLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(descriptorLayout);
         if (packed != VkBuffer.Null) api.vkDestroyBuffer(packed);
+        if (cursorPixels != VkBuffer.Null) api.vkDestroyBuffer(cursorPixels);
         if (bitstream != VkBuffer.Null) api.vkDestroyBuffer(bitstream);
         foreach (var view in new[] { rgbaView, inputView, dpbView }) if (view != VkImageView.Null) api.vkDestroyImageView(view);
         foreach (var image in new[] { rgba, input, dpb }) if (image != VkImage.Null) api.vkDestroyImage(image);

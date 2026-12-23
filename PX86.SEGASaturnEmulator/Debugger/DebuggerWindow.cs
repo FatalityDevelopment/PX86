@@ -47,15 +47,15 @@ namespace PX86.SEGASaturnEmulator
         };
 
         // The byte an SH-2 address executes from (its decode regions: BIOS, work RAM, sound RAM,
-        // its data array); null elsewhere.
+        // VDP1 VRAM, its data array); null elsewhere.
         internal static byte* SH2Code(SH2Processor cpu, uint address)
         {
             ref Memory.TLB.MapEntry entry = ref cpu.tlb.table[address >> 16];
             int size = entry.region switch
             {
-                1 => RAM.SIZE_BIOS, 2 => RAM.SIZE_LOW_RAM, 3 => RAM.SIZE_HIGH_RAM, 4 => RAM.SIZE_SCSP_RAM, 5 => RAM.SIZE_SH2_DATA_RAM, _ => 0
+                1 => RAM.SIZE_BIOS, 2 => RAM.SIZE_LOW_RAM, 3 => RAM.SIZE_HIGH_RAM, 4 => RAM.SIZE_SCSP_RAM, 5 => RAM.SIZE_SH2_DATA_RAM, 6 => RAM.SIZE_VDP1_VRAM, _ => 0
             };
-            uint offset = entry.region == 5 ? address & (uint)(RAM.SIZE_SH2_DATA_RAM - 1) : address - entry.vBase;
+            uint offset = entry.region >= 5 ? address & (uint)(size - 1) : address - entry.vBase;
             return size == 0 || offset >= (uint)size ? null : entry.mem8 + offset;
         }
 

@@ -85,7 +85,7 @@ public sealed unsafe partial class VulkanCapture : IDisposable
         CountPresent();
         if (frameReaders != 0) RecordFrame(command, source, colorAttachment);
         if (pipeline == null || !canCopy) return false;
-        return TryCapture(command, source, colorAttachment, GameConsole.Audio.CaptureTime, VkImageLayout.PresentSrcKHR);
+        return TryCapture(command, source, colorAttachment, GameConsole.Audio.CaptureTime, VkImageLayout.PresentSrcKHR, recorder.Cursor);
     }
 
     // The menus and PX86's own screen: they run on real time and are not a game's picture.
@@ -99,14 +99,14 @@ public sealed unsafe partial class VulkanCapture : IDisposable
     // Something was presented this recently, in milliseconds.
     internal bool Presenting(int within) => Available && Environment.TickCount64 - Volatile.Read(ref lastPresent) < within;
 
-    internal bool TryCapture(VkCommandBuffer command, VkImage source, bool colorAttachment, long pts, VkImageLayout finalLayout)
+    internal bool TryCapture(VkCommandBuffer command, VkImage source, bool colorAttachment, long pts, VkImageLayout finalLayout, Func<CaptureCursor>? cursor = null)
     {
         Interlocked.Increment(ref recording);
         try
         {
             var owner = pipeline;
             if (owner?.Encoder is not VideoEncoder encoder || !owner.Due(pts)) return false;
-            if (!encoder.Record(command, source, extent, format, colorAttachment, pts, owner.NeedsKey, finalLayout)) return false;
+            if (!encoder.Record(command, source, extent, format, colorAttachment, pts, owner.NeedsKey, finalLayout, cursor?.Invoke() ?? default)) return false;
             pending = encoder;
             return true;
         }

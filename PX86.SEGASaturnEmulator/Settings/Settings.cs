@@ -5,7 +5,16 @@ namespace PX86.Menus.ConsoleSettings
     public sealed class SEGASaturn : ConsoleSettingsPage
     {
         public const string Console = "SEGA Saturn";
+        // Off: the replacement in PX86.SEGASaturnEmulator.HLE.NoBios. A user who had a BIOS before this
+        // setting existed keeps it.
+        public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
+            !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
+        // Full Boot runs the console's own boot program, which only the file has.
+        public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
+
         public const string DefaultSettings = """
+        use_bios = 0
         bios_file =
         hardware_region = Automatic (Disc)
         expansion_ram = Automatic (Disc)
@@ -53,7 +62,9 @@ namespace PX86.Menus.ConsoleSettings
         public SEGASaturn() : base(Console, "SEGA Saturn Settings")
         {
             Section("System");
-            PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
+            Toggle("use_bios", "Use BIOS");
+            PathChoice("bios_file", "BIOS", fileNameOnly: true, enabled: () => IsOn("use_bios"), defaultFolder: "BIOS");
+            Note("Off: PX86's own replacement starts games directly, no file needed. The Saturn menu and Full Boot need the BIOS.");
             Dropdown("hardware_region", "Hardware Region", "Automatic (Disc)", ["Automatic (Disc)", "Japan", "Asia NTSC", "North America", "Europe PAL"]);
             Dropdown("expansion_ram", "Expansion RAM Cartridge", "Automatic (Disc)", ["Automatic (Disc)", "None", "1 MB", "4 MB"]);
             Dropdown("backup_ram", "Backup RAM", "Shared", ["Shared", "Per Game"]);
@@ -141,6 +152,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             customizeKeys = false;
             LoadSettings(DefaultSettings);
+            if (PX86.Settings.GetString("use_bios", Console) == null) Set("use_bios", UseBIOS ? "1" : "0");
         }
     }
 }

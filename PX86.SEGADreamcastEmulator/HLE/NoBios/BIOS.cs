@@ -1,6 +1,6 @@
 using PX86.SEGADreamcastEmulator.Memory;
 
-namespace PX86.SEGADreamcastEmulator.HLE
+namespace PX86.SEGADreamcastEmulator.HLE.NoBios
 {
     // The replacement for the boot ROM: the system calls a game reaches through the vectors at
     // 8C0000B0, and the state it finds the console in. A disc's program is loaded directly

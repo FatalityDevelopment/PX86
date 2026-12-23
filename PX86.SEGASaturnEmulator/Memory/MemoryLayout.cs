@@ -20,7 +20,7 @@ namespace PX86.SEGASaturnEmulator.Memory
         // One decode entry and one handler per halfword an SH-2 can execute, for each SH-2,
         // and per halfword of sound RAM for the 68000.
         public const int SH2_ICACHE_ENTRIES = (RAM.SIZE_BIOS + RAM.SIZE_LOW_RAM + RAM.SIZE_HIGH_RAM +
-            RAM.SIZE_SCSP_RAM + RAM.SIZE_SH2_DATA_RAM) / 2;
+            RAM.SIZE_SCSP_RAM + RAM.SIZE_VDP1_VRAM + RAM.SIZE_SH2_DATA_RAM) / 2;
         public const int M68000_ICACHE_ENTRIES = RAM.SIZE_SCSP_RAM / 2;
         public const int SH2_MASTER_ICACHE = (EXPANSION_RAM + RAM.SIZE_EXPANSION_RAM + 63) & ~63;
         public static readonly int SH2_SLAVE_ICACHE = (SH2_MASTER_ICACHE + SH2_ICACHE_ENTRIES * sizeof(PX86.SH2.ICacheEntry) + 63) & ~63;
@@ -30,10 +30,11 @@ namespace PX86.SEGASaturnEmulator.Memory
         public static readonly int M68000_XCACHE = (M68000_ICACHE + M68000_ICACHE_ENTRIES * sizeof(PX86.M68000.ICacheEntry) + 63) & ~63;
 
         // Debugger breakpoints: one per decode entry of each SH-2 (same order: BIOS, low and high
-        // work RAM, sound RAM, data array) and of the 68000.
+        // work RAM, sound RAM, VDP1 VRAM, data array) and of the 68000.
         public const int BREAKPOINT_BIOS = 0, BREAKPOINT_LOW_RAM = BREAKPOINT_BIOS + RAM.SIZE_BIOS / 2;
         public const int BREAKPOINT_HIGH_RAM = BREAKPOINT_LOW_RAM + RAM.SIZE_LOW_RAM / 2;
         public const int BREAKPOINT_SCSP_RAM = BREAKPOINT_HIGH_RAM + RAM.SIZE_HIGH_RAM / 2;
+        public const int BREAKPOINT_VDP1_VRAM = BREAKPOINT_SCSP_RAM + RAM.SIZE_SCSP_RAM / 2;
         public static readonly int SH2_MASTER_BREAKPOINTS = (M68000_XCACHE + M68000_ICACHE_ENTRIES * sizeof(nint) + 63) & ~63;
         public static readonly int SH2_SLAVE_BREAKPOINTS = (SH2_MASTER_BREAKPOINTS + SH2_ICACHE_ENTRIES * 2 + 63) & ~63;
         public static readonly int M68000_BREAKPOINTS = (SH2_SLAVE_BREAKPOINTS + SH2_ICACHE_ENTRIES * 2 + 63) & ~63;

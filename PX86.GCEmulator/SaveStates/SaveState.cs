@@ -111,7 +111,7 @@ namespace PX86.GCEmulator.SaveStates
 
         // Gekko, DSP, all system controllers, GX registers, EFB, and the last
         // completed VI scanout are captured at a synchronous guest boundary.
-        private const int FormatVersion = 19;
+        private const int FormatVersion = 20; // 19: only hashes of the ROMs
 
         public static bool Save(string path, Processor gekko)
         {
@@ -126,10 +126,6 @@ namespace PX86.GCEmulator.SaveStates
             byte[] piData = HWController.PI.DumpState();
             byte[] dspData = HWController.HWController.Dsp.DumpState();
             byte[] dspInterfaceData = HWController.DSPInterface.DumpState();
-            byte[] dspRomHash = new byte[64];
-            SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_IROM.AsSpan())).CopyTo(dspRomHash, 0);
-            SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_DROM.AsSpan())).CopyTo(dspRomHash, 32);
-            byte[] iplHash = RAM.IPLStateHash ?? SHA256.HashData(new Span<byte>(RAM.IPL, (int)RAM.SIZE_IPL));
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
@@ -144,10 +140,10 @@ namespace PX86.GCEmulator.SaveStates
                     [
                         ("gekko.sbin", gekkoData),
                         ("pi.sbin", piData),
-                        ("ipl.sbin", iplHash),
+                        ("ipl.sbin", Roms.DumpIPL()),
                         ("dsp.sbin", dspData),
                         ("dsp-interface.sbin", dspInterfaceData),
-                        ("dsp-rom.sbin", dspRomHash),
+                        ("dsp-rom.sbin", Roms.DumpDSP()),
                         ("di.sbin", HWController.DI.DumpState()),
                         ("exi.sbin", HWController.EXI.DumpState()),
                         ("vi.sbin", HWController.VI.DumpState()),
@@ -187,9 +183,14 @@ namespace PX86.GCEmulator.SaveStates
                 ZipArchiveEntry? format = archive.GetEntry("format.sbin");
                 if (format == null || format.Length != sizeof(int) || HWController.HWController.gx == null)
                     return false;
+                bool romHashes;
                 using (BinaryReader version = new(format.Open()))
-                    if (version.ReadInt32() != FormatVersion)
+                {
+                    int number = version.ReadInt32();
+                    if (number is not (19 or FormatVersion))
                         return false;
+                    romHashes = number == 19;
+                }
                 if (archive.Entries.Count != 16)
                     return false;
 
@@ -197,10 +198,10 @@ namespace PX86.GCEmulator.SaveStates
                 [
                     ("gekko.sbin", Processor.SavedStateSize),
                     ("pi.sbin", HWController.PI.SavedStateSize),
-                    ("ipl.sbin", 32),
+                    ("ipl.sbin", romHashes ? 32 : (int)RAM.SIZE_IPL),
                     ("dsp.sbin", DSP.DSP.SavedStateSize),
                     ("dsp-interface.sbin", HWController.DSPInterface.SavedStateSize),
-                    ("dsp-rom.sbin", 64),
+                    ("dsp-rom.sbin", romHashes ? 64 : (int)(RAM.SIZE_DSP_IROM + RAM.SIZE_DSP_DROM)),
                     ("di.sbin", HWController.DI.SavedStateSize),
                     ("exi.sbin", HWController.EXI.SavedStateSize),
                     ("vi.sbin", HWController.VI.SavedStateSize),
@@ -228,15 +229,10 @@ namespace PX86.GCEmulator.SaveStates
                         return false;
                     states[index] = state;
                 }
-                if (!(RAM.IPLStateHash ?? SHA256.HashData(new Span<byte>(RAM.IPL, (int)RAM.SIZE_IPL))).AsSpan().SequenceEqual(states[2]))
+                Roms? roms = romHashes ? Roms.Find(states[2], states[5]) : Roms.FromState(states[2], states[5], states[7][281] != 0);
+                if (roms == null)
                 {
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with another IPL ROM (see Use BIOS in the GameCube settings).");
-                    return false;
-                }
-                if (!SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_IROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(0, 32)) ||
-                    !SHA256.HashData(MemoryMarshal.AsBytes(RAM.DSP_DROM.AsSpan())).AsSpan().SequenceEqual(states[5].AsSpan(32, 32)))
-                {
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, "The save state was made with other DSP ROMs (see Use BIOS in the GameCube settings).");
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "This older save state does not hold its ROMs, and the files it was made with are not those in the GameCube settings.");
                     return false;
                 }
                 for (int stack = 0; stack < 4; stack++)
@@ -282,7 +278,7 @@ namespace PX86.GCEmulator.SaveStates
                     return false;
                 ReadOnlySpan<byte> exi = states[7];
                 if (BinaryPrimitives.ReadUInt64LittleEndian(exi[272..]) >= 486000000 ||
-                    exi[280] > 1 || exi[281] != (HWController.EXI.IPLLoaded ? 1 : 0))
+                    exi[280] > 1 || exi[281] > 1)
                     return false;
                 ReadOnlySpan<HWController.EXI.Channel> channels = MemoryMarshal.Cast<byte, HWController.EXI.Channel>(exi[..144]);
                 for (int i = 0; i < 3; i++)
@@ -389,6 +385,8 @@ namespace PX86.GCEmulator.SaveStates
                     return false;
                 // All devices have passed validation. Gekko validates its own
                 // runtime fields before beginning the first live-memory restore.
+                // The state continues on the ROMs it was made with, whichever are in use.
+                roms.Use(HWController.HWController.Dsp);
                 gekko.LoadState(states[0]);
                 HWController.PI.LoadState(states[1]);
                 HWController.HWController.Dsp.LoadState(states[3]);

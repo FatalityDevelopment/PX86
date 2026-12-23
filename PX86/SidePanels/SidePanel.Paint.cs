@@ -86,7 +86,7 @@ namespace PX86
                 {
                     SelectObject(dc, titleFont);
                     SetTextColor(dc, ColorForeground);
-                    DrawText(dc, paintedTitle, -1, ref titleBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    HostText.Draw(dc, paintedTitle, titleBounds.left, titleBounds.top, titleBounds.right, titleBounds.bottom, HostText.Align.Center);
 
                     if (Pinned)
                     {
@@ -127,7 +127,7 @@ namespace PX86
                         RECT captionBounds = new RECT { left = cell.left + IconSize + ButtonTextGap, top = cell.top, right = expandedWidth - CaptionRightPadding, bottom = cell.bottom };
                         SelectObject(dc, captionFont);
                         SetTextColor(dc, ColorForeground);
-                        DrawText(dc, button.Caption, -1, ref captionBounds, DT_VCENTER | DT_SINGLELINE);
+                        HostText.Draw(dc, button.Caption, captionBounds.left, captionBounds.top, captionBounds.right, captionBounds.bottom, HostText.Align.Left);
                     }
                 }
             }

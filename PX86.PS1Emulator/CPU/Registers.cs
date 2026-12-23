@@ -25,6 +25,11 @@ namespace PX86.PS1Emulator.CPU
         public int[] rc = new int[11];
         public long PerformanceCounter;
 
+        // Cycles this RunX spent waiting for main RAM. An instruction takes one cycle; one
+        // that reads main RAM takes five, and the CPU stands still for them.
+        internal const int MainRamWait = 4;
+        internal long MemoryWait;
+
         public TLB tlb = new TLB();
 
         //=============================================================== CPU Positioning

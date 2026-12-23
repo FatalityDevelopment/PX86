@@ -5,8 +5,6 @@ namespace PX86
 {
     public sealed partial class UserInterface
     {
-        private const uint DT_RIGHT = 0x00000002;
-
         // Glyph runs are rasterized just once for each string/layout, then the
         // resulting white alpha mask is tinted and blended by UIVulkan on GPU.
         internal static void RasterizeHostText(string value, int width, int height,
@@ -104,6 +102,19 @@ namespace PX86
             return positions;
         }
 
+        internal static int CountHostTextLines(string text, int width, int fontHeight)
+        {
+            if (text.Length == 0 || width <= 0) return 1;
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            IntPtr font = CreateFont(-fontHeight, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI");
+            IntPtr old = SelectObject(dc, font);
+            int lines = HostText.Lines(dc, text, width);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            DeleteDC(dc);
+            return lines;
+        }
+
         internal static void DrawHostText(IntPtr hdc, string text, int left, int top, int right, int bottom, int fontHeight, bool bold, uint color = 0x00F5F5F5, bool alignLeft = false, bool multiline = false, bool alignRight = false)
         {
             if (string.IsNullOrEmpty(text))
@@ -115,11 +126,8 @@ namespace PX86
             IntPtr oldFont = SelectObject(hdc, font);
             uint oldColor = SetTextColor(hdc, color);
             int oldMode = SetBkMode(hdc, TRANSPARENT);
-            RECT bounds = new RECT { left = left, top = top, right = right, bottom = bottom };
-
-            uint flags = multiline ? DT_WORDBREAK : (alignLeft ? 0u : alignRight ? DT_RIGHT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-            flags |= DT_NOPREFIX; // An ampersand is text, not a shortcut mark.
-            DrawText(hdc, text, text.Length, ref bounds, flags);
+            HostText.Draw(hdc, text, left, top, right, bottom,
+                multiline || alignLeft ? HostText.Align.Left : alignRight ? HostText.Align.Right : HostText.Align.Center, multiline);
 
             SetBkMode(hdc, oldMode);
             SetTextColor(hdc, oldColor);

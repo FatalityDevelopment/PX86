@@ -295,9 +295,10 @@ namespace PX86.PS2Emulator.HWController
             keyXor = stateData[offset++];
             decSet = stateData[offset++];
 
-            ReadOnlySpan<byte> restoredNvm = stateData.AsSpan(offset, NvmBytes.Length);
-            nvmDirty |= !restoredNvm.SequenceEqual(NvmBytes);
-            restoredNvm.CopyTo(NvmBytes);
+            // The state's NVRAM is the running machine's only: loading it writes no file.
+            SaveNvramOverride();
+            stateData.AsSpan(offset, NvmBytes.Length).CopyTo(NvmBytes);
+            nvmDirty = false;
             offset += NvmBytes.Length;
 
             rtcBaseTime = DateTime.FromBinary(unchecked((long)ReadUInt64(stateData, ref offset)));
@@ -387,7 +388,6 @@ namespace PX86.PS2Emulator.HWController
                         readEventDueCount = ReadUInt64(stateData, ref offset);
                         if (stateData.Length - offset >= 12 && ReadUInt32(stateData, ref offset) == TrayStateExtension)
                             trayCloseCycles = Math.Min(ReadUInt64(stateData, ref offset), EmulatedTiming.EeCyclesPerSecond / 2);
-                        SaveNvramOverride();
                         return;
                     }
                 }
@@ -404,7 +404,6 @@ namespace PX86.PS2Emulator.HWController
             readEventDueCount = IopNow;
             if (readEventPending)
                 readAheadSectors = 1;
-            SaveNvramOverride();
         }
     }
 }

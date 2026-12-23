@@ -129,6 +129,8 @@ namespace PX86.PS1Emulator.HWController
             [0x4000, 0x2000, 0x8000, 0x1000, 0x0400, 0x0800, 0x0100, 0x0200, 0x0001, 0x0008, 0x0002, 0x0004, 0, 0x0010, 0x0040, 0x0080, 0x0020];
         private const int PadAnalog = 12, LeftUp = 17, LeftDown = 18, LeftLeft = 19, LeftRight = 20, RightUp = 21, RightDown = 22, RightLeft = 23, RightRight = 24;
         private bool padsDriven;
+        // The left stick presses the D-pad while Analog is off (setting left_stick_dpad).
+        private volatile bool stickDPad;
 
         // Plugs the pads as the input mode says and publishes the polled host pads.
         // Called at the start of each controller transaction.
@@ -160,6 +162,10 @@ namespace PX86.PS1Emulator.HWController
                     if (!pad.connected) continue;
                     ushort digital = (ushort)~Pads.Buttons(port, PadBits);
                     pad.buttons = pad.digitalButtons = digital;
+                    // The D-pad itself wins: the two never hold opposite directions.
+                    if (stickDPad && (digital & 0x00F0) == 0x00F0)
+                        pad.digitalButtons &= (ushort)~((Pads.IsPressed(port, LeftUp) ? 0x10 : 0) | (Pads.IsPressed(port, LeftRight) ? 0x20 : 0) |
+                            (Pads.IsPressed(port, LeftDown) ? 0x40 : 0) | (Pads.IsPressed(port, LeftLeft) ? 0x80 : 0));
                     uint held = Pads.IsPressed(port, PadAnalog) ? 1u << 26 : 0;
                     if (held != 0 && (pad.heldControls & (1u << 26)) == 0)
                         Interlocked.Increment(ref pad.analogSequence);
@@ -312,6 +318,7 @@ namespace PX86.PS1Emulator.HWController
             {
                 Array.Clear(pressed);
                 var stored = Settings.GetAllValues(PX86.Menus.ConsoleSettings.Playstation1.Console);
+                stickDPad = stored.GetValueOrDefault("left_stick_dpad") == "1";
                 for (int port = 0; port < pads.Length; port++)
                 {
                     Pad pad = pads[port];
@@ -574,7 +581,8 @@ namespace PX86.PS1Emulator.HWController
             UpdateInterrupt(port);
         }
 
-        private void UpdateInterrupt(int port)
+        // The acknowledge line interrupts as it goes low: a flag reset while it is still low stays reset.
+        private void UpdateInterrupt(int port, bool acknowledged = false)
         {
             int index = (0x40 + port * 16) >> 2;
             ref uint status = ref RAM.HW_REGS[index + 1];
@@ -583,7 +591,7 @@ namespace PX86.PS1Emulator.HWController
                 return;
             if (((control & 0x400u) != 0 && (status & 5u) != 0) ||
                 ((control & 0x800u) != 0 && count[port] >= (1 << (int)((control >> 8) & 3))) ||
-                ((control & 0x1000u) != 0 && (status & 0x80u) != 0))
+                ((control & 0x1000u) != 0 && acknowledged))
             {
                 status |= 0x200u;
                 RAM.HW_REGS[0x70 >> 2] |= port == 0 ? 0x80u : 0x100u;
@@ -602,7 +610,7 @@ namespace PX86.PS1Emulator.HWController
                 ackPending = false;
                 ackCycles += 128;
                 RAM.HW_REGS[0x44 >> 2] |= 0x80u;
-                UpdateInterrupt(0);
+                UpdateInterrupt(0, true);
                 if (ackCycles > 0)
                     return;
             }

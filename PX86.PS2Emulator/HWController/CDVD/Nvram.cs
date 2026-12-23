@@ -68,6 +68,21 @@ namespace PX86.PS2Emulator.HWController
             return NvmBytes.IndexOfAnyExcept((byte)0) >= 0;
         }
 
+        internal uint MechaconVersion => mechaconVersion;
+
+        // Another console's NVRAM follows (a save state): it must not reach this BIOS's file.
+        internal void ReleaseNvramFile()
+        {
+            SaveNvramOverride();
+            nvmOverridePath = null;
+        }
+
+        internal void SelectBios(uint version)
+        {
+            mechaconVersion = version;
+            SelectNvmLayout();
+        }
+
         private bool TryReadNvramFile(string path)
         {
             if (!File.Exists(path))

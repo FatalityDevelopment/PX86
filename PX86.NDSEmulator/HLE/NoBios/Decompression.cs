@@ -1,4 +1,4 @@
-namespace PX86.NDSEmulator.HLE
+namespace PX86.NDSEmulator.HLE.NoBios
 {
     internal static partial class BIOS
     {

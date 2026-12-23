@@ -52,6 +52,8 @@ namespace PX86.Menus.ConsoleSettings
             public int Maximum = 100;
             public int Top = -1;
             public int Height = 33;
+            // The text its line count was measured for, at which size, and the count.
+            public (string Text, int Width, int Font, int Lines) Wrapped = (string.Empty, 0, 0, 1);
         }
 
         private const uint MainText = 0x00F7F2EC;
@@ -428,6 +430,10 @@ namespace PX86.Menus.ConsoleSettings
                 if (!Visible(row) || (sectionTabs && section != selectedSection)) { row.Top = -1; continue; }
                 if (row.Type == Kind.EntryList)
                     row.Height = 33 + (row.ListItems?.Invoke().Length ?? 0) * 24;
+                else if (row.Type == Kind.Note)
+                    row.Height = 24 + (WrappedLines(row, NoteText(row), NoteWidth, NoteFont) - 1) * NoteLine;
+                else if (row.Type == Kind.Toggle && row.Hint.Length > 0)
+                    row.Height = 33 + (WrappedLines(row, row.Hint, HintWidth, HintFont) - 1) * HintLine;
                 row.Top = top;
                 top += row.Height;
             }
@@ -435,6 +441,19 @@ namespace PX86.Menus.ConsoleSettings
             int maximum = Math.Max(0, contentHeight - (int)ContentBounds.Height);
             scroll = Math.Clamp(scroll, 0, maximum);
             displayedScroll = Math.Clamp(displayedScroll, 0, maximum);
+        }
+
+        // Notes and hints take as many lines as they need; the row grows with them.
+        private const int NoteWidth = 403, NoteFont = 10, NoteLine = 14, HintWidth = 215, HintFont = 9, HintLine = 13;
+        private float textScaleX = 2, textScaleY = 2;
+        private static string NoteText(Row row) => row.Caption?.Invoke() ?? row.Label;
+
+        private int WrappedLines(Row row, string text, int width, int font)
+        {
+            int pixelWidth = (int)(width * textScaleX), pixelFont = Math.Max(10, (int)Math.Round(font * textScaleY));
+            if (row.Wrapped.Text != text || row.Wrapped.Width != pixelWidth || row.Wrapped.Font != pixelFont)
+                row.Wrapped = (text, pixelWidth, pixelFont, UserInterface.CountHostTextLines(text, pixelWidth, pixelFont));
+            return row.Wrapped.Lines;
         }
 
         // The target changes on wheel/section input; only the rendered position
@@ -452,6 +471,7 @@ namespace PX86.Menus.ConsoleSettings
         public virtual void DrawSettings(UIRenderContext canvas)
         {
             CompleteCaptureIfExpired();
+            (textScaleX, textScaleY) = (canvas.PixelWidth / 640f, canvas.PixelHeight / 448f);
             Layout();
             int clip = canvas.PushClip(ContentBounds);
             foreach (Row row in rows)
@@ -528,6 +548,9 @@ namespace PX86.Menus.ConsoleSettings
             dropdownFirst = Math.Clamp(selected - 4, 0, Math.Max(0, options.Length - 7));
         }
 
+        // Tall enough for a long label to take two lines.
+        private static UIRect LabelBounds(float y) => new(28, y + 2, 124, 31);
+
         private void DrawRow(UIRenderContext canvas, Row row, float y, bool enabled)
         {
             uint ink = enabled ? SecondaryText : MutedText;
@@ -550,7 +573,10 @@ namespace PX86.Menus.ConsoleSettings
                         canvas.DrawText(row.Hint, new UIRect(159, y + 5, 295, 19), 9, false, MutedText, true);
                     return;
                 case Kind.Note:
-                    canvas.DrawText(row.Caption?.Invoke() ?? row.Label, new UIRect(51, y + 3, 403, 18), 10, false, MutedText, true);
+                    if (row.Wrapped.Lines > 1)
+                        canvas.DrawParagraph(NoteText(row), new UIRect(51, y + 5, NoteWidth, row.Wrapped.Lines * NoteLine + 2), NoteFont, MutedText);
+                    else
+                        canvas.DrawText(NoteText(row), new UIRect(51, y + 3, NoteWidth, 18), NoteFont, false, MutedText, true);
                     return;
                 case Kind.EntryList:
                     DrawEntryList(canvas, row, y);
@@ -593,7 +619,7 @@ namespace PX86.Menus.ConsoleSettings
 
             if (row.Type == Kind.HexOverride)
             {
-                canvas.DrawTextRight(row.Label + ":", new UIRect(28, y + 6, 124, 23), 11, false, ink);
+                canvas.DrawTextRight(row.Label + ":", LabelBounds(y), 11, false, ink);
                 DrawEditField(canvas, row, row.Key, y, enabled);
                 DrawCheck(canvas, new UIRect(384, y + 9, 16, 16), IsOn(row.AuxKey), enabled);
                 canvas.DrawText("Enabled", new UIRect(404, y + 6, 51, 22), 10, false, ink, true);
@@ -601,14 +627,16 @@ namespace PX86.Menus.ConsoleSettings
             }
             int labelFont = row.Label.Length >= 20 ? 9 : row.Label.Length >= 17 ? 10 : 11;
             if (row.Label.Length > 0)
-                canvas.DrawTextRight(row.Label + ":", new UIRect(28, y + 6, 124, 23), labelFont, false, ink);
+                canvas.DrawTextRight(row.Label + ":", LabelBounds(y), labelFont, false, ink);
             switch (row.Type)
             {
                 case Kind.Toggle:
                     DrawCheck(canvas, new UIRect(164, y + 9, 16, 16), IsOn(row.Key), enabled);
                     canvas.DrawText("Enabled", new UIRect(186, y + 6, 68, 22), 11, false, ink, true);
-                    if (row.Hint.Length > 0)
-                        canvas.DrawText(row.Hint, new UIRect(249, y + 6, 215, 22), 9, false, MutedText, true);
+                    if (row.Wrapped.Lines > 1)
+                        canvas.DrawParagraph(row.Hint, new UIRect(249, y + 10, HintWidth, row.Wrapped.Lines * HintLine + 2), HintFont, MutedText);
+                    else if (row.Hint.Length > 0)
+                        canvas.DrawText(row.Hint, new UIRect(249, y + 6, HintWidth, 22), HintFont, false, MutedText, true);
                     break;
                 case Kind.Choice:
                     DrawChoices(canvas, row, y, enabled);
@@ -920,7 +948,7 @@ namespace PX86.Menus.ConsoleSettings
                 display = Path.GetFileNameWithoutExtension(path);
             else
             {
-                // Keep the saved path intact; shorten only its on-screen caption.
+                // A path inside PX86's own folder is shown relative to it; the saved path stays as it is.
                 string basePath = Path.GetFullPath(ConsoleName == null
                     ? Path.Combine(AppContext.BaseDirectory, "Devices", "System")
                     : Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", ConsoleName));
@@ -929,7 +957,7 @@ namespace PX86.Menus.ConsoleSettings
                 if (relative != "." && relative != ".." && !Path.IsPathRooted(relative) && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                     display = "\\" + relative.Replace('/', '\\');
             }
-            return display.Length > 36 ? "…" + display[^35..] : display;
+            return display;
         }
 
         private void DrawScrollBar(UIRenderContext canvas)
@@ -954,7 +982,7 @@ namespace PX86.Menus.ConsoleSettings
                 bool active = sectionTabs ? i == selectedSection :
                     section.Top >= 0 && section.Top <= displayedScroll + 30 && (i + 1 == sections.Count || sections[i + 1].Top > displayedScroll + 30);
                 if (active) canvas.Tint(new UIRect(493, top, 122, 26), Accent, 43);
-                string sidebarLabel = section.Label == "Advanced Settings" ? "Advanced" : section.Label;
+                string sidebarLabel = section.Label;
                 canvas.DrawText(sidebarLabel, new UIRect(500, top + 2, 112, 22), sidebarLabel.Length > 18 ? 9 : 11, active, active ? MainText : SecondaryText, true);
             }
         }

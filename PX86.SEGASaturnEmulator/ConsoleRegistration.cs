@@ -12,7 +12,7 @@ namespace PX86.SEGASaturnEmulator
                     new ConsoleMenuAction("Insert Disc", "insert_game", 1),
                     new ConsoleMenuAction("Swap Disc", "swap_game", 1),
                     new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 1),
-                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1),
+                    new ConsoleMenuAction("Play (Full Boot)", "full_boot", 1) { Available = () => PX86.Menus.ConsoleSettings.SEGASaturn.FullBoot },
                     new ConsoleMenuAction("────────", ""),
                     new ConsoleMenuAction("Quick Play", "quick_play", 1),
                     new ConsoleMenuAction("────────", ""),

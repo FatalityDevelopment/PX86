@@ -135,8 +135,7 @@ namespace PX86
 
         private static void LinkText(IntPtr dc, string text, int x, int y, int right, int bottom, bool center = false)
         {
-            RECT rect = new() { left = x, top = y, right = right, bottom = bottom };
-            DrawText(dc, text, -1, ref rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | (center ? DT_CENTER : 0));
+            HostText.Draw(dc, text, x, y, right, bottom, center ? HostText.Align.Center : HostText.Align.Left);
         }
 
         private void PaintLinkPopup(IntPtr window)
@@ -234,11 +233,20 @@ namespace PX86
             SetTextColor(dc, ColorForeground);
             if (linkEditing == id && linkAllSelected)
                 LinkFill(dc, left + 5, top + 5, right - 5, bottom - 5, hoverBrush);
-            LinkText(dc, value, left + 7, top + 2, right - 7, bottom - 2);
+            // While typing, the field follows the cursor instead of making the text smaller.
+            int first = 0;
+            if (linkEditing == id)
+            {
+                int caret = Math.Clamp(linkCaret, 0, value.Length), room = right - left - 14, end = value.Length;
+                while (first < caret && HostText.Width(dc, value[first..caret]) > room) first++;
+                while (end > caret && HostText.Width(dc, value[first..end]) > room) end--;
+                value = value[..end];
+            }
+            LinkText(dc, value[first..], left + 7, top + 2, right - 7, bottom - 2);
             if (linkEditing == id && !linkAllSelected)
             {
                 // Text input and its caret are rendered in the same GDI pass as the UI.
-                string prefix = linkAllSelected ? "" : value[..Math.Clamp(linkCaret, 0, value.Length)];
+                string prefix = linkAllSelected ? "" : value[first..Math.Clamp(linkCaret, first, value.Length)];
                 RECT measure = new();
                 DrawText(dc, prefix, -1, ref measure, DT_CALCRECT | DT_SINGLELINE);
                 int caretX = Math.Min(right - 6, left + 7 + measure.right - measure.left);
