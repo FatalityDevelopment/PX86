@@ -230,8 +230,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     else if (IsRegisterJump(ref cache[idx]) && shape.IsRegisterJumpDelayExit(idx + 1) &&
                              n + 1 < indices.Length && indices[n + 1] == idx + 1)
                         consumedDelays.Add(idx + 1);
-                    else if (shape.IsInlineReturnJump(idx) && n + 1 < indices.Length && indices[n + 1] == idx + 1)
-                        consumedDelays.Add(idx + 1);
+
+                    // An inlined call's return delay slot returns through its own jr ra, so it is
+                    // no entry point, not even when the next function starts at that instruction.
+                    if (shape.IsInlineReturnDelay(idx))
+                        consumedDelays.Add(idx);
                 }
 
                 int pendingNops = 0;

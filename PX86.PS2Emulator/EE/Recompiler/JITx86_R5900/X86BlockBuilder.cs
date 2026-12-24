@@ -2530,6 +2530,13 @@ namespace PX86.PS2Emulator.EE
                     continue;
                 }
 
+                if (shape != null && indices.Length == 1 && shape.IsInlineBranch(cacheIndex))
+                {
+                    EmitBranchWithJumpInSlot(x, p, cache, cacheIndex);
+                    result.NativeOpCount += 2;
+                    continue;
+                }
+
                 if (shape != null && shape.IsInlineBranch(cacheIndex))
                 {
                     if (i + 1 >= indices.Length || indices[i + 1] != cacheIndex + 1 ||
@@ -2805,6 +2812,47 @@ namespace PX86.PS2Emulator.EE
         {
             return op.Index == R5900.OpIndexes.ASM_BGEZAL || op.Index == R5900.OpIndexes.ASM_BGEZALL ||
                    op.Index == R5900.OpIndexes.ASM_BLTZAL || op.Index == R5900.OpIndexes.ASM_BLTZALL;
+        }
+
+        // A branch with a J or JAL in its delay slot, a whole block. Taken, the slot's jump runs
+        // last and wins (a JAL links). Not taken, the block ends in front of the jump, which then
+        // runs as an ordinary one; a branch-likely skips it.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static void EmitBranchWithJumpInSlot(X64Emitter x, X64RegPlan p, DecodedOps cache, int branchIndex)
+        {
+            ref R5900.ICacheEntry op = ref cache[branchIndex];
+            ref R5900.ICacheEntry jump = ref cache[branchIndex + 1];
+
+            EmitChainInstructionBases(x, p, ref op);
+            p.CurrentInstructionIndex = branchIndex;
+            GprCache.Clear(p);
+            int toTaken = EmitBranchConditionToTaken(x, p, ref op, out bool constKnown, out bool constTaken);
+
+            if (!constKnown || !constTaken)
+            {
+                if (IsLinkBranch(ref op))
+                    EmitBranchLink(x, p, ref op);
+                X86BlockEmitter.EmitRetireCount(x, p, 1);
+                X86BlockEmitter.EmitNormalBlockExitBlock(x, p, IsLikely(ref op) ? branchIndex + 1 : branchIndex, 0);
+                if (constKnown)
+                    return;
+            }
+
+            if (!constKnown)
+                x.PatchRel32(toTaken, x.Position);
+            if (IsLinkBranch(ref op))
+                EmitBranchLink(x, p, ref op);
+            if (IsDirectJal(ref jump))
+                EmitBranchLink(x, p, ref jump);
+            X86BlockEmitter.EmitRetireCount(x, p, 2);
+            if ((uint)jump.iTarget >= (uint)cache.Count)
+            {
+                X86BlockEmitter.EmitExceptionStateBlock(x, p, branchIndex);
+                x.MovEaxImm32(EXC_AddressError_LoadFetch);
+                x.JmpToNegativeReturnRel32Placeholder();
+                return;
+            }
+            X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, jump.iTarget);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

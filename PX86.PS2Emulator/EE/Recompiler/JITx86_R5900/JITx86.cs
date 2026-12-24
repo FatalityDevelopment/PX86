@@ -1561,7 +1561,7 @@ namespace PX86.PS2Emulator.EE
             {
                 EmitRejectedTrace(ee, ops, index, index, shape);
                 MarkBounceOrDelayOwner(ee, ops, index);
-                return IntPtr.Zero;
+                return RefusedHead(cache, index);
             }
 
             X86BuildResult build = X86BlockBuilder.Build(ops, shape, 0, EXC_ArithmeticOverflow, compilePlan, instructionSet);
@@ -1570,7 +1570,7 @@ namespace PX86.PS2Emulator.EE
                 int rejected = build.TerminalBounceIndex >= 0 ? build.TerminalBounceIndex : index;
                 EmitRejectedTrace(ee, ops, index, rejected, shape);
                 MarkBounceOrDelayOwner(ee, ops, rejected);
-                return IntPtr.Zero;
+                return RefusedHead(cache, index);
             }
 
             // Chain blocks go to a pooled place that a recompile of the same head leaves
@@ -1680,6 +1680,15 @@ namespace PX86.PS2Emulator.EE
 
             return (uint)index >= (uint)RuntimeOpcodeFlags.Length ||
                    (RuntimeOpcodeFlags[index] & RuntimeOpCannotJit) == 0;
+        }
+
+        // No block could be built at this head. Unless the word is marked for the interpreter or is
+        // a live head already, the dispatcher would ask for the same block forever: hand it an error.
+        private static IntPtr RefusedHead(JitICacheEntry* cache, int index)
+        {
+            ref JitICacheEntry entry = ref cache[index];
+            bool liveHead = entry.cacheValid && entry.isBlockHead && entry.isBlockJit;
+            return entry.cantJIT || liveHead ? IntPtr.Zero : (IntPtr)UnknownInstruction;
         }
 
         private static void MarkBounceWithDelaySlot(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int index)

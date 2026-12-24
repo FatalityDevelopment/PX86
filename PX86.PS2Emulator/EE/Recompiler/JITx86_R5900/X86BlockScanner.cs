@@ -210,7 +210,21 @@ namespace PX86.PS2Emulator.EE
                     if (!CanRetainDecoded(instructionSet, ref startOp))
                         return EmptyShape(start);
 
-                    if (IsConditionalBranch(ref startOp))
+                    if (IsConditionalBranch(ref startOp) && IsJumpInDelaySlot(ee, cache, start + 1, instructionSet))
+                    {
+                        // A block of its own: the jump in the slot ends the taken side, and the
+                        // not-taken side goes on at the jump as an ordinary instruction.
+                        MarkScanned(cache, scanned, start);
+                        MarkScanned(cache, scanned, start + 1);
+                        TraceRecordIndex(traceEvents, start);
+                        included.Add(start);
+                        owned.Add(start);
+                        owned.Add(start + 1);
+                        inlineBranches.Add(start);
+                        maxIndex = start;
+                        SetStop(ref stopIndex, ref stopReason, start, X86StopReason.TerminalBranch);
+                    }
+                    else if (IsConditionalBranch(ref startOp))
                     {
                         int startTarget = GetBranchTargetIndexForBlock(ref startOp, start);
                         if (startTarget < start && (uint)startTarget < (uint)cache.Count)
@@ -1326,6 +1340,16 @@ namespace PX86.PS2Emulator.EE
 
                 for (int i = 0; i < source.Count; i++)
                     destination.Set(source.GetKeyAt(i), source.GetValueAt(i));
+            }
+
+            // A J or JAL in a branch's delay slot.
+            private static bool IsJumpInDelaySlot(global::PX86.PS2Emulator.EE.EE ee, DecodedOps cache, int delayIndex, X86InstructionSet instructionSet)
+            {
+                if ((uint)delayIndex >= (uint)cache.Count || !EnsureDecoded(ee, cache, delayIndex))
+                    return false;
+
+                ref R5900.ICacheEntry delay = ref cache[delayIndex];
+                return CanRetainDecoded(instructionSet, ref delay) && (IsDirectJal(ref delay) || IsImmediateJumpBlockHead(ref delay));
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
