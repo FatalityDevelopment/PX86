@@ -674,8 +674,10 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     vec2 uvN = uvTexel + dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
     int tu = FastClampCoord(int(floor(uvN.x)), texW, wms, minu, maxu) + ox;
     int tv = FastClampCoord(int(floor(uvN.y)), texH, wmt, minv, maxv) + oy;
-    ivec2 destLo = ivec2(ceil((gCell - vec2(0.003125)) * GS_SCALE));
-    ivec2 off = ivec2(floor(gl_FragCoord.xy)) - destLo;
+    // Nearest image pixel to the moved position. Counting from each GS pixel's first image
+    // pixel instead is off by up to a whole one at a fractional scale (GS pixels are then not
+    // all as wide), and an edge moved by a few GS pixels comes out ragged.
+    ivec2 at = ivec2(floor(floor(gl_FragCoord.xy) + (vec2(tu, tv) - gCell) * GS_SCALE + vec2(0.5)));
     int lox = int(ceil((float(tu) - 0.003125) * GS_SCALE));
     int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
     int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
@@ -687,8 +689,8 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     vec4 sum = vec4(0.0);
     for (int i = 0; i < reads; i++)
     {
-        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(lox + off.x, lox, hix);
-        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(loy + off.y, loy, hiy);
+        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(at.x, lox, hix);
+        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(at.y, loy, hiy);
         sum += HiResRtFetch(px, py);
     }
     return reads == 1 ? sum : sum * 0.25;
@@ -717,13 +719,25 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // neighbour: a softening filter one pixel wide, not a move. Its neighbour here is the next
     // render pixel. Half a GS pixel is several render pixels, and blended with the picture it
     // came from it would double every edge.
+    // One moved a pixel and a half or more over its own place is a tap of a wider blur: summed
+    // with its neighbours it makes a smooth ramp only because the GS spreads each over a whole
+    // texel. Sharp taps show as separate outlines around everything, so it keeps the GS filter.
+    bool blurTap = false;
     if (u_misc.w == 3u)
     {
         vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
         vec2 part = fract(off);
-        if (abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02)
+        bool halfX = abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02;
+        bool halfY = abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02;
+        blurTap = GS_SCALE > 1.0 && max(abs(off.x), abs(off.y)) < 4.0 &&
+            ((halfX && abs(off.x) > 1.0) || (halfY && abs(off.y) > 1.0));
+        // In an image far smaller than a frame the softening is the glow itself: the picture is
+        // shrunk, softened over and over and stretched back. One render pixel at a time it hardly
+        // softens, and the shrunken picture comes back as a ghost over the frame.
+        blurTap = blurTap || (GS_SCALE > 1.0 && (halfX || halfY) && max(texW, texH) <= 128);
+        if (halfX && !blurTap)
             source.x += 0.5 - part.x * GS_SCALE;
-        if (abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02)
+        if (halfY && !blurTap)
             source.y += 0.5 - part.y * GS_SCALE;
     }
     // A sprite stretching a small image to several times its size (the last step of a glow
@@ -732,9 +746,9 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
     // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
     // around its sample point. (A step of nothing is one texel read as a flat colour.)
-    if (u_misc.w == 3u && GS_SCALE > 1.0 &&
+    if (blurTap || (u_misc.w == 3u && GS_SCALE > 1.0 &&
         max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
-        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01)
+        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01))
     {
         vec2 texel = source / GS_SCALE;
         vec2 base = floor(texel);
@@ -1135,7 +1149,12 @@ uint TexRead8(uint byteAddr)
                 (((w >> 2) << 1) | (w & 1u));
             uint y = (page / pitchPages) * 32u + ((((b >> 1) & 1u) | ((b >> 2) & 2u)) << 3) +
                 (((o >> 6) & 3u) << 1) + ((w >> 1) & 1u);
-            vec4 c = texelFetch(u_rtTexture, GS_NATIVE_SAMPLE(vec2(x, y)), 0);
+            // The image pixel as far inside that GS pixel as this fragment is inside its own:
+            // a channel moved within its pixel (the usual case) keeps every enhanced pixel.
+            ivec2 inside = ivec2(gl_FragCoord.xy) - GS_NATIVE_SAMPLE(GS_PIXEL_OF(gl_FragCoord.xy));
+            ivec2 lo = GS_NATIVE_SAMPLE(vec2(x, y));
+            ivec2 hi = max(lo, GS_NATIVE_SAMPLE(vec2(x + 1u, y + 1u)) - ivec2(1));
+            vec4 c = texelFetch(u_rtTexture, clamp(lo + inside, lo, hi), 0);
             uint lane = byteAddr & 3u;
             float v = lane == 0u ? c.r : (lane == 1u ? c.g : (lane == 2u ? c.b : c.a));
             return min(255u, uint(round(clamp(v, 0.0, 1.0) * 255.0)));
@@ -1311,6 +1330,9 @@ vec4 HiResRtFetch(int x, int y)
     if (sz.x <= 0 || sz.y <= 0)
         return vec4(0.0);
     vec4 c = texelFetch(u_rtTexture, clamp(ivec2(x, y), ivec2(0), sz - ivec2(1)), 0);
+    // A palette index in the alpha byte: looked up per texel, before any filter, as the GS does.
+    if ((u_clamp.w & 32u) != 0u)
+        return DecodeLiveHighLane(c);
     return ExpandResident16Texa(c);
 }
 
@@ -1379,8 +1401,10 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     vec2 uvN = uvTexel + dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
     int tu = ClampCoord(int(floor(uvN.x)), texW, wms, minu, maxu) + ox;
     int tv = ClampCoord(int(floor(uvN.y)), texH, wmt, minv, maxv) + oy;
-    ivec2 destLo = ivec2(ceil((gCell - vec2(0.003125)) * GS_SCALE));
-    ivec2 off = ivec2(floor(gl_FragCoord.xy)) - destLo;
+    // Nearest image pixel to the moved position. Counting from each GS pixel's first image
+    // pixel instead is off by up to a whole one at a fractional scale (GS pixels are then not
+    // all as wide), and an edge moved by a few GS pixels comes out ragged.
+    ivec2 at = ivec2(floor(floor(gl_FragCoord.xy) + (vec2(tu, tv) - gCell) * GS_SCALE + vec2(0.5)));
     int lox = int(ceil((float(tu) - 0.003125) * GS_SCALE));
     int hix = max(lox, int(ceil((float(tu + 1) - 0.003125) * GS_SCALE)) - 1);
     int loy = int(ceil((float(tv) - 0.003125) * GS_SCALE));
@@ -1392,8 +1416,8 @@ vec4 NearestTexelLocal(vec2 uvTexel, int ox, int oy, int texW, int texH,
     vec4 sum = vec4(0.0);
     for (int i = 0; i < reads; i++)
     {
-        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(lox + off.x, lox, hix);
-        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(loy + off.y, loy, hiy);
+        int px = still.x ? lox + (hix - lox + 1) * ((i & 1) * 2 + 1) / 4 : clamp(at.x, lox, hix);
+        int py = still.y ? loy + (hiy - loy + 1) * ((i >> 1) * 2 + 1) / 4 : clamp(at.y, loy, hiy);
         sum += HiResRtFetch(px, py);
     }
     return reads == 1 ? sum : sum * 0.25;
@@ -1422,13 +1446,25 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // neighbour: a softening filter one pixel wide, not a move. Its neighbour here is the next
     // render pixel. Half a GS pixel is several render pixels, and blended with the picture it
     // came from it would double every edge.
+    // One moved a pixel and a half or more over its own place is a tap of a wider blur: summed
+    // with its neighbours it makes a smooth ramp only because the GS spreads each over a whole
+    // texel. Sharp taps show as separate outlines around everything, so it keeps the GS filter.
+    bool blurTap = false;
     if (u_misc.w == 3u)
     {
         vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
         vec2 part = fract(off);
-        if (abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02)
+        bool halfX = abs(dx.x - 1.0) < 0.001 && abs(dx.y) < 0.001 && abs(part.x - 0.5) < 0.02;
+        bool halfY = abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02;
+        blurTap = GS_SCALE > 1.0 && max(abs(off.x), abs(off.y)) < 4.0 &&
+            ((halfX && abs(off.x) > 1.0) || (halfY && abs(off.y) > 1.0));
+        // In an image far smaller than a frame the softening is the glow itself: the picture is
+        // shrunk, softened over and over and stretched back. One render pixel at a time it hardly
+        // softens, and the shrunken picture comes back as a ghost over the frame.
+        blurTap = blurTap || (GS_SCALE > 1.0 && (halfX || halfY) && max(texW, texH) <= 128);
+        if (halfX && !blurTap)
             source.x += 0.5 - part.x * GS_SCALE;
-        if (abs(dy.y - 1.0) < 0.001 && abs(dy.x) < 0.001 && abs(part.y - 0.5) < 0.02)
+        if (halfY && !blurTap)
             source.y += 0.5 - part.y * GS_SCALE;
     }
     // A sprite stretching a small image to several times its size (the last step of a glow
@@ -1437,9 +1473,9 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
     // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
     // around its sample point. (A step of nothing is one texel read as a flat colour.)
-    if (u_misc.w == 3u && GS_SCALE > 1.0 &&
+    if (blurTap || (u_misc.w == 3u && GS_SCALE > 1.0 &&
         max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
-        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01)
+        max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01))
     {
         vec2 texel = source / GS_SCALE;
         vec2 base = floor(texel);
@@ -1664,7 +1700,10 @@ void main()
                 tex = SafeRtFetch(sourcePix);
             }
             if ((u_clamp.w & 32u) != 0u)
-                tex = DecodeLiveHighLane(tex);
+            {
+                if (GS_TEX_SCALE == 1.0) // else looked up per texel (HiResRtFetch)
+                    tex = DecodeLiveHighLane(tex);
+            }
             else if ((u_clamp.w & 64u) != 0u)
             {
                 bool rgbZero = all(equal(tex.rgb, vec3(0.0)));
@@ -2567,6 +2606,56 @@ void main()
     pixel = clamp(pixel, ivec2(sourceStart), ivec2(sourceEnd) - ivec2(1));
     pixel = clamp(pixel, ivec2(0), ivec2(p_image.yz) - ivec2(1));
     o_color = texelFetch(u_source, pixel, 0);
+}";
+
+        // A resident Z image as the colour image a Z-format texture read samples, pixel for
+        // pixel at the internal resolution (p_image.w = the Z format). The bytes are the ones
+        // DepthResolveComp stores, laid out as a colour target of that format holds them.
+        public const string DepthToColorFrag = @"#version 450
+layout(set = 0, binding = 0) uniform sampler2D u_source;
+layout(push_constant) uniform CopyPush {
+    vec4 p_origin;
+    vec4 p_image;
+};
+layout(location = 0) out vec4 o_color;
+void main()
+{
+    float z = clamp(texelFetch(u_source, ivec2(gl_FragCoord.xy), 0).r, 0.0, 1.0);
+    uint psm = uint(p_image.w + 0.5);
+    uint p;
+    if (psm == 0x32u || psm == 0x3Au)
+    {
+        uint h = uint(round(z * 65535.0)) & 0xFFFFu;
+        p = ((h & 31u) << 3) | (((h >> 5) & 31u) << 11) | (((h >> 10) & 31u) << 19) | ((h & 0x8000u) << 16);
+    }
+    else if (psm == 0x31u)
+        p = uint(round(z * 16777215.0)) & 0x00FFFFFFu;
+    else
+        p = uint(round(z * 4294967040.0));
+    o_color = vec4(uvec4(p, p >> 8, p >> 16, p >> 24) & uvec4(255u)) / 255.0;
+}";
+
+        // The reverse: a colour target drawn in a Z format, over the pages of the Z image of
+        // that format, base and pitch, becomes that image's depth at the internal resolution.
+        // Values convert as VramDepthImportFrag converts the same bytes from GS memory.
+        public const string ColorToDepthFrag = @"#version 450
+layout(set = 0, binding = 0) uniform sampler2D u_source;
+layout(push_constant) uniform CopyPush {
+    vec4 p_origin;
+    vec4 p_image;
+};
+void main()
+{
+    uvec4 c = uvec4(round(texelFetch(u_source, ivec2(gl_FragCoord.xy), 0) * 255.0));
+    uint psm = uint(p_image.w + 0.5);
+    float z;
+    if (psm == 0x32u || psm == 0x3Au)
+        z = float((c.r >> 3) | ((c.g >> 3) << 5) | ((c.b >> 3) << 10) | ((c.a & 128u) << 8)) / 65535.0;
+    else if (psm == 0x31u)
+        z = float(c.r | (c.g << 8) | (c.b << 16)) / 16777215.0;
+    else
+        z = float(c.r | (c.g << 8) | (c.b << 16) | (c.a << 24)) / 4294967040.0;
+    gl_FragDepth = clamp(z, 0.0, 1.0);
 }";
 
         // GPU conversion between the CT32 and CT16/CT16S views of the same GS pages at

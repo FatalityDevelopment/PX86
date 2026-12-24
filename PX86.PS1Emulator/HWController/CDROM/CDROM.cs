@@ -42,7 +42,7 @@ namespace PX86.PS1Emulator.HWController
 
         public bool SwapDisc(string path, bool eject)
         {
-            if (path.Length == 0 || !SetDisc(path, false)) return false;
+            if ((path.Length == 0 && !eject) || !SetDisc(path, false)) return false;
             LastError = string.Empty;
             if (!eject) return true;
             // Opening the shell aborts active media work, not the CD controller's
@@ -72,7 +72,7 @@ namespace PX86.PS1Emulator.HWController
             if (path.Length == 0)
             {
                 Dispose();
-                Reset();
+                if (reset) Reset();
                 return true;
             }
             if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase)) return SetCue(path, reset);

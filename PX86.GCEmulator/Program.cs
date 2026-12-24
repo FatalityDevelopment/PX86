@@ -28,6 +28,9 @@ namespace PX86.GCEmulator
         private volatile bool limitFPS = true;
         private int limiterRevision;
         internal string gameFile = string.Empty;
+        private string mountedDiscPath = string.Empty;
+        public string? MountedDiscPath => initialized ? mountedDiscPath : null;
+        public bool LiveControlsPaused => paused;
         private string pendingState = string.Empty;
         private string error = string.Empty;
         private string sramPath = string.Empty;
@@ -199,6 +202,8 @@ namespace PX86.GCEmulator
             });
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3,
                 PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
+            SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4,
+                PX86.SidePanel.Alignment.Top, SidePanel.ShowDiscSwap);
             SidePanel.AddStateButton("Metrics",
             [
                 new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
@@ -252,6 +257,7 @@ namespace PX86.GCEmulator
                 paused = false;
                 pendingState = string.Empty;
                 HWController.DI.SetDisc(string.Empty);
+                mountedDiscPath = string.Empty;
                 error = string.Empty;
                 return true;
             }
@@ -294,7 +300,7 @@ namespace PX86.GCEmulator
                 byte[] image = new byte[(int)size];
                 disc.Read(disc.DOLOffset, image);
                 executable = new DOL(image);
-                gameFile = file;
+                gameFile = mountedDiscPath = file;
                 pendingState = string.Empty;
                 paused = false;
                 error = string.Empty;
@@ -303,6 +309,8 @@ namespace PX86.GCEmulator
             catch (Exception failure) when (failure is IOException or InvalidDataException)
             {
                 executable = null;
+                HWController.DI.SetDisc(string.Empty);
+                mountedDiscPath = string.Empty;
                 error = failure.Message;
                 return false;
             }
@@ -312,7 +320,22 @@ namespace PX86.GCEmulator
         {
             if (!initialized || running) return false;
             executable = null;
+            mountedDiscPath = string.Empty;
             return HWController.DI.SetDisc(string.Empty);
+        }
+
+        // Without a disc the lid stays open; the next one closes it.
+        public bool SwapDisc(string file, bool eject)
+        {
+            if (!initialized || (!eject && string.IsNullOrWhiteSpace(file))) return false;
+            if (!HWController.DI.SetDisc(file, !eject))
+            {
+                error = HWController.DI.LastError;
+                return false;
+            }
+            mountedDiscPath = file;
+            error = string.Empty;
+            return true;
         }
 
         public (int Slot, string Name)[] GetSaveStateSlots(string game) => SaveStates.SaveState.GetSlots(game);
@@ -503,6 +526,12 @@ namespace PX86.GCEmulator
         public int Restart()
         {
             Stop();
+            running = false;
+            // Another disc than the one that was started, or none while Fast Boot needs one.
+            string disc = mountedDiscPath.Length == 0 && fastBoot ? gameFile : mountedDiscPath;
+            if (disc.Length != 0 && !Path.GetExtension(gameFile).Equals(".dol", StringComparison.OrdinalIgnoreCase) &&
+                (disc != gameFile || mountedDiscPath.Length == 0) && !LoadGame(disc))
+                return Processor.HardwareUnavailable;
             return StartConsole(fastBoot);
         }
 
@@ -540,6 +569,16 @@ namespace PX86.GCEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         GameConsole.Audio.Restarting();
                         return Restart();
+                    case CrossThreadCMD.CMD.EjectSwapDisc:
+                    case CrossThreadCMD.CMD.HotSwapDisc:
+                    {
+                        bool eject = CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.EjectSwapDisc;
+                        string disc = CrossThreadCMD.GameMSG;
+                        CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        bool success = SwapDisc(disc, eject);
+                        SidePanel.CompleteLiveOperation(success, success ? "" : ReadError());
+                        break;
+                    }
                     case CrossThreadCMD.CMD.SaveState:
                     {
                         string path = CrossThreadCMD.GameMSG;
@@ -827,6 +866,7 @@ namespace PX86.GCEmulator
             HWController.DSPInterface.Output = null;
             HWController.DSPInterface.ConfigureAudio = null;
             HWController.DI.Dispose();
+            mountedDiscPath = string.Empty;
             dsp.Dispose();
             gekko.Dispose();
             // Statics that would keep the whole machine in memory until the next one replaces them.

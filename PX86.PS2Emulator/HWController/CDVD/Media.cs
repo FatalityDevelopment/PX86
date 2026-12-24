@@ -97,8 +97,19 @@ namespace PX86.PS2Emulator.HWController
 
         private ulong trayCloseCycles;
 
+        // The disc changes while the console runs: through the tray (an empty path only takes
+        // the old disc out), or behind the drive's back.
         public bool SwapDisc(string path, bool eject)
         {
+            if (path.Length == 0)
+            {
+                if (!eject) return false;
+                CloseDrive();
+                ClearVirtualIso();
+                drive = string.Empty;
+                OpenTray();
+                return true;
+            }
             if (!eject && driveOpen && string.Equals(drive, path, StringComparison.OrdinalIgnoreCase)) return true;
             FileStream image = null;
             int size = SECTOR_SIZE, dataOffset = 0;
@@ -179,31 +190,40 @@ namespace PX86.PS2Emulator.HWController
             ClearVirtualIso();
             mountedRoot = null;
             oldSector.CopyTo(sectorBuffer, 0);
-            if (eject)
-            {
-                ResetCommandState();
-                headSector = 0;
-                spinning = false;
-                readAheadPending = readSeekPending = false;
-                readAheadSectors = 0;
-                SetReady((byte)(READY_READY & ~READY_FLAG_READY));
-                SetStatus(CDVD_STATUS_TRAY_OPEN);
-                CDVD_REGS8[DISC_TYPE] = CDVD_DISC_NO_DISC;
-                trayCloseCycles = EmulatedTiming.EeCyclesPerSecond / 2;
-                RaiseInterrupt(0x08);
-            }
+            if (eject) OpenTray();
             return true;
+        }
+
+        // The tray opens, and closes by itself half a second later.
+        private void OpenTray()
+        {
+            ResetCommandState();
+            headSector = 0;
+            spinning = false;
+            readAheadPending = readSeekPending = false;
+            readAheadSectors = 0;
+            SetReady((byte)(READY_READY & ~READY_FLAG_READY));
+            SetStatus(CDVD_STATUS_TRAY_OPEN);
+            CDVD_REGS8[DISC_TYPE] = CDVD_DISC_NO_DISC;
+            trayCloseCycles = EmulatedTiming.EeCyclesPerSecond / 2;
+            RaiseInterrupt(0x08);
+        }
+
+        // An empty drive takes commands too, as at power on.
+        private void CloseTray()
+        {
+            trayCloseCycles = 0;
+            spinning = driveOpen;
+            SetReady(READY_READY);
+            SetStatus(driveOpen ? CDVD_STATUS_PAUSE : CDVD_STATUS_STOP);
+            CDVD_REGS8[DISC_TYPE] = discType;
         }
 
         internal void AdvanceTray(uint eeCycles)
         {
             if (trayCloseCycles == 0) return;
             if (trayCloseCycles > eeCycles) { trayCloseCycles -= eeCycles; return; }
-            trayCloseCycles = 0;
-            spinning = driveOpen;
-            SetReady(driveOpen ? READY_READY : (byte)(READY_READY & ~READY_FLAG_READY));
-            SetStatus(driveOpen ? CDVD_STATUS_PAUSE : CDVD_STATUS_STOP);
-            CDVD_REGS8[DISC_TYPE] = discType;
+            CloseTray();
         }
 
         public void SetIso(string path)

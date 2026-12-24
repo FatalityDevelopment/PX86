@@ -21,8 +21,11 @@ namespace PX86
         private const int LiveRows = 9;
         private static readonly UIRect LiveTab1 = new(23, 12, 162, 32);
         private static readonly UIRect LiveTab2 = new(191, 12, 162, 32);
-        private static readonly UIRect LiveFirst = new(232, 416, 130, 28);
         private static readonly UIRect LiveSecond = new(367, 416, 120, 28);
+        private static readonly UIRect LiveInsert = new(22, 416, 112, 28);
+        private static readonly UIRect LiveEject = new(139, 416, 112, 28);
+        private static readonly UIRect LiveSwap = new(256, 416, 132, 28);
+        private static readonly UIRect LiveHotSwap = new(393, 416, 112, 28);
         private static readonly UIRect LiveCancel = new(520, 416, 96, 28);
         private static readonly UIRect LiveBrowse = new(550, 93, 60, 32);
         private static readonly UIRect LiveCheck = new(32, 92, 184, 32);
@@ -91,6 +94,15 @@ namespace PX86
         private string SelectedDisc => settingsTab == 0 ?
             (liveSelected >= 0 && liveSelected < liveDiscs.Length ? liveDiscs[liveSelected].File : string.Empty) : liveFile;
 
+        // 2 Eject + Swap, 3 Hot-Swap, 5 Insert Disc, 6 Eject Disc
+        private bool DiscActionEnabled(int action)
+        {
+            if (livePending) return false;
+            bool inserted = !string.IsNullOrEmpty(GameConsole.ActiveConsole.MountedDiscPath);
+            bool selected = SelectedDisc.Length != 0;
+            return action == 6 ? inserted : selected && inserted == (action != 5);
+        }
+
         private static UIRect DiscRow(int row) => new(30, 72 + row * 34, 540, 32);
 
         private UIVulkanCanvas BuildLiveOverlay(int width, int height)
@@ -149,13 +161,14 @@ namespace PX86
             }
             canvas.DrawText(livePending ? "Applying…" : liveError, new UIRect(28, 384, 584, 25), 13, false, 0x00EFB06A, true);
             canvas.DrawLine(22, 413, 618, 413, 0x0066503A);
-            bool enabled = !livePending && (!disc || SelectedDisc.Length != 0);
             if (disc)
             {
-                canvas.DrawButton("Eject + Swap", LiveFirst, settingsHovered == 2, enabled, UIRenderContext.PanelButton);
-                canvas.DrawButton("Hot-Swap", LiveSecond, settingsHovered == 3, enabled, UIRenderContext.PanelButton);
+                canvas.DrawButton("Insert Disc", LiveInsert, settingsHovered == 5, DiscActionEnabled(5), UIRenderContext.PanelButton);
+                canvas.DrawButton("Eject Disc", LiveEject, settingsHovered == 6, DiscActionEnabled(6), UIRenderContext.PanelButton);
+                canvas.DrawButton("Eject + Swap", LiveSwap, settingsHovered == 2, DiscActionEnabled(2), UIRenderContext.PanelButton);
+                canvas.DrawButton("Hot-Swap", LiveHotSwap, settingsHovered == 3, DiscActionEnabled(3), UIRenderContext.PanelButton);
             }
-            else canvas.DrawButton("Apply", LiveSecond, settingsHovered == 3, enabled, UIRenderContext.PanelButton);
+            else canvas.DrawButton("Apply", LiveSecond, settingsHovered == 3, !livePending, UIRenderContext.PanelButton);
             canvas.DrawButton("Cancel", LiveCancel, settingsHovered == 4, !livePending, UIRenderContext.PanelButton);
             return liveCanvas;
         }
@@ -168,8 +181,10 @@ namespace PX86
             if (canvas.HitTest(LiveCancel, x, y)) return 4;
             if (liveOverlay == 1)
             {
-                if (SelectedDisc.Length != 0 && canvas.HitTest(LiveFirst, x, y)) return 2;
-                if (SelectedDisc.Length != 0 && canvas.HitTest(LiveSecond, x, y)) return 3;
+                if (canvas.HitTest(LiveInsert, x, y)) return DiscActionEnabled(5) ? 5 : -1;
+                if (canvas.HitTest(LiveEject, x, y)) return DiscActionEnabled(6) ? 6 : -1;
+                if (canvas.HitTest(LiveSwap, x, y)) return DiscActionEnabled(2) ? 2 : -1;
+                if (canvas.HitTest(LiveHotSwap, x, y)) return DiscActionEnabled(3) ? 3 : -1;
                 if (settingsTab == 1) return canvas.HitTest(LiveBrowse, x, y) ? 10 : -1;
                 if (canvas.HitTest(LiveUp, x, y)) return 20;
                 if (canvas.HitTest(LiveDown, x, y)) return 21;
@@ -220,16 +235,17 @@ namespace PX86
                     liveError = "Another console command is pending.";
                 }
             }
-            else if (clicked is 2 or 3)
+            else if (clicked is 2 or 3 or 5 or 6)
             {
                 bool disc = liveOverlay == 1;
-                string value = disc ? SelectedDisc : (liveInserted ? "1" : "0") + livePort;
-                if (disc && (!IsDiscFile(value) || !File.Exists(value))) { liveError = "Disc image not found or unsupported."; return; }
-                var command = disc ? (clicked == 2 ? CrossThreadCMD.CMD.EjectSwapDisc : CrossThreadCMD.CMD.HotSwapDisc) : CrossThreadCMD.CMD.ControllerPadState;
+                bool hotSwap = clicked == 3; // the others open the tray
+                string value = clicked == 6 ? string.Empty : disc ? SelectedDisc : (liveInserted ? "1" : "0") + livePort;
+                if (disc && clicked != 6 && (!IsDiscFile(value) || !File.Exists(value))) { liveError = "Disc image not found or unsupported."; return; }
+                var command = disc ? (hotSwap ? CrossThreadCMD.CMD.HotSwapDisc : CrossThreadCMD.CMD.EjectSwapDisc) : CrossThreadCMD.CMD.ControllerPadState;
                 liveResult = null;
                 livePending = true;
                 bool sent = GameConsole.ActiveConsole.LiveControlsPaused
-                    ? CrossThreadCMD.SendUI(disc ? (clicked == 2 ? "eject_swap_disc" : "hot_swap_disc") : "controller_pad_state", value)
+                    ? CrossThreadCMD.SendUI(disc ? (hotSwap ? "hot_swap_disc" : "eject_swap_disc") : "controller_pad_state", value)
                     : CrossThreadCMD.SendGame(command, value);
                 if (!sent) { livePending = false; liveError = "Another console command is pending."; }
             }

@@ -616,7 +616,7 @@ namespace PX86.PS2Emulator
 
         public bool SwapDisc(string file, bool eject)
         {
-            if (!initialized || string.IsNullOrWhiteSpace(file)) return false;
+            if (!initialized || (!eject && string.IsNullOrWhiteSpace(file))) return false;
             if (!hw.cdvd.SwapDisc(file, eject))
             {
                 error = "Unable to mount PlayStation 2 disc: " + file;

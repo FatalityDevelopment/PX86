@@ -195,12 +195,12 @@ namespace PX86.XBOXEmulator
         public bool SwapDisc(string file, bool eject)
         {
             string path = file;
-            if (!initialized || GameDB.ResolveXboxISO(path) == null)
+            if (!initialized || (path.Length == 0 ? !eject : GameDB.ResolveXboxISO(path) == null))
             { error = "Invalid or inaccessible Xbox disc image."; return false; }
             if (hw.ide.MountDVD(path, eject) < 0) { error = hw.ide.LastError; return false; }
             mountedDiscPath = path;
             gameTitle = Path.GetFileNameWithoutExtension(path);
-            gs.SetCaptionPlaying("[XBOX] " + gameTitle);
+            gs.SetCaptionPlaying(path.Length == 0 ? "[XBOX]" : "[XBOX] " + gameTitle);
             SidePanel.SetActiveGameFileName(path);
             error = string.Empty;
             return true;

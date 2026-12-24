@@ -32,7 +32,8 @@ namespace PX86.GCEmulator.HWController
             PI.ClearInterrupt(PI.IRQ.DI);
         }
 
-        public static bool SetDisc(string path)
+        // A hot swap leaves the drive as it is: only what it reads changes.
+        public static bool SetDisc(string path, bool hotSwap = false)
         {
             GCM? next = null;
             try
@@ -47,6 +48,8 @@ namespace PX86.GCEmulator.HWController
             }
             Disc?.Dispose();
             Disc = next;
+            LastError = string.Empty;
+            if (hotSwap) return true;
             RemainingCycles = 0;
             if ((RAM.HW_REGS[CONTROL] & 1) != 0)
             {
@@ -61,7 +64,6 @@ namespace PX86.GCEmulator.HWController
                 PI.SetInterrupt(PI.IRQ.DI);
             else
                 PI.ClearInterrupt(PI.IRQ.DI);
-            LastError = string.Empty;
             return true;
         }
 

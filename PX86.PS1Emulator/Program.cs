@@ -137,7 +137,7 @@ namespace PX86.PS1Emulator
 
         public bool SwapDisc(string file, bool eject)
         {
-            if (!initialized || string.IsNullOrWhiteSpace(file)) return false;
+            if (!initialized || (!eject && string.IsNullOrWhiteSpace(file))) return false;
             if (!hw.cdrom.SwapDisc(file, eject))
             {
                 ErrorMessageString = hw.cdrom.LastError;

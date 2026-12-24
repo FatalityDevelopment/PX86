@@ -218,6 +218,8 @@ namespace PX86
         bool EjectGame() => false;
         string? MountedDiscPath => null;
         bool LiveControlsPaused => false;
+        // While it runs. eject: through the tray, where an empty file only takes the disc out.
+        // Otherwise the console is not told.
         bool SwapDisc(string file, bool eject) => false;
         (bool Inserted, int Port) ControllerPadState => (false, 1);
         bool SetControllerPadState(bool inserted, int port) => false;

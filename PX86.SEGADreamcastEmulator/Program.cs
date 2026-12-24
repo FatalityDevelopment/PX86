@@ -167,7 +167,7 @@ namespace PX86.SEGADreamcastEmulator
 
         public bool SwapDisc(string file, bool eject)
         {
-            if (!initialized || string.IsNullOrWhiteSpace(file)) return false;
+            if (!initialized || (!eject && string.IsNullOrWhiteSpace(file))) return false;
             if (!hw.disc.Mount(file, true))
             {
                 ErrorMessageString = hw.disc.Error;

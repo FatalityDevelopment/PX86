@@ -1670,6 +1670,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly List<GpuPageCopy> gpuPageCopies = new(32);
         private VkPipeline rawImageImportPipeline;
         private VkPipeline depthImportPipeline;
+        private VkPipeline depthToColorPipeline, colorToDepthPipeline;
         private VkDescriptorSet importDescriptorSet;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3111,6 +3112,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 (VkShaders.VramDepthImportFrag, "vram_depth_import.frag", VkShaderKind.Fragment),
                 (VkShaders.GpuPageCopyFrag, "gpu_page_copy.frag", VkShaderKind.Fragment),
                 (VkShaders.ViewConvertFrag, "view_convert.frag", VkShaderKind.Fragment),
+                (VkShaders.DepthToColorFrag, "depth_to_color.frag", VkShaderKind.Fragment),
+                (VkShaders.ColorToDepthFrag, "color_to_depth.frag", VkShaderKind.Fragment),
             ]);
             ShaderBuild.Run(shaders.Count, Environment.ProcessorCount, 10, i =>
                 ShadercNative.Compile(shaders[i].Source, shaders[i].Name, shaders[i].Kind));
@@ -3976,7 +3979,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         [SkipLocalsInit]
         private bool AddTranslatedDirtyBlocks(VkDepthTarget target,
             uint writeBaseBytes, uint writeWidthPixels, uint writePsm,
-            int x, int y, int w, int h){
+            int x, int y, int w, int h, VkColorTarget gpuSource = null){
             if (w <= 0 || h <= 0 ||
                 !TryGetSurfaceBlockGeometry(writePsm, out byte[] srcBx, out byte[] srcBy,
                     out int srcBlockW, out int srcBlockH) ||
@@ -4011,7 +4014,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     SrcX0 = dx0,
                     SrcY0 = dy0,
                     Rgb = true,
-                    Alpha = true
+                    Alpha = true,
+                    GpuSource = writePsm == target.Psm ? gpuSource : null
                 });
                 return true;
             }
@@ -8457,7 +8461,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 oldExtent.Width == width && oldExtent.Height > height &&
                 oldExtent.MaxDrawnY <= height && oldExtent.DisplayHeight <= height &&
                 oldExtent.ResolveY1 <= height;
-            if (DrawTargetsCurrent() && !trimOverhang)
+            // Primitives that leave their provisional container need a view of their own: the
+            // container still matches this same request, so it must not count as current.
+            if (!bypassContainerOnce && DrawTargetsCurrent() && !trimOverhang)
                 return;
             FlushLaneRun();
 
@@ -8906,6 +8912,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 presentAliases[alias] = null;
                 presentAliasSignatures[alias] = 0;
             }
+            ReleaseDepthTextureImage();
             boundColor = null;
             boundDepth = null;
             boundColorKey = uint.MaxValue;
@@ -13103,7 +13110,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     texSource = ResolveCachedTargetTextureSource(drawCfg.TexBaseBytes,
                         flushTexWidth, flushTexPsm, coverageW, coverageH,
                         requireTextureAlpha, out texSourceX, out texSourceY);
+                // A filtered palette read looks every texel up before the filter: the shader's
+                // enhanced-resolution fetch does; at native resolution GS memory is as good.
                 bool highLaneLinear = texSource != null && IsHighLanePsm(flushTexPsm) &&
+                    VkSurfaceCache.RenderScale <= 1f &&
                     (currentMmag != 0u || currentMmin == 1u || currentMmin == 4u || currentMmin == 5u);
                 if (highLaneLinear && texSource != null)
                 {
@@ -13144,6 +13154,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                         }
                     }
                 }
+
+                // No colour target holds a Z-format texture: the Z buffer itself does, at the
+                // internal resolution. Nearest only (a filter would mix bytes of Z values).
+                if (texSource == null && VkSurfaceCache.RenderScale > 1f && IsDepthPsm(flushTexPsm) &&
+                    !coverageLinear && !mipMappedTexture && cacheTextureRegion && !textureShuffle && texOverlay == null)
+                    texSource = ResidentDepthTexture(drawCfg.TexBaseBytes, flushTexWidth, flushTexPsm, coverageW, coverageH);
             }
 
             VkDecodedTexture decoded = null;
@@ -15632,11 +15648,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             EnsureImportPipeline(false, false, 1);
             EnsureGpuPageCopyPipeline(1);
             EnsureGpuPageCopyPipeline(1, convert: true);
-            ShaderBuild.Run(14 * 3 + 2, PrebuildCompilers, 10, i =>
+            ShaderBuild.Run(14 * 3 + 4, PrebuildCompilers, 10, i =>
             {
                 byte channels = (byte)(2 + i / 3);
                 if (i == 42) EnsureRawImageImportPipeline();
                 else if (i == 43) EnsureDepthImportPipeline();
+                else if (i == 44) EnsureDepthColorPipeline(ref depthToColorPipeline, toDepth: false);
+                else if (i == 45) EnsureDepthColorPipeline(ref colorToDepthPipeline, toDepth: true);
                 else if (i % 3 == 0) EnsureImportPipeline(false, false, channels);
                 else EnsureGpuPageCopyPipeline(channels, convert: i % 3 == 2);
             });
@@ -16930,6 +16948,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 presentAliases[alias] = null;
                 presentAliasSignatures[alias] = 0;
             }
+            ReleaseDepthTextureImage();
             boundColor = null;
             boundDepth = null;
             boundColorKey = uint.MaxValue;
@@ -17689,6 +17708,199 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             return rawImageImportPipeline;
+        }
+
+        // Fullscreen conversions between a Z image and a colour image of the same GS pixels
+        // (DepthToColorFrag, ColorToDepthFrag). The layout is the page copies'.
+        private VkPipeline EnsureDepthColorPipeline(ref VkPipeline pipeline, bool toDepth)
+        {
+            if (pipeline != VkPipeline.Null)
+                return pipeline;
+            if (gpuPageCopyLayout == VkPipelineLayout.Null)
+                EnsureGpuPageCopyPipeline(1);
+
+            var api = device.Api;
+            VkShaderModule vert = CreateShaderModule(ShadercNative.Compile(VkShaders.PresentVert, "present.vert", VkShaderKind.Vertex));
+            VkShaderModule frag = CreateShaderModule(toDepth
+                ? ShadercNative.Compile(VkShaders.ColorToDepthFrag, "color_to_depth.frag", VkShaderKind.Fragment)
+                : ShadercNative.Compile(VkShaders.DepthToColorFrag, "depth_to_color.frag", VkShaderKind.Fragment));
+            try
+            {
+                fixed (byte* entryPoint = "main\0"u8)
+                {
+                    var stages = stackalloc VkPipelineShaderStageCreateInfo[2];
+                    stages[0] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Vertex, module = vert, pName = entryPoint };
+                    stages[1] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = frag, pName = entryPoint };
+                    var vertexInput = new VkPipelineVertexInputStateCreateInfo();
+                    var inputAssembly = new VkPipelineInputAssemblyStateCreateInfo { topology = VkPrimitiveTopology.TriangleList };
+                    var viewportState = new VkPipelineViewportStateCreateInfo { viewportCount = 1, scissorCount = 1 };
+                    var rasterization = new VkPipelineRasterizationStateCreateInfo
+                    {
+                        polygonMode = VkPolygonMode.Fill,
+                        cullMode = VkCullModeFlags.None,
+                        frontFace = VkFrontFace.CounterClockwise,
+                        lineWidth = 1.0f,
+                    };
+                    var multisample = new VkPipelineMultisampleStateCreateInfo { rasterizationSamples = VkSampleCountFlags.Count1 };
+                    var depthStencil = new VkPipelineDepthStencilStateCreateInfo
+                    {
+                        depthTestEnable = toDepth,
+                        depthWriteEnable = toDepth,
+                        depthCompareOp = VkCompareOp.Always,
+                    };
+                    var blendAttachment = new VkPipelineColorBlendAttachmentState { colorWriteMask = VkColorComponentFlags.All };
+                    var colorBlend = new VkPipelineColorBlendStateCreateInfo
+                    {
+                        attachmentCount = toDepth ? 0u : 1u,
+                        pAttachments = &blendAttachment,
+                    };
+                    var dynamicStates = stackalloc VkDynamicState[2] { VkDynamicState.Viewport, VkDynamicState.Scissor };
+                    var dynamicState = new VkPipelineDynamicStateCreateInfo { dynamicStateCount = 2, pDynamicStates = dynamicStates };
+                    VkFormat colorFormat = VkSurfaceCache.ColorFormat;
+                    var renderingCreate = toDepth
+                        ? new VkPipelineRenderingCreateInfo { depthAttachmentFormat = VkSurfaceCache.DepthFormat }
+                        : new VkPipelineRenderingCreateInfo { colorAttachmentCount = 1, pColorAttachmentFormats = &colorFormat };
+                    var pipelineInfo = new VkGraphicsPipelineCreateInfo
+                    {
+                        pNext = &renderingCreate,
+                        stageCount = 2,
+                        pStages = stages,
+                        pVertexInputState = &vertexInput,
+                        pInputAssemblyState = &inputAssembly,
+                        pViewportState = &viewportState,
+                        pRasterizationState = &rasterization,
+                        pMultisampleState = &multisample,
+                        pDepthStencilState = &depthStencil,
+                        pColorBlendState = &colorBlend,
+                        pDynamicState = &dynamicState,
+                        layout = gpuPageCopyLayout,
+                    };
+                    CheckResult(api.vkCreateGraphicsPipeline(pipelineCache, pipelineInfo, out pipeline),
+                        "vkCreateGraphicsPipeline(depth-color)");
+                }
+            }
+            finally
+            {
+                api.vkDestroyShaderModule(vert);
+                api.vkDestroyShaderModule(frag);
+            }
+            return pipeline;
+        }
+
+        private void DrawDepthColorConversion(VkCommandBuffer cmd, VkPipeline pipeline, VkImageView source,
+            uint psm, int width, int height, int x0, int y0, int x1, int y1)
+        {
+            var api = device.Api;
+            BindAuxiliaryGraphicsPipeline(cmd, pipeline);
+            PhysViewport(cmd, 0, 0, width, height);
+            VkDescriptorSet set = GetOrCreateRtTexSet(source, linearFilter: false);
+            api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, gpuPageCopyLayout, 0, 1, &set, 0, null);
+            PhysScissor(cmd, x0, y0, x1 - x0, y1 - y0);
+            var push = new GpuPageCopyPush { Scale = VkSurfaceCache.RenderScale, Pad = psm };
+            api.vkCmdPushConstants(cmd, gpuPageCopyLayout, VkShaderStageFlags.Fragment, 0, (uint)sizeof(GpuPageCopyPush), &push);
+            api.vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+
+        // The Z image a Z-format texture last read, as a colour image (DepthToColorFrag):
+        // made once per change of the Z image, not once per draw reading it.
+        private VkColorTarget depthTextureImage;
+        private VkDepthTarget depthTextureOf;
+        private int depthTextureVersion;
+
+        private void ReleaseDepthTextureImage()
+        {
+            if (depthTextureImage != null)
+                surfaces.RetireDetachedColor(depthTextureImage);
+            depthTextureImage = null;
+            depthTextureOf = null;
+        }
+
+        // A Z buffer read back as a texture in its own format, base and pitch: its pixels at
+        // the internal resolution. Through GS memory the read has one value per GS pixel, and
+        // whatever is masked by it (depth of field, fog, outlines) gets native-resolution
+        // edges over an enhanced picture. Null: read GS memory.
+        private VkColorTarget ResidentDepthTexture(uint baseBytes, uint pitch, uint psm, int width, int height)
+        {
+            if (!surfaces.TryGetDepthExact(baseBytes, pitch, psm, out VkDepthTarget depth) ||
+                !depth.Initialized || depth.Psm != psm || width > depth.Width || height > depth.Height ||
+                depth.PhysWidth != VkSurfaceCache.Phys(depth.Width) || depth.PhysHeight != VkSurfaceCache.Phys(depth.Height))
+                return null;
+            UpdateTargetIfDirty(depth);
+            depth.Age = 0;
+            if (depthTextureImage != null && ReferenceEquals(depthTextureOf, depth) &&
+                depthTextureVersion == depth.ContentVersion &&
+                depthTextureImage.Width == depth.Width && depthTextureImage.Height == depth.Height)
+                return depthTextureImage;
+
+            EndRenderingIfOpen();
+            if (depthTextureImage == null || depthTextureImage.Width != depth.Width || depthTextureImage.Height != depth.Height)
+            {
+                ReleaseDepthTextureImage();
+                depthTextureImage = surfaces.CreateDetachedColor(baseBytes, depth.Width, depth.Height, pitch, psm,
+                    device.CurrentCommandBuffer);
+            }
+            VkColorTarget image = depthTextureImage;
+            image.BaseBytes = baseBytes;
+            image.Fbw = pitch;
+            image.Psm = psm;
+            depthTextureOf = depth;
+            depthTextureVersion = depth.ContentVersion;
+
+            var api = device.Api;
+            VkCommandBuffer cmd = device.CurrentCommandBuffer;
+            const VkImageAspectFlags depthStencil = VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil;
+            const VkPipelineStageFlags2 depthTests = VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests;
+            device.ImageBarrier(depth.Image, VkImageLayout.General, VkImageLayout.General,
+                depthTests, VkAccessFlags2.DepthStencilAttachmentWrite,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead, depthStencil);
+            device.ImageBarrier(image.Image, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite);
+            var attachment = new VkRenderingAttachmentInfo
+            {
+                imageView = image.View,
+                imageLayout = VkImageLayout.General,
+                loadOp = VkAttachmentLoadOp.DontCare,
+                storeOp = VkAttachmentStoreOp.Store,
+            };
+            var rendering = new VkRenderingInfo
+            {
+                renderArea = new VkRect2D(0, 0, (uint)image.PhysWidth, (uint)image.PhysHeight),
+                layerCount = 1,
+                colorAttachmentCount = 1,
+                pColorAttachments = &attachment,
+            };
+            VkGsDevice.CmdRenderPassCount++;
+            api.vkCmdBeginRendering(cmd, &rendering);
+            DrawDepthColorConversion(cmd, EnsureDepthColorPipeline(ref depthToColorPipeline, toDepth: false),
+                depth.DepthReadView, psm, image.Width, image.Height, 0, 0, image.Width, image.Height);
+            api.vkCmdEndRendering(cmd);
+            device.ImageBarrier(image.Image, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
+            // The next Z write waits for this read.
+            device.ImageBarrier(depth.Image, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.None,
+                depthTests, VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite, depthStencil);
+            return image;
+        }
+
+        // The colour target a pending write of a Z image came from, while it still holds that
+        // write at the internal resolution: same format, base and pitch, nothing newer waiting
+        // to be imported into it there. Else the write is read from GS memory.
+        private static bool DepthRectFromColor(VkDepthTarget depth, in DirtyRect rect)
+        {
+            VkColorTarget source = rect.GpuSource;
+            return VkSurfaceCache.RenderScale > 1f && source != null && source.Initialized &&
+                !source.AliasPending && !source.AliasWhole &&
+                source.BaseBytes == depth.BaseBytes && source.Psm == depth.Psm &&
+                Math.Max(64u, source.Fbw) == Math.Max(64u, depth.Fbw) &&
+                source.PhysWidth == VkSurfaceCache.Phys(source.Width) &&
+                source.PhysHeight == VkSurfaceCache.Phys(source.Height) &&
+                rect.X1 <= source.Width && rect.Y1 <= source.Height &&
+                source.MissingValidChannels(rect.X0, rect.Y0, rect.X1, rect.Y1,
+                    (byte)(depth.Psm == GSPsm.PSMZ24 ? 7 : 15)) == 0 &&
+                !DirtyRectsReach(source, rect.X0, rect.Y0, rect.X1, rect.Y1);
         }
 
         private VkPipeline EnsureDepthImportPipeline()
@@ -19810,7 +20022,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     int before = t.DirtyVersion;
                     if (!t.AliasSkip.Covers(before, key, null, x, y, x + w, y + h))
                     {
-                        if (!AddTranslatedDirtyBlocks(t, color.BaseBytes, colorPitch, color.Psm, x, y, w, h) &&
+                        if (!AddTranslatedDirtyBlocks(t, color.BaseBytes, colorPitch, color.Psm, x, y, w, h, color) &&
                             !AddTouchedPagesDirty(t, color.BaseBytes, colorPitch, color.Psm, x, y, w, h))
                             t.AliasWhole = true;
                         else
@@ -20189,6 +20401,28 @@ namespace PX86.PS2Emulator.GS.Vulkan
             EndRenderingIfOpen();
             hasBoundDrawPipeline = false;
             EnsureVramFragmentReadable();
+            target.ContentVersion++;
+
+            // Every pending write is in GS memory by now, and a colour target still current for
+            // one holds the same values: the order of the rectangles does not matter, so those
+            // at the internal resolution go last, over what GS memory supplied.
+            int fromColor = 0;
+            for (int i = 0; i < dirty.Count; i++)
+            {
+                if (dirty[i].GpuSource == null)
+                    continue;
+                if (DepthRectFromColor(target, dirty[i]))
+                {
+                    fromColor++;
+                    BarrierTargetForSampling(dirty[i].GpuSource);
+                }
+                else
+                {
+                    DirtyRect native = dirty[i];
+                    native.GpuSource = null;
+                    dirty[i] = native;
+                }
+            }
 
             var api = device.Api;
             VkCommandBuffer cmd = device.CurrentCommandBuffer;
@@ -20230,7 +20464,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 DirtyRect d = dirty[i];
                 int x = d.X0, y = d.Y0;
                 int w = d.X1 - d.X0, h = d.Y1 - d.Y0;
-                if (w <= 0 || h <= 0)
+                if (w <= 0 || h <= 0 || d.GpuSource != null)
                     continue;
 
                 int cx = Math.Clamp(x, 0, target.Width - 1);
@@ -20251,6 +20485,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 api.vkCmdPushConstants(cmd, importPipelineLayout,
                     VkShaderStageFlags.Fragment, 0, (uint)sizeof(ImportPush), &push);
                 api.vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
+            for (int i = 0; i < dirty.Count && fromColor != 0; i++)
+            {
+                DirtyRect d = dirty[i];
+                if (d.GpuSource == null || d.X1 <= d.X0 || d.Y1 <= d.Y0)
+                    continue;
+                DrawDepthColorConversion(cmd, EnsureDepthColorPipeline(ref colorToDepthPipeline, toDepth: true),
+                    d.GpuSource.View, target.Psm, target.Width, target.Height, d.X0, d.Y0, d.X1, d.Y1);
             }
 
             api.vkCmdEndRendering(cmd);
@@ -20719,6 +20961,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             if (rawImageImportPipeline != VkPipeline.Null) { api.vkDestroyPipeline(rawImageImportPipeline); rawImageImportPipeline = VkPipeline.Null; }
             if (depthImportPipeline != VkPipeline.Null) { api.vkDestroyPipeline(depthImportPipeline); depthImportPipeline = VkPipeline.Null; }
+            if (depthToColorPipeline != VkPipeline.Null) { api.vkDestroyPipeline(depthToColorPipeline); depthToColorPipeline = VkPipeline.Null; }
+            if (colorToDepthPipeline != VkPipeline.Null) { api.vkDestroyPipeline(colorToDepthPipeline); colorToDepthPipeline = VkPipeline.Null; }
             if (importPipelineLayout != VkPipelineLayout.Null) { api.vkDestroyPipelineLayout(importPipelineLayout); importPipelineLayout = VkPipelineLayout.Null; }
             if (importSetLayout != VkDescriptorSetLayout.Null) { api.vkDestroyDescriptorSetLayout(importSetLayout); importSetLayout = VkDescriptorSetLayout.Null; }
             if (depthResolvePipeline != VkPipeline.Null) { api.vkDestroyPipeline(depthResolvePipeline); depthResolvePipeline = VkPipeline.Null; }
@@ -20747,6 +20991,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 presentAliases[alias] = null;
                 presentAliasSignatures[alias] = 0;
             }
+            ReleaseDepthTextureImage();
             surfaces?.Dispose();
             surfaces = null;
             vertexRing?.Dispose();

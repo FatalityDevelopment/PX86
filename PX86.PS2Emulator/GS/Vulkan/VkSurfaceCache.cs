@@ -1122,6 +1122,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public bool DrawnSinceResolve;
         public int ResolveX0, ResolveY0, ResolveX1, ResolveY1;
         public readonly List<ResolveRegion> ResolveRegions = new(32);
+        // Bumped on every write to the image (draws, imports): what was made from it is
+        // current while this stands.
+        public int ContentVersion;
 
         public void AddDirtyRect(DirtyRect rect)
         {
@@ -1137,6 +1140,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (x1 <= x0 || y1 <= y0)
                 return;
 
+            ContentVersion++;
             ResolveRegion.Add(ResolveRegions, x0, y0, x1, y1, 15);
             if (!DrawnSinceResolve)
             {
