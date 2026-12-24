@@ -1,231 +1,211 @@
 <p align="center">
-  <img src="PX86/Resources/PlainLogo3.png" alt="PX86 Emulator">
+  <img src="PX86/Resources/PlainLogo3.png" alt="PX86 Emulator" width="480">
 </p>
 
 <h1 align="center">PX86 Emulator<br><sub>Play Natively</sub></h1>
 
-**PX86 Emulator** brings your favorite retro games back to life through a collection of console emulators developed together and connected through one unified user interface. Written in **C# / .NET 10**, PX86 aims to make playing, organizing, and managing classic games feel as straightforward as using a modern-day console.
-
-Your games, console settings, controls, and in-game options are all available from the same environment. Pick up a familiar favorite, explore another system, or adjust your setup without switching between separate emulator applications.
-
 <p align="center">
-  <a href="Screenshots/boot_splash.png"><img src="Screenshots/boot_splash.png" alt="PX86 Emulator startup screen" width="720"></a>
-</p>
-
-> **Work in progress:** PX86 is under active development. Available features and game compatibility vary as the emulators continue to evolve.
-
-## One interface, every system
-
-### Your game library
-
-PX86 brings your entire game collection together through a consistent library interface, making it easy to browse, organize, and manage your favorite titles across different systems.
-
-Each game maintains its own information and play history. PX86 automatically tracks how many times you've played a title and your total gameplay hours, giving you a record of the time spent enjoying your collection.
-
-<p align="center">
-  <a href="Screenshots/menu_ps2.png"><img src="Screenshots/menu_ps2.png" alt="PX86 game library in list view" width="720"></a>
-</p>
-
-The same familiar navigation and library features remain available across every system, creating a seamless experience without juggling separate applications.
-
-<p align="center">
-  <a href="Screenshots/menu_n64.png"><img src="Screenshots/menu_n64.png" alt="The same PX86 library interface displaying another system" width="720"></a>
-</p>
-
-### Choose how you browse
-
-Prefer a detailed list, or would you rather browse by box art? PX86 provides different library viewing layouts, including cover-focused and carousel-style views, so you can arrange how your games are presented without changing how the interface works.
-
-<p align="center">
-  <a href="Screenshots/menu_ps2_2.png"><img src="Screenshots/menu_ps2_2.png" alt="Cover-focused carousel library layout" width="720"></a>
+  <strong>Fourteen consoles in one application, with one library, one set of controls and one interface.</strong>
 </p>
 
 <p align="center">
-  <a href="Screenshots/menu_gbc.png"><img src="Screenshots/menu_gbc.png" alt="Box-art-focused library view with game details and actions" width="720"></a>
-</p>
-
-## Your games, your settings
-
-### Game settings
-
-Each game has its own settings page for managing its title, cover artwork, expansion packs, and cheats or patches.
-
-<p align="center">
-  <a href="Screenshots/menu_gamesettings_ps2.png"><img src="Screenshots/menu_gamesettings_ps2.png" alt="Game-specific settings in PX86" width="720"></a>
-</p>
-
-### Console settings
-
-Configure each system from the same settings experience. Console-specific options are organized by category, keeping the controls relevant to that system together.
-
-<p align="center">
-  <a href="Screenshots/menu_consolesettings_ps2.png"><img src="Screenshots/menu_consolesettings_ps2.png" alt="Console configuration in the shared PX86 settings interface" width="720"></a>
-</p>
-
-### System settings
-
-The application-wide settings bring interface preferences, window configuration, networking, and debugging options into a central location.
-
-<p align="center">
-  <a href="Screenshots/menu_sys_settings.png"><img src="Screenshots/menu_sys_settings.png" alt="PX86 application-wide settings" width="720"></a>
-</p>
-
-## Stay in the game
-
-### In-game interface
-
-Open the in-game overlay for supported session controls and game, console, and system settings without leaving the familiar PX86 environment.
-
-<p align="center">
-  <a href="Screenshots/game_ps2_igmenu.png"><img src="Screenshots/game_ps2_igmenu.png" alt="PX86 in-game overlay with controls and settings" width="720"></a>
-</p>
-
-### Gameplay recording and streaming
-
-During gameplay, press **F10** to start or stop an MP4 recording. Press **F8** to start or stop a live stream. The windowed side panel also has **Record** and **Stream** buttons. Both outputs can run together and share one video and audio encoder.
-
-Open **System Settings → Gameplay** to change the recording folder, shortcuts, resolution (720p or 1080p), frame rate (30 or 60 fps) and video bitrate. Recordings default to the `Recordings` folder under the application directory. For live streaming, copy the RTMP or RTMPS server address and the separate stream key from your streaming dashboard, then apply the settings. Both fields are kept only for the current PX86 session. Leave them blank for local recording.
-
-PX86 uses Vulkan Video H.264 on the game renderer's device and encodes the game mix as 48 kHz stereo AAC-LC. Capture requires a compatible video encode queue and a readable presentation image. If unavailable, capture stays off and gameplay continues. Busy encoders skip capture frames. A slow stream can stop independently of a local recording.
-
-### Debugging and performance monitoring
-
-PX86 includes runtime diagnostics and performance metrics to help inspect emulator behavior, track down problems, and monitor execution while games are running. The live performance display also showcases the speed PX86 can achieve when running demanding titles—not just whether a game starts, but how well it performs.
-
-### Memory inspection and disassembly
-
-The built-in debugger provides memory inspection in assembly and aligned data views. The assembly view shows instruction addresses and decoded operations, while the aligned byte view places hexadecimal data alongside its corresponding text representation.
-
-<p align="center">
-  <a href="Screenshots/debugger_ram_asm.png"><img src="Screenshots/debugger_ram_asm.png" alt="PX86 debugger memory view showing instruction disassembly" width="720"></a>
+  <a href="#supported-systems">Systems</a> ·
+  <a href="#games-in-action">Games</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#the-px86-ps2-bios">PS2 BIOS</a> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#for-developers">For developers</a> ·
+  <a href="#license">License</a>
 </p>
 
 <p align="center">
-  <a href="Screenshots/debugger_byteview.png"><img src="Screenshots/debugger_byteview.png" alt="PX86 debugger displaying hexadecimal memory bytes and their text representation" width="720"></a>
+  <a href="Screenshots/ui/library.png"><img src="Screenshots/ui/library.png" alt="The PX86 library with the console carousel on PlayStation 2" width="860"></a>
 </p>
 
-### Processor inspection
+PX86 is a collection of console emulators for Windows, written from the ground up in C# on .NET 10 with Vulkan graphics. The emulators are developed together and share the same library, settings, save states, recording and debugger, so moving from a Game Boy cartridge to an Xbox disc feels like switching channels.
 
-Processor views pair live instruction disassembly with register values for the selected CPU. The screenshots below show the PlayStation 2 EE register view and an N64 development session with its debugger open alongside gameplay.
+**13 of the 14 systems start games without any original firmware.** PlayStation 2 comes with PX86's own open source BIOS. Only the Xbox needs a file from the original console.
 
-<p align="center">
-  <a href="Screenshots/debugger_ee.png"><img src="Screenshots/debugger_ee.png" alt="PX86 debugger showing PlayStation 2 EE processor registers and disassembly" width="720"></a>
-</p>
+> **Work in progress:** PX86 is under active development. Compatibility and speed vary by system and by game.
 
-<p align="center">
-  <a href="Screenshots/debugger_n64.png"><img src="Screenshots/debugger_n64.png" alt="Nintendo 64 gameplay displayed alongside the PX86 debugger" width="720"></a>
-</p>
+## Supported systems
 
-### Live performance metrics
+| System | Processor emulation | Render size | Firmware | Game files |
+| --- | --- | --- | --- | --- |
+| **PlayStation 2** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-ps2-bios) included | `.iso` `.bin` `.img` `.elf` |
+| **Xbox** | Recompiler | Up to 4K | **Original BIOS required** | `.iso` `.xiso` `.xbe` |
+| **GameCube** | Recompiler | Up to 4K | Built in | `.iso` `.gcm` `.dol` |
+| **Dreamcast** | Recompiler | Up to 4K | Built in | `.gdi` `.cue` `.iso` `.chd` `.elf` |
+| **Nintendo 64** | Recompiler | Up to 4K | None needed | `.z64` `.n64` `.v64` |
+| **PlayStation** | Interpreter | Up to 4K | Built in | `.cue` `.iso` `.img` `.chd` `.exe` |
+| **Saturn** | Interpreter | Up to 4K | Built in | `.cue` `.iso` `.chd` |
+| **Nintendo DS** | Interpreter | Up to 4K (3D graphics) | Built in | `.nds` |
+| **Game Boy Advance** | Interpreter | Multiples of native | Built in | `.gba` `.agb` `.mb` |
+| **Super Nintendo** | Interpreter | Native | None needed | `.sfc` `.smc` `.fig` `.swc` |
+| **Genesis** | Interpreter | Native | None needed | `.md` `.gen` `.bin` |
+| **Nintendo (NES)** | Interpreter | Native | None needed | `.nes` |
+| **Game Boy Color** | Interpreter | Native | None needed | `.gbc` `.gb` |
+| **Game Boy** | Interpreter | Native | None needed | `.gb` `.sgb` |
 
-The performance display provides runtime information while a game is running, complementing the debugger's instruction and memory views.
-
-<p align="center">
-  <a href="Screenshots/game_metrics_ps2.png"><img src="Screenshots/game_metrics_ps2.png" alt="Gameplay with live emulator debugging and performance metrics" width="720"></a>
-</p>
+- **Recompiler** means the console's main processor code is translated to x86-64 while the game runs. An interpreter can be selected instead, except on Xbox.
+- **Built in** means PX86 has its own replacement for the console's firmware. You can still use your own BIOS files, and features such as the console's own menu need them.
 
 ## Games in action
 
-From the library to actual gameplay, PX86 brings different generations of games into the same experience. These are captures from development builds, showing games running through the interface rather than a separate application for every system.
+Every picture was taken in PX86. Systems with a render size setting are shown at QHD (1440p), except Game Boy Advance, which is at native size.
+
+| PlayStation 2 | PlayStation 2 | Xbox |
+| :---: | :---: | :---: |
+| <a href="Screenshots/games/ps2_need_for_speed_underground_2.jpg"><img src="Screenshots/games/ps2_need_for_speed_underground_2.jpg" alt="Need for Speed: Underground 2" width="280"></a><br><sub>Need for Speed: Underground 2</sub> | <a href="Screenshots/games/ps2_tekken_5.jpg"><img src="Screenshots/games/ps2_tekken_5.jpg" alt="Tekken 5" width="280"></a><br><sub>Tekken 5</sub> | <a href="Screenshots/games/xbox_conker_live_and_reloaded.jpg"><img src="Screenshots/games/xbox_conker_live_and_reloaded.jpg" alt="Conker: Live &amp; Reloaded" width="280"></a><br><sub>Conker: Live &amp; Reloaded</sub> |
+| **GameCube** | **Dreamcast** | **Nintendo 64** |
+| <a href="Screenshots/games/gamecube_wind_waker.jpg"><img src="Screenshots/games/gamecube_wind_waker.jpg" alt="The Legend of Zelda: The Wind Waker" width="280"></a><br><sub>Zelda: The Wind Waker</sub> | <a href="Screenshots/games/dreamcast_rayman_2.jpg"><img src="Screenshots/games/dreamcast_rayman_2.jpg" alt="Rayman 2: The Great Escape" width="280"></a><br><sub>Rayman 2: The Great Escape</sub> | <a href="Screenshots/games/n64_ocarina_of_time.jpg"><img src="Screenshots/games/n64_ocarina_of_time.jpg" alt="The Legend of Zelda: Ocarina of Time" width="280"></a><br><sub>Zelda: Ocarina of Time</sub> |
+| **PlayStation** | **Saturn** | **Nintendo DS** |
+| <a href="Screenshots/games/ps1_final_fantasy_vii.jpg"><img src="Screenshots/games/ps1_final_fantasy_vii.jpg" alt="Final Fantasy VII" width="280"></a><br><sub>Final Fantasy VII</sub> | <a href="Screenshots/games/saturn_sega_rally.jpg"><img src="Screenshots/games/saturn_sega_rally.jpg" alt="Sega Rally Championship" width="280"></a><br><sub>Sega Rally Championship</sub> | <a href="Screenshots/games/nds_phantom_hourglass.jpg"><img src="Screenshots/games/nds_phantom_hourglass.jpg" alt="The Legend of Zelda: Phantom Hourglass" width="280"></a><br><sub>Zelda: Phantom Hourglass</sub> |
+| **Super Nintendo** | **Genesis** | **Nintendo (NES)** |
+| <a href="Screenshots/games/snes_donkey_kong_country.jpg"><img src="Screenshots/games/snes_donkey_kong_country.jpg" alt="Donkey Kong Country" width="280"></a><br><sub>Donkey Kong Country</sub> | <a href="Screenshots/games/genesis_sonic_2.jpg"><img src="Screenshots/games/genesis_sonic_2.jpg" alt="Sonic the Hedgehog 2" width="280"></a><br><sub>Sonic the Hedgehog 2</sub> | <a href="Screenshots/games/nes_super_mario_bros_3.jpg"><img src="Screenshots/games/nes_super_mario_bros_3.jpg" alt="Super Mario Bros. 3" width="280"></a><br><sub>Super Mario Bros. 3</sub> |
+| **Game Boy Advance** | **Game Boy Color** | **Game Boy** |
+| <a href="Screenshots/games/gba_spyro_2.jpg"><img src="Screenshots/games/gba_spyro_2.jpg" alt="Spyro 2: Season of Flame" width="280"></a><br><sub>Spyro 2: Season of Flame</sub> | <a href="Screenshots/games/gbc_pokemon_crystal.jpg"><img src="Screenshots/games/gbc_pokemon_crystal.jpg" alt="Pokémon Crystal Version" width="280"></a><br><sub>Pokémon Crystal Version</sub> | <a href="Screenshots/games/gb_pokemon_blue.jpg"><img src="Screenshots/games/gb_pokemon_blue.jpg" alt="Pokémon Blue Version" width="280"></a><br><sub>Pokémon Blue Version</sub> |
+
+## Features
+
+### Sharper than the original
+
+Eight systems can render above their original resolution: HD, Full HD, QHD, 4K, or a multiple of native size. These are the same moments, zoomed in.
+
+| | Native | QHD |
+| :---: | :---: | :---: |
+| **PlayStation 2** | <a href="Screenshots/upscaling/ps2_ratchet_native.png"><img src="Screenshots/upscaling/ps2_ratchet_native.png" alt="Ratchet: Deadlocked at native resolution" width="380"></a> | <a href="Screenshots/upscaling/ps2_ratchet_qhd.png"><img src="Screenshots/upscaling/ps2_ratchet_qhd.png" alt="Ratchet: Deadlocked at QHD" width="380"></a> |
+| **GameCube** | <a href="Screenshots/upscaling/gamecube_wind_waker_native.png"><img src="Screenshots/upscaling/gamecube_wind_waker_native.png" alt="The Wind Waker at native resolution" width="380"></a> | <a href="Screenshots/upscaling/gamecube_wind_waker_qhd.png"><img src="Screenshots/upscaling/gamecube_wind_waker_qhd.png" alt="The Wind Waker at QHD" width="380"></a> |
+
+### One library for everything
+
+- Browse by list or by box art, search, and sort by name, times played or hours played
+- Play counts and play time for every game
+- Menus that work with the mouse, the keyboard or a controller
+- Fast boot into the game, or a full boot through the console's own startup where it is supported
+- Quick Play, which resumes straight from a save state
 
 <p align="center">
-  <a href="Screenshots/game_n64.png"><img src="Screenshots/game_n64.png" alt="Super Mario 64 running in PX86" width="720"></a>
+  <a href="Screenshots/ui/covers.png"><img src="Screenshots/ui/covers.png" alt="The library in cover view" width="720"></a>
 </p>
+
+### Everything within reach while you play
+
+- **Side panel** with pause, restart, save states, volume, screenshots, recording and settings
+- **Ten save state slots** for each game
+- **Settings in the game:** console settings open on top of the game
+- **Metrics overlay** with frame rate, CPU, GPU and memory use, GPU temperature and the speed of the emulated processors
+- **Controllers:** Xbox and PlayStation controllers and other Windows gamepads, with a layout for each port and console
+
+| Side panel and metrics overlay | Settings during a game |
+| :---: | :---: |
+| <a href="Screenshots/ui/in_game_overlay.png"><img src="Screenshots/ui/in_game_overlay.png" alt="Ratchet: Deadlocked with the side panel and the metrics overlay" width="420"></a> | <a href="Screenshots/ui/in_game_settings.png"><img src="Screenshots/ui/in_game_settings.png" alt="PlayStation 2 controller and graphics settings on top of a running game" width="420"></a> |
+
+### Record and go live
+
+- Record gameplay to MP4 at 720p or 1080p, at 30 or 60 frames per second
+- Stream to Twitch: log in through your browser and choose **Go Live**
+- Record and stream at the same time. The metrics overlay is left out of both.
+
+Both use the H.264 encoder of your graphics card through Vulkan Video. If the card has none, recording and streaming are unavailable and games run as usual.
 
 <p align="center">
-  <a href="Screenshots/game_snes.png"><img src="Screenshots/game_snes.png" alt="Super Mario World running in PX86" width="720"></a>
+  <a href="Screenshots/ui/go_live.png"><img src="Screenshots/ui/go_live.png" alt="The Go Live page asking to log in to Twitch" width="640"></a>
 </p>
 
-<p align="center">
-  <a href="Screenshots/game_gba.png"><img src="Screenshots/game_gba.png" alt="Pokémon FireRed running in PX86" width="720"></a>
-</p>
+### Console extras
 
-### Graphics scaling
+- **PlayStation 2:** network adapter with internal DNS, hard disk, USB keyboard and USB storage, and memory cards as folders or images
+- **Game Boy, Game Boy Color and Game Boy Advance:** link cable between two copies of PX86
+- **Game Boy and Game Boy Color:** Game Boy Printer
+- **Nintendo 64:** Expansion Pak
+- **NES:** Zapper
+- **Nintendo DS:** touch screen with the mouse
 
-Graphics rendering and scaling settings vary by console. These development screenshots compare the same N64 game scene at its native rendering resolution and with 720p rendering selected.
+## The PX86 PS2 BIOS
 
-**Native resolution**
+PlayStation 2 emulators normally need a BIOS copied from a real console. PX86 comes bundled with its own: an original, open source BIOS with its own kernels for both processors, its own system modules and its own menus.
 
-<p align="center">
-  <a href="Screenshots/upscaling_n64_native.png"><img src="Screenshots/upscaling_n64_native.png" alt="Nintendo 64 gameplay shown at native rendering resolution" width="720"></a>
-</p>
+| Main menu | Memory cards |
+| :---: | :---: |
+| <a href="Screenshots/bios/menu.png"><img src="Screenshots/bios/menu.png" alt="The main menu of the PX86 PS2 BIOS" width="420"></a> | <a href="Screenshots/bios/memory_card.png"><img src="Screenshots/bios/memory_card.png" alt="The memory card screen of the PX86 PS2 BIOS" width="420"></a> |
 
-**720p rendering**
+It starts game discs, manages memory cards and files, creates network configurations for online games, and sets the language, clock and video output.
 
-<p align="center">
-  <a href="Screenshots/upscaling_n64_720p.png"><img src="Screenshots/upscaling_n64_720p.png" alt="The same Nintendo 64 game scene with 720p rendering selected" width="720"></a>
-</p>
+| Repository | Contents |
+| --- | --- |
+| [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios) | The boot ROM: kernels, system modules and disc loader |
+| [PX86-PS2BiosBrowser](https://github.com/FatalityDevelopment/PX86-PS2BiosBrowser) | The menus shown above |
+
+Both are licensed under the GNU GPL version 3, separately from PX86. You can select an original BIOS instead in the PlayStation 2 settings.
 
 ## Getting started
 
 ### Requirements
 
-- **Processor:** x86-64 (64-bit) CPU.
-- **Operating system:** Windows (current desktop build).
-- **Graphics:** GPU and drivers with Vulkan support.
-- **Runtime:** .NET 10 to run the application; .NET 10 SDK to build from source.
-- **Game files:** Your own compatible game files and any system firmware required by the chosen console.
+- Windows on a 64-bit x86 processor
+- A graphics card with current Vulkan drivers
+- [.NET 10](https://dotnet.microsoft.com/download/dotnet/10.0): the SDK to build PX86, or the .NET and ASP.NET Core runtimes to run it
+- Your own game files, and an original BIOS for Xbox
 
-### Build from source
-
-From the repository root:
+### Build
 
 ```powershell
-dotnet restore PX86.slnx
+git clone https://github.com/FatalityDevelopment/PX86.git
+cd PX86
 dotnet build PX86.slnx -c Release
 ```
 
-Launch the assembled `PX86` application with its console assemblies and required files available in the output directory.
+Then start `PX86\bin\Release\net10.0\PX86.exe`.
 
-### Using PX86
+### Play
 
-1. Select a system in the shared library interface.
-2. Configure any required console settings or firmware.
-3. Choose a game and use the available play options.
-4. Return to PX86's in-game interface for supported session controls and settings.
+1. Pick a console in the carousel.
+2. Choose **Add** and select your games.
+3. Select a game and choose **Play** or **Play (Fast Boot)**.
 
-Launch methods and firmware requirements vary by console.
+For Xbox, first choose your BIOS file under **Console Settings**.
 
-## Game data and customization
+### Default shortcuts
 
-PX86 keeps system configuration, console data, and saved-game information organized under `Devices/`. Where supported, save states provide ten per-game slots (`0`–`9`). Keep this data directory when relocating your installation if you want to preserve your setup.
+| Key | Action |
+| --- | --- |
+| `F8` | Start or stop a stream |
+| `F9` | Take a screenshot |
+| `F10` | Start or stop a recording |
+| `F11` | Full screen |
+| `F12` | Show or hide the side panel |
 
-Graphics options, input configuration, and storage features are exposed through the appropriate system, console, or game settings. Available options depend on the hardware being emulated and the current development stage.
+You can change them in **Settings**. Settings, save states and memory cards are kept in the `Devices` folder next to `PX86.exe`. Keep that folder when you move or update PX86.
 
-## gRPC remote debugging
+## For developers
 
-PX86 serves the [Console Debug Protocol v1](PX86/Grpc/Proto/consoledbg/v1) over unencrypted HTTP/2 on loopback. **System Settings → gRPC Socket** controls the single endpoint. The existing `debug_ipc_enabled` and `debug_ipc_port` values are retained. The UI default is off, with port `28011`.
+<p align="center">
+  <a href="Screenshots/debugger/processors.png"><img src="Screenshots/debugger/processors.png" alt="A paused PlayStation 2 game beside the debugger's EE registers and disassembly" width="860"></a>
+</p>
 
-Use `-grpc-port 28011` or `PX86_GRPC_PORT=28011` to enable it for one process. Headless mode enables the socket automatically. With `-noui` alone the host is idle. Pass `-console` and `-game` to start a target.
+- **Built-in debugger** for every system: memory as assembly or aligned data, breakpoints, and disassembly beside live registers for each processor
+- **Remote debugging over gRPC:** breakpoints, memory watches, stepping, tracing, memory search, snapshots, controller input and screenshots. See the [gRPC reference](PX86/Grpc/README.md).
+- **Command line** launches, with or without a window:
 
-Connect to `127.0.0.1:28011` and call `consoledbg.v1.Target/Hello` with version `1.0`. Use `Target/Describe` for CPU, register, memory space and controller IDs. Poll `Session/Status` for run state and paused PCs. The [PX86 extension](PX86/Grpc/Proto/px86.proto) covers existing controls outside the shared schema, including audio mute, frame limiting and controller state.
+```powershell
+PX86.exe -console ps2 -game "D:\Games\game.iso"
+```
 
-Support follows the selected backend. PX86 implements unary calls only. Unsupported methods, including memory watches and read/write breakpoints, return `UNIMPLEMENTED`. A backend that only stores breakpoint records omits `breakpoints.exec`. Register values are little-endian and memory reads preserve guest byte order. Save and load report completion on the console thread. Restart acknowledges queuing.
+Run `PX86.exe -help` for all options.
 
-The HTTP/2 host uses the ASP.NET Core 10 shared framework. Run the independent loopback checks with `dotnet run --project Tests/Grpc -c Release`.
+Each console is a project of its own (`PX86.PS2Emulator`, `PX86.GCEmulator` and so on). The `PX86` project holds what they share: the interface, library, input, audio, capture and debugging.
 
-## Development status
+## Contributing
 
-PX86 is an ongoing project. Console emulation, game compatibility, graphics, input, debugging, and UI behavior continue to be refined. A screenshot illustrates a working feature or title in a development build; it does not imply complete compatibility across the corresponding game library.
+Bug reports and pull requests are welcome. For a problem with a game, please include the console, the game and its region, your graphics card, and the settings you changed.
 
-PX86 does not include commercial games or proprietary BIOS and firmware files. Use files you are authorized to use. Console and game names and artwork belong to their respective owners.
+## License
 
-### Licensing
+PX86 is free, source-available software for **noncommercial use**. You may study, change and share it if you keep the credits, publish the source of what you distribute, use the same license, and don't present your version as an official release. The full terms are in [LICENSE](LICENSE).
 
-**PX86 Emulator** is a free, noncommercial, source-available project. Its source code is publicly available for anyone wishing to study, modify, improve, or contribute to its development.
+The PX86 PS2 BIOS and third-party libraries have their own licenses.
 
-You are welcome to create and distribute your own modifications or forks, provided that the following conditions are respected:
+PX86 does not include games or any console manufacturer's firmware. Use only files you have the right to use. Console names, game names and artwork belong to their respective owners. PX86 is not affiliated with or endorsed by them.
 
-- **Attribution:** All original copyright notices, author credits, and acknowledgments must be preserved. Modifications must not be presented as the original author's work.
-- **Source Availability:** Any redistributed version, including modified builds, must make its complete corresponding source code publicly available.
-- **Share-Alike:** All redistributed modifications and derivative works must remain available under the same licensing terms.
-- **Noncommercial Use:** Selling, licensing for profit, charging for access, monetizing, or otherwise commercially exploiting PX86 Emulator, its source code, or derivative works is strictly prohibited.
-- **Project Identity:** The PX86 name, logo, and official branding may not be used to misrepresent modified versions as official releases.
-
-PX86 Emulator is developed and distributed with the intention of preserving and enjoying classic gaming experiences while encouraging collaboration, learning, and continued development.
-
-Third-party libraries, dependencies, and other externally licensed materials remain subject to their respective licenses and copyright holders.
-
-See [LICENSE](LICENSE) for the complete licensing terms.
-
-<p align="center"><strong>PX86: Play Natively</strong></p>
+<p align="center">Created by <strong>Gtlcpimp</strong> · Powered by <strong>Fatality</strong></p>
