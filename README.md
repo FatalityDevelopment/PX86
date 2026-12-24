@@ -207,5 +207,3 @@ PX86 is free, source-available software for **noncommercial use**. You may study
 The PX86 PS2 BIOS and third-party libraries have their own licenses.
 
 PX86 does not include games or any console manufacturer's firmware. Use only files you have the right to use. Console names, game names and artwork belong to their respective owners. PX86 is not affiliated with or endorsed by them.
-
-<p align="center">Created by <strong>Gtlcpimp</strong> · Powered by <strong>Fatality</strong></p>
