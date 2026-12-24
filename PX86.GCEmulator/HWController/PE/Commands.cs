@@ -56,7 +56,7 @@ namespace PX86.GCEmulator.HWController
                 case 0x45: case 0x48:
                     if (HWController.gx != null)
                     {
-                        int result = HWController.gx.FlushDraws(false);
+                        int result = HWController.gx.StartDraws();
                         if (result < 0) { LastError = HWController.gx.ErrorContext; return result; }
                     }
                     break;

@@ -26,14 +26,19 @@ namespace PX86.Menus.ConsoleSettings
                     if (PortDevice(row.DefaultNumber).Length > 0) parts.Add((1, PortRemoveButton(y)));
                     break;
                 case Kind.Toggle:
-                    parts.Add((0, new UIRect(InputX, y + 4, 106, 25)));
+                    parts.Add((0, CheckBounds(164, 186, y + 4, 25, "Enabled", 11)));
                     break;
                 case Kind.HexOverride:
                     parts.Add((0, new UIRect(InputX, y + 4, 215, 25)));
-                    parts.Add((1, new UIRect(381, y + 4, 74, 25)));
+                    parts.Add((1, CheckBounds(384, 404, y + 4, 25, "Enabled", 10)));
                     break;
                 case Kind.ScreenLayout:
                     for (int i = 0; i < row.Options.Length; i++) parts.Add((i, ScreenLayoutBounds(y, i)));
+                    break;
+                case Kind.ScreenPosition:
+                    parts.Add((0, CheckBounds(164, 186, y + 4, 25, "Enabled", 11)));
+                    if (!IsOn(row.Key)) break;
+                    for (int i = 0; i < row.Options.Length; i++) parts.Add((i + 1, ScreenPositionBounds(y, i)));
                     break;
                 case Kind.Choice:
                     for (int i = 0; i < row.Options.Length; i++)
@@ -54,17 +59,17 @@ namespace PX86.Menus.ConsoleSettings
                     break;
                 case Kind.IPv4Override:
                     for (int i = 0; i < 4; i++) parts.Add((i, new UIRect(160 + i * 51, y + 4, 39, 25)));
-                    parts.Add((4, new UIRect(370, y + 4, 95, 25)));
+                    parts.Add((4, CheckBounds(371, 392, y + 4, 25, "Enabled", 10)));
                     break;
                 case Kind.TextField:
                     parts.Add((0, new UIRect(InputX, y + 4, 303, 25)));
                     break;
                 case Kind.NumberToggle:
                     parts.Add((0, new UIRect(InputX, y + 4, 115, 25)));
-                    parts.Add((1, new UIRect(285, y + 4, 105, 25)));
+                    parts.Add((1, CheckBounds(293, 316, y + 4, 25, "Enabled", 11)));
                     break;
                 case Kind.ActionToggle:
-                    parts.Add((0, new UIRect(284, y + 4, 101, 25)));
+                    parts.Add((0, CheckBounds(287, 310, y + 4, 25, "Enabled", 11)));
                     break;
                 case Kind.Dropdown:
                     parts.Add((0, DropdownFieldBounds(row, y)));
@@ -98,7 +103,11 @@ namespace PX86.Menus.ConsoleSettings
                     for (int i = 0; i < items; i++) parts.Add((i, new UIRect(54, y + 28 + i * 24, 406, 23)));
                     break;
                 case Kind.CheckList:
-                    for (int i = 0; i < row.Bindings.Length; i++) parts.Add((i, new UIRect(57, y + 33 + i * 28, 400, 26)));
+                    for (int i = 0; i < row.Bindings.Length; i++)
+                    {
+                        var (itemX, itemY) = CheckItem(row, y, i);
+                        parts.Add((i, CheckBounds(itemX, itemX + 25, itemY, 25, row.Bindings[i].Label, 11)));
+                    }
                     break;
                 case Kind.ActionButtons:
                     for (int i = 0; i < row.Options.Length; i++)

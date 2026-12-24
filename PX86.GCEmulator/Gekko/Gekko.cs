@@ -40,8 +40,7 @@ namespace PX86.GCEmulator.Gekko
             JITx86_Gekko.DisposeChain();
             tlb.Dispose();
             selectedCodePointer = null;
-            selectedInstructionPointer = null;
-            selectedExecutionPointer = null;
+            SetInterpreterCaches(false);
             if (registerPin.IsAllocated)
                 registerPin.Free();
             if (statePin.IsAllocated)

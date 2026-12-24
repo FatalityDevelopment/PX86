@@ -710,7 +710,7 @@ namespace PX86.XBOXEmulator.HWController
         internal sealed class DecodedBatch
         {
             internal SurfaceTransfer[] Transfers = new SurfaceTransfer[SurfaceTransferCapacity];
-            internal uint[] Draw = new uint[DrawDataWords];
+            internal uint[] Draw = NewDrawData();
             internal readonly SurfaceWrite[] Writes = new SurfaceWrite[SurfaceWriteCapacity];
             internal int TransferCount, DrawWords, WriteCount;
             internal uint ZPassCount, Samples;
@@ -882,6 +882,26 @@ namespace PX86.XBOXEmulator.HWController
                 ScheduleFIFO();
             }
             PublishDMAWrites();
+        }
+
+        // Draw data takes RAM only where a game writes it: zero pages, and pinned, since a
+        // compaction that moved the array would write all of them.
+        private static uint[] NewDrawData()
+        {
+            uint[] data = GC.AllocateUninitializedArray<uint>(DrawDataWords, pinned: true);
+            ReleaseDrawData(data);
+            return data;
+        }
+        private static void ReleaseDrawData(uint[] data)
+        {
+            fixed (uint* start = data) PageRelease.Clear(start, (nuint)data.Length * sizeof(uint));
+        }
+
+        // The game closed: the pages its draw data filled (up to 112 MB) go.
+        internal void ReleaseBatches()
+        {
+            foreach (DecodedBatch batch in Batches) ReleaseDrawData(batch.Draw);
+            ReleaseDrawData(kelvinDrawData);
         }
 
         private void ResetBatches()

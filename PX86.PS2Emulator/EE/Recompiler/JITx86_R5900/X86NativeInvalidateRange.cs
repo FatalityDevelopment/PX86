@@ -54,7 +54,7 @@ namespace PX86.PS2Emulator.EE
             int doneEmpty = x.JleRel32Placeholder();
 
             // Nothing was ever decoded in this range of words: no entry in it can be valid
-            // or own anything, and a DMA buffer costs no walk of 80-byte entries.
+            // or own anything, and a DMA buffer costs no walk of its entries.
             x.MovReg64Imm64(X64Reg.R9, (long)EeCodeBounds);
             x.Cmp32(X64Reg.RDX, X64Reg.R9, 4);
             int aboveCode = x.JgRel32Placeholder();
@@ -103,20 +103,23 @@ namespace PX86.PS2Emulator.EE
 
             int wordLoop = x.Position;
             x.Movzx32FromMem8(X64Reg.R9, X64Reg.RAX, ICacheCacheValidOffset);
-            x.Mov32(X64Reg.R11, X64Reg.RAX, ICacheOwnerCountOffset);
             x.Cmp32Imm(X64Reg.R9, 0);
-            int invalidate = x.JnzRel32Placeholder();
-            x.Cmp32Imm(X64Reg.R11, 0);
-            int nextWordIdle = x.JleRel32Placeholder();
-
-            x.PatchRel32(invalidate, x.Position);
+            int notValid = x.JzRel32Placeholder();
             x.MovMem8Imm8(X64Reg.RAX, ICacheCacheValidOffset, 0);
-            x.MovMem32Imm32(X64Reg.RAX, ICacheOwnerCountOffset, 0);
+            x.PatchRel32(notValid, x.Position);
+            // R9 = its owner list, R11D = the owners in it, taken out.
+            x.Mov32(X64Reg.R9, X64Reg.RAX, ICacheOwnersAndFlagsOffset);
+            x.And32Imm(X64Reg.R9, ~(int)OwnerStore.FlagBits);
+            int nextWordIdle = x.JzRel32Placeholder();
+            x.Shr32Imm(X64Reg.R9, OwnerStore.OffsetShift);
+            x.MovReg64Imm64(X64Reg.R11, (long)EeOwners.Base);
+            x.Add64RegReg(X64Reg.R9, X64Reg.R11);
+            x.Mov32(X64Reg.R11, X64Reg.R9, OwnerStore.CountOffset);
             x.Cmp32Imm(X64Reg.R11, 0);
             int nextWordNoOwners = x.JleRel32Placeholder();
+            x.MovMem32Imm32(X64Reg.R9, OwnerStore.CountOffset, 0);
 
             // Owner entries are absolute ICache indices; consumed (-1) slots are skipped.
-            x.Mov64(X64Reg.R9, X64Reg.RAX, ICacheBlockOwnersOffset);
             int ownerLoop = x.Position;
             x.Mov32(X64Reg.RDX, X64Reg.R9, 0);
             x.Cmp32Imm(X64Reg.RDX, -1);

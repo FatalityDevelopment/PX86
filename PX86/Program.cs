@@ -197,7 +197,7 @@ internal static class Program
             {
                 if (!CrossThreadCMD.UI_MSG_READY)
                 {
-                    Thread.Sleep(8); // Idle launcher only, never the emulator loop.
+                    CrossThreadCMD.UISignal.WaitOne(8); // Idle launcher only, never the emulator loop.
                     continue;
                 }
 
@@ -439,9 +439,9 @@ internal static class Program
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (result != 0)
                         {
+                            string error = console.ReadError(); // ejecting clears it
                             EjectTemporaryDisc(console, ui, mountedDiscs);
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "Console returned " + result);
-                            string error = console.ReadError();
                             if (!string.IsNullOrWhiteSpace(error)) ConsoleOutput.PrintLine(ConsoleColor.Red, error);
                             discord?.StopGamePresence();
                             ShowLibrary(ui, console);
@@ -461,9 +461,9 @@ internal static class Program
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (restartResult != 0)
                         {
+                            string restartError = console.ReadError(); // ejecting clears it
                             EjectTemporaryDisc(console, ui, mountedDiscs);
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "Console returned " + restartResult);
-                            string restartError = console.ReadError();
                             if (!string.IsNullOrWhiteSpace(restartError)) ConsoleOutput.PrintLine(ConsoleColor.Red, restartError);
                             discord?.StopGamePresence();
                             ShowLibrary(ui, console);

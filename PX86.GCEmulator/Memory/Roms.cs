@@ -15,9 +15,16 @@ namespace PX86.GCEmulator.Memory
         // Of the IPL dump as stored (scrambled): older save states identify it so.
         private byte[] iplHash = [];
 
+        // The last ones read, and which files they are: a launch waits for descrambling the IPL
+        // otherwise. Nobody writes into them.
+        private static Roms? read;
+        private static string readFrom = "";
+
         // The settings' files, with replacements for those that are not set, or replacements only.
         internal static Roms Read(bool files)
         {
+            string from = files + Identity("ipl_file") + Identity("dsp_rom_file") + Identity("dsp_coef_file");
+            if (read != null && readFrom == from) return read;
             byte[] ipl = File("ipl_file"), irom = File("dsp_rom_file"), drom = File("dsp_coef_file");
             if ((ipl.Length != 0 && ipl.Length != RAM.SIZE_IPL) ||
                 (irom.Length != 0 && irom.Length != RAM.SIZE_DSP_IROM) ||
@@ -41,13 +48,23 @@ namespace PX86.GCEmulator.Memory
             }
             else
                 fixed (uint* image = roms.IPL) HLE.NoBios.Font.Load(image);
+            (read, readFrom) = (roms, from);
             return roms;
 
-            byte[] File(string setting)
+            string? FilePath(string setting)
             {
                 string? path = files ? Settings.GetString(setting, "GameCube") : null;
-                return string.IsNullOrWhiteSpace(path) ? [] : System.IO.File.ReadAllBytes(Path.GetFullPath(path, AppContext.BaseDirectory));
+                return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path, AppContext.BaseDirectory);
             }
+
+            string Identity(string setting)
+            {
+                if (FilePath(setting) is not string path) return "|";
+                FileInfo file = new(path);
+                return $"|{path}|{(file.Exists ? file.Length : -1)}|{file.LastWriteTimeUtc.Ticks}";
+            }
+
+            byte[] File(string setting) => FilePath(setting) is string path ? System.IO.File.ReadAllBytes(path) : [];
 
             void Words()
             {

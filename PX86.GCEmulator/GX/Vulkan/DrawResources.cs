@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using PX86.GCEmulator.Memory;
 using Vortice.Vulkan;
 using static Vortice.Vulkan.Vulkan;
@@ -10,6 +11,7 @@ namespace PX86.GCEmulator.GX
         private const int DrawSlots = 1024;
         private const int IndirectCapacity = 8192;
         private bool multiDrawIndirect;
+        private bool subgroupState;     // fragment shaders can take their draw state per group
         private int indirectRunLimit = 1;
         private int indirectUsed, indirectFirst, indirectCount;
         private bool indirectIndexed;
@@ -35,20 +37,23 @@ namespace PX86.GCEmulator.GX
         }
         private const int DrawBatches = 3;
         private const int DrawStateBytes = 0x4A00;
-        private const int VertexBufferBytes = 16 * 1024 * 1024;
+        // Room for the largest single draw; games use a tenth of it per batch.
+        private const int VertexBufferBytes = (RAM.GX_MAX_VERTICES + 1) * RAM.GX_VERTEX_RECORD_BYTES;
         // Static expansion patterns (first 3 MiB), then a per-batch dynamic
         // region where runs of same-state strips/fans/line strips are written as
         // lists (the same per-primitive pattern, offset by each draw's first
         // vertex) so one indirect command draws the whole run.
         private const int StaticIndexBytes = 3 * 1024 * 1024;
         private const int DynamicIndexStart = StaticIndexBytes / 4;
-        private const int DynamicIndexCapacity = 2 * 1024 * 1024;   // indices
+        private const int DynamicIndexCapacity = 1024 * 1024;   // indices
         private const int IndexBufferBytes = StaticIndexBytes + DynamicIndexCapacity * 4;
         private int dynamicIndexUsed;
         private uint dynamicCommandStart;
         private uint lastCommand0, lastCommand2, lastCommand3;
         // Each batch owns an immutable, address-identical guest RAM view.
         private const int ArrayBufferBytes = (int)RAM.SIZE_MAIN_RAM;
+        // Its page maps: one upload adds at most 25 KB (every block and the root).
+        private const int PageMapBytes = 4 * 1024 * 1024;
         // Vulkan stream buffers: vertices, indices, immutable per-draw registers,
         // and EFB upload/readback. Mapped pointers belong to VkDeviceMemory.
         // Each submitted batch owns its buffers for the entire time the GPU may read them.
@@ -207,7 +212,7 @@ namespace PX86.GCEmulator.GX
                 };
                 var rendering = new VkRenderingInfo
                 {
-                    renderArea = new VkRect2D(0, 0, RAM.EFB_WIDTH, RAM.EFB_HEIGHT), layerCount = 1,
+                    renderArea = new VkRect2D(0, 0, (uint)EfbWidth, (uint)EfbHeight), layerCount = 1,
                     colorAttachmentCount = 1, pColorAttachments = &color, pDepthAttachment = &depth
                 };
                 api.vkCmdBeginRendering(drawCommand, &rendering);
@@ -228,18 +233,25 @@ namespace PX86.GCEmulator.GX
         // KickInterval vertices (at most KicksPerBatch times) so the GPU executes
         // them while the CPU keeps recording; a copy or flush then waits only
         // for the remainder. Each part is a separate command buffer from the
-        // batch's pool; a semaphore chain orders the parts, so the batch's
-        // one fence (on its final part) covers all of them. The parts use the
+        // batch's pool that ends with a full barrier, which orders the parts;
+        // the batch's one fence (on its final part) covers all of them, as a
+        // fence covers everything submitted to the queue before it. The parts use the
         // batch's buffers at distinct offsets, exactly as one command buffer
         // would; the GPU commands are unchanged.
         // Count captured vertices, since CP can combine many guest primitives
         // into one Draw call. A call count delays submission as merging improves,
         // leaving the GPU idle until a copy makes the CPU wait for all its work.
-        private const int KickInterval = 12288, KicksPerBatch = 16;
+        // Every submission has a fixed host and GPU cost of its own: smaller parts
+        // lose more to it than the earlier start gains.
+        private const int KickInterval = 24576, KicksPerBatch = 16;
         private readonly VkCommandBuffer[,] kickCommands = new VkCommandBuffer[DrawBatches, KicksPerBatch];
-        private readonly VkSemaphore[,] kickSemaphores = new VkSemaphore[DrawBatches, KicksPerBatch];
         private readonly int[] kickCount = new int[DrawBatches];
         private int verticesSinceKick;
+        // A guest read that waited leaves the GPU without work: the next part
+        // is a small one, to start it again at once, and the following parts
+        // double up to KickInterval.
+        private const int FirstKickInterval = 3072;
+        private int kickInterval = KickInterval;
         // EFB copies complete on this timeline (one value per copy), not on
         // their batch's fence: a copy is submitted as a partial part of the
         // current batch, so copies never rotate the batch ring or wait for
@@ -247,11 +259,10 @@ namespace PX86.GCEmulator.GX
         private VkSemaphore copyTimeline;
         private ulong copyTimelineValue, copyTimelineCompleted;
 
-        // Submits drawCommand after this batch's earlier parts; a partial part
-        // signals the next semaphore, the final part signals the fence.
-        private VkResult SubmitBatchCommands(VkFence fence, bool partial, ulong copyValue = 0)
+        // Submits drawCommand after this batch's earlier parts; the final part
+        // signals the fence.
+        private VkResult SubmitBatchCommands(VkFence fence, ulong copyValue = 0)
         {
-            int batch = drawBatch, parts = kickCount[batch];
             var commands = stackalloc VkCommandBufferSubmitInfo[2];
             uint commandCount = 0;
             if (decodeOpen)
@@ -262,39 +273,48 @@ namespace PX86.GCEmulator.GX
                 commands[commandCount++] = new VkCommandBufferSubmitInfo { commandBuffer = decodeCommand };
             }
             commands[commandCount++] = new VkCommandBufferSubmitInfo { commandBuffer = drawCommand };
-            var wait = new VkSemaphoreSubmitInfo
+            var signal = new VkSemaphoreSubmitInfo
             {
-                semaphore = parts != 0 ? kickSemaphores[batch, parts - 1] : VkSemaphore.Null,
-                stageMask = VkPipelineStageFlags2.AllCommands
+                semaphore = copyTimeline, value = copyValue, stageMask = VkPipelineStageFlags2.AllCommands
             };
-            var signals = stackalloc VkSemaphoreSubmitInfo[2];
-            uint signalCount = 0;
-            if (partial)
-                signals[signalCount++] = new VkSemaphoreSubmitInfo
-                {
-                    semaphore = kickSemaphores[batch, parts], stageMask = VkPipelineStageFlags2.AllCommands
-                };
-            if (copyValue != 0)
-                signals[signalCount++] = new VkSemaphoreSubmitInfo
-                {
-                    semaphore = copyTimeline, value = copyValue, stageMask = VkPipelineStageFlags2.AllCommands
-                };
             var submit = new VkSubmitInfo2
             {
                 commandBufferInfoCount = commandCount, pCommandBufferInfos = commands,
-                waitSemaphoreInfoCount = parts != 0 ? 1u : 0u, pWaitSemaphoreInfos = &wait,
-                signalSemaphoreInfoCount = signalCount, pSignalSemaphoreInfos = signals
+                signalSemaphoreInfoCount = copyValue != 0 ? 1u : 0u, pSignalSemaphoreInfos = &signal
             };
             return api.vkQueueSubmit2(queue, submit, fence);
+        }
+
+        // The guest marked its commands so far as complete (draw done, token):
+        // start them, if they are worth a submission. The batch stays current,
+        // so a guest marking often does not wait for the batch ring; what is
+        // left here goes with the next part, copy or reader.
+        private const int StartVertices = 2048;
+        public int StartDraws()
+        {
+            lock (renderSync)
+            {
+                if (!drawCommandsOpen || verticesSinceKick < StartVertices) return 0;
+                return kickCount[drawBatch] < KicksPerBatch ? KickDraws() : FlushDraws(false);
+            }
         }
 
         private int KickDraws(ulong copyValue = 0)
         {
             int batch = drawBatch, parts = kickCount[batch];
             EndDrawRendering();
+            var order = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.AllCommands,
+                srcAccessMask = VkAccessFlags2.MemoryWrite,
+                dstStageMask = VkPipelineStageFlags2.AllCommands,
+                dstAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite
+            };
+            var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &order };
+            api.vkCmdPipelineBarrier2(drawCommand, &dependency);
             VkResult result = api.vkEndCommandBuffer(drawCommand);
             if (result != VkResult.Success) { ErrorContext = $"GX partial command end: {result}."; return -2; }
-            result = SubmitBatchCommands(VkFence.Null, true, copyValue);
+            result = SubmitBatchCommands(VkFence.Null, copyValue);
             if (result != VkResult.Success) { ErrorContext = $"GX partial submission: {result}."; return -2; }
             kickCount[batch] = parts + 1;
             drawCommand = kickCommands[batch, parts];
@@ -302,6 +322,7 @@ namespace PX86.GCEmulator.GX
             drawGraphicsStateValid = drawIndexBufferBound = false;
             drawLastDescriptor = VkDescriptorSet.Null;
             verticesSinceKick = 0;
+            kickInterval = Math.Min(kickInterval * 2, KickInterval);
             return 0;
         }
 
@@ -375,7 +396,7 @@ namespace PX86.GCEmulator.GX
             // Reuse this batch's immutable page versions while both
             // buffers still have room. Recycle only after its fence.
             vertexRangeChecked[next] = false;
-            if (vertexArrayUsed[next] >= ArrayBufferBytes / 2 || vertexMapUsed[next] >= ArrayBufferBytes / 8)
+            if (vertexArrayUsed[next] >= ArrayBufferBytes / 2 || vertexMapUsed[next] >= PageMapBytes / 8)
             {
                 vertexArrayUsed[next] = vertexMapUsed[next] = 0;
                 Array.Clear(vertexPageValid, next * RAM.GX_RAM_PAGE_COUNT, RAM.GX_RAM_PAGE_COUNT);
@@ -398,24 +419,31 @@ namespace PX86.GCEmulator.GX
             drawPipelineCachePath = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "GCEmulator", "Vulkan", "pipelines-" + cacheKey + ".bin");
-            byte[] initialCache = Array.Empty<byte>();
+            PipelineCacheFile.Clean(drawPipelineCachePath);
+            // The file goes straight to the driver, which keeps its own copy.
+            void* initial = null;
+            VkResult cacheResult = VkResult.NotReady;
+            drawPipelineCacheBytes = 0;
             try
             {
-                var file = new FileInfo(drawPipelineCachePath);
-                if (file.Exists && file.Length >= 32 && file.Length <= 64 * 1024 * 1024)
-                    initialCache = File.ReadAllBytes(file.FullName);
+                using var file = File.OpenHandle(drawPipelineCachePath);
+                long bytes = RandomAccess.GetLength(file);
+                if (bytes >= 32 && bytes <= MaxPipelineCacheBytes)
+                {
+                    initial = NativeMemory.Alloc((nuint)bytes);
+                    var data = new Span<byte>(initial, (int)bytes);
+                    if (RandomAccess.Read(file, data, 0) == bytes && data[..32].SequenceEqual(drawPipelineCacheHeader))
+                    {
+                        var cacheInfo = new VkPipelineCacheCreateInfo { initialDataSize = (nuint)bytes, pInitialData = initial };
+                        cacheResult = api.vkCreatePipelineCache(in cacheInfo, out drawPipelineCache);
+                        if (cacheResult == VkResult.Success) drawPipelineCacheBytes = bytes;
+                    }
+                }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            if (initialCache.Length < 32 || !initialCache.AsSpan(0, 32).SequenceEqual(drawPipelineCacheHeader))
-                initialCache = Array.Empty<byte>();
-            VkResult cacheResult;
-            fixed (byte* data = initialCache)
-            {
-                var cacheInfo = new VkPipelineCacheCreateInfo { initialDataSize = (nuint)initialCache.Length, pInitialData = data };
-                cacheResult = api.vkCreatePipelineCache(in cacheInfo, out drawPipelineCache);
-            }
-            if (cacheResult != VkResult.Success && initialCache.Length != 0)
+            finally { NativeMemory.Free(initial); }
+            if (cacheResult != VkResult.Success)
                 cacheResult = api.vkCreatePipelineCache(new VkPipelineCacheCreateInfo(), out drawPipelineCache);
             if (cacheResult != VkResult.Success)
             {
@@ -430,7 +458,7 @@ namespace PX86.GCEmulator.GX
                 {
                     0 => VertexBufferBytes, 1 => IndexBufferBytes,
                     2 => DrawSlots * DrawStateBytes, 3 => RAM.SIZE_EFB_PLANE * 2,
-                    6 => IndirectCapacity * 20UL,
+                    5 => PageMapBytes, 6 => IndirectCapacity * 20UL,
                     _ => ArrayBufferBytes
                 };
                 VkBufferUsageFlags usage = i switch
@@ -498,37 +526,8 @@ namespace PX86.GCEmulator.GX
                 if (result != VkResult.Success) { ErrorContext = $"GX stream mapping {i}: {result}."; return -2; }
                 batchMapped[batch, i] = (nint)mapped;
             }
-            for (int i = 0; i < efbImages.Length; i++)
-            {
-                VkFormat format = i == 0 ? VkFormat.R8G8B8A8Unorm : VkFormat.D32Sfloat;
-                var image = new VkImageCreateInfo
-                {
-                    imageType = VkImageType.Image2D, format = format,
-                    extent = new VkExtent3D(RAM.EFB_WIDTH, RAM.EFB_HEIGHT, 1), mipLevels = 1, arrayLayers = 1,
-                    samples = VkSampleCountFlags.Count1, tiling = VkImageTiling.Optimal,
-                    usage = VkImageUsageFlags.TransferSrc | VkImageUsageFlags.TransferDst |
-                        (i == 0 ? VkImageUsageFlags.Storage : VkImageUsageFlags.Sampled) |
-                        (i == 0 ? VkImageUsageFlags.ColorAttachment : VkImageUsageFlags.DepthStencilAttachment),
-                    sharingMode = VkSharingMode.Exclusive, initialLayout = VkImageLayout.Undefined
-                };
-                VkResult result = api.vkCreateImage(in image, out efbImages[i]);
-                if (result != VkResult.Success) { ErrorContext = $"GX EFB image {i}: {result}."; return -2; }
-                api.vkGetImageMemoryRequirements(efbImages[i], out VkMemoryRequirements requirements);
-                int type = FindMemoryType(requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
-                if (type < 0) return type;
-                var allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = (uint)type };
-                result = api.vkAllocateMemory(&allocation, out efbMemory[i]);
-                if (result != VkResult.Success) { ErrorContext = $"GX EFB allocation {i}: {result}."; return -2; }
-                result = api.vkBindImageMemory(efbImages[i], efbMemory[i], 0);
-                if (result != VkResult.Success) { ErrorContext = $"GX EFB binding {i}: {result}."; return -2; }
-                var view = new VkImageViewCreateInfo
-                {
-                    image = efbImages[i], viewType = VkImageViewType.Image2D, format = format,
-                    subresourceRange = new VkImageSubresourceRange(i == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth, 0, 1, 0, 1)
-                };
-                result = api.vkCreateImageView(in view, out efbViews[i]);
-                if (result != VkResult.Success) { ErrorContext = $"GX EFB view {i}: {result}."; return -2; }
-            }
+            int efb = CreateEfbImages();
+            if (efb < 0) return efb;
             var bindings = stackalloc VkDescriptorSetLayoutBinding[5];
             // All of the batch's register snapshots: each draw selects its state
             // slot through firstInstance (see DrawShader), so a set changes
@@ -609,7 +608,7 @@ namespace PX86.GCEmulator.GX
                 };
                 var pageMap = new VkDescriptorBufferInfo
                 {
-                    buffer = batchBuffers[i / DrawSlots, 5], offset = 0, range = ArrayBufferBytes
+                    buffer = batchBuffers[i / DrawSlots, 5], offset = 0, range = PageMapBytes
                 };
                 var pageMapWrite = new VkWriteDescriptorSet
                 {
@@ -655,8 +654,6 @@ namespace PX86.GCEmulator.GX
                 {
                     created = api.vkAllocateCommandBuffer(drawCommandPools[batch], out kickCommands[batch, part]);
                     if (created != VkResult.Success) { ErrorContext = $"GX partial command buffer {batch}: {created}."; return -2; }
-                    created = api.vkCreateSemaphore(out kickSemaphores[batch, part]);
-                    if (created != VkResult.Success) { ErrorContext = $"GX partial semaphore {batch}: {created}."; return -2; }
                 }
                 kickCount[batch] = 0;
             }
@@ -679,6 +676,39 @@ namespace PX86.GCEmulator.GX
             return InitializeTextureDecoder();
         }
 
+        // Every pipeline is built: the driver's cache goes to its file, then away with the shader
+        // modules. The pipelines hold their own code.
+        private const long MaxPipelineCacheBytes = 128 * 1024 * 1024;
+        private long drawPipelineCacheBytes;
+        private void FinishPipelineCache()
+        {
+            nuint size = 0;
+            if (api.vkGetPipelineCacheData(drawPipelineCache, &size, null) == VkResult.Success && (long)size != drawPipelineCacheBytes)
+            {
+                // A cache only grows. One that was loaded and still missed pipelines holds those of
+                // older shaders, which cannot be taken out: the next start makes a new file.
+                if (drawPipelineCacheBytes != 0) PipelineCacheFile.Delete(drawPipelineCachePath);
+                else if (size >= 32 && size <= (nuint)MaxPipelineCacheBytes)
+                {
+                    void* data = NativeMemory.Alloc(size);
+                    if (api.vkGetPipelineCacheData(drawPipelineCache, &size, data) == VkResult.Success)
+                        PipelineCacheFile.Save(drawPipelineCachePath, new ReadOnlySpan<byte>(data, (int)size));
+                    NativeMemory.Free(data);
+                }
+            }
+            api.vkDestroyPipelineCache(drawPipelineCache);
+            drawPipelineCache = VkPipelineCache.Null;
+            ReleaseDrawShaders();
+        }
+
+        private void ReleaseDrawShaders()
+        {
+            if (drawVertexShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawVertexShader);
+            if (drawFragmentShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawFragmentShader);
+            if (drawDualSourceShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawDualSourceShader);
+            drawVertexShader = drawFragmentShader = drawDualSourceShader = VkShaderModule.Null;
+        }
+
         private void ReleaseDraw()
         {
             ReleaseTextures();
@@ -687,68 +717,17 @@ namespace PX86.GCEmulator.GX
             foreach (VkPipeline pipeline in drawPipelines.Values) api.vkDestroyPipeline(pipeline);
             drawPipelines.Clear();
             lastPipeline = VkPipeline.Null;
-            if (drawPipelineCache != VkPipelineCache.Null)
-            {
-                try
-                {
-                    // Another session may have added pipelines since initialization.
-                    // Merge its compatible cache before atomically publishing ours.
-                    var file = new FileInfo(drawPipelineCachePath);
-                    if (file.Exists && file.Length >= 32 && file.Length <= 64 * 1024 * 1024)
-                    {
-                        byte[] previous = File.ReadAllBytes(file.FullName);
-                        if (previous.Length >= 32 && previous.AsSpan(0, 32).SequenceEqual(drawPipelineCacheHeader))
-                        {
-                            fixed (byte* data = previous)
-                            {
-                                var info = new VkPipelineCacheCreateInfo { initialDataSize = (nuint)previous.Length, pInitialData = data };
-                                if (api.vkCreatePipelineCache(in info, out VkPipelineCache existing) == VkResult.Success)
-                                {
-                                    api.vkMergePipelineCaches(drawPipelineCache, 1, &existing);
-                                    api.vkDestroyPipelineCache(existing);
-                                }
-                            }
-                        }
-                    }
-                    nuint size = 0;
-                    if (api.vkGetPipelineCacheData(drawPipelineCache, &size, null) == VkResult.Success &&
-                        size >= 32 && size <= 64 * 1024 * 1024)
-                    {
-                        byte[] cache = new byte[(int)size];
-                        fixed (byte* data = cache)
-                        {
-                            if (api.vkGetPipelineCacheData(drawPipelineCache, &size, data) == VkResult.Success)
-                            {
-                                Directory.CreateDirectory(Path.GetDirectoryName(drawPipelineCachePath)!);
-                                string temporary = drawPipelineCachePath + "." + Environment.ProcessId + ".tmp";
-                                File.WriteAllBytes(temporary, cache.AsSpan(0, (int)size));
-                                File.Move(temporary, drawPipelineCachePath, overwrite: true);
-                            }
-                        }
-                    }
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-                api.vkDestroyPipelineCache(drawPipelineCache);
-            }
+            if (drawPipelineCache != VkPipelineCache.Null) api.vkDestroyPipelineCache(drawPipelineCache);
             drawPipelineCache = VkPipelineCache.Null;
             for (int batch = 0; batch < DrawBatches; batch++)
             {
                 if (drawFences[batch] != VkFence.Null) api.vkDestroyFence(drawFences[batch]);
-                for (int part = 0; part < KicksPerBatch; part++)
-                {
-                    if (kickSemaphores[batch, part] != VkSemaphore.Null) api.vkDestroySemaphore(kickSemaphores[batch, part]);
-                    kickSemaphores[batch, part] = VkSemaphore.Null;
-                    kickCommands[batch, part] = VkCommandBuffer.Null;
-                }
+                for (int part = 0; part < KicksPerBatch; part++) kickCommands[batch, part] = VkCommandBuffer.Null;
                 if (drawCommandPools[batch] != VkCommandPool.Null) api.vkDestroyCommandPool(drawCommandPools[batch]);
             }
             if (copyTimeline != VkSemaphore.Null) api.vkDestroySemaphore(copyTimeline);
             copyTimeline = VkSemaphore.Null;
-            if (drawVertexShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawVertexShader);
-            if (drawFragmentShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawFragmentShader);
-            if (drawDualSourceShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawDualSourceShader);
-            drawDualSourceShader = VkShaderModule.Null;
+            ReleaseDrawShaders();
             if (drawPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(drawPool);
             if (drawPipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(drawPipelineLayout);
             if (drawSetLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(drawSetLayout);
@@ -759,12 +738,7 @@ namespace PX86.GCEmulator.GX
                 if (batchBuffers[batch, i] != VkBuffer.Null) api.vkDestroyBuffer(batchBuffers[batch, i]);
                 if (batchMemory[batch, i] != VkDeviceMemory.Null) api.vkFreeMemory(batchMemory[batch, i]);
             }
-            for (int i = 0; i < efbImages.Length; i++)
-            {
-                if (efbViews[i] != VkImageView.Null) api.vkDestroyImageView(efbViews[i]);
-                if (efbImages[i] != VkImage.Null) api.vkDestroyImage(efbImages[i]);
-                if (efbMemory[i] != VkDeviceMemory.Null) api.vkFreeMemory(efbMemory[i]);
-            }
+            ReleaseEfbImages();
         }
     }
 }

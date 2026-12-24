@@ -45,9 +45,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
             foreach (RenderContext c in contexts)
             {
                 writer.Write(c.IspBase); writer.Write(c.Stamp); writer.Write(c.Overflow);
-                writer.Write(c.VertexCount); writer.Put<Vertex>(c.Vertices.AsSpan(0, c.VertexCount)); writer.Put<VertexAlt>(c.Alternate.AsSpan(0, c.VertexCount));
-                writer.Write(c.PolyCount); writer.Put<Poly>(c.Polys.AsSpan(0, c.PolyCount));
-                writer.Write(c.ModifierCount); writer.Put<ModifierTriangle>(c.Modifiers.AsSpan(0, c.ModifierCount));
+                writer.Write(c.VertexCount); writer.Put(new ReadOnlySpan<Vertex>(c.Vertices, c.VertexCount)); writer.Put(new ReadOnlySpan<VertexAlt>(c.Alternate, c.VertexCount));
+                writer.Write(c.PolyCount); writer.Put(new ReadOnlySpan<Poly>(c.Polys, c.PolyCount));
+                writer.Write(c.ModifierCount); writer.Put(new ReadOnlySpan<ModifierTriangle>(c.Modifiers, c.ModifierCount));
             }
         }
 
@@ -81,9 +81,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
             foreach (RenderContext c in contexts)
             {
                 c.IspBase = reader.ReadUInt32(); c.Stamp = reader.ReadUInt64(); c.Overflow = reader.ReadBoolean();
-                c.VertexCount = reader.Count(RenderContext.MaxVertices); reader.Get<Vertex>(c.Vertices.AsSpan(0, c.VertexCount)); reader.Get<VertexAlt>(c.Alternate.AsSpan(0, c.VertexCount));
-                c.PolyCount = reader.Count(RenderContext.MaxPolys); reader.Get<Poly>(c.Polys.AsSpan(0, c.PolyCount));
-                c.ModifierCount = reader.Count(RenderContext.MaxModifiers); reader.Get<ModifierTriangle>(c.Modifiers.AsSpan(0, c.ModifierCount));
+                c.VertexCount = reader.Count(RenderContext.MaxVertices); reader.Get(new Span<Vertex>(c.Vertices, c.VertexCount)); reader.Get(new Span<VertexAlt>(c.Alternate, c.VertexCount));
+                c.PolyCount = reader.Count(RenderContext.MaxPolys); reader.Get(new Span<Poly>(c.Polys, c.PolyCount));
+                c.ModifierCount = reader.Count(RenderContext.MaxModifiers); reader.Get(new Span<ModifierTriangle>(c.Modifiers, c.ModifierCount));
             }
             // The GPU copy of texture memory and the register file is rebuilt in full.
             changes.MarkAll();

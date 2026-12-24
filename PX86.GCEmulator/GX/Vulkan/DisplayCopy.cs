@@ -19,7 +19,6 @@ namespace PX86.GCEmulator.GX
         private VkSampler copySampler;
         private VkDescriptorSetLayout copySetLayout;
         private VkDescriptorPool copyPool;
-        private VkDescriptorSet copySet;
         private VkPipelineLayout copyPipelineLayout;
         private VkPipeline copyPipeline;
         // The last completed compute result remains in copyOutput. Repeating
@@ -75,7 +74,8 @@ namespace PX86.GCEmulator.GX
         // the slots in turn, so a copy waits only when it needs the slot of
         // the oldest still-pending copy. Pending copies resolve in order.
         private const int CopySlots = 16;
-        private readonly VkDescriptorSet[] copySets = new VkDescriptorSet[CopySlots];
+        // Per slot and EFB plane: a copy reads one plane, the other stays an attachment.
+        private readonly VkDescriptorSet[,] copySets = new VkDescriptorSet[CopySlots, 2];
         private nint copyMappedBase;
         private int copySlot;
         private ulong copySubmitValue;
@@ -187,17 +187,19 @@ namespace PX86.GCEmulator.GX
             public int Mode, Left, Top, Width, Height, FirstRow, LastRow, SourceFormat;
             public int DestinationFormat, Scale, TileWidth, TileHeight, TileWords;
             public int Filter0, Filter1, Gamma, Intensity, Columns, Rows;
-            public int ClearR, ClearG, ClearB, ClearA, ClearRgb, ClearAlpha;
             // Texture copies: the command's clamp bits. Band != 0 (whole-EFB
             // encodes only): rows clamp per band of Band rows from Top, as a
             // copy of that band alone would clamp them.
             public int ClampTop, ClampBottom, Band;
+            public float RenderScale;
         }
+
+        private static int CopyPlane(in CopyParameters copy) => copy.SourceFormat == 3 ? 1 : 0;
 
         private bool ReuseCopyResult(CopyParameters parameters)
         {
             if (!copyResultValid || EfbChanged) return false;
-            // CopyParameters consists solely of sequential int fields. Check
+            // CopyParameters consists solely of sequential 32-bit fields. Check
             // every field; hashing copy parameters could falsely alias copies.
             CopyParameters cached = previousCopy;
             int* next = (int*)&parameters;
@@ -271,17 +273,16 @@ namespace PX86.GCEmulator.GX
             };
             result = api.vkCreateSampler(in sampler, out copySampler);
             if (result != VkResult.Success) { ErrorContext = $"GX copy sampler: {result}."; return -2; }
-            var bindings = stackalloc VkDescriptorSetLayoutBinding[3];
-            for (int i = 0; i < 3; i++)
+            var bindings = stackalloc VkDescriptorSetLayoutBinding[2];
+            for (int i = 0; i < 2; i++)
                 bindings[i] = new VkDescriptorSetLayoutBinding
                 {
                     binding = (uint)i,
-                    descriptorType = i == 2 ? VkDescriptorType.StorageBuffer :
-                        i == 0 ? VkDescriptorType.StorageImage : VkDescriptorType.CombinedImageSampler,
+                    descriptorType = i == 1 ? VkDescriptorType.StorageBuffer : VkDescriptorType.CombinedImageSampler,
                     descriptorCount = 1,
                     stageFlags = VkShaderStageFlags.Compute
                 };
-            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 3, pBindings = bindings };
+            var layout = new VkDescriptorSetLayoutCreateInfo { bindingCount = 2, pBindings = bindings };
             result = api.vkCreateDescriptorSetLayout(in layout, out copySetLayout);
             if (result != VkResult.Success) { ErrorContext = $"GX copy descriptor layout: {result}."; return -2; }
             VkDescriptorSetLayout setLayout = copySetLayout;
@@ -300,14 +301,13 @@ namespace PX86.GCEmulator.GX
             };
             result = api.vkCreatePipelineLayout(in pipelineLayout, out copyPipelineLayout);
             if (result != VkResult.Success) { ErrorContext = $"GX copy pipeline layout: {result}."; return -2; }
-            var sizes = stackalloc VkDescriptorPoolSize[3];
-            sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.CombinedImageSampler, descriptorCount = CopySlots };
-            sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = CopySlots };
-            sizes[2] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageImage, descriptorCount = CopySlots };
+            var sizes = stackalloc VkDescriptorPoolSize[2];
+            sizes[0] = new VkDescriptorPoolSize { type = VkDescriptorType.CombinedImageSampler, descriptorCount = CopySlots * 2 };
+            sizes[1] = new VkDescriptorPoolSize { type = VkDescriptorType.StorageBuffer, descriptorCount = CopySlots * 2 };
             var pool = new VkDescriptorPoolCreateInfo
             {
-                maxSets = CopySlots,
-                poolSizeCount = 3,
+                maxSets = CopySlots * 2,
+                poolSizeCount = 2,
                 pPoolSizes = sizes
             };
             result = api.vkCreateDescriptorPool(in pool, out copyPool);
@@ -319,45 +319,31 @@ namespace PX86.GCEmulator.GX
                 pSetLayouts = &setLayout
             };
             for (int slot = 0; slot < CopySlots; slot++)
+            for (int plane = 0; plane < 2; plane++)
             {
-                result = api.vkAllocateDescriptorSets(in setAllocation, out copySet);
+                result = api.vkAllocateDescriptorSets(in setAllocation, out VkDescriptorSet copySet);
                 if (result != VkResult.Success) { ErrorContext = $"GX copy descriptors: {result}."; return -2; }
-                copySets[slot] = copySet;
+                copySets[slot, plane] = copySet;
 
-                VkDescriptorImageInfo color = new()
-                {
-                    imageView = efbViews[0],
-                    imageLayout = VkImageLayout.General
-                };
-                VkDescriptorImageInfo depth = new()
-                {
-                    sampler = copySampler,
-                    imageView = efbViews[1],
-                    imageLayout = VkImageLayout.ShaderReadOnlyOptimal
-                };
                 VkDescriptorBufferInfo output = new() { buffer = copyOutput, offset = (ulong)RAM.SIZE_EFB_PLANE * (uint)slot, range = RAM.SIZE_EFB_PLANE };
-                var writes = stackalloc VkWriteDescriptorSet[3];
-                writes[0] = new VkWriteDescriptorSet
-                {
-                    dstSet = copySet, dstBinding = 0, descriptorCount = 1,
-                    descriptorType = VkDescriptorType.StorageImage, pImageInfo = &color
-                };
-                writes[1] = new VkWriteDescriptorSet
+                WriteEfbDescriptor(copySet, plane);
+                var write = new VkWriteDescriptorSet
                 {
                     dstSet = copySet, dstBinding = 1, descriptorCount = 1,
-                    descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = &depth
-                };
-                writes[2] = new VkWriteDescriptorSet
-                {
-                    dstSet = copySet, dstBinding = 2, descriptorCount = 1,
                     descriptorType = VkDescriptorType.StorageBuffer, pBufferInfo = &output
                 };
-                api.vkUpdateDescriptorSets(3, writes, 0, null);
+                api.vkUpdateDescriptorSets(1, &write, 0, null);
             }
-            copySet = copySets[0];
             copySlot = CopySlots - 1;
 
-            if (CopyShader.Compile(EfbCopySource, "efb_copy", out byte[] shaderBytes, out string error) < 0)
+            int built = BuildCopyPipeline(EfbCopySource, "efb_copy", copyPipelineLayout, out copyPipeline);
+            return built < 0 ? built : InitializeEnhancedCopies();
+        }
+
+        private int BuildCopyPipeline(string source, string name, VkPipelineLayout layout, out VkPipeline pipeline)
+        {
+            pipeline = VkPipeline.Null;
+            if (CopyShader.Compile(source, name, out byte[] shaderBytes, out string error) < 0)
             {
                 ErrorContext = error;
                 return -2;
@@ -370,7 +356,7 @@ namespace PX86.GCEmulator.GX
                     codeSize = (nuint)shaderBytes.Length,
                     pCode = (uint*)shader
                 };
-                result = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule module);
+                VkResult result = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule module);
                 if (result != VkResult.Success) { ErrorContext = $"GX copy shader module: {result}."; return -2; }
                 var stage = new VkPipelineShaderStageCreateInfo
                 {
@@ -378,13 +364,35 @@ namespace PX86.GCEmulator.GX
                     module = module,
                     pName = entry
                 };
-                var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = copyPipelineLayout };
-                result = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out copyPipeline);
+                var info = new VkComputePipelineCreateInfo { stage = stage, layout = layout };
+                result = api.vkCreateComputePipeline(VkPipelineCache.Null, info, out pipeline);
                 ShaderBuild.Step();
                 api.vkDestroyShaderModule(module);
                 if (result != VkResult.Success) { ErrorContext = $"GX copy compute pipeline: {result}."; return -2; }
             }
             return 0;
+        }
+
+        // The EFB plane a copy samples (binding 0 of both copy layouts).
+        private void WriteEfbDescriptor(VkDescriptorSet set, int plane)
+        {
+            var source = new VkDescriptorImageInfo
+            {
+                sampler = copySampler, imageView = efbViews[plane], imageLayout = VkImageLayout.ShaderReadOnlyOptimal
+            };
+            var write = new VkWriteDescriptorSet
+            {
+                dstSet = set, dstBinding = 0, descriptorCount = 1,
+                descriptorType = VkDescriptorType.CombinedImageSampler, pImageInfo = &source
+            };
+            api.vkUpdateDescriptorSets(1, &write, 0, null);
+        }
+
+        // New EFB images; no submitted copy still uses the sets.
+        private void UpdateCopyDescriptors()
+        {
+            for (int slot = 0; slot < CopySlots; slot++)
+                for (int plane = 0; plane < 2; plane++) WriteEfbDescriptor(copySets[slot, plane], plane);
         }
 
         private void ReleaseCopies()
@@ -394,6 +402,8 @@ namespace PX86.GCEmulator.GX
             if (RAM.GpuCopyResolver == (Func<int>)ResolvePendingCopy) RAM.GpuCopyResolver = null;
             if (RAM.GpuRangeResolver == (Func<uint, uint, int>)ResolvePendingRange) RAM.GpuRangeResolver = null;
             if (device == VkDevice.Null) return;
+            ReleaseEnhancedCopies();
+            ReleaseEnhancedPipelines();
             if (copyPipeline != VkPipeline.Null) api.vkDestroyPipeline(copyPipeline);
             if (copyPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(copyPool);
             if (copyPipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(copyPipelineLayout);
@@ -415,10 +425,13 @@ namespace PX86.GCEmulator.GX
 
         // 0: copyMapped holds the result now (reused). 1: submitted into the
         // next slot; the result is readable after its CompleteCopyReadback.
-        private int DispatchCopy(CopyParameters parameters, int groupsX, int groupsY)
+        // enhanced: above native size, the scaled image of the copy to these
+        // bytes is recorded with it.
+        private int DispatchCopy(CopyParameters parameters, int groupsX, int groupsY,
+            bool enhanced, uint destination, uint stride, int rowBytes, int rows)
         {
             int resolved;
-            if (ReuseCopyResult(parameters))
+            if (ReuseCopyResult(parameters) && (!enhanced || RepeatsEnhancedCopy(destination, stride, rowBytes, rows)))
             {
                 // The repeated result and every earlier copy reach RAM first.
                 resolved = ResolvePendingCopy();
@@ -452,34 +465,35 @@ namespace PX86.GCEmulator.GX
                 if (begin != VkResult.Success) { ErrorContext = $"GX copy command begin: {begin}."; return -2; }
                 drawCommandsOpen = true;
             }
-            var barriers = stackalloc VkImageMemoryBarrier2[2];
-            for (int i = 0; i < 2; i++)
+            int plane = CopyPlane(parameters);
+            var barrier = new VkImageMemoryBarrier2
             {
-                VkImageAspectFlags aspect = i == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth;
-                barriers[i] = new VkImageMemoryBarrier2
-                {
-                    srcStageMask = VkPipelineStageFlags2.AllCommands,
-                    srcAccessMask = VkAccessFlags2.MemoryWrite,
-                    dstStageMask = VkPipelineStageFlags2.ComputeShader,
-                    dstAccessMask = i == 0 ? VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite
-                        : VkAccessFlags2.ShaderSampledRead,
-                    oldLayout = efbLayouts[i],
-                    newLayout = i == 0 ? VkImageLayout.General : VkImageLayout.ShaderReadOnlyOptimal,
-                    srcQueueFamilyIndex = uint.MaxValue,
-                    dstQueueFamilyIndex = uint.MaxValue,
-                    image = efbImages[i],
-                    subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1)
-                };
-                efbLayouts[i] = i == 0 ? VkImageLayout.General : VkImageLayout.ShaderReadOnlyOptimal;
-            }
-            var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = barriers };
+                srcStageMask = VkPipelineStageFlags2.AllCommands,
+                srcAccessMask = VkAccessFlags2.MemoryWrite,
+                dstStageMask = VkPipelineStageFlags2.ComputeShader,
+                dstAccessMask = VkAccessFlags2.ShaderSampledRead,
+                oldLayout = efbLayouts[plane],
+                newLayout = VkImageLayout.ShaderReadOnlyOptimal,
+                srcQueueFamilyIndex = uint.MaxValue,
+                dstQueueFamilyIndex = uint.MaxValue,
+                image = efbImages[plane],
+                subresourceRange = new VkImageSubresourceRange(EfbAspect(plane), 0, 1, 0, 1)
+            };
+            efbLayouts[plane] = VkImageLayout.ShaderReadOnlyOptimal;
+            var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
             api.vkCmdPipelineBarrier2(drawCommand, &dependency);
             api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Compute, copyPipeline);
-            VkDescriptorSet set = copySets[slot];
+            VkDescriptorSet set = copySets[slot, plane];
             api.vkCmdBindDescriptorSets(drawCommand, VkPipelineBindPoint.Compute, copyPipelineLayout, 0, 1, &set, 0, null);
             api.vkCmdPushConstants(drawCommand, copyPipelineLayout, VkShaderStageFlags.Compute,
                 0, (uint)sizeof(CopyParameters), &parameters);
             api.vkCmdDispatch(drawCommand, (uint)((groupsX + 7) / 8), (uint)((groupsY + 7) / 8), 1);
+            if (enhanced)
+            {
+                ReplaceEnhancedCopies(destination, stride, rowBytes, rows);
+                result = RecordEnhancedCopy(parameters, destination, stride, rowBytes, rows);
+                if (result < 0) return result;
+            }
             var toHost = new VkBufferMemoryBarrier2
             {
                 srcStageMask = VkPipelineStageFlags2.ComputeShader,
@@ -520,6 +534,7 @@ namespace PX86.GCEmulator.GX
                 VkResult status = api.vkGetSemaphoreCounterValue(copyTimeline, &done);
                 if (status == VkResult.Success && done < value)
                 {
+                    kickInterval = FirstKickInterval;
                     // Most copies finish within a fraction of a millisecond: poll
                     // briefly before a blocking wait (host wait strategy only).
                     long spinEnd = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 500;
@@ -683,11 +698,37 @@ namespace PX86.GCEmulator.GX
                         if (rowStart + (uint)copy.RowBytes > first) { through = i; break; }
                     }
                 }
+                // Data beside a copy: its page takes the slow path until the copy is
+                // written, so that happens as soon as the GPU is done (ResolveReadyCopies).
+                if (through < 0) resolveReadyThrough = copySequence;
                 for (; through >= 0; through--)
                 {
                     int result = ResolveOldestCopy();
                     if (result < 0) return result;
                 }
+                return 0;
+            }
+        }
+
+        // The newest copy (PendingCopy.Sequence) to write into guest RAM once it is complete.
+        private ulong resolveReadyThrough;
+
+        // Writes the completed ones of those copies, oldest first, without waiting. When this
+        // happens is not visible to the guest: every access to a copy's bytes completes it.
+        private int ResolveReadyCopies()
+        {
+            lock (renderSync)
+            {
+                ulong done;
+                VkResult status = api.vkGetSemaphoreCounterValue(copyTimeline, &done);
+                if (status != VkResult.Success) { ErrorContext = $"GX copy completion: {status}."; return -2; }
+                while (pendingCount != 0 && pendingCopies[pendingHead].Sequence <= resolveReadyThrough)
+                {
+                    if (pendingCopies[pendingHead].TimelineValue > done) return 0;
+                    int result = ResolveOldestCopy();
+                    if (result < 0) return result;
+                }
+                resolveReadyThrough = 0;
                 return 0;
             }
         }
@@ -720,15 +761,16 @@ namespace PX86.GCEmulator.GX
                     SourceFormat = (int)(RAM.GX_BP_REGS[0x43] & 7),
                     Filter0 = (int)RAM.GX_BP_REGS[0x53],
                     Filter1 = (int)RAM.GX_BP_REGS[0x54],
-                    Gamma = (int)(command >> 7 & 3)
+                    Gamma = (int)(command >> 7 & 3), RenderScale = RenderScale
                 };
-                int result = DispatchCopy(parameters, width / 2, height);
+                int result = DispatchCopy(parameters, width / 2, height, Enhanced, destination, stride, width * 2, height);
                 if (result < 0) return result;
                 if (result == 0) WriteCopyToRam((byte*)copyMapped, destination, stride, width * 2, height);
                 else
                 {
                     result = DeferCopyToRam(destination, stride, width * 2, height);
                     if (result < 0) return result;
+                    if (Enhanced) SnapshotEnhancedCopy();
                 }
                 if (copyStart != 0)
                     SystemMetrics.Mark(ref SystemMetrics.XfbCopy, -1, copyStart);
@@ -755,7 +797,8 @@ namespace PX86.GCEmulator.GX
                     Gamma = (int)(command >> 7 & 3),
                     Intensity = (command & 0x18000) == 0x18000 ? 1 : 0,
                     Columns = columns, Rows = rows,
-                    ClampTop = (int)(command & 1), ClampBottom = (int)(command >> 1 & 1)
+                    ClampTop = (int)(command & 1), ClampBottom = (int)(command >> 1 & 1),
+                    RenderScale = RenderScale
                 };
                 int rowBytes = columns * tileWords * 4;
                 int result;
@@ -772,7 +815,7 @@ namespace PX86.GCEmulator.GX
                     CopyParameters grid = GridFor(parameters);
                     if (GridCovers(grid, parameters, out gridOffset, out gridStride))
                     {
-                        result = DispatchCopy(grid, grid.Columns * 8, grid.Rows);
+                        result = DispatchCopy(grid, grid.Columns * 8, grid.Rows, false, 0, 0, 0, 0);
                         if (result < 0) return result;
                         copyGrid = grid;
                         copyGridSlot = copySlot;
@@ -787,14 +830,20 @@ namespace PX86.GCEmulator.GX
                 if (fromGrid)
                 {
                     if (SystemMetrics.Enabled) SystemMetrics.GxCopyReuse++;
+                    if (Enhanced) ReplaceEnhancedCopies(destination, stride, rowBytes, rows);
                     return DeferCopyToRam(destination, stride, rowBytes, rows, copyGridSlot, copyGridValue, gridOffset, gridStride);
                 }
                 // The copy shader assigns one invocation to each encoded word
                 // (paired AR/GB words for RGBA8): eight invocations per tile.
-                result = DispatchCopy(parameters, columns * 8, rows);
+                result = DispatchCopy(parameters, columns * 8, rows, Enhanced, destination, stride, rowBytes, rows);
                 if (result < 0) return result;
                 if (result == 0) WriteCopyToRam((byte*)copyMapped, destination, stride, rowBytes, rows);
-                else return DeferCopyToRam(destination, stride, rowBytes, rows);
+                else
+                {
+                    result = DeferCopyToRam(destination, stride, rowBytes, rows);
+                    if (result < 0) return result;
+                    if (Enhanced) SnapshotEnhancedCopy();
+                }
                 return 0;
             }
         }
@@ -808,8 +857,7 @@ namespace PX86.GCEmulator.GX
             a.Mode == b.Mode && a.SourceFormat == b.SourceFormat && a.DestinationFormat == b.DestinationFormat &&
             a.Scale == b.Scale && a.TileWidth == b.TileWidth && a.TileHeight == b.TileHeight &&
             a.TileWords == b.TileWords && a.Filter0 == b.Filter0 && a.Filter1 == b.Filter1 &&
-            a.Gamma == b.Gamma && a.Intensity == b.Intensity && a.ClearR == b.ClearR && a.ClearG == b.ClearG &&
-            a.ClearB == b.ClearB && a.ClearA == b.ClearA && a.ClearRgb == b.ClearRgb && a.ClearAlpha == b.ClearAlpha &&
+            a.Gamma == b.Gamma && a.Intensity == b.Intensity &&
             a.ClampTop == b.ClampTop && a.ClampBottom == b.ClampBottom;
 
         // The whole-EFB texture copy whose tile grid contains the copy's tiles.
@@ -899,7 +947,7 @@ namespace PX86.GCEmulator.GX
             VkFence fence = drawFences[drawBatch];
             result = api.vkResetFences(1, &fence);
             if (result != VkResult.Success) { ErrorContext = $"{context} fence reset: {result}."; return -2; }
-            result = SubmitBatchCommands(fence, false, copyValue);
+            result = SubmitBatchCommands(fence, copyValue);
             if (result != VkResult.Success) { ErrorContext = $"{context} submission: {result}."; return -2; }
             drawPending[drawBatch] = true;
             // Callers that read the result now complete it here; a deferred
@@ -908,6 +956,7 @@ namespace PX86.GCEmulator.GX
             {
                 int completion = WaitDrawBatch(drawBatch);
                 if (completion < 0) return completion;
+                kickInterval = FirstKickInterval;
             }
             return AdvanceDrawBatch();
         }
@@ -959,157 +1008,55 @@ namespace PX86.GCEmulator.GX
                     result = UploadEfb();
                     if (result < 0) return result;
                 }
-                // Whole-pixel clears (color with alpha, and/or depth) are attachment
-                // clears inside the open EFB render pass: no pass break and no
-                // barriers. The RGBA8 unorm attachment stores c / 255 exactly as
-                // the compute clear does. Partial color masks use the compute clear.
-                if (writeRgb == writeAlpha)
+                // Clears run inside the open EFB render pass: no pass break and no
+                // barriers. The RGBA8 unorm attachment stores c / 255 exactly.
+                // A clear of whole pixels (color with alpha, and/or depth) is an
+                // attachment clear; one that keeps some channels is a masked draw.
+                int clearLeft = Math.Clamp(left, 0, RAM.EFB_WIDTH), clearTop = Math.Clamp(top, 0, RAM.EFB_HEIGHT);
+                int clearRight = Math.Clamp(right, 0, RAM.EFB_WIDTH), clearBottom = Math.Clamp(bottom, 0, RAM.EFB_HEIGHT);
+                if (clearRight > clearLeft && clearBottom > clearTop)
                 {
-                    int clearLeft = Math.Clamp(left, 0, RAM.EFB_WIDTH), clearTop = Math.Clamp(top, 0, RAM.EFB_HEIGHT);
-                    int clearRight = Math.Clamp(right, 0, RAM.EFB_WIDTH), clearBottom = Math.Clamp(bottom, 0, RAM.EFB_HEIGHT);
-                    if (clearRight > clearLeft && clearBottom > clearTop)
-                    {
-                        int opened = OpenDrawRendering();
-                        if (opened < 0) return opened;
-                        // Draws recorded before the clear stay ahead of it.
-                        EmitPendingDraws();
-                        var attachments = stackalloc VkClearAttachment[2];
-                        uint count = 0;
-                        if (writeRgb)
+                    int opened = OpenDrawRendering();
+                    if (opened < 0) return opened;
+                    // Draws recorded before the clear stay ahead of it.
+                    EmitPendingDraws();
+                    VkRect2D area = ScaledRect(clearLeft, clearTop, clearRight, clearBottom);
+                    ClearColor(format, color, out int red, out int green, out int blue, out int alpha);
+                    var attachments = stackalloc VkClearAttachment[2];
+                    uint count = 0;
+                    if (writeRgb && writeAlpha)
+                        attachments[count++] = new VkClearAttachment
                         {
-                            ClearColor(format, color, out int red, out int green, out int blue, out int alpha);
-                            attachments[count++] = new VkClearAttachment
-                            {
-                                aspectMask = VkImageAspectFlags.Color, colorAttachment = 0,
-                                clearValue = new VkClearValue(red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f)
-                            };
-                        }
-                        if (writeDepth)
-                            attachments[count++] = new VkClearAttachment
-                            {
-                                aspectMask = VkImageAspectFlags.Depth,
-                                clearValue = new VkClearValue(depth / 16777215.0f, 0)
-                            };
-                        var clearRect = new VkClearRect
-                        {
-                            rect = new VkRect2D(clearLeft, clearTop, (uint)(clearRight - clearLeft), (uint)(clearBottom - clearTop)),
-                            baseArrayLayer = 0, layerCount = 1
+                            aspectMask = VkImageAspectFlags.Color, colorAttachment = 0,
+                            clearValue = new VkClearValue(red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f)
                         };
+                    if (writeDepth)
+                        attachments[count++] = new VkClearAttachment
+                        {
+                            aspectMask = VkImageAspectFlags.Depth,
+                            clearValue = new VkClearValue(depth / 16777215.0f, 0)
+                        };
+                    if (count != 0)
+                    {
+                        var clearRect = new VkClearRect { rect = area, baseArrayLayer = 0, layerCount = 1 };
                         api.vkCmdClearAttachments(drawCommand, count, attachments, 1, &clearRect);
                     }
-                    gpuEfbDirty = true;
-                    NoteEfbClear(left, top, right, bottom);
-                    EfbReadRequired = true;
-                    return 0;
-                }
-                // Partial color mask: the compute clear, outside the render pass,
-                // in FIFO order in the current command buffer.
-                EndDrawRendering();
-                if (!drawCommandsOpen)
-                {
-                    VkResult begin = api.vkBeginCommandBuffer(drawCommand, VkCommandBufferUsageFlags.OneTimeSubmit);
-                    if (begin != VkResult.Success) { ErrorContext = $"GX EFB clear begin: {begin}."; return -2; }
-                    drawCommandsOpen = true;
-                }
-
-                if (writeRgb || writeAlpha)
-                {
-                    var barrier = new VkImageMemoryBarrier2
+                    if (writeRgb != writeAlpha)
                     {
-                        srcStageMask = VkPipelineStageFlags2.AllCommands,
-                        srcAccessMask = VkAccessFlags2.MemoryWrite,
-                        dstStageMask = VkPipelineStageFlags2.ComputeShader,
-                        dstAccessMask = VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite,
-                        oldLayout = efbLayouts[0], newLayout = VkImageLayout.General,
-                        srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                        image = efbImages[0],
-                        subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1)
-                    };
-                    var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                    api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-                    efbLayouts[0] = VkImageLayout.General;
-                    // The compute pipeline also declares the depth sampler;
-                    // keep its descriptor layout valid even for a color-only clear.
-                    var depthRead = new VkImageMemoryBarrier2
-                    {
-                        srcStageMask = VkPipelineStageFlags2.AllCommands,
-                        srcAccessMask = VkAccessFlags2.MemoryWrite,
-                        dstStageMask = VkPipelineStageFlags2.ComputeShader,
-                        dstAccessMask = VkAccessFlags2.ShaderSampledRead,
-                        oldLayout = efbLayouts[1], newLayout = VkImageLayout.ShaderReadOnlyOptimal,
-                        srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                        image = efbImages[1],
-                        subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Depth, 0, 1, 0, 1)
-                    };
-                    var depthReadDependency = new VkDependencyInfo
-                    {
-                        imageMemoryBarrierCount = 1,
-                        pImageMemoryBarriers = &depthRead
-                    };
-                    api.vkCmdPipelineBarrier2(drawCommand, &depthReadDependency);
-                    efbLayouts[1] = VkImageLayout.ShaderReadOnlyOptimal;
-                    ClearColor(format, color, out int red, out int green, out int blue, out int alpha);
-                    CopyParameters parameters = new()
-                    {
-                        Mode = 2, Left = left, Top = top, Width = right - left, Height = bottom - top,
-                        ClearR = red, ClearG = green, ClearB = blue, ClearA = alpha,
-                        ClearRgb = writeRgb ? 1 : 0, ClearAlpha = writeAlpha ? 1 : 0
-                    };
-                    api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Compute, copyPipeline);
-                    VkDescriptorSet set = copySet;
-                    api.vkCmdBindDescriptorSets(drawCommand, VkPipelineBindPoint.Compute, copyPipelineLayout, 0, 1, &set, 0, null);
-                    api.vkCmdPushConstants(drawCommand, copyPipelineLayout, VkShaderStageFlags.Compute,
-                        0, (uint)sizeof(CopyParameters), &parameters);
-                    if (parameters.Width > 0 && parameters.Height > 0)
-                        api.vkCmdDispatch(drawCommand, (uint)((parameters.Width + 7) / 8),
-                            (uint)((parameters.Height + 7) / 8), 1);
-                }
-                if (writeDepth)
-                {
-                    var barrier = new VkImageMemoryBarrier2
-                    {
-                        srcStageMask = VkPipelineStageFlags2.AllCommands,
-                        srcAccessMask = VkAccessFlags2.MemoryWrite,
-                        dstStageMask = VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
-                        dstAccessMask = VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
-                        oldLayout = efbLayouts[1], newLayout = VkImageLayout.DepthStencilAttachmentOptimal,
-                        srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                        image = efbImages[1],
-                        subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Depth, 0, 1, 0, 1)
-                    };
-                    var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                    api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-                    efbLayouts[1] = VkImageLayout.DepthStencilAttachmentOptimal;
-                    var attachment = new VkRenderingAttachmentInfo
-                    {
-                        imageView = efbViews[1], imageLayout = efbLayouts[1],
-                        loadOp = VkAttachmentLoadOp.Load, storeOp = VkAttachmentStoreOp.Store
-                    };
-                    var rendering = new VkRenderingInfo
-                    {
-                        renderArea = new VkRect2D(0, 0, RAM.EFB_WIDTH, RAM.EFB_HEIGHT),
-                        layerCount = 1,
-                        pDepthAttachment = &attachment
-                    };
-                    api.vkCmdBeginRendering(drawCommand, &rendering);
-                    var clear = new VkClearAttachment
-                    {
-                        aspectMask = VkImageAspectFlags.Depth,
-                        clearValue = new VkClearValue(depth / 16777215.0f, 0)
-                    };
-                    var rect = new VkClearRect
-                    {
-                        rect = new VkRect2D(left, top, (uint)Math.Max(0, right - left), (uint)Math.Max(0, bottom - top)),
-                        baseArrayLayer = 0, layerCount = 1
-                    };
-                    api.vkCmdClearAttachments(drawCommand, 1, &clear, 1, &rect);
-                    api.vkCmdEndRendering(drawCommand);
+                        uint packed = (uint)(red | green << 8 | blue << 16 | alpha << 24);
+                        var viewport = new VkViewport(0, 0, EfbWidth, EfbHeight, 0, 1);
+                        api.vkCmdBindPipeline(drawCommand, VkPipelineBindPoint.Graphics, clearPipelines[writeRgb ? 0 : 1]);
+                        api.vkCmdSetViewport(drawCommand, 0, 1, &viewport);
+                        api.vkCmdSetScissor(drawCommand, 0, 1, &area);
+                        api.vkCmdPushConstants(drawCommand, drawPipelineLayout, VkShaderStageFlags.Vertex, 0, 4, &packed);
+                        api.vkCmdDraw(drawCommand, 3, 1, 0, 0);
+                        // The next draw sets its own pipeline and dynamic state again.
+                        drawGraphicsStateValid = false;
+                    }
                 }
                 gpuEfbDirty = true;
                 NoteEfbClear(left, top, right, bottom);
                 EfbReadRequired = true;
-                // The next draw, copy, read or presentation will submit this
-                // recorded clear in order. A clear does not need a host wait.
                 return 0;
             }
         }

@@ -320,7 +320,9 @@ namespace PX86
                 uiVulkan?.SuspendPresentation();
                 persistentCanvas.Reset(surfaceWidth, surfaceHeight);
                 UIRasterCache.ClearArtwork();
-                SetFocus(owner);
+                // Only when PX86 is what the user is in: a launch asked for from elsewhere must not
+                // take the keyboard from another program.
+                if (GetForegroundWindow() == owner) SetFocus(owner);
             }
         }
 

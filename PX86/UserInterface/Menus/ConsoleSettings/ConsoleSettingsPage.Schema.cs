@@ -23,7 +23,7 @@ namespace PX86.Menus.ConsoleSettings
                 if (row.Key.Length == 0 || !defaults.ContainsKey(row.Key)) continue;
                 (SettingType type, string[] options, int maximum) = row.Type switch
                 {
-                    Kind.Toggle or Kind.ActionToggle => (SettingType.Toggle, Array.Empty<string>(), 0),
+                    Kind.Toggle or Kind.ActionToggle or Kind.ScreenPosition => (SettingType.Toggle, Array.Empty<string>(), 0),
                     Kind.Choice or Kind.ScreenLayout or Kind.Dropdown when row.OptionsProvider == null =>
                         (SettingType.Choice, row.Options.Except(row.GroupHeaders).ToArray(), 0),
                     Kind.Slider => (SettingType.Integer, Array.Empty<string>(), row.Maximum),
@@ -32,6 +32,9 @@ namespace PX86.Menus.ConsoleSettings
                 };
                 described.TryAdd(row.Key, new SettingInfo(row.Key, row.Label, section, type, defaults[row.Key],
                     options, maximum, row.Masked));
+                if (row.Type == Kind.ScreenPosition)
+                    described.TryAdd(row.AuxKey, new SettingInfo(row.AuxKey, row.Hint, section, SettingType.Choice,
+                        defaults[row.AuxKey], row.Options, 0, false));
             }
             // Keys a row keeps beside its main one (bindings, enable flags, levels).
             foreach (var (key, initial) in defaults)

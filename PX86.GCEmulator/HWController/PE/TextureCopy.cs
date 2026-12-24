@@ -94,6 +94,7 @@ namespace PX86.GCEmulator.HWController
                         HWController.Gekko.runState->ClearReservation();
                 }
             }
+            HWController.gx.CompleteCopy();
             return 0;
         }
     }

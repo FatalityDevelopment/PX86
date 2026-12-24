@@ -113,7 +113,7 @@ namespace PX86.XBOXEmulator
             StringBuilder text = new();
             text.AppendLine($"FPS Limiter: {(limited ? "ON" : "OFF")}");
             text.AppendLine($"VBS {vbs,6:0.0}");
-            text.AppendLine($"FPS {fps,6:0.0}");
+            text.AppendLine($"FPS {fps,6:0.0}{MetricsOverlay.WindowLines}");
             text.AppendLine($"FRAME  {frames}");
             text.AppendLine();
             text.AppendLine($"X86IA32 {(cpu.IsHalted ? "HLT" : "RUN"),-7} {mips,7:0.00} / {cpuMax,7:0.00} MIPS");

@@ -670,6 +670,9 @@ namespace PX86.NDSEmulator
                     long count9 = arm9.runState->Count, count7 = arm7.runState->Count;
                     double vbs = (vblanks - rateVBlanks) / seconds;
                     double fps = (frames - rateFrames) / seconds;
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("ARM9", Math.Max(0, count9 - rateARM9) / seconds / 1_000_000.0, "MIPS"),
+                            ("ARM7", Math.Max(0, count7 - rateARM7) / seconds / 1_000_000.0, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (SystemMetrics.Enabled)

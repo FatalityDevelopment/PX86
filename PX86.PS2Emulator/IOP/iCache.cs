@@ -20,17 +20,38 @@ namespace PX86.PS2Emulator.IOP
         }
 
         // Emitted code reads these through the offsets in JITx86_R3000A.
-        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        [StructLayout(LayoutKind.Explicit, Size = 16)]
         public unsafe struct JitICacheEntry
         {
-            [FieldOffset(0)] public int* blockOwners;
-            [FieldOffset(8)] public IntPtr x86DelegatePtr;
-            [FieldOffset(16)] public int ownerCount;
-            [FieldOffset(20)] public bool cacheValid;
-            [FieldOffset(21)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
-            [FieldOffset(22)] public bool isBlockHead;
-            [FieldOffset(23)] public bool isBlockJit;
-            [FieldOffset(24)] public bool isPolling;
+            // Compiled code may be anywhere in the address space: the full pointer.
+            [FieldOffset(0)] public IntPtr x86DelegatePtr;
+            [FieldOffset(8)] public bool cacheValid;
+            [FieldOffset(9)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
+            [FieldOffset(10)] public bool isBlockHead;
+            [FieldOffset(11)] public bool isBlockJit;
+            // The word's owner list as an offset into the owner pool, with the flags below in
+            // its low four bits (OwnerStore.List/Word).
+            [FieldOffset(12)] public uint OwnersAndFlags;
+
+            // The heads whose blocks hold this word, so a write to it can drop them. The list
+            // keeps its own count.
+            public int* blockOwners
+            {
+                readonly get => JITx86_R3000A.IopOwners.List(OwnersAndFlags);
+                set => OwnersAndFlags = JITx86_R3000A.IopOwners.Word(value) | (OwnersAndFlags & JITx86.OwnerStore.FlagBits);
+            }
+            public int ownerCount
+            {
+                readonly get => JITx86.OwnerStore.Count(blockOwners);
+                set { int* list = blockOwners; if (list != null) list[-1] = value; }
+            }
+
+            internal const uint FlagPolling = 1;
+            public bool isPolling
+            {
+                readonly get => (OwnersAndFlags & FlagPolling) != 0;
+                set => OwnersAndFlags = value ? OwnersAndFlags | FlagPolling : OwnersAndFlags & ~FlagPolling;
+            }
         }
 
         // The caches of the memory being executed, switched together (SelectCaches).

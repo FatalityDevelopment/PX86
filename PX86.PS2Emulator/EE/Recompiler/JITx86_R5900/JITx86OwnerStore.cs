@@ -17,8 +17,9 @@ namespace PX86.PS2Emulator.EE
         //  walked, created as the game reached new code and never released -- compiles and
         //  collections both got slower the longer a session ran.
         //
-        //  Here a list is a block of 4 << k ints carved from large native chunks, preceded by
-        //  a header holding its capacity. A list that fills moves to the next size class and
+        //  Here a list is a block of 4 << k ints carved from one native pool, preceded by a
+        //  header holding its capacity and its count. A cache entry names its list by offset
+        //  into the pool, in 28 bits beside its flags (OwnersAndFlags). A list that fills moves to the next size class and
         //  its old block goes on that class's free list, where the next list of that size
         //  takes it. Nothing is managed, nothing is pinned, nothing is remembered beyond the
         //  lists that exist. Only the EE thread touches owner lists (compiles, the store
@@ -30,18 +31,46 @@ namespace PX86.PS2Emulator.EE
 
         internal sealed unsafe class OwnerStore
         {
-            private const int HeaderBytes = 8;               // capacity, then the size class
-            private const int ChunkBytes = 4 << 20;
+            private const int HeaderBytes = 8;               // capacity, then count
+            private const int ChunkBytes = 1 << 20;
+            private const int PoolBytes = 512 << 20;         // reserved only: chunks are committed as lists need them
             private const int Classes = 24;
 
-            private long[] chunks = new long[64];   // chunk addresses
-            private int chunkCount;
-            private int chunkIndex = -1;
-            private int chunkUsed = ChunkBytes;
+            // The pool's address never changes, so emitted code holds it.
+            internal readonly byte* Base = Reserve();
+            private int committed;
+            private int used = FirstBlock;
+            private const int FirstBlock = 8;                // offset 0 is no list
+
+            // An entry's word: the list's pool offset (a multiple of 8) in the high 28 bits as
+            // offset / 8, the entry's flags in the low four.
+            internal const uint FlagBits = 15;
+            internal const int OffsetShift = 1;              // (word & ~FlagBits) >> 1 is the offset
+
+            internal int* List(uint word) => (word & ~FlagBits) == 0 ? null : (int*)(Base + ((word & ~FlagBits) >> OffsetShift));
+            internal uint Word(int* list) => list == null ? 0 : (uint)((byte*)list - Base) << OffsetShift;
+
+            private const uint MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, PAGE_NOACCESS = 0x01, PAGE_READWRITE = 0x04;
+            [DllImport("kernel32", SetLastError = true)]
+            private static extern void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
+
+            private static byte* Reserve()
+            {
+                // Elsewhere an untouched allocation takes no memory by itself.
+                byte* at = OperatingSystem.IsWindows()
+                    ? (byte*)VirtualAlloc(null, PoolBytes, MEM_RESERVE, PAGE_NOACCESS)
+                    : (byte*)NativeMemory.AlignedAlloc(PoolBytes, 4096);
+                if (at == null)
+                    throw new OutOfMemoryException("Unable to reserve the JIT owner-list pool.");
+                return at;
+            }
             // A free block's first eight bytes link to the next free block of its class.
             private readonly long[] freeHeads = new long[Classes];
 
             internal static int Capacity(int* list) => list == null ? 0 : list[-2];
+            internal static int Count(int* list) => list == null ? 0 : list[-1];
+            // Emitted code reads the count here, before the list.
+            internal const int CountOffset = -4;
 
             internal int* Allocate(int minimumCapacity)
             {
@@ -55,26 +84,25 @@ namespace PX86.PS2Emulator.EE
                 {
                     int* reused = (int*)head;
                     freeHeads[sizeClass] = *(long*)reused;
+                    reused[-1] = 0;
                     return reused;
                 }
 
                 int blockBytes = HeaderBytes + (capacity << 2);
-                if (chunkUsed + blockBytes > ChunkBytes)
+                if (used + blockBytes > committed)
                 {
-                    chunkIndex++;
-                    if (chunkIndex == chunkCount)
-                    {
-                        if (chunkCount == chunks.Length)
-                            Array.Resize(ref chunks, chunks.Length * 2);
-                        chunks[chunkCount++] = (long)NativeMemory.AlignedAlloc(ChunkBytes, 64);
-                    }
-                    chunkUsed = 0;
+                    int step = (used + blockBytes - committed + ChunkBytes - 1) & ~(ChunkBytes - 1);
+                    if (step > PoolBytes - committed)
+                        throw new InvalidOperationException("JIT owner-list pool exhausted.");
+                    if (OperatingSystem.IsWindows() && VirtualAlloc(Base + committed, (nuint)step, MEM_COMMIT, PAGE_READWRITE) == null)
+                        throw new OutOfMemoryException("Unable to commit the JIT owner-list pool.");
+                    committed += step;
                 }
-                byte* block = (byte*)chunks[chunkIndex] + chunkUsed;
-                chunkUsed += blockBytes;
+                byte* block = Base + used;
+                used += blockBytes;
                 int* list = (int*)(block + HeaderBytes);
                 list[-2] = capacity;
-                list[-1] = sizeClass;
+                list[-1] = 0;
                 return list;
             }
 
@@ -82,18 +110,17 @@ namespace PX86.PS2Emulator.EE
             {
                 if (list == null)
                     return;
-                int sizeClass = list[-1];
+                int sizeClass = System.Numerics.BitOperations.Log2((uint)list[-2]) - 2;
                 *(long*)list = freeHeads[sizeClass];
                 freeHeads[sizeClass] = (long)list;
             }
 
-            // A stopped CPU reset clears every owner pointer. Reuse the existing chunks
-            // from their beginning on the next run.
+            // A stopped CPU reset clears every entry. Reuse the committed pool from its
+            // beginning on the next run.
             internal void ReleaseAll()
             {
                 Array.Clear(freeHeads);
-                chunkIndex = -1;
-                chunkUsed = ChunkBytes;
+                used = FirstBlock;
             }
         }
     }

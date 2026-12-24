@@ -114,6 +114,17 @@ namespace PX86.N64Emulator
                 ErrorMessageString = "N64 Vulkan initialization failed: " + renderer.ErrorContext;
         }
 
+        // The game closed: the compiled code, the cartridge and the scaled images go. The renderer stays: the first
+        // swapchain of a new device alone takes a quarter of a second of the next launch.
+        public void ReleaseMemory()
+        {
+            if (bus == null) return;
+            JITx86_VR4300.ReleaseCode(cpu);
+            renderer?.ReleaseMemory();
+            if (bus.cartridge.ROMSize == 0)
+                UnifiedMemory.Clear(bus.ROMPtr, (nuint)bus.cartridge.ROM.Length);
+        }
+
         private void SetupSidePanel()
         {
             SidePanel.AddStateButton("Playback",
@@ -516,9 +527,9 @@ namespace PX86.N64Emulator
                 if (piBusyAtStart)
                     pi.RunX(cpuCycles);
 
+                SystemMetrics.CpuCycles += cpuCycles;
                 if (metrics)
                 {
-                    SystemMetrics.CpuCycles += cpuCycles;
                     // Synchronizations inside the slice ran the RSP/RDP, not the CPU.
                     long syncTicks = nestedRcpTicks;
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phaseStart + syncTicks);
@@ -616,6 +627,9 @@ namespace PX86.N64Emulator
                     double seconds = (double)(rateNow - rateTime) / Stopwatch.Frequency;
                     double fps = (frameCount - rateFrames) / seconds;
                     double vbs = (lastVBlank - rateVBlanks) / seconds;
+                    SystemMetrics.MeasureSpeeds(seconds);
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("VR4300", SystemMetrics.CpuSpeed, "MIPS"), ("RSP", SystemMetrics.RspSpeed, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (SystemMetrics.Enabled)
@@ -701,7 +715,10 @@ namespace PX86.N64Emulator
             if (renderer != null)
                 renderer.Dispose();
             if (cpu != null)
+            {
+                JITx86_VR4300.ReleaseCode(cpu);
                 cpu.Dispose();
+            }
             if (bus != null)
                 bus.Dispose();
             // Statics that would keep the whole machine in memory until the next one replaces them.

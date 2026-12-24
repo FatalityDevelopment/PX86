@@ -157,6 +157,17 @@ namespace PX86.XBOXEmulator.CPU
             used = firstBlock;
         }
 
+        // The game closed: what it compiled is gone, and so is the memory that held it.
+        // The chain stays.
+        internal static void ReleaseCode(CPU processor)
+        {
+            if (!ReferenceEquals(cpu, processor) || arena == 0) return;
+            Invalidate();
+            int kept = (firstBlock + 4095) & ~4095;
+            if (committedCode > kept && VirtualFree(arena + kept, (nuint)(committedCode - kept), 0x4000) != 0)
+                committedCode = kept;
+        }
+
         public static void Dispose(CPU processor)
         {
             if (!ReferenceEquals(cpu, processor)) return;

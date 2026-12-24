@@ -55,7 +55,7 @@ namespace PX86.PS2Emulator.Memory
 
             if (cpu == 0) // EE
             {
-                table = new MapEntry[1 << 20]; //MapEntry[4096];
+                table = GC.AllocateArray<MapEntry>(1 << 20, pinned: true); // never moved: moving writes every page
                 Initialize_EE_Table();
                 unsafe
                 {
@@ -66,7 +66,7 @@ namespace PX86.PS2Emulator.Memory
             }
             else if (cpu == 1) // IOP
             {
-                table = new MapEntry[1 << 20]; //MapEntry[4096];
+                table = GC.AllocateArray<MapEntry>(1 << 20, pinned: true); // never moved: moving writes every page
                 Initialize_IOP_Table();
             }
 

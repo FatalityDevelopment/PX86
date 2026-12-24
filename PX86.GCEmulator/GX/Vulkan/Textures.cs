@@ -205,6 +205,42 @@ namespace PX86.GCEmulator.GX
             return null;
         }
 
+        private static int TextureLevels(in TextureKey key, int width, int height)
+        {
+            int levels = 1;
+            if ((key.Mode & 96) != 0)
+            {
+                int maximum = ((int)(key.Lod >> 8 & 255) + 15) / 16;
+                for (int dimension = Math.Max(width, height); dimension > 1 && levels <= maximum; dimension >>= 1) levels++;
+            }
+            return levels;
+        }
+
+        private int TextureSampler(in TextureKey key, int levels, out VkSampler shared)
+        {
+            var sampler = new VkSamplerCreateInfo
+            {
+                magFilter = (key.Mode & 16) != 0 ? VkFilter.Linear : VkFilter.Nearest,
+                minFilter = (key.Mode & 128) != 0 ? VkFilter.Linear : VkFilter.Nearest,
+                mipmapMode = (key.Mode & 64) != 0 ? VkSamplerMipmapMode.Linear : VkSamplerMipmapMode.Nearest,
+                addressModeU = (key.Mode & 3) switch { 1 => VkSamplerAddressMode.Repeat, 2 => VkSamplerAddressMode.MirroredRepeat, _ => VkSamplerAddressMode.ClampToEdge },
+                addressModeV = (key.Mode >> 2 & 3) switch { 1 => VkSamplerAddressMode.Repeat, 2 => VkSamplerAddressMode.MirroredRepeat, _ => VkSamplerAddressMode.ClampToEdge },
+                addressModeW = VkSamplerAddressMode.ClampToEdge,
+                mipLodBias = (sbyte)(key.Mode >> 9) / 32f,
+                minLod = (key.Mode & 96) == 0 ? 0 : Math.Min((key.Lod & 255) / 16f, levels - 1),
+                maxLod = (key.Mode & 96) == 0 ? 0 : Math.Min((key.Lod >> 8 & 255) / 16f, levels - 1)
+            };
+            sampler.minLod = Math.Min(sampler.minLod, sampler.maxLod);
+            var samplerKey = (key.Mode, key.Lod, levels);
+            if (!textureSamplers.TryGetValue(samplerKey, out shared))
+            {
+                VkResult result = api.vkCreateSampler(in sampler, out shared);
+                if (result != VkResult.Success) { ErrorContext = $"GX texture sampler: {result}."; return -2; }
+                textureSamplers.Add(samplerKey, shared);
+            }
+            return 0;
+        }
+
         private int BindTextures()
         {
             if (SystemMetrics.Enabled) SystemMetrics.GxTextureBindings++;
@@ -276,6 +312,8 @@ namespace PX86.GCEmulator.GX
                 // does not select source bytes; rotating those cache regions
                 // must not allocate another Vulkan image for the same texture.
                 if ((key.Even & 0x200000) == 0) key.Even = key.Odd = 0;
+                if (unit >= 0 && (key.Even & 0x200000) == 0 && enhancedCopies.Count != 0 &&
+                    BindEnhancedCopy(key, usage, out imageInfos[unit])) continue;
                 textures.TryGetValue(key, out TextureImage? texture);
                 // Automatic mip levels occupy one contiguous span. A matching
                 // image already owns its validated size and sampler. Check
@@ -329,12 +367,7 @@ namespace PX86.GCEmulator.GX
                 int blockWidth = format is 0 or 1 or 2 or 8 or 9 or 14 ? 8 : 4;
                 int blockHeight = format is 0 or 8 or 14 ? 8 : 4;
                 int blockBytes = format == 6 ? 64 : 32;
-                int levels = 1;
-                if ((key.Mode & 96) != 0)
-                {
-                    int maximum = ((int)(key.Lod >> 8 & 255) + 15) / 16;
-                    for (int dimension = Math.Max(width, height); dimension > 1 && levels <= maximum; dimension >>= 1) levels++;
-                }
+                int levels = TextureLevels(key, width, height);
                 bool manual = (key.Even & 0x200000) != 0;
                 bool split = manual && format == 6;
                 uint* backing = manual ? RAM.GX_TMEM : RAM.MAIN_RAM;
@@ -507,27 +540,8 @@ namespace PX86.GCEmulator.GX
                         result = api.vkCreateImageView(in view, out texture.View);
                         if (result != VkResult.Success) { ErrorContext = $"GX texture view: {result}."; return -2; }
                     }
-                    var sampler = new VkSamplerCreateInfo
-                    {
-                        magFilter = (key.Mode & 16) != 0 ? VkFilter.Linear : VkFilter.Nearest,
-                        minFilter = (key.Mode & 128) != 0 ? VkFilter.Linear : VkFilter.Nearest,
-                        mipmapMode = (key.Mode & 64) != 0 ? VkSamplerMipmapMode.Linear : VkSamplerMipmapMode.Nearest,
-                        addressModeU = (key.Mode & 3) switch { 1 => VkSamplerAddressMode.Repeat, 2 => VkSamplerAddressMode.MirroredRepeat, _ => VkSamplerAddressMode.ClampToEdge },
-                        addressModeV = (key.Mode >> 2 & 3) switch { 1 => VkSamplerAddressMode.Repeat, 2 => VkSamplerAddressMode.MirroredRepeat, _ => VkSamplerAddressMode.ClampToEdge },
-                        addressModeW = VkSamplerAddressMode.ClampToEdge,
-                        mipLodBias = (sbyte)(key.Mode >> 9) / 32f,
-                        minLod = (key.Mode & 96) == 0 ? 0 : Math.Min((key.Lod & 255) / 16f, levels - 1),
-                        maxLod = (key.Mode & 96) == 0 ? 0 : Math.Min((key.Lod >> 8 & 255) / 16f, levels - 1)
-                    };
-                    sampler.minLod = Math.Min(sampler.minLod, sampler.maxLod);
-                    var samplerKey = (key.Mode, key.Lod, levels);
-                    if (!textureSamplers.TryGetValue(samplerKey, out VkSampler sharedSampler))
-                    {
-                        result = api.vkCreateSampler(in sampler, out sharedSampler);
-                        if (result != VkResult.Success) { ErrorContext = $"GX texture sampler: {result}."; return -2; }
-                        textureSamplers.Add(samplerKey, sharedSampler);
-                    }
-                    texture.Sampler = sharedSampler;
+                    int sampled = TextureSampler(key, levels, out texture.Sampler);
+                    if (sampled < 0) return sampled;
                     TextureScratch? scratch = RentTextureScratch((ulong)(rawBytes + paletteBytes), (ulong)decodedBytes);
                     if (scratch != null)
                     {
@@ -796,6 +810,7 @@ namespace PX86.GCEmulator.GX
         {
             boundAdvance = ulong.MaxValue;
             Array.Clear(textureSetCache);    // images may be gone
+            ReleaseEnhancedCopies();
             foreach (TextureImage texture in textures.Values) DestroyTexture(texture, false);
             foreach (TextureImage texture in retiredTextures) DestroyTexture(texture, false);
             foreach (TextureScratch scratch in completedTextureScratch) FreeTextureScratch(scratch);

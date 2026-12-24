@@ -209,7 +209,7 @@ namespace PX86.PS2Emulator.HWController
             // retires qwords the consumer has not read and desynchronises both sides. So
             // the run is clamped to the free space instead -- capacity minus occupancy --
             // and head is never touched from here. Admission is tested before a batch is
-            // ever published and capacity is 1<<20 against 32-qword batches, so this is a
+            // ever published and capacity is 1<<16 against 32-qword batches, so this is a
             // guard rather than a working path.
             x.Mov32(RAX, R11, St.Path1Capacity);
             x.Sub32(RAX, R11, St.Path1Count);

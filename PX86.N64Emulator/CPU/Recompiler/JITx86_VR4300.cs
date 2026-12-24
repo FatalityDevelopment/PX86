@@ -83,7 +83,7 @@ namespace PX86.N64Emulator
             if (cache.Region == _cpu.CodeICache && (uint)region < (uint)CPU.CodeICacheEntries)
             {
                 mem = JITx86ExecutableMemory.PlaceEeBlock(PoolSlots[region] - 1, build.CodeLength,
-                    build.WindowsUnwindInfoLength, out unwindAt, out int slot, out _, out _);
+                    build.WindowsUnwindInfoLength, out unwindAt, out int slot, out _);
                 PoolSlots[region] = slot + 1;
             }
             else
@@ -435,7 +435,7 @@ namespace PX86.N64Emulator
             // The previous slot code is never on a stack here: it ran to its exit. Its place
             // is parked and reused like a head's.
             _pendingDelayCode = JITx86ExecutableMemory.PlaceEeBlock(_pendingDelaySlot - 1, x.Code.Count, unwindLength,
-                out IntPtr delayUnwindAt, out int delaySlot, out _, out _);
+                out IntPtr delayUnwindAt, out int delaySlot, out _);
             _pendingDelaySlot = delaySlot + 1;
             NativeHelpers.Copy(x.Code.Buffer, (void*)_pendingDelayCode, x.Code.Count);
             if (delayUnwindAt != IntPtr.Zero)

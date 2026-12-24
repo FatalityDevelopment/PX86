@@ -40,6 +40,7 @@ public sealed unsafe partial class VulkanCapture : IDisposable
         // Frame reads (FrameTap) copy the presented image whenever the surface allows it.
         ConfigureFrameTap(instance, physical, api, extent, format, (caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) != 0);
         if ((caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) != 0) usage |= VkImageUsageFlags.TransferSrc;
+        usage |= ConfigureOverlay(caps.supportedUsageFlags);
         if (Support == null || (caps.supportedUsageFlags & VkImageUsageFlags.TransferSrc) == 0) return usage;
         instance.vkGetPhysicalDeviceFormatProperties(physical, format, out VkFormatProperties src);
         instance.vkGetPhysicalDeviceFormatProperties(physical, VkFormat.R8G8B8A8Unorm, out VkFormatProperties dst);
@@ -84,8 +85,13 @@ public sealed unsafe partial class VulkanCapture : IDisposable
         Volatile.Write(ref lastPresent, Environment.TickCount64);
         CountPresent();
         if (frameReaders != 0) RecordFrame(command, source, colorAttachment);
-        if (pipeline == null || !canCopy) return false;
-        return TryCapture(command, source, colorAttachment, GameConsole.Audio.CaptureTime, VkImageLayout.PresentSrcKHR, recorder.Cursor);
+        // The overlay goes on last: a recording, a stream and the frame reads above show the game alone.
+        bool overlay = PrepareOverlay();
+        VkImageLayout layout = colorAttachment ? VkImageLayout.ColorAttachmentOptimal : VkImageLayout.TransferDstOptimal;
+        bool captured = pipeline != null && canCopy && TryCapture(command, source, colorAttachment, GameConsole.Audio.CaptureTime,
+            overlay ? layout : VkImageLayout.PresentSrcKHR, recorder.Cursor);
+        if (overlay) RecordOverlay(command, source, layout, captured ? VkImageLayout.PresentSrcKHR : layout);
+        return captured;
     }
 
     // The menus and PX86's own screen: they run on real time and are not a game's picture.
@@ -124,6 +130,7 @@ public sealed unsafe partial class VulkanCapture : IDisposable
             result = encoder.Submit(queue, submit, fence);
         }
         if (result == VkResult.Success) SubmitFrame(queue);
+        SubmitOverlay(queue, result == VkResult.Success);
         return result;
     }
 
@@ -142,6 +149,7 @@ public sealed unsafe partial class VulkanCapture : IDisposable
         current?.Completion.GetAwaiter().GetResult();
         pending = null;
         ReleaseFrameTap();
+        ReleaseOverlay();
         retired?.Dispose();
         retired = null;
         Support = null;

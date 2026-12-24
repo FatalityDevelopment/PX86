@@ -205,7 +205,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsInterrupted);
                 x.Test32RegReg(X64Reg.RDX, X64Reg.RDX);
                 int skipPolling = x.JnzRel32Placeholder();
-                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, EntryIsPolling);
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, ICacheOwnersAndFlagsOffset);
+                x.And32Imm(X64Reg.RDX, (int)global::PX86.PS2Emulator.IOP.IOP.JitICacheEntry.FlagPolling);
                 x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
                 x.PatchRel32(skipPolling, x.Position);
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStatePollingMode);
@@ -503,14 +504,16 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.Add64RegReg(X64Reg.RAX, X64Reg.R10);
 
                 x.MovMem8Imm8(X64Reg.RAX, ICacheCacheValidOffset, 0);
-                x.Mov32(X64Reg.RDX, X64Reg.RAX, ICacheOwnerCountOffset);
-                x.MovMem32Imm32(X64Reg.RAX, ICacheOwnerCountOffset, 0);
-
-                // ownerCount is authoritative. An empty owner list must not pay a
-                // blockOwners pointer load/null test on the invalidation hot path.
+                x.Mov32(X64Reg.R11, X64Reg.RAX, ICacheOwnersAndFlagsOffset);
+                x.And32Imm(X64Reg.R11, ~(int)PX86.PS2Emulator.EE.JITx86.OwnerStore.FlagBits);
+                int doneNoList = x.JzRel32Placeholder();
+                x.Shr32Imm(X64Reg.R11, PX86.PS2Emulator.EE.JITx86.OwnerStore.OffsetShift);
+                x.MovReg64Imm64(X64Reg.RDX, (long)IopOwners.Base);
+                x.Add64RegReg(X64Reg.R11, X64Reg.RDX);
+                x.Mov32(X64Reg.RDX, X64Reg.R11, PX86.PS2Emulator.EE.JITx86.OwnerStore.CountOffset);
+                x.MovMem32Imm32(X64Reg.R11, PX86.PS2Emulator.EE.JITx86.OwnerStore.CountOffset, 0);
                 x.Cmp32Imm(X64Reg.RDX, 0);
                 int doneNoCount = x.JleRel32Placeholder();
-                x.Mov64(X64Reg.R11, X64Reg.RAX, ICacheBlockOwnersOffset);
 
                 int loop = x.Position;
                 x.Mov32(X64Reg.RAX, X64Reg.R11, 0);
@@ -541,6 +544,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 int back = x.JnzRel32Placeholder();
                 x.PatchRel32(back, loop);
 
+                x.PatchRel32(doneNoList, x.Position);
                 x.PatchRel32(doneNoCount, x.Position);
                 x.Pop(X64Reg.RCX);
                 x.Ret();

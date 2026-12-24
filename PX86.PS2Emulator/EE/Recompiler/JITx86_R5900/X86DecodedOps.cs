@@ -4,7 +4,6 @@ using PX86.PS2Emulator.Memory;
 using MacroAsm = global::PX86.MacroAsm;
 using EeCpu = global::PX86.PS2Emulator.EE.EE;
 using JitICacheEntry = global::PX86.PS2Emulator.EE.EE.JitICacheEntry;
-using JitXCacheEntry = global::PX86.PS2Emulator.EE.EE.JitXCacheEntry;
 
 namespace PX86.PS2Emulator.EE
 {
@@ -63,19 +62,17 @@ namespace PX86.PS2Emulator.EE
             private uint* words;
 
             public JitICacheEntry* Jit { get; private set; }
-            public JitXCacheEntry* JitX { get; private set; }
             private BreakpointEntry* breakpoints;
             public int Count { get; private set; }
 
             // Starts a compile in the memory 'ee' executes.
-            public void Begin(EeCpu cpu, JitICacheEntry* jit, JitXCacheEntry* jitX)
+            public void Begin(EeCpu cpu, JitICacheEntry* jit)
             {
                 global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
                 ee = cpu;
                 words = cpu.execRAM;
                 baseAddress = cpu.runState->BaseAddress;
                 Jit = jit;
-                JitX = jitX;
                 breakpoints = cpu.Breakpoints;
                 Count = EeCpu.Entries(jit);
                 if (++compile == 0)
@@ -93,7 +90,10 @@ namespace PX86.PS2Emulator.EE
             // Whether some compile took the word in and no write has dropped it since.
             public bool IsCached(int index) => Jit[index].cacheValid;
 
-            public bool HasBreakpoint(int index) => ee.BreakpointCount != 0 && breakpoints[index].OpType != 0;
+            // Whether a breakpoint keeps the word out of compiled code: its own, or, on a branch,
+            // its delay slot's -- the two are compiled as one (InterpreterFallback runs both).
+            public bool HasBreakpoint(int index) => ee.BreakpointCount != 0 && (breakpoints[index].OpType != 0 ||
+                (uint)index + 1 < (uint)Count && breakpoints[index + 1].OpType != 0 && HasDelaySlot(ref this[index]));
 
             private int Find(int index)
             {

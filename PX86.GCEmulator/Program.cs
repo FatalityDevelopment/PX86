@@ -116,13 +116,8 @@ namespace PX86.GCEmulator
             SidePanel = new SidePanel(ConsoleName, "GC");
             SetupSidePanel();
             initialized = true;
-            renderer = new GX.GCVulkan(graphics);
-            HWController.HWController.gx = renderer;
-            if (ShaderBuild.Of("GAMECUBE", 10, renderer.Init) < 0)
+            if (!CreateRenderer())
             {
-                error = "GameCube Vulkan initialization failed: " + renderer.ErrorContext;
-                renderer.Dispose();
-                HWController.HWController.gx = null;
                 HWController.DSPInterface.Output = null;
                 HWController.DSPInterface.ConfigureAudio = null;
                 HWController.DI.Dispose();
@@ -132,6 +127,35 @@ namespace PX86.GCEmulator
                 return;
             }
             ApplyLiveSettings(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
+        }
+
+        private bool CreateRenderer()
+        {
+            renderer = new GX.GCVulkan(graphics);
+            renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
+            HWController.HWController.gx = renderer;
+            if (ShaderBuild.Of("GAMECUBE", 13, renderer.Init) >= 0) return true;
+            error = "GameCube Vulkan initialization failed: " + renderer.ErrorContext;
+            ReleaseRenderer();
+            return false;
+        }
+
+        private void ReleaseRenderer()
+        {
+            renderer?.Dispose();
+            renderer = null!;
+            HWController.HWController.gx = null;
+        }
+
+        // The game closed: the compiled code goes. The renderer stays: a new one's first swapchain
+        // would make the next launch wait for the driver.
+        public void ReleaseMemory()
+        {
+            if (!initialized) return;
+            Gekko.JITx86_Gekko.ReleaseCode(gekko);
+            // The console's large memory is native: compacting has no fixed arrays to write, and
+            // only this returns the heap a game grew.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
 
         // Audio endpoint configuration is driven by the hardware register write
@@ -194,6 +218,8 @@ namespace PX86.GCEmulator
         {
             SetFpsLimit(fpsLimit);
             if (initialized) HWController.SI.Controllers[0].keyboard.LoadBindings();
+            // Applied between two pictures.
+            renderer?.SetRenderSize(Settings.GetString("render_size", ConsoleName));
             GameConsole.Audio.SetConsoleVolume(ConsoleName);
         }
 
@@ -328,14 +354,15 @@ namespace PX86.GCEmulator
                 error = "Load a GameCube disc or DOL before Fast Boot.";
                 return Processor.HardwareUnavailable;
             }
-            if (Volatile.Read(ref renderer.renderError) < 0)
+            if (Volatile.Read(ref renderer!.renderError) < 0)
             {
                 error = "GameCube Vulkan renderer failed: " + renderer.ErrorContext;
                 return Processor.HardwareUnavailable;
             }
             if (!paused)
             {
-                UnifiedMemory.Clear(Memory.MemoryLayout.TOTAL);
+                UnifiedMemory.Clear((nuint)Memory.MemoryLayout.RUNNING);
+                gekko.tlb.MapPhysicalPages();
                 try
                 {
                     // The user's ROM files, or the replacements for them (HLE).
@@ -392,7 +419,11 @@ namespace PX86.GCEmulator
                         Gekko.JITx86_Gekko.Invalidate(gekko);
                 }
                 gekko.runState->MappingValid = false;
-                gekkoRecompiler = nativeGekko;
+                gekkoRecompiler = gekko.Recompile = nativeGekko;
+                // A fresh launch starts from empty interpreter caches, and only a Gekko that
+                // interprets has any.
+                gekko.SetInterpreterCaches(false);
+                gekko.SetInterpreterCaches(!nativeGekko);
                 dspRecompiler = Settings.GetString("dsp_execution", ConsoleName) == "Recompiler";
             }
             if (renderer.Activate() < 0)
@@ -404,6 +435,7 @@ namespace PX86.GCEmulator
             {
                 // Init() can run before the user edits console settings. A fresh
                 // boot must load the saved limiter setting, not its value at Init().
+                renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
                 bool savedLimiter = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
                 SetFpsLimit(savedLimiter);
                 SidePanel.SetButtonState("FpsLimit", savedLimiter ? 1 : 0);
@@ -613,9 +645,9 @@ namespace PX86.GCEmulator
                         Debugger.MemoryWatches.ClearHit();
                         breakpointPause = false;
                     }
+                    SystemMetrics.GekkoCycles += (ulong)cpuCycles;
                     if (metrics)
                     {
-                        SystemMetrics.GekkoCycles += (ulong)cpuCycles;
                         phase = SystemMetrics.Mark(ref SystemMetrics.Cpu, cpuCycles, phase);
                         if (SystemMetrics.Cpu.Latency > 1.0)
                         {
@@ -673,11 +705,9 @@ namespace PX86.GCEmulator
                     breakpointPause = dspResumeGekkoPause;
                     dspResumeGekkoPause = false;
                 }
+                SystemMetrics.DspCycles += (ulong)dspCycles;
                 if (metrics)
-                {
-                    SystemMetrics.DspCycles += (ulong)dspCycles;
                     SystemMetrics.Mark(ref SystemMetrics.Dsp, dspCycles, phase);
-                }
                 int advanced = HWController.HWController.SystemAdvance((ulong)cpuCycles);
                 if (advanced < 0)
                 {
@@ -716,6 +746,9 @@ namespace PX86.GCEmulator
                     double fps = (frames - rateFrames) / seconds;
                     RateFps = fps;
                     RateVbs = vbs;
+                    SystemMetrics.MeasureSpeeds(seconds);
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("GEKKO", SystemMetrics.GekkoSpeed, "MIPS"), ("DSP", SystemMetrics.DspSpeed, "MIPS"));
                     graphics.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     if (SystemMetrics.Enabled)
                         graphics.SetMetrics(SystemMetrics.Build(seconds, vbs, fps, frames, (draws - rateDraws) / seconds, limitFPS));
@@ -774,6 +807,7 @@ namespace PX86.GCEmulator
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidDataException)
             { error = "GameCube memory card save failed: " + failure.Message; }
             paused = false;
+            gekko.SetInterpreterCaches(false);
             renderer?.Stop();
             HWController.SI.Controllers[0].keyboard.InputLost();
             GameConsole.Audio.Stop();
@@ -788,8 +822,7 @@ namespace PX86.GCEmulator
         {
             if (!initialized) return;
             Stop();
-            renderer?.Dispose();
-            HWController.HWController.gx = null;
+            ReleaseRenderer();
             HWController.DSPInterface.Output = null;
             HWController.DSPInterface.ConfigureAudio = null;
             HWController.DI.Dispose();

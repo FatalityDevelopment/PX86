@@ -76,12 +76,10 @@ namespace PX86.PS2Emulator.EE
         private const int RunStateICachePtrOffset = 0x3C;
         private static readonly int ChainCantJitOffset = OffsetOfCantJit();
         private static readonly int ChainIsBlockJitOffset = OffsetOfIsBlockJit();
-        private static readonly int ChainIsPollingOffset = OffsetOfIsPolling();
         private static readonly int ChainDelegatePtrOffset = OffsetOfDelegatePtr();
 
         private static int OffsetOfCantJit() { JitICacheEntry v = default; return (int)((byte*)&v.cantJIT - (byte*)&v); }
         private static int OffsetOfIsBlockJit() { JitICacheEntry v = default; return (int)((byte*)&v.isBlockJit - (byte*)&v); }
-        private static int OffsetOfIsPolling() { JitICacheEntry v = default; return (int)((byte*)&v.isPolling - (byte*)&v); }
         private static int OffsetOfDelegatePtr() { JitICacheEntry v = default; return (int)((byte*)&v.x86DelegatePtr - (byte*)&v); }
 
         // Which hardware steps the chain tail carries. Set by RebuildChain and baked
@@ -313,9 +311,9 @@ namespace PX86.PS2Emulator.EE
             // Between sessions there is nothing to drop: the next launch starts with clear caches.
             if (!cpuEE.CachesLive)
                 return;
-            cpuEE.ResetCache(cpuEE.EE_RAM_JitCache, cpuEE.EE_RAM_JitXCache);
-            cpuEE.ResetCache(cpuEE.EE_ROM0_JitCache, cpuEE.EE_ROM0_JitXCache);
-            cpuEE.ResetCache(cpuEE.EE_EXPANSION_JitCache, cpuEE.EE_EXPANSION_JitXCache);
+            cpuEE.ResetCache(cpuEE.EE_RAM_JitCache);
+            cpuEE.ResetCache(cpuEE.EE_ROM0_JitCache);
+            cpuEE.ResetCache(cpuEE.EE_EXPANSION_JitCache);
         }
 
         internal static void InitializeX86Chain(global::PX86.PS2Emulator.EE.EE cpuEE)
@@ -1101,7 +1099,9 @@ namespace PX86.PS2Emulator.EE
                 if (brt < 0) return brt;
             }
 
-            int result = ExecuteFallback(ee, index, !breakpoint, out int macro);
+            bool slotBreakpoint = ee.BreakpointCount != 0 && (uint)index + 1 < (uint)global::PX86.PS2Emulator.EE.EE.Entries(ee.JitICache) &&
+                ee.Breakpoints[index + 1].OpType > 0;
+            int result = ExecuteFallback(ee, index, !breakpoint && !slotBreakpoint, out int macro);
             bool didBranch = false;
             if (macro < 0 && result == 0 && ee.runState->isBranching > 0)
             {
@@ -1109,6 +1109,14 @@ namespace PX86.PS2Emulator.EE
                 ee.CPr[9]++;
                 ee.runState->GlobalIndex++;
                 byte doJump = ee.runState->isBranching;
+
+                // Its breakpoint first. A pause leaves the branch pending in front of it, as a step
+                // does: resuming runs the slot and takes the branch (Program.PrepareLaunch).
+                if (slotBreakpoint)
+                {
+                    int brt = ee.HandleBreakpoint();
+                    if (brt < 0) return brt;
+                }
 
                 // The delay slot, into the same entry.
                 result = ExecuteFallback(ee, index, false, out _);

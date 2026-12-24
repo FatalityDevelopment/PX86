@@ -308,6 +308,7 @@ namespace PX86
         // Coalesce UI messages so the emulator thread never waits for GDI painting.
         public void SetCaptionRates(string rates)
         {
+            MetricsOverlay.SetRates(rates);
             if (hwnd == IntPtr.Zero)
                 return;
             Interlocked.Exchange(ref pendingRates, rates);
@@ -398,12 +399,14 @@ namespace PX86
         {
             if (hidden) return;
             metricsRequestedVisible = true;
+            MetricsOverlay.SetWindowShown(true);
             if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_UPDATE_METRICS_VISIBILITY, IntPtr.Zero, IntPtr.Zero);
         }
 
         public void HideMetrics()
         {
             metricsRequestedVisible = false;
+            MetricsOverlay.SetWindowShown(false);
             if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_UPDATE_METRICS_VISIBILITY, IntPtr.Zero, IntPtr.Zero);
         }
 
@@ -474,6 +477,7 @@ namespace PX86
         {
             GameConsole.Recorder.Changed = NotifySidePanel;
             GameConsole.Recorder.LoadOptions();
+            MetricsOverlay.LoadOptions();
             lock (uiLock)
             {
                 requestedUI = ui;
@@ -591,7 +595,8 @@ namespace PX86
             int outerWidth = rect.right - rect.left;
             int outerHeight = rect.bottom - rect.top;
 
-            hwnd = CreateWindowEx(0, wc.lpszClassName, "PX86 - Powered by Fatality",
+            // A hidden host never becomes the active window (WS_EX_NOACTIVATE).
+            hwnd = CreateWindowEx(hidden ? 0x08000000u : 0u, wc.lpszClassName, "PX86 - Powered by Fatality",
                 WS_OVERLAPPEDWINDOW | (hidden || startBorderless ? 0u : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
                 outerWidth, outerHeight, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
             if (hwnd == IntPtr.Zero)

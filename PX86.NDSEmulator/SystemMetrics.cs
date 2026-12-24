@@ -28,7 +28,7 @@ namespace PX86.NDSEmulator
             StringBuilder text = new();
             text.AppendLine($"FPS Limiter: {(limited ? "ON" : "OFF")}");
             text.AppendLine($"VBS {vbs,6:0.0}");
-            text.AppendLine($"FPS {fps,6:0.0}");
+            text.AppendLine($"FPS {fps,6:0.0}{MetricsOverlay.WindowLines}");
             text.AppendLine($"FRAME  {hw.ppu.Frames}");
             text.AppendLine();
             string selection = hw.cartridge.backup.Selection;

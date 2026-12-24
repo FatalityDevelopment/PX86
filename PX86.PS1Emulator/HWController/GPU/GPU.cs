@@ -15,6 +15,7 @@ namespace PX86.PS1Emulator.HWController
         private int field;
         public ulong Frames;
         internal ulong TimingFields;
+        private long picture; // Host-only: how often the game moved the display; not guest state.
         internal long GP0Words, GP1Words, GP0Packets;
         public uint DotClocks, HBlanks;
         public bool InHBlank => horizontal < (HorizontalRange & 0xFFF) || horizontal >= ((HorizontalRange >> 12) & 0xFFF);
@@ -75,7 +76,7 @@ namespace PX86.PS1Emulator.HWController
                 Source = (DisplayStart & 1023) | ((DisplayStart >> 10) << 16),
                 DisplayFlags = displayFlags,
                 Start = (uint)(field ^ 1)
-            });
+            }, picture);
             if (result < 0) LastError = renderer.ErrorContext;
             return result;
         }
@@ -248,6 +249,7 @@ namespace PX86.PS1Emulator.HWController
                             return 0;
 
                         case 0x05:
+                            if (DisplayStart != (value & 0x7FFFE)) picture++;
                             DisplayStart = value & 0x7FFFE;
                             return 0;
 

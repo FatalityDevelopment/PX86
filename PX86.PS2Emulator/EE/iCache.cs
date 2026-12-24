@@ -16,8 +16,7 @@ namespace PX86.PS2Emulator.EE
         // Three caches per word of executable memory, each used only by its owner:
         //   Interpreter  ICache/XCache: the decoded instruction and its handler. Allocated only
         //                while the EE interprets (SetInterpreterCaches); null otherwise.
-        //   Recompiler   JitICacheEntry/JitXCacheEntry: what compiled code and the recompiler
-        //                keep per word. The decode it compiles from is its own (DecodedOps).
+        //   Recompiler   JitICacheEntry: what compiled code and the recompiler keep per word. The decode it compiles from is its own (DecodedOps).
         //   Breakpoints  read by the interpreter, and by the recompiler while it compiles.
 
         public unsafe struct XCacheEntry
@@ -28,43 +27,63 @@ namespace PX86.PS2Emulator.EE
 
         // Emitted code reads these through the Offset/EntrySize constants in JITx86. The four
         // dispatch gates stay adjacent: compiled exits compare them as one dword.
-        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        [StructLayout(LayoutKind.Explicit, Size = 16)]
         public unsafe struct JitICacheEntry
         {
-            // The heads whose blocks hold this word, so a write to it can drop them.
-            [FieldOffset(0)] public int* blockOwners;
-            [FieldOffset(8)] public IntPtr x86DelegatePtr;
-            [FieldOffset(16)] public int ownerCount;
+            // Compiled code may be anywhere in the address space: the full pointer.
+            [FieldOffset(0)] public IntPtr x86DelegatePtr;
+            [FieldOffset(8)] public bool cacheValid;
+            [FieldOffset(9)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
+            [FieldOffset(10)] public bool isBlockHead;
+            [FieldOffset(11)] public bool isBlockJit;
+            // The word's owner list as an offset into the owner pool, with the flags below in
+            // its low four bits (OwnerStore.List/Word).
+            [FieldOffset(12)] public uint OwnersAndFlags;
 
-            [FieldOffset(20)] public bool cacheValid;
-            [FieldOffset(21)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
-            [FieldOffset(22)] public bool isBlockHead;
-            [FieldOffset(23)] public bool isBlockJit;
+            // The heads whose blocks hold this word, so a write to it can drop them. The list
+            // keeps its own count.
+            public int* blockOwners
+            {
+                readonly get => JITx86.EeOwners.List(OwnersAndFlags);
+                set => OwnersAndFlags = JITx86.EeOwners.Word(value) | (OwnersAndFlags & JITx86.OwnerStore.FlagBits);
+            }
+            public int ownerCount
+            {
+                readonly get => JITx86.OwnerStore.Count(blockOwners);
+                set { int* list = blockOwners; if (list != null) list[-1] = value; }
+            }
 
-            [FieldOffset(24)] public bool isPolling;
-            // 1: a routine a through-call polling loop calls (EE X86BlockScanner). Entering it
+            // The flags. FlagEnter is what entering the word does to the EE's polling mode, kept
+            // from the two after it: 1 sets it, 0 clears it, 2 leaves it as it is.
+            internal const uint FlagEnter = 3, FlagPageMayHoldCode = 4, FlagCallee = 8;
+            private const uint EnterPolling = 1, EnterKeep = 2;
+
+            public bool isPolling
+            {
+                readonly get => (OwnersAndFlags & FlagEnter) == EnterPolling;
+                set => OwnersAndFlags = (OwnersAndFlags & ~FlagEnter) |
+                    (value ? EnterPolling : (OwnersAndFlags & FlagCallee) != 0 ? EnterKeep : 0);
+            }
+            // A routine a through-call polling loop calls (EE X86BlockScanner). Entering it
             // leaves the EE's polling mode as it is -- on from the loop, off from anywhere else
-            // -- where an ordinary entry sets it from isPolling. The pair is read as one
-            // 16-bit word (0x0100: callee, not itself a polling loop).
-            [FieldOffset(25)] public byte pollCallee;
+            // -- where an ordinary entry sets it from isPolling. A callee that is a polling loop
+            // itself is entered as one.
+            public void MarkPollCallee()
+            {
+                OwnersAndFlags |= FlagCallee;
+                if (!isPolling) OwnersAndFlags |= EnterKeep;
+            }
             // On the first entry of each 1024-entry (4 KB) page only: set once any entry of
             // the page has been cacheValid. Never cleared but by clearing the whole cache, so
             // a page with it clear holds no valid entry (the EE stores' code test skips it).
-            [FieldOffset(26)] public byte pageMayHoldCode;
-        }
-
-        // Read only while compiling.
-        public struct JitXCacheEntry
-        {
-            // The head block's pooled code place, plus one (0 = none); see PlaceEeBlock.
-            public int PoolSlot;
+            public readonly bool pageMayHoldCode => (OwnersAndFlags & FlagPageMayHoldCode) != 0;
+            public void MarkPageMayHoldCode() => OwnersAndFlags |= FlagPageMayHoldCode;
         }
 
         // The caches of the memory being executed, switched together (SelectCaches).
         public R5900.ICacheEntry* ICache;
         public XCacheEntry* XCache;
         public JitICacheEntry* JitICache;
-        public JitXCacheEntry* JitXCache;
         public BreakpointEntry* Breakpoints;
         // Words with a breakpoint set: while there are none, nothing reads the breakpoint cache.
         internal int BreakpointCount;
@@ -80,21 +99,18 @@ namespace PX86.PS2Emulator.EE
         public R5900.ICacheEntry* EE_ROM0_Cache;
         public XCacheEntry* EE_ROM0_XCache;
         public JitICacheEntry* EE_ROM0_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, ROM0_FIRST);
-        public JitXCacheEntry* EE_ROM0_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, ROM0_FIRST);
         public BreakpointEntry* EE_ROM0_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, ROM0_FIRST);
 
         // RAM Caching
         public R5900.ICacheEntry* EE_RAM_Cache;
         public XCacheEntry* EE_RAM_XCache;
         public JitICacheEntry* EE_RAM_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, RAM_FIRST);
-        public JitXCacheEntry* EE_RAM_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, RAM_FIRST);
         public BreakpointEntry* EE_RAM_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, RAM_FIRST);
 
         // Expansion Caching
         public R5900.ICacheEntry* EE_EXPANSION_Cache;
         public XCacheEntry* EE_EXPANSION_XCache;
         public JitICacheEntry* EE_EXPANSION_JitCache = Section<JitICacheEntry>(MemoryLayout.EE_JIT_ICACHE, EXPANSION_FIRST);
-        public JitXCacheEntry* EE_EXPANSION_JitXCache = Section<JitXCacheEntry>(MemoryLayout.EE_JIT_XCACHE, EXPANSION_FIRST);
         public BreakpointEntry* EE_EXPANSION_Breakpoints = Section<BreakpointEntry>(MemoryLayout.EE_BREAKPOINTS, EXPANSION_FIRST);
 
         public unsafe VectorUnit_Registers* vu0RegistersPtr;
@@ -146,17 +162,17 @@ namespace PX86.PS2Emulator.EE
             if (ram == RAM.EE)
             {
                 ICache = EE_RAM_Cache; XCache = EE_RAM_XCache; Breakpoints = EE_RAM_Breakpoints;
-                JitICache = EE_RAM_JitCache; JitXCache = EE_RAM_JitXCache;
+                JitICache = EE_RAM_JitCache;
             }
             else if (ram == RAM.ROM0)
             {
                 ICache = EE_ROM0_Cache; XCache = EE_ROM0_XCache; Breakpoints = EE_ROM0_Breakpoints;
-                JitICache = EE_ROM0_JitCache; JitXCache = EE_ROM0_JitXCache;
+                JitICache = EE_ROM0_JitCache;
             }
             else if (ram == RAM.EE_EXPANSION_RAM)
             {
                 ICache = EE_EXPANSION_Cache; XCache = EE_EXPANSION_XCache; Breakpoints = EE_EXPANSION_Breakpoints;
-                JitICache = EE_EXPANSION_JitCache; JitXCache = EE_EXPANSION_JitXCache;
+                JitICache = EE_EXPANSION_JitCache;
             }
             else
                 return false;
@@ -172,21 +188,30 @@ namespace PX86.PS2Emulator.EE
         }
         internal static int Entries(R5900.ICacheEntry* cache) => RegionEntries(cache, (R5900.ICacheEntry*)interpreterBlock);
         internal static int Entries(JitICacheEntry* cache) => RegionEntries(cache, (JitICacheEntry*)(UnifiedMemory.Base + MemoryLayout.EE_JIT_ICACHE));
-        internal static int Entries(JitXCacheEntry* cache) => RegionEntries(cache, (JitXCacheEntry*)(UnifiedMemory.Base + MemoryLayout.EE_JIT_XCACHE));
+
+        // Each compiled head's pooled code place, by its word's number over all three memories
+        // (compile and reset only: compiled code never reads it).
+        private static readonly System.Collections.Generic.Dictionary<int, int> codePlaces = new(1 << 15);
+        private static int Word(JitICacheEntry* entry) => (int)(entry - (JitICacheEntry*)(UnifiedMemory.Base + MemoryLayout.EE_JIT_ICACHE));
+        internal static int CodePlace(JitICacheEntry* head) => codePlaces.TryGetValue(Word(head), out int place) ? place : -1;
+        internal static void ForgetCodePlaces() => codePlaces.Clear();
+        internal static void SetCodePlace(JitICacheEntry* head, int place) => codePlaces[Word(head)] = place;
 
         // Empty entries are zero, as at launch, in every cache: the pages go back until code is
         // decoded again. Breakpoints stay set.
-        public unsafe void ResetCache(JitICacheEntry* iCache, JitXCacheEntry* xCache)
+        public unsafe void ResetCache(JitICacheEntry* iCache)
         {
             int count = Entries(iCache);
             for (int i = 0; i < count; i++)
-            {
                 JITx86.EeOwners.Free(iCache[i].blockOwners);
-                if (xCache[i].PoolSlot != 0)
-                    JITx86.JITx86ExecutableMemory.ReleaseEeBlock(xCache[i].PoolSlot - 1);
-            }
+            int first = Word(iCache);
+            foreach ((int word, int place) in codePlaces)
+                if ((uint)(word - first) < (uint)count)
+                {
+                    JITx86.JITx86ExecutableMemory.ReleaseEeBlock(place);
+                    codePlaces.Remove(word);
+                }
             UnifiedMemory.Clear(iCache, (nuint)count * (nuint)sizeof(JitICacheEntry));
-            UnifiedMemory.Clear(xCache, (nuint)count * (nuint)sizeof(JitXCacheEntry));
         }
         public unsafe void ResetCache(R5900.ICacheEntry* iCache, XCacheEntry* xCache)
         {

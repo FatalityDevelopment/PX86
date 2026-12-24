@@ -39,7 +39,7 @@ namespace PX86.NDSEmulator.ARM7
             RAM.ARM7_HW_REGS[0x304] = 1;
             tlb.ResetMappings();
             LastError = string.Empty;
-            ClearICache();
+            ForgetICache();
         }
     }
 }

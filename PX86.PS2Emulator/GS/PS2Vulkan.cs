@@ -137,7 +137,9 @@ namespace PX86.PS2Emulator.GS
         // ~130x headroom over the measured average with the SAME safe grow-on-demand
         // doubling below still handling any genuinely large batch.
         private const int VkPendInitialCapacity = 512;
-        private const int VkPrimBatchPoolSize = 1024;
+        // The front end runs on the GPU worker and a flushed batch is drawn there before the
+        // next fills: two at most are out at once.
+        private const int VkPrimBatchPoolSize = 64;
         // Batch hand-off, emulation thread -> GPU worker and back. This was a Monitor
         // with Wait/Pulse, which measured 5.2% of the emulation thread in
         // Monitor.Enter_Slowpath: the lock is taken once per batch hand-off, so its
@@ -147,7 +149,7 @@ namespace PX86.PS2Emulator.GS
         // The emulation thread only ever rents. Returned batches go on a free STACK, so
         // a rent takes the batch returned last -- the one still in cache. (A FIFO ring
         // handed out the batch returned ~1000 batches ago: every primitive the front end
-        // wrote went to cold memory, cycling an ~80 MB pool; measured 56-96 ns/vertex vs
+        // wrote went to cold memory, cycling the whole pool; measured 56-96 ns/vertex vs
         // 23 hot in tools/GsFrontDiff kernelbench.) Every batch is made at initialization:
         // nothing is allocated while the game runs.
         //
@@ -344,8 +346,9 @@ namespace PX86.PS2Emulator.GS
                 vkPrimBatchReturned.Set();
         }
 
-        private static readonly int VulkanPresentDrainBudgetIdle =
-            Math.Clamp(Math.Min(VkPrimBatchPoolSize - 1, Vulkan.VkImageTransferQueue.PoolCapacity - 1) / 2, 0, 4096);
+        // How far one present moves the GIF toward its vsync point. The guest's timing follows
+        // it, so it is a number of its own, not a pool's size.
+        private const int VulkanPresentDrainBudgetIdle = 127;
 
         private int VulkanPresentDrainBudget()
         {
@@ -740,8 +743,9 @@ namespace PX86.PS2Emulator.GS
             renderer.WaitForGpuJobsIdle();
             frontQueueActive = false;
             *FrontQueueLive = 0;
-            renderer.Dispose();
+            // First, as the front state points into what goes with it.
             vkRenderer = null;
+            renderer.Dispose();
         }
 
         // Stops only PS2 rendering. The host-owned window/UI stay alive.
@@ -786,12 +790,13 @@ namespace PX86.PS2Emulator.GS
         {
             // NoRender is a GS sink, not a window shutdown. Keep the renderer/window
             // alive and simply stop accepting or presenting GS work.
-            noRender = true;
-
             // The front queue can still contain a present that submits GPU jobs.
             // Finish those records before touching worker-owned state or releasing
             // the swapchain; a GPU-job fence alone does not drain the front queue.
+            // Before the flag: a run the worker is in the middle of would wait forever for
+            // MarkFrameDirty to record its frame.
             SyncFront();
+            noRender = true;
 
             frameDirty = false;
             displaySelectionDirty = false;
@@ -5356,6 +5361,10 @@ namespace PX86.PS2Emulator.GS
 
                 }
 
+                SystemMetrics.MeasureSpeeds(seconds);
+                if (MetricsOverlay.WantsProcessorSpeeds)
+                    MetricsOverlay.SetProcessorSpeeds(("EE", SystemMetrics.EeSpeed, "MIPS"), ("IOP", SystemMetrics.IopSpeed, "MIPS"),
+                        ("VU0", SystemMetrics.Vu0Speed, "mVPPS"), ("VU1", SystemMetrics.Vu1Speed, "mVPPS"));
                 if (SystemMetrics.Enabled)
                     systemMetricsText = SystemMetrics.Build(seconds, currentVblankRate, currentGeneratedFps, FrameCounter);
                 Diagnostics.Headless.LogSecond(currentVblankRate, currentGeneratedFps, systemMetricsText, gpuDebugText);

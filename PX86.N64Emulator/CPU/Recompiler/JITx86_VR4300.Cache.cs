@@ -55,13 +55,24 @@ namespace PX86.N64Emulator
         public static void ResetJitMetadata()
         {
             JITx86ExecutableMemory.ReleaseGroup(JITx86ExecutableMemory.PoolGroupVr4300);
-            NativeMemory.Clear(PoolSlots, (nuint)CPU.CodeICacheEntries * sizeof(int));
+            UnifiedMemory.Clear(PoolSlots, (nuint)CPU.CodeICacheEntries * sizeof(int));
             _pendingDelaySlot = 0;
-            NativeMemory.Clear(CodeValid, (nuint)CPU.CodeICacheEntries);
+            UnifiedMemory.Clear(CodeValid, (nuint)CPU.CodeICacheEntries);
             _dmemValidWords = 0;
             *DmemHasCode = 0;
             // The caches were cleared before this: no owner list is reachable.
             Vr4300Owners.ReleaseAll();
+        }
+
+        // The game closed: what both CPUs compiled is gone, and so is the memory that held it.
+        // The chains stay.
+        internal static void ReleaseCode(CPU cpu)
+        {
+            cpu.InvalidateInstructionCache();
+            cpu.bus.sp.Processor.Reset();
+            JITx86ExecutableMemory.ReleaseMemory();
+            Vr4300Owners.ReleaseMemory();
+            JITx86_RSP.RspOwners.ReleaseMemory();
         }
 
         private static void MarkRamCacheValid(ICacheView cache, int index)

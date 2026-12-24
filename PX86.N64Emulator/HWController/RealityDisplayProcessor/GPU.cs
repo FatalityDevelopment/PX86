@@ -198,10 +198,9 @@ namespace PX86.N64Emulator.HWController
                 }
                 if (selected != uint.MaxValue)
                 {
-                    var dedicated = new VkMemoryDedicatedAllocateInfo { buffer = rdramBuffer };
+                    // A host pointer import cannot be a dedicated allocation.
                     var import = new VkImportMemoryHostPointerInfoEXT
                     {
-                        pNext = &dedicated,
                         handleType = VkExternalMemoryHandleTypeFlags.HostAllocationEXT,
                         pHostPointer = RAM.RDRAMPtr
                     };
@@ -2028,7 +2027,7 @@ namespace PX86.N64Emulator.HWController
             for (int s = 0; s < segmentCount; s++)
                 nativeFillSegments[s] = AlignedFillSegment(in segments[s], segmentLoads[s]);
             int binWordCount = BuildTileBins(segmentCount, eventWords);
-            int writebackCount = rdramLocalEnabled ? BuildRDRAMWriteback(count) : 0;
+            int writebackCount = rdramLocalEnabled || enhancedSparse ? BuildRDRAMWriteback(count) : 0;
             // Conservative byte envelopes cover every texture DMA source,
             // including its padded/unaligned final word. Unknown formats
             // retain the original full upload for correctness.
@@ -2117,6 +2116,7 @@ namespace PX86.N64Emulator.HWController
                 api.vkCmdFillBuffer(command, coverageBuffer, 0, CoverageSize, 7);
                 coverageInitialized = true;
             }
+            BackEnhancedImages(writebackCount);
             var uploaded = new VkMemoryBarrier2
             {
                 srcStageMask = VkPipelineStageFlags2.AllTransfer,
@@ -2416,6 +2416,8 @@ namespace PX86.N64Emulator.HWController
             var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
             var barrier = new VkImageMemoryBarrier2
             {
+                // After the stage the submission waits for the image's acquisition in.
+                srcStageMask = VkPipelineStageFlags2.AllTransfer,
                 dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferWrite,
                 oldLayout = VkImageLayout.Undefined, newLayout = VkImageLayout.TransferDstOptimal,
                 srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
@@ -2458,6 +2460,12 @@ namespace PX86.N64Emulator.HWController
             }
             int x = (width - destinationWidth) / 2, y = (height - destinationHeight) / 2;
             int mode = Volatile.Read(ref graphicsMode);
+            // The filters' image, 72 MB at QHD, only once one is chosen.
+            if (mode >= 2 && upscaledView == VkImageView.Null && CreateUpscaledImage() < 0)
+            {
+                ReleaseUpscaledImage();
+                mode = 1;
+            }
             if (mode >= 2)
                 RecordUpscaling(command, (int)MathF.Ceiling(scanoutWidth * renderFactor),
                     (int)MathF.Ceiling(scanoutHeight * renderFactor), mode);
@@ -2494,6 +2502,7 @@ namespace PX86.N64Emulator.HWController
                 api.vkDestroyQueryPool(rdpGpuQueries);
             rdpGpuQueries = VkQueryPool.Null;
             ReleaseUpscaling();
+            ReleaseBlockClear();
             ReleaseEnhancedImage();
             for (int variant = 0; variant < RDPSegments.TileVariants; variant++)
             {

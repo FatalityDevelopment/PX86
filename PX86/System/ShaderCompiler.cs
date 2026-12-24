@@ -163,7 +163,7 @@ namespace PX86
                 File.WriteAllBytes(temporary, spirv);
                 File.Move(temporary, path, overwrite: true);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { PipelineCacheFile.Delete(temporary); }
         }
 
         private static Library Load()

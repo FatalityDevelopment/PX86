@@ -624,10 +624,10 @@ namespace PX86.PS2Emulator.EE
                     marked[i] = CodePageTable[i] != 0;
             if (_ee != null && _ee.EE_RAM_JitCache != null)
                 for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE / 4); w += 1024)
-                    if (_ee.EE_RAM_JitCache[w].pageMayHoldCode != 0) marked[(w >> 10) & (CodePageCount - 1)] = true;
+                    if (_ee.EE_RAM_JitCache[w].pageMayHoldCode) marked[(w >> 10) & (CodePageCount - 1)] = true;
             if (_ee != null && _ee.EE_EXPANSION_JitCache != null)
                 for (int w = 0; w < (int)(PX86.PS2Emulator.Memory.RAM.SIZE_EE_EXPANSION_RAM / 4); w += 1024)
-                    if (_ee.EE_EXPANSION_JitCache[w].pageMayHoldCode != 0) marked[(w >> 10) & (CodePageCount - 1)] = true;
+                    if (_ee.EE_EXPANSION_JitCache[w].pageMayHoldCode) marked[(w >> 10) & (CodePageCount - 1)] = true;
 
             int[] start = new int[CodePageCount + 1];
             for (int page = 0; page < table.Length; page++)
@@ -2496,24 +2496,16 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             // R11 = word offset in bytes of ICache; the test addresses [R10+R11] directly.
             // A page no valid entry has ever been in (its first entry's pageMayHoldCode
             // clear) skips the per-word test: a store to data never reads the code cache's
-            // 80-byte entries (one cache line per stored word) at all.
+            // entries at all.
             if (!pageMarksFirst)
             {
                 x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
                 x.And32Imm(X64Reg.R11, ~1023);
-                x.Lea64BaseIndexScale4(X64Reg.R11, X64Reg.R11, X64Reg.R11);
-                x.Shl64Imm(X64Reg.R11, 4);
-                x.TestMem8Imm8BaseIndex(X64Reg.R10, X64Reg.R11, ICachePageMayHoldCodeOffset, 1);
+                x.Imul64RegRegImm32(X64Reg.R11, X64Reg.R11, ICacheEntrySize);
+                x.TestMem8Imm8BaseIndex(X64Reg.R10, X64Reg.R11, ICacheOwnersAndFlagsOffset, (byte)global::PX86.PS2Emulator.EE.EE.JitICacheEntry.FlagPageMayHoldCode);
                 noCodeInPage = x.JzRel32Placeholder();
             }
-            if (ICacheEntrySize == 80)
-            {
-                // 80 * wordIndex = (wordIndex + 4 * wordIndex) << 4: no multiply.
-                x.Lea64BaseIndexScale4(X64Reg.R11, X64Reg.RCX, X64Reg.RCX);
-                x.Shl64Imm(X64Reg.R11, 4);
-            }
-            else
-                x.Imul64RegRegImm32(X64Reg.R11, X64Reg.RCX, ICacheEntrySize);
+            x.Imul64RegRegImm32(X64Reg.R11, X64Reg.RCX, ICacheEntrySize);
             X64Emitter.DeferredMemoryPath calls = new X64Emitter.DeferredMemoryPath { Kind = 5, Bits = wordCount, PendingCount = p.PendingCountCycles };
             for (int i = 0; i < wordCount; i++)
             {

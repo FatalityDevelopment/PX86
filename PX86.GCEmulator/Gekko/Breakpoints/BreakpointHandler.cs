@@ -48,12 +48,12 @@ namespace PX86.GCEmulator.Gekko
             uint cause = runState->ExceptionCause;
             int translated = tlb.Translate(address & ~3u, false, true, out TLB.MapEntry mapping, out _);
             runState->ExceptionCause = cause;
-            if (translated != 0 || mapping.ramType > TLB.RAM_TYPE_CACHED || (uint)mapping.backingIndex >= (uint)RegionCaches.Length ||
-                RegionCaches[mapping.backingIndex] == null)
+            if (translated != 0 || mapping.ramType > TLB.RAM_TYPE_CACHED || (uint)mapping.backingIndex >= (uint)RegionFirstWords.Length ||
+                RegionFirstWords[mapping.backingIndex] < 0)
                 return -1;
             uint index = ((address & ~3u) - mapping.vBase) >> 2;
             if (index >= tlb.tableHandles[mapping.backingIndex].words) return -1;
-            return (int)(RegionCaches[mapping.backingIndex] + index - GEKKO_RAM_Cache);
+            return RegionFirstWords[mapping.backingIndex] + (int)index;
         }
 
         public string regDump()
@@ -243,7 +243,8 @@ namespace PX86.GCEmulator.Gekko
         // next arrival comes to ChainRecompile.
         internal void ApplyBreakpointRequests()
         {
-            const int ROM = (int)(RAM.SIZE_MAIN_RAM / 4), LOCKED = (int)((RAM.SIZE_MAIN_RAM + RAM.SIZE_IPL) / 4);
+            const int ROM = (int)ROM_FIRST, LOCKED = (int)LOCKED_FIRST;
+            MemoryLayout.CommitBreakpoints();
             while (breakpointRequests.TryDequeue(out var request))
             {
                 if (request.Index < 0)
@@ -251,6 +252,7 @@ namespace PX86.GCEmulator.Gekko
                     bool on = traceWanted;
                     BreakpointCount += (on ? 1 : 0) - (Traced ? 1 : 0);
                     Traced = on;
+                    SetInterpreterCaches(!Recompile || on); // a traced Gekko is interpreted meanwhile
                     continue;
                 }
                 ref BreakpointEntry breakpoint = ref Breakpoints[request.Index];

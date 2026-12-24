@@ -123,9 +123,9 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x3B, 0x83); Dword(JITx86_Gekko.JitInstructionCountOffset);
                 recompiles.Add(Near(0x83)); // jae
                 Bytes(0x89, 0xC2); // mov edx,eax
-                Bytes(0x69, 0xD2); Dword(72); // imul edx,72 (ICacheEntry stride)
+                Bytes(0xC1, 0xE2, JITx86_Gekko.JitEntryShift); // shl edx,4 (JitICacheEntry stride)
                 Bytes(0x48, 0x03, 0x93); Dword(JITx86_Gekko.JitInstructionCacheOffset); // add rdx,[rbx+cache]
-                Bytes(0x8B, 0x4A, 48); // mov ecx,[rdx+native pc]
+                Bytes(0x8B, 0x4A, JITx86_Gekko.JitEntryPC); // mov ecx,[rdx+native pc]
                 Bytes(0x3B, 0x8B); Dword(JITx86_Gekko.PCOffset);
                 recompiles.Add(Near(0x85));
                 // A non-zero native entry is only ever stored with a valid,
@@ -133,7 +133,7 @@ namespace PX86.GCEmulator.Gekko
                 // Every overwritten source word invalidates its recorded native owners
                 // at write time. Cache-head validity is authoritative; no walk or
                 // comparison against a copy of the original instructions at dispatch.
-                Bytes(0x48, 0x8B, 0x42, 40); // mov rax,[rdx+native entry]
+                Bytes(0x48, 0x8B, 0x02); // mov rax,[rdx] (native entry)
                 Bytes(0x48, 0x85, 0xC0);
                 recompiles.Add(Near(0x84));
                 Bytes(0x48, 0x89, 0x83); Dword(JITx86_Gekko.Layout.ActiveCodeEntry); // exact compiled entry identity

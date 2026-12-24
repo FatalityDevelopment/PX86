@@ -32,8 +32,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         internal static readonly int ICacheCacheValidOffset = OffsetOfCacheValid();
         internal static readonly int ICacheIsBlockHeadOffset = OffsetOfIsBlockHead();
         internal static readonly int ICacheIsBlockJitOffset = OffsetOfIsBlockJit();
-        internal static readonly int ICacheBlockOwnersOffset = OffsetOfBlockOwners();
-        internal static readonly int ICacheOwnerCountOffset = OffsetOfOwnerCount();
+        internal static readonly int ICacheOwnersAndFlagsOffset = (int)Marshal.OffsetOf<JitICacheEntry>(nameof(JitICacheEntry.OwnersAndFlags));
         internal static readonly int ICacheX86DelegateOffset = OffsetOfX86Delegate();
         // The RAM validity map's address for emitted code outside the JIT (0 until pinned).
         internal static readonly ulong* NativeIopRamCacheValidCell = (ulong*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(8);
@@ -157,22 +156,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             return (int)((byte*)&v.isBlockJit - (byte*)&v);
         }
 
-        private static int OffsetOfBlockOwners()
-        {
-            JitICacheEntry v = default;
-            return (int)((byte*)&v.blockOwners - (byte*)&v);
-        }
-
         private static int OffsetOfX86Delegate()
         {
             JitICacheEntry v = default;
             return (int)((byte*)&v.x86DelegatePtr - (byte*)&v);
-        }
-
-        private static int OffsetOfOwnerCount()
-        {
-            JitICacheEntry v = default;
-            return (int)((byte*)&v.ownerCount - (byte*)&v);
         }
 
         public static void InitializeIOP(IOP cpuIOP)

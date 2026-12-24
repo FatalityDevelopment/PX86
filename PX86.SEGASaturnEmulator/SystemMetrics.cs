@@ -27,7 +27,7 @@ namespace PX86.SEGASaturnEmulator
             text.AppendLine($"FPS Limiter: {(limited ? "ON" : "OFF")}");
             text.AppendLine($"VBS {vbs,6:0.0}");
             text.AppendLine($"PRESENT/s {presentRate,6:0.0}");
-            text.AppendLine($"VDP1 SWAP/s {swapRate,6:0.0}");
+            text.AppendLine($"VDP1 SWAP/s {swapRate,6:0.0}{MetricsOverlay.WindowLines}");
             text.AppendLine($"FRAME  {frames}");
             text.AppendLine();
             text.AppendLine($"SH2-M {(hw.sh2Master.runState->Sleeping ? "HLT" : "RUN")} {masterMips,7:0.00} MIPS");

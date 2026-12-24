@@ -1478,9 +1478,9 @@ namespace PX86.PS2Emulator.EE
                     foreach (PollCallee callee in calls.Values)
                     {
                         pollCalleeIndices.AddRange(callee.Words);
-                        // Entering the routine keeps the loop's polling mode (pollCallee).
+                        // Entering the routine keeps the loop's polling mode (MarkPollCallee).
                         foreach (int w in callee.Words)
-                            cache.Jit[w].pollCallee = 1;
+                            cache.Jit[w].MarkPollCallee();
                     }
 
                 //ConsoleOutput.PrintLine(ConsoleColor.Cyan, $"TryMarkPolling Success {cache[targetIndex].iAddress:X8}->{cache[delayIndex].iAddress:X8}");

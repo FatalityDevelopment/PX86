@@ -196,6 +196,7 @@ namespace PX86.GCEmulator.GX
             if (result == 0) result = InitializeCopies();
             if (result == 0)
             {
+                FinishPipelineCache();
                 Memory.RAM.GpuCopyResolver = ResolvePendingCopy;
                 Memory.RAM.GpuRangeResolver = ResolvePendingRange;
             }
@@ -247,6 +248,7 @@ namespace PX86.GCEmulator.GX
                     !FieldFits(topAddress) || !FieldFits(bottomAddress))
                 {
                     pendingWidth = pendingHeight = 0;
+                    presentRegions.Clear();
                     frameQueued = true;
                     return;
                 }
@@ -258,6 +260,8 @@ namespace PX86.GCEmulator.GX
                 }
                 pendingWidth = imageWidth;
                 pendingHeight = imageHeight;
+                displayHeight = imageHeight;
+                if (Enhanced) SelectPresentRegions(topAddress, bottomAddress, interlaced, stride, imageWidth, fieldHeight);
                 // Rows a pending EFB copy will write (the usual case: the copy
                 // just made) are filled from its readback slot when it resolves,
                 // and Present uploads them from that slot on the GPU meanwhile.

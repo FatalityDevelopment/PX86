@@ -688,9 +688,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void TransitionSwapchainForRendering()
         {
+            // After the stage the submission waits for the image's acquisition in.
             ImageBarrier(CurrentSwapchainImage,
                 VkImageLayout.Undefined, VkImageLayout.ColorAttachmentOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.None,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite);
         }
 

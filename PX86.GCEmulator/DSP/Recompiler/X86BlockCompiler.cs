@@ -15,7 +15,7 @@ namespace PX86.GCEmulator.DSP
         private static readonly byte[] preciseEmission = new byte[256 * 1024];
         private static readonly byte[] guardedEmission = new byte[256 * 1024];
         private static readonly byte[] loopEmission = new byte[256 * 1024];
-        private static byte[] headEmission = new byte[1024 * 1024];
+        private static byte[] headEmission = new byte[64 * 1024];
         private static readonly byte[] guardEmission = new byte[2048];
         private static readonly byte[] modeEmission = new byte[2048];
         // Like EE's scanner workspace, these collections belong to the single

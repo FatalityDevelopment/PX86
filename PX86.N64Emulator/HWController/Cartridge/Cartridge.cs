@@ -1,4 +1,5 @@
 ﻿using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -52,32 +53,23 @@ namespace PX86.N64Emulator.HWController
                 }
 
                 int size = (int)stream.Length;
-                stream.ReadExactly(ROM.AsSpan(0, size));
-                uint signature = BinaryPrimitives.ReadUInt32BigEndian(ROM);
-                if (signature == 0x37804012)
-                {
-                    for (int i = 0; i < size; i += 2)
-                        (ROM[i], ROM[i + 1]) = (ROM[i + 1], ROM[i]);
-                }
-                else if (signature == 0x40123780)
-                {
-                    for (int i = 0; i < size; i += 4)
-                    {
-                        (ROM[i], ROM[i + 3]) = (ROM[i + 3], ROM[i]);
-                        (ROM[i + 1], ROM[i + 2]) = (ROM[i + 2], ROM[i + 1]);
-                    }
-                }
-                else if (signature != 0x80371240)
+                Span<byte> header = stackalloc byte[0x40];
+                stream.ReadExactly(header);
+                uint signature = BinaryPrimitives.ReadUInt32BigEndian(header);
+                if (signature is not (0x80371240 or 0x37804012 or 0x40123780))
                 {
                     Error = "Unrecognized Nintendo 64 cartridge byte order.";
                     return -2;
                 }
+                ToBigEndian(header, signature);
+                stream.Position = 0;
+                string identity = ReadROM(stream, path, size, signature);
 
-                Title = Encoding.ASCII.GetString(ROM, 0x20, 20).TrimEnd('\0', ' ');
+                Title = Encoding.ASCII.GetString(header.Slice(0x20, 20)).TrimEnd('\0', ' ');
                 if (Title.Length == 0)
                     Title = Path.GetFileNameWithoutExtension(path);
-                Region = ROM[0x3e];
-                string gameId = Encoding.ASCII.GetString(ROM, 0x3b, 3);
+                Region = header[0x3e];
+                string gameId = Encoding.ASCII.GetString(header.Slice(0x3b, 3));
                 EepromKind = Eeprom16KGames.Contains(gameId) ||
                     (Region == (byte)'J' && gameId is "ND3" or "ND4")
                     ? SaveKind.EEPROM16K : SaveKind.EEPROM4K;
@@ -88,7 +80,6 @@ namespace PX86.N64Emulator.HWController
                 FlashStatusValue = 0;
                 FlashOffset = 0;
                 Array.Fill(Save, (byte)0xff);
-                string identity = Convert.ToHexString(SHA256.HashData(ROM.AsSpan(0, size)));
                 SavePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles",
                     "Nintendo 64", "RomData", identity + ".bin");
                 // Existing save data identifies the installed cartridge memory by size.
@@ -110,18 +101,7 @@ namespace PX86.N64Emulator.HWController
                     }
                     saved.ReadExactly(Save.AsSpan(0, (int)Math.Min(saved.Length, Save.Length)));
                 }
-                // Host backing is stored as native 32-bit words. Both cartridge
-                // and RDRAM instruction words are then read directly by the CPU.
-                for (int i = 0; i < size; i += 4)
-                {
-                    (ROM[i], ROM[i + 3]) = (ROM[i + 3], ROM[i]);
-                    (ROM[i + 1], ROM[i + 2]) = (ROM[i + 2], ROM[i + 1]);
-                }
-                for (int i = 0; i < Save.Length; i += 4)
-                {
-                    (Save[i], Save[i + 3]) = (Save[i + 3], Save[i]);
-                    (Save[i + 1], Save[i + 2]) = (Save[i + 2], Save[i + 1]);
-                }
+                SwapWords(Save);
 
                 Dirty = false;
                 ROMSize = size;
@@ -132,6 +112,46 @@ namespace PX86.N64Emulator.HWController
                 Error = ex.Message;
                 return -2;
             }
+        }
+
+        // The identity (hash of the big-endian image) of every file read, while it is unchanged.
+        private readonly Dictionary<(string Path, long Length, DateTime Written), string> identities = [];
+
+        // Reads, hashes and converts one piece after another, each while it is in the cache.
+        // Host backing is stored as native 32-bit words: both cartridge and RDRAM instruction
+        // words are then read directly by the CPU.
+        private string ReadROM(FileStream stream, string path, int size, uint signature)
+        {
+            var file = (path, stream.Length, File.GetLastWriteTimeUtc(stream.SafeFileHandle));
+            bool known = identities.TryGetValue(file, out string? identity);
+            using IncrementalHash? hash = known ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            for (int offset = 0; offset < size;)
+            {
+                Span<byte> piece = ROM.AsSpan(offset, Math.Min(256 * 1024, size - offset));
+                stream.ReadExactly(piece);
+                ToBigEndian(piece, signature);
+                hash?.AppendData(piece);
+                SwapWords(piece);
+                offset += piece.Length;
+            }
+            return identity ?? (identities[file] = Convert.ToHexString(hash!.GetHashAndReset()));
+        }
+
+        private static void ToBigEndian(Span<byte> data, uint signature)
+        {
+            if (signature == 0x37804012)
+            {
+                Span<ushort> halves = MemoryMarshal.Cast<byte, ushort>(data);
+                BinaryPrimitives.ReverseEndianness(halves, halves);
+            }
+            else if (signature == 0x40123780)
+                SwapWords(data);
+        }
+
+        private static void SwapWords(Span<byte> data)
+        {
+            Span<uint> words = MemoryMarshal.Cast<byte, uint>(data);
+            BinaryPrimitives.ReverseEndianness(words, words);
         }
 
         internal static int SaveLength(SaveKind kind) => kind switch

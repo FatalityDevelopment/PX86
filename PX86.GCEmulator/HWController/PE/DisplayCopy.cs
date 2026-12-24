@@ -69,6 +69,7 @@ namespace PX86.GCEmulator.HWController
                         HWController.Gekko.runState->ClearReservation();
                 }
             }
+            HWController.gx.CompleteCopy();
             TextureSourceRevision++;
             BoundingBoxEnabled = 0;
             return 0;

@@ -18,6 +18,9 @@ namespace PX86.GCEmulator.GX
         // In pixels: far above the CPU/GPU float difference and the GPU's
         // subpixel snapping, far below the half pixel to the next center.
         private const double DrawBoundsSlack = 1.0 / 32;
+        // Above native size a native copy reads the raster pixel at the EFB pixel's
+        // center, whose own center is up to half an EFB pixel away from it.
+        private double DrawBoundsReach => Enhanced ? DrawBoundsSlack + 0.5 : DrawBoundsSlack;
 
         // A draw changed the EFB.
         private void NoteEfbDraw(int formatSlot, uint vertexCount, int recordBytes, bool triangles)
@@ -36,7 +39,7 @@ namespace PX86.GCEmulator.GX
 
         // [left, right) x [top, bottom) in EFB pixels holds every pixel the
         // draw's records can produce; false when no such bound is known.
-        private static bool DrawPixelBounds(int slot, uint vertexCount, int recordBytes,
+        private bool DrawPixelBounds(int slot, uint vertexCount, int recordBytes,
             out int left, out int top, out int right, out int bottom)
         {
             left = top = right = bottom = 0;
@@ -110,10 +113,10 @@ namespace PX86.GCEmulator.GX
             if (vertexCount == 0) return true;
             // A pixel is rasterized only when its center (+0.5) lies within the
             // vertices' hull; the slack covers float and subpixel-snap rounding.
-            left = (int)Math.Clamp(Math.Ceiling(minX - 0.5 - DrawBoundsSlack), 0, RAM.EFB_WIDTH);
-            right = (int)Math.Clamp(Math.Floor(maxX - 0.5 + DrawBoundsSlack) + 1, 0, RAM.EFB_WIDTH);
-            top = (int)Math.Clamp(Math.Ceiling(minY - 0.5 - DrawBoundsSlack), 0, RAM.EFB_HEIGHT);
-            bottom = (int)Math.Clamp(Math.Floor(maxY - 0.5 + DrawBoundsSlack) + 1, 0, RAM.EFB_HEIGHT);
+            left = (int)Math.Clamp(Math.Ceiling(minX - 0.5 - DrawBoundsReach), 0, RAM.EFB_WIDTH);
+            right = (int)Math.Clamp(Math.Floor(maxX - 0.5 + DrawBoundsReach) + 1, 0, RAM.EFB_WIDTH);
+            top = (int)Math.Clamp(Math.Ceiling(minY - 0.5 - DrawBoundsReach), 0, RAM.EFB_HEIGHT);
+            bottom = (int)Math.Clamp(Math.Floor(maxY - 0.5 + DrawBoundsReach) + 1, 0, RAM.EFB_HEIGHT);
             return true;
         }
 

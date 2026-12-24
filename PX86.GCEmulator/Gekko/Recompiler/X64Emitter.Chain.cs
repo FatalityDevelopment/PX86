@@ -189,16 +189,15 @@ namespace PX86.GCEmulator.Gekko
             Gekko.RuntimeState s = default;
             unsafe { return (int)((byte*)&s.TimeBase - (byte*)&s); }
         }
-        // EE/IOP physical-cache coherence: the first entry of every 4 KiB
-        // physical code page carries its never-cleared pageMayHoldCode bit.
+        // EE/IOP physical-cache coherence: every 4 KiB physical page that has
+        // held compiled code carries a never-cleared byte (CodePageMap).
         // Stores to untouched data pages avoid the native owner invalidator.
         // R9 is the selected physical MapEntry and EDX is the backing offset.
         private readonly List<int> codeInvalidateEdges = new();
         private void MarkExecutableWrite(int bytes = 4, int dynamicWidthOffset = -1)
         {
             // Dense physical code-page byte (banks + 64 + page): one load from
-            // a 1 MiB map instead of the bank pointer and the page's first
-            // ICache entry. The cold invalidator re-checks the real owners.
+            // a 1 MiB map. The cold invalidator re-checks the real owners.
             Bytes(0x41, 0x8b, 0x41, 20); // eax = map.pBase
             Bytes(0x01, 0xd0);           // + backing offset = physical address
             Bytes(0xc1, 0xe8, 12);
@@ -226,8 +225,8 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x4c, 0x89, 0x83); Dword(JITx86_Gekko.Layout.InvalidateSavedR8);
             Bytes(0x4c, 0x89, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);
             // Most stores to a page holding code write data words: when no
-            // written word is compiled (cacheValid) or owned by a block
-            // (ownerCount), InvalidateCodeWrite would change nothing. Check
+            // written word is part of compiled code (cacheValid),
+            // InvalidateCodeWrite would change nothing. Check
             // the (at most two) words natively; R9/EDX/R8/RCX stay intact.
             List<int> owned = new();
             Bytes(0x41, 0x0f, 0xbf, 0x41, 30);       // eax = backing index
@@ -245,10 +244,9 @@ namespace PX86.GCEmulator.Gekko
             {
                 if (word == 1) Bytes(0x41, 0x89, 0xd2); // r10d = first written byte
                 Bytes(0x41, 0xc1, 0xea, 2);              // word index
-                Bytes(0x4d, 0x6b, 0xd2, 72);             // * sizeof(ICacheEntry)
-                Bytes(0x42, 0x80, 0x7c, 0x10, 64, 0);    // cmp byte [rax+r10+cacheValid],0
-                owned.Add(Near(0x85));
-                Bytes(0x42, 0x83, 0x7c, 0x10, 68, 0);    // cmp dword [rax+r10+ownerCount],0
+                Bytes(0x49, 0xc1, 0xe2, JITx86_Gekko.JitEntryShift); // * sizeof(JitICacheEntry)
+                Bytes(0x42, 0xf6, 0x44, 0x10, JITx86_Gekko.JitEntryFlags, // test byte [rax+r10+flags],cacheValid
+                    (byte)Gekko.JitICacheEntry.FlagCacheValid);
                 owned.Add(Near(0x85));
             }
             Bytes(0x4c, 0x8b, 0x93); Dword(JITx86_Gekko.Layout.ColdContinuation);

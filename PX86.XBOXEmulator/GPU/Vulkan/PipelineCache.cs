@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 
 namespace PX86.XBOXEmulator.GPU
@@ -8,7 +9,7 @@ namespace PX86.XBOXEmulator.GPU
         // The same vendor/device/driver/UUID cache convention used by GX.
         // All I/O and pipeline creation happen during initialization only.
         private const int MaxKelvinPipelineCacheBytes = 256 * 1024 * 1024;
-        private int InitializeKelvinPipelineCache(out string path, out byte[] initialCache)
+        private int InitializeKelvinPipelineCache(out string path, out nuint initialSize)
         {
             var properties = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice);
             Span<byte> header = stackalloc byte[32];
@@ -21,26 +22,36 @@ namespace PX86.XBOXEmulator.GPU
                 Convert.ToHexString(header[16..]);
             path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "XboxEmulator", "Vulkan", "pipelines-" + key + ".bin");
-            initialCache = Array.Empty<byte>();
+            initialSize = 0;
+            PipelineCacheFile.Clean(path);
+            // Native memory: every launch reads the file, and a managed copy would stay in the
+            // heap while the game runs.
+            byte* data = null;
             try
             {
-                var file = new FileInfo(path);
-                if (file.Exists && file.Length >= 32 && file.Length <= MaxKelvinPipelineCacheBytes)
-                    initialCache = File.ReadAllBytes(file.FullName);
+                using var file = File.OpenHandle(path);
+                long length = RandomAccess.GetLength(file);
+                if (length >= 32 && length <= MaxKelvinPipelineCacheBytes)
+                {
+                    data = (byte*)NativeMemory.Alloc((nuint)length);
+                    int read = 0;
+                    while (read < length)
+                    {
+                        int count = RandomAccess.Read(file, new Span<byte>(data + read, (int)length - read), read);
+                        if (count <= 0) break;
+                        read += count;
+                    }
+                    if (read == length && new ReadOnlySpan<byte>(data, 32).SequenceEqual(header)) initialSize = (nuint)length;
+                }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            if (initialCache.Length < 32 || !initialCache.AsSpan(0, 32).SequenceEqual(header))
-                initialCache = Array.Empty<byte>();
-            VkResult result;
-            fixed (byte* data = initialCache)
+            var info = new VkPipelineCacheCreateInfo { initialDataSize = initialSize, pInitialData = initialSize != 0 ? data : null };
+            VkResult result = api.vkCreatePipelineCache(in info, out kelvinPipelineCache);
+            NativeMemory.Free(data);
+            if (result != VkResult.Success && result != VkResult.ErrorDeviceLost && initialSize != 0)
             {
-                var info = new VkPipelineCacheCreateInfo { initialDataSize = (nuint)initialCache.Length, pInitialData = data };
-                result = api.vkCreatePipelineCache(in info, out kelvinPipelineCache);
-            }
-            if (result != VkResult.Success && result != VkResult.ErrorDeviceLost && initialCache.Length != 0)
-            {
-                initialCache = Array.Empty<byte>();
+                initialSize = 0;
                 result = api.vkCreatePipelineCache(new VkPipelineCacheCreateInfo(), out kelvinPipelineCache);
             }
             if (result != VkResult.Success)
@@ -48,26 +59,23 @@ namespace PX86.XBOXEmulator.GPU
             return 0;
         }
 
-        private void SaveKelvinPipelineCache(string path, byte[] initialCache)
+        private void SaveKelvinPipelineCache(string path, nuint initialSize)
         {
             // Persist immediately after successful pipeline initialization,
             // not on Stop. No runtime shader or pipeline creation is permitted.
             nuint size = 0;
-            if (api.vkGetPipelineCacheData(kelvinPipelineCache, &size, null) != VkResult.Success ||
-                size < 32 || size > MaxKelvinPipelineCacheBytes) return;
+            if (api.vkGetPipelineCacheData(kelvinPipelineCache, &size, null) != VkResult.Success) return;
+            // A cache only grows: at the size it was loaded with, no pipeline was missing.
+            if (size == initialSize) return;
+            // Every pipeline is built here, so one was missing because the shaders changed. The
+            // old ones cannot be taken out of the cache: the next start makes a new file.
+            if (initialSize != 0) { PipelineCacheFile.Delete(path); return; }
+            if (size < 32 || size > MaxKelvinPipelineCacheBytes) return;
             byte[] cache = new byte[(int)size];
             fixed (byte* data = cache)
                 if (api.vkGetPipelineCacheData(kelvinPipelineCache, &size, data) != VkResult.Success) return;
-            if (size < 32 || size > (nuint)cache.Length || cache.AsSpan(0, (int)size).SequenceEqual(initialCache)) return;
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                string temporary = path + "." + Environment.ProcessId + ".tmp";
-                File.WriteAllBytes(temporary, cache.AsSpan(0, (int)size));
-                File.Move(temporary, path, overwrite: true);
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            if (size < 32 || size > (nuint)cache.Length) return;
+            PipelineCacheFile.Save(path, cache.AsSpan(0, (int)size));
         }
     }
 }

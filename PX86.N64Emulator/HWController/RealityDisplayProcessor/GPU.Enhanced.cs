@@ -40,6 +40,10 @@ namespace PX86.N64Emulator.HWController
                 return -2;
             }
 
+            enhancedSide = side;
+            enhancedRows = rows;
+            enhancedSparse = sparseImages && renderScale > 1;
+
             // Color and depth must be independently resolved for every enhanced
             // subpixel. Sharing a native Z value across an entire native pixel
             // cannot correctly order overlapping high-resolution triangles.
@@ -47,6 +51,7 @@ namespace PX86.N64Emulator.HWController
             {
                 var imageInfo = new VkImageCreateInfo
                 {
+                    flags = enhancedSparse ? VkImageCreateFlags.SparseBinding | VkImageCreateFlags.SparseResidency : 0,
                     imageType = VkImageType.Image2D,
                     format = VkFormat.R32Uint,
                     extent = new VkExtent3D(side, rows, 1),
@@ -79,10 +84,31 @@ namespace PX86.N64Emulator.HWController
                     ErrorContext = "N64 enhanced RDP targets require device-local memory.";
                     return -2;
                 }
-                var allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = memoryType };
-                result = api.vkAllocateMemory(&allocation, out VkDeviceMemory deviceMemory);
-                if (result == VkResult.Success)
-                    result = api.vkBindImageMemory(image, deviceMemory, 0);
+                VkDeviceMemory deviceMemory = VkDeviceMemory.Null;
+                if (enhancedSparse)
+                {
+                    if (!SparseLayout(image, requirements))
+                    {
+                        // Only the whole image can have memory: make both that way.
+                        api.vkDestroyImage(image);
+                        ReleaseEnhancedImage();
+                        sparseImages = false;
+                        return CreateEnhancedImage();
+                    }
+                    enhancedMemoryType = memoryType;
+                    if (CreateBlockClear(memory) < 0)
+                    {
+                        api.vkDestroyImage(image);
+                        return -2;
+                    }
+                }
+                else
+                {
+                    var allocation = new VkMemoryAllocateInfo { allocationSize = requirements.size, memoryTypeIndex = memoryType };
+                    result = api.vkAllocateMemory(&allocation, out deviceMemory);
+                    if (result == VkResult.Success)
+                        result = api.vkBindImageMemory(image, deviceMemory, 0);
+                }
                 if (result != VkResult.Success)
                 {
                     if (deviceMemory != VkDeviceMemory.Null) api.vkFreeMemory(deviceMemory);
@@ -100,7 +126,7 @@ namespace PX86.N64Emulator.HWController
                 if (result != VkResult.Success)
                 {
                     api.vkDestroyImage(image);
-                    api.vkFreeMemory(deviceMemory);
+                    if (deviceMemory != VkDeviceMemory.Null) api.vkFreeMemory(deviceMemory);
                     ErrorContext = $"N64 enhanced {(target == 0 ? "color" : "depth")} image view failed: {result}.";
                     return -2;
                 }
@@ -145,9 +171,13 @@ namespace PX86.N64Emulator.HWController
             }
             var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 2, pImageMemoryBarriers = transitions };
             api.vkCmdPipelineBarrier2(command, &dependency);
-            var clear = new VkClearColorValue(0, 0, 0, 0);
-            api.vkCmdClearColorImage(command, enhancedImage, VkImageLayout.General, &clear, 1, &range);
-            api.vkCmdClearColorImage(command, enhancedDepthImage, VkImageLayout.General, &clear, 1, &range);
+            // Rows of blocks are zeroed as they get memory (BindNewBlockRows).
+            if (!enhancedSparse)
+            {
+                var clear = new VkClearColorValue(0, 0, 0, 0);
+                api.vkCmdClearColorImage(command, enhancedImage, VkImageLayout.General, &clear, 1, &range);
+                api.vkCmdClearColorImage(command, enhancedDepthImage, VkImageLayout.General, &clear, 1, &range);
+            }
             var memory = new VkMemoryBarrier2
             {
                 srcStageMask = VkPipelineStageFlags2.AllTransfer,
@@ -171,15 +201,7 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 render size change failed while waiting for Vulkan: {idle}.";
                 return -2;
             }
-            ReleaseUpscaling();
-            ReleaseEnhancedImage();
-            if (outputView != VkImageView.Null) api.vkDestroyImageView(outputView);
-            if (outputImage != VkImage.Null) api.vkDestroyImage(outputImage);
-            if (outputMemory != VkDeviceMemory.Null) api.vkFreeMemory(outputMemory);
-            outputView = VkImageView.Null;
-            outputImage = VkImage.Null;
-            outputMemory = VkDeviceMemory.Null;
-            outputLayout = VkImageLayout.Undefined;
+            ReleaseRenderImages();
             pacer = default;
             renderScale = Volatile.Read(ref requestedRenderScale);
             renderFactor = Volatile.Read(ref requestedRenderFactor);
@@ -215,7 +237,20 @@ namespace PX86.N64Emulator.HWController
                 writes[2].dstSet = set;
                 api.vkUpdateDescriptorSets(3, writes, 0, null);
             }
-            return InitializeUpscaling();
+            return 0;
+        }
+
+        private void ReleaseRenderImages()
+        {
+            ReleaseUpscaledImage();
+            ReleaseEnhancedImage();
+            if (outputView != VkImageView.Null) api.vkDestroyImageView(outputView);
+            if (outputImage != VkImage.Null) api.vkDestroyImage(outputImage);
+            if (outputMemory != VkDeviceMemory.Null) api.vkFreeMemory(outputMemory);
+            outputView = VkImageView.Null;
+            outputImage = VkImage.Null;
+            outputMemory = VkDeviceMemory.Null;
+            outputLayout = VkImageLayout.Undefined;
         }
 
         private void ReleaseEnhancedImage()
@@ -232,6 +267,7 @@ namespace PX86.N64Emulator.HWController
             enhancedDepthImage = VkImage.Null;
             enhancedMemory = VkDeviceMemory.Null;
             enhancedDepthMemory = VkDeviceMemory.Null;
+            ReleaseBlockRows();
             enhancedReady = false;
         }
     }

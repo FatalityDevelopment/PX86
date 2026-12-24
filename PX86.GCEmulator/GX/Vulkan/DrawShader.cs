@@ -7,6 +7,8 @@ namespace PX86.GCEmulator.GX
         private int CompileDrawShader(int stage, bool dualSource, out byte[] spirv)
         {
             string source = stage == 0 ? DrawVertexSource : DrawFragmentSource
+                .Replace("//STATE_SELECT", subgroupState ? SubgroupStateSelect : SharedStateSelect)
+                .Replace("//STATE_EXTENSION", subgroupState ? SubgroupStateExtension : "")
                 .Replace("//DUAL_SOURCE_OUTPUT", dualSource ? DualSourceOutput : SingleSourceOutput)
                 .Replace("//DUAL_SOURCE_WRITE", dualSource ? DualSourceWrite : "");
             int result = ShaderCompiler.Compile(source, stage == 0 ? "gc_draw.vert" : dualSource ? "gc_draw_dual.frag" : "gc_draw.frag",
@@ -26,6 +28,9 @@ namespace PX86.GCEmulator.GX
         layout(push_constant) uniform DrawPush { uint expandSlot; } drawPush;
         layout(location=10) flat out uint stateSlot;
         uint stateBase;
+        // Half the viewport in EFB pixels (320, 264): the viewport is whole raster
+        // pixels, which above native size need not be a whole EFB.
+        vec2 halfViewport;
         layout(location=0) out vec4 raster0;
         layout(location=1) out vec4 raster1;
         layout(location=2) out vec3 texCoords[8];
@@ -287,8 +292,8 @@ namespace PX86.GCEmulator.GX
             // lands in EFB row 0.
             uint scissorOffset = regs[stateBase + (0x1058u + 0x59u)];
             offset.xy += 342.0 - vec2(float(scissorOffset & 1023u), float((scissorOffset >> 10) & 1023u)) * 2.0;
-            return vec4((clip.x*scale.x + (offset.x-342.0)*clip.w) / 320.0 - clip.w,
-                        (clip.y*scale.y + (offset.y-342.0)*clip.w) / 264.0 - clip.w,
+            return vec4((clip.x*scale.x + (offset.x-342.0)*clip.w) / halfViewport.x - clip.w,
+                        (clip.y*scale.y + (offset.y-342.0)*clip.w) / halfViewport.y - clip.w,
                         (clip.z*scale.z + offset.z*clip.w) / 16777216.0, clip.w);
         }
 
@@ -304,6 +309,7 @@ namespace PX86.GCEmulator.GX
             uint slot = expandMode != 0u ? drawPush.expandSlot : instanceWord >> 2u;
             stateBase = slot * 0x1280u;
             stateSlot = slot;
+            halfViewport = uintBitsToFloat(uvec2(regs[stateBase + 0x118cu], regs[stateBase + 0x118du]));
             uint corner = 0u;
             vec4 otherClip = vec4(0.0, 0.0, 0.0, 1.0);
             vertexRecord = uint(gl_VertexIndex);
@@ -359,13 +365,13 @@ namespace PX86.GCEmulator.GX
             // lands in EFB row 0.
             uint scissorOffset = regs[stateBase + (0x1058u + 0x59u)];
             offset.xy += 342.0 - vec2(float(scissorOffset & 1023u), float((scissorOffset >> 10) & 1023u)) * 2.0;
-            gl_Position = vec4((clip.x*scale.x + (offset.x-342.0)*clip.w) / 320.0 - clip.w,
-                               (clip.y*scale.y + (offset.y-342.0)*clip.w) / 264.0 - clip.w,
+            gl_Position = vec4((clip.x*scale.x + (offset.x-342.0)*clip.w) / halfViewport.x - clip.w,
+                               (clip.y*scale.y + (offset.y-342.0)*clip.w) / halfViewport.y - clip.w,
                                (clip.z*scale.z + offset.z*clip.w) / 16777216.0, clip.w);
             if (expandMode != 0u)
             {
-                // GX widths are in 1/6 EFB pixels; one EFB pixel is 1/320 (x)
-                // and 1/264 (y) of clip w here. A line widens across its
+                // GX widths are in 1/6 EFB pixels; one EFB pixel is
+                // 1/halfViewport of clip w here. A line widens across its
                 // minor screen axis (vertically when it is wider than tall).
                 // SU_LPSIZE bit 22 (GXSetFieldMode half aspect ratio): the
                 // EFB holds one field, so vertical extents are halved.
@@ -375,15 +381,15 @@ namespace PX86.GCEmulator.GX
                 if (expandMode == 3u)
                 {
                     float extent = float((lpsize >> 8u) & 255u) / 12.0;
-                    gl_Position.x += side * extent / 320.0 * gl_Position.w;
-                    gl_Position.y += (corner >= 2u ? 1.0 : -1.0) * extent * aspect / 264.0 * gl_Position.w;
+                    gl_Position.x += side * extent / halfViewport.x * gl_Position.w;
+                    gl_Position.y += (corner >= 2u ? 1.0 : -1.0) * extent * aspect / halfViewport.y * gl_Position.w;
                 }
                 else
                 {
                     float extent = float(lpsize & 255u) / 12.0;
-                    vec2 span = abs(otherClip.xy / otherClip.w - gl_Position.xy / gl_Position.w) * vec2(320.0, 264.0);
-                    if (span.y > span.x) gl_Position.x += side * extent / 320.0 * gl_Position.w;
-                    else gl_Position.y += side * extent * aspect / 264.0 * gl_Position.w;
+                    vec2 span = abs(otherClip.xy / otherClip.w - gl_Position.xy / gl_Position.w) * halfViewport;
+                    if (span.y > span.x) gl_Position.x += side * extent / halfViewport.x * gl_Position.w;
+                    else gl_Position.y += side * extent * aspect / halfViewport.y * gl_Position.w;
                 }
             }
             gl_PointSize = 1.0;
@@ -552,9 +558,34 @@ namespace PX86.GCEmulator.GX
             return source==4u || source==5u || destination==4u || destination==5u;
         }
         """;
+        // A draw's state is one register snapshot, but its index reaches the
+        // fragment shader as an interpolant, which may differ between the
+        // invocations that run together. Each pass takes one draw of the group:
+        // every register read and TEV selection is then made once for the
+        // group, not per pixel. Nearly every group needs a single pass.
+        private const string SubgroupStateExtension = """
+        #extension GL_KHR_shader_subgroup_ballot : require
+        #extension GL_KHR_shader_subgroup_vote : require
+        """;
+        private const string SubgroupStateSelect = """
+        bool shaded = false;
+            do
+            {
+                if (!shaded)
+                {
+                    uint slot = subgroupBroadcastFirst(stateSlot);
+                    if (slot == stateSlot) { shade(subgroupBroadcastFirst(slot)); shaded = true; }
+                }
+            }
+            while (!subgroupAll(shaded));
+        """;
+        private const string SharedStateSelect = "shade(stateSlot);";
         private const string DrawFragmentSource = """
         #version 450
+        //STATE_EXTENSION
         layout(set=0,binding=0,std430) readonly buffer Registers { uint regs[]; };
+        // The same slots by vector: PixelState.cs decodes the registers into them.
+        layout(set=0,binding=0,std430) readonly buffer Pixels { uvec4 pixelState[]; };
         layout(set=0,binding=1) uniform sampler2D textures[8];
         layout(location=0) in vec4 raster0;
         layout(location=1) in vec4 raster1;
@@ -582,21 +613,30 @@ namespace PX86.GCEmulator.GX
             }
         }
         
-        vec2 GXTextureSize(uint map)
+        vec2 GXSize(uint size)
         {
-            uint bank = (map & 3u) + ((map >> 2u) * 32u);
-            uint image = regs[stateBase + (0x1058u + 0x88u + bank)];
-            return vec2(float((image & 1023u) + 1u), float(((image >> 10u) & 1023u) + 1u));
+            return vec2(float(size & 65535u), float(size >> 16u));
         }
         
-        vec2 GXTexel(uint coord)
+        vec3 GXGenerated(uint coord)
         {
-            coord = min(coord, 7u);
-            const uint bp = 0x1058u;
-            vec3 generated = texCoords[coord];
-            vec2 scale = vec2(float((regs[stateBase + (bp+0x30u+coord*2u)] & 65535u) + 1u),
-                              float((regs[stateBase + (bp+0x31u+coord*2u)] & 65535u) + 1u));
-            return generated.xy / (generated.z != 0.0 ? generated.z : 1.0) * scale;
+            switch (coord)
+            {
+                case 0u: return texCoords[0];
+                case 1u: return texCoords[1];
+                case 2u: return texCoords[2];
+                case 3u: return texCoords[3];
+                case 4u: return texCoords[4];
+                case 5u: return texCoords[5];
+                case 6u: return texCoords[6];
+                default: return texCoords[7];
+            }
+        }
+
+        vec2 GXTexel(uint coord, uint scale)
+        {
+            vec3 generated = GXGenerated(coord);
+            return generated.xy / (generated.z != 0.0 ? generated.z : 1.0) * (GXSize(scale) + 1.0);
         }
         
         int GXSign11(uint data)
@@ -607,14 +647,18 @@ namespace PX86.GCEmulator.GX
         // TEV registers and constants, and the TEV input selectors. Every index
         // is a TEV register field (uniform per draw): switches instead of
         // dynamically indexed local arrays.
-        ivec4 R0, R1, R2, R3, K0, K1, K2, K3;
+        ivec4 R0, R1, R2, R3;
         ivec4 tevRegister(uint index)
         {
             switch (index) { case 0u: return R0; case 1u: return R1; case 2u: return R2; default: return R3; }
         }
-        ivec4 tevKonst(uint index)
+        ivec4 tevInitial(uint ra, uint bg)
         {
-            switch (index) { case 0u: return K0; case 1u: return K1; case 2u: return K2; default: return K3; }
+            return ivec4(int(ra<<21)>>21, int(bg<<9)>>21, int(bg<<21)>>21, int(ra<<9)>>21);
+        }
+        ivec4 tevSwap(ivec4 value, uint table)
+        {
+            return ivec4(value[table&3u], value[(table>>2)&3u], value[(table>>4)&3u], value[(table>>6)&3u]);
         }
         void setRegisterColor(uint index, ivec3 value)
         {
@@ -626,34 +670,52 @@ namespace PX86.GCEmulator.GX
         }
         ivec3 tevColorInput(uint index, ivec4 textureColor, ivec4 ras, ivec3 kcolor)
         {
+            // Numbered by PixelState.cs, most used first.
             switch (index)
             {
-                case 0u: return R0.rgb;  case 1u: return R0.aaa;
-                case 2u: return R1.rgb;  case 3u: return R1.aaa;
-                case 4u: return R2.rgb;  case 5u: return R2.aaa;
-                case 6u: return R3.rgb;  case 7u: return R3.aaa;
-                case 8u: return textureColor.rgb; case 9u: return textureColor.aaa;
-                case 10u: return ras.rgb; case 11u: return ras.aaa;
-                case 12u: return ivec3(255); case 13u: return ivec3(128);
-                case 14u: return kcolor; default: return ivec3(0);
+                case 0u: return ivec3(0);
+                case 1u: return textureColor.rgb;
+                case 2u: return ras.rgb;
+                case 3u: return R0.rgb;
+                case 4u: return kcolor;
+                case 5u: return R1.rgb;
+                case 6u: return R2.rgb;
+                case 7u: return R3.rgb;
+                case 8u: return textureColor.aaa;
+                case 9u: return R0.aaa;
+                case 10u: return R1.aaa;
+                case 11u: return ras.aaa;
+                case 12u: return ivec3(255);
+                case 13u: return ivec3(128);
+                case 14u: return R2.aaa;
+                default: return R3.aaa;
             }
         }
         int tevAlphaInput(uint index, ivec4 textureColor, ivec4 ras, int kalpha)
         {
             switch (index)
             {
-                case 0u: return R0.a; case 1u: return R1.a; case 2u: return R2.a; case 3u: return R3.a;
-                case 4u: return textureColor.a; case 5u: return ras.a; case 6u: return kalpha; default: return 0;
+                case 0u: return 0;
+                case 1u: return textureColor.a;
+                case 2u: return ras.a;
+                case 3u: return R0.a;
+                case 4u: return kalpha;
+                case 5u: return R1.a;
+                case 6u: return R2.a;
+                default: return R3.a;
             }
         }
-        ivec3 I0, I1, I2, I3;
+        // Indirect samples, eight bits per component.
+        uvec4 indirectColors;
         ivec3 indirectColor(uint index)
         {
-            switch (index) { case 0u: return I0; case 1u: return I1; case 2u: return I2; default: return I3; }
+            uint value = index == 0u ? indirectColors.x : index == 1u ? indirectColors.y : index == 2u ? indirectColors.z : indirectColors.w;
+            return ivec3(value & 255u, (value >> 8u) & 255u, value >> 16u);
         }
-        void setIndirectColor(uint index, ivec3 value)
+        void setIndirectColor(uint index, uvec3 color)
         {
-            switch (index) { case 0u: I0 = value; break; case 1u: I1 = value; break; case 2u: I2 = value; break; default: I3 = value; break; }
+            uint value = color.x | color.y << 8u | color.z << 16u;
+            switch (index) { case 0u: indirectColors.x = value; break; case 1u: indirectColors.y = value; break; case 2u: indirectColors.z = value; break; default: indirectColors.w = value; break; }
         }
 
         int GXWrapCoord(int coordinate, uint mode)
@@ -663,62 +725,46 @@ namespace PX86.GCEmulator.GX
             return coordinate & ((256 << 7 >> int(mode - 1u)) - 1);
         }
         
-        void main()
+        void shade(uint slot)
         {
-            stateBase = stateSlot * 0x1280u;
+            stateBase = slot * 0x1280u;
             const uint bp = 0x1058u;
-            const uint tev = bp + 256u;
-            for (int i=0; i<8; i++)
-            {
-                int ra = int(regs[stateBase + (tev+uint(i)*2u)]);
-                int bg = int(regs[stateBase + (tev+uint(i)*2u+1u)]);
-                ivec4 value = ivec4((ra<<21)>>21, (bg<<9)>>21, (bg<<21)>>21, (ra<<9)>>21);
-                switch (i)
-                {
-                    case 0: R0 = value; break; case 1: R1 = value; break; case 2: R2 = value; break; case 3: R3 = value; break;
-                    case 4: K0 = value; break; case 5: K1 = value; break; case 6: K2 = value; break; default: K3 = value; break;
-                }
-            }
+            uint state = slot * 0x4a0u + 0x1c0u;
+            uvec4 control = pixelState[state], fogState = pixelState[state+1u];
+            uvec4 pixel = pixelState[state+2u], initial0 = pixelState[state+3u], initial1 = pixelState[state+4u];
+            R0 = tevInitial(initial0.x, initial0.y);
+            R1 = tevInitial(initial0.z, initial0.w);
+            R2 = tevInitial(initial1.x, initial1.y);
+            R3 = tevInitial(initial1.z, initial1.w);
             uint colorDest=0u, alphaDest=0u;
-            uint stages = ((regs[stateBase + (bp)] >> 10) & 15u) + 1u;
-            uint indCount = min((regs[stateBase + (bp)] >> 16u) & 7u, 4u);
-            I0 = I1 = I2 = I3 = ivec3(0);
+            uint stages = control.x & 31u;
+            indirectColors = uvec4(0u);
             uint indirectValid = 0u;
             ivec2 previousTexel = ivec2(0);
             int bumpAlpha = 0;
             for (uint stage=0u; stage<stages; stage++)
             {
-                uint color = regs[stateBase + (bp+0xc0u+stage*2u)], alpha = regs[stateBase + (bp+0xc1u+stage*2u)];
-                uint order = regs[stateBase + (bp+0x28u+stage/2u)] >> ((stage&1u)*12u);
-                uint raster = (order>>7)&7u;
+                uvec4 combine = pixelState[state + 8u + stage*4u], source = pixelState[state + 9u + stage*4u];
+                uint color = combine.x, alpha = combine.y, select = combine.z, indCommand = combine.w;
+                uint raster = (select>>8)&7u;
                 // Every TEV stage begins with its generated texture coordinates in
                 // GX 7-fractional-bit fixed point. Indirect stages can accumulate the
                 // preceding stage's modified coordinates.
-                uint coord = (order >> 3u) & 7u;
-                uint generators = regs[stateBase + (0x103fu)] & 15u; // XF texgen count
-                if (coord >= generators) coord = 0u;
-                ivec2 baseTexel = ivec2(round(GXTexel(coord) * 128.0));
-                uint indCommand = regs[stateBase + (bp + 0x10u + stage)];
+                ivec2 baseTexel = (select & 128u) != 0u ? ivec2(round(GXTexel(select & 7u, source.x) * 128.0)) : ivec2(0);
                 uint indIndex = indCommand & 3u;
                 uint matrixIndex = (indCommand >> 9u) & 3u;
                 uint bumpSelector = (indCommand >> 7u) & 3u;
                 ivec2 offsetTexel = ivec2(0);
-                if (indIndex < indCount && (matrixIndex != 0u || bumpSelector != 0u))
+                if ((select & 0x8000000u) != 0u)
                 {
                     if ((indirectValid & (1u << indIndex)) == 0u)
                     {
-                        uint orderInd = regs[stateBase + (bp + 0x27u)] >> (indIndex * 6u);
-                        uint indMap = orderInd & 7u;
-                        uint indCoord = (orderInd >> 3u) & 7u;
-                        if (indCoord >= generators) indCoord = 0u;
-                        uint scaleWord = regs[stateBase + (bp + 0x25u + indIndex / 2u)];
-                        uint shift = (indIndex & 1u) * 8u;
-                        uint shiftS = min((scaleWord >> shift) & 15u, 8u);
-                        uint shiftT = min((scaleWord >> (shift + 4u)) & 15u, 8u);
-                        vec2 indTexel = GXTexel(indCoord) / vec2(float(1u << shiftS), float(1u << shiftT));
-                        vec4 sampleInd = GXSample(indMap, indTexel / GXTextureSize(indMap));
+                        uvec4 indirect = pixelState[state + 11u + stage*4u];
+                        vec2 indTexel = GXTexel((indirect.x >> 3u) & 7u, indirect.y) /
+                            vec2(float(1u << ((indirect.x >> 8u) & 15u)), float(1u << (indirect.x >> 12u)));
+                        vec4 sampleInd = GXSample(indirect.x & 7u, indTexel / GXSize(indirect.z));
                         // GX indirect samples feed TEV as A, B, G (not RGB).
-                        setIndirectColor(indIndex, ivec3(round(sampleInd.abg * 255.0)));
+                        setIndirectColor(indIndex, uvec3(round(sampleInd.abg * 255.0)));
                         indirectValid |= 1u << indIndex;
                     }
                     uint fmt = (indCommand >> 2u) & 3u;
@@ -736,8 +782,8 @@ namespace PX86.GCEmulator.GX
                     }
                     if (matrixIndex != 0u)
                     {
-                        uint m = bp + 0x06u + (matrixIndex - 1u) * 3u;
-                        uint ma = regs[stateBase + (m)], mb = regs[stateBase + (m+1u)], mc = regs[stateBase + (m+2u)];
+                        uvec4 indMatrix = pixelState[state + 10u + stage*4u];
+                        uint ma = indMatrix.x, mb = indMatrix.y, mc = indMatrix.z;
                         int exponent = int(((ma >> 22u) & 3u) | (((mb >> 22u) & 3u) << 2u) | (((mc >> 22u) & 1u) << 4u));
                         uint matrixKind = (indCommand >> 11u) & 3u;
                         if (matrixKind == 0u)
@@ -761,29 +807,19 @@ namespace PX86.GCEmulator.GX
                 previousTexel = (previousTexel << 8) >> 8;
                 ivec4 ras = raster < 2u ? ivec4(round(clamp(raster==0u ? raster0 : raster1, 0.0, 1.0)*255.0)) :
                     raster == 5u ? ivec4(bumpAlpha) : raster == 6u ? ivec4(bumpAlpha | (bumpAlpha >> 5)) : ivec4(0);
-                uint swap = alpha & 3u;
-                uint rg = regs[stateBase + (bp+0xf6u+swap*2u)], ba = regs[stateBase + (bp+0xf7u+swap*2u)];
-                ras = ivec4(ras[rg&3u], ras[(rg>>2)&3u], ras[ba&3u], ras[(ba>>2)&3u]);
-                uint selection = regs[stateBase + (bp+0xf6u+stage/2u)] >> (4u+(stage&1u)*10u);
-                uint kc = selection&31u, ka = (selection>>5)&31u;
-                ivec3 kcolor = ivec3(0);
-                int kalpha = 0;
-                if (kc<8u) kcolor = ivec3(kc==0u ? 255 : (8-int(kc))*32);
-                else if (kc>=12u && kc<16u) kcolor = tevKonst(kc-12u).rgb;
-                else if (kc>=16u) kcolor = ivec3(tevKonst(kc&3u)[(kc-16u)/4u]);
-                if (ka<8u) kalpha = ka==0u ? 255 : (8-int(ka))*32;
-                else if (ka>=16u) kalpha = tevKonst(ka&3u)[(ka-16u)/4u];
+                // Most stages keep the component order (table 0xE4: R, G, B, A).
+                uint rasterSwap = (select>>11)&255u, textureSwap = (select>>19)&255u;
+                if (rasterSwap != 0xe4u) ras = tevSwap(ras, rasterSwap);
+                ivec3 kcolor = ivec3(int(source.z<<16)>>16, int(source.z)>>16, int(source.w<<16)>>16);
+                int kalpha = int(source.w)>>16;
         
                 ivec4 textureColor = ivec4(255);
-                if ((order&64u)!=0u)
+                if ((select&64u)!=0u)
                 {
-                    uint map = order & 7u;
-                    vec2 uv = vec2(previousTexel) / (128.0 * GXTextureSize(map));
-                    vec4 sampled = GXSample(map, uv);
+                    vec2 uv = vec2(previousTexel) / (128.0 * GXSize(source.y));
+                    vec4 sampled = GXSample((select>>3)&7u, uv);
                     textureColor = ivec4(round(sampled*255.0));
-                    uint tswap = (alpha>>2)&3u;
-                    uint trg = regs[stateBase + (bp+0xf6u+tswap*2u)], tba = regs[stateBase + (bp+0xf7u+tswap*2u)];
-                    textureColor = ivec4(textureColor[trg&3u],textureColor[(trg>>2)&3u],textureColor[tba&3u],textureColor[(tba>>2)&3u]);
+                    if (textureSwap != 0xe4u) textureColor = tevSwap(textureColor, textureSwap);
                 }
                 ivec3 a = tevColorInput((color>>12)&15u, textureColor, ras, kcolor)&255;
                 ivec3 b = tevColorInput((color>>8)&15u, textureColor, ras, kcolor)&255;
@@ -843,41 +879,30 @@ namespace PX86.GCEmulator.GX
                 setRegisterAlpha(alphaDest, (alpha&0x80000u)!=0u ? clamp(resultAlpha,0,255) : clamp(resultAlpha,-1024,1023));
             }
             ivec4 result = ivec4(tevRegister(colorDest).rgb, tevRegister(alphaDest).a)&255;
-            uint test = regs[stateBase + (bp+0xf3u)];
-            bool pass[2];
-            for (uint i=0u; i<2u; i++)
+            if ((control.x & 0x20000u) != 0u)
             {
-                int reference = int((test>>(i*8u))&255u);
-                uint compare = (test>>(16u+i*3u))&7u;
-                switch (compare)
-                {
-                    case 0u: pass[i]=false; break;
-                    case 1u: pass[i]=result.a<reference; break;
-                    case 2u: pass[i]=result.a==reference; break;
-                    case 3u: pass[i]=result.a<=reference; break;
-                    case 4u: pass[i]=result.a>reference; break;
-                    case 5u: pass[i]=result.a!=reference; break;
-                    case 6u: pass[i]=result.a>=reference; break;
-                    default: pass[i]=true; break;
-                }
+                // A comparison's three bits accept less, equal and greater.
+                uint test = control.y;
+                ivec2 reference = ivec2(int(test&255u), int((test>>8)&255u));
+                uvec2 relation = uvec2(result.a<reference.x ? 1u : result.a==reference.x ? 2u : 4u,
+                    result.a<reference.y ? 1u : result.a==reference.y ? 2u : 4u);
+                bool first = (relation.x & (test>>16)) != 0u, second = (relation.y & (test>>19)) != 0u;
+                uint combine = (test>>22)&3u;
+                bool visible = combine==0u ? first&&second : combine==1u ? first||second : combine==2u ? first!=second : first==second;
+                if (!visible) discard;
             }
-            uint combine = (test>>22)&3u;
-            bool visible = combine==0u ? pass[0]&&pass[1] : combine==1u ? pass[0]||pass[1] : combine==2u ? pass[0]!=pass[1] : pass[0]==pass[1];
-            if (!visible) discard;
-            uint fogControl = regs[stateBase + (bp+0xf1u)], fogType = fogControl>>21;
+            uint fogType = (control.x>>12)&7u;
             if (fogType!=0u)
             {
-                float fa = uintBitsToFloat((regs[stateBase + (bp+0xeeu)]&0xfffffu)<<12);
-                float fc = uintBitsToFloat((fogControl&0xfffffu)<<12);
+                float fa = uintBitsToFloat(fogState.x), fc = uintBitsToFloat(fogState.y);
                 uint z = uint(clamp(gl_FragCoord.z*16777216.0,0.0,16777215.0));
-                float eye = (fogControl&0x100000u)!=0u ? fa*float(z)/16777216.0 :
-                    fa*16777216.0/float(int(regs[stateBase + (bp+0xefu)])-int(z>>min(regs[stateBase + (bp+0xf0u)],31u)));
-                uint fogRange = regs[stateBase + (bp+0xe8u)];
-                if ((fogRange & 0x400u) != 0u)
+                float eye = (control.x&0x10000u)!=0u ? fa*float(z)/16777216.0 :
+                    fa*16777216.0/float(int(fogState.z)-int(z>>fogState.w));
+                if ((control.x & 0x8000u) != 0u)
                 {
                     // Flipper stores ten unsigned 12-bit K coefficients in BP E9-ED.
                     // They adjust eye-space depth across the native horizontal EFB.
-                    float position = clamp(abs(gl_FragCoord.x - float(fogRange & 1023u)) / 32.0, 0.0, 9.0);
+                    float position = clamp(abs(gl_FragCoord.x / uintBitsToFloat(pixel.x) - float(pixel.y)) / 32.0, 0.0, 9.0);
                     uint k0Index = uint(position);
                     uint k1Index = min(k0Index + 1u, 9u);
                     uint pair0 = regs[stateBase + (bp+0xe9u+k0Index/2u)];
@@ -895,18 +920,22 @@ namespace PX86.GCEmulator.GX
                     case 7u: fog = exp2(-8.0*(1.0-fog)*(1.0-fog)); break;
                 }
                 int weight = int(round(fog*256.0));
-                uint packed = regs[stateBase + (bp+0xf2u)];
+                uint packed = control.z;
                 ivec3 fogColor = ivec3(packed>>16&255u,packed>>8&255u,packed&255u);
                 result.rgb = (result.rgb*(256-weight)+fogColor*weight)>>8;
             }
             // PE constant alpha replaces only the alpha written to the EFB; the
             // blender still weighs with the TEV alpha (dual-source output 1).
             int blendAlpha = result.a;
-            uint constantAlpha = regs[stateBase + (bp+0x42u)];
             //DUAL_SOURCE_WRITE
-            if ((constantAlpha&256u)!=0u && !BlendReadsSourceAlpha(regs[stateBase + (bp+0x41u)]))
-                result.a=int(constantAlpha&255u);
+            if ((control.x&0x40000u)!=0u && !BlendReadsSourceAlpha(pixel.z))
+                result.a=int(control.w);
             outputColor = vec4(result)/255.0;
+        }
+
+        void main()
+        {
+            //STATE_SELECT
         }
         """;
 

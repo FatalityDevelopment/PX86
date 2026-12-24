@@ -39,6 +39,12 @@ namespace PX86.GCEmulator.Memory
             // Register the physical backing views once. The access path selects
             // a map entry by page index rather than testing address ranges.
             hardwareRegistersPin = GCHandle.Alloc(RAM.HW_REGS, GCHandleType.Pinned);
+            MapPhysicalPages();
+        }
+
+        // At Init(), and at a launch once the tables are empty.
+        internal void MapPhysicalPages()
+        {
             (uint Start, uint Size, nint Backing, uint BackingBytes, int Type, uint BusOffset)[] regions =
             [
                 (0x00000000, RAM.SIZE_MAIN_RAM, (nint)RAM.MAIN_RAM, RAM.SIZE_MAIN_RAM, RAM_TYPE_CACHED, 0),
@@ -53,6 +59,8 @@ namespace PX86.GCEmulator.Memory
                 var mapping = regions[region];
                 tableHandles[region].backing32 = (uint*)mapping.Backing;
                 tableHandles[region].words = mapping.BackingBytes / 4;
+                tableHandles[region].pBase = mapping.Start - mapping.BusOffset;
+                physicalRanges[region] = (mapping.Start >> 12, (mapping.Size + 0xFFF) >> 12);
 
                 MapEntry entry = new MapEntry
                 {
@@ -65,9 +73,19 @@ namespace PX86.GCEmulator.Memory
                     backingIndex = (short)region
                 };
 
+                MapEntry read = entry, write = entry;
+                if (entry.ramType == RAM_TYPE_HW)
+                {
+                    read.flags |= FLAG_SLOW;
+                    write.flags |= FLAG_SLOW;
+                }
+                read.flags &= ~4u;
                 ulong end = (ulong)mapping.Start + mapping.Size;
                 for (ulong address = mapping.Start; address < end; address += 0x1000)
-                    physicalTable[address >> 12] = entry;
+                {
+                    physicalReadTable[address >> 12] = read;
+                    physicalWriteTable[address >> 12] = write;
+                }
             }
         }
     }

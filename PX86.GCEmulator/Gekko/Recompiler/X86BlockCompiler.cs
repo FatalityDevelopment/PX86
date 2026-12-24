@@ -8,7 +8,7 @@ namespace PX86.GCEmulator.Gekko
     {
         // Single compilation owner, as in EE. The published code is copied to
         // the executable arena; emission bytes and patch lists are reused.
-        private static readonly X64Emitter chainEmitter = new(4 * 1024 * 1024);
+        private static readonly X64Emitter chainEmitter = new(256 * 1024);
         // The compiler consumes one scan at a time. These CFG tables live only
         // through publication; physical instruction entries retain ownership.
         private static bool[] compileLeaders = new bool[2048], compileTargets = new bool[2048];
@@ -648,7 +648,7 @@ namespace PX86.GCEmulator.Gekko
             // Exit cells share the arena's lifetime: when they run out, the
             // arena is recycled exactly as when its code space runs out.
             IReadOnlyList<int> linkSites = emitter.LinkSites;
-            if (linkSites.Count > LinkCellCount - linkCellsUsed || linkValidUsed == LinkValidCount)
+            if (!CommitLinks(linkSites.Count))
             {
                 executableArenaFull = true;
                 cpu.LastError = $"Gekko JIT exit cells exhausted at 0x{scan.Address:X8}.";

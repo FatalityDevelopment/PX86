@@ -41,7 +41,7 @@ namespace PX86.NDSEmulator.ARM9
             Array.Clear(CP15Regions);
             tlb.ResetMappings();
             LastError = string.Empty;
-            ClearICache();
+            ForgetICache();
         }
     }
 }

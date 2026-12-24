@@ -13,7 +13,7 @@ namespace PX86.XBOXEmulator.HWController
         internal const int DrawTextures = 284;
         private int drawConstantsOffset = -1, drawProgramOffset = -1;
         internal const int DrawDataWords = 4 * 1024 * 1024;
-        private uint[] kelvinDrawData = new uint[DrawDataWords];
+        private uint[] kelvinDrawData = NewDrawData();
         private readonly uint[] kelvinPendingVertices = new uint[1024 * 1024];
         private int kelvinDrawWords, kelvinPendingWords;
         private uint kelvinDrawMode;

@@ -24,8 +24,6 @@ namespace PX86.GCEmulator.Gekko
 
             statePin = GCHandle.Alloc(state, GCHandleType.Pinned);
             runState = (RuntimeState*)statePin.AddrOfPinnedObject();
-            RegionCaches = [GEKKO_RAM_Cache, GEKKO_ROM_Cache, null, null, GEKKO_LOCKED_Cache];
-            RegionXCaches = [GEKKO_RAM_XCache, GEKKO_ROM_XCache, null, null, GEKKO_LOCKED_XCache];
 
             InitializeExecTable();
             Reset();
@@ -43,8 +41,7 @@ namespace PX86.GCEmulator.Gekko
             InterruptPending = false;
 
             execRAM = RAM.IPL;
-            ICache = GEKKO_ROM_Cache;
-            XCache = GEKKO_ROM_XCache;
+            SelectCaches(1);
             runState->BaseAddress = 0xFFF00000;
             runState->GlobalIndex = 0x100 >> 2;
             *MSR = 0x00000040;

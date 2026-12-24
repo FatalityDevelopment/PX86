@@ -150,8 +150,8 @@ namespace PX86.PS2Emulator.EE
             Position = savedPosition;
 
             // RAM was replaced directly, so discard its old decoded/JIT cache.
-            ResetCache(EE_RAM_JitCache, EE_RAM_JitXCache);
-            ResetCache(EE_EXPANSION_JitCache, EE_EXPANSION_JitXCache);
+            ResetCache(EE_RAM_JitCache);
+            ResetCache(EE_EXPANSION_JitCache);
             ResetCache(EE_RAM_Cache, EE_RAM_XCache);
             ResetCache(EE_EXPANSION_Cache, EE_EXPANSION_XCache);
 

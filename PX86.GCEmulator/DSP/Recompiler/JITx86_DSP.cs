@@ -216,12 +216,20 @@ namespace PX86.GCEmulator.DSP
         internal static nint ChainLinkCell;
         internal static nint LoopUnwind;
         private static nint functionTable;
-        // One executable arena committed with the chain. Compilation never
-        // allocates executable memory; a full arena flushes the DSP code cache
+        // One executable arena reserved with the chain and committed a step at
+        // a time as it fills; a full arena flushes the DSP code cache
         // from CompileHead (dispatcher context, no compiled head running).
-        private const int ArenaSize = 64 * 1024 * 1024;
+        private const int ArenaSize = 64 * 1024 * 1024, ArenaCommitStep = 1024 * 1024;
         private static nint arena;
-        private static int arenaUsed, arenaBase;
+        private static int arenaUsed, arenaBase, arenaCommitted;
+        private static bool CommitArena(int needed)
+        {
+            if (needed <= arenaCommitted) return true;
+            int bytes = (needed - arenaCommitted + ArenaCommitStep - 1) & ~(ArenaCommitStep - 1);
+            if (VirtualAlloc(arena + arenaCommitted, (nuint)bytes, 0x1000, PageExecuteReadWrite) == 0) return false; // MEM_COMMIT
+            arenaCommitted += bytes;
+            return true;
+        }
         // Shared cold data-bus handlers at the arena start (kept across flushes).
         internal static nint ColdReadHandler, ColdWriteHandler;
         private static bool arenaFull;
@@ -260,7 +268,7 @@ namespace PX86.GCEmulator.DSP
         {
             int aligned = (bytes.Length + 15) & ~15;
             if (arena == 0) return 0;
-            if (aligned > ArenaSize - arenaUsed)
+            if (aligned > ArenaSize - arenaUsed || !CommitArena(arenaUsed + aligned))
             {
                 arenaFull = true;
                 return 0;
@@ -317,10 +325,10 @@ namespace PX86.GCEmulator.DSP
                 owner = null;
                 return false;
             }
-            arena = VirtualAlloc(0, (nuint)ArenaSize, CommitReserve, PageExecuteReadWrite);
-            arenaUsed = 0;
+            arena = VirtualAlloc(0, (nuint)ArenaSize, 0x2000, 0x01); // MEM_RESERVE, PAGE_NOACCESS
+            arenaUsed = arenaCommitted = 0;
             arenaFull = false;
-            if (arena == 0)
+            if (arena == 0 || !CommitArena(1))
             {
                 cpu.LastError = "DSP native code arena allocation failed.";
                 DisposeCode();

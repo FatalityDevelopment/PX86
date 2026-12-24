@@ -12,6 +12,8 @@ namespace PX86
         public static volatile string UI_GAME_TITLE = "";
         public static volatile int UI_STATE_SLOT = -1;
         public static volatile bool UI_MSG_READY;
+        // Wakes the host core for it, which otherwise only looks every few milliseconds.
+        internal static readonly System.Threading.AutoResetEvent UISignal = new(false);
         // A resumed session can hit a breakpoint before the caller sees Running.
         internal static int ResumeCompletions;
         // Counted before the paused console runs on: ahead of the completions, a console still marked
@@ -133,6 +135,7 @@ namespace PX86
                 UI_ACK_PENDING = true;
             }
             UI_MSG_READY = true;
+            UISignal.Set();
             return true;
         }
 

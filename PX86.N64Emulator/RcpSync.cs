@@ -116,8 +116,7 @@ namespace PX86.N64Emulator
                     return rspCycles;
                 }
                 rspCyclesPending -= rspCycles;
-                if (metrics)
-                    SystemMetrics.RspCycles += rspCycles;
+                SystemMetrics.RspCycles += rspCycles;
                 if ((rspState->Status & 3u) == 3u && (rspState->Status & 0x40u) != 0)
                     bus.mi.Pending |= MI.SP;
                 if ((rspState->Status & 1u) != 0)

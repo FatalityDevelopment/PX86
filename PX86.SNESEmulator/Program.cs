@@ -27,6 +27,40 @@ namespace PX86.SNESEmulator
         private volatile bool LimitFPS;
         // The caption's once-a-second rates (Grpc Fps/Vbs).
         internal double RateFps, RateVbs;
+        // The processors' clocks as they really ran: these count time, not instructions.
+        private SpeedMeter speedMeter0, speedMeter1;
+        private double scpuSpeed, smpSpeed;
+        internal unsafe void MeasureSpeeds(double seconds)
+        {
+            scpuSpeed = speedMeter0.Take(scpu.runState->Count / 6, seconds);
+            smpSpeed = speedMeter1.Take(smp.runState->Count, seconds);
+            if (MetricsOverlay.WantsProcessorSpeeds)
+                MetricsOverlay.SetProcessorSpeeds(("S-CPU", scpuSpeed, "MHz"), ("S-SMP", smpSpeed, "MHz"));
+        }
+
+        // Once a second, with the rates the title bar shows.
+        internal unsafe void UpdateMetrics(double fps, double vbs, ulong frames)
+        {
+            if (!SystemMetrics.Enabled) return;
+            gs.SetMetrics(SystemMetrics.Build(vbs, fps, frames, LimitFPS, scpu.runState->Stopped || scpu.runState->Waiting, scpuSpeed,
+                smp.runState->Stopped || smp.runState->Waiting, smpSpeed));
+        }
+
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel?.SetButtonState("Metrics", visible ? 1 : 0);
+        }
         private Bus bus = null!;
         private MainCPU scpu = null!;
         private AudioCPU smp = null!;
@@ -121,6 +155,11 @@ namespace PX86.SNESEmulator
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, PX86.SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("Super Nintendo");
             SidePanel.AddConsoleButtons("Super Nintendo");
+            SidePanel.AddStateButton("Metrics",
+            [
+                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
             SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, PX86.SidePanel.Alignment.Top, () =>
             {
                 if (paused)
@@ -298,6 +337,8 @@ namespace PX86.SNESEmulator
             GameConsole.Audio.Clear();
             gs.SetCaptionPlaying($"[SNES] {GameTitle}");
             running = true;
+            SystemMetrics.Reset();
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
             try
             {
                 return RunEmulator();
@@ -560,6 +601,7 @@ namespace PX86.SNESEmulator
             }
 
             paused = false;
+            SetMetricsVisible(false);
             if (!restarting)
                 GameTitle = string.Empty;
             ErrorMessageString = saveError;

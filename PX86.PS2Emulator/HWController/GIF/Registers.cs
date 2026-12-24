@@ -48,7 +48,7 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x38)] public int Path3Eop;
 
         // ---- PATH1 ring, for the emitted enqueue ----
-        // The rings are a fixed 1<<20 and EnsureCapacity drops the oldest entries
+        // The rings are a fixed size and EnsureCapacity drops the oldest entries
         // instead of growing, so the backing arrays never move: pinned once, their
         // addresses are stable for the process and the emitted code can hold them.
         [System.Runtime.InteropServices.FieldOffset(0x3C)] public int Path1Head;

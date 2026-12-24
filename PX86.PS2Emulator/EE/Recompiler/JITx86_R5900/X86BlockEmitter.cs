@@ -694,12 +694,13 @@ namespace PX86.PS2Emulator.EE
         }
 
         // The EE's polling mode on entering the ICache entry at `entry`: its isPolling, but
-        // left as it is when the entry is a polling loop's callee (pollCallee, the next byte)
-        // and not a polling loop itself. Clobbers RDX.
+        // left as it is when the entry is a polling loop's callee and not a polling loop itself
+        // (JitICacheEntry.FlagEnter). Clobbers RDX.
         internal static void EmitPollingModeFromEntry(X64Emitter x, X64Reg entry, X64Reg runState)
         {
-            x.Movzx32FromMem16(X64Reg.RDX, entry, ChainIsPollingOffset);
-            x.Cmp32Imm(X64Reg.RDX, 0x100);
+            x.Movzx32FromMem8(X64Reg.RDX, entry, ICacheOwnersAndFlagsOffset);
+            x.And32Imm(X64Reg.RDX, (int)global::PX86.PS2Emulator.EE.EE.JitICacheEntry.FlagEnter);
+            x.Cmp32Imm(X64Reg.RDX, 2);
             int keep = x.JccRel8Placeholder(0x84);
             x.MovMem8FromReg8(runState, RunStatePollingModeOffset, X64Reg.RDX);
             x.PatchRel8(keep, x.Position);
@@ -1412,16 +1413,17 @@ namespace PX86.PS2Emulator.EE
 
             // Target instruction is always invalidated.
             x.MovMem8Imm8(X64Reg.RAX, ICacheCacheValidOffset, 0);
-            x.Mov64(X64Reg.R11, X64Reg.RAX, ICacheBlockOwnersOffset);
-            x.Mov32(X64Reg.RDX, X64Reg.RAX, ICacheOwnerCountOffset);
+            x.Mov32(X64Reg.R11, X64Reg.RAX, ICacheOwnersAndFlagsOffset);
+            x.And32Imm(X64Reg.R11, ~(int)OwnerStore.FlagBits);
+            int doneNoList = x.JzRel32Placeholder();
+            x.Shr32Imm(X64Reg.R11, OwnerStore.OffsetShift);
+            x.MovReg64Imm64(X64Reg.RDX, (long)EeOwners.Base);
+            x.Add64RegReg(X64Reg.R11, X64Reg.RDX);
+            x.Mov32(X64Reg.RDX, X64Reg.R11, OwnerStore.CountOffset);
 
-            // Consume the logical owner list immediately. The pinned storage remains valid,
-            // but subsequent invalidations observe zero entries even if they occur recursively.
-            x.MovMem32Imm32(X64Reg.RAX, ICacheOwnerCountOffset, 0);
-
-            // ownerCount is authoritative. A positive count guarantees the pinned
-            // owner-list storage exists; do not spend a hot native branch checking the
-            // host pointer separately.
+            // Consume the owner list immediately: its storage stays the word's, but subsequent
+            // invalidations observe zero entries even if they occur recursively.
+            x.MovMem32Imm32(X64Reg.R11, OwnerStore.CountOffset, 0);
             x.Cmp32Imm(X64Reg.RDX, 0);
             int doneNoCount = x.JleRel32Placeholder();
 
@@ -1447,6 +1449,7 @@ namespace PX86.PS2Emulator.EE
             int back = x.JnzRel32Placeholder();
             x.PatchRel32(back, loop);
 
+            x.PatchRel32(doneNoList, x.Position);
             x.PatchRel32(doneNoCount, x.Position);
             x.Pop(X64Reg.RCX);
             x.Ret();

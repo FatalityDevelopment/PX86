@@ -123,6 +123,16 @@ namespace PX86.SEGASaturnEmulator
             return 0;
         }
 
+        // The game closed. The renderer stays: a new one's first swapchain would make the next
+        // launch wait for the driver.
+        public void ReleaseMemory()
+        {
+            if (!initialized) return;
+            // The console's large memory is native: compacting has few fixed arrays to write, and
+            // only this returns the heap a game's drawing batches grew.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+
         private void SetupSidePanel()
         {
             SidePanel.AddStateButton("Playback", [
@@ -791,16 +801,18 @@ namespace PX86.SEGASaturnEmulator
                     double vbs = (nextFrames - frames) / seconds;
                     // The game's frame rate is the VDP1 framebuffer change rate;
                     // host presents follow the VDP2 field rate regardless.
-                    gs.SetCaptionRates($"{swapRate:0.0} FPS | {vbs:0.0} VBS");
-                    RateFps = swapRate; RateVbs = vbs;
                     long masterCount = sh2Master.runState->Count;
                     long slaveCount = sh2Slave.runState->Count;
                     long soundCount = m68000.runState->Count;
+                    double masterMips = Math.Max(0, masterCount - masterRateCount) / seconds / 1_000_000.0;
+                    double slaveMips = Math.Max(0, slaveCount - slaveRateCount) / seconds / 1_000_000.0;
+                    double soundMips = Math.Max(0, soundCount - soundRateCount) / seconds / 1_000_000.0;
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("SH2-M", masterMips, "MIPS"), ("SH2-S", slaveMips, "MIPS"), ("M68K", soundMips, "MIPS"));
+                    gs.SetCaptionRates($"{swapRate:0.0} FPS | {vbs:0.0} VBS");
+                    RateFps = swapRate; RateVbs = vbs;
                     if (metricsVisible)
                     {
-                        double masterMips = Math.Max(0, masterCount - masterRateCount) / seconds / 1_000_000.0;
-                        double slaveMips = Math.Max(0, slaveCount - slaveRateCount) / seconds / 1_000_000.0;
-                        double soundMips = Math.Max(0, soundCount - soundRateCount) / seconds / 1_000_000.0;
                         string metrics = SystemMetrics.Build(limitFPS, vbs, presentRate, swapRate, nextFrames, masterMips, slaveMips, soundMips, hw);
                         gs.SetMetrics(metrics);
                     }

@@ -20,6 +20,7 @@ namespace PX86.SEGADreamcastEmulator
         private bool limitFPS = true;
         // The last second's rates (caption and the debugger): presented frames and vblanks.
         internal double RateFps, RateVbs;
+        private SpeedMeter sh4Meter, armMeter;
         internal PVR.DreamcastVulkan? renderer;
         internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
@@ -796,6 +797,9 @@ namespace PX86.SEGADreamcastEmulator
                     double seconds = (now - rateTime) / (double)Stopwatch.Frequency;
                     double fps = (hw.pvr.Flips - flips) / seconds;
                     double vbs = (hw.pvr.Frames - frames) / seconds;
+                    double sh4Speed = sh4Meter.Take(hw.sh4.runState->Count, seconds), armSpeed = armMeter.Take(hw.arm7.runState->Count, seconds);
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("SH4", sh4Speed, "MIPS"), ("ARM7", armSpeed, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (metrics)

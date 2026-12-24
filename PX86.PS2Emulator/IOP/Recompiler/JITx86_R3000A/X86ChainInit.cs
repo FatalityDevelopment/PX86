@@ -134,14 +134,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static int EntryCantJitOffset() { JitICacheEntry e = default; return (int)((byte*)&e.cantJIT - (byte*)&e); }
         private static int EntryBlockHeadOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isBlockHead - (byte*)&e); }
         private static int EntryBlockJitOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isBlockJit - (byte*)&e); }
-        private static int EntryPollingOffset() { JitICacheEntry e = default; return (int)((byte*)&e.isPolling - (byte*)&e); }
         private static int EntryDelegateOffset() { JitICacheEntry e = default; return (int)((byte*)&e.x86DelegatePtr - (byte*)&e); }
 
         private static readonly int EntryCacheValid = EntryCacheValidOffset();
         private static readonly int EntryCantJit = EntryCantJitOffset();
         private static readonly int EntryIsBlockHead = EntryBlockHeadOffset();
         private static readonly int EntryIsBlockJit = EntryBlockJitOffset();
-        private static readonly int EntryIsPolling = EntryPollingOffset();
         private static readonly int EntryDelegate = EntryDelegateOffset();
         // Shared RunX86Chain frame. 0..679 is the block-local ABI used by
         // persistent resolved-map reuse and managed-call continuation slots.
@@ -311,7 +309,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (ICacheEntryShift >= 0) x.Shl64Imm(X64Reg.R10, (byte)ICacheEntryShift);
             else x.Imul64RegImm32(X64Reg.R10, ICacheEntrySize);
             x.Add64RegReg(X64Reg.RDI, X64Reg.R10);
-            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, EntryIsPolling);
+            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, ICacheOwnersAndFlagsOffset);
+            x.And32Imm(X64Reg.RDX, (int)JitICacheEntry.FlagPolling);
             x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
             x.MovMem64Imm32(X64Reg.RSP, ChainCycleLimitRsp, 1);
             x.PatchRel32(pollingInterrupted, x.Position);
@@ -853,7 +852,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
                 if (handled < 0)
                     return 0;
-                if (_iop.runState->isBranching == 0)
+                if (_iop.runState->isBranching == 0 && !DelaySlotHasBreakpoint(index))
                 {
                     _breakpointHead = index;
                     IntPtr alone = RecompileChain(_iop, index,
@@ -868,6 +867,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     return 2;
                 }
             }
+            if (_iop.BreakpointCount != 0 && _iop.runState->isBranching == 0 && DelaySlotHasBreakpoint(index))
+            {
+                int ran = RunBranchAlone(index);
+                SyncNativeStateAfterCallback();
+                return ran;
+            }
             if (_iop.runState->isBranching != 0)
             {
                 _iopChain->PendingDelayCode = CompilePendingDelaySlot(_iop, true);
@@ -879,6 +884,36 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 _iopChainLinkPtr, _iopNormalChainLinkPtr, _iopStaticBranchChainLinkPtr) != IntPtr.Zero ? 1 : 0;
             SyncNativeStateAfterCallback();
             return result;
+        }
+
+        // A branch or jump whose delay slot has a breakpoint: the pair is compiled as one, so the
+        // branch cannot be compiled either.
+        private static bool DelaySlotHasBreakpoint(int index)
+        {
+            if ((uint)index + 1 >= (uint)global::PX86.PS2Emulator.IOP.IOP.Entries(_iop.JitICache) ||
+                _iop.Breakpoints[index + 1].OpType == 0)
+                return false;
+            _ops.Begin(_iop);
+            return EnsureDecoded(_iop, _ops, index) && IsControlFlowWithDelaySlot(ref _ops[index]);
+        }
+
+        // It runs by itself, as a debugger's step runs it, and leaves the branch pending: the loop
+        // comes back here at the delay slot, for its breakpoint and then its word. 1 = go on, 0 = failed.
+        private static int RunBranchAlone(int index)
+        {
+            if (ExecuteFallback(_iop, index) < 0)
+                return 0;
+            // A step parks at a jump to itself; compiled code goes round it, by its delay slot.
+            if (_iop.runState->isParked)
+            {
+                _iop.runState->isParked = false;
+                _iop.runState->isBranching = 1;
+                _iop.runState->GlobalNewIndex = index;
+            }
+            if (++_iop.CPr[9] == _iop.CPr[11])
+                _iop.CPr[13] |= 1 << 15;
+            _iop.runState->GlobalIndex = index + 1;
+            return 1;
         }
 
         // Compilation synchronizes only the active backing/cache view.
@@ -977,7 +1012,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsInterrupted);
             x.Test64RegReg(X64Reg.RDX, X64Reg.RDX);
             int skip = x.JnzRel32Placeholder();
-            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, EntryIsPolling);
+            x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, ICacheOwnersAndFlagsOffset);
+            x.And32Imm(X64Reg.RDX, (int)JitICacheEntry.FlagPolling);
             x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
             x.PatchRel32(skip, x.Position);
         }

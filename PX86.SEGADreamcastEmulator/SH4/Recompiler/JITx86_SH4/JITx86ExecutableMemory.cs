@@ -1,5 +1,6 @@
 #nullable disable
 using PX86;
+using PX86.SEGADreamcastEmulator.Memory;
 using ISA = PX86.SH4;
 using System;
 using System.Runtime.InteropServices;
@@ -90,8 +91,9 @@ namespace PX86.SEGADreamcastEmulator.SH4
             // the file name is the compile-time caller constant, so nothing is formatted here.
             private const int MaximumNativeRegions = 131072;
             private const int MaximumSH4AttributionInstructions = 4 * 1024 * 1024;
-            private static readonly int[] sh4AttributionIndices = new int[MaximumSH4AttributionInstructions];
-            private static readonly int[] sh4AttributionOffsets = new int[MaximumSH4AttributionInstructions];
+            internal const int AttributionBytes = MaximumSH4AttributionInstructions * 8;
+            private static readonly int* sh4AttributionIndices = (int*)(UnifiedMemory.Base + MemoryLayout.SH4_ATTRIBUTION);
+            private static readonly int* sh4AttributionOffsets = sh4AttributionIndices + MaximumSH4AttributionInstructions;
             private static int sh4AttributionUsed;
             private static long[] regionStart = new long[MaximumNativeRegions];
             private static long[] regionEnd = new long[MaximumNativeRegions];
@@ -632,7 +634,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                         int offset = regionSH4Starts[i];
                         if (indices.Length > regionSH4Capacity[i])
                         {
-                            if (indices.Length > sh4AttributionIndices.Length - sh4AttributionUsed)
+                            if (indices.Length > MaximumSH4AttributionInstructions - sh4AttributionUsed)
                             {
                                 // Names are diagnostic: past the table's end a block goes unnamed.
                                 regionSH4Counts[i] = 0;
@@ -1080,17 +1082,19 @@ namespace PX86.SEGADreamcastEmulator.SH4
                 int totalRequired = required + tableReserve;
                 int slabSize = totalRequired > DefaultSlabSize ? AlignUp(totalRequired, AllocationGranularity) : DefaultSlabSize;
 
+                // The lowest free one, so that every launch uses the same slabs again.
                 slab = null;
+                int free = -1;
                 for (int i = 0; i < releasedSlabs.Count; i++)
+                    if (releasedSlabs[i].Size >= slabSize && (free < 0 || releasedSlabs[i].Base.ToInt64() < releasedSlabs[free].Base.ToInt64()))
+                        free = i;
+                if (free >= 0)
                 {
-                    if (releasedSlabs[i].Size < slabSize)
-                        continue;
-                    slab = releasedSlabs[i];
-                    releasedSlabs[i] = releasedSlabs[releasedSlabs.Count - 1];
+                    slab = releasedSlabs[free];
+                    releasedSlabs[free] = releasedSlabs[releasedSlabs.Count - 1];
                     releasedSlabs.RemoveAt(releasedSlabs.Count - 1);
                     slab.Rearm(windows);
                     FlushWanted |= group == PoolGroupSH4 && releasedSlabs.Count == 0;
-                    break;
                 }
                 if (slab == null)
                     slab = new ExecutableSlab(AllocateArenaSlab(slabSize, windows), slabSize, windows);

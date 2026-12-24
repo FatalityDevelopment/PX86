@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using Assembly = PX86.Gekko;
 
 namespace PX86.GCEmulator.Gekko
 {
@@ -35,7 +34,7 @@ namespace PX86.GCEmulator.Gekko
             public bool SoAssumed;
             public int CachedGpr = -1;
             public int Count;
-            public List<(nint Head, nint Entry)>? Stubs;
+            public List<(int Head, nint Entry)>? Stubs;
         }
         private static readonly Dictionary<nint, BlockLabels> blockLabels = new();
         // Filled by CompileChainBlock for the block it compiled.
@@ -71,13 +70,8 @@ namespace PX86.GCEmulator.Gekko
             foreach (var (head, stub) in labels.Stubs)
             {
                 *LinkedValid(stub) = 0;
-                Assembly.ICacheEntry* published = (Assembly.ICacheEntry*)head;
-                if (published->x86DelegatePtr == stub)
-                {
-                    published->cacheValid = 0;
-                    published->x86Count = 0;
-                    published->x86DelegatePtr = 0;
-                }
+                if (Gekko.JitICache[head].x86DelegatePtr == stub)
+                    Gekko.JitICache[head].x86DelegatePtr = 0;
                 if (owner != null && owner.runState->ActiveCodeEntry == stub)
                     owner.runState->ActiveCodeEntry = 0;   // the executing block
             }
@@ -85,17 +79,17 @@ namespace PX86.GCEmulator.Gekko
 
         // A stub head for state->PC at a label of a live block owning the
         // word (compileLink = the PC's page select), or 0: compile a block.
-        private static nint CompileEntryStub(Gekko.RuntimeState* state, Assembly.ICacheEntry* head)
+        private static nint CompileEntryStub(Gekko.RuntimeState* state, Gekko.JitICacheEntry* head)
         {
-            CodeOwner* owners = (CodeOwner*)head->blockOwners;
-            int count = Math.Min(head->ownerCount, OwnerStore.Capacity(owners));
+            CodeOwner* owners = gekkoOwners.List(head->OwnersAndFlags);
+            int count = OwnerStore.Count(owners);
             for (int i = 0; i < count; i++)
             {
                 CodeOwner item = owners[i];
-                if (!LiveOwner(item) || !blockLabels.TryGetValue(item.Entry, out BlockLabels? labels)) continue;
+                if (!LiveOwner(item) || !blockLabels.TryGetValue(executableArena + (nint)item.Entry, out BlockLabels? labels)) continue;
                 int label = Array.BinarySearch(labels.Pcs, state->PC);
                 if (label < 0) continue;
-                if (linkValidUsed == LinkValidCount || linkCellsUsed == LinkCellCount) return 0;
+                if (!CommitLinks(1)) return 0;
                 X64Emitter emitter = chainEmitter;
                 var (countAt, jump) = emitter.EmitEntryStub(compileLink, state->PC, labels.SoAssumed, labels.CachedGpr);
                 if (emitter.LinkSites.Count != 0 || emitter.ConstantRefs.Count != 0) return 0;
@@ -113,17 +107,8 @@ namespace PX86.GCEmulator.Gekko
                 *(int*)(code + emitter.LinkedValidAt) = checked((int)((nint)valid - (code + emitter.LinkedValidAt + 5)));
                 nint entry = code + X64Emitter.FarEntryBytes + X64Emitter.LinkedEntryBytes;
 
-                head->cacheValid = 0;
-                head->isBlockHead = 0;
-                head->x86PC = state->PC;
-                head->x86Count = labels.Count;
-                UnlinkEntry(head->x86DelegatePtr);
-                head->x86DelegatePtr = entry;
-                *valid = 1;
-                (labels.Stubs ??= new()).Add(((nint)head, entry));
-                head->isBlockJit = 1;
-                head->isBlockHead = 1;
-                head->cacheValid = 1;
+                PublishHead(head, state->PC, entry, labels.Count);
+                (labels.Stubs ??= new()).Add(((int)(head - Gekko.JitICache), entry));
                 return entry;
             }
             return 0;
@@ -138,13 +123,8 @@ namespace PX86.GCEmulator.Gekko
             promotedStubs.Add(pc);
             uint index = (pc - state->JitVirtualBase) >> 2;
             if (!state->CodeValid || index >= state->JitInstructionCount) return;
-            Assembly.ICacheEntry* head = (Assembly.ICacheEntry*)state->JitInstructionCache + index;
-            if (head->x86PC != pc || head->x86DelegatePtr == 0) return;
-            if (state->ActiveCodeEntry == head->x86DelegatePtr) state->ActiveCodeEntry = 0;
-            head->cacheValid = 0;
-            head->x86Count = 0;
-            UnlinkEntry(head->x86DelegatePtr);
-            head->x86DelegatePtr = 0;
+            Gekko.JitICacheEntry* head = (Gekko.JitICacheEntry*)state->JitInstructionCache + index;
+            if (head->x86PC == pc) WithdrawHead(owner, head);
         }
     }
 }

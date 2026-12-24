@@ -109,10 +109,19 @@ namespace PX86.GCEmulator
             p.TotalLatency = 0;
         }
 
+        // Millions per second over the second that just ended; the counts start again.
+        internal static double GekkoSpeed, DspSpeed;
+        internal static void MeasureSpeeds(double seconds)
+        {
+            GekkoSpeed = GekkoCycles / seconds / 1_000_000.0;
+            DspSpeed = DspCycles / seconds / 1_000_000.0;
+            GekkoCycles = DspCycles = 0;
+        }
+
         internal static string Build(double seconds, double vbs, double fps, ulong frame, double drawsPerSecond, bool limitFps)
         {
-            double cpuRate = GekkoCycles / seconds / 1_000_000.0;
-            double dspRate = DspCycles / seconds / 1_000_000.0;
+            double cpuRate = GekkoSpeed;
+            double dspRate = DspSpeed;
             ulong gekkoRecompiles = GekkoRecompiles, dspRecompiles = DspRecompiles;
             long gekkoCompileTicks = GekkoCompileTicks, dspCompileTicks = DspCompileTicks;
             GekkoRecompiles = DspRecompiles = 0;
@@ -126,7 +135,7 @@ namespace PX86.GCEmulator
             long audioTrimmed = Interlocked.Read(ref GameConsole.Audio.DroppedPCMFrames);
             cpuMax = Math.Max(cpuMax, cpuRate);
             dspMax = Math.Max(dspMax, dspRate);
-            GekkoCycles = DspCycles = DspAudioFrames = DspAudioNonzeroFrames = 0;
+            DspAudioFrames = DspAudioNonzeroFrames = 0;
             string dspStatus = (RAM.HW_REGS[HWController.DSPInterface.CONTROL] & 4) != 0 ? "PRK" : "RUN";
             ulong reuses = GxStateReuses, rebuilds = GxStateRebuilds, ramReuses = GxRamSourceReuses, mergedNative = GxMergedNativeDraws;
             ulong textureBinds = GxTextureBindings, newTextures = GxNewTextures, vertexPages = GxUploadedVertexPages;
@@ -188,7 +197,7 @@ namespace PX86.GCEmulator
             return string.Join('\n',
                 $"FPS Limiter: {(limitFps ? "ON" : "OFF")}",
                 $"VBS {vbs,6:0.0}",
-                $"FPS {fps,6:0.0}",
+                $"FPS {fps,6:0.0}{MetricsOverlay.WindowLines}",
                 $"FRAME  {frame}",
                 "",
                 $"RECOMP GEKKO {gekkoRecompiles:N0} / {gekkoCompileTicks * MsPerTick:0.0} ms  |  " +

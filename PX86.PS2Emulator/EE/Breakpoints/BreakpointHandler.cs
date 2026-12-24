@@ -210,6 +210,7 @@ namespace PX86.PS2Emulator.EE
             if ((uint)index >= (uint)Entries(jit))
                 return;
 
+            MemoryLayout.CommitBreakpoints();
             ref BreakpointEntry breakpoint = ref breakpoints[index];
             BreakpointCount += (breakType != 0 ? 1 : 0) - (breakpoint.OpType != 0 ? 1 : 0);
             breakpoint.OpType = breakType;
@@ -217,6 +218,8 @@ namespace PX86.PS2Emulator.EE
             if (BreakpointResume == breakpoints + index) BreakpointResume = null;
             jit[index].cantJIT = true;
             InvalidateCache(index, backing);
+            // A branch in front of it is compiled with it, or not at all (DecodedOps.HasBreakpoint).
+            if (index > 0) InvalidateCache(index - 1, backing);
 
             if (breakType != 0)
                 ConsoleOutput.PrintLine(BPCColor, $"[BREAKPOINT] Marker Set: {cacheName}+{pAddr:X8}");

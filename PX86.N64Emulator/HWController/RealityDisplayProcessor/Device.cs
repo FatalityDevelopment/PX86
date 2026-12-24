@@ -149,10 +149,22 @@ namespace PX86.N64Emulator.HWController
                 synchronization2 = true,
                 subgroupSizeControl = tileSubgroupSize != 0
             };
+            // Images with memory only where games draw (GPU.EnhancedMemory.cs).
+            VkPhysicalDeviceProperties limits = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice);
+            instanceApi.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, out uint queueFamilies);
+            var queues = new VkQueueFamilyProperties[queueFamilies];
+            instanceApi.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, queues);
+            sparseImages = supportedFeatures.features.sparseBinding && supportedFeatures.features.sparseResidencyImage2D &&
+                limits.sparseProperties.residencyNonResidentStrict &&
+                (queues[queueFamily].queueFlags & VkQueueFlags.SparseBinding) != 0;
+            var enabledFeatures = new VkPhysicalDeviceFeatures
+            {
+                sparseBinding = sparseImages, sparseResidencyImage2D = sparseImages
+            };
             using var deviceExtensions = new VkStringArray(["VK_KHR_swapchain", "VK_EXT_external_memory_host"]);
             var deviceInfo = new VkDeviceCreateInfo
             {
-                pNext = &enabled13,
+                pNext = &enabled13, pEnabledFeatures = &enabledFeatures,
                 queueCreateInfoCount = 1, pQueueCreateInfos = &queueInfo,
                 enabledExtensionCount = deviceExtensions.Length,
                 ppEnabledExtensionNames = deviceExtensions

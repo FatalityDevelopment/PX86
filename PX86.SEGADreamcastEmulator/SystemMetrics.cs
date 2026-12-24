@@ -99,7 +99,7 @@ namespace PX86.SEGADreamcastEmulator
             StringBuilder text = new();
             text.AppendLine($"FPS Limiter: {(limited ? "ON" : "OFF")}");
             text.AppendLine($"FPS {(flips - lastFlips) / seconds,6:0.0}");
-            text.AppendLine($"VBS {(vblanks - lastVblanks) / seconds,6:0.0}");
+            text.AppendLine($"VBS {(vblanks - lastVblanks) / seconds,6:0.0}{MetricsOverlay.WindowLines}");
             text.AppendLine($"RENDERS {(renders - lastRenders) / seconds,6:0.0} /s");
             text.AppendLine($"FRAME  {vblanks}");
             text.AppendLine();

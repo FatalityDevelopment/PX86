@@ -105,12 +105,8 @@ namespace PX86.N64Emulator.HWController
             factor = Math.Clamp(factor, 1f, 9f);
             int slots = (int)MathF.Ceiling(factor);
             Volatile.Write(ref requestedRenderFactor, factor);
+            // ReconfigureRenderSize makes the images in this size when a game launches.
             Volatile.Write(ref requestedRenderScale, slots);
-            if (!initialized)
-            {
-                renderFactor = factor;
-                renderScale = slots;
-            }
         }
 
         private int outputHalfScale;
@@ -484,9 +480,19 @@ namespace PX86.N64Emulator.HWController
             if (result == VkResult.Success)
             {
                 var commands = new VkCommandBufferSubmitInfo { commandBuffer = command };
+                var waits = stackalloc VkSemaphoreSubmitInfo[2];
+                uint waitCount = 0;
+                if (wait != null)
+                    waits[waitCount++] = *wait;
+                if (bindPending)
+                    waits[waitCount++] = new VkSemaphoreSubmitInfo
+                    {
+                        semaphore = bindSemaphores[slot], stageMask = VkPipelineStageFlags2.AllCommands
+                    };
+                bindPending = false;
                 var submit = new VkSubmitInfo2
                 {
-                    waitSemaphoreInfoCount = wait == null ? 0u : 1u, pWaitSemaphoreInfos = wait,
+                    waitSemaphoreInfoCount = waitCount, pWaitSemaphoreInfos = waits,
                     commandBufferInfoCount = 1, pCommandBufferInfos = &commands,
                     signalSemaphoreInfoCount = signal == null ? 0u : 1u, pSignalSemaphoreInfos = signal
                 };
@@ -630,12 +636,24 @@ namespace PX86.N64Emulator.HWController
             active = false;
             graphics.LinkResize(null);
             VkResult result = api.vkDeviceWaitIdle();
+            // Without the flag every slot keeps the most command memory it ever recorded.
+            for (int i = 0; i < CommandSlots && result == VkResult.Success; i++)
+                result = api.vkResetCommandPool(commandPools[i], VkCommandPoolResetFlags.ReleaseResources);
             DestroySwapchain();
             if (result == VkResult.Success)
                 return 0;
 
             ErrorContext = $"N64 Vulkan stop wait failed: {result}.";
             return -2;
+        }
+
+        // The game closed: the scaled images go, every launch makes them anew (ResetGraphics).
+        public void ReleaseMemory()
+        {
+            if (!initialized || active || disposed)
+                return;
+            if (api.vkDeviceWaitIdle() == VkResult.Success)
+                ReleaseRenderImages();
         }
 
         public void Dispose()

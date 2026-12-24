@@ -16,6 +16,18 @@ namespace PX86.GCEmulator.GX
                 return result;
             }
 
+            if (resolveReadyThrough != 0)
+            {
+                result = ResolveReadyCopies();
+                if (result < 0) return result;
+            }
+
+            if (RenderScaleChanged)
+            {
+                result = UpdateRenderScale();
+                if (result < 0) return result;
+            }
+
             // Preserve FIFO ordering: pending CPU EFB writes retire before
             // the normal CP FIFO drain. No work or stopwatch on empty epochs.
             if (pendingEfbWrites.Count != 0)

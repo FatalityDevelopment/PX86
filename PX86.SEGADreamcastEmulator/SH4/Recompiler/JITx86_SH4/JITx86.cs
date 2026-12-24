@@ -158,6 +158,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
             for (int page = 0; page < table.Length >> 4; page++)
             {
                 ref TLB.MapEntry entry = ref table[page << 4];
+                if (entry.ramType is not (TLB.RAM_TYPE_RAM or TLB.RAM_TYPE_ROM)) continue; // 0 already
                 long host = (long)entry.mem8 - entry.vBase;
                 FastLoadTable[page] = entry.ramType is TLB.RAM_TYPE_RAM or TLB.RAM_TYPE_ROM ? host : 0;
                 for (int k = 0; k < 16; k++)

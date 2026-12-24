@@ -47,17 +47,27 @@ namespace PX86.SEGADreamcastEmulator.PVR
             public uint Clip;
         }
 
+        // The geometry is in UnifiedMemory.
         public sealed class RenderContext
         {
             public const int MaxVertices = 1 << 19, MaxPolys = 1 << 17, MaxModifiers = 1 << 15;
+            public static readonly int Bytes = MaxVertices * (sizeof(Vertex) + sizeof(VertexAlt)) + MaxPolys * sizeof(Poly) + MaxModifiers * sizeof(ModifierTriangle);
             public uint IspBase = uint.MaxValue;
             public ulong Stamp;
-            public readonly Vertex[] Vertices = new Vertex[MaxVertices];
-            public readonly VertexAlt[] Alternate = new VertexAlt[MaxVertices];
-            public readonly Poly[] Polys = new Poly[MaxPolys];
-            public readonly ModifierTriangle[] Modifiers = new ModifierTriangle[MaxModifiers];
+            public readonly Vertex* Vertices;
+            public readonly VertexAlt* Alternate;
+            public readonly Poly* Polys;
+            public readonly ModifierTriangle* Modifiers;
             public int VertexCount, PolyCount, ModifierCount;
             public bool Overflow;
+
+            public RenderContext(int index)
+            {
+                Vertices = (Vertex*)(UnifiedMemory.Base + MemoryLayout.RENDER_CONTEXTS + index * Bytes);
+                Alternate = (VertexAlt*)(Vertices + MaxVertices);
+                Polys = (Poly*)(Alternate + MaxVertices);
+                Modifiers = (ModifierTriangle*)(Polys + MaxPolys);
+            }
 
             public void Clear()
             {
@@ -66,7 +76,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
             }
         }
 
-        private readonly RenderContext[] contexts = [new(), new()];
+        private readonly RenderContext[] contexts = [new(0), new(1)];
         private RenderContext ta = null!;
         private ulong contextStamp;
 

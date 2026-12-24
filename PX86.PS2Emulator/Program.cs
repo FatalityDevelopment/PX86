@@ -116,6 +116,17 @@ namespace PX86.PS2Emulator
             ConsoleOutput.PrintLine(ConsoleColor.Green, "[PS2] Hardware initialized.");
         }
 
+        // The game closed: the compiled VU programs go, as the next launch starts without them
+        // anyway. The renderer stays: making a new one would hold up a relaunch.
+        public void ReleaseMemory()
+        {
+            if (!initialized) return;
+            hw.vif.Reset();
+            // The console's large memory is native: compacting has few fixed arrays to write, and
+            // only this returns the heap a game grew.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+
         private void CreateMachine()
         {
             HLE_Ram.Initialize();
@@ -351,7 +362,7 @@ namespace PX86.PS2Emulator
             data.AsSpan(0, (int)RAM.SIZE_ROM0).CopyTo(RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0));
             hw.FILEIO.Reset();
             hw.cdvd.SelectBios(mechacon);
-            ee.ResetCache(ee.EE_ROM0_JitCache, ee.EE_ROM0_JitXCache);
+            ee.ResetCache(ee.EE_ROM0_JitCache);
             ee.ResetCache(ee.EE_ROM0_Cache, ee.EE_ROM0_XCache);
             iop.ResetCache(iop.IOP_ROM0_JitCache);
             iop.ResetCache(iop.IOP_ROM0_Cache, iop.IOP_ROM0_XCache);
@@ -440,6 +451,8 @@ namespace PX86.PS2Emulator
             iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler" &
                 !Debugger.ExecutionTrace.Apply(1, ref iop.BreakpointCount, (running || paused) && iop.runState->isBranching != 0);
             if (running) iop.SetInterpreterCaches(!iopRecompiler);
+            // A trace starting on a running console counts as breakpoints.
+            if (ee.CachesLive && (ee.BreakpointCount | iop.BreakpointCount) != 0) MemoryLayout.CommitBreakpoints();
 
             if (Changed(values, "vu0_execution", "vu0_recompiler", "vu1_execution", "vu1_recompiler",
                 "vu1_threaded", "vu0_chain_from_ee", "vu1_chain_from_ee", "vif_execution", "ee_execution"))
@@ -739,7 +752,8 @@ namespace PX86.PS2Emulator
             error = string.Empty;
             if (freshBoot || !paused)
             {
-                UnifiedMemory.Clear(MemoryLayout.TOTAL);
+                UnifiedMemory.Clear(MemoryLayout.RUNNING);
+                if ((ee.BreakpointCount | iop.BreakpointCount) != 0) MemoryLayout.CommitBreakpoints();
                 // A fresh launch starts from empty interpreter caches, and only a CPU that
                 // interprets has any.
                 ee.SetInterpreterCaches(false);
@@ -1177,11 +1191,9 @@ namespace PX86.PS2Emulator
                     ee.CPr[9] += (uint)(eeBudget - eeRan);
                     eeRan = eeBudget;
                 }
+                SystemMetrics.EeCycles += eeRan;
                 if (metrics)
-                {
-                    SystemMetrics.EeCycles += eeRan;
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Ee, result, phaseStart);
-                }
 
                 //---------------------------------------------------------------------------------------------------------------- VU0 Runner
                 long vuRan = 0;
@@ -1204,11 +1216,9 @@ namespace PX86.PS2Emulator
                 }
                 if (!vu0.Running)
                     vu0.runState->Count = ee.CPr[9];
+                SystemMetrics.Vu0Cycles += vuRan;
                 if (metrics)
-                {
-                    SystemMetrics.Vu0Cycles += vuRan;
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu0, vuRan, phaseStart);
-                }
 
                 //---------------------------------------------------------------------------------------------------------------- VU1 Runner
                 if (hw.vif.vu1Threaded)
@@ -1237,8 +1247,7 @@ namespace PX86.PS2Emulator
                         int debt = unchecked((int)(ee.CPr[9] - vu1.runState->Count));
                         vuRan = vu1.Run(debt > 0 ? (uint)debt : 0);
                     }
-                    if (metrics)
-                        SystemMetrics.Vu1Cycles += vuRan;
+                    SystemMetrics.Vu1Cycles += vuRan;
                 }
                 if (!vu1.Running && !hw.vif.vu1Threaded)
                     vu1.runState->Count = ee.CPr[9];
@@ -1271,8 +1280,7 @@ namespace PX86.PS2Emulator
                     iopRan = iopCycles;
                 }
                 iopOwed -= iopRan * 8;
-                if (metrics)
-                    SystemMetrics.IopCycles += iopRan;
+                SystemMetrics.IopCycles += iopRan;
 
                 if (hw.spu2.x86Mode)
                     hw.spu2.AdvanceX86((int)iopRan);

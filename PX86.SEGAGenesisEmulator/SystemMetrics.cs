@@ -60,7 +60,7 @@ namespace PX86.SEGAGenesisEmulator
             StringBuilder text = new();
             text.AppendLine($"FPS Limiter: {(limited ? "ON" : "OFF")}");
             text.AppendLine($"VBS {vbs,6:0.0}");
-            text.AppendLine($"FPS {fps,6:0.0}");
+            text.AppendLine($"FPS {fps,6:0.0}{MetricsOverlay.WindowLines}");
             text.AppendLine($"FRAME  {frames}");
             text.AppendLine();
             text.AppendLine($"M68000 {(m68000.Stopped ? "HLT" : "RUN")} {mipsM68000,7:0.00} / {m68000Max,7:0.00} MIPS");

@@ -453,11 +453,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // address of the parked flag, [2] SetEvent, [3] the posted wake, [4] the front queue's
         // tail when the worker parked (PS2Vulkan.FrontWakeBatchBytes).
         private IntPtr gpuWakeEvent;
+        private bool sharedFreed;
 
         [System.Runtime.InteropServices.DllImport("kernel32", SetLastError = false)]
         private static extern IntPtr CreateEventW(IntPtr attributes, int manualReset, int initialState, IntPtr name);
         [System.Runtime.InteropServices.DllImport("kernel32", SetLastError = false)]
         private static extern int SetEvent(IntPtr handle);
+        [System.Runtime.InteropServices.DllImport("kernel32", SetLastError = false)]
+        private static extern int CloseHandle(IntPtr handle);
         [System.Runtime.InteropServices.DllImport("kernel32", SetLastError = false)]
         private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
         private readonly object gpuSyncLock = new();
@@ -2064,6 +2067,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly HashSet<ulong> drawPipelineRecipeKeys = new();
         private readonly object pipelineSaveLock = new();
         private bool pipelineCacheDirty;
+        // The driver's cache at its last load or save. It only grows: at this size, the file has it all.
+        private nuint pipelineCacheSavedBytes;
         private long pipelineCacheSavedAt;
         private System.Threading.Tasks.Task pipelineSaveTask;
         private string DrawPipelineRecipePath => System.IO.Path.ChangeExtension(PipelineCachePath, ".draw");
@@ -2233,12 +2238,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             try
             {
                 surfaces = new VkSurfaceCache(device);
-                // 64 MB/slot ≈ 1.5M vertices: the first emulated frame drains the whole
-                // boot backlog in one go and overflows a smaller ring.
-                vertexRing = new VkStreamBuffer(device, 64UL * 1024 * 1024, VkBufferUsageFlags.VertexBuffer, "vertexRing",
+                // 32 MB/slot = 1M vertices, about the most one slot was measured to take (a game
+                // draining a loading backlog). A frame that outgrows a ring rolls over to the
+                // next slot (RolloverSubmit): nothing is dropped.
+                vertexRing = new VkStreamBuffer(device, 32UL * 1024 * 1024, VkBufferUsageFlags.VertexBuffer, "vertexRing",
                     cpuShadow: true);
                 device.ShadowedStream2 = vertexRing;
-                indexRing = new VkStreamBuffer(device, 16UL * 1024 * 1024, VkBufferUsageFlags.IndexBuffer, "indexRing",
+                indexRing = new VkStreamBuffer(device, 8UL * 1024 * 1024, VkBufferUsageFlags.IndexBuffer, "indexRing",
                     cpuShadow: true);
                 device.ShadowedStream = indexRing;
                 uniformRing = new VkStreamBuffer(device, 8UL * 1024 * 1024, VkBufferUsageFlags.UniformBuffer, "uniformRing");
@@ -2310,6 +2316,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private void LoadPipelineCache()
         {
             byte[] data = Array.Empty<byte>();
+            PipelineCacheFile.Clean(PipelineCachePath);
             try
             {
                 var file = new System.IO.FileInfo(PipelineCachePath);
@@ -2324,7 +2331,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 var info = new VkPipelineCacheCreateInfo { initialDataSize = (nuint)data.Length, pInitialData = ptr };
                 if (device.Api.vkCreatePipelineCache(in info, out pipelineCache) == VkResult.Success)
+                {
+                    pipelineCacheSavedBytes = (nuint)data.Length;
                     return;
+                }
             }
             CheckResult(device.Api.vkCreatePipelineCache(new VkPipelineCacheCreateInfo(), out pipelineCache), "vkCreatePipelineCache");
         }
@@ -2334,21 +2344,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             try
             {
                 nuint size = 0;
-                if (device.Api.vkGetPipelineCacheData(pipelineCache, &size, null) != VkResult.Success || size == 0 || size > 64 * 1024 * 1024)
+                if (device.Api.vkGetPipelineCacheData(pipelineCache, &size, null) != VkResult.Success || size == 0)
                     return;
+                if (size == pipelineCacheSavedBytes) return;
+                // Mostly older shaders' pipelines by then: the next start makes a new file.
+                if (size > 64 * 1024 * 1024) { PipelineCacheFile.Delete(PipelineCachePath); return; }
                 byte[] data = new byte[(int)size];
                 fixed (byte* ptr = data)
                     if (device.Api.vkGetPipelineCacheData(pipelineCache, &size, ptr) != VkResult.Success)
                         return;
+                pipelineCacheSavedBytes = size;
                 string path = PipelineCachePath;
                 // Other PX86 sessions write the same file: merge what is on disk instead of
                 // replacing it with only this session's cache (see SaveDrawPipelineRecipes).
                 data = MergeWithDiskPipelineCache(path, data.AsSpan(0, (int)size).ToArray());
-                size = (nuint)data.Length;
-                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
-                string temporary = path + "." + Environment.ProcessId + ".tmp";
-                System.IO.File.WriteAllBytes(temporary, data.AsSpan(0, (int)size));
-                System.IO.File.Move(temporary, path, overwrite: true);
+                PipelineCacheFile.Save(path, data);
             }
             catch (System.IO.IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -2486,10 +2496,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 fixed (byte* bytes = data)
                     for (int i = 0; i < recipes.Length; i++)
                         *(DrawPipelineRecipe*)(bytes + 8 + i * size) = recipes[i];
-                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
-                string temporary = path + "." + Environment.ProcessId + ".tmp";
-                System.IO.File.WriteAllBytes(temporary, data);
-                System.IO.File.Move(temporary, path, overwrite: true);
+                PipelineCacheFile.Save(path, data);
             }
         }
 
@@ -13578,6 +13585,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
             bool wavesClaimPrimitives = feedbackDateOnly && fullFeedbackBarrier &&
                 batchPrimitiveCount > 1 && batchPrimitiveCount < batchPrimitiveSpans.Length &&
                 !(drawAnalysis.TwoPassAfail && !drawAnalysis.SkipPass1);
+            // Only the raw/mip GS texture path reads the VRAM SSBO in fragment.
+            // Image-backed/decoded/untextured draws do not need compute->fragment VRAM
+            // visibility even when the general TFX shader is selected for blending.
+            // A raw draw reads what compute (held uploads included) wrote: that barrier
+            // cannot be recorded inside a pass, so it comes before this draw's pass opens.
+            if (drawCfg.TextureEnabled && texSource == null && decoded == null)
+            {
+                if (deferredUploadCount != 0 || vramComputeWritesPendingFragment)
+                    EndRenderingIfOpen();
+                EnsureVramFragmentReadable();
+                cmd = device.CurrentCommandBuffer;
+            }
             if (nativeFeedbackLoop)
                 BeginNativeColorFeedbackLoop(feedbackReadX0, feedbackReadY0, feedbackReadX1, feedbackReadY1,
                     drawX0, drawY0, drawX1, drawY1, feedbackDateOnly, ubo.PrimClass, wavesClaimPrimitives);
@@ -13595,14 +13614,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     FeedbackRectsTouch(feedbackPassReadRects, feedbackPassReadCount, drawX0, drawY0, drawX1, drawY1)))
                 OrderedColorFeedbackBarrier();
             bool pipelineFeedbackLoop = nativeFeedbackLoop || feedbackPassenger;
-            // A draw sampling GS memory in its fragment shader reads what held uploads write.
-            if (deferredUploadCount != 0 && drawCfg.TextureEnabled && texSource == null && decoded == null)
-            {
-                EndRenderingIfOpen();
-                feedbackPassenger = false;
-                pipelineFeedbackLoop = nativeFeedbackLoop;
-                cmd = device.CurrentCommandBuffer;
-            }
             // The batch tests its Z against the batch-depth image too, and keeps there what it
             // writes: split batches, and any depth-testing batch while an earlier one's Z is
             // still only there.
@@ -13776,14 +13787,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 !liveHighLaneSource &&
                 texOverlay == null &&
                 (!drawCfg.TextureEnabled || decoded != null || texSource != null);
-
-            // Only the raw/mip GS texture path reads the VRAM SSBO in fragment.
-            // Image-backed/decoded/untextured draws do not need compute->fragment VRAM
-            // visibility even when the general TFX shader is selected for blending.
-            bool drawReadsRawVram = drawCfg.TextureEnabled &&
-                                    texSource == null && decoded == null;
-            if (drawReadsRawVram)
-                EnsureVramFragmentReadable();
 
             bool primaryDepthWrite = drawCfg.DepthTestEnabled && drawCfg.DepthWrite &&
                 !(drawCfg.Aa1Enabled && drawCfg.PrimClass == 1u);
@@ -17485,6 +17488,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             device.ImageBarrier(boundColor.Image, VkImageLayout.General, VkImageLayout.General,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead);
+            // After the draws that sampled the shadow, and through them its previous refresh.
+            device.ImageBarrier(boundColor.ShadowImage, VkImageLayout.General, VkImageLayout.General,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.None,
+                VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
 
             for (int ty = ty0; ty <= ty1; ty++)
             {
@@ -20625,7 +20632,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (ReferenceEquals(VkImageTransferQueue.Consumer, this))
                 VkImageTransferQueue.Consumer = null;
             if (device == null)
+            {
+                FreeShared();
                 return;
+            }
 
             // Never tear down PS2 resources while an open command buffer can
             // still reference them (shared or standalone device).
@@ -20753,6 +20763,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             storageRing = null;
             device.Dispose();
             device = null;
+            FreeShared();
+        }
+
+        // What the GS front end reached this renderer through. Nothing runs on it any more.
+        private void FreeShared()
+        {
+            if (sharedFreed) return;
+            sharedFreed = true;
+            System.Runtime.InteropServices.NativeMemory.Free(gpuRingData);
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(GpuRing);
+            System.Runtime.InteropServices.NativeMemory.Free(Shared);
+            System.Runtime.InteropServices.NativeMemory.Free(ClutElideKeyPtr);
+            System.Runtime.InteropServices.NativeMemory.Free(RenderTargetEpochPtr);
+            if (gpuWakeEvent != IntPtr.Zero) CloseHandle(gpuWakeEvent);
+            gpuWakeEvent = IntPtr.Zero;
         }
     }
 }

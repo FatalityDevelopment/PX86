@@ -24,6 +24,38 @@ namespace PX86.GBAEmulator
         private volatile bool limit;
         // The caption's once-a-second rates (Grpc Fps/Vbs).
         internal double RateFps, RateVbs;
+        // The processors' clocks as they really ran: these count time, not instructions.
+        private SpeedMeter speedMeter;
+        private double cpuSpeed;
+        internal unsafe void MeasureSpeeds(double seconds)
+        {
+            cpuSpeed = speedMeter.Take(cpu.runState->Count, seconds);
+            if (MetricsOverlay.WantsProcessorSpeeds)
+                MetricsOverlay.SetProcessorSpeeds(("ARM7TDMI", cpuSpeed, "MHz"));
+        }
+
+        // Once a second, with the rates the title bar shows.
+        internal unsafe void UpdateMetrics(double fps, double vbs, ulong frames)
+        {
+            if (!SystemMetrics.Enabled) return;
+            gs.SetMetrics(SystemMetrics.Build(vbs, fps, frames, limit, cpu.runState->Halted || cpu.runState->Stopped, cpuSpeed));
+        }
+
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel?.SetButtonState("Metrics", visible ? 1 : 0);
+        }
 
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
@@ -104,6 +136,11 @@ namespace PX86.GBAEmulator
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("GameBoy Advance");
             SidePanel.AddConsoleButtons("GameBoy Advance");
+            SidePanel.AddStateButton("Metrics",
+            [
+                new SidePanel.ButtonState("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new SidePanel.ButtonState("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
 
             bus.apu.Output = GameConsole.Audio.Push;
             renderer = new PPUVulkan(gs, bus.ppu);
@@ -278,6 +315,8 @@ namespace PX86.GBAEmulator
             gs.SetCaptionPlaying("[GBA] " + bus.cartridge.Title);
 
             running = true;
+            SystemMetrics.Reset();
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
             try
             {
                 int result = RunEmulator();
@@ -465,6 +504,7 @@ namespace PX86.GBAEmulator
             renderer?.Stop();
             bus?.Reset();
             paused = false;
+            SetMetricsVisible(false);
             gs.SetCaptionPlaying(string.Empty);
             gs.SetCaptionRates(string.Empty);
         }

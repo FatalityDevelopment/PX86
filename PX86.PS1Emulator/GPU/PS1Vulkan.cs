@@ -27,6 +27,7 @@ namespace PX86.PS1Emulator.GPU
         {
             public Draw Command;
             public long FrameSerial; // Host-only scanout marker; zero for guest work.
+            public long Picture; // Which of the game's pictures a scanout shows.
             public uint[]? Data;
             public Rectangle TextureRead, PaletteRead;
         }
@@ -103,12 +104,12 @@ namespace PX86.PS1Emulator.GPU
             return Result;
         }
 
-        internal int Enqueue(Draw command, uint[]? data = null, long frameSerial = 0)
+        internal int Enqueue(Draw command, uint[]? data = null, long frameSerial = 0, long picture = 0)
         {
             if (Result < 0)
                 return Result;
 
-            pending.Jobs[pending.Count++] = new Job { Command = command, Data = data, FrameSerial = frameSerial };
+            pending.Jobs[pending.Count++] = new Job { Command = command, Data = data, FrameSerial = frameSerial, Picture = picture };
             if (pending.Count == pending.Jobs.Length)
                 return Flush();
             return 0;
@@ -190,11 +191,11 @@ namespace PX86.PS1Emulator.GPU
             return Synchronize(5, data);
         }
 
-        internal int Frame(Draw display)
+        internal int Frame(Draw display, long picture)
         {
             // One complete scanout/present job, never split across host batches.
             long serial = Interlocked.Increment(ref latestFrameSerial);
-            int result = Enqueue(display, frameSerial: serial);
+            int result = Enqueue(display, frameSerial: serial, picture: picture);
             if (result < 0)
                 return result;
             framePending = true;
@@ -410,7 +411,11 @@ namespace PX86.PS1Emulator.GPU
                                 if (job.Command.Kind == 8 && (job.Command.Flags & 512u) != 0)
                                     scanoutInProgress = true;
                                 Record(ref job);
-                                if (job.FrameSerial != 0) lastScanoutTicks = Stopwatch.GetTimestamp();
+                                if (job.FrameSerial != 0)
+                                {
+                                    lastScanoutTicks = Stopwatch.GetTimestamp();
+                                    pendingPicture = job.Picture;
+                                }
                                 if (job.Command.Kind == 12) scanoutInProgress = false;
                                 job = default;
                                 i++;

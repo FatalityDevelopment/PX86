@@ -130,6 +130,7 @@ namespace PX86
         private readonly VkDeviceMemory[] atlasMemories = new VkDeviceMemory[FrameCount];
         private readonly VkImageView[] atlasViews = new VkImageView[FrameCount];
         private readonly VkImage[] backdropImages = new VkImage[FrameCount];
+        private readonly bool[] backdropReady = new bool[FrameCount]; // in its sampled layout
         private readonly VkDeviceMemory[] backdropMemories = new VkDeviceMemory[FrameCount];
         private readonly VkImageView[] backdropViews = new VkImageView[FrameCount];
         private readonly VkDescriptorSet[] drawSets = new VkDescriptorSet[FrameCount];
@@ -139,7 +140,8 @@ namespace PX86
         private VkPipelineLayout drawPipelineLayout;
         private VkPipeline drawPipeline;
         private bool drawInitialized;
-        private readonly int[] atlasPixels = new int[UIVulkanCanvas.TextureAtlasWidth * UIVulkanCanvas.TextureAtlasHeight];
+        // Pinned: a compaction that moved it would write every page, used or not.
+        private readonly int[] atlasPixels = GC.AllocateArray<int>(UIVulkanCanvas.TextureAtlasWidth * UIVulkanCanvas.TextureAtlasHeight, pinned: true);
         // Atlas textures are immutable between menu frames in the common case.
         // Keep the CPU pixel buffer and both per-frame GPU atlases resident until
         // the visible texture set actually changes (scrolling/culling/new artwork).
@@ -364,6 +366,7 @@ namespace PX86
                 backdropImages[i] = CreateDrawImage(width, height,
                     VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst, out backdropMemories[i], backdropFormat);
                 backdropViews[i] = CreateDrawView(backdropImages[i], backdropFormat);
+                backdropReady[i] = false;
                 var textures = stackalloc VkDescriptorImageInfo[2];
                 textures[0] = new VkDescriptorImageInfo { sampler = drawSampler, imageView = atlasViews[i], imageLayout = VkImageLayout.ShaderReadOnlyOptimal };
                 textures[1] = new VkDescriptorImageInfo { sampler = drawSampler, imageView = backdropViews[i], imageLayout = VkImageLayout.ShaderReadOnlyOptimal };
@@ -461,8 +464,9 @@ namespace PX86
             ImageBarrier(cmd, swapchainImages[imageIndex], VkImageLayout.ColorAttachmentOptimal, VkImageLayout.TransferSrcOptimal,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
                 VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead);
+            // After the draws that sampled an earlier snapshot of this frame.
             ImageBarrier(cmd, backdropImages[slot], VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None, VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.None, VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
             var region = new VkImageCopy
             {
                 srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
@@ -522,6 +526,14 @@ namespace PX86
             Check(api.vkResetCommandPool(commandPools[slot], VkCommandPoolResetFlags.None), "vkResetCommandPool(UI GPU)");
             VkCommandBuffer cmd = commands[slot];
             Check(api.vkBeginCommandBuffer(cmd, VkCommandBufferUsageFlags.OneTimeSubmit), "vkBeginCommandBuffer(UI GPU)");
+            // Every draw binds the backdrop, also in a frame that takes no snapshot.
+            if (!backdropReady[slot])
+            {
+                ImageBarrier(cmd, backdropImages[slot], VkImageLayout.Undefined, VkImageLayout.ShaderReadOnlyOptimal,
+                    VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                    VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
+                backdropReady[slot] = true;
+            }
 
             if (slotAtlasRevision[slot] != atlasRevision)
             {
@@ -575,8 +587,9 @@ namespace PX86
                         VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
                 slotAtlasRevision[slot] = atlasRevision;
             }
+            // After a stage the submission waits for the image's acquisition in.
             ImageBarrier(cmd, swapchainImages[imageIndex], VkImageLayout.Undefined, VkImageLayout.ColorAttachmentOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.None,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite);
 
             BeginDrawRendering(cmd, imageIndex, true);

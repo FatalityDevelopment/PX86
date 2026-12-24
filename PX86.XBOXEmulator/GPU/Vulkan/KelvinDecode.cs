@@ -38,6 +38,7 @@ namespace PX86.XBOXEmulator.GPU
         private VkDescriptorSetLayout decodedSetLayout;
         private VkDescriptorPool decodedDescriptorPool;
         private readonly VkDescriptorSet[] decodedSets = new VkDescriptorSet[NV2A.SurfaceSlots];
+        private readonly bool[] decodedSetEmpty = new bool[NV2A.SurfaceSlots]; // holds the dummy image only
         private VkPipelineLayout decodePipelineLayout;
         private VkPipeline decodePipeline;
         private readonly VkSampler[] decodedSamplers = new VkSampler[72];
@@ -114,6 +115,7 @@ namespace PX86.XBOXEmulator.GPU
             for (int i = 0; i < NV2A.SurfaceSlots; i++)
             {
                 status = api.vkAllocateDescriptorSets(in alloc, out decodedSets[i]);
+                decodedSetEmpty[i] = false;
                 if (status != VkResult.Success) { ErrorContext = $"Xbox decoded texture descriptor set: {status}."; return -2; }
             }
             for (int index = 0; index < decodedSamplers.Length; index++)
@@ -421,7 +423,10 @@ namespace PX86.XBOXEmulator.GPU
                 }
                 if (packed != 0) drawDecoded[start] = packed;
             }
-            if (decodedEntryCount == 0) return;
+            // Every draw binds the set, also in a batch that decodes nothing: it must not be
+            // unwritten, nor keep an earlier batch's images, which may be destroyed by now.
+            if (decodedEntryCount == 0 && decodedSetEmpty[slot.Index]) return;
+            decodedSetEmpty[slot.Index] = decodedEntryCount == 0;
             var images = stackalloc VkDescriptorImageInfo[DecodedEntries];
             for (int i = 0; i < DecodedEntries; i++)
             {
@@ -462,7 +467,14 @@ namespace PX86.XBOXEmulator.GPU
                 ImageLayoutBarrier(dummyDecoded, VkImageLayout.ShaderReadOnlyOptimal);
             int[] pending = new int[batchDecodes.Count];
             int count = 0;
-            for (int i = 0; i < batchDecodes.Count; i++) if (!batchDecodes[i].Ordered && !batchDecodes[i].Current) pending[count++] = i;
+            for (int i = 0; i < batchDecodes.Count; i++)
+            {
+                if (!batchDecodes[i].Ordered && !batchDecodes[i].Current) pending[count++] = i;
+                // An ordered decode is skipped when an attachment serves its draw; the image
+                // stays bound all the same, so a new one needs its layout before any draw.
+                else if (batchDecodes[i].Image.Layout == VkImageLayout.Undefined)
+                    ImageLayoutBarrier(batchDecodes[i].Image, VkImageLayout.ShaderReadOnlyOptimal);
+            }
             RecordDecodes(pending.AsSpan(0, count));
         }
 

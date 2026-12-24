@@ -37,7 +37,10 @@ namespace PX86.PS1Emulator.GPU
         private uint* frameResultMapped;
         private readonly ulong[] frameResultSubmission = new ulong[VkGpuDevice.FramesInFlight];
         private readonly bool[] frameResultAccepted = new bool[VkGpuDevice.FramesInFlight];
+        // Pictures shown: the game moved the display to another one, or, where it draws into the
+        // one on screen, the pixels changed. A picture that looks like the last one counts.
         private long changedPresentedFrames;
+        private long pendingPicture, presentedPicture;
         private bool hasPresentedScanout;
         private int presentedWidth, presentedHeight;
         private VkImageLayout scanoutLayout = VkImageLayout.Undefined;
@@ -593,7 +596,8 @@ namespace PX86.PS1Emulator.GPU
             CollectPresentedFrames();
             int resultSlot = device.CurrentPresentationSlot;
             // This host-only slot has already retired its previous submission.
-            bool compare = hasPresentedScanout && presentedWidth == nativeWidth && presentedHeight == nativeHeight;
+            bool compare = hasPresentedScanout && pendingPicture == presentedPicture &&
+                presentedWidth == nativeWidth && presentedHeight == nativeHeight;
             device.GlobalMemoryBarrier();
             api.vkCmdFillBuffer(cmd, frameDifference, 0, sizeof(uint), compare ? 0u : 1u);
             if (compare)
@@ -677,6 +681,7 @@ namespace PX86.PS1Emulator.GPU
                 (set, alternateSet) = (alternateSet, set);
                 boundRecording = 0;
                 hasPresentedScanout = true;
+                presentedPicture = pendingPicture;
                 presentedWidth = nativeWidth;
                 presentedHeight = nativeHeight;
             }

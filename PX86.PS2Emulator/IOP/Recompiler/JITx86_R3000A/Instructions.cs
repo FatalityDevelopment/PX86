@@ -716,7 +716,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.AddMem32Reg(p.T2, 0, p.T1);
             }
             if (p.CompileMode == X86CompileMode.Chain && (op.Rd & 31) == 9)
+            {
+                // The chain measures its work as COUNT - the COUNT it was entered with: move that
+                // by the jump too, or a guest that sets COUNT back (the BIOS clears it while it
+                // boots) makes the slice's length negative, which is an error's return value.
+                x.AddMem32Reg(X64Reg.RSP, ChainCountStartRsp, p.T1);
                 x.MovReg32Reg32(p.Count, p.T0);
+            }
             else
                 x.MovMem32(p.CPrBase, Cpr(op.Rd), p.T0);
 

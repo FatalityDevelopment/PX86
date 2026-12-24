@@ -60,7 +60,7 @@ namespace PX86.GCEmulator.GX
                 {
                     r = value >> 16 & 255; g = value >> 8 & 255; b = value & 255;
                 }
-                // R8G8B8A8_UNORM byte layout on the mapped Vulkan upload buffer.
+                // R8G8B8A8_UNORM byte layout.
                 value = r | g << 8 | b << 16 | a << 24;
             }
             EfbReadRequired = true;
@@ -107,77 +107,34 @@ namespace PX86.GCEmulator.GX
                 result = UploadEfb();
                 if (result < 0) return result;
             }
-            result = FlushDraws(false);
+            // Clears inside the open EFB render pass, behind the draws recorded so
+            // far: a run of equal values on one plane is one clear of its pixels.
+            result = OpenDrawRendering();
             if (result < 0) return result;
-
-            // drawBuffers[3] is a host-coherent transfer staging buffer owned
-            // by this Vulkan command pool. Earlier commands have completed.
-            // A single submission handles every pending pixel in a FIFO epoch.
-            int offset = start;
-            const int BatchPixels = RAM.SIZE_EFB_PLANE / 4;
-            while (offset < end)
+            EmitPendingDraws();
+            const int RectLimit = 256;
+            var rects = stackalloc VkClearRect[RectLimit];
+            for (int first = start; first < end;)
             {
-                int count = Math.Min(end - offset, BatchPixels);
-                uint* mapped = (uint*)drawMapped[3];
-                for (int i = 0; i < count; i++) mapped[i] = pendingEfbWrites[offset + i].Value;
-
-                VkResult begun = api.vkBeginCommandBuffer(drawCommand, VkCommandBufferUsageFlags.OneTimeSubmit);
-                if (begun != VkResult.Success)
+                EfbPixelWrite run = pendingEfbWrites[first];
+                uint count = 0;
+                for (; first < end && count < RectLimit; first++)
                 {
-                    ErrorContext = $"GX CPU EFB update command begin: {begun}.";
-                    return -2;
+                    EfbPixelWrite pixel = pendingEfbWrites[first];
+                    if (pixel.Depth != run.Depth || pixel.Value != run.Value) break;
+                    rects[count++] = new VkClearRect
+                    {
+                        rect = ScaledRect(pixel.X, pixel.Y, pixel.X + 1, pixel.Y + 1), baseArrayLayer = 0, layerCount = 1
+                    };
                 }
-                drawCommandsOpen = true;
-
-                var staging = new VkBufferMemoryBarrier2
+                uint value = run.Value;
+                var clear = new VkClearAttachment
                 {
-                    srcStageMask = VkPipelineStageFlags2.Host,
-                    srcAccessMask = VkAccessFlags2.HostWrite,
-                    dstStageMask = VkPipelineStageFlags2.AllTransfer,
-                    dstAccessMask = VkAccessFlags2.TransferRead,
-                    srcQueueFamilyIndex = uint.MaxValue,
-                    dstQueueFamilyIndex = uint.MaxValue,
-                    buffer = drawBuffers[3], offset = 0, size = (ulong)count * 4
+                    aspectMask = run.Depth ? VkImageAspectFlags.Depth : VkImageAspectFlags.Color, colorAttachment = 0,
+                    clearValue = run.Depth ? new VkClearValue(*(float*)&value, 0) : new VkClearValue((value & 255) / 255.0f,
+                        (value >> 8 & 255) / 255.0f, (value >> 16 & 255) / 255.0f, (value >> 24) / 255.0f)
                 };
-                var dependency = new VkDependencyInfo { bufferMemoryBarrierCount = 1, pBufferMemoryBarriers = &staging };
-                api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-
-                for (int plane = 0; plane < 2; plane++)
-                {
-                    VkImageAspectFlags aspect = plane == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth;
-                    var barrier = new VkImageMemoryBarrier2
-                    {
-                        srcStageMask = VkPipelineStageFlags2.AllCommands,
-                        srcAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
-                        dstStageMask = VkPipelineStageFlags2.AllTransfer,
-                        dstAccessMask = VkAccessFlags2.TransferWrite,
-                        oldLayout = efbLayouts[plane], newLayout = VkImageLayout.TransferDstOptimal,
-                        srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                        image = efbImages[plane],
-                        subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1)
-                    };
-                    var layout = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                    api.vkCmdPipelineBarrier2(drawCommand, &layout);
-                    efbLayouts[plane] = VkImageLayout.TransferDstOptimal;
-                }
-                for (int i = 0; i < count; i++)
-                {
-                    EfbPixelWrite pixel = pendingEfbWrites[offset + i];
-                    int plane = pixel.Depth ? 1 : 0;
-                    var region = new VkBufferImageCopy
-                    {
-                        bufferOffset = (ulong)i * 4,
-                        imageSubresource = new VkImageSubresourceLayers(
-                            pixel.Depth ? VkImageAspectFlags.Depth : VkImageAspectFlags.Color, 0, 0, 1),
-                        imageOffset = new VkOffset3D(pixel.X, pixel.Y, 0),
-                        imageExtent = new VkExtent3D(1, 1, 1)
-                    };
-                    api.vkCmdCopyBufferToImage(drawCommand, drawBuffers[3],
-                        efbImages[plane], VkImageLayout.TransferDstOptimal, 1, &region);
-                }
-                result = SubmitDrawCommandBuffer("GX CPU EFB updates");
-                if (result < 0) return result;
-                offset += count;
+                api.vkCmdClearAttachments(drawCommand, 1, &clear, count, rects);
             }
             gpuEfbDirty = true;
             return 0;

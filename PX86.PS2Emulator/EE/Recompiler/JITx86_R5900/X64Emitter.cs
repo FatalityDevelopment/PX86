@@ -11,13 +11,18 @@ namespace PX86.PS2Emulator.EE
     {
         public sealed class NativeCodeBuffer
         {
-            private readonly byte[] _buffer;
+            private byte[] _buffer;
+            private readonly int _maximum;
             private int _count;
 
-            public NativeCodeBuffer(int capacity)
+            private const int InitialCapacity = 256 * 1024;
+
+            public NativeCodeBuffer(int maximum)
             {
-                // Fixed reusable EE emission space. Never resize/copy during compilation.
-                _buffer = new byte[capacity];
+                // Reusable emission space. An ordinary block fits the first size; one emitter
+                // that builds a large program grows once and stays that size.
+                _maximum = maximum;
+                _buffer = new byte[Math.Min(InitialCapacity, maximum)];
             }
 
             public int Count => _count;
@@ -51,7 +56,15 @@ namespace PX86.PS2Emulator.EE
             private void Ensure(int additional)
             {
                 if ((uint)additional > (uint)(_buffer.Length - _count))
-                    throw new InvalidOperationException("EE JIT fixed x86 workspace exhausted.");
+                    Grow(additional);
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private void Grow(int additional)
+            {
+                if (additional < 0 || additional > _maximum - _count)
+                    throw new InvalidOperationException("EE JIT x86 workspace exhausted.");
+                Array.Resize(ref _buffer, Math.Min(_maximum, Math.Max(_buffer.Length * 2, _count + additional)));
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]

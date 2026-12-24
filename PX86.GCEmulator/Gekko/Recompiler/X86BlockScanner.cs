@@ -10,7 +10,7 @@ namespace PX86.GCEmulator.Gekko
         // Short compiled calls are still worth retaining in their caller.
         // Larger callees use their published head rather than duplicating
         // their CFG and every instruction owner in each new caller.
-        private const int MaxInlineCompiledCallInstructions = 16;
+        internal const int MaxInlineCompiledCallInstructions = 16;
 
         public sealed class Block
         {
@@ -52,6 +52,9 @@ namespace PX86.GCEmulator.Gekko
             internal readonly Stack<uint> Pending = new();
             internal readonly List<uint> Returns = new();
             internal readonly Block Result = new();
+            // The instructions of this scan as it finds them, and their places in address order.
+            internal Assembly.ICacheEntry[] Decoded = [];
+            internal int[] Order = [];
         }
 
         // The EE/IOP scan ceiling limits *retained guest instructions*.
@@ -86,6 +89,11 @@ namespace PX86.GCEmulator.Gekko
             List<uint> returns = work.Returns;
             retained.Clear(); queued.Clear(); pending.Clear(); returns.Clear();
             retained.EnsureCapacity(maximumInstructions);
+            if (work.Decoded.Length < maximumInstructions)
+            {
+                work.Decoded = new Assembly.ICacheEntry[maximumInstructions];
+                work.Order = new int[maximumInstructions];
+            }
             queued.EnsureCapacity(maximumInstructions);
             bool hasBranch = false;
             pending.Push(address);
@@ -109,18 +117,11 @@ namespace PX86.GCEmulator.Gekko
                     // so replacing it only invalidates its own compiled code.
                     if (callTarget && (mapping.backingIndex != firstMap.backingIndex ||
                         mapping.vBase != firstMap.vBase)) return;
-                    if ((uint)mapping.backingIndex < (uint)cpu.RegionCaches.Length)
-                    {
-                        Assembly.ICacheEntry* cache = cpu.RegionCaches[mapping.backingIndex];
-                        uint index = unchecked(target - mapping.vBase) >> 2;
-                        if (cache != null && index < cpu.tlb.tableHandles[mapping.backingIndex].words)
-                        {
-                            ref Assembly.ICacheEntry head = ref cache[index];
-                            if (head.cacheValid != 0 && head.isBlockHead != 0 && head.isBlockJit != 0 &&
-                                head.x86PC == target && head.x86DelegatePtr != 0 &&
-                                (!callTarget || head.x86Count > MaxInlineCompiledCallInstructions)) return;
-                        }
-                    }
+                    Gekko.JitICacheEntry* cache = Gekko.RegionJitCache(mapping.backingIndex);
+                    uint index = unchecked(target - mapping.vBase) >> 2;
+                    if (cache != null && index < cpu.tlb.tableHandles[mapping.backingIndex].words &&
+                        cache[index].x86DelegatePtr != 0 && cache[index].x86PC == target &&
+                        (!callTarget || cache[index].isLongBlock)) return;
                 }
                 if (queued.Add(target)) pending.Push(target);
             }
@@ -149,47 +150,39 @@ namespace PX86.GCEmulator.Gekko
                     continue;
                 }
                 uint raw = table.backing32[indexInBacking];
-                Assembly.ICacheEntry* cache = cpu.RegionCaches[map.backingIndex];
-                if (cache == null) continue;
-                ref Assembly.ICacheEntry op = ref cache[indexInBacking];
+                int firstWord = (uint)map.backingIndex < (uint)Gekko.RegionFirstWords.Length ? Gekko.RegionFirstWords[map.backingIndex] : -1;
+                if (firstWord < 0) continue;
                 // A word with a breakpoint is never compiled: it is an exit, and arriving there
                 // runs it in the interpreter (ChainRecompile).
-                if (cpu.BreakpointCount != 0 && cpu.Breakpoints[cache + indexInBacking - cpu.GEKKO_RAM_Cache].OpType != 0)
+                if (cpu.BreakpointCount != 0 && cpu.Breakpoints[firstWord + indexInBacking].OpType != 0)
                 {
                     if (pc == address) return Gekko.HardwareUnavailable;
                     continue;
                 }
-                int opIndex = op.Index;
-                if (op.Width != 4 || op.Raw32 != raw)
+                int opIndex = Assembly.Fetch(raw);
+                if (opIndex < 0)
                 {
-                    opIndex = Assembly.Fetch(raw);
-                    if (opIndex < 0)
+                    if (pc == address)
                     {
-                        if (pc == address)
-                        {
-                            cpu.LastError = $"Gekko JIT instruction unavailable at 0x{pc:X8}: 0x{raw:X8}, decode {opIndex}.";
-                            return opIndex == Gekko.UnknownInstruction ? Gekko.UnknownInstruction : Gekko.HardwareUnavailable;
-                        }
-                        continue;
+                        cpu.LastError = $"Gekko JIT instruction unavailable at 0x{pc:X8}: 0x{raw:X8}, decode {opIndex}.";
+                        return opIndex == Gekko.UnknownInstruction ? Gekko.UnknownInstruction : Gekko.HardwareUnavailable;
                     }
-                    Assembly.ICacheEntry decodedOp = default;
-                    if (Assembly.FetchRegs(raw, opIndex, &decodedOp) != 4)
-                    {
-                        if (pc == address)
-                        {
-                            cpu.LastError = $"Gekko JIT decode unavailable at 0x{pc:X8}: 0x{raw:X8}.";
-                            return Gekko.HardwareUnavailable;
-                        }
-                        continue;
-                    }
-                    // Share the CPU's decoded physical instruction, as EE does.
-                    // FetchRegs clears Reserved0/1, which overlap the native head
-                    // pointer; publish only the decoded prefix, preserving owners.
-                    Assembly.ICacheEntry* entry = cache + indexInBacking;
-                    long decodedBytes = (byte*)&entry->x86DelegatePtr - (byte*)entry;
-                    Buffer.MemoryCopy(&decodedOp, entry, decodedBytes, decodedBytes);
-                    cpu.RegionXCaches[map.backingIndex][indexInBacking].Exec = cpu.ExecTable[opIndex];
+                    continue;
                 }
+                ref Assembly.ICacheEntry op = ref work.Decoded[retained.Count];
+                int width;
+                fixed (Assembly.ICacheEntry* decodedOp = &op)
+                    width = Assembly.FetchRegs(raw, opIndex, decodedOp);
+                if (width != 4)
+                {
+                    if (pc == address)
+                    {
+                        cpu.LastError = $"Gekko JIT decode unavailable at 0x{pc:X8}: 0x{raw:X8}.";
+                        return Gekko.HardwareUnavailable;
+                    }
+                    continue;
+                }
+                work.Order[retained.Count] = retained.Count;
                 retained.Add(pc);
                 if (X86ControlFlowRules.IsBranch(opIndex)) hasBranch = true;
 
@@ -249,22 +242,21 @@ namespace PX86.GCEmulator.Gekko
             }
             uint[] addresses = result.Addresses;
             retained.CopyTo(addresses, 0);
-            Array.Sort(addresses, 0, count);
+            Array.Sort(addresses, work.Order, 0, count);
             var decoded = result.Instructions;
             uint[] words = result.SourceWords;
             int[] sourceBackings = result.SourceBackings;
             uint[] sourceIndices = result.SourceIndices;
-            // Discovery already filled the physical decode cache. Copy each
-            // entry directly to its sorted CFG slot, using one map per page.
+            // Copy each decoded instruction to its sorted CFG slot, using one
+            // map per page.
             for (int i = 0; i < count;)
             {
                 uint page = addresses[i] >> 12;
                 TLB.MapEntry map = pages[page];
-                var cache = cpu.RegionCaches[map.backingIndex];
                 do
                 {
                     uint index = unchecked(addresses[i] - map.vBase) >> 2;
-                    decoded[i] = cache[index];
+                    decoded[i] = work.Decoded[work.Order[i]];
                     words[i] = decoded[i].Raw32;
                     sourceBackings[i] = map.backingIndex;
                     sourceIndices[i] = index;

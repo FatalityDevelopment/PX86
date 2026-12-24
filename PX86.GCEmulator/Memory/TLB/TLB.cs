@@ -19,30 +19,6 @@ namespace PX86.GCEmulator.Memory
             cpu = processor;
             InitializeTable();
             InitializeDSPTable();
-            physicalMapPin = GCHandle.Alloc(physicalTable, GCHandleType.Pinned);
-            for (int page = 0; page < physicalTable.Length; page++)
-            {
-                MapEntry read = physicalTable[page], write = read;
-                if (read.mem32 != null)
-                {
-                    uint slow = read.ramType == RAM_TYPE_HW ? FLAG_SLOW : 0;
-                    read.flags = (read.flags & ~4u) | slow;
-                    write.flags |= slow;
-                }
-                physicalReadTable[page] = read;
-                physicalWriteTable[page] = write;
-            }
-            physicalReadPin = GCHandle.Alloc(physicalReadTable, GCHandleType.Pinned);
-            physicalWritePin = GCHandle.Alloc(physicalWriteTable, GCHandleType.Pinned);
-            physicalReadPointer = (MapEntry*)physicalReadPin.AddrOfPinnedObject();
-            physicalWritePointer = (MapEntry*)physicalWritePin.AddrOfPinnedObject();
-            instructionMapPin = GCHandle.Alloc(instructionTable, GCHandleType.Pinned);
-            instructionMapPointer = (MapEntry*)instructionMapPin.AddrOfPinnedObject();
-            readMapPin = GCHandle.Alloc(table, GCHandleType.Pinned);
-            writeMapPin = GCHandle.Alloc(writeTable, GCHandleType.Pinned);
-            physicalMapPointer = (MapEntry*)physicalMapPin.AddrOfPinnedObject();
-            translatedReadPointer = (MapEntry*)readMapPin.AddrOfPinnedObject();
-            translatedWritePointer = (MapEntry*)writeMapPin.AddrOfPinnedObject();
             dspInstructionMapPin = GCHandle.Alloc(dspInstructionTable, GCHandleType.Pinned);
             dspDataMapPin = GCHandle.Alloc(dspDataTable, GCHandleType.Pinned);
             dspInstructionMapPointer = (MapEntry*)dspInstructionMapPin.AddrOfPinnedObject();
@@ -62,19 +38,19 @@ namespace PX86.GCEmulator.Memory
             bool user = (msr & 0x4000) != 0;
             uint physical = address;
             bool resolved = !translated;
-            MapEntry[] selected = null!;
+            MapEntry* selected = null;
             uint version = 0;
             entry = default;
 
-            // The physical bank was completely populated at Init(); never clear
+            // The physical bank was completely populated at the launch; never clear
             // or rebuild it on MSR changes, interrupts or exception return.
             if (!translated)
             {
-                entry = physicalTable[page];
+                entry = PhysicalEntry(page);
                 if (entry.mem32 != null && (!write || (entry.flags & 4) == 0))
                 {
                     offset = address - entry.vBase;
-                    ResolveGpuPage(entry.pBase + offset);
+                    ResolveGpuPage(entry.pBase + offset, watch);
                     return watch != 0 && entry.backingIndex == 0 && Debugger.MemoryWatches.Active
                         ? Debugger.MemoryWatches.Cpu(offset, watch, write) : 0;
                 }
@@ -90,7 +66,7 @@ namespace PX86.GCEmulator.Memory
                 if ((entry.flags >> 4) == version && (entry.flags & 9u) == (user ? 9u : 1u))
                 {
                     offset = address - entry.vBase;
-                    ResolveGpuPage(entry.pBase + offset);
+                    ResolveGpuPage(entry.pBase + offset, watch);
                     return watch != 0 && entry.backingIndex == 0 && Debugger.MemoryWatches.Active
                         ? Debugger.MemoryWatches.Cpu(offset, watch, write) : 0;
                 }
@@ -150,7 +126,7 @@ namespace PX86.GCEmulator.Memory
                         uint selectedHash = secondary == 0 ? hash : ~hash;
                         uint group = (cpu.SPr[Processor.SDR1] & 0xFFFF0000) | ((selectedHash << 6) & hashMask & ~63u);
                         uint match = 0x80000000 | (vsid << 7) | (secondary << 6) | (pageIndex >> 10);
-                        MapEntry pteMemory = physicalTable[group >> 12];
+                        MapEntry pteMemory = PhysicalEntry(group >> 12);
                         if (pteMemory.mem32 == null || pteMemory.ramType != RAM_TYPE_CACHED || (pteMemory.flags & 4) != 0)
                             continue;
 
@@ -194,7 +170,7 @@ namespace PX86.GCEmulator.Memory
 
             if (translated && fault == 0)
             {
-                entry = physicalTable[physical >> 12];
+                entry = PhysicalEntry(physical >> 12);
                 if (entry.mem32 == null)
                     fault = FAULT_TRANSLATION;
                 else
@@ -204,7 +180,7 @@ namespace PX86.GCEmulator.Memory
                         fault = FAULT_PROTECTION;
                     else
                     {
-                        ResolveGpuPage(physical);
+                        ResolveGpuPage(physical, watch);
                         entry.vBase = address - offset;
                         entry.hostBias = (long)entry.mem8 - entry.vBase;
                         entry.flags = (entry.flags & (instruction || write ? 5u : 1u)) | (user ? 8u : 0u) | (version << 4);
@@ -237,18 +213,9 @@ namespace PX86.GCEmulator.Memory
 
         public void Dispose()
         {
-            if (physicalMapPin.IsAllocated) physicalMapPin.Free();
-            if (physicalReadPin.IsAllocated) physicalReadPin.Free();
-            if (physicalWritePin.IsAllocated) physicalWritePin.Free();
-            physicalReadPointer = physicalWritePointer = null;
-            if (instructionMapPin.IsAllocated) instructionMapPin.Free();
-            instructionMapPointer = null;
-            if (readMapPin.IsAllocated) readMapPin.Free();
-            if (writeMapPin.IsAllocated) writeMapPin.Free();
             if (dspInstructionMapPin.IsAllocated) dspInstructionMapPin.Free();
             if (dspDataMapPin.IsAllocated) dspDataMapPin.Free();
             dspInstructionMapPointer = dspDataMapPointer = null;
-            physicalMapPointer = translatedReadPointer = translatedWritePointer = null;
             readMap = storeMap = null;
             for (int i = 0; i < dspHandles.Length; i++)
                 if (dspHandles[i].IsAllocated)

@@ -121,6 +121,12 @@ namespace PX86.GCEmulator.GX
                     drawIndirectFirstInstance = supported.multiDrawIndirect && supported.drawIndirectFirstInstance
                 }
             };
+            var subgroup = new VkPhysicalDeviceSubgroupProperties();
+            var subgroupQuery = new VkPhysicalDeviceProperties2 { pNext = &subgroup };
+            instanceApi.vkGetPhysicalDeviceProperties2(physicalDevice, &subgroupQuery);
+            subgroupState = (subgroup.supportedStages & VkShaderStageFlags.Fragment) != 0 &&
+                (subgroup.supportedOperations & (VkSubgroupFeatureFlags.Ballot | VkSubgroupFeatureFlags.Vote)) ==
+                (VkSubgroupFeatureFlags.Ballot | VkSubgroupFeatureFlags.Vote);
             logicOperations = supported.logicOp;
             // The blender's source alpha is the TEV alpha even when the PE
             // constant alpha replaces the alpha written to the EFB.

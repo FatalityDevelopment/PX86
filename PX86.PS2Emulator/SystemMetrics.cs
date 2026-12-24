@@ -82,14 +82,22 @@ namespace PX86.PS2Emulator
             p.TotalLatency = 0;
         }
 
+        // Millions per second over the second that just ended; the counts start again.
+        internal static double EeSpeed, IopSpeed, Vu0Speed, Vu1Speed;
+        internal static void MeasureSpeeds(double seconds)
+        {
+            double scale = 1 / (seconds * 1_000_000.0);
+            EeSpeed = EeCycles * scale;
+            IopSpeed = IopCycles * scale;
+            Vu0Speed = Vu0Cycles * scale;
+            Vu1Speed = Vu1Cycles * scale;
+            EeCycles = IopCycles = Vu0Cycles = Vu1Cycles = 0;
+        }
+
         /// <summary>The window's text for the last <paramref name="seconds"/>; starts the next window.</summary>
         internal static string Build(double seconds, double vbs, double fps, ulong frame)
         {
-            double eeRate = EeCycles / seconds / 1_000_000.0;
-            double iopRate = IopCycles / seconds / 1_000_000.0;
-            double vu0Rate = Vu0Cycles / seconds / 1_000_000.0;
-            double vu1Rate = Vu1Cycles / seconds / 1_000_000.0;
-            EeCycles = IopCycles = Vu0Cycles = Vu1Cycles = 0;
+            double eeRate = EeSpeed, iopRate = IopSpeed, vu0Rate = Vu0Speed, vu1Rate = Vu1Speed;
             eeMax = Math.Max(eeMax, eeRate);
             iopMax = Math.Max(iopMax, iopRate);
             vu0Max = Math.Max(vu0Max, vu0Rate);
@@ -107,7 +115,7 @@ namespace PX86.PS2Emulator
             string text = string.Join('\n',
                 $"FPS Limiter: {(HLE_Ram.Registers->LimitFPS ? "ON" : "OFF")}",
                 $"VBS {vbs,6:0.0}",
-                $"FPS {fps,6:0.0}",
+                $"FPS {fps,6:0.0}{MetricsOverlay.WindowLines}",
                 $"FRAME  {frame}",
                 "",
                 $"RECOMP EE {Math.Min(eeRecomp, 99999UL)} / {JITx86.MemoryBaseReuseCompileCount} |  IOP {Math.Min(iopRecomp, 99999UL)}",

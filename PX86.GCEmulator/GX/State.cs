@@ -48,6 +48,8 @@ namespace PX86.GCEmulator.GX
                 pendingHeight = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(4));
                 assembledInterlaced = data[8] != 0;
                 data.AsSpan(16).CopyTo(MemoryMarshal.AsBytes(pendingWords.AsSpan()));
+                presentRegions.Clear();
+                if (pendingHeight != 0) displayHeight = pendingHeight;
                 // Redraw the restored field independently of the next guest field.
                 frameQueued = pendingWidth != 0 && pendingHeight != 0;
             }

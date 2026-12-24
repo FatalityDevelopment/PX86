@@ -349,25 +349,30 @@ namespace PX86.Menus
 
         private void SaveMenuSettings()
         {
+            // In one write: a launch waits for it.
+            Dictionary<string, string> values = new() { ["game_library_view_mode"] = detailedView ? "1" : "0" };
             if (consoles.Length > 0)
             {
-                PX86.Settings.SetValue("last_selected_console", (uint)selectedConsole);
-                SaveSelectedGame();
+                values["last_selected_console"] = ((uint)selectedConsole).ToString();
+                AddSelectedGame(values);
             }
-
-            PX86.Settings.SetValue("game_library_view_mode", detailedView ? 1u : 0u);
+            PX86.Settings.SetValues(values);
         }
 
         private void SaveSelectedGame()
         {
+            Dictionary<string, string> values = new();
+            AddSelectedGame(values);
+            PX86.Settings.SetValues(values);
+        }
+
+        private void AddSelectedGame(Dictionary<string, string> values)
+        {
             if (!ConsoleAvailable() || selectedGame < 0 || selectedGame >= games.Length) return;
 
             byte type = consoles[selectedConsole].ConsoleType;
-            PX86.Settings.SetValues(new Dictionary<string, string>
-            {
-                [$"last_selected_game_index_{type}"] = ((uint)selectedGame).ToString(),
-                [$"last_selected_game_path_{type}"] = games[selectedGame].FilePath ?? string.Empty
-            });
+            values[$"last_selected_game_index_{type}"] = ((uint)selectedGame).ToString();
+            values[$"last_selected_game_path_{type}"] = games[selectedGame].FilePath ?? string.Empty;
         }
 
         private void RestoreSelectedGame(bool finished = false)

@@ -82,14 +82,16 @@ namespace PX86.PS2Emulator.EE
             // (NativeHangLocator). Written only when code is allocated, never on a run path;
             // the file name is the compile-time caller constant, so nothing is formatted here.
             private const int MaximumNativeRegions = 131072;
-            private const int MaximumEeAttributionInstructions = 4 * 1024 * 1024;
-            private static readonly int[] eeAttributionIndices = new int[MaximumEeAttributionInstructions];
-            private static readonly int[] eeAttributionOffsets = new int[MaximumEeAttributionInstructions];
+            // For the profile's and the hang report's names only: a block past the end of the
+            // table goes unnamed (sessions measured use under half of it).
+            private const int MaximumEeAttributionInstructions = 1024 * 1024;
+            private static readonly int[] eeAttributionIndices = GC.AllocateArray<int>(MaximumEeAttributionInstructions, pinned: true);
+            private static readonly int[] eeAttributionOffsets = GC.AllocateArray<int>(MaximumEeAttributionInstructions, pinned: true);
             private static int eeAttributionUsed;
-            private static long[] regionStart = new long[MaximumNativeRegions];
-            private static long[] regionEnd = new long[MaximumNativeRegions];
+            private static long[] regionStart = GC.AllocateArray<long>(MaximumNativeRegions, pinned: true);
+            private static long[] regionEnd = GC.AllocateArray<long>(MaximumNativeRegions, pinned: true);
             private static string[] regionFile = new string[MaximumNativeRegions];
-            private static int[] regionLine = new int[MaximumNativeRegions];
+            private static int[] regionLine = GC.AllocateArray<int>(MaximumNativeRegions, pinned: true);
             private static string[] regionName = new string[MaximumNativeRegions];
             private static int[][] regionPairOffsets = new int[MaximumNativeRegions][];
             // Diagnostic: when set, regionPairOffsets holds named entry points inside the
@@ -97,12 +99,12 @@ namespace PX86.PS2Emulator.EE
             private static string[][] regionLabelNames = new string[MaximumNativeRegions][];
             // EE blocks (Ctrl+F10 attribution): guest base address, head index and the
             // retained instructions' cache indices; regionPairOffsets holds their code offsets.
-            private static uint[] regionEeBase = new uint[MaximumNativeRegions];
+            private static uint[] regionEeBase = GC.AllocateArray<uint>(MaximumNativeRegions, pinned: true);
             // The attribution slice a region owns (it keeps it across reuse by later blocks).
-            private static int[] regionEeCapacity = new int[MaximumNativeRegions];
-            private static int[] regionEeHead = new int[MaximumNativeRegions];
-            private static int[] regionEeStarts = new int[MaximumNativeRegions];
-            private static int[] regionEeCounts = new int[MaximumNativeRegions];
+            private static int[] regionEeCapacity = GC.AllocateArray<int>(MaximumNativeRegions, pinned: true);
+            private static int[] regionEeHead = GC.AllocateArray<int>(MaximumNativeRegions, pinned: true);
+            private static int[] regionEeStarts = GC.AllocateArray<int>(MaximumNativeRegions, pinned: true);
+            private static int[] regionEeCounts = GC.AllocateArray<int>(MaximumNativeRegions, pinned: true);
             private static int regionCount;
 
             private static int RecordRegion(IntPtr entry, int length, string file, int line)
@@ -241,7 +243,7 @@ namespace PX86.PS2Emulator.EE
             // return to. A recompiled head's old place is PARKED here and becomes free only at
             // the next hardware pass (HWController.SystemAdvance), which runs after the chain
             // has returned and discarded every block frame (its exits restore RSP from R14).
-            // The head's own XCacheEntry.PoolSlot names its place: no key lookup.
+            // The EE keeps each head's place (EE.CodePlace).
             private static int[] eePending = new int[1024];
             private static int eePendingCount;
 
@@ -571,7 +573,10 @@ namespace PX86.PS2Emulator.EE
                         if (indices.Length > regionEeCapacity[i])
                         {
                             if (indices.Length > eeAttributionIndices.Length - eeAttributionUsed)
-                                throw new InvalidOperationException("EE native JIT attribution capacity exhausted.");
+                            {
+                                regionEeCounts[i] = 0;
+                                return;
+                            }
                             offset = eeAttributionUsed;
                             eeAttributionUsed += indices.Length;
                             regionEeCapacity[i] = indices.Length;

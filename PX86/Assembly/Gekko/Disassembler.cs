@@ -50,7 +50,6 @@ namespace PX86
             icache->SH = (byte)((word >> 11) & 31); icache->MB = (byte)((word >> 6) & 31); icache->ME = (byte)((word >> 1) & 31);
             icache->FC = (byte)((word >> 6) & 31); icache->FE = (byte)((word >> 11) & 31); icache->FF = (byte)((word >> 16) & 31);
             icache->Flags = word & 0x7FF;
-            icache->Reserved0 = 0; icache->Reserved1 = 0;
             return 4;
         }
         private static readonly AssemblyForm[] TextForms =

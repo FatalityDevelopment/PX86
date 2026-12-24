@@ -92,16 +92,24 @@ namespace PX86.N64Emulator
             p.TotalLatency = 0;
         }
 
+        // Millions per second over the second that just ended; the counts start again.
+        internal static double CpuSpeed, RspSpeed;
+        internal static void MeasureSpeeds(double seconds)
+        {
+            CpuSpeed = CpuCycles / seconds / 1_000_000.0;
+            RspSpeed = RspCycles / seconds / 1_000_000.0;
+            CpuCycles = RspCycles = 0;
+        }
+
         /// <summary>The window's text for the last <paramref name="seconds"/>; starts the next window.</summary>
         internal static string Build(double seconds, double vbs, double fps, ulong frame, bool limitFps,
             double presents, double fullSyncs)
         {
             long rdpCommands = dpc != null ? dpc.Commands - rdpCommandsSeen : 0;
             if (dpc != null) rdpCommandsSeen = dpc.Commands;
-            double cpuRate = CpuCycles / seconds / 1_000_000.0;
-            double rspRate = RspCycles / seconds / 1_000_000.0;
+            double cpuRate = CpuSpeed;
+            double rspRate = RspSpeed;
             double rdpRate = rdpCommands / seconds / 1_000_000.0;
-            CpuCycles = RspCycles = 0;
             cpuMax = Math.Max(cpuMax, cpuRate);
             rspMax = Math.Max(rspMax, rspRate);
             rdpMax = Math.Max(rdpMax, rdpRate);
@@ -136,7 +144,7 @@ namespace PX86.N64Emulator
             string text = string.Join('\n',
                 $"FPS Limiter: {(limitFps ? "ON" : "OFF")}",
                 $"VBS {vbs,6:0.0}",
-                $"FPS {fps,6:0.0}  (guest scanout changes)",
+                $"FPS {fps,6:0.0}  (guest scanout changes){MetricsOverlay.WindowLines}",
                 $"FRAME  {frame}",
                 $"Vulkan presents {presents:0.0}/s | RDP full syncs {fullSyncs:0.0}/s",
                 "",

@@ -197,6 +197,7 @@ namespace PX86.PS2Emulator.IOP
             if ((uint)index >= (uint)Entries(jit))
                 return;
 
+            MemoryLayout.CommitBreakpoints();
             ref BreakpointEntry breakpoint = ref breakpoints[index];
             BreakpointCount += (breakType != 0 ? 1 : 0) - (breakpoint.OpType != 0 ? 1 : 0);
             breakpoint.OpType = breakType;

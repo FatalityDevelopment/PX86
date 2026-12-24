@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using PX86.GCEmulator.Memory;
-using Assembly = PX86.Gekko;
 
 namespace PX86.GCEmulator.Gekko
 {
@@ -138,7 +137,6 @@ namespace PX86.GCEmulator.Gekko
             owner!.runState->CodeValid = false;
         }
 
-        private static nint reservedStoreMap;
         // Direct-link exit cells: the top of the code arena, data only (never
         // executed, so filling one never writes a page holding code). One per
         // direct exit site (linked entry, PC), recycled with the arena.
@@ -191,7 +189,7 @@ namespace PX86.GCEmulator.Gekko
         // so they are re-established there as well as at chain creation.
         internal static void PrepareRuntimeState(Gekko cpu)
         {
-            cpu.runState->ReservedStoreMap = reservedStoreMap;
+            cpu.runState->ReservedStoreMap = (nint)TLB.ReservedStoreTable;
             cpu.runState->GprBank = (nint)cpu.GPr;
             for (int field = 0; field < 8; field++)
             {
@@ -224,8 +222,6 @@ namespace PX86.GCEmulator.Gekko
             DisposeChain();
             owner = cpu;
             // One page-indexed map of invalid entries (demand-zero pages).
-            if (reservedStoreMap == 0)
-                reservedStoreMap = (nint)NativeMemory.AllocZeroed((nuint)(1 << 20) * (nuint)sizeof(TLB.MapEntry));
             PrepareRuntimeState(cpu);
             ResetTraceStats();
             stampPin = GCHandle.Alloc(RAM.GX_RAM_PAGE_STAMP, GCHandleType.Pinned);
@@ -238,11 +234,13 @@ namespace PX86.GCEmulator.Gekko
             MainRamPointer = (nint)cpu.tlb.tableHandles[0].backing32;
             HwRegsPointer = (nint)cpu.tlb.tableHandles[2].backing32;
             InitializeCodeOwners(cpu);
-            executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, CommitReserve, PageExecuteReadWrite);
+            executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, ReserveOnly, PageNoAccess);
             executableArenaBase = 0;
             executableArenaUsed = 0;
+            executableArenaCommitted = linkCellsCommitted = linkValidCommitted = 0;
             executableArenaFull = false;
-            if (executableArena == 0)
+            // The first step holds the chain and the shared handlers.
+            if (executableArena == 0 || !CommitArena(0, ref executableArenaCommitted, 1, CodeCommitStep))
             {
                 cpu.LastError = "Gekko native code arena allocation failed.";
                 DisposeChain();
@@ -364,12 +362,36 @@ namespace PX86.GCEmulator.Gekko
                 executableArenaFull = true;
                 return 0;
             }
+            if (!CommitArena(0, ref executableArenaCommitted, executableArenaUsed + aligned, CodeCommitStep))
+            {
+                executableArenaFull = true;
+                return 0;
+            }
             nint entry = executableArena + executableArenaUsed;
             fixed (byte* source = bytes)
                 Buffer.MemoryCopy(source, (void*)entry, bytes.Length, bytes.Length);
             executableArenaUsed += aligned;
             return entry;
         }
+
+        // The arena is one reservation; each of its three parts (code, exit cells, valid bytes) is
+        // committed a step at a time as it fills, and stays committed when it is recycled.
+        private const int CodeCommitStep = 4 << 20, LinkCommitStep = 256 << 10;
+        private static int executableArenaCommitted, linkCellsCommitted, linkValidCommitted;
+        private static bool CommitArena(int start, ref int committed, int needed, int step)
+        {
+            if (needed <= committed) return true;
+            int bytes = (needed - committed + step - 1) & ~(step - 1);
+            if (start == 0) bytes = Math.Min(bytes, CodeArenaSize - committed);
+            if (VirtualAlloc(executableArena + start + committed, (nuint)bytes, CommitOnly, PageExecuteReadWrite) == 0) return false;
+            committed += bytes;
+            return true;
+        }
+        // Room for one more block (or stub) with this many exit cells.
+        private static bool CommitLinks(int cells) =>
+            cells <= LinkCellCount - linkCellsUsed && linkValidUsed < LinkValidCount &&
+            CommitArena(CodeArenaSize, ref linkCellsCommitted, (linkCellsUsed + cells) * LinkCellBytes, LinkCommitStep) &&
+            CommitArena(CodeArenaSize + LinkCellCount * LinkCellBytes, ref linkValidCommitted, linkValidUsed + 1, LinkCommitStep);
 
         // Reset/stop and full-arena flush: every head was already cleared.
         private static void ReleaseExecutableSlabs()
@@ -529,7 +551,7 @@ namespace PX86.GCEmulator.Gekko
             }
             uint* backing = cpu.tlb.tableHandles[mapping.backingIndex].backing32;
             uint backingWords = cpu.tlb.tableHandles[mapping.backingIndex].words;
-            nint cache = cpu.NativeICachePointer(mapping.backingIndex);
+            nint cache = (nint)Gekko.RegionJitCache(mapping.backingIndex);
             uint index = offset >> 2;
             if (backing == null || index >= backingWords || cache == 0)
             {
@@ -581,7 +603,7 @@ namespace PX86.GCEmulator.Gekko
             // A word with a breakpoint (no block holds one) runs alone in the interpreter, which
             // performs its breakpoint operation; a pause leaves the chain.
             if (cpu.BreakpointCount != 0 && headIndex < state->JitInstructionCount &&
-                cpu.Breakpoints[(Assembly.ICacheEntry*)state->JitInstructionCache + headIndex - cpu.GEKKO_RAM_Cache].OpType != 0)
+                cpu.Breakpoints[(Gekko.JitICacheEntry*)state->JitInstructionCache + headIndex - Gekko.JitICache].OpType != 0)
             {
                 SyncTimeBase(cpu, state);
                 state->BaseAddress = state->PC;
@@ -605,7 +627,7 @@ namespace PX86.GCEmulator.Gekko
                 int backingIndex = map->backingIndex;
                 bool known = (uint)backingIndex < (uint)BackingWords.Length;
                 compileLink = new X64Emitter.LinkInfo(
-                    headIndex < state->JitInstructionCount ? (nint)((Assembly.ICacheEntry*)state->JitInstructionCache + headIndex) : 0,
+                    headIndex < state->JitInstructionCount ? (nint)((Gekko.JitICacheEntry*)state->JitInstructionCache + headIndex) : 0,
                     page, translated, (nint)map, map->vBase, map->pBase, backingIndex,
                     known ? ((nint*)InstructionBanksPointer)[backingIndex] : 0,
                     known ? BackingWords[backingIndex] : 0, known ? BackingCounts[backingIndex] : 0,
@@ -615,8 +637,8 @@ namespace PX86.GCEmulator.Gekko
             if (headIndex < state->JitInstructionCount &&
                 compileLink.Backing == state->CodeBackingIndex && compileLink.PhysicalPage == state->CodePhysicalPage)
             {
-                Assembly.ICacheEntry* owned = (Assembly.ICacheEntry*)state->JitInstructionCache + headIndex;
-                if (owned->ownerCount > 0)
+                Gekko.JitICacheEntry* owned = (Gekko.JitICacheEntry*)state->JitInstructionCache + headIndex;
+                if (owned->cacheValid)
                 {
                     nint stub = promotedStubs.Contains(state->PC) ? 0 : CompileEntryStub(state, owned);
                     if (stub != 0) return stub;
@@ -672,22 +694,13 @@ namespace PX86.GCEmulator.Gekko
             // instructions it contains may also be owned by other compiled
             // blocks, including existing valid heads.  Never rewrite their
             // native entry pointers simply because this block overlaps them.
-            Assembly.ICacheEntry* head = (Assembly.ICacheEntry*)state->JitInstructionCache + index;
             // Publish only the native head. Instructions refer *back* to it
-            // through their own ICacheEntry.blockOwners; the head has no list
-            // of its children and does not walk their source range at dispatch.
-            head->cacheValid = 0;
-            head->isBlockHead = 0;
-            head->x86PC = state->PC;
-            head->x86Count = block.Count;
-            UnlinkEntry(head->x86DelegatePtr);
-            head->x86DelegatePtr = block.Entry;
-            *LinkedValid(block.Entry) = 1;
-            RegisterBlockOwners(cpu, scan, (nint)head, block.Entry);
+            // through their own owner lists; the head has no list of its
+            // children and does not walk their source range at dispatch.
+            Gekko.JitICacheEntry* head = (Gekko.JitICacheEntry*)state->JitInstructionCache + index;
+            PublishHead(head, state->PC, block.Entry, block.Count);
+            RegisterBlockOwners(cpu, scan, head, block.Entry);
             RegisterBlockLabels(block.Entry, block.Count);
-            head->isBlockJit = 1;
-            head->isBlockHead = 1;
-            head->cacheValid = 1;
             if (compileStart != 0)
             {
                 SystemMetrics.GekkoRecompiles++;
@@ -712,6 +725,19 @@ namespace PX86.GCEmulator.Gekko
             // every assumption again, not without those the last one broke.
             SoAssumedClear = PseAssumed = true;
             FpTrapChecks = false;
+        }
+
+        // The game closed: what it compiled is gone, and so is the memory that held it. The chain
+        // and the shared handlers stay.
+        public static void ReleaseCode(Gekko cpu)
+        {
+            if (owner != cpu || executableArena == 0) return;
+            Invalidate(cpu);
+            int kept = (executableArenaBase + 4095) & ~4095;
+            VirtualFree(executableArena + kept, (nuint)(ExecutableArenaSize - kept), Decommit);
+            executableArenaCommitted = kept;
+            linkCellsCommitted = linkValidCommitted = 0;
+            gekkoOwners.Release();
         }
 
         public static void DisposeChain()

@@ -177,12 +177,13 @@ namespace PX86
                     string newKeyValueLine = $"{key} = {val}";
 
                     List<string> updatedLines = File.Exists(path) ? new List<string>(File.ReadLines(path)) : [];
-                    bool keyFound = false;
+                    bool keyFound = false, changed = false;
 
                     for (int index = 0; index < updatedLines.Count; index++)
                     {
                         if (updatedLines[index].StartsWith(searchPrefix))
                         {
+                            if (updatedLines[index] != newKeyValueLine) changed = true;
                             updatedLines[index] = newKeyValueLine;
                             keyFound = true;
                         }
@@ -191,9 +192,10 @@ namespace PX86
                     if (!keyFound)
                     {
                         updatedLines.Add(newKeyValueLine);
+                        changed = true;
                     }
 
-                    File.WriteAllLines(path, updatedLines);
+                    if (changed) File.WriteAllLines(path, updatedLines);
                     return true;
                 }
                 catch { }
@@ -268,18 +270,25 @@ namespace PX86
                     if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
                     List<string> lines = File.Exists(path) ? new(File.ReadLines(path)) : [];
                     HashSet<string> updated = new(StringComparer.Ordinal);
+                    bool changed = false;
                     for (int i = 0; i < lines.Count; i++)
                     {
                         int separator = lines[i].IndexOf(" = ", StringComparison.Ordinal);
                         if (separator < 0) continue;
                         string key = lines[i][..separator];
                         if (!settings.TryGetValue(key, out string? value)) continue;
-                        lines[i] = $"{key} = {value}";
+                        string line = $"{key} = {value}";
+                        if (lines[i] != line) changed = true;
+                        lines[i] = line;
                         updated.Add(key);
                     }
                     foreach (var setting in settings)
-                        if (!updated.Contains(setting.Key)) lines.Add($"{setting.Key} = {setting.Value}");
-                    File.WriteAllLines(path, lines);
+                        if (!updated.Contains(setting.Key))
+                        {
+                            lines.Add($"{setting.Key} = {setting.Value}");
+                            changed = true;
+                        }
+                    if (changed) File.WriteAllLines(path, lines);
                 }
                 catch { return false; }
             }

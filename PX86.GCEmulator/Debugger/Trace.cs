@@ -173,7 +173,7 @@ public sealed unsafe partial class Grpc
         var cpu = backend.gekko;
         if (processor != 0) return processor == 1 && base.Translate(1, address, write, out space, out offset) && !(write && space == 5);
         if (cpu?.tlb == null || !DataAddress(cpu, address, write, out uint physical)) return false;
-        ref TLB.MapEntry entry = ref cpu.tlb.physicalTable[physical >> 12];
+        TLB.MapEntry entry = cpu.tlb.PhysicalEntry(physical >> 12);
         if (entry.mem32 == null || write && (entry.flags & 4) != 0) return false;
         space = entry.backingIndex switch { 0 => 1, 1 => 2, 4 => 3, _ => -1 };
         offset = physical - entry.vBase;

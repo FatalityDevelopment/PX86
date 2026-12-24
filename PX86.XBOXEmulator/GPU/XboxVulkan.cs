@@ -362,11 +362,11 @@ namespace PX86.XBOXEmulator.GPU
                 { ErrorContext = "Xbox NV2A: Vulkan loader initialization failed."; Volatile.Write(ref result, -2); return; }
                 if (CreateInstance() < 0 || CreateDevice() < 0 || CreateFrames() < 0)
                 { Volatile.Write(ref result, -2); return; }
-                if (InitializeKelvinPipelineCache(out string cachePath, out byte[] initialCache) < 0 ||
+                if (InitializeKelvinPipelineCache(out string cachePath, out nuint initialSize) < 0 ||
                     CreateSurfaceTransfers() < 0 || CreateKelvinDrawShaders() < 0 || CreateKelvinPipelines() < 0 ||
                     CreateMaskedClearPipelines() < 0)
                 { Volatile.Write(ref result, -2); return; }
-                SaveKelvinPipelineCache(cachePath, initialCache);
+                SaveKelvinPipelineCache(cachePath, initialSize);
                 // Every pipeline exists and none is created later: the driver's copy of the
                 // cache has nothing left to serve.
                 api.vkDestroyPipelineCache(kelvinPipelineCache);
@@ -491,7 +491,7 @@ namespace PX86.XBOXEmulator.GPU
             int status = 0;
             int pending = consumer;
             frame = queuedFrames[pending];
-            if (SameResidentScanout())
+            if (!gameplayCapture.OverlayChanged && SameResidentScanout())
             {
                 status = CollectPresentedSlots();
                 if (status < 0) return status;

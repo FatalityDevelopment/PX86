@@ -41,24 +41,11 @@ namespace PX86.GCEmulator.GX
             drawCommandsOpen = true;
             for (int i = 0; i < 2; i++)
             {
-                VkImageAspectFlags aspect = i == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth;
-                var barrier = new VkImageMemoryBarrier2
+                RecordEfbUpload(i, new VkBufferImageCopy
                 {
-                    srcStageMask = VkPipelineStageFlags2.AllCommands, srcAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
-                    dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferWrite,
-                    oldLayout = efbLayouts[i], newLayout = VkImageLayout.TransferDstOptimal,
-                    srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue, image = efbImages[i],
-                    subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1)
-                };
-                var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                api.vkCmdPipelineBarrier2(drawCommand, &dependency);
-                var copy = new VkBufferImageCopy
-                {
-                    bufferOffset = (ulong)(i * RAM.SIZE_EFB_PLANE), imageSubresource = new VkImageSubresourceLayers(aspect, 0, 0, 1),
+                    bufferOffset = (ulong)(i * RAM.SIZE_EFB_PLANE), imageSubresource = new VkImageSubresourceLayers(EfbAspect(i), 0, 0, 1),
                     imageExtent = new VkExtent3D(RAM.EFB_WIDTH, RAM.EFB_HEIGHT, 1)
-                };
-                api.vkCmdCopyBufferToImage(drawCommand, drawBuffers[3], efbImages[i], VkImageLayout.TransferDstOptimal, 1, &copy);
-                efbLayouts[i] = VkImageLayout.TransferDstOptimal;
+                });
             }
             EfbChanged = false;
             InvalidateCopyResults();
@@ -106,26 +93,13 @@ namespace PX86.GCEmulator.GX
                     drawCommandsOpen = true;
                 }
                 int plane = depth ? 1 : 0;
-                VkImageAspectFlags aspect = depth ? VkImageAspectFlags.Depth : VkImageAspectFlags.Color;
-                var barrier = new VkImageMemoryBarrier2
-                {
-                    srcStageMask = VkPipelineStageFlags2.AllCommands,
-                    srcAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
-                    dstStageMask = VkPipelineStageFlags2.AllTransfer,
-                    dstAccessMask = VkAccessFlags2.TransferRead,
-                    oldLayout = efbLayouts[plane], newLayout = VkImageLayout.TransferSrcOptimal,
-                    srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue,
-                    image = efbImages[plane],
-                    subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1)
-                };
-                var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                api.vkCmdPipelineBarrier2(drawCommand, &dependency);
+                EfbBarrier(efbImages[plane], plane, efbLayouts[plane], VkImageLayout.TransferSrcOptimal, VkAccessFlags2.TransferRead);
                 efbLayouts[plane] = VkImageLayout.TransferSrcOptimal;
                 var region = new VkBufferImageCopy
                 {
                     bufferOffset = 0,
-                    imageSubresource = new VkImageSubresourceLayers(aspect, 0, 0, 1),
-                    imageOffset = new VkOffset3D(x, y, 0),
+                    imageSubresource = new VkImageSubresourceLayers(EfbAspect(plane), 0, 0, 1),
+                    imageOffset = new VkOffset3D(ScaledCenter(x), ScaledCenter(y), 0),
                     imageExtent = new VkExtent3D(1, 1, 1)
                 };
                 api.vkCmdCopyImageToBuffer(drawCommand, efbImages[plane],
@@ -196,24 +170,13 @@ namespace PX86.GCEmulator.GX
                     api.vkCmdPipelineBarrier2(drawCommand, &stagingDependency);
                     for (int i = 0; i < 2; i++)
                     {
-                        VkImageAspectFlags aspect = i == 0 ? VkImageAspectFlags.Color : VkImageAspectFlags.Depth;
-                        var barrier = new VkImageMemoryBarrier2
-                        {
-                            srcStageMask = VkPipelineStageFlags2.AllCommands, srcAccessMask = VkAccessFlags2.MemoryWrite,
-                            dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferRead,
-                            oldLayout = efbLayouts[i], newLayout = VkImageLayout.TransferSrcOptimal,
-                            srcQueueFamilyIndex = uint.MaxValue, dstQueueFamilyIndex = uint.MaxValue, image = efbImages[i],
-                            subresourceRange = new VkImageSubresourceRange(aspect, 0, 1, 0, 1)
-                        };
-                        var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
-                        api.vkCmdPipelineBarrier2(drawCommand, &dependency);
+                        VkImage native = RecordNativeEfb(i);
                         var copy = new VkBufferImageCopy
                         {
-                            bufferOffset = (ulong)(i * RAM.SIZE_EFB_PLANE), imageSubresource = new VkImageSubresourceLayers(aspect, 0, 0, 1),
+                            bufferOffset = (ulong)(i * RAM.SIZE_EFB_PLANE), imageSubresource = new VkImageSubresourceLayers(EfbAspect(i), 0, 0, 1),
                             imageExtent = new VkExtent3D(RAM.EFB_WIDTH, RAM.EFB_HEIGHT, 1)
                         };
-                        api.vkCmdCopyImageToBuffer(drawCommand, efbImages[i], VkImageLayout.TransferSrcOptimal, drawBuffers[3], 1, &copy);
-                        efbLayouts[i] = VkImageLayout.TransferSrcOptimal;
+                        api.vkCmdCopyImageToBuffer(drawCommand, native, VkImageLayout.TransferSrcOptimal, drawBuffers[3], 1, &copy);
                     }
                     staging.srcStageMask = VkPipelineStageFlags2.AllTransfer;
                     staging.srcAccessMask = VkAccessFlags2.TransferWrite;
@@ -226,7 +189,7 @@ namespace PX86.GCEmulator.GX
                 VkFence fence = drawFences[drawBatch];
                 result = api.vkResetFences(1, &fence);
                 if (result != VkResult.Success) { ErrorContext = $"GX fence reset: {result}."; return -2; }
-                result = SubmitBatchCommands(fence, false);
+                result = SubmitBatchCommands(fence);
                 if (result != VkResult.Success) { ErrorContext = $"GX draw submission: {result}."; return -2; }
                 drawPending[drawBatch] = true;
                 // Guest-visible EFB reads require completion; normal draws never wait here.

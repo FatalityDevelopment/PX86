@@ -25,6 +25,7 @@ namespace PX86.XBOXEmulator
         private volatile bool limitFPS = true;
         internal string mountedDiscPath = string.Empty;
         internal double RateFps, RateVbs;
+        private SpeedMeter cpuMeter, gpMeter, epMeter;
         internal string gameTitle = string.Empty;
         private string executablePath = string.Empty;
         private string error = string.Empty;
@@ -94,6 +95,17 @@ namespace PX86.XBOXEmulator
             Debugger.MemoryWatches.Rebind(cpu);
             limitFPS = Settings.GetString("fps_limiter_enabled", ConsoleName) != "0";
             initialized = true;
+        }
+
+        // The game closed: the compiled code and the decoded batches go. The renderer stays: a new
+        // one costs the next launch a quarter of a second for its first swapchain alone.
+        public void ReleaseMemory()
+        {
+            if (!initialized) return;
+            JITx86_x86ia32.ReleaseCode(cpu);
+            hw.gpu.ReleaseBatches();
+            // The large memory is native: only this returns the heap a game grew.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
 
         private void SetupSidePanel()
@@ -759,6 +771,10 @@ namespace PX86.XBOXEmulator
                     bool flipRing = hw.gpu.UsesFlipRing;
                     double fps = flipRing ? flipFPS : displayFPS;
                     double vbs = (vblanks >= lastVblanks ? vblanks - lastVblanks : 0) / seconds;
+                    double cpuSpeed = cpuMeter.Take((long)cpu.RetiredInstructions, seconds);
+                    double gpSpeed = gpMeter.Take((long)hw.apu.gp.RetiredInstructions, seconds), epSpeed = epMeter.Take((long)hw.apu.ep.RetiredInstructions, seconds);
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("X86IA32", cpuSpeed, "MIPS"), ("GP", gpSpeed, "MIPS"), ("EP", epSpeed, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (metrics)

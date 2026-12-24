@@ -32,7 +32,6 @@ namespace PX86.PS2Emulator.HWController
             int words = PX86.PS2Emulator.IOP.IOP.Entries(iop.IOP_RAM_JitCache);
             int size = IopJit.ICacheEntrySize;
             int valid = IopJit.ICacheCacheValidOffset, head = IopJit.ICacheIsBlockHeadOffset;
-            int owners = IopJit.ICacheBlockOwnersOffset, count = IopJit.ICacheOwnerCountOffset;
             int code = IopJit.ICacheX86DelegateOffset;
             const uint ramBytes = 0x00200000u;
 
@@ -96,11 +95,14 @@ namespace PX86.PS2Emulator.HWController
             int notHead = x.JzRel32Placeholder();
             x.MovMem64Imm32(RAX, code, 0);
             x.PatchRel32(notHead, x.Position);
-            x.Mov64(R8, RAX, owners);
-            x.Mov32(R9, RAX, count);
-            x.MovMem32Imm32(RAX, count, 0);
-            x.Test64RegReg(R8, R8);
+            x.Mov32(R8, RAX, IopJit.ICacheOwnersAndFlagsOffset);
+            x.And32Imm(R8, ~(int)OwnerStore.FlagBits);
             int next = x.JzRel32Placeholder();
+            x.Shr32Imm(R8, OwnerStore.OffsetShift);
+            x.MovReg64Imm64(R9, (long)IopJit.IopOwners.Base);
+            x.Add64RegReg(R8, R9);
+            x.Mov32(R9, R8, OwnerStore.CountOffset);
+            x.MovMem32Imm32(R8, OwnerStore.CountOffset, 0);
             x.Test32RegReg(R9, R9);
             int next2 = x.JleRel32Placeholder();
             x.Mov32(RCX, R8, -8);                                        // OwnerStore.Capacity

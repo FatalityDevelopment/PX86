@@ -127,6 +127,12 @@ namespace PX86.Menus.ConsoleSettings
                 AddRow(new Row { Type = Kind.Slider, Key = ControllerSettings.DeadZoneOffsetKey(port), Label = "Dead Zone Offset",
                     Maximum = ControllerSettings.MaximumDeadZoneOffset, VisibleWhen = visible });
                 AddRow(new Row { Type = Kind.Note, Label = "Raise this if turning a stick in a circle moves in a square.", Height = 24, VisibleWhen = visible });
+                foreach (PadStick stick in padLayout.Sticks)
+                {
+                    Heading(stick.Name, visible);
+                    Toggle(ControllerSettings.InvertXKey(port, stick), "Invert X-Axis", visible: visible);
+                    Toggle(ControllerSettings.InvertYKey(port, stick), "Invert Y-Axis", visible: visible);
+                }
             }
             AddRow(new Row { Type = Kind.Button, Label = "Default Bindings", Options = ["Restore"], VisibleWhen = visible,
                 Callback = () => { CancelPadCapture(); ApplyPadDefaults(port); } });

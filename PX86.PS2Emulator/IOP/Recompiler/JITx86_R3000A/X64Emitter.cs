@@ -79,10 +79,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
         }
 
-        // 4 MiB fixed scratch buffer, allocated once per thread-owned emitter.
+        // 256 KiB fixed scratch buffer, allocated once per thread-owned emitter.
         // Runtime maximum seen in IOP allocation logs is 12 KiB.
         // Never resize; fail before writing outside the buffer.
-        public readonly CodeBuffer Code = new CodeBuffer(4 * 1024 * 1024);
+        public readonly CodeBuffer Code = new CodeBuffer(256 * 1024);
         // Compiler-only branch offsets. Fixed backing arrays prevent List<T>.Add
         // from reallocating in the middle of emitted-code patching.
         public sealed class FixedPatchList

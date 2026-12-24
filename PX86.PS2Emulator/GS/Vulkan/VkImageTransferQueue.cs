@@ -28,10 +28,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // One queue's fixed staging: capacity is a staging boundary, not a GS transfer
         // boundary -- a full queue is published and the transfer carries on in the next
-        // (PS2Vulkan.EnsureVulkanImageCapacity). Kept small so the pool can be deep: the
-        // emulation thread renting faster than the GPU worker returned them was a fifth
-        // of its time in texture-heavy scenes, with the worker idle 40% -- the two
-        // lock-stepped a frame apart instead of overlapping.
+        // (PS2Vulkan.EnsureVulkanImageCapacity).
         private const int MaxTransferQwords = 0x10000;
         internal const int MaxTransferCommands = 0x2000;   // scratch-array bound (renderer)
         internal const int QueueCommandCapacity = 0x400;
@@ -68,12 +65,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // EE-thread-only), so the scan needs no lock; Return() (GPU worker
         // thread, only after it is fully done reading the instance) is the
         // only cross-thread write, guarded by the volatile field below for
-        // correct visibility. Sized generously (measured: the EE thread can
-        // rent hundreds of these per second, in bursts, well ahead of the
-        // GPU worker thread draining its job queue and returning them. The pool
-        // is fixed: if all slots are outstanding, the producer waits for one to
-        // return instead of allocating another managed queue in the hot path.
-        private const int PoolSize = 256;
+        // correct visibility. The front end runs on the GPU worker, so a queue comes back
+        // as its upload job is run there: two at most are out at once. The pool
+        // is fixed: if all slots are outstanding, the producer runs jobs until one
+        // returns instead of allocating another managed queue in the hot path.
+        private const int PoolSize = 16;
         private static readonly VkImageTransferQueue[] pool = CreatePool();
         private static readonly System.Threading.SemaphoreSlim available = new(PoolSize, PoolSize);
         private readonly bool pooled;

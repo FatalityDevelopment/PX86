@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using PX86.Grpc;
 
 namespace PX86
@@ -122,8 +123,28 @@ namespace PX86
         // whole console went (shutDown).
         public static void ReleaseMemory(bool shutDown = false)
         {
+            if (!shutDown && launched >= 0) backends[launched].Backend.ReleaseMemory();
             UnifiedMemory.Release();
             GC.Collect(2, shutDown ? GCCollectionMode.Aggressive : GCCollectionMode.Forced, blocking: true, compacting: shutDown);
+            ReleaseFreedHeap();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HeapOptimizeResources
+        {
+            public uint Version, Flags;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern unsafe bool HeapSetInformation(nint heap, int information, void* data, nuint size);
+
+        // The process heaps keep the pages of what was freed (the graphics driver's allocations
+        // for the closed game, mostly) until told to return them.
+        private static unsafe void ReleaseFreedHeap()
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            HeapOptimizeResources request = new() { Version = 1 };
+            HeapSetInformation(0, 3, &request, (nuint)sizeof(HeapOptimizeResources)); // every heap, HeapOptimizeResources
         }
 
         // A game is about to launch on this console. When the last one ran on another, that
@@ -217,6 +238,9 @@ namespace PX86
         // The side panel's FPS Limit toggle: this session only, nothing saved or reloaded.
         void SetFpsLimit(bool enabled) { }
         string ReadError();
+        // The game closed and the menu is back: what only a running game needs goes. The console
+        // stays initialized and makes it again at the next launch.
+        void ReleaseMemory() { }
         void TearDown();
     }
 

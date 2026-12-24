@@ -62,7 +62,7 @@ namespace PX86.PS2Emulator.EE
 
                 if (!icache.cacheValid || (!icache.cantJIT && (!icache.isBlockJit || !icache.isBlockHead)))
                 {
-                    if (JITx86.Recompile(this, JitICache, JitXCache, runState->GlobalIndex) != null)
+                    if (JITx86.Recompile(this, JitICache, runState->GlobalIndex) != null)
                         runState->recacheCounter++;
                 }
 

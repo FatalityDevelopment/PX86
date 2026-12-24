@@ -91,6 +91,7 @@ namespace PX86.XBOXEmulator.GPU
                 instanceApi.vkGetPhysicalDeviceFeatures2(candidate, &available);
 
                 if (!enabled12.timelineSemaphore || !enabled13.dynamicRendering || !enabled13.synchronization2 || !enabled13.maintenance4 ||
+                    !enabled13.shaderDemoteToHelperInvocation ||
                     !available.features.logicOp || !available.features.occlusionQueryPrecise ||
                     !available.features.shaderSampledImageArrayDynamicIndexing)
                     continue;
@@ -137,7 +138,7 @@ namespace PX86.XBOXEmulator.GPU
 
             if (bestScore < 0)
             {
-                ErrorContext = "No Vulkan 1.3 adapter supports the required graphics/compute queue, presentation, timeline semaphores, dynamic rendering, synchronization2, maintenance4, logic operations and precise occlusion queries.";
+                ErrorContext = "No Vulkan 1.3 adapter supports the required graphics/compute queue, presentation, timeline semaphores, dynamic rendering, synchronization2, maintenance4, shader demote to helper invocation, logic operations and precise occlusion queries.";
                 return -2;
             }
 
@@ -163,7 +164,7 @@ namespace PX86.XBOXEmulator.GPU
                 pNext = optionalFeatures, extendedDynamicState2LogicOp = dynamicLogicOp
             };
             if (dynamicLogicOp) optionalFeatures = &dynamic2Features;
-            var features13 = new VkPhysicalDeviceVulkan13Features { pNext = optionalFeatures, dynamicRendering = true, synchronization2 = true, maintenance4 = true };
+            var features13 = new VkPhysicalDeviceVulkan13Features { pNext = optionalFeatures, dynamicRendering = true, synchronization2 = true, maintenance4 = true, shaderDemoteToHelperInvocation = true };
             var features12 = new VkPhysicalDeviceVulkan12Features { timelineSemaphore = true, pNext = &features13 };
             var features = new VkPhysicalDeviceFeatures2
             {

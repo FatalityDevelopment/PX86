@@ -38,6 +38,8 @@ namespace PX86.N64Emulator
                 internal readonly int MaximumFunctionCount;
                 internal int FunctionCount;
                 internal IntPtr GrowableFunctionTable;
+                // Its pages are there; a closed game's slabs gave them back (ReleaseMemory).
+                internal bool Committed = true;
 
                 // Which pooled CPU group owns the slab (PoolGroupEe / PoolGroupIop), or -1 for
                 // the permanent images (chains, routines) that live for the whole process.
@@ -66,72 +68,15 @@ namespace PX86.N64Emulator
             private static int slabCount;
             // The slab being filled, per owner: [0] permanent, [1 + group] each group.
             private static readonly ExecutableSlab[] currentSlabs = new ExecutableSlab[4];
-            // Reset groups return their committed slabs here for reuse by the next group
+            // Reset groups return their slabs here for reuse by the next group
             // that fits. Rearm resets placement and unwind-registration state.
             private static readonly System.Collections.Generic.List<ExecutableSlab> releasedSlabs =
                 new System.Collections.Generic.List<ExecutableSlab>();
-            // Place and region records a released group gave back, reused before new ones.
+            // Place records a released group gave back, reused before new ones.
             private static int[] freePooledSlots = new int[256];
             private static int freePooledSlotCount;
-            private static int[] freeRegions = new int[256];
-            private static int freeRegionCount;
             private static IntPtr executableArenaBase;
             private static int executableArenaUsed;
-
-            // Which call site emitted each block, so a native hang can be named from its RIP
-            // (NativeHangLocator). Written only when code is allocated, never on a run path;
-            // the file name is the compile-time caller constant, so nothing is formatted here.
-            private const int MaximumNativeRegions = 131072;
-            private const int MaximumEeAttributionInstructions = 4 * 1024 * 1024;
-            private static readonly int[] eeAttributionIndices = new int[MaximumEeAttributionInstructions];
-            private static readonly int[] eeAttributionOffsets = new int[MaximumEeAttributionInstructions];
-            private static int eeAttributionUsed;
-            private static long[] regionStart = new long[MaximumNativeRegions];
-            private static long[] regionEnd = new long[MaximumNativeRegions];
-            private static string[] regionFile = new string[MaximumNativeRegions];
-            private static int[] regionLine = new int[MaximumNativeRegions];
-            private static string[] regionName = new string[MaximumNativeRegions];
-            private static int[][] regionPairOffsets = new int[MaximumNativeRegions][];
-            // Diagnostic: when set, regionPairOffsets holds named entry points inside the
-            // block (a chain image's dispatch, routines, exits) rather than pair offsets.
-            private static string[][] regionLabelNames = new string[MaximumNativeRegions][];
-            // EE blocks (Ctrl+F10 attribution): guest base address, head index and the
-            // retained instructions' cache indices; regionPairOffsets holds their code offsets.
-            private static uint[] regionEeBase = new uint[MaximumNativeRegions];
-            // The attribution slice a region owns (it keeps it across reuse by later blocks).
-            private static int[] regionEeCapacity = new int[MaximumNativeRegions];
-            private static int[] regionEeHead = new int[MaximumNativeRegions];
-            private static int[] regionEeStarts = new int[MaximumNativeRegions];
-            private static int[] regionEeCounts = new int[MaximumNativeRegions];
-            private static int regionCount;
-
-            private static int RecordRegion(IntPtr entry, int length, string file, int line)
-            {
-                int region;
-                if (freeRegionCount != 0)
-                {
-                    // A released record: its attribution slice (regionEeStarts/Capacity)
-                    // stays with it and is reused by whatever is named here next.
-                    region = freeRegions[--freeRegionCount];
-                }
-                else
-                {
-                    if (regionCount >= MaximumNativeRegions)
-                        throw new InvalidOperationException("EE native JIT region capacity exhausted.");
-                    region = regionCount++;
-                    regionEeStarts[region] = 0;
-                    regionEeCapacity[region] = 0;
-                }
-                regionStart[region] = entry.ToInt64();
-                regionEnd[region] = entry.ToInt64() + length;
-                regionFile[region] = file;
-                regionLine[region] = line;
-                regionName[region] = null;
-                regionPairOffsets[region] = null;
-                regionLabelNames[region] = null;
-                regionEeCounts[region] = 0;
-                return region;
-            }
 
             // ---- Keyed block pool (EE and IOP compiled blocks) ----------------------
             // A compiled block is named by its key: the CPU's cache and the head index. Its
@@ -143,8 +88,8 @@ namespace PX86.N64Emulator
             // cleared when the head is invalidated, and a CPU compiles only on its own thread
             // between blocks -- so a block is never rewritten while anything can run or reach
             // it. The two CPUs keep separate free lists, so memory never changes hands between
-            // threads. Each place keeps its RUNTIME_FUNCTION and region (same start address,
-            // so both tables stay sorted); only their end and unwind fields are rewritten.
+            // threads. Each place keeps its RUNTIME_FUNCTION (same start address,
+            // so the table stays sorted); only its end and unwind fields are rewritten.
             // The N64's pooled CPU groups: the VR4300's blocks use the keyed pool's
             // primary group (named Ee in the shared allocator code), the RSP's the second.
             public const int PoolGroupEe = 0;
@@ -161,7 +106,6 @@ namespace PX86.N64Emulator
                 internal int Capacity;
                 internal ExecutableSlab Slab;
                 internal int Function;
-                internal int Region;
                 internal long Key;
                 internal int Group;
             }
@@ -186,9 +130,7 @@ namespace PX86.N64Emulator
             /// code at the returned entry and the unwind info at <paramref name="unwindAt"/>.
             /// </summary>
             public static IntPtr PlacePooledBlock(long key, int group, int codeLength, int unwindLength,
-                out IntPtr unwindAt, out int capacity,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+                out IntPtr unwindAt, out int capacity)
             {
                 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 if (windows && unwindLength <= 0)
@@ -209,7 +151,7 @@ namespace PX86.N64Emulator
                     if (slot < 0)
                         slot = TakeFreePooled(group, need);
                     if (slot < 0)
-                        slot = NewPooled(group, codeLength, unwindLength, windows, file, line);
+                        slot = NewPooled(group, codeLength, unwindLength, windows);
 
                     ref PooledBlock block = ref pooled[slot];
                     block.Key = key;
@@ -223,15 +165,6 @@ namespace PX86.N64Emulator
                         runtimeFunction[1] = unchecked((uint)(codeOffset + codeLength));
                         runtimeFunction[2] = unchecked((uint)unwindOffset);
                     }
-
-                    int region = block.Region;
-                    regionEnd[region] = block.Entry.ToInt64() + codeLength;
-                    regionFile[region] = file;
-                    regionLine[region] = line;
-                    regionName[region] = null;
-                    regionPairOffsets[region] = null;
-                    regionLabelNames[region] = null;
-                    regionEeCounts[region] = 0;
 
                     unwindAt = windows ? IntPtr.Add(block.Slab.Base, unwindOffset) : IntPtr.Zero;
                     capacity = block.Capacity;
@@ -254,9 +187,7 @@ namespace PX86.N64Emulator
             /// <paramref name="oldSlot"/> (the head's previous place, or -1) is parked.
             /// </summary>
             public static IntPtr PlaceEeBlock(int oldSlot, int codeLength, int unwindLength,
-                out IntPtr unwindAt, out int slot, out int region, out int capacity,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+                out IntPtr unwindAt, out int slot, out int capacity)
             {
                 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 if (windows && unwindLength <= 0)
@@ -271,7 +202,7 @@ namespace PX86.N64Emulator
                         ParkEeBlock(oldSlot);
                     slot = TakeFreePooled(PoolGroupEe, need);
                     if (slot < 0)
-                        slot = NewPooled(PoolGroupEe, codeLength, unwindLength, windows, file, line);
+                        slot = NewPooled(PoolGroupEe, codeLength, unwindLength, windows);
 
                     ref PooledBlock block = ref pooled[slot];
                     block.Key = 1;   // in use (EE places are not keyed)
@@ -285,15 +216,6 @@ namespace PX86.N64Emulator
                         runtimeFunction[2] = unchecked((uint)unwindOffset);
                     }
 
-                    region = block.Region;
-                    regionEnd[region] = block.Entry.ToInt64() + codeLength;
-                    regionFile[region] = file;
-                    regionLine[region] = line;
-                    regionName[region] = null;
-                    regionPairOffsets[region] = null;
-                    regionLabelNames[region] = null;
-                    regionEeCounts[region] = 0;
-
                     unwindAt = windows ? IntPtr.Add(block.Slab.Base, unwindOffset) : IntPtr.Zero;
                     capacity = block.Capacity;
                     return block.Entry;
@@ -306,16 +228,14 @@ namespace PX86.N64Emulator
             /// code whose old copy may still be on a stack when it is recompiled.
             /// </summary>
             public static IntPtr PlaceGroupBlock(int group, int codeLength, int unwindLength,
-                out IntPtr unwindAt, out int capacity,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+                out IntPtr unwindAt, out int capacity)
             {
                 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 if (windows && unwindLength <= 0)
                     throw new InvalidOperationException("JITx86 Windows block has no unwind metadata.");
                 lock (AllocationLock)
                 {
-                    int slot = NewPooled(group, codeLength, unwindLength, windows, file, line);
+                    int slot = NewPooled(group, codeLength, unwindLength, windows);
                     ref PooledBlock block = ref pooled[slot];
                     block.Key = 1;   // in use until the group is released
                     int codeOffset = (int)(block.Entry.ToInt64() - block.Slab.Base.ToInt64());
@@ -398,22 +318,6 @@ namespace PX86.N64Emulator
                             slabs[kept++] = slab;
                             continue;
                         }
-                        // Every region named inside the slab (pooled places and raw images).
-                        long slabStart = slab.Base.ToInt64(), slabEnd = slabStart + slab.Size;
-                        for (int region = 0; region < regionCount; region++)
-                        {
-                            if (regionStart[region] < slabStart || regionStart[region] >= slabEnd)
-                                continue;
-                            regionStart[region] = 0;
-                            regionEnd[region] = 0;
-                            regionName[region] = null;
-                            regionPairOffsets[region] = null;
-                            regionLabelNames[region] = null;
-                            regionEeCounts[region] = 0;
-                            if (freeRegionCount == freeRegions.Length)
-                                System.Array.Resize(ref freeRegions, freeRegions.Length * 2);
-                            freeRegions[freeRegionCount++] = region;
-                        }
                         if (windows && slab.GrowableFunctionTable != IntPtr.Zero)
                             RtlDeleteGrowableFunctionTable(slab.GrowableFunctionTable);
                         slab.GrowableFunctionTable = IntPtr.Zero;
@@ -432,9 +336,6 @@ namespace PX86.N64Emulator
             {
                 ref PooledBlock block = ref pooled[slot];
                 block.Key = -1;
-                int region = block.Region;
-                regionEeCounts[region] = 0;
-                regionEnd[region] = regionStart[region];
                 pooledFree[block.Group * 32 + System.Numerics.BitOperations.Log2((uint)block.Capacity)].Add(slot);
             }
 
@@ -458,7 +359,7 @@ namespace PX86.N64Emulator
                 return -1;
             }
 
-            private static int NewPooled(int group, int codeLength, int unwindLength, bool windows, string file, int line)
+            private static int NewPooled(int group, int codeLength, int unwindLength, bool windows)
             {
                 ExecutableSlab slab = AcquireSlab(codeLength, unwindLength, windows, group);
                 int codeOffset = AlignUp(slab.Used, CodeAlignment);
@@ -467,7 +368,6 @@ namespace PX86.N64Emulator
                     ? AlignUp(unwindOffset + unwindLength, CodeAlignment)
                     : AlignUp(codeOffset + codeLength, CodeAlignment);
                 IntPtr entry = IntPtr.Add(slab.Base, codeOffset);
-                int newRegion = RecordRegion(entry, codeLength, file, line);
                 int function = -1;
                 if (windows)
                 {
@@ -491,181 +391,10 @@ namespace PX86.N64Emulator
                     Capacity = endOffset - codeOffset,
                     Slab = slab,
                     Function = function,
-                    Region = newRegion,
                     Key = -1,
                     Group = group,
                 };
                 return slot;
-            }
-
-            /// <summary>
-            /// Names a chain image's entry points for the profile: a sample inside the block
-            /// is reported as the nearest label at or below it. Written once per chain build.
-            /// </summary>
-            public static void NameRegionLabels(IntPtr entry, string name, string[] labels, int[] offsets)
-            {
-                lock (AllocationLock)
-                {
-                    long address = entry.ToInt64();
-                    for (int i = regionCount - 1; i >= 0; i--)
-                    {
-                        if (regionStart[i] != address)
-                            continue;
-                        regionName[i] = name;
-                        regionPairOffsets[i] = offsets;
-                        regionLabelNames[i] = labels;
-                        return;
-                    }
-                }
-            }
-
-            /// <summary>
-            /// Names an allocated block for the hang report. <paramref name="pairOffsets"/>,
-            /// when given, is each pair's code offset in the block (-1 for pairs not in it).
-            /// </summary>
-            public static void NameRegion(IntPtr entry, string name, int[] pairOffsets)
-            {
-                lock (AllocationLock)
-                {
-                    long address = entry.ToInt64();
-                    for (int i = regionCount - 1; i >= 0; i--)
-                    {
-                        if (regionStart[i] != address)
-                            continue;
-                        regionName[i] = name;
-                        regionPairOffsets[i] = pairOffsets;
-                        return;
-                    }
-                }
-            }
-
-            /// <summary>
-            /// Names a compiled EE block for the profile: guest PC of its head, and per guest
-            /// instruction (cache index -> PC) the offset of its first emitted byte.
-            /// </summary>
-            public static void NameEeBlock(int region, uint baseAddress, int headIndex, ReadOnlySpan<int> indices, ReadOnlySpan<int> offsets)
-            {
-                if (indices.Length != offsets.Length)
-                    throw new InvalidOperationException("EE native JIT attribution arrays are mismatched.");
-                lock (AllocationLock)
-                {
-                    // The place's own region: a recycled place's region is anywhere in the
-                    // table, so it is named directly, never searched for.
-                    for (int i = region; i == region && (uint)i < (uint)regionCount; i++)
-                    {
-                        // A pooled block reuses its region's slice when the new block fits it.
-                        int offset = regionEeStarts[i];
-                        if (indices.Length > regionEeCapacity[i])
-                        {
-                            if (indices.Length > eeAttributionIndices.Length - eeAttributionUsed)
-                                throw new InvalidOperationException("EE native JIT attribution capacity exhausted.");
-                            offset = eeAttributionUsed;
-                            eeAttributionUsed += indices.Length;
-                            regionEeCapacity[i] = indices.Length;
-                        }
-                        for (int j = 0; j < indices.Length; j++)
-                        {
-                            eeAttributionIndices[offset + j] = indices[j];
-                            eeAttributionOffsets[offset + j] = offsets[j];
-                        }
-                        regionEeBase[i] = baseAddress;
-                        regionEeHead[i] = headIndex;
-                        regionEeStarts[i] = offset;
-                        regionEeCounts[i] = indices.Length;
-                        return;
-                    }
-                }
-            }
-
-            public static bool InArena(long address) =>
-                executableArenaBase != IntPtr.Zero &&
-                address >= executableArenaBase.ToInt64() &&
-                address < executableArenaBase.ToInt64() + ExecutableArenaSize;
-
-            /// <summary>Describes the emitted block holding <paramref name="address"/>.</summary>
-            public static string DescribeAddress(long address)
-            {
-                lock (AllocationLock)
-                {
-                    for (int i = regionCount - 1; i >= 0; i--)
-                    {
-                        if (address < regionStart[i] || address >= regionEnd[i])
-                            continue;
-                        long offset = address - regionStart[i];
-                        int eeCount = regionEeCounts[i];
-                        if (eeCount != 0)
-                        {
-                            uint eeBase = regionEeBase[i];
-                            string block = $"EE block 0x{((uint)regionEeHead[i] << 2) | eeBase:X8}";
-                            int atStart = regionEeStarts[i];
-                            int best = -1, bestAt = -1;
-                            for (int k = 0; k < eeCount; k++)
-                            {
-                                int at = eeAttributionOffsets[atStart + k];
-                                if (at >= 0 && at <= offset && at > bestAt)
-                                {
-                                    best = k;
-                                    bestAt = at;
-                                }
-                            }
-                            if (best >= 0)
-                                return $"{block} +0x{offset:X} (at 0x{((uint)eeAttributionIndices[atStart + best] << 2) | eeBase:X8} +0x{offset - bestAt:X})";
-                            return $"{block} +0x{offset:X} (at block entry/exit code +0x0)";
-                        }
-                        string where = regionName[i] ??
-                            (System.IO.Path.GetFileName(regionFile[i] ?? "?") + ":" + regionLine[i]);
-                        int[] pairs = regionPairOffsets[i];
-                        if (pairs != null)
-                        {
-                            int bestPair = -1, bestOffset = -1;
-                            for (int p = 0; p < pairs.Length; p++)
-                                if (pairs[p] >= 0 && pairs[p] <= offset && pairs[p] > bestOffset)
-                                {
-                                    bestPair = p;
-                                    bestOffset = pairs[p];
-                                }
-                            if (bestPair >= 0 && regionLabelNames[i] != null)
-                                return $"{where} +0x{offset:X} (at {regionLabelNames[i][bestPair]} +0x{offset - bestOffset:X})";
-                            if (bestPair >= 0)
-                                return $"{where} +0x{offset:X} (pair 0x{bestPair * 8:X4} +0x{offset - bestOffset:X})";
-                        }
-                        return $"{where} +0x{offset:X}";
-                    }
-                }
-                return InArena(address) ? "JIT arena, unrecorded block" : null;
-            }
-
-            /// <summary>
-            /// Profile-time only: the guest words of the compiled EE block the profile names
-            /// <paramref name="block"/>, in emitted order with each one's x64 offset, so a
-            /// hot block can be compiled offline without a RAM dump.
-            /// </summary>
-            public static void AppendEeBlockWords(System.Text.StringBuilder sb, string block)
-            {
-                lock (AllocationLock)
-                {
-                    for (int i = regionCount - 1; i >= 0; i--)
-                    {
-                        int eeCount = regionEeCounts[i];
-                        if (eeCount == 0)
-                            continue;
-                        uint eeBase = regionEeBase[i];
-                        if ($"EE block 0x{((uint)regionEeHead[i] << 2) | eeBase:X8}" != block)
-                            continue;
-                        bool inRam = (eeBase & 0x1FFFFFFFu) < 0x02000000u;
-                        int atStart = regionEeStarts[i];
-                        sb.AppendLine($"--- {block}: {eeCount} instructions, {regionEnd[i] - regionStart[i]} bytes x64");
-                        for (int k = 0; k < eeCount; k++)
-                        {
-                            int index = eeAttributionIndices[atStart + k];
-                            string word = inRam && (uint)index < (uint)PX86.N64Emulator.Memory.RAM.RDRAM.Length
-                                ? PX86.N64Emulator.Memory.RAM.RDRAM[index].ToString("X8") : "--------";
-                            int at = eeAttributionOffsets[atStart + k];
-                            sb.AppendLine($"  {((uint)index << 2) | eeBase:X8}  {word}  x64 +0x{at:X}");
-                        }
-                        return;
-                    }
-                }
             }
 
             [DllImport("kernel32", SetLastError = true)]
@@ -699,11 +428,9 @@ namespace PX86.N64Emulator
 
             // Compatibility path for the legacy native chain emitter. Its prologue is:
             // push RBX/RBP/RSI/RDI/R12/R13/R14/R15; sub RSP, 0x28.
-            public static IntPtr Allocate(byte[] code,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            public static IntPtr Allocate(byte[] code)
             {
-                return Allocate(code, LegacyChainWindowsUnwindInfo, file, line);
+                return Allocate(code, LegacyChainWindowsUnwindInfo);
             }
 
             private static readonly byte[] LegacyChainWindowsUnwindInfo =
@@ -726,9 +453,7 @@ namespace PX86.N64Emulator
 
 
 
-            public static IntPtr AllocateRaw(byte[] code,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            public static IntPtr AllocateRaw(byte[] code)
             {
                 if (code == null || code.Length == 0)
                     return IntPtr.Zero;
@@ -740,15 +465,12 @@ namespace PX86.N64Emulator
                     int codeOffset = AlignUp(slab.Used, CodeAlignment);
                     IntPtr entry = IntPtr.Add(slab.Base, codeOffset);
                     NativeHelpers.Copy(entry, code);
-                    RecordRegion(entry, code.Length, file, line);
                     slab.Used = AlignUp(codeOffset + code.Length, CodeAlignment);
                     return entry;
                 }
             }
 
-            public static IntPtr Allocate(byte[] code, byte[] windowsUnwindInfo,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            public static IntPtr Allocate(byte[] code, byte[] windowsUnwindInfo)
             {
                 if (code == null || code.Length == 0)
                     return IntPtr.Zero;
@@ -772,7 +494,6 @@ namespace PX86.N64Emulator
 
                     IntPtr entry = IntPtr.Add(slab.Base, codeOffset);
                     NativeHelpers.Copy(entry, code);
-                    RecordRegion(entry, code.Length, file, line);
 
                     if (windows)
                     {
@@ -790,9 +511,7 @@ namespace PX86.N64Emulator
 
             // The emitter's fixed workspace holds more than the block: place exactly the
             // live code and unwind bytes.
-            public static IntPtr Allocate(byte[] code, int codeLength, byte[] windowsUnwindInfo, int unwindInfoLength,
-                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
-                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            public static IntPtr Allocate(byte[] code, int codeLength, byte[] windowsUnwindInfo, int unwindInfoLength)
             {
                 if (code == null || codeLength <= 0)
                     return IntPtr.Zero;
@@ -813,7 +532,6 @@ namespace PX86.N64Emulator
 
                     IntPtr entry = IntPtr.Add(slab.Base, codeOffset);
                     NativeHelpers.Copy(code, (void*)entry, codeLength);
-                    RecordRegion(entry, codeLength, file, line);
 
                     if (windows)
                     {
@@ -884,6 +602,9 @@ namespace PX86.N64Emulator
                     slab = releasedSlabs[i];
                     releasedSlabs[i] = releasedSlabs[releasedSlabs.Count - 1];
                     releasedSlabs.RemoveAt(releasedSlabs.Count - 1);
+                    if (!slab.Committed)
+                        CommitSlab(slab.Base, slab.Size, windows);
+                    slab.Committed = true;
                     slab.Rearm(windows);
                     break;
                 }
@@ -922,6 +643,13 @@ namespace PX86.N64Emulator
                     throw new InvalidOperationException("JITx86 executable arena is full.");
 
                 IntPtr address = IntPtr.Add(executableArenaBase, arenaOffset);
+                CommitSlab(address, slabSize, windows);
+                executableArenaUsed = arenaOffset + slabSize;
+                return address;
+            }
+
+            private static void CommitSlab(IntPtr address, int slabSize, bool windows)
+            {
                 if (windows)
                 {
                     IntPtr committed = VirtualAlloc(address, (UIntPtr)(uint)slabSize, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -932,9 +660,26 @@ namespace PX86.N64Emulator
                 {
                     throw new InvalidOperationException("JITx86 executable arena protection failed.");
                 }
+            }
 
-                executableArenaUsed = arenaOffset + slabSize;
-                return address;
+            // The game closed: the pages of every slab its CPUs gave back (ReleaseGroup) go to the
+            // OS. The arena keeps their addresses, and the next compile that takes one commits it.
+            internal static void ReleaseMemory()
+            {
+                bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+                lock (AllocationLock)
+                {
+                    foreach (ExecutableSlab slab in releasedSlabs)
+                    {
+                        if (!slab.Committed)
+                            continue;
+                        if (windows)
+                            VirtualFree(slab.Base, (UIntPtr)(uint)slab.Size, MEM_DECOMMIT);
+                        else
+                            mprotect(slab.Base, (UIntPtr)(uint)slab.Size, PROT_NONE);
+                        slab.Committed = false;
+                    }
+                }
             }
 
             private static int AlignUp(int value, int alignment)
@@ -942,68 +687,11 @@ namespace PX86.N64Emulator
                 return (value + alignment - 1) & ~(alignment - 1);
             }
 
-        // One-shot Ctrl+F10 memory snapshot. Arena reservation is NOT committed memory.
-            internal static void AppendMemoryProfile(System.Text.StringBuilder sb)
-            {
-                lock (AllocationLock)
-                {
-                    long committed = 0, used = 0;
-                    for (int i = 0; i < slabCount; i++)
-                    {
-                        committed += slabs[i].Size;
-                        used += slabs[i].Used;
-                    }
-                    sb.AppendLine($"EE JIT x64 slabs: {slabCount:N0}; committed={committed / 1048576.0:N2} MiB; used={used / 1048576.0:N2} MiB; slack={(committed - used) / 1048576.0:N2} MiB");
-                    sb.AppendLine($"EE JIT x64 arena: {(executableArenaBase == IntPtr.Zero ? 0 : ExecutableArenaSize) / 1048576.0:N2} MiB reserved VIRTUAL address space (not fully committed)");
-                    sb.AppendLine($"EE JIT named native regions: {regionCount:N0} (metadata, not separate executable allocations)");
-                    long live = 0, free = 0;
-                    int liveCount = 0;
-                    for (int i = 0; i < pooledCount; i++)
-                    {
-                        if (pooled[i].Key == ReleasedKey) continue;
-                        if (pooled[i].Key == -1) free += pooled[i].Capacity;
-                        else { live += pooled[i].Capacity; liveCount++; }
-                    }
-                    sb.AppendLine($"Pooled EE/IOP blocks: {pooledCount - freePooledSlotCount:N0} places ({liveCount:N0} live = {live / 1048576.0:N2} MiB, {pooledCount - freePooledSlotCount - liveCount:N0} free = {free / 1048576.0:N2} MiB, reused before any new memory)");
-                }
-            }
-
             // Individual blocks are carved from process-lifetime slabs and cannot be released
             // independently. Existing callers may retain this compatibility method; invalidated
             // code remains unreachable through the cache exactly as before.
             public static void Free(IntPtr mem, int size)
             {
-            }
-
-            /// <summary>
-            /// Names code placed outside the slabs (a <see cref="ResettableArena"/>) for the
-            /// hang report and the profile. A block at an address already named is renamed
-            /// in place, so an arena that is reset and refilled does not grow the table.
-            /// </summary>
-            public static void NameArenaRegion(IntPtr entry, int length, string name, int[] pairOffsets)
-            {
-                lock (AllocationLock)
-                {
-                    long address = entry.ToInt64();
-                    for (int i = regionCount - 1; i >= 0; i--)
-                    {
-                        if (regionStart[i] != address)
-                            continue;
-                        regionEnd[i] = address + length;
-                        regionName[i] = name;
-                        regionPairOffsets[i] = pairOffsets;
-                        regionLabelNames[i] = null;
-                        return;
-                    }
-                    // Naming is diagnostic: past the table's headroom a block simply goes
-                    // unnamed rather than taking a slot the EE's own blocks need.
-                    if (regionCount >= MaximumNativeRegions - 4096)
-                        return;
-                    // A reused (released) record is not the last one: name the one returned.
-                    int region = RecordRegion(entry, length, "", 0);
-                    regionName[region] = name;
-                    regionPairOffsets[region] = pairOffsets;
-                }
             }
 
             /// <summary>

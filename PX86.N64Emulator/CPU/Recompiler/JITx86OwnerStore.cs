@@ -95,6 +95,15 @@ namespace PX86.N64Emulator
                 chunkIndex = -1;
                 chunkUsed = ChunkBytes;
             }
+
+            // The game closed: the chunks go too.
+            internal void ReleaseMemory()
+            {
+                ReleaseAll();
+                for (int i = 0; i < chunkCount; i++)
+                    NativeMemory.AlignedFree((void*)chunks[i]);
+                chunkCount = 0;
+            }
         }
     }
 }

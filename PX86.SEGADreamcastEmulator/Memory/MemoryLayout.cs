@@ -22,6 +22,12 @@ namespace PX86.SEGADreamcastEmulator.Memory
         public static readonly int SH4_BREAKPOINTS = (ARM7_XCACHE + ARM7_ICACHE_ENTRIES * sizeof(ARM7.ARM7.XCacheEntry) + 63) & ~63;
         public static readonly int ARM7_BREAKPOINTS = (SH4_BREAKPOINTS + SH4_ICACHE_ENTRIES * sizeof(BreakpointEntry) + 63) & ~63;
 
-        public static readonly nuint TOTAL = (nuint)(ARM7_BREAKPOINTS + ARM7_ICACHE_ENTRIES * sizeof(BreakpointEntry));
+        // The tile accelerator's two render contexts.
+        public static readonly int RENDER_CONTEXTS = (ARM7_BREAKPOINTS + ARM7_ICACHE_ENTRIES * sizeof(BreakpointEntry) + 63) & ~63;
+
+        // Guest instructions of the compiled blocks, for the profile's names.
+        public static readonly int SH4_ATTRIBUTION = (RENDER_CONTEXTS + 2 * PVR.PVR.RenderContext.Bytes + 63) & ~63;
+
+        public static readonly nuint TOTAL = (nuint)(SH4_ATTRIBUTION + SH4.JITx86.JITx86ExecutableMemory.AttributionBytes);
     }
 }

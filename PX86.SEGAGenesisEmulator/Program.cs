@@ -466,6 +466,9 @@ namespace PX86.SEGAGenesisEmulator
                     double seconds = (now - rateTimestamp) / (double)Stopwatch.Frequency;
                     double fps = (renderer.PresentedFrames - rateFrames) / seconds;
                     double vbs = (hw.vdp.Frames - rateVBlanks) / seconds;
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("M68000", Math.Max(0, m68000.runState->Count - rateM68000) / seconds / 1_000_000.0, "MIPS"),
+                            ("Z80", Math.Max(0, z80.runState->Count - rateZ80) / seconds / 1_000_000.0, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (measure)

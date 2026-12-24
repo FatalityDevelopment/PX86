@@ -53,22 +53,9 @@ namespace PX86.GCEmulator.Gekko
                     }
 
                     execRAM = tlb.tableHandles[mapping.backingIndex].backing32;
-                    ICache = RegionCaches[mapping.backingIndex];
-                    XCache = RegionXCaches[mapping.backingIndex];
                     selectedCodePointer = execRAM;
                     selectedCodeLength = tlb.tableHandles[mapping.backingIndex].words;
-                    selectedInstructionPointer = mapping.backingIndex switch
-                    {
-                        0 => GEKKO_RAM_Cache,
-                        1 => GEKKO_ROM_Cache,
-                        _ => GEKKO_LOCKED_Cache
-                    };
-                    selectedExecutionPointer = mapping.backingIndex switch
-                    {
-                        0 => GEKKO_RAM_XCache,
-                        1 => GEKKO_ROM_XCache,
-                        _ => GEKKO_LOCKED_XCache
-                    };
+                    SelectCaches(mapping.backingIndex);
                     runState->BaseAddress = mapping.vBase;
                     runState->GlobalIndex = (address - mapping.vBase) >> 2;
                     runState->ExecPage = runState->GlobalIndex >> 10;
@@ -104,7 +91,7 @@ namespace PX86.GCEmulator.Gekko
 
                 if (BreakpointCount != 0)
                 {
-                    BreakpointEntry* breakpoint = Breakpoints + (selectedInstructionPointer + runState->GlobalIndex - GEKKO_RAM_Cache);
+                    BreakpointEntry* breakpoint = Breakpoints + selectedFirstWord + runState->GlobalIndex;
                     if (breakpoint->OpType != 0)
                     {
                         if ((breakpoint->Flags & (byte)BPFlags.RemoteCallback) == 0)
@@ -119,8 +106,8 @@ namespace PX86.GCEmulator.Gekko
                         traceRepeat = 1;
                     }
                 }
-                ref Assembly.ICacheEntry instruction = ref selectedInstructionPointer[runState->GlobalIndex];
-                ref XCacheEntry execution = ref selectedExecutionPointer[runState->GlobalIndex];
+                ref Assembly.ICacheEntry instruction = ref ICache != null ? ref ICache[runState->GlobalIndex] : ref stepInstruction;
+                ref XCacheEntry execution = ref XCache != null ? ref XCache[runState->GlobalIndex] : ref stepExecution;
 
                 if (instruction.Width != 4 || instruction.Raw32 != raw32)
                 {
@@ -132,7 +119,10 @@ namespace PX86.GCEmulator.Gekko
                         cyclesRan++;
                         continue;
                     }
-                    if (Assembly.FetchRegs(raw32, index, &selectedInstructionPointer[runState->GlobalIndex]) != 4)
+                    int width;
+                    fixed (Assembly.ICacheEntry* decoded = &instruction)
+                        width = Assembly.FetchRegs(raw32, index, decoded);
+                    if (width != 4)
                     {
                         LastError = $"Gekko failed to decode instruction 0x{raw32:X8} at 0x{runState->BaseAddress + (runState->GlobalIndex << 2):X8}.";
                         return HardwareUnavailable;

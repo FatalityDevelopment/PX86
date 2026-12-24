@@ -78,10 +78,13 @@ namespace PX86.PS2Emulator.HWController
         private static readonly System.Runtime.InteropServices.GCHandle hwRegsPin =
             System.Runtime.InteropServices.GCHandle.Alloc(RAM.HW_REGS, System.Runtime.InteropServices.GCHandleType.Pinned);
 
-        private const int GifPathRingCapacity = 1 << 20;
-        private readonly QwordRing path1Queue = new QwordRing(GifPathRingCapacity);
-        private readonly QwordRing path2Queue = new QwordRing(GifPathRingCapacity);
-        private readonly QwordRing path3Queue = new QwordRing(GifPathRingCapacity);
+        // In qwords. PATH1 admits a kick (VU1 memory, 1024 qwords at most) only below 16 waiting;
+        // PATH2 likewise, but one DIRECT is up to 65536 qwords; PATH3 takes a whole DMA chain
+        // while it is masked, and has no such bound.
+        private const int Path1RingCapacity = 1 << 16, Path2RingCapacity = 1 << 17, Path3RingCapacity = 1 << 20;
+        private readonly QwordRing path1Queue = new QwordRing(Path1RingCapacity);
+        private readonly QwordRing path2Queue = new QwordRing(Path2RingCapacity);
+        private readonly QwordRing path3Queue = new QwordRing(Path3RingCapacity);
         private bool path3FinishAfterDrain { get => runState->Path3FinishAfterDrain != 0; set => runState->Path3FinishAfterDrain = value ? 1 : 0; }
 
         private readonly struct QueuedQword

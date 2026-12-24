@@ -70,7 +70,9 @@ namespace PX86.GCEmulator.Memory
         // range is not known or the access is rare), so every observer sees
         // exactly the RAM contents the synchronous copy produced.
         public static int GpuPendingCopies;
-        public static readonly byte[] GpuPendingPages = new byte[GX_RAM_PAGE_COUNT];
+        public static readonly byte[] GpuPendingPages = GC.AllocateArray<byte>(GX_RAM_PAGE_COUNT, pinned: true);
+        internal static readonly nint GpuPendingPagesPointer =
+            System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(GpuPendingPages, 0);
         public static Func<int>? GpuCopyResolver;
         // First error of a resolution made outside the renderer; the renderer
         // reports it at its next Advance.

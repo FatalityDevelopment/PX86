@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout, ControllerPort }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
 
         private sealed class Row
         {
@@ -52,6 +52,7 @@ namespace PX86.Menus.ConsoleSettings
             public int Maximum = 100;
             public int Top = -1;
             public int Height = 33;
+            public int Columns = 1;
             // The text its line count was measured for, at which size, and the count.
             public (string Text, int Width, int Font, int Lines) Wrapped = (string.Empty, 0, 0, 1);
         }
@@ -127,6 +128,16 @@ namespace PX86.Menus.ConsoleSettings
                 Options = options, ScreenLayouts = layouts, Height = 245 });
         }
 
+        // One small screen with a place to click for each option, in reading order without the centre.
+        // The check box on its left turns the row's feature on; the positions follow it.
+        protected void ScreenPosition(string enabledKey, string enabledLabel, string key, string label, string initial, string[] options)
+        {
+            Register(enabledKey, "0");
+            Register(key, initial);
+            AddRow(new Row { Type = Kind.ScreenPosition, Key = enabledKey, Label = enabledLabel, AuxKey = key, Hint = label,
+                Options = options, Height = 86 });
+        }
+
         // Collapsed selector. Section headers are display-only; no value is written for them.
         protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null)
         {
@@ -196,11 +207,19 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         // Native PX86-rendered checked list; the keys are stable console IDs.
-        protected void CheckList(string label, (string Label, string Key)[] items)
+        protected void CheckList(string label, (string Label, string Key)[] items, Func<bool>? enabled = null, string[]? initial = null, int columns = 1)
         {
-            foreach (var (_, key) in items) Register(key, "0");
-            AddRow(new Row { Type = Kind.CheckList, Label = label, Bindings = items,
-                Height = 33 + items.Length * 28 });
+            foreach (var (_, key) in items) Register(key, initial != null && initial.Contains(key) ? "1" : "0");
+            AddRow(new Row { Type = Kind.CheckList, Label = label, Bindings = items, EnabledWhen = enabled,
+                Columns = columns, Height = 33 + CheckLines(items.Length, columns) * 28 });
+        }
+
+        // A check list fills its first column, then the next.
+        private static int CheckLines(int items, int columns) => (items + columns - 1) / columns;
+        private static (float X, float Y) CheckItem(Row row, float y, int index)
+        {
+            int lines = CheckLines(row.Bindings.Length, row.Columns);
+            return (66 + index / lines * (390f / row.Columns), y + 33 + index % lines * 28);
         }
 
         protected void SetCheckList(string label, (string Label, string Key)[] items)
@@ -209,7 +228,7 @@ namespace PX86.Menus.ConsoleSettings
             if (row == null) return;
             foreach (var (_, key) in items) Register(key, "0");
             row.Bindings = items;
-            row.Height = 33 + items.Length * 28;
+            row.Height = 33 + CheckLines(items.Length, row.Columns) * 28;
             Layout();
         }
 
@@ -448,6 +467,16 @@ namespace PX86.Menus.ConsoleSettings
         private float textScaleX = 2, textScaleY = 2;
         private static string NoteText(Row row) => row.Caption?.Invoke() ?? row.Label;
 
+        // A check box with its caption, for the highlight and the pointer: no wider than what is drawn.
+        private UIRect CheckBounds(float box, float text, float y, float height, string caption, int font)
+        {
+            int size = Math.Max(10, (int)Math.Round(font * textScaleY));
+            if (!captionWidths.TryGetValue((caption, size), out int width))
+                captionWidths[(caption, size)] = width = UserInterface.MeasureHostText(caption, size)[^1];
+            return new UIRect(box - 5, y, text + width / textScaleX + 6 - (box - 5), height);
+        }
+        private readonly Dictionary<(string Caption, int Size), int> captionWidths = new();
+
         private int WrappedLines(Row row, string text, int width, int font)
         {
             int pixelWidth = (int)(width * textScaleX), pixelFont = Math.Max(10, (int)Math.Round(font * textScaleY));
@@ -585,14 +614,17 @@ namespace PX86.Menus.ConsoleSettings
                     canvas.DrawText(row.Label, new UIRect(51, y + 6, 390, 20), 11, false, SecondaryText, true);
                     for (int i = 0; i < row.Bindings.Length; i++)
                     {
-                        float itemY = y + 33 + i * 28;
-                        DrawCheck(canvas, new UIRect(66, itemY + 4, 16, 16), IsOn(row.Bindings[i].Key), enabled);
-                        canvas.DrawText(row.Bindings[i].Label, new UIRect(91, itemY + 2, 346, 22), 11, false,
+                        var (itemX, itemY) = CheckItem(row, y, i);
+                        DrawCheck(canvas, new UIRect(itemX, itemY + 4, 16, 16), IsOn(row.Bindings[i].Key), enabled);
+                        canvas.DrawText(row.Bindings[i].Label, new UIRect(itemX + 25, itemY + 2, 390f / row.Columns - 40, 22), 11, false,
                             enabled ? SecondaryText : MutedText, true);
                     }
                     return;
                 case Kind.ScreenLayout:
                     DrawScreenLayouts(canvas, row, y, enabled);
+                    return;
+                case Kind.ScreenPosition:
+                    DrawScreenPositions(canvas, row, y);
                     return;
                 case Kind.ActionButtons:
                     DrawActionButtons(canvas, row, y, enabled);
@@ -759,6 +791,31 @@ namespace PX86.Menus.ConsoleSettings
                         enabled ? MainText : MutedText);
                 }
             }
+        }
+
+        private static UIRect PositionScreen(float y) => new(302, y + 7, 128, 72);
+
+        private static UIRect ScreenPositionBounds(float y, int index)
+        {
+            UIRect screen = PositionScreen(y);
+            const float width = 32, height = 14, edge = 6;
+            int cell = index + (index >= 4 ? 1 : 0);
+            return new(screen.X + edge + (cell % 3) * (screen.Width - 2 * edge - width) / 2,
+                screen.Y + edge + (cell / 3) * (screen.Height - 2 * edge - height) / 2, width, height);
+        }
+
+        private void DrawScreenPositions(UIRenderContext canvas, Row row, float y)
+        {
+            bool enabled = IsOn(row.Key);
+            canvas.DrawTextRight(row.Label + ":", LabelBounds(y), 11, false, SecondaryText);
+            DrawCheck(canvas, new UIRect(164, y + 9, 16, 16), enabled, true);
+            canvas.DrawText("Enabled", new UIRect(186, y + 6, 50, 22), 11, false, SecondaryText, true);
+            canvas.DrawTextRight(row.Hint + ":", new UIRect(236, y + 2, 58, 31), 11, false, enabled ? SecondaryText : MutedText);
+            UIRect screen = PositionScreen(y);
+            canvas.Fill(screen, ButtonEdge, 4);
+            canvas.Fill(new UIRect(screen.X + 1.5f, screen.Y + 1.5f, screen.Width - 3, screen.Height - 3), Field, 3);
+            for (int i = 0; i < row.Options.Length; i++)
+                canvas.Fill(ScreenPositionBounds(y, i), Value(row.AuxKey) != row.Options[i] ? Divider : enabled ? Accent : ButtonEdge, 2);
         }
 
         private static void DrawActionButtons(UIRenderContext canvas, Row row, float y, bool enabled)
@@ -1058,7 +1115,7 @@ namespace PX86.Menus.ConsoleSettings
                         Set(row.Key, IsOn(row.Key) ? "0" : "1");
                         return true;
                     case Kind.HexOverride:
-                        if (px >= 381) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
+                        if (px >= 379) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
                         else BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.ScreenLayout:
@@ -1066,6 +1123,19 @@ namespace PX86.Menus.ConsoleSettings
                         {
                             if (!Contains(ScreenLayoutBounds(rowY, option), px, py)) continue;
                             Set(row.Key, row.Options[option]);
+                            break;
+                        }
+                        return true;
+                    case Kind.ScreenPosition:
+                        if (px < PositionScreen(rowY).X)
+                        {
+                            Set(row.Key, IsOn(row.Key) ? "0" : "1");
+                            return true;
+                        }
+                        for (int option = 0; option < row.Options.Length; option++)
+                        {
+                            if (!Contains(ScreenPositionBounds(rowY, option), px, py)) continue;
+                            Set(row.AuxKey, row.Options[option]);
                             break;
                         }
                         return true;
@@ -1100,7 +1170,7 @@ namespace PX86.Menus.ConsoleSettings
                         BeginEdit(canvas, row, px, rowY, px < 279 ? row.Key : row.AuxKey);
                         return true;
                     case Kind.IPv4Override:
-                        if (px >= 370) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
+                        if (px >= 366) Set(row.AuxKey, IsOn(row.AuxKey) ? "0" : "1");
                         else
                         {
                             for (int octet = 0; octet < 4; octet++)
@@ -1119,7 +1189,7 @@ namespace PX86.Menus.ConsoleSettings
                         else BeginEdit(canvas, row, px, rowY);
                         return true;
                     case Kind.ActionToggle:
-                        if (px >= 283) Set(row.Key, IsOn(row.Key) ? "0" : "1");
+                        if (px >= 282) Set(row.Key, IsOn(row.Key) ? "0" : "1");
                         return true;
                     case Kind.Dropdown:
                         if (row.Callback != null && px >= 392) { row.Callback(); return false; }
@@ -1177,11 +1247,12 @@ namespace PX86.Menus.ConsoleSettings
                         }
                         return true;
                     case Kind.CheckList:
-                        int checkIndex = (int)((py - rowY - 33) / 28);
-                        if (py >= rowY + 33 && checkIndex >= 0 && checkIndex < row.Bindings.Length)
+                        foreach (var (item, bounds) in PartsOf(row, rowY))
                         {
-                            string checkKey = row.Bindings[checkIndex].Key;
+                            if (!Contains(bounds, px, py)) continue;
+                            string checkKey = row.Bindings[item].Key;
                             Set(checkKey, IsOn(checkKey) ? "0" : "1");
+                            break;
                         }
                         return true;
                     case Kind.EntryList:

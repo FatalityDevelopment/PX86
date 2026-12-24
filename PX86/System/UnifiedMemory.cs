@@ -77,6 +77,15 @@ namespace PX86
                 if (!committed) Commit(Size);
         }
 
+        // Makes part of the block (whole pages) usable while its console runs, keeping what is in it.
+        public static void Commit(nuint start, nuint bytes)
+        {
+            lock (PageLock)
+                if (!committed && VirtualAlloc(Base + start, bytes, 0x1000, 0x04) == null) // MEM_COMMIT, PAGE_READWRITE
+                    throw new OutOfMemoryException("Unable to commit " + bytes + " bytes of unified memory (error " +
+                        Marshal.GetLastPInvokeError() + ").");
+        }
+
         private static void Commit(nuint bytes)
         {
             nuint kept = KeptBytes;

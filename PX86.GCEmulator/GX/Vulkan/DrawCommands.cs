@@ -18,7 +18,7 @@ namespace PX86.GCEmulator.GX
         public int Draw(uint primitive, uint vertexCount)
         {
             {
-                if (device == VkDevice.Null || drawVertexShader == VkShaderModule.Null)
+                if (device == VkDevice.Null || drawPipelines.Count == 0)
                 {
                     ErrorContext = "GX draw requires an initialized Vulkan device.";
                     return -2;
@@ -97,7 +97,8 @@ namespace PX86.GCEmulator.GX
                 if (topology != 0 && ((lpsizeRegister >> (topology == 1 ? 16 : 19)) & 7) != 0)
                     for (int coordinate = 0; coordinate < 8; coordinate++)
                         if (((RAM.GX_BP_REGS[0x30 + coordinate * 2] >> (topology == 1 ? 18 : 19)) & 1) != 0) coordinateOffsets = true;
-                if (topology != 0 && (((lpsizeRegister >> (topology == 1 ? 0 : 8)) & 255) != 6 || coordinateOffsets))
+                // Above native size every line and point does: one EFB pixel is several here.
+                if (topology != 0 && (Enhanced || ((lpsizeRegister >> (topology == 1 ? 0 : 8)) & 255) != 6 || coordinateOffsets))
                 {
                     expandMode = topology == 2 ? 3u : (primitive & 0xF8) == 0xA8 ? 1u : 2u;
                     expandSegments = expandMode == 3 ? (int)vertexCount :
@@ -263,6 +264,7 @@ namespace PX86.GCEmulator.GX
                         // Later source writes cannot change already queued vertices.
                         HWController.CP.WriteVertexLayout(formatSlot, (uint*)registers + 0x1180,
                             vertexMapRoot[drawBatch]);
+                        WritePixelState((uint*)registers);
                         drawCurrentStateSlot = drawSlot++;
                         drawStatePE = HWController.PE.RenderStateRevision;
                         drawStateXF = HWController.CP.XFRevision;
@@ -354,7 +356,7 @@ namespace PX86.GCEmulator.GX
                     if (!drawGraphicsStateValid)
                     {
                         EmitPendingDraws();
-                        var viewport = new VkViewport(0, 0, RAM.EFB_WIDTH, RAM.EFB_HEIGHT, 0, 1);
+                        var viewport = new VkViewport(0, 0, EfbWidth, EfbHeight, 0, 1);
                         api.vkCmdSetViewport(drawCommand, 0, 1, &viewport);
                     }
                     // The retained PE revision includes all three scissor latches.
@@ -371,7 +373,7 @@ namespace PX86.GCEmulator.GX
                             right != drawLastScissorRight || bottom != drawLastScissorBottom)
                         {
                             EmitPendingDraws();
-                            var scissor = new VkRect2D(left, top, (uint)(right - left), (uint)(bottom - top));
+                            VkRect2D scissor = ScaledRect(left, top, right, bottom);
                             api.vkCmdSetScissor(drawCommand, 0, 1, &scissor);
                             drawLastScissorLeft = left;
                             drawLastScissorTop = top;
@@ -571,7 +573,7 @@ namespace PX86.GCEmulator.GX
                 // A full partial-command array finishes this batch through the
                 // existing ring. Do not hold further draws until a guest copy.
                 verticesSinceKick += (int)vertexCount;
-                if (verticesSinceKick >= KickInterval)
+                if (verticesSinceKick >= kickInterval)
                     return kickCount[drawBatch] < KicksPerBatch ? KickDraws() : FlushDraws(false);
                 return 0;
             }

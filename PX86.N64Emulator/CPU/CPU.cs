@@ -76,8 +76,11 @@ namespace PX86.N64Emulator
 
         public void InvalidateInstructionCache()
         {
+            // The code regions' entries as one block, its pages traded for new ones: only what a
+            // game decodes takes RAM. Then the pages allocated outside them.
+            UnifiedMemory.Clear(CodeICache, (nuint)CodeICacheEntries * (nuint)sizeof(VR4300.ICacheEntry));
             for (int i = 0; i < ICachePageCount; i++)
-                if (ICachePages[i] != null)
+                if (ICachePages[i] != null && (nuint)(ICachePages[i] - CodeICache) >= CodeICacheEntries)
                     NativeMemory.Clear(ICachePages[i], 1024 * (nuint)sizeof(VR4300.ICacheEntry));
             runState->ExecRAM = null;
             runState->ExecCache = null;

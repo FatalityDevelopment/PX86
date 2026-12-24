@@ -107,25 +107,17 @@ namespace PX86.GCEmulator.Gekko
             Gekko cpu = owner!;
             uint value = 0;
             int bytes = bits >> 3;
-            bool hardware = false;
-            if ((address & (uint)(bytes - 1)) != 0)
-            {
-                int fault = cpu.tlb.Translate(address, false, false, out TLB.MapEntry start, out _);
-                if (fault != 0) return fault;
-                hardware = start.ramType == TLB.RAM_TYPE_HW;
-                if (hardware)
-                {
-                    cpu.SPr[Gekko.DAR] = address;
-                    cpu.SPr[Gekko.DSISR] = 0;
-                    return Gekko.EXC_Alignment;
-                }
-            }
-            for (int i = 0; i < bytes; i++)
+            TLB.MapEntry memory = default;
+            uint offset = 0;
+            for (int i = 0; i < bytes; i++, offset++)
             {
                 uint at = address + (uint)i;
-                int fault = cpu.tlb.Translate(at, false, false, out TLB.MapEntry memory, out uint offset,
-                    i == 0 || (at & 0xFFF) == 0 ? bytes - i : 0);
-                if (fault != 0) return fault;
+                int fault;
+                if (i == 0 || (at & 0xFFF) == 0)
+                {
+                    fault = cpu.tlb.Translate(at, false, false, out memory, out offset, bytes - i);
+                    if (fault != 0) return fault;
+                }
                 uint b;
                 if (memory.ramType == TLB.RAM_TYPE_HW)
                 {
@@ -152,23 +144,16 @@ namespace PX86.GCEmulator.Gekko
         {
             Gekko cpu = owner!;
             int bytes = bits >> 3;
-            if ((address & (uint)(bytes - 1)) != 0)
-            {
-                int fault = cpu.tlb.Translate(address, true, false, out TLB.MapEntry start, out _);
-                if (fault != 0) return fault;
-                if (start.ramType == TLB.RAM_TYPE_HW)
-                {
-                    cpu.SPr[Gekko.DAR] = address;
-                    cpu.SPr[Gekko.DSISR] = 0x02000000;
-                    return Gekko.EXC_Alignment;
-                }
-            }
-            for (int i = 0; i < bytes; i++)
+            TLB.MapEntry memory = default;
+            uint offset = 0;
+            for (int i = 0; i < bytes; i++, offset++)
             {
                 uint at = address + (uint)i;
-                int fault = cpu.tlb.Translate(at, true, false, out TLB.MapEntry memory, out uint offset,
-                    i == 0 || (at & 0xFFF) == 0 ? bytes - i : 0);
-                if (fault != 0) return fault;
+                if (i == 0 || (at & 0xFFF) == 0)
+                {
+                    int fault = cpu.tlb.Translate(at, true, false, out memory, out offset, bytes - i);
+                    if (fault != 0) return fault;
+                }
                 if (memory.ramType == TLB.RAM_TYPE_HW)
                 {
                     if (i == 0 && (address & (uint)(bytes - 1)) == 0)

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -112,10 +113,30 @@ public static class GrpcServer
         finally { app.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
     }
 
+    // Kestrel up to 10.0.16 (dotnet/aspnetcore issue 70124) can leave a finished response marked
+    // as queued for writing. The next request on that pooled stream is then never queued: its
+    // response is not sent, and the client waits until its deadline. As a request starts nothing
+    // of its response is queued, so the mark can only be the old one. Remove this once PX86
+    // requires a runtime with the fix.
+    private static readonly PropertyInfo? streamOutput = typeof(KestrelServer).Assembly
+        .GetType("Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.HttpProtocol")?.GetProperty("Output");
+    private static readonly FieldInfo? outputQueued = typeof(KestrelServer).Assembly
+        .GetType("Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http2.Http2OutputProducer")?
+        .GetField("_isScheduled", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static void ClearStaleQueueMark(HttpContext context)
+    {
+        if (streamOutput == null || outputQueued == null || !streamOutput.DeclaringType!.IsInstanceOfType(context.Features)) return;
+        object? output = streamOutput.GetValue(context.Features);
+        if (outputQueued.DeclaringType!.IsInstanceOfType(output) && outputQueued.GetValue(output) is true)
+            outputQueued.SetValue(output, false);
+    }
+
     // One uncompressed message per unary RPC. HTTP/2 multiplexes clients. Only
     // access to shared emulator state is serialized, never network reads/writes.
     private static async Task Serve(HttpContext context)
     {
+        ClearStaleQueueMark(context);
         var request = context.Request;
         var response = context.Response;
         var cancel = context.RequestAborted;

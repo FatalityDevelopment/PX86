@@ -14,6 +14,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // read is copied to the mapped memory in one sequential pass right before it is
         // submitted (FlushShadow). Readers of what was written (the wave packer rewriting a
         // batch's indices) then read cached memory instead of the write-combined mapping.
+        // One region: a slot's writes are copied out before the next slot's begin.
         private byte* shadow;
         private ulong shadowFlushed; // region offset up to which the current slot is copied
         private ulong regionOffset; // bump pointer within the current frame's region
@@ -24,7 +25,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // The host address of a buffer offset this stream returned (to read back what was
         // written there: the memory is write-combined, so use streaming loads).
-        public byte* HostPointer(ulong bufferOffset) => (shadow != null ? shadow : mapped) + bufferOffset;
+        public byte* HostPointer(ulong bufferOffset) => shadow != null ? shadow + bufferOffset % regionSize : mapped + bufferOffset;
         public VkStreamBuffer(VkGsDevice device, ulong sizePerFrame, VkBufferUsageFlags usage, string name,
             bool cpuShadow = false)
         {
@@ -37,7 +38,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             mapped = (byte*)p;
             if (cpuShadow)
                 shadow = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(
-                    (nuint)(sizePerFrame * VkGsDevice.FramesInFlight), 64);
+                    (nuint)sizePerFrame, 64);
         }
 
         // Before a submission: the current slot's writes since the last copy, to the mapped
@@ -50,7 +51,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (shadowFlushed < regionOffset)
             {
                 ulong at = (ulong)currentSlot * regionSize + shadowFlushed;
-                System.Buffer.MemoryCopy(shadow + at, mapped + at, regionOffset - shadowFlushed, regionOffset - shadowFlushed);
+                System.Buffer.MemoryCopy(shadow + shadowFlushed, mapped + at, regionOffset - shadowFlushed, regionOffset - shadowFlushed);
             }
             shadowFlushed = regionOffset;
         }
@@ -59,7 +60,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         internal void ReleaseShadowPages()
         {
             if (shadow != null)
-                PageRelease.Clear(shadow, (nuint)(regionSize * VkGsDevice.FramesInFlight));
+                PageRelease.Clear(shadow, (nuint)regionSize);
         }
 
         // Reserves size bytes aligned to `alignment`; returns the buffer offset and a
@@ -131,7 +132,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             ulong baseOffset = (ulong)currentSlot * regionSize;
             bufferOffset = baseOffset + aligned;
-            hostPtr = (shadow != null ? shadow : mapped) + bufferOffset;
+            hostPtr = shadow != null ? shadow + aligned : mapped + bufferOffset;
             regionOffset = aligned + (ulong)size;
             return true;
         }
@@ -145,8 +146,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             ulong destination = (ulong)slot * regionSize;
             if (bufferOffset >= destination && bufferOffset < destination + regionSize)
                 return;
-            byte* host = shadow != null ? shadow : mapped;
-            System.Buffer.MemoryCopy(host + bufferOffset, host + destination, regionSize, (ulong)size);
+            System.Buffer.MemoryCopy(HostPointer(bufferOffset), HostPointer(destination), regionSize, (ulong)size);
             currentSlot = slot;
             regionOffset = (ulong)size;
             shadowFlushed = 0;

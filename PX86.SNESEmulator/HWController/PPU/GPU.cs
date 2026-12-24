@@ -352,8 +352,9 @@ namespace PX86.SNESEmulator.HWController
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead);
             gpuOutputLayout = VkImageLayout.TransferSrcOptimal;
 
+            // After the stage the submission waits for the image's acquisition in.
             Transition(command, images[imageIndex], VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.None,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
 
             // Preserve the rendered image's native pixel aspect when scaling to the window.
@@ -381,6 +382,9 @@ namespace PX86.SNESEmulator.HWController
             var color = new VkClearColorValue();
             var colorRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
             api.vkCmdClearColorImage(command, images[imageIndex], VkImageLayout.TransferDstOptimal, &color, 1, &colorRange);
+            Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.TransferDstOptimal,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
 
             var region = new BlitRegion
             {

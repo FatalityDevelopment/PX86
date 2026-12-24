@@ -56,6 +56,13 @@ namespace PX86.NDSEmulator.ARM7
         {
             new Span<ICacheEntry>(ARM7_RAM_Cache, MemoryLayout.ARM7_ICACHE_ENTRIES).Clear();
             new Span<XCacheEntry>(ARM7_RAM_XCache, MemoryLayout.ARM7_ICACHE_ENTRIES).Clear();
+            ForgetICache();
+        }
+
+        // On a reset: the launch cleared the console's memory, and with it every entry. Writing
+        // them again would only bring in pages the game may never use.
+        private void ForgetICache()
+        {
             foreach (bool[] pages in DecodedPages) Array.Clear(pages);
             CacheCounter = RecacheCounter = 0;
         }

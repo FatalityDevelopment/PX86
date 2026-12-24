@@ -45,6 +45,7 @@ namespace PX86.XBOXEmulator.GPU
             {
                 // Native scanout only: compare the actual source before copying.
                 // Resident scanout is identified by the attachment revision instead.
+                // Another address is another picture, also when it looks like the last one.
                 MemoryBarrier(command, VkPipelineStageFlags2.Host | VkPipelineStageFlags2.AllCommands,
                     VkAccessFlags2.HostWrite | VkAccessFlags2.MemoryWrite, VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.AllTransfer,
                     VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite | VkAccessFlags2.TransferRead | VkAccessFlags2.TransferWrite);
@@ -54,7 +55,7 @@ namespace PX86.XBOXEmulator.GPU
                 var parameters = new NV2A.SurfaceTransfer
                 {
                     Operation = 13, Width = (uint)frame.Width, Height = (uint)frame.Height,
-                    Mask = !scanoutCompared || lastComparedScanout.Width != frame.Width ||
+                    Mask = !scanoutCompared || lastComparedScanout.Address != frame.Address || lastComparedScanout.Width != frame.Width ||
                         lastComparedScanout.Height != frame.Height || lastComparedScanout.BytesPerPixel != frame.BytesPerPixel ? 1u : 0u,
                     Alpha = (uint)slot,
                     Source = new NV2A.Surface { Address = frame.Address, Pitch = (uint)frame.Pitch, Bytes = (uint)frame.BytesPerPixel }

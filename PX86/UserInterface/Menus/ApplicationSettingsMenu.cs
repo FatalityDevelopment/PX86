@@ -91,6 +91,16 @@ namespace PX86.Menus
         ui_animated_background = 1
         ui_wallpaper = Default
         ui_wallpaper_files =
+        ui_overlay_enabled = 0
+        ui_overlay_fps = 1
+        ui_overlay_vbs = 1
+        ui_overlay_cpu = 0
+        ui_overlay_ram = 0
+        ui_overlay_gpu = 0
+        ui_overlay_gpu_temperature = 0
+        ui_overlay_vram = 0
+        ui_overlay_processors = 0
+        ui_overlay_position = Top Left
         key_menu_up = VK26
         key_menu_down = VK28
         key_menu_left = VK25
@@ -177,6 +187,14 @@ namespace PX86.Menus
             Subsection("Background");
             Toggle("ui_animated_background", "Animated Background", true, enabled: () => Is("ui_wallpaper", "Default"));
             Dropdown("ui_wallpaper", "Wallpaper", "Default", WallpaperOptions, AddWallpaper, "Add", "ui_wallpaper_files");
+
+            Section("Metrics Overlay");
+            Func<bool> overlayOn = () => IsOn(MetricsOverlay.EnabledKey);
+            ScreenPosition(MetricsOverlay.EnabledKey, "Show Overlay", MetricsOverlay.PositionKey, "Position",
+                MetricsOverlay.Positions[0], MetricsOverlay.Positions);
+            CheckList("Show:", MetricsOverlay.Items.Select(item => (item.Label, item.Key)).ToArray(), overlayOn,
+                MetricsOverlay.Items.Where(item => item.Initial).Select(item => item.Key).ToArray(), columns: 2);
+            Note("Recordings and streams show the game without the overlay.");
 
             Section("Controller");
             KeyboardAndControllers(Input.MenuInput.Pad);
@@ -365,6 +383,7 @@ namespace PX86.Menus
             global::PX86.Settings.DeleteValues(["network_internal_dns_enabled", "network_ip_override_enabled", Input.ControllerSettings.InputModeKey]);
             StreamPlatform.ApplySaveLogin();
             GameConsole.Recorder.LoadOptions();
+            MetricsOverlay.LoadOptions();
             applyDisplay(width, height, !Windowed);
             global::PX86.Grpc.GrpcServer.Configure();
             DiscardPendingChanges();

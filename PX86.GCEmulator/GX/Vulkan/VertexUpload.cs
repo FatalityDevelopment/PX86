@@ -169,7 +169,7 @@ namespace PX86.GCEmulator.GX
             int mapWords = RAM.GX_RAM_PAGE_COUNT / 64 +
                 (BitOperations.PopCount(changedLow) + BitOperations.PopCount(changedHigh)) * 64;
             if ((long)vertexArrayUsed[batch] + (long)requiredPages * RAM.GX_RAM_PAGE_SIZE > ArrayBufferBytes ||
-                vertexMapUsed[batch] + mapWords > ArrayBufferBytes / 4) return 1;
+                vertexMapUsed[batch] + mapWords > PageMapBytes / 4) return 1;
             long started = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             int used = vertexArrayUsed[batch];
             uint* source = RAM.MAIN_RAM;

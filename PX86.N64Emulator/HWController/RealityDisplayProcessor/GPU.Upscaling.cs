@@ -18,7 +18,7 @@ namespace PX86.N64Emulator.HWController
         private VkPipelineLayout upscaledPipelineLayout;
         private VkPipeline upscaledPipeline;
 
-        private int InitializeUpscaling()
+        private int CreateUpscaledImage()
         {
             var imageInfo = new VkImageCreateInfo
             {
@@ -79,6 +79,25 @@ namespace PX86.N64Emulator.HWController
                 return -2;
             }
 
+            var input = new VkDescriptorImageInfo { imageView = outputView, imageLayout = VkImageLayout.General };
+            var output = new VkDescriptorImageInfo { imageView = upscaledView, imageLayout = VkImageLayout.General };
+            var writes = stackalloc VkWriteDescriptorSet[2];
+            writes[0] = new VkWriteDescriptorSet
+            {
+                dstSet = upscaledSet, dstBinding = 0, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &input
+            };
+            writes[1] = new VkWriteDescriptorSet
+            {
+                dstSet = upscaledSet, dstBinding = 1, descriptorCount = 1,
+                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &output
+            };
+            api.vkUpdateDescriptorSets(2, writes, 0, null);
+            return 0;
+        }
+
+        private int InitializeUpscaling()
+        {
             var bindings = stackalloc VkDescriptorSetLayoutBinding[2];
             bindings[0] = new VkDescriptorSetLayoutBinding
             {
@@ -91,7 +110,7 @@ namespace PX86.N64Emulator.HWController
                 descriptorCount = 1, stageFlags = VkShaderStageFlags.Compute
             };
             var layoutInfo = new VkDescriptorSetLayoutCreateInfo { bindingCount = 2, pBindings = bindings };
-            result = api.vkCreateDescriptorSetLayout(in layoutInfo, out upscaledSetLayout);
+            VkResult result = api.vkCreateDescriptorSetLayout(in layoutInfo, out upscaledSetLayout);
             if (result != VkResult.Success)
             {
                 ErrorContext = $"Vulkan enhancement descriptor layout failed: {result}.";
@@ -128,21 +147,6 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"Vulkan enhancement descriptor set failed: {result}.";
                 return -2;
             }
-            var input = new VkDescriptorImageInfo { imageView = outputView, imageLayout = VkImageLayout.General };
-            var output = new VkDescriptorImageInfo { imageView = upscaledView, imageLayout = VkImageLayout.General };
-            var writes = stackalloc VkWriteDescriptorSet[2];
-            writes[0] = new VkWriteDescriptorSet
-            {
-                dstSet = upscaledSet, dstBinding = 0, descriptorCount = 1,
-                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &input
-            };
-            writes[1] = new VkWriteDescriptorSet
-            {
-                dstSet = upscaledSet, dstBinding = 1, descriptorCount = 1,
-                descriptorType = VkDescriptorType.StorageImage, pImageInfo = &output
-            };
-            api.vkUpdateDescriptorSets(2, writes, 0, null);
-
             int compiled = GPUShader.CompileUpscale(out byte[] code, out string context);
             if (compiled < 0)
             {
@@ -221,23 +225,28 @@ namespace PX86.N64Emulator.HWController
             api.vkCmdPipelineBarrier2(command, &dependency);
         }
 
-        private void ReleaseUpscaling()
+        private void ReleaseUpscaledImage()
         {
-            if (upscaledPipeline != VkPipeline.Null) api.vkDestroyPipeline(upscaledPipeline);
-            if (upscaledPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(upscaledPool);
-            if (upscaledPipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(upscaledPipelineLayout);
-            if (upscaledSetLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(upscaledSetLayout);
             if (upscaledView != VkImageView.Null) api.vkDestroyImageView(upscaledView);
             if (upscaledImage != VkImage.Null) api.vkDestroyImage(upscaledImage);
             if (upscaledMemory != VkDeviceMemory.Null) api.vkFreeMemory(upscaledMemory);
-            upscaledPipeline = VkPipeline.Null;
-            upscaledPool = VkDescriptorPool.Null;
-            upscaledPipelineLayout = VkPipelineLayout.Null;
-            upscaledSetLayout = VkDescriptorSetLayout.Null;
             upscaledView = VkImageView.Null;
             upscaledImage = VkImage.Null;
             upscaledMemory = VkDeviceMemory.Null;
             upscaledLayout = VkImageLayout.Undefined;
+        }
+
+        private void ReleaseUpscaling()
+        {
+            ReleaseUpscaledImage();
+            if (upscaledPipeline != VkPipeline.Null) api.vkDestroyPipeline(upscaledPipeline);
+            if (upscaledPool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(upscaledPool);
+            if (upscaledPipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(upscaledPipelineLayout);
+            if (upscaledSetLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(upscaledSetLayout);
+            upscaledPipeline = VkPipeline.Null;
+            upscaledPool = VkDescriptorPool.Null;
+            upscaledPipelineLayout = VkPipelineLayout.Null;
+            upscaledSetLayout = VkDescriptorSetLayout.Null;
         }
     }
 }

@@ -112,9 +112,11 @@ namespace PX86.PS2Emulator.HWController.SIO2
                 filesystemPages.Clear();
                 mountedAllocOffset = 41;
                 directoryTraversalValid = true;
-                if (card.Length == 0) card = new byte[RawCardSize];
+                // A new image is zero already, and takes RAM only where the folder's files are.
+                bool newCard = card.Length == 0;
+                if (newCard) card = GC.AllocateArray<byte>(RawCardSize, pinned: true);
                 if (directoryUsesFullImage) Array.Fill(card, (byte)0xFF);
-                else Array.Clear(card);
+                else if (!newCard) Array.Clear(card);
                 blankFormattedCard.CopyTo(card, 0);
                 for (int page = 0; page < blankFormattedCard.Length / PageSizeWithEcc; page++) filesystemPages.Add(page);
                 ImportDirectoryTree(fullPath);

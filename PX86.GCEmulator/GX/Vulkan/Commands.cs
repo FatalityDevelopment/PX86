@@ -8,7 +8,10 @@ namespace PX86.GCEmulator.GX
         {
             // An unprogrammed VI presents a cleared host frame without
             // dispatching stale XFB data from a previous session.
-            if (pendingWidth > 0 && pendingHeight > 0)
+            // Display copies at the internal resolution that make up the whole
+            // picture replace the words in main RAM.
+            bool native = pendingWidth > 0 && pendingHeight > 0 && (presentRegions.Count == 0 || !presentCovered);
+            if (native)
             {
                 // vkCmdUpdateBuffer copies the snapshot during recording.
                 fixed (uint* source = pendingWords)
@@ -94,9 +97,11 @@ namespace PX86.GCEmulator.GX
                 DestinationStart = new VkOffset3D(x, y, 0),
                 DestinationEnd = new VkOffset3D(x + outputWidth, y + outputHeight, 1)
             };
-            if (pendingWidth > 0 && pendingHeight > 0)
+            if (native)
                 api.vkCmdBlitImage(command, gpuOutput, VkImageLayout.TransferSrcOptimal,
                     images[imageIndex], VkImageLayout.TransferDstOptimal, 1, (VkImageBlit*)&region, VkFilter.Nearest);
+            if (pendingWidth > 0 && presentRegions.Count != 0)
+                RecordPresentRegions(command, images[imageIndex], x, y, outputWidth, outputHeight);
             if (gameplayCapture.TryPresent(command, slot, images[imageIndex])) return;
             Transition(command, images[imageIndex], VkImageLayout.TransferDstOptimal, VkImageLayout.PresentSrcKHR,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,

@@ -372,8 +372,9 @@ namespace PX86
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferRead);
             gpuOutputLayout = VkImageLayout.TransferSrcOptimal;
 
+            // After the stage the submission waits for the image's acquisition in.
             Transition(command, images[imageIndex], VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
-                VkPipelineStageFlags2.None, VkAccessFlags2.None,
+                VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.None,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
 
             // Present only the visible scanlines of the completed frame.

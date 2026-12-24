@@ -647,6 +647,8 @@ namespace PX86.PS1Emulator
                     double fps = (presented - ratePresented) / seconds;
                     ulong draws = renderer.DrawCount;
 
+                    if (MetricsOverlay.WantsProcessorSpeeds)
+                        MetricsOverlay.SetProcessorSpeeds(("R3000A", rateCycles / seconds / 1_000_000.0, "MIPS"));
                     gs.SetCaptionRates($"{fps:0.0} FPS | {vbs:0.0} VBS");
                     RateFps = fps; RateVbs = vbs;
                     if (metrics)

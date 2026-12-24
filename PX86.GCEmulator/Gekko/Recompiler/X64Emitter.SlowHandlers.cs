@@ -252,6 +252,10 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x49, 0xba); Qword((long)Debugger.MemoryWatches.Pages);
             Bytes(0x41, 0xf6, 0x04, 0x02, Debugger.MemoryWatches.WritePage); // test byte [r10+rax]
             bus.Add(Near(0x85));
+            // So is one with a deferred EFB copy: the bus completes the copy under the store first.
+            Bytes(0x49, 0xba); Qword(Memory.RAM.GpuPendingPagesPointer);
+            Bytes(0x41, 0xf6, 0x04, 0x02, 0xff);                     // test byte [r10+rax]
+            bus.Add(Near(0x85));
             PatchShort(notMain, length);
 
             // RAM page holding compiled code: the store, then owner invalidation.

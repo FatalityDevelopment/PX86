@@ -221,6 +221,7 @@ namespace PX86.GCEmulator.DSP
         // Compiled code holding a newly marked word goes: the compiler ends blocks before it.
         internal void ApplyBreakpointRequests()
         {
+            MemoryLayout.CommitBreakpoints();
             while (breakpointRequests.TryDequeue(out var request))
             {
                 if (request.Index < 0)

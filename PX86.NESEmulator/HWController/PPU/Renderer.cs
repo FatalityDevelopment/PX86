@@ -345,8 +345,12 @@ namespace PX86.NESEmulator.HWController
                         {
                             vblankCount = VBlankStartCount;
                             seconds = (double)elapsed / Stopwatch.Frequency;
+                            Program.instance?.MeasureSpeeds(seconds);
                             if (vblankCount >= rateVBlanks && submittedFrames >= rateFrames)
+                            {
                                 graphics.SetCaptionRates($"{(submittedFrames - rateFrames) / seconds:0.0} FPS | {(vblankCount - rateVBlanks) / seconds:0.0} VBS");
+                                Program.instance?.UpdateMetrics((submittedFrames - rateFrames) / seconds, (vblankCount - rateVBlanks) / seconds, vblankCount);
+                            }
                             rateTimestamp = rateNow;
                             rateVBlanks = vblankCount;
                             rateFrames = submittedFrames;

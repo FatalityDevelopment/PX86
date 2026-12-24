@@ -10,6 +10,10 @@ namespace PX86.Input
     // keep their 0..1 level; every control also reads as pressed at half travel.
     public sealed record PadControl(string Label, string Key, string Group, string Default, bool Analog = false);
 
+    // An analog stick of an emulated controller: its name, its settings key and the
+    // layout indexes of its four direction controls.
+    public sealed record PadStick(string Name, string Key, int Up, int Down, int Left, int Right);
+
     // A console's controller ports: how many, and the controller plugged into each.
     // Declared once per console beside its settings page; the settings UI, the stored
     // settings and the emulator's input path are all built from it.
@@ -18,6 +22,7 @@ namespace PX86.Input
         public readonly string Name;
         public readonly int Ports;
         public readonly PadControl[] Controls;
+        public readonly PadStick[] Sticks;
 
         // How far a stick's axes run past a round host stick's. 1 = the console's stick
         // reports the same circle. A DualShock's axes reach their end before the stick
@@ -32,9 +37,18 @@ namespace PX86.Input
             Name = name;
             Ports = ports;
             Controls = controls;
+            List<PadStick> sticks = new();
+            foreach (var (host, key) in new[] { ("LS", "left_stick"), ("RS", "right_stick") })
+            {
+                int Direction(string name) => Array.FindIndex(controls, control => control.Analog && control.Default == host + " " + name);
+                int up = Direction("Up"), down = Direction("Down"), left = Direction("Left"), right = Direction("Right");
+                if (up >= 0 && down >= 0 && left >= 0 && right >= 0)
+                    sticks.Add(new PadStick(controls[up].Group, key, up, down, left, right));
+            }
+            Sticks = sticks.ToArray();
         }
 
-        public bool HasSticks => Array.Exists(Controls, control => control.Default.StartsWith("LS ", StringComparison.Ordinal) && control.Analog);
+        public bool HasSticks => Sticks.Length != 0;
 
         public int IndexOf(string key)
         {
@@ -56,6 +70,8 @@ namespace PX86.Input
         public static string DeviceKey(int port) => $"pad{port + 1}_device";
         public static string DeviceNameKey(int port) => $"pad{port + 1}_name";
         public static string DeadZoneOffsetKey(int port) => $"pad{port + 1}_dead_zone_offset";
+        public static string InvertXKey(int port, PadStick stick) => $"pad{port + 1}_{stick.Key}_invert_x";
+        public static string InvertYKey(int port, PadStick stick) => $"pad{port + 1}_{stick.Key}_invert_y";
         public static string BindingKey(int port, PadControl control) => $"pad{port + 1}_{control.Key}";
 
         // Earlier pages stored other words for these choices; anything but Controllers is keyboard.
@@ -156,9 +172,22 @@ namespace PX86.Input
                     state.Inputs[i] = HostGamepads.Parse(kind, name);
                     state.Triggers[i] = HostGamepads.IsTriggerAxis(kind, state.Inputs[i]);
                 }
+                // An inverted axis: its two directions trade inputs.
+                foreach (PadStick stick in Layout.Sticks)
+                {
+                    if (stored.GetValueOrDefault(ControllerSettings.InvertXKey(port, stick)) == "1") Swap(state, stick.Left, stick.Right);
+                    if (stored.GetValueOrDefault(ControllerSettings.InvertYKey(port, stick)) == "1") Swap(state, stick.Up, stick.Down);
+                }
             }
             config = next;
             Interlocked.Exchange(ref nextPoll, 0);
+        }
+
+        private static void Swap(Port port, int first, int second)
+        {
+            (port.Inputs[first], port.Inputs[second]) = (port.Inputs[second], port.Inputs[first]);
+            (port.Triggers[first], port.Triggers[second]) = (port.Triggers[second], port.Triggers[first]);
+            (port.Keys[first], port.Keys[second]) = (port.Keys[second], port.Keys[first]);
         }
 
         // Reads the plugged-in pads. Call where the emulated hardware samples its

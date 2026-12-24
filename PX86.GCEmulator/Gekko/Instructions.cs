@@ -1139,7 +1139,7 @@ namespace PX86.GCEmulator.Gekko
             // Load-reserve must use the same physical/translated bank as the
             // successful load, not a stale translated entry when DR is disabled.
             TLB.MapEntry memory = (*cpu.MSR & 0x10) == 0
-                ? cpu.tlb.physicalTable[address >> 12]
+                ? cpu.tlb.PhysicalEntry(address >> 12)
                 : cpu.tlb.table[address >> 12];
             cpu.runState->SetReservation((memory.pBase + address - memory.vBase) & ~31u);
             return 0;

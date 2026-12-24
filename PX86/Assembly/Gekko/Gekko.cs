@@ -4,7 +4,7 @@ namespace PX86
 {
     public static unsafe partial class Gekko
     {
-        [StructLayout(LayoutKind.Explicit, Size = 72)]
+        [StructLayout(LayoutKind.Explicit, Size = 40)]
         public struct ICacheEntry
         {
             [FieldOffset(0)] public ushort Index;
@@ -36,24 +36,6 @@ namespace PX86
             [FieldOffset(34)] public byte FE;
             [FieldOffset(35)] public byte FF;
             [FieldOffset(36)] public uint Flags;
-            [FieldOffset(40)] public uint Reserved0;
-            [FieldOffset(44)] public uint Reserved1;
-            // Native chain cache ownership, separate from the decoded instruction.
-            // A physical instruction slot is reused for virtual-address aliases;
-            // the effective PC is part of the compiled-head key.
-            [FieldOffset(40)] public nint x86DelegatePtr;
-            [FieldOffset(48)] public uint x86PC;
-            [FieldOffset(52)] public int x86Count;
-            // Reverse ownership belongs to the physical instruction entry, NEVER
-            // to a compiled block. The array contains only references to heads
-            // whose native code contains this instruction (EE/IOP contract).
-            [FieldOffset(56)] public nint blockOwners;
-            [FieldOffset(64)] public int ownerCount;
-            [FieldOffset(68)] public byte cacheValid;
-            [FieldOffset(69)] public byte isBlockHead;
-            [FieldOffset(70)] public byte isBlockJit;
-            // Only the first entry of each 1024-word physical page uses this.
-            [FieldOffset(71)] public byte pageMayHoldCode;
         }
         public struct AssemblyStruct { public string Instruction; public string Name; public string Processor; }
         public struct AssemblyForm { public ushort Index; public uint Value; public uint Mask; public string Mode; public string Syntax; }

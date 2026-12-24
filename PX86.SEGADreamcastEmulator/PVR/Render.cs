@@ -158,9 +158,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
             recordCount = cornerCount = drawCount = 0;
             extraVertex = c.VertexCount + 4;
             lastPipeline = lastDepthMode = lastDepthWrite = lastStencil = -1;
-            c.Vertices.AsSpan(0, c.VertexCount).CopyTo(new Span<Vertex>(geometry, c.VertexCount));
+            new ReadOnlySpan<Vertex>(c.Vertices, c.VertexCount).CopyTo(new Span<Vertex>(geometry, c.VertexCount));
             if (secondSets)
-                c.Alternate.AsSpan(0, c.VertexCount).CopyTo(new Span<VertexAlt>(geometry + frame.AlternateStart, c.VertexCount));
+                new ReadOnlySpan<VertexAlt>(c.Alternate, c.VertexCount).CopyTo(new Span<VertexAlt>(geometry + frame.AlternateStart, c.VertexCount));
             RasterBackground(clearDepth, c.VertexCount);
 
             // Opaque and punch-through: surfaces tag the stencil with whether modifier
@@ -394,7 +394,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
         // A native pixel maps to one texel on these 2D tiles and atlas glyphs. At
         // higher resolutions the extra samples along an edge can blend with the
         // opposite side of a wrapping texture or the next glyph in the atlas.
-        private static void SetQuadBounds(Vertex[] vertices, in Poly p, uint* record)
+        private static void SetQuadBounds(Vertex* vertices, in Poly p, uint* record)
         {
             ref readonly Vertex a = ref vertices[p.First];
             ref readonly Vertex b = ref vertices[p.First + 1];

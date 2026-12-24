@@ -26,6 +26,38 @@ namespace PX86.NESEmulator
         internal volatile bool running;
         // Frames (vertical blanks) per second, measured once a second.
         internal double RateFps, RateVbs;
+        // The processors' clocks as they really ran: these count time, not instructions.
+        private SpeedMeter speedMeter;
+        private double cpuSpeed;
+        internal unsafe void MeasureSpeeds(double seconds)
+        {
+            cpuSpeed = speedMeter.Take(bus.Cycles, seconds);
+            if (MetricsOverlay.WantsProcessorSpeeds)
+                MetricsOverlay.SetProcessorSpeeds(("2A03", cpuSpeed, "MHz"));
+        }
+
+        // Once a second, with the rates the title bar shows.
+        internal unsafe void UpdateMetrics(double fps, double vbs, ulong frames)
+        {
+            if (!SystemMetrics.Enabled) return;
+            gs.SetMetrics(SystemMetrics.Build(vbs, fps, frames, limit, cpu.Jammed, cpuSpeed));
+        }
+
+        public void ApplyMetricsSettings()
+        {
+            if (running || paused)
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+        }
+
+        private void SetMetricsVisible(bool visible)
+        {
+            SystemMetrics.Enabled = visible;
+            if (visible)
+                gs.ShowMetrics();
+            else
+                gs.HideMetrics();
+            SidePanel?.SetButtonState("Metrics", visible ? 1 : 0);
+        }
         private volatile bool limit;
         public SidePanel SidePanel = null!;
         SidePanel IConsoleBackend.SidePanel => SidePanel;
@@ -98,6 +130,11 @@ namespace PX86.NESEmulator
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole("Nintendo");
             SidePanel.AddConsoleButtons("Nintendo");
+            SidePanel.AddStateButton("Metrics",
+            [
+                new SidePanel.ButtonState("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
+                new SidePanel.ButtonState("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
             SidePanel.AddStateButton("Zapper",
             [
                 new SidePanel.ButtonState("Resources/SidePanel/NESZapperDisabled.png", "Enable NES Zapper", () => SetZapper(true)),
@@ -237,6 +274,8 @@ namespace PX86.NESEmulator
             limit = Settings.GetString("fps_limiter_enabled", "Nintendo") != "0";
             gs.SetCaptionPlaying("[NES] " + bus.cartridge.Title);
             running = true;
+            SystemMetrics.Reset();
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
             try
             {
                 return RunEmulator();
@@ -461,6 +500,7 @@ namespace PX86.NESEmulator
             gs.ClearConsoleCallbacks();
             renderer?.Stop();
             paused = false;
+            SetMetricsVisible(false);
             gs.SetCaptionPlaying(string.Empty);
             gs.SetCaptionRates(string.Empty);
         }

@@ -29,33 +29,51 @@ namespace PX86.GCEmulator.Memory
         {
             public uint* backing32;
             public uint words;
+            public uint pBase;
         }
 
-        public readonly MapEntry[] physicalTable = new MapEntry[1 << 20];
-        // Native data-access views of physicalTable. A compiled load or store
+        // Tables of one entry per 4 KiB page (MemoryLayout.GEKKO_PAGES). Emitted code indexes
+        // them directly. A launch empties them and maps the physical pages again.
+        private static MapEntry* PageTable(int index) =>
+            (MapEntry*)(UnifiedMemory.Base + MemoryLayout.GEKKO_PAGES + (nint)index * MemoryLayout.GEKKO_PAGE_TABLE_BYTES);
+        internal static readonly MapEntry* ReservedStoreTable = PageTable(5);
+
+        // The physical address space, as loads and as stores see it. A compiled load or store
         // compares the entry flags with the map tag EXACTLY; FLAG_SLOW makes
         // that compare fail so the access takes the software path (device
         // registers here; any page that needs per-access handling can use it).
         // Read views also drop the read-only bit, which does not apply to loads.
         public const uint FLAG_SLOW = 2;
-        public readonly MapEntry[] physicalReadTable = new MapEntry[1 << 20];
-        public readonly MapEntry[] physicalWriteTable = new MapEntry[1 << 20];
+        // The write view keeps every other property of the mapping (PhysicalEntry).
+        private readonly MapEntry* physicalReadTable = PageTable(0), physicalWriteTable = PageTable(1);
+        // The mapped physical pages, one range per backing (tableHandles order).
+        private readonly (uint First, uint Count)[] physicalRanges = new (uint, uint)[5];
+
+        // What a physical page maps to, without the views' per-access handling.
+        internal MapEntry PhysicalEntry(uint page)
+        {
+            MapEntry entry = physicalWriteTable[page];
+            entry.flags &= ~FLAG_SLOW;
+            return entry;
+        }
 
         // Physical pages holding compiled Gekko code (the JIT's dense byte map,
         // one byte per 4 KiB physical page). Their write-view entries carry
         // FLAG_SLOW: compiled stores to them take the out-of-line path that
         // invalidates the affected blocks; every other store skips that check.
         internal byte* CodePageMap;
-        // Translated write entries filled per physical page (two aliases, e.g.
+        // Translated write entries filled per main RAM page (two aliases, e.g.
         // the cached and uncached BAT windows), so marking a page reaches them.
-        private readonly uint[] writeAliases = new uint[(1 << 20) * 2];
-        private readonly bool[] writeAliasOverflow = new bool[1 << 20];
+        // Marking any other physical page drops every translation instead.
+        private readonly uint[] writeAliases = new uint[RAM.GX_RAM_PAGE_COUNT * 2];
+        private readonly bool[] writeAliasOverflow = new bool[RAM.GX_RAM_PAGE_COUNT];
 
         internal void MarkCodePage(uint physicalPage)
         {
             HWController.CP.DisableFastBursts();
             physicalPage &= 0xFFFFF;
             physicalWriteTable[physicalPage].flags |= FLAG_SLOW;
+            if (physicalPage >= RAM.GX_RAM_PAGE_COUNT) { InvalidateDataTranslations(); return; }
             for (int slot = 0; slot < 2; slot++)
             {
                 uint alias = writeAliases[physicalPage * 2 + slot];
@@ -72,10 +90,10 @@ namespace PX86.GCEmulator.Memory
         // Pages awaiting a deferred GX copy stay slow.
         internal void ClearCodePages()
         {
-            for (int page = 0; page < physicalWriteTable.Length; page++)
-                if (physicalWriteTable[page].mem32 != null && physicalWriteTable[page].ramType != RAM_TYPE_HW &&
-                    !GpuPendingPage((uint)page) && !WatchedPage((uint)page, true))
-                    physicalWriteTable[page].flags &= ~FLAG_SLOW;
+            foreach (var (first, count) in physicalRanges)
+                for (uint page = first; page < first + count && physicalWriteTable[page].ramType != RAM_TYPE_HW; page++)
+                    if (!GpuPendingPage(page) && !WatchedPage(page, true))
+                        physicalWriteTable[page].flags &= ~FLAG_SLOW;
             InvalidateDataTranslations();
         }
 
@@ -105,8 +123,8 @@ namespace PX86.GCEmulator.Memory
         }
 
         // Translated read entries filled per physical page, as for writes.
-        private readonly uint[] readAliases = new uint[(1 << 20) * 2];
-        private readonly bool[] readAliasOverflow = new bool[1 << 20];
+        private readonly uint[] readAliases = new uint[RAM.GX_RAM_PAGE_COUNT * 2];
+        private readonly bool[] readAliasOverflow = new bool[RAM.GX_RAM_PAGE_COUNT];
 
         internal void MarkGpuPendingPage(uint physicalPage)
         {
@@ -138,7 +156,7 @@ namespace PX86.GCEmulator.Memory
             SetAliasFlags(writeAliases, writeTable, physicalPage, !writeSlow, clear: true);
         }
 
-        private void SetAliasFlags(uint[] aliases, MapEntry[] view, uint physicalPage, bool apply, bool clear = false)
+        private void SetAliasFlags(uint[] aliases, MapEntry* view, uint physicalPage, bool apply, bool clear = false)
         {
             if (!apply) return;
             for (int slot = 0; slot < 2; slot++)
@@ -156,7 +174,7 @@ namespace PX86.GCEmulator.Memory
 
         private void RecordReadAlias(uint physicalPage, uint page)
         {
-            physicalPage &= 0xFFFFF;
+            if (physicalPage >= RAM.GX_RAM_PAGE_COUNT) return;
             ref uint first = ref readAliases[physicalPage * 2];
             ref uint second = ref readAliases[physicalPage * 2 + 1];
             if (first == page + 1 || second == page + 1) return;
@@ -166,17 +184,24 @@ namespace PX86.GCEmulator.Memory
         }
 
         // A software access that reaches a page awaiting a deferred GX copy
-        // resolves that page's dependency, leaving unrelated copies deferred.
+        // completes the copies that write its bytes; data that only shares the
+        // page waits for nothing. watch: the access's bytes, as for the memory
+        // watches (Translate); 0 is the whole page.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static void ResolveGpuPage(uint physical)
+        private static void ResolveGpuPage(uint physical, int watch)
         {
             if (RAM.GpuPendingCopies != 0 && physical < RAM.SIZE_MAIN_RAM && RAM.GpuPendingPages[physical >> 12] != 0)
-                RAM.ResolveGpuWrites(physical & ~0xFFFu, 0x1000);
+            {
+                uint page = physical & ~0xFFFu, start = page, end = page + 0x1000;
+                if (watch > 0) { start = physical; end = Math.Min(end, physical + (uint)watch); }
+                else if (watch < 0) { end = physical + 1; start = Math.Max(page, end - (uint)-watch); }
+                RAM.ResolveGpuWrites(start, end - start);
+            }
         }
 
         private void RecordWriteAlias(uint physicalPage, uint page)
         {
-            physicalPage &= 0xFFFFF;
+            if (physicalPage >= RAM.GX_RAM_PAGE_COUNT) return;
             ref uint first = ref writeAliases[physicalPage * 2];
             ref uint second = ref writeAliases[physicalPage * 2 + 1];
             if (first == page + 1 || second == page + 1) return;
@@ -184,9 +209,9 @@ namespace PX86.GCEmulator.Memory
             else if (second == 0) second = page + 1;
             else writeAliasOverflow[physicalPage] = true;
         }
-        public readonly MapEntry[] table = new MapEntry[1 << 20];
-        public readonly MapEntry[] instructionTable = new MapEntry[1 << 20];
-        public readonly MapEntry[] writeTable = new MapEntry[1 << 20];
+        // The translated address space: loads, instruction fetches, stores.
+        internal readonly MapEntry* table = PageTable(2);
+        private readonly MapEntry* instructionTable = PageTable(3), writeTable = PageTable(4);
 
         // Physical mappings are built once in InitializeTable(). Translated
         // mappings retain their entries in the three access-specific tables.
@@ -194,18 +219,12 @@ namespace PX86.GCEmulator.Memory
         // bits 0, 2 and 3 remain valid, read-only, and user-mode respectively.
         // Checking one MapEntry avoids a second per-page version-array lookup
         // on every Gekko load/store and instruction-page resolution.
+        private const nuint MapBytes = 32 << 20;
         private uint dataVersion = 1;
         private uint instructionVersion = 1;
 
         // Selected on MSR transitions. Ordinary integer RAM accesses use these
         // existing page maps directly; BAT/PTE misses still enter Translate().
-        // Permanent pins allow direct page-index access in Gekko's normal
-        // load/store path. The arrays retain ownership and remain available
-        // to Translate() and targeted TLB invalidation on the miss path.
-        private GCHandle physicalMapPin, readMapPin, writeMapPin;
-        private MapEntry* physicalMapPointer, translatedReadPointer, translatedWritePointer;
-        private GCHandle physicalReadPin, physicalWritePin;
-        private MapEntry* physicalReadPointer, physicalWritePointer;
         // The selected data maps and tag live in the CPU's RuntimeState, the
         // copy the JIT uses: compiled code switches them itself (exception
         // entry, RFI), so managed accesses read that same selection.
@@ -226,11 +245,10 @@ namespace PX86.GCEmulator.Memory
         }
 
         // The Gekko native dispatcher resolves instruction pages from these
-        // pinned tables directly; a miss (or stale version) calls Translate().
-        private GCHandle instructionMapPin;
-        private MapEntry* instructionMapPointer;
-        internal MapEntry* JitPhysicalMap => physicalMapPointer;
-        internal MapEntry* JitInstructionMap => instructionMapPointer;
+        // tables directly; a miss (or stale version) calls Translate(). It
+        // reads no flags of a physical entry.
+        internal MapEntry* JitPhysicalMap => physicalWriteTable;
+        internal MapEntry* JitInstructionMap => instructionTable;
         internal uint InstructionVersion => instructionVersion;
 
         // The native chain reads the selected data maps from the CPU runtime
@@ -244,10 +262,10 @@ namespace PX86.GCEmulator.Memory
             state->PublishStoreMap();
             state->MapTag = dataMapTag;
             // Both selections, for the JIT's own switches (supervisor tag).
-            state->PhysicalReadMap = (nint)physicalReadPointer;
-            state->PhysicalWriteMap = (nint)physicalWritePointer;
-            state->TranslatedReadMap = (nint)translatedReadPointer;
-            state->TranslatedWriteMap = (nint)translatedWritePointer;
+            state->PhysicalReadMap = (nint)physicalReadTable;
+            state->PhysicalWriteMap = (nint)physicalWriteTable;
+            state->TranslatedReadMap = (nint)table;
+            state->TranslatedWriteMap = (nint)writeTable;
             state->TranslatedMapTag = (dataVersion << 4) | 1u;
             state->MapAccessTag = dataMapTag | 1u;
         }
@@ -261,14 +279,14 @@ namespace PX86.GCEmulator.Memory
             uint msr = *cpu.MSR;
             if ((msr & 0x10) == 0)
             {
-                readMap = physicalReadPointer;
-                storeMap = physicalWritePointer;
+                readMap = physicalReadTable;
+                storeMap = physicalWriteTable;
                 dataMapTag = 0;
             }
             else
             {
-                readMap = translatedReadPointer;
-                storeMap = translatedWritePointer;
+                readMap = table;
+                storeMap = writeTable;
                 dataMapTag = (dataVersion << 4) | ((msr & 0x4000) != 0 ? 9u : 1u);
             }
             PublishDataMap();
@@ -280,8 +298,8 @@ namespace PX86.GCEmulator.Memory
             {
                 // Epoch reuse requires invalidating old tags. This can only
                 // occur after 268,435,455 translation-configuration changes.
-                Array.Clear(table);
-                Array.Clear(writeTable);
+                NativeMemory.Clear(table, MapBytes);
+                NativeMemory.Clear(writeTable, MapBytes);
                 dataVersion = 1;
             }
             // A translation-configuration change invalidates tags, not the
@@ -295,7 +313,7 @@ namespace PX86.GCEmulator.Memory
         {
             if (++instructionVersion == 0x10000000)
             {
-                Array.Clear(instructionTable);
+                NativeMemory.Clear(instructionTable, MapBytes);
                 instructionVersion = 1;
             }
             if (cpu.runState != null) cpu.runState->InstructionVersion = instructionVersion;

@@ -69,8 +69,7 @@ namespace PX86.GCEmulator.Gekko
 
             runState->MappingValid = false;
             execRAM = RAM.IPL;
-            ICache = GEKKO_ROM_Cache;
-            XCache = GEKKO_ROM_XCache;
+            SelectCaches(1);
             tlb.InvalidateDataTranslations();
             tlb.InvalidateInstructionTranslations();
             tlb.SelectDataMap();
