@@ -336,6 +336,7 @@ namespace PX86.GBEmulator
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        GameConsole.Audio.Restarting();
                         return Restart();
                     case (int)CrossThreadCMD.CMD.Restarted:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;

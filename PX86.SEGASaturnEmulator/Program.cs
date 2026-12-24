@@ -636,6 +636,7 @@ namespace PX86.SEGASaturnEmulator
                             CrossThreadCMD.SendUI("stop");
                             return 0;
                         case CrossThreadCMD.CMD.Restart:
+                            GameConsole.Audio.Restarting();
                             return (int)CrossThreadCMD.CMD.Restart;
                         case CrossThreadCMD.CMD.EjectSwapDisc:
                         case CrossThreadCMD.CMD.HotSwapDisc:

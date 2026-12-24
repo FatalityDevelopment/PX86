@@ -490,6 +490,7 @@ namespace PX86.XBOXEmulator
                         Stop(); return 0;
                     case CrossThreadCMD.CMD.Restart:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        GameConsole.Audio.Restarting();
                         return Restart();
                     case CrossThreadCMD.CMD.SaveState:
                     {

@@ -76,6 +76,11 @@ namespace PX86
         }
 
 
+        // The running console restarts its game: a recording goes on in the same file. Holds
+        // until audio opens again; End covers a restart that never gets there.
+        private bool restarting;
+        public void Restarting() => restarting = true;
+
         // Called when the active console starts or resumes. Device creation is
         // deferred until playback; registering inactive consoles never opens audio.
         public int Init(int sampleRate)
@@ -88,6 +93,7 @@ namespace PX86
 
             if (output != null && output.SampleRate == sampleRate)
             {
+                restarting = false;
                 Result = 0;
                 return 0;
             }
@@ -110,6 +116,7 @@ namespace PX86
             }
 
             output = next;
+            restarting = false;
             Result = 0;
             return 0;
         }
@@ -139,8 +146,18 @@ namespace PX86
 
         public void Stop()
         {
-            GameConsole.Recorder.GameHalted();
+            if (!restarting) GameConsole.Recorder.GameHalted();
+            // The capture clock never runs backwards: a recording that goes on continues from here.
+            long elapsed = CaptureTime;
             CloseEndpoint();
+            Volatile.Write(ref captureBase, elapsed);
+        }
+
+        // The console gave control back to the host: paused, stopped or failed.
+        internal void End()
+        {
+            restarting = false;
+            Stop();
         }
 
         private void CloseEndpoint()

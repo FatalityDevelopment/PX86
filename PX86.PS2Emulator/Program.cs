@@ -495,6 +495,13 @@ namespace PX86.PS2Emulator
                 if (hadCard) hw.sio2.memoryCards[slot, 0].Swap();
             }
 
+            if (Changed(values, "host_path"))
+            {
+                string hostPath = AbsolutePath(Setting(values, "host_path"));
+                if (!hw.FILEIO.SetHostFolder(hostPath))
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Host directory not found: " + hostPath);
+            }
+
             if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_headset_enabled"))
                 Usb.Configure(Enabled(values, "usb_keyboard_enabled", true), false, false,
                     AbsolutePath(Setting(values, "usb_storage_path")));
@@ -1093,6 +1100,7 @@ namespace PX86.PS2Emulator
                             CrossThreadCMD.SendUI("stop");
                             return 0;
                         case CrossThreadCMD.CMD.Restart:
+                            GameConsole.Audio.Restarting();
                             return Restart();
                         case CrossThreadCMD.CMD.Restarted:
                             Debugger.Debugger.ReapplyBreakpoints();

@@ -327,6 +327,7 @@ namespace PX86.SEGAGenesisEmulator
                         return 0;
                     case CrossThreadCMD.CMD.Restart:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        GameConsole.Audio.Restarting();
                         return (int)CrossThreadCMD.CMD.Restart;
                     case CrossThreadCMD.CMD.SaveState:
                     {

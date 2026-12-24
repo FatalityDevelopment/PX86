@@ -587,6 +587,7 @@ namespace PX86.SEGADreamcastEmulator
                             return saved;
                         }
                         case CrossThreadCMD.CMD.Restart:
+                            GameConsole.Audio.Restarting();
                             return Restart();
                         case CrossThreadCMD.CMD.Restarted:
                             Debugger.Debugger.ReapplyBreakpoints();

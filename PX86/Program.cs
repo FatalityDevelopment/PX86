@@ -435,7 +435,7 @@ internal static class Program
                         Interlocked.Increment(ref CrossThreadCMD.ResumeCompletions);
                         ui?.StopTracking();
                         if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
-                        GameConsole.Audio.Stop();
+                        GameConsole.Audio.End();
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (result != 0)
                         {
@@ -457,7 +457,7 @@ internal static class Program
                         Interlocked.Increment(ref CrossThreadCMD.ResumeCompletions);
                         ui?.StopTracking();
                         if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
-                        GameConsole.Audio.Stop();
+                        GameConsole.Audio.End();
                         console.SidePanel.SetButtonState("Playback", 0);
                         if (restartResult != 0)
                         {
@@ -612,7 +612,7 @@ internal static class Program
         int result = fastMode.HasValue ? console.FastStart(file, fastMode.Value) : console.Start();
         ui?.StopTracking();
         if (console.DebuggerWindow?.Paused != true) gs.HideDebugger();
-        GameConsole.Audio.Stop();
+        GameConsole.Audio.End();
         console.SidePanel.SetButtonState("Playback", 0);
 
         if (result != 0)

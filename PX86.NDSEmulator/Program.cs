@@ -527,6 +527,7 @@ namespace PX86.NDSEmulator
                         return hw.cartridge.backup.Dirty || renderer.Result < 0 ? -2 : 0;
                     case CrossThreadCMD.CMD.Restart:
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
+                        GameConsole.Audio.Restarting();
                         return (int)CrossThreadCMD.CMD.Restart;
                     case CrossThreadCMD.CMD.SaveState:
                     {

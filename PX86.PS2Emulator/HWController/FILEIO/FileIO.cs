@@ -10,6 +10,9 @@ namespace PX86.PS2Emulator.HWController
         private readonly Dictionary<string, IFileDevice> devices = new Dictionary<string, IFileDevice>(StringComparer.OrdinalIgnoreCase);
         private readonly HostDevice[] hosts = { new("host"), new("host0"), new("host1") };
 
+        // The folder of the settings. Mode 0 uses it; without one it is the default folder.
+        private string hostFolder = HostDevice.DefaultFolder;
+
         public int HostMode { get; private set; }
         public string HostRoot { get; private set; }
 
@@ -33,11 +36,9 @@ namespace PX86.PS2Emulator.HWController
             if (mode != 0 && mode != 1 || mode == 1 && string.IsNullOrWhiteSpace(elfPath)) return false;
             try
             {
-                string root = Path.GetFullPath(mode == 0
-                    ? Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", "Playstation 2", "Host")
-                    : elfPath);
-                if (mode == 0) Directory.CreateDirectory(root);
-                else if (!Directory.Exists(root)) return false;
+                string root = Path.GetFullPath(mode == 0 ? hostFolder : elfPath);
+                if (mode == 1 && !Directory.Exists(root)) return false;
+                if (root == HostDevice.DefaultFolder) Directory.CreateDirectory(root);
                 foreach (HostDevice host in hosts) host.SetRoot(root);
                 HostRoot = root;
                 HostMode = mode;
@@ -45,6 +46,14 @@ namespace PX86.PS2Emulator.HWController
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             { return false; }
+        }
+
+        // Returns false if the folder is not there. It is the root all the same, so that host paths
+        // lead nowhere then, rather than to another folder.
+        public bool SetHostFolder(string path)
+        {
+            hostFolder = string.IsNullOrWhiteSpace(path) ? HostDevice.DefaultFolder : Path.GetFullPath(path);
+            return SetHostMode() && Directory.Exists(HostRoot);
         }
 
         internal bool TryOpenHostStream(string fullPath, int flags, out FileStream stream)
@@ -70,6 +79,32 @@ namespace PX86.PS2Emulator.HWController
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             { return false; }
         }
+
+        private bool TryGetHost(string fullPath, out HostDevice host, out string path)
+        {
+            host = TryGetDevice(fullPath, out IFileDevice device, out path) ? device as HostDevice : null;
+            return host != null;
+        }
+
+        internal bool TryListHostFolder(string fullPath, out List<FileSystemInfo> entries)
+        {
+            entries = null;
+            return TryGetHost(fullPath, out HostDevice host, out string path) && host.TryListFolder(path, out entries);
+        }
+
+        internal bool TryRemoveHostEntry(string fullPath, bool folder) =>
+            TryGetHost(fullPath, out HostDevice host, out string path) && host.TryRemove(path, folder);
+
+        internal bool TryMakeHostFolder(string fullPath) =>
+            TryGetHost(fullPath, out HostDevice host, out string path) && host.TryMakeFolder(path);
+
+        internal bool TryRenameHostEntry(string fullPath, string fullTo) =>
+            TryGetHost(fullPath, out HostDevice host, out string path) &&
+            TryGetHost(fullTo, out _, out string to) && host.TryRename(path, to);
+
+        internal bool TrySetHostDates(string fullPath, DateTime? created, DateTime? accessed, DateTime? changed) =>
+            TryGetHost(fullPath, out HostDevice host, out string path) && host.TrySetDates(path, created, accessed, changed);
+
         public void Refresh()
         {
             Rom0.Refresh();

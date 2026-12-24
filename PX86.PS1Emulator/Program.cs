@@ -505,6 +505,7 @@ namespace PX86.PS1Emulator
                             return 0;
 
                         case CrossThreadCMD.CMD.Restart:
+                            GameConsole.Audio.Restarting();
                             return Restart();
 
                         case CrossThreadCMD.CMD.EjectSwapDisc:

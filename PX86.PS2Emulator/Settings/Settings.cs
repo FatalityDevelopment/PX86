@@ -64,6 +64,7 @@ namespace PX86.Menus.ConsoleSettings
         mc0_path = Devices/Consoles/Playstation 2/MemoryCards/mc0
         mc1_mode = Folder Mode
         mc1_path = Devices/Consoles/Playstation 2/MemoryCards/mc1
+        host_path = Devices/Consoles/Playstation 2/Host/host0
         ee_execution = Recompiler
         vu0_execution = Recompiler
         vu0_recompiler = smartV2
@@ -231,6 +232,8 @@ namespace PX86.Menus.ConsoleSettings
             PathChoice("mc1_path","Slot 2","mc1_mode",defaultFolder: "MemoryCards");
 
             Section("Advanced Settings");
+            FolderChoice("host_path","Host Directory","Devices/Consoles/Playstation 2/Host/host0");
+
             Subsection("Debugging");
 
             Subsection("Processors");

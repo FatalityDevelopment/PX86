@@ -252,6 +252,7 @@ namespace PX86
             Volatile.Read(ref pipelines[(int)View.Game])?.Audio(samples, read, write, rate, epoch, gain);
 
         // The game paused or stopped. Its recording ends there; a stream goes on without it.
+        // A restart does not come here (AudioSystem.Restarting).
         internal void GameHalted()
         {
             lock (sync) pipelines[(int)View.Game]?.Stop();

@@ -310,10 +310,7 @@ namespace PX86.PS2Emulator.IOP
                 return 1;
             }
 
-            while (_iomanFiles.ContainsKey(_nextIomanFd))
-                _nextIomanFd = _nextIomanFd == int.MaxValue ? 0x10000 : _nextIomanFd + 1;
-            int fd = _nextIomanFd;
-            _nextIomanFd = fd == int.MaxValue ? 0x10000 : fd + 1;
+            int fd = NextIomanFd();
             _iomanFiles[fd] = (stream, flags);
 
             GPr[2].s32 = fd;
@@ -326,6 +323,8 @@ namespace PX86.PS2Emulator.IOP
 
             //ConsoleOutput.PrintLine(ConsoleColor.DarkCyan, $"[IOMAN] close fd={fd}");
 
+            if (CloseHostFolder(fd))
+                return 1;
             if (!_iomanFiles.Remove(fd, out var file))
                 return 0;
             try { file.Stream.Dispose(); GPr[2].s32 = 0; }
@@ -479,17 +478,7 @@ namespace PX86.PS2Emulator.IOP
             try
             {
                 Span<byte> stat = stackalloc byte[extended ? 64 : 40];
-                stat.Clear();
-                bool directory = info is DirectoryInfo;
-                uint mode = extended ? (directory ? 0x1000u : 0x2000u) : (directory ? 0x20u : 0x10u);
-                mode |= (info.Attributes & FileAttributes.ReadOnly) != 0 ? 5u : 7u;
-                ulong length = directory ? 0 : (ulong)((FileInfo)info).Length;
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(stat, mode);
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(stat[8..], (uint)length);
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(stat[36..], (uint)(length >> 32));
-                WriteHostStatTime(stat[12..20], info.CreationTime);
-                WriteHostStatTime(stat[20..28], info.LastAccessTime);
-                WriteHostStatTime(stat[28..36], info.LastWriteTime);
+                FillHostStat(stat, info, extended);
                 WriteIopFileBytes(statPtr, stat);
                 GPr[2].s32 = 0;
             }
@@ -500,17 +489,17 @@ namespace PX86.PS2Emulator.IOP
         public int BP_IOMAN_IOCTL() => 0;
         public int BP_IOMAN_ADDDRV() => 0;
         public int BP_IOMAN_DELDRV() => 0;
-        public int BP_IOMAN_REMOVE() => 0;
-        public int BP_IOMAN_MKDIR() => 0;
-        public int BP_IOMAN_RMDIR() => 0;
-        public int BP_IOMAN_DOPEN() => 0;
-        public int BP_IOMAN_DCLOSE() => 0;
-        public int BP_IOMAN_DREAD() => 0;
-        public int BP_IOMAN_CHSTAT() => 0;
+        public int BP_IOMAN_REMOVE() => RemoveHostEntry(false);
+        public int BP_IOMAN_MKDIR() => MakeHostFolder();
+        public int BP_IOMAN_RMDIR() => RemoveHostEntry(true);
+        public int BP_IOMAN_DOPEN() => OpenHostFolder();
+        public int BP_IOMAN_DCLOSE() => BP_IOMAN_CLOSE();
+        public int BP_IOMAN_DREAD() => ReadHostFolder(false);
+        public int BP_IOMAN_CHSTAT() => SetHostStat();
         public int BP_IOMAN_FORMAT() => 0;
         public int BP_IOMAN_GETDEVTYPE() => 0;
         public int BP_IOMAN_STDIOINIT() => 0;
-        public int BP_IOMAN_RENAME() => 0;
+        public int BP_IOMAN_RENAME() => RenameHostEntry();
         public int BP_IOMAN_CHDIR() => 0;
 
         // ==================================================================================
@@ -523,19 +512,19 @@ namespace PX86.PS2Emulator.IOP
         public int BP_IOMANX_GETSTAT() => GetHostStat(true);
 
         public int BP_IOMANX_IOCTL() => 0;
-        public int BP_IOMANX_REMOVE() => 0;
-        public int BP_IOMANX_MKDIR() => 0;
-        public int BP_IOMANX_RMDIR() => 0;
-        public int BP_IOMANX_DOPEN() => 0;
-        public int BP_IOMANX_DCLOSE() => 0;
-        public int BP_IOMANX_DREAD() => 0;
-        public int BP_IOMANX_CHSTAT() => 0;
+        public int BP_IOMANX_REMOVE() => RemoveHostEntry(false);
+        public int BP_IOMANX_MKDIR() => MakeHostFolder();
+        public int BP_IOMANX_RMDIR() => RemoveHostEntry(true);
+        public int BP_IOMANX_DOPEN() => OpenHostFolder();
+        public int BP_IOMANX_DCLOSE() => BP_IOMAN_CLOSE();
+        public int BP_IOMANX_DREAD() => ReadHostFolder(true);
+        public int BP_IOMANX_CHSTAT() => SetHostStat();
         public int BP_IOMANX_FORMAT() => 0;
         public int BP_IOMANX_ADDDRV() => 0;
         public int BP_IOMANX_DELDRV() => 0;
         public int BP_IOMANX_GETDEVTYPE() => 0;
         public int BP_IOMANX_STDIOINIT() => 0;
-        public int BP_IOMANX_RENAME() => 0;
+        public int BP_IOMANX_RENAME() => RenameHostEntry();
         public int BP_IOMANX_CHDIR() => 0;
         public int BP_IOMANX_SYNC() => 0;
         // mount(fsname, devname, flag, arg, arglen): e.g. mount("pfs0:", "hdd0:PP.xxx", ...).
