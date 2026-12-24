@@ -774,6 +774,11 @@ namespace PX86.PS2Emulator.Memory
                                     case >= 0x1000 and <= 0x107F:
                                         break;
 
+                                    case 0x280C: // STDOUT
+                                        mem8[index] = u8;
+                                        Dram.WriteIopStdout(u8);
+                                        break;
+
                                     default:
                                         mem8[index] = u8;
                                         ConsoleOutput.PrintLine(ConsoleColor.Red, $"Unhandled IOP Reg Write8: {(pAddr + 0x1F801000):X8} {u8:X2} => {mem8[index]:X2}");
@@ -1008,6 +1013,11 @@ namespace PX86.PS2Emulator.Memory
                                     case >= 0x1000 and <= 0x107F:
                                         break;
 
+                                    case 0x280C: // STDOUT
+                                        mem16[index] = u16;
+                                        Dram.WriteIopStdout((byte)u16);
+                                        break;
+
                                     default:
                                         mem16[index] = u16;
                                         ConsoleOutput.PrintLine(ConsoleColor.Red, $"Unhandled IOP Reg Write16: {(pAddr + 0x1F801000):X8} {u16:X4} => {mem16[index]:X4}");
@@ -1151,8 +1161,8 @@ namespace PX86.PS2Emulator.Memory
                                         Dmac_IOP.WriteDmacInten(u32);
                                         break;
 
-                                    case 0x280c:
-                                        ConsoleOutput.PrintLine(ConsoleColor.White, ">>>>>>>>>>>>>>>>>>>>>>>>>>  IOP STDOUT Write: " + cpu.GPr[regIndex].u32.ToString("X2"));
+                                    case 0x280C: // STDOUT
+                                        Dram.WriteIopStdout((byte)u32);
                                         break;
 
                                     case 0x0000:

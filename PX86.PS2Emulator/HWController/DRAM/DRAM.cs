@@ -50,7 +50,8 @@ namespace PX86.PS2Emulator.HWController
         private int rdram_sdevid;
 
         public string consoleOutput = "";
-        public string consoleOutput2 = "";
+        private readonly System.Text.StringBuilder iopLine = new();
+        private bool iopLineReturned;
 
         private HWController hw;
         public static Dram instance;
@@ -90,7 +91,8 @@ namespace PX86.PS2Emulator.HWController
             MCH_DRD = 0;
             rdram_sdevid = 0;
             consoleOutput = "";
-            consoleOutput2 = "";
+            iopLine.Clear();
+            iopLineReturned = false;
 
             RAM.HW_REGS[0xF260 >> 2] = 0x1D000060;
             RAM.HW_REGS[0xF520 >> 2] = 0x1201;  // DMAC_ENABLER
@@ -120,6 +122,28 @@ namespace PX86.PS2Emulator.HWController
             }
         }
 
+        // The IOP's STDOUT port, 0x1F80380C: one character per write, printed a line at a time.
+        // CR, LF and CR LF each end one line.
+        public static void WriteIopStdout(byte u8)
+        {
+            Dram dram = instance;
+            bool afterReturn = dram.iopLineReturned;
+            dram.iopLineReturned = u8 == '\r';
+
+            if (u8 == 0 || (u8 == '\n' && afterReturn))
+                return;
+
+            bool lineEnd = u8 == '\r' || u8 == '\n';
+            if (!lineEnd)
+                dram.iopLine.Append((char)u8);
+
+            if (lineEnd || dram.iopLine.Length == 1024)
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Yellow, dram.iopLine.ToString());
+                dram.iopLine.Clear();
+            }
+        }
+
         private void HandleConsoleFifo()
         {
             uint cmd = RAM.HW_REGS[REG_CMD_FIFO];
@@ -145,31 +169,6 @@ namespace PX86.PS2Emulator.HWController
                 fifoBusyTicks = 3;
 
             }
-            
-            cmd = RAM.IOP_HW_REGS[0x280C >> 2] & 0xFF;
-            if (cmd != 0)
-            {
-                byte u8 = (byte)(cmd & 0xff);
-                char c = (char)u8;
-
-                if (c == '\r')
-                {
-                    u8 = 0x0a;
-                    c = '\n';
-                }
-
-                if (u8 == 0x0a)
-                {
-                    ConsoleOutput.PrintLine(ConsoleColor.DarkYellow, consoleOutput2);
-                    consoleOutput2 = "";
-                }
-                else
-                    consoleOutput2 += ($"{c}");
-
-                RAM.IOP_HW_REGS[0x2820 >> 2] = 2;
-            }
-            
-
 
             if (fifoBusyTicks > 0)
             {

@@ -522,10 +522,11 @@ void main()
     v_fog = float(a_xy.x & 0xFF) / 255.0;
     v_stq = a_stq;
     v_uv = a_uv;
-    // A sprite's corner in bound-target pixels; an AA1 triangle's barycentric corner.
+    // A sprite's corner in bound-target pixels; an AA1 triangle's barycentric corner; any
+    // other triangle's distance past a whole GS pixel (0 all over one on whole pixels).
     int corner = a_xy.y & 3;
     v_bary = u_misc.w == 3u ? vec3(vec2(a_pos_fixed) * (1.0 / 16.0) + vec2(u_dimx.zw), 0.0)
-        : vec3(corner == 1, corner == 2, corner == 3);
+        : corner == 0 ? vec3(vec2(a_pos_fixed & 15), 0.0) : vec3(corner == 1, corner == 2, corner == 3);
     v_alphaPass = uint(gl_InstanceIndex);
 }";
 
@@ -903,21 +904,21 @@ void main()
         // columns (a half-block swap of 16-bit data) the first texel of another column
         // group: dashes at fractional scales. (A bilinear one keeps its interpolation
         // between native texels: snapping it shows the seams the filter hid.)
+        // A rectangle drawn as two triangles is the same copy (text whose coordinates sit at
+        // the texel centres showed a sliver of the font's next letter after each one). Only
+        // with its corners on whole GS pixels: the sample point of a pixel that a corner cuts
+        // lies outside the triangle, on a texel the GS never reads.
         vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
-        bool oneToOne = GS_SCALE > 1.0 && u_misc.w == 3u && GS_TEX_SCALE == 1.0 && !UseLinearFilter(v_stq.z) &&
+        bool oneToOne = GS_SCALE > 1.0 && (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && GS_TEX_SCALE == 1.0 && !UseLinearFilter(v_stq.z) &&
             abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
             abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
         if ((u_clamp.w & 256u) != 0u || oneToOne)
         {
-            // The fragment's GS pixel is GS_PIXEL_OF's; its UV, though, was interpolated at
-            // the fragment centre, GS position gl_FragCoord / GS_SCALE (vertices sit at GS
-            // position * GS_SCALE). Moving from there to the pixel's sample point lands on
-            // it exactly; moving from the pixel-index position (centre - 0.5) overshot by
-            // half a physical pixel -- a fifth of a texel at 2.5x, which a bilinear read
-            // blended in from the next texel (under REGION_REPEAT another column group:
-            // dashes along the last column of every block of an 8-bit framebuffer read).
-            vec2 gNative = floor((gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125)) + vec2(0.003125);
-            vec2 d = gNative * GS_SCALE - gl_FragCoord.xy;
+            // From this fragment to its GS pixel's sample point, n + 0.05/16. The vertex stage
+            // puts GS position p at fragment coordinate (p - 0.05/16) * GS_SCALE + 0.5
+            // (u_rtScale.w; GS_PIXEL_OF is the inverse), so that point is n * GS_SCALE + 0.5.
+            // Any less falls in the texel before it wherever the texels meet the pixels.
+            vec2 d = vec2(GS_PIXEL_OF(gl_FragCoord.xy)) * GS_SCALE + vec2(0.5) - gl_FragCoord.xy;
             uvTexel += dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
         }
 
@@ -1611,21 +1612,21 @@ void main()
         // columns (a half-block swap of 16-bit data) the first texel of another column
         // group: dashes at fractional scales. (A bilinear one keeps its interpolation
         // between native texels: snapping it shows the seams the filter hid.)
+        // A rectangle drawn as two triangles is the same copy (text whose coordinates sit at
+        // the texel centres showed a sliver of the font's next letter after each one). Only
+        // with its corners on whole GS pixels: the sample point of a pixel that a corner cuts
+        // lies outside the triangle, on a texel the GS never reads.
         vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
-        bool oneToOne = GS_SCALE > 1.0 && u_misc.w == 3u && GS_TEX_SCALE == 1.0 && !UseLinearFilter(textureQ) &&
+        bool oneToOne = GS_SCALE > 1.0 && (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && GS_TEX_SCALE == 1.0 && !UseLinearFilter(textureQ) &&
             abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
             abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
         if ((u_clamp.w & 256u) != 0u || oneToOne)
         {
-            // The fragment's GS pixel is GS_PIXEL_OF's; its UV, though, was interpolated at
-            // the fragment centre, GS position gl_FragCoord / GS_SCALE (vertices sit at GS
-            // position * GS_SCALE). Moving from there to the pixel's sample point lands on
-            // it exactly; moving from the pixel-index position (centre - 0.5) overshot by
-            // half a physical pixel -- a fifth of a texel at 2.5x, which a bilinear read
-            // blended in from the next texel (under REGION_REPEAT another column group:
-            // dashes along the last column of every block of an 8-bit framebuffer read).
-            vec2 gNative = floor((gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125)) + vec2(0.003125);
-            vec2 d = gNative * GS_SCALE - gl_FragCoord.xy;
+            // From this fragment to its GS pixel's sample point, n + 0.05/16. The vertex stage
+            // puts GS position p at fragment coordinate (p - 0.05/16) * GS_SCALE + 0.5
+            // (u_rtScale.w; GS_PIXEL_OF is the inverse), so that point is n * GS_SCALE + 0.5.
+            // Any less falls in the texel before it wherever the texels meet the pixels.
+            vec2 d = vec2(GS_PIXEL_OF(gl_FragCoord.xy)) * GS_SCALE + vec2(0.5) - gl_FragCoord.xy;
             uvTexel += dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
         }
         vec4 tex;
