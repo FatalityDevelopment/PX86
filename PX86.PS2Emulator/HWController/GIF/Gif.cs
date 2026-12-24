@@ -735,8 +735,8 @@ namespace PX86.PS2Emulator.HWController
 
         public bool CanAcceptPath2Dma(bool directHl) => GetPath2AdmissionQwc(directHl) != 0;
 
-        // [DMAC2-KICK] Diagnostic-only readout of why CanAcceptPath3Dma is refusing,
-        // for the Punisher comic-intro stall investigation. Read by DMAC.cs on a
+        // [DMAC2-KICK] Diagnostic-only readout of why CanAcceptPath3Dma is refusing.
+        // Read by DMAC.cs on a
         // retry so the DMAC2-KICK log can show the actual GIF-side reason instead of
         // just "complete=0".
         internal string Path3BlockReasonDiag =>

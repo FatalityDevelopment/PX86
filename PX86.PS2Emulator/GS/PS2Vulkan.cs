@@ -124,7 +124,7 @@ namespace PX86.PS2Emulator.GS
         //
         // Initial/replacement rent size: measured directly (PS2_VK_FLUSHREASON=1),
         // real flushes average ~1-2 primitives (state/target changes are frequent in
-        // this game's menu/UI content, per VkBindDrawTarget/VkApplyState's own dirty-
+        // menu/UI content, per VkBindDrawTarget/VkApplyState's own dirty-
         // check comments -- that's real, correct, hardware-accurate behavior, not a
         // bug to fix there). Renting a fixed 8192-capacity (~1.2MB, since each
         // VkPendingPrim holds three ~48-byte GSVertex fields) buffer for a 1-2

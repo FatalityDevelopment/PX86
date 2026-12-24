@@ -193,8 +193,8 @@ namespace PX86.PS2Emulator.HWController
             }
         }
 
-        // [REG-WATCH] Diagnostic-only breakdown of IsPath1Or2Busy, for the Punisher
-        // comic-intro stall investigation (VIF1's MSCALF gate). Read by VIF.cs on
+        // [REG-WATCH] Diagnostic-only breakdown of IsPath1Or2Busy
+        // (VIF1's MSCALF gate). Read by VIF.cs on
         // entry to and resolution of a gifWait defer so the log shows exactly which
         // sub-condition (a stuck pendingPath1Publications counter vs a genuinely
         // still-mid-packet path) is holding it, instead of just the bool.

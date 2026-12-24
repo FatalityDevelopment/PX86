@@ -303,8 +303,7 @@ namespace PX86.PS2Emulator.EE
         // No memory base reuse: every access goes through its page's table entry (or resolves its
         // MapEntry), so a debugger memory watch (Debugger.MemoryWatches) sees every access to a
         // watched page. A reused base's range check spans its whole region, and the one-lookup
-        // load/store tables made it no faster (measured 2026-12-21: GoW II +3%, Ratchet +3% with
-        // it off).
+        // load/store tables made it no faster (measured 2026-12-21: +3% with it off).
         private static void ApplyMemoryBaseReusePolicy(X64RegPlan p)
         {
             p.MemoryResolveCacheMask = 0;

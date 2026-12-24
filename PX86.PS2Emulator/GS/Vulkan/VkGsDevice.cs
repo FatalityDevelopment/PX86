@@ -713,8 +713,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // records into a command buffer that isn't actually open (e.g. target-creation
             // code in VkSurfaceCache.cs calling this directly on a freshly-created image with
             // no BeginRecording() first). Recording into an already-ended/submitted buffer is
-            // undefined behavior with no managed exception, matching a silent native crash
-            // found chasing The Punisher's first real depth-target creation post-boot.
+            // undefined behavior with no managed exception: a silent native crash.
             // BeginRecording() is idempotent (no-op if a frame is already open).
             BeginRecording();
 

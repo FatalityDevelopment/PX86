@@ -322,7 +322,7 @@ namespace PX86.GCEmulator.Memory
         // TLBIE. Gekko's TLBs are 2-way set associative with 64 sets indexed
         // by EA[14:19], the page number's low six bits, and tlbie invalidates
         // both ways of the EA's set whatever their segment. Software flushes
-        // the TLB that way: MGS: Twin Snakes' virtual memory remaps pages and
+        // the TLB that way: a virtual memory handler remaps pages and
         // issues one tlbie per set with EAs 0x00000000-0x0003F000. The caches
         // here are per page, so each set keeps the pages cached since its last
         // tlbie (TLB.Translate notes them) and tlbie drops all of them.

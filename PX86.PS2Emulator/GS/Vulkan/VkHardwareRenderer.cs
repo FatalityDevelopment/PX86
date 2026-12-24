@@ -19153,8 +19153,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // Without separateDepthStencilLayouts, a whole-image layout transition must
                 // include both aspect bits in subresourceRange.aspectMask or it's a spec
                 // violation (VUID-VkImageMemoryBarrier2-image-03320) -- caught via
-                // PS2_VK_VALIDATION=1 while chasing a silent native crash a few seconds into
-                // any run with real depth-target activity (The Punisher boot, post vsync fix).
+                // PS2_VK_VALIDATION=1; it crashes natively and silently once a depth target is in use.
                 VkImageAspectFlags.Depth | VkImageAspectFlags.Stencil);
         }
 
