@@ -912,15 +912,26 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return buffer;
         }
 
+        // An image drawn to as an attachment and also written by shaders as a storage image
+        // (the interlocked draws' target) lists a second, integer view format, so the driver
+        // does not compress it. Without it, whole 8x4 blocks came out as garbage at whole-number
+        // render scales (512, 1024, 1536, 2048 wide), whatever the barriers around the writes.
+        internal const VkFormat UncompressedViewFormat = VkFormat.R32Uint;
+
+        internal static bool KeepsUncompressed(VkImageUsageFlags usage) =>
+            (usage & VkImageUsageFlags.Storage) != 0 && (usage & VkImageUsageFlags.ColorAttachment) != 0;
+
         public VkImage CreateImage2D(VkFormat format, int width, int height, VkImageUsageFlags usage, out VkDeviceMemory memory)
         {
-            // The image's own format as its one view format: an imageless framebuffer
-            // matches its attachment image infos against exactly this list.
-            VkFormat viewFormat = format;
-            var formatList = new VkImageFormatListCreateInfo { viewFormatCount = 1, pViewFormats = &viewFormat };
+            // The image's view formats: an imageless framebuffer matches its attachment image
+            // infos against exactly this list.
+            bool uncompressed = KeepsUncompressed(usage);
+            VkFormat* viewFormats = stackalloc VkFormat[2] { format, UncompressedViewFormat };
+            var formatList = new VkImageFormatListCreateInfo { viewFormatCount = uncompressed ? 2u : 1u, pViewFormats = viewFormats };
             var imageInfo = new VkImageCreateInfo
             {
                 pNext = &formatList,
+                flags = uncompressed ? VkImageCreateFlags.MutableFormat : 0,
                 imageType = VkImageType.Image2D,
                 format = format,
                 extent = new VkExtent3D((uint)width, (uint)height, 1),

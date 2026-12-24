@@ -15981,15 +15981,20 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             VkFormat colorFormat = VkSurfaceCache.ColorFormat;
             VkFormat depthFormat = VkSurfaceCache.DepthFormat;
+            // Flags and view formats as CreateImage2D gives the colour targets.
+            VkImageUsageFlags colorUsage = VkSurfaceCache.ColorTargetUsage(device);
+            bool uncompressed = VkGsDevice.KeepsUncompressed(colorUsage);
+            VkFormat* colorFormats = stackalloc VkFormat[2] { colorFormat, VkGsDevice.UncompressedViewFormat };
             var images = stackalloc VkFramebufferAttachmentImageInfo[2];
             images[0] = new VkFramebufferAttachmentImageInfo
             {
-                usage = VkSurfaceCache.ColorTargetUsage(device),
+                flags = uncompressed ? VkImageCreateFlags.MutableFormat : 0,
+                usage = colorUsage,
                 width = (uint)colorW,
                 height = (uint)colorH,
                 layerCount = 1,
-                viewFormatCount = 1,
-                pViewFormats = &colorFormat,
+                viewFormatCount = uncompressed ? 2u : 1u,
+                pViewFormats = colorFormats,
             };
             images[1] = new VkFramebufferAttachmentImageInfo
             {
