@@ -153,8 +153,37 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             ReleaseSpecialMemoryPatches();
             DeferredMemoryPathCount = 0;
             DeferredMemoryPlan = null;
+            ColdStart = -1;
+            _crossRel32Count = 0;
             _unwindCodes.Clear();
             _unwindPrologSize = 0;
+        }
+
+        // Where the block's rarely-taken code begins (-1: not split). It is stored away from
+        // the straight-line code, so what runs every frame is packed together in memory; the
+        // jumps between the two parts are recorded and moved with them (the EE's X64Emitter).
+        public int ColdStart = -1;
+        private int[] _crossRel32Positions = new int[256];
+        private int _crossRel32Count;
+
+        public void BeginColdCode() => ColdStart = Code.Count;
+
+        /// <summary>
+        /// Writes the straight-line code at <paramref name="hot"/> and the rest at
+        /// <paramref name="cold"/>, with every jump between them set.
+        /// </summary>
+        public void CopySplitTo(IntPtr hot, IntPtr cold)
+        {
+            byte[] code = Code.Buffer;
+            int apart = _crossRel32Count == 0 ? 0 : checked((int)(cold.ToInt64() - ColdStart - hot.ToInt64()));
+            for (int i = 0; i < _crossRel32Count; i++)
+            {
+                int at = _crossRel32Positions[i];
+                PatchI32(at, checked(BitConverter.ToInt32(code, at) + (at < ColdStart ? apart : -apart)));
+            }
+            System.Runtime.InteropServices.Marshal.Copy(code, 0, hot, ColdStart);
+            if (Code.Count > ColdStart)
+                System.Runtime.InteropServices.Marshal.Copy(code, ColdStart, cold, Code.Count - ColdStart);
         }
 
         // Memory-op paths that run rarely -- a base register's first resolve, a HW
@@ -444,6 +473,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         {
             int next = rel32Pos + 4;
             PatchI32(rel32Pos, targetPos - next);
+            if (ColdStart >= 0 && (rel32Pos < ColdStart) != (targetPos < ColdStart))
+            {
+                if (_crossRel32Count == _crossRel32Positions.Length)
+                    Array.Resize(ref _crossRel32Positions, _crossRel32Count * 2);
+                _crossRel32Positions[_crossRel32Count++] = rel32Pos;
+            }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

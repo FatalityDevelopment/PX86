@@ -1962,9 +1962,30 @@ namespace PX86.PS2Emulator.HWController
             x.Add32RegReg(R8, RAX);
             x.Cmp32Imm(R8, cap);
             int fits = x.JbeRel32Placeholder();
+            int wrap = x.Position;
             x.MovReg32Imm32(RCX, cap);
             x.Sub32RegReg(RCX, RDX);
+            int padded = x.JmpRel32Placeholder();
             x.PatchRel32(fits, x.Position);
+            // Start over early (Gs.FrontRewindBytes), as the managed FrontReserve.
+            x.Cmp32Imm(RDX, Gs.FrontRewindBytes);
+            int young = x.JbRel32Placeholder();
+            x.MovReg32Reg32(R8, RDX);
+            x.And32Imm(R8, Gs.FrontRewindStep - 1);
+            x.Add32RegReg(R8, RAX);
+            x.Cmp32Imm(R8, Gs.FrontRewindStep);
+            int sameStep = x.JbeRel32Placeholder();
+            x.Mov64(R8, R10, 64);                                // the worker's head
+            x.MovMem64(R10, 8, R8);
+            x.MovReg64Reg64(R9, R11);
+            x.Sub64RegReg(R9, R8);
+            x.Add64RegReg(R9, R9);
+            x.Add64RegReg(R9, RAX);                              // what waits, twice, and this record
+            x.Cmp64RegReg(R9, RDX);
+            x.PatchRel32(x.JbeRel32Placeholder(), wrap);
+            x.PatchRel32(young, x.Position);
+            x.PatchRel32(sameStep, x.Position);
+            x.PatchRel32(padded, x.Position);
             x.MovReg64Reg64(R9, R11);
             x.Add64RegReg(R9, RCX);
             x.Add64RegReg(R9, RAX);                              // the end

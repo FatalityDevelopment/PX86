@@ -2182,6 +2182,18 @@ namespace PX86.PS2Emulator.HWController
                 x.Mov32(RAX, RBX, St.UnpackPayloadOffset);
                 x.Add64RegReg(R11, RAX);
                 x.MovReg32Reg32(RDX, R8);
+                int stageFour = x.Position;
+                x.Cmp32Imm(RDX, 4);
+                int stageWords = x.JbRel32Placeholder();
+                x.MovdquLoad(0, R10, 0);
+                x.MovdquStore(R11, 0, 0);
+                x.Add64Imm(R10, 16);
+                x.Add64Imm(R11, 16);
+                x.Sub32Imm(RDX, 4);
+                x.PatchRel32(x.JmpRel32Placeholder(), stageFour);
+                x.PatchRel32(stageWords, x.Position);
+                x.Test32RegReg(RDX, RDX);
+                int stageDone = x.JzRel32Placeholder();
                 int stageCopy = x.Position;
                 x.Mov32(R9, R10, 0);
                 x.MovMem32(R11, 0, R9);
@@ -2189,6 +2201,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Add64Imm(R11, 4);
                 x.Sub32Imm(RDX, 1);
                 x.PatchRel32(x.JnzRel32Placeholder(), stageCopy);
+                x.PatchRel32(stageDone, x.Position);
                 x.PatchRel32(noRoom, x.Position);
                 x.Shl32Imm(R8, 2);
                 x.Add32(R8, RBX, St.UnpackPayloadOffset);

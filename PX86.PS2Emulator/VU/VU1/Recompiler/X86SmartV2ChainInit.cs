@@ -1010,7 +1010,9 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
 
-            IntPtr baseAddress = JITx86ExecutableMemory.Allocate(x, x.Position);
+            // The constants away from the page offsets of the registers the programs store.
+            IntPtr baseAddress = JITx86ExecutableMemory.AllocateAtPageOffset(x, x.Position, table,
+                (int)((long)_vu.v1registers + 0x800) & 4095);
             JITx86ExecutableMemory.NameRegionLabels(baseAddress, "smartV2 chain",
                 ["syncEntry", "runEntry", "budgetEntry", "sharedEntry", "dispatch", "stopBlock", "xgkickBlock",
                  "interruptBlock", "exitBlock", "teardown", "syncIdleReturn", "smartEvent", "smartXgkick", "gifFull",

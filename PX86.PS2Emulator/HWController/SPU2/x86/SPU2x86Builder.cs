@@ -69,7 +69,10 @@ namespace PX86.PS2Emulator.HWController
         private const int PhaseEnd = 5;
 
         private static bool _nativeTablesReady;
+        // One row per interpolation step: the four taps' coefficients, oldest sample first.
         private static short* _gaussNative;
+        // The reverb filter's 39 coefficients and a zero, then the same doubled (upsampling).
+        private static short* _reverbFirNative;
         private static int* _f0Native;
         private static int* _f1Native;
         private static int* _counterIncNative;
@@ -331,15 +334,26 @@ namespace PX86.PS2Emulator.HWController
             if (_nativeTablesReady)
                 return;
 
-            nuint gaussBytes = (nuint)(gauss.Length * sizeof(short));
+            nuint gaussBytes = 256 * 4 * sizeof(short);
             _gaussNative = (short*)System.Runtime.InteropServices.NativeMemory.Alloc(gaussBytes);
             _f0Native = (int*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(F0.Length * sizeof(int)));
             _f1Native = (int*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(F1.Length * sizeof(int)));
             _counterIncNative = (int*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(CounterIncTable.Length * sizeof(int)));
             _levelShiftNative = (int*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(LevelShiftTable.Length * sizeof(int)));
 
-            for (int i = 0; i < gauss.Length; i++)
-                _gaussNative[i] = gauss[i];
+            for (int i = 0; i < 256; i++)
+            {
+                _gaussNative[i * 4 + 0] = gauss[0x0FF - i];
+                _gaussNative[i * 4 + 1] = gauss[0x1FF - i];
+                _gaussNative[i * 4 + 2] = gauss[0x100 + i];
+                _gaussNative[i * 4 + 3] = gauss[i];
+            }
+            _reverbFirNative = (short*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(80 * sizeof(short));
+            for (int i = 0; i < 39; i++)
+            {
+                _reverbFirNative[i] = (short)SPU2Core.ReverbCoefficients[i];
+                _reverbFirNative[40 + i] = (short)System.Math.Min(32767, SPU2Core.ReverbCoefficients[i] * 2);
+            }
             for (int i = 0; i < F0.Length; i++)
                 _f0Native[i] = F0[i];
             for (int i = 0; i < F1.Length; i++)
@@ -442,39 +456,39 @@ namespace PX86.PS2Emulator.HWController
             // voiced sample reads them (the Gaussian below), and every sample gathers them
             // afresh from the decoded block -- here and in the managed Voice.Sample -- so a
             // voice with its envelope off has nothing to gather.
-            x.MovReg64Reg64(RAX, RCX);
+            // XMM0 = the four samples as words, oldest first.
+            x.Cmp32Imm(R10, 3);
+            int fromTail = x.JlRel32Placeholder();
             x.MovReg32Reg32(R8, R10);
             x.Shl64Imm(R8, 1);
-            x.Add64RegReg(RAX, R8);
-            for (int tap = 0; tap < 4; tap++)
-            {
-                int fromTail = -1, ready = -1;
-                if (tap != 0)
-                {
-                    x.Cmp32Imm(R10, tap);
-                    fromTail = x.JlRel32Placeholder();
-                }
-                x.Movsx32FromMem16(R8, RAX, VoiceOffset.DecodedBlock - tap * 2);
-                if (tap != 0)
-                {
-                    ready = x.JmpRel32Placeholder();
-                    x.PatchRel32(fromTail, x.Position);
-                    x.Movsx32FromMem16(R8, RAX, VoiceOffset.PreviousBlockTail + (3 - tap) * 2);
-                    x.PatchRel32(ready, x.Position);
-                }
-                x.MovMem32(RCX, VoiceOffset.SampleHistory + tap * 4, R8);
-            }
+            x.Add64RegReg(R8, RCX);
+            x.MovqLoad(0, R8, VoiceOffset.DecodedBlock - 6);
+            int gathered = x.Position;
+
+            // SampleHistory, newest first.
+            x.Pmovsxwd(1, 0);
+            x.Pshufd(1, 1, 0x1B);
+            x.MovdquStore(RCX, VoiceOffset.SampleHistory, 1);
             x.MovMem32(RCX, VoiceOffset.PreviousSampleIndex, R10);
 
-            // gaussIndex = (counter >> 4) & 0xFF
+            // The coefficient row of (counter >> 4) & 0xFF, eight bytes a row.
             x.Mov32(R11, RCX, VoiceOffset.Counter);
-            x.Shr32Imm(R11, 4);
-            x.And32Imm(R11, 0xFF);
+            x.Shr32Imm(R11, 1);
+            x.And32Imm(R11, 0xFF << 3);
+            x.Add64RegReg(R11, R15);
+            x.MovqLoad(1, R11, 0);
 
-            EmitGaussTap(x, 0x0FF, subtract: true, historyIndex: 3);
-            EmitGaussTap(x, 0x1FF, subtract: true, historyIndex: 2);
-            EmitGaussTap(x, 0x100, subtract: false, historyIndex: 1);
-            EmitGaussTap(x, 0x000, subtract: false, historyIndex: 0);
+            // Each product shifted on its own, then the sum.
+            x.MovdquReg(2, 0);
+            x.Pmullw(0, 1);
+            x.Pmulhw(2, 1);
+            x.Punpcklwd(0, 2);
+            x.PsradImm(0, 15);
+            x.Pshufd(1, 0, 0x4E);
+            x.Paddd(0, 1);
+            x.Pshufd(1, 0, 0xB1);
+            x.Paddd(0, 1);
+            x.MovdReg32FromXmm(R9, 0);
 
             EmitClamp16(x, R9, R8);
 
@@ -548,38 +562,28 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RAX, RCX, VoiceOffset.OutX);
             EmitEpilogue(x);
             x.Ret();
+
+            // The first three samples of a block: the tail of the one before, then this one's
+            // start, moved down to the sample's own window.
+            x.PatchRel32(fromTail, x.Position);
+            x.MovqLoad(0, RCX, VoiceOffset.PreviousBlockTail);
+            x.Pslldq(0, 2);
+            x.MovqLoad(1, RCX, VoiceOffset.DecodedBlock);
+            x.Punpcklqdq(0, 1);
+            x.Psrldq(0, 2);
+            x.Cmp32Imm(R10, 1);
+            x.PatchRel32(x.JlRel32Placeholder(), gathered);
+            x.Psrldq(0, 2);
+            x.Cmp32Imm(R10, 1);
+            x.PatchRel32(x.JeRel32Placeholder(), gathered);
+            x.Psrldq(0, 2);
+            x.PatchRel32(x.JmpRel32Placeholder(), gathered);
         }
 
         private static void EmitEpilogue(X64Emitter x)
         {
             x.Pop(RDI);
             x.Pop(RSI);
-        }
-
-        // R9 += (Gauss[tableBase -/+ gaussIndex] * sampleHistory[historyIndex]) >> 15.
-        // R15 already holds the table base for the complete 48-voice batch.
-        private static void EmitGaussTap(X64Emitter x, int tableBase, bool subtract, int historyIndex)
-        {
-            if (subtract)
-            {
-                x.MovReg32Imm32(RAX, tableBase);
-                x.Sub32RegReg(RAX, R11);
-            }
-            else
-            {
-                x.MovReg32Reg32(RAX, R11);
-                if (tableBase != 0)
-                    x.Add32Imm(RAX, tableBase);
-            }
-
-            x.Shl64Imm(RAX, 1);
-            x.Add64RegReg(RAX, R15);
-            x.Movsx32FromMem16(RAX, RAX, 0);
-
-            x.Mov32(R8, RCX, VoiceOffset.SampleHistory + historyIndex * 4);
-            x.Imul32RegReg(RAX, R8);
-            x.Sar32Imm(RAX, 15);
-            x.Add32RegReg(R9, RAX);
         }
 
         // ==================================================================================

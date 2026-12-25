@@ -81,6 +81,16 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Reg64(R12, RCX);                             // source
                 x.MovReg32Reg32(R13, RDX);                             // qwords
                 x.MovReg32Reg32(R14, R8);                              // drain
+                // An empty ring starts over at its first slot: the same memory again, still in
+                // the processor's cache, instead of all 25 MB of it in turn.
+                x.CmpMem32Imm8(R15, P1.Path3Count, 0);
+                int holds = x.JnzRel32Placeholder();
+                x.CmpMem32Imm8(R15, P1.InlineDrainInProgress, 0);
+                int draining = x.JnzRel32Placeholder();
+                x.MovMem32Imm32(R15, GP3Head, 0);
+                x.MovMem32Imm32(R15, GP3Tail, 0);
+                Here(x, holds);
+                Here(x, draining);
                 // Clamped to the free slots.
                 x.Mov32(RAX, R15, GP3Capacity);
                 x.Sub32(RAX, R15, P1.Path3Count);

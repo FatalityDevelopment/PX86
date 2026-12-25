@@ -65,7 +65,7 @@ namespace PX86.PS2Emulator.EE
             private static ExecutableSlab[] slabs = new ExecutableSlab[4];
             private static int slabCount;
             // The slab being filled, per owner: [0] permanent, [1 + group] each group.
-            private static readonly ExecutableSlab[] currentSlabs = new ExecutableSlab[4];
+            private static readonly ExecutableSlab[] currentSlabs = new ExecutableSlab[6];
             // Reset groups return their committed slabs here for reuse by the next group
             // that fits. Rearm resets placement and unwind-registration state.
             private static readonly System.Collections.Generic.List<ExecutableSlab> releasedSlabs =
@@ -152,6 +152,11 @@ namespace PX86.PS2Emulator.EE
             // VU0/VU1 compiled programs (CDI pairs, smartVU images): not pooled, carved
             // straight from the group's slabs and released whole when the VIF catalogs reset.
             public const int PoolGroupVu = 2;
+            // The rarely-taken parts of the EE's blocks (X64Emitter.ColdStart), in slabs of their
+            // own: a frame runs only a little of each block, and that little stays close together.
+            private const int PoolGroupEeCold = 3;
+            // The same for the IOP's blocks.
+            public const int PoolGroupIopCold = 4;
 
             private struct PooledBlock
             {
@@ -162,6 +167,8 @@ namespace PX86.PS2Emulator.EE
                 internal int Region;
                 internal long Key;
                 internal int Group;
+                // An EE block's place in PoolGroupEeCold, taken and released with it (0: none, else slot + 1).
+                internal int ColdSlot;
             }
 
             private static PooledBlock[] pooled = new PooledBlock[4096];
@@ -172,7 +179,7 @@ namespace PX86.PS2Emulator.EE
 
             private static System.Collections.Generic.List<int>[] NewFreeLists()
             {
-                var lists = new System.Collections.Generic.List<int>[3 * 32];
+                var lists = new System.Collections.Generic.List<int>[5 * 32];
                 for (int i = 0; i < lists.Length; i++)
                     lists[i] = new System.Collections.Generic.List<int>();
                 return lists;
@@ -248,28 +255,46 @@ namespace PX86.PS2Emulator.EE
             private static int eePendingCount;
 
             /// <summary>
-            /// A place for an EE block of this size: a free one that fits, else new memory.
-            /// <paramref name="oldSlot"/> (the head's previous place, or -1) is parked.
+            /// Places for an EE block of this size and its rarely-taken part: free ones that fit,
+            /// else new memory. <paramref name="oldSlot"/> (the head's previous place, or -1) is parked.
             /// </summary>
-            public static IntPtr PlaceEeBlock(int oldSlot, int codeLength, int unwindLength,
-                out IntPtr unwindAt, out int slot, out int region, out int capacity,
+            public static IntPtr PlaceEeBlock(int oldSlot, int codeLength, int coldLength, int unwindLength,
+                out IntPtr unwindAt, out IntPtr cold, out IntPtr coldUnwindAt, out int slot, out int region, out int capacity,
                 [System.Runtime.CompilerServices.CallerFilePath] string file = "",
                 [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
             {
                 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 if (windows && unwindLength <= 0)
                     throw new InvalidOperationException("JITx86 Windows block has no unwind metadata.");
-                int need = windows
-                    ? AlignUp(AlignUp(codeLength, MetadataAlignment) + unwindLength, CodeAlignment)
-                    : AlignUp(codeLength, CodeAlignment);
 
                 lock (AllocationLock)
                 {
                     if (oldSlot >= 0)
                         ParkEeBlock(oldSlot);
-                    slot = TakeFreePooled(PoolGroupEe, need);
+                    int coldSlot = -1;
+                    cold = coldUnwindAt = IntPtr.Zero;
+                    capacity = 0;
+                    if (coldLength > 0)
+                        cold = PlaceEePart(PoolGroupEeCold, coldLength, unwindLength, windows, file, line,
+                            out coldUnwindAt, out coldSlot, out _, out capacity);
+                    IntPtr entry = PlaceEePart(PoolGroupEe, codeLength, unwindLength, windows, file, line,
+                        out unwindAt, out slot, out region, out int hotCapacity);
+                    pooled[slot].ColdSlot = coldSlot + 1;
+                    capacity += hotCapacity;
+                    return entry;
+                }
+            }
+
+            private static IntPtr PlaceEePart(int group, int codeLength, int unwindLength, bool windows, string file, int line,
+                out IntPtr unwindAt, out int slot, out int region, out int capacity)
+            {
+                int need = windows
+                    ? AlignUp(AlignUp(codeLength, MetadataAlignment) + unwindLength, CodeAlignment)
+                    : AlignUp(codeLength, CodeAlignment);
+                {
+                    slot = TakeFreePooled(group, need);
                     if (slot < 0)
-                        slot = NewPooled(PoolGroupEe, codeLength, unwindLength, windows, file, line);
+                        slot = NewPooled(group, codeLength, unwindLength, windows, file, line);
 
                     ref PooledBlock block = ref pooled[slot];
                     block.Key = 1;   // in use (EE places are not keyed)
@@ -366,6 +391,10 @@ namespace PX86.PS2Emulator.EE
             /// </summary>
             public static void ReleaseGroup(int group)
             {
+                if (group == PoolGroupEe)
+                    ReleaseGroup(PoolGroupEeCold);
+                else if (group == PoolGroupIop)
+                    ReleaseGroup(PoolGroupIopCold);
                 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 lock (AllocationLock)
                 {
@@ -374,7 +403,7 @@ namespace PX86.PS2Emulator.EE
                         ref PooledBlock block = ref pooled[i];
                         if (block.Group != group || block.Key == ReleasedKey)
                             continue;
-                        if (group != PoolGroupEe && block.Key != -1)
+                        if (group != PoolGroupEe && group != PoolGroupEeCold && block.Key != -1)
                             pooledByKey.Remove(block.Key);
                         block.Key = ReleasedKey;
                         block.Slab = null;
@@ -429,6 +458,12 @@ namespace PX86.PS2Emulator.EE
             private static void ReleasePooled(int slot)
             {
                 ref PooledBlock block = ref pooled[slot];
+                if (block.ColdSlot != 0)
+                {
+                    int coldSlot = block.ColdSlot - 1;
+                    block.ColdSlot = 0;
+                    ReleasePooled(coldSlot);
+                }
                 block.Key = -1;
                 int region = block.Region;
                 regionEeCounts[region] = 0;
@@ -798,6 +833,26 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
             {
                 return Allocate(emitter, codeLength, out _, file, line);
+            }
+
+            /// <summary>
+            /// As Allocate, with the byte at <paramref name="at"/> placed at <paramref name="pageOffset"/>
+            /// of a 4 KB page (a multiple of 16). A load whose address agrees with a store still in
+            /// flight in its low 12 bits is held back as if it read what that wrote, so constants
+            /// read next to stores of registers must not share their page offsets.
+            /// </summary>
+            public static IntPtr AllocateAtPageOffset(X64Emitter emitter, int codeLength, int at, int pageOffset,
+                [System.Runtime.CompilerServices.CallerFilePath] string file = "",
+                [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+            {
+                lock (AllocationLock)
+                {
+                    ExecutableSlab slab = AcquireSlab(codeLength + 4096, emitter.WindowsUnwindInfoSize,
+                        RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
+                    int used = AlignUp(slab.Used, CodeAlignment);
+                    slab.Used = used + ((pageOffset - (int)((slab.Base.ToInt64() + used + at) & 4095)) & 4095 & ~(CodeAlignment - 1));
+                    return Allocate(emitter, codeLength, out _, file, line);
+                }
             }
 
             public static IntPtr Allocate(X64Emitter emitter, int codeLength, out int allocatedBytes,

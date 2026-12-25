@@ -1478,6 +1478,8 @@ namespace PX86.PS2Emulator.EE
             x.SubRspImm32(40);
             x.MovReg64Imm64(X64Reg.RAX, pointer);
             x.CallReg(X64Reg.RAX);
+            // .NET code may return with the upper vector halves in use (X64Emitter.Vzeroupper).
+            x.Vzeroupper();
             x.AddRspImm32(40);
             if (p.CompileMode == X86CompileMode.Chain)
                 X86BlockEmitter.EmitReloadChainCount(x, p);

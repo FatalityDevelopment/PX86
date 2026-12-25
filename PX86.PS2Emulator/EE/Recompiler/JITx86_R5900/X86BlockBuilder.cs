@@ -1085,6 +1085,8 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
+            if (p.CompileMode == X86CompileMode.Chain)
+                x.BeginColdCode();
             x.EmitColdPaths();
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
             X86BlockEmitter.EmitNativeInvalidationFooter(x, start);
@@ -2744,6 +2746,8 @@ namespace PX86.PS2Emulator.EE
                 X86BlockEmitter.EmitOverflowExitBlock(x, p, excArithmeticOverflow);
             }
 
+            if (p.CompileMode == X86CompileMode.Chain)
+                x.BeginColdCode();
             x.EmitColdPaths();
             Instructions.EE.EmitDeferredMemoryPaths(x, p);
             X86BlockEmitter.EmitNativeInvalidationFooter(x, indices[0]);

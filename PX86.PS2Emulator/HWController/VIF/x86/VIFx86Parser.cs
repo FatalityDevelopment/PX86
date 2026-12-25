@@ -1534,7 +1534,6 @@ namespace PX86.PS2Emulator.HWController
             // and PeekBits, and the unmasked fast path's rule (Unit/Commands/Unpack.cs).
             x.PatchRel32(v332, x.Position);
             x.Mov32(R9, RBP, SpillSourceVectors);
-            x.Mov32(R10, RBP, SpillWords);
             x.Mov32(R11, RBX, alignedOff);
             x.MovReg32Reg32(RAX, R11);
             x.Add32Imm(RAX, -1);
@@ -1547,32 +1546,40 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(parityDone, x.Position);
             x.Cmp32Imm(R9, 0);
             int v332None = x.JeRel32Placeholder();                       // CL = 0 fill: nothing read
-            x.Xor32RegReg(R8, R8);
+            // XMM2 / XMM3: the lanes kept of this vector and of the next, W on the one whose
+            // parity has it. Only the last vector has no word after it (3n + 3 words in all).
+            x.Pcmpeqd(2, 2);
+            x.Pcmpeqd(3, 3);
+            x.Test32RegReg(R11, R11);
+            int wOnOdd = x.JnzRel32Placeholder();
+            x.Psrldq(3, 4);
+            int lanesReady = x.JmpRel32Placeholder();
+            x.PatchRel32(wOnOdd, x.Position);
+            x.Psrldq(2, 4);
+            x.PatchRel32(lanesReady, x.Position);
+            x.Sub32Imm(R9, 1);
+            int v332Last = x.JzRel32Placeholder();
             int v332Top = x.Position;
-            x.Imul32RegRegImm32(RAX, R8, 3);
-            x.Add32Imm(RAX, 4);
-            x.Cmp32RegReg(RAX, R10);
-            int wPastPayload = x.JaRel32Placeholder();
             x.MovdquLoad(0, RCX, 0);
-            int v332Loaded = x.JmpRel32Placeholder();
-            x.PatchRel32(wPastPayload, x.Position);
-            x.MovqLoad(0, RCX, 0);
-            x.Mov32(RAX, RCX, 8);
-            x.Pinsrd(0, RAX, 2);
-            x.PatchRel32(v332Loaded, x.Position);
-            x.MovReg32Reg32(RAX, R8);
-            x.And32Imm(RAX, 1);
-            x.Cmp32RegReg(RAX, R11);
-            int keepW = x.JeRel32Placeholder();
-            x.Xor32RegReg(RAX, RAX);
-            x.Pinsrd(0, RAX, 3);
-            x.PatchRel32(keepW, x.Position);
+            x.PandXmm(0, 2);
             x.MovdquStore(RDX, 0, 0);
             x.Add64Imm(RCX, 12);
             x.Add64Imm(RDX, 16);
-            x.Add32Imm(R8, 1);
-            x.Cmp32RegReg(R8, R9);
-            x.PatchRel32(x.JbRel32Placeholder(), v332Top);
+            x.Sub32Imm(R9, 1);
+            int v332Last2 = x.JzRel32Placeholder();
+            x.MovdquLoad(0, RCX, 0);
+            x.PandXmm(0, 3);
+            x.MovdquStore(RDX, 0, 0);
+            x.Add64Imm(RCX, 12);
+            x.Add64Imm(RDX, 16);
+            x.Sub32Imm(R9, 1);
+            x.PatchRel32(x.JnzRel32Placeholder(), v332Top);
+            x.PatchRel32(v332Last, x.Position);
+            x.PatchRel32(v332Last2, x.Position);
+            x.MovqLoad(0, RCX, 0);
+            x.Mov32(RAX, RCX, 8);
+            x.Pinsrd(0, RAX, 2);
+            x.MovdquStore(RDX, 0, 0);
             int v332Done = x.JmpRel32Placeholder();
 
             // V3-8: X Y Z the vector's three payload bytes, extended; W zero except on the first
@@ -1867,15 +1874,46 @@ namespace PX86.PS2Emulator.HWController
                     if (mode == 1) x.PatchRel32(m1, x.Position);
                     if (mode == 2) x.PatchRel32(m2, x.Position);
                     if (mode == 3) x.PatchRel32(m3, x.Position);
+                    if (mode < 2)
+                    {
+                        // R8D vectors left, R10D the destination byte, R9D WL and R11D what is
+                        // left of the write cycle, EAX the bytes a cycle's end skips.
+                        x.MovReg32Reg32(R8, R9);
+                        x.Shl32Imm(R10, 2);
+                        if (skip)
+                        {
+                            x.Mov32(R9, RBP, SpillWl);
+                            x.MovReg32Reg32(R11, R9);
+                            x.Mov32(RAX, RBP, SpillSkip);
+                            x.Shl32Imm(RAX, 4);
+                        }
+                        int plainTop = x.Position;
+                        x.MovdquLoad(0, RCX, 0);
+                        x.Add64Imm(RCX, 16);
+                        if (mode == 1) x.Paddd(0, 1);
+                        x.MovdquStoreBaseIndex(R14, R10, 0);
+                        x.Add32Imm(R10, 16);
+                        if (skip)
+                        {
+                            x.Sub32Imm(R11, 1);
+                            int inCycle = x.JnzRel32Placeholder();
+                            x.MovReg32Reg32(R11, R9);
+                            x.Add32RegReg(R10, RAX);
+                            x.PatchRel32(inCycle, x.Position);
+                        }
+                        x.And32Imm(R10, dataWordMask * 4 + 3);
+                        x.Sub32Imm(R8, 1);
+                        x.PatchRel32(x.JnzRel32Placeholder(), plainTop);
+                        written.Add(x.JmpRel32Placeholder());
+                        continue;
+                    }
                     int top = x.Position;
                     Destination();
                     x.MovdquLoad(0, RCX, 0);
-                    if (mode == 1) { x.Paddd(0, 1); x.MovdquStore(RDX, 0, 0); }
-                    else if (mode == 2) { x.Paddd(1, 0); x.MovdquStore(RDX, 0, 1); }
-                    else if (mode == 3) { x.MovdquStore(RDX, 0, 0); x.MovdquReg(1, 0); }
-                    else x.MovdquStore(RDX, 0, 0);
+                    if (mode == 2) { x.Paddd(1, 0); x.MovdquStore(RDX, 0, 1); }
+                    else { x.MovdquStore(RDX, 0, 0); x.MovdquReg(1, 0); }
                     Next(top);
-                    if (mode >= 2) x.MovdquStore(RBX, St.Row, 1);
+                    x.MovdquStore(RBX, St.Row, 1);
                     written.Add(x.JmpRel32Placeholder());
                 }
 

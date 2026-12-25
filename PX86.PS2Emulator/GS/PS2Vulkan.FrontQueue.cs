@@ -29,6 +29,13 @@ namespace PX86.PS2Emulator.GS
     internal unsafe partial class PS2Vulkan
     {
         internal const int FrontQueueBytes = 16 << 20;          // a power of two
+        // Past this much the queue starts over at its first byte once the worker has nearly
+        // caught up, so the same memory is used again while a processor's cache still holds
+        // it. Marching through all of it wrote megabytes of cold memory every frame, which
+        // pushed everything else (the CPUs' own code first) out of a small shared cache. The
+        // full size stays for the frames in which the worker does fall behind. Looked at once
+        // per FrontRewindStep, as it reads the worker's position.
+        internal const int FrontRewindBytes = 1 << 20, FrontRewindStep = 1 << 16;
 
         // One queue for the process (the emitted GIF publish addresses it): the records, the
         // positions ([0] tail, [8] head), and the worker's wake cells (see VkHardwareRenderer).
@@ -188,6 +195,12 @@ namespace PX86.PS2Emulator.GS
             long tail = frontQueueIndex[0];
             int at = (int)(tail & (FrontQueueBytes - 1));
             int pad = at + bytes > FrontQueueBytes ? FrontQueueBytes - at : 0;
+            if (pad == 0 && at >= FrontRewindBytes && (at & (FrontRewindStep - 1)) + bytes > FrontRewindStep)
+            {
+                long waiting = tail - (frontQueueIndex[1] = Volatile.Read(ref frontQueueIndex[8]));
+                if (waiting * 2 + bytes <= at)
+                    pad = FrontQueueBytes - at;
+            }
             long end = tail + pad + bytes;
             if (end - frontQueueIndex[1] > FrontQueueBytes)
             {

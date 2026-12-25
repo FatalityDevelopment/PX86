@@ -821,6 +821,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.MovMem64(X64Reg.RSP, 32, X64Reg.R11);
             x.MovReg64Imm64(X64Reg.RAX, ptr);
             x.CallReg(X64Reg.RAX);
+            // .NET code may return with the upper vector halves in use (X64Emitter.Vzeroupper).
+            x.Vzeroupper();
             x.Mov64(X64Reg.R11, X64Reg.RSP, 32);
             x.JmpReg(X64Reg.R11);
         }

@@ -13,6 +13,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         {
             // Temporary, thread-owned buffers: the caller must allocate/copy native
             // code before starting another compilation on the same thread.
+            public X64Emitter Emitter;
             public byte[] Code = Array.Empty<byte>();
             public int CodeLength;
             public byte[] WindowsUnwindInfo = Array.Empty<byte>();
@@ -470,8 +471,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     x.PatchRel32(patch.Rel32, label);
                 }
 
+                x.BeginColdCode();
                 EmitSpecialMemoryFooter(x);
                 X86BlockEmitter.EmitNativeInvalidationFooter(x, p);
+                result.Emitter = x;
                 result.Code = x.Code.Buffer;
                 result.CodeLength = x.Code.Count;
                 result.WindowsUnwindInfo = x.GetWindowsUnwindBuffer(out int unwindLength);

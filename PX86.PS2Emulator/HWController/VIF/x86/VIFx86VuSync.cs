@@ -904,6 +904,23 @@ namespace PX86.PS2Emulator.HWController
         internal static void EmitMpgWordRun(X64Emitter x)
         {
             x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu1Code);
+            // Four words at a time while that many are left and do not wrap micro memory.
+            int four = x.Position;
+            x.Cmp32Imm(R10, 4);
+            int words = x.JbRel32Placeholder();
+            x.Cmp32Imm(R11, 0xFFC);
+            int wraps = x.JaRel32Placeholder();
+            x.MovdquLoad(0, R8, 0);
+            x.Lea64BaseIndexScale4(RAX, RCX, R11);
+            x.MovdquStore(RAX, 0, 0);
+            x.Add64Imm(R8, 16);
+            x.Add32Imm(R11, 4);
+            x.And32Imm(R11, 0xFFF);
+            x.Sub32Imm(R10, 4);
+            x.PatchRel32(x.JnzRel32Placeholder(), four);
+            int allTaken = x.JmpRel32Placeholder();
+            x.PatchRel32(words, x.Position);
+            x.PatchRel32(wraps, x.Position);
             int loop = x.Position;
             x.Mov32(RAX, R8, 0);
             x.MovMem32BaseIndexScale4(RCX, R11, RAX);
@@ -912,6 +929,7 @@ namespace PX86.PS2Emulator.HWController
             x.And32Imm(R11, 0xFFF);
             x.Sub32Imm(R10, 1);
             x.PatchRel32(x.JnzRel32Placeholder(), loop);
+            x.PatchRel32(allTaken, x.Position);
         }
 
         // ---- MPG (VIF0, VU0 on smartV2): EmitMpg with VU0's micro memory (0x400 words), its

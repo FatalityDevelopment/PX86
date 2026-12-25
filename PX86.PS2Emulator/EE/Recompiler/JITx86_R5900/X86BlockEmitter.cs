@@ -912,6 +912,12 @@ namespace PX86.PS2Emulator.EE
                 return;
             if (target == 0)
                 throw new InvalidOperationException($"Chain block compiled without ChainLink{link} pointer.");
+            // Straight to the link; only a block with a great many exits shares one jump to it.
+            if (x.TryPatchAbsolute(patches, target))
+            {
+                patches.Clear();
+                return;
+            }
             int epilogue = x.Position;
             for (int i = 0; i < patches.Count; i++)
                 x.PatchRel32(patches[i], epilogue);

@@ -39,7 +39,7 @@ namespace PX86.PS2Emulator.HWController
             x.Push(R12); // wet R
             x.Push(R13); // voice-state cursor
             x.Push(R14); // voice-reg cursor
-            x.Push(R15); // Gaussian table base pinned for SampleVoice
+            x.Push(R15); // Gaussian row base pinned for SampleVoice
             x.MovReg64Imm64(RBP, (long)spu.RuntimeState);
             x.MovReg64Imm64(R15, gaussBase);
 
@@ -128,6 +128,41 @@ namespace PX86.PS2Emulator.HWController
 
             for (int i = 0; i < SPU2Core.VoiceCount; i++)
             {
+                // A stopped voice between block crossings, neither volume sweeping, its pitch
+                // its own: what SampleVoice does for it is these stores and the cursor.
+                var sampled = new System.Collections.Generic.List<int>();
+                x.Mov32(RAX, R13, VoiceOffset.Flags);
+                x.Test32Imm(RAX, Spu2VoiceState.FlagHitIrqAddress | Spu2VoiceState.FlagKeyOn |
+                    Spu2VoiceState.FlagEndReached | Spu2VoiceState.FlagModulated);
+                sampled.Add(x.JnzRel32Placeholder());
+                x.Mov32(RAX, R13, VoiceOffset.Phase);
+                x.Cmp32Imm(RAX, PhaseEnd);
+                int stopped = x.JeRel32Placeholder();
+                x.Cmp32Imm(RAX, PhaseOff);
+                sampled.Add(x.JnzRel32Placeholder());
+                x.PatchRel32(stopped, x.Position);
+                x.Movzx32FromMem16(RAX, R13, VoiceOffset.VolLReg);
+                x.Movzx32FromMem16(RCX, R13, VoiceOffset.VolRReg);
+                x.Or32RegReg(RAX, RCX);
+                x.Test32Imm(RAX, 0x8000);
+                sampled.Add(x.JnzRel32Placeholder());
+                x.Mov32(R8, R13, VoiceOffset.Counter);
+                x.Cmp32Imm(R8, 28 << 12);
+                sampled.Add(x.JaeRel32Placeholder());
+                x.Movzx32FromMem16(RAX, R14, RegPitch);
+                x.And32Imm(RAX, 0x3FFF);
+                x.Add32RegReg(R8, RAX);
+                x.MovMem32(R13, VoiceOffset.Counter, R8);
+                x.Xor32RegReg(RAX, RAX);
+                x.MovMem32(R13, VoiceOffset.OutX, RAX);
+                x.MovMem16FromReg16(R14, RegEnvx, RAX);
+                x.Mov32(RAX, R13, VoiceOffset.VolLValue);
+                x.MovMem16FromReg16(R14, RegVolxl, RAX);
+                x.Mov32(RAX, R13, VoiceOffset.VolRValue);
+                x.MovMem16FromReg16(R14, RegVolxr, RAX);
+                int voiceDone = x.JmpRel32Placeholder();
+                foreach (int j in sampled) x.PatchRel32(j, x.Position);
+
                 // SampleVoice(state, regs, noise, previousOut). Every call target is raw
                 // emitted x64. R13/R14 and all four accumulators are nonvolatile and the
                 // sample routine preserves them.
@@ -167,6 +202,7 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(silent, x.Position);
 
                 EmitNativeEndx(x, regsBase, R13, coreId, i);
+                x.PatchRel32(voiceDone, x.Position);
 
                 if (i == 1 || i == 3)
                     EmitVoiceTapWrite(x, regsBase, ramBase, runtimeBase, R13, coreId, i);

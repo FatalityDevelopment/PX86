@@ -93,12 +93,26 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (build.WindowsUnwindInfoLength <= 0 && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 return JITx86ExecutableMemory.Allocate(build.Code, build.CodeLength,
                     build.WindowsUnwindInfo, build.WindowsUnwindInfoLength, out allocatedBytes);
+            int hotLength = build.Emitter.ColdStart, coldLength = build.CodeLength - hotLength;
             IntPtr mem = PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PlaceGroupBlock(
-                PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PoolGroupIop, build.CodeLength,
+                PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PoolGroupIop, hotLength,
                 build.WindowsUnwindInfoLength, out IntPtr unwindAt, out allocatedBytes);
-            NativeHelpers.Copy(build.Code, (void*)mem, build.CodeLength);
+            IntPtr cold = IntPtr.Zero, coldUnwindAt = IntPtr.Zero;
+            if (coldLength > 0)
+            {
+                cold = PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PlaceGroupBlock(
+                    PX86.PS2Emulator.EE.JITx86.JITx86ExecutableMemory.PoolGroupIopCold, coldLength,
+                    build.WindowsUnwindInfoLength, out coldUnwindAt, out int coldBytes);
+                allocatedBytes += coldBytes;
+            }
+            build.Emitter.CopySplitTo(mem, cold);
             if (unwindAt != IntPtr.Zero)
                 NativeHelpers.Copy(build.WindowsUnwindInfo, (byte*)unwindAt, build.WindowsUnwindInfoLength);
+            if (coldUnwindAt != IntPtr.Zero)
+            {
+                NativeHelpers.Copy(build.WindowsUnwindInfo, (byte*)coldUnwindAt, build.WindowsUnwindInfoLength);
+                ((byte*)coldUnwindAt)[1] = 0;   // no prologue here: the frame is complete
+            }
             return mem;
         }
 

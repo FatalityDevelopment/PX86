@@ -154,10 +154,19 @@ namespace PX86.PS2Emulator.HWController
             // address before entering the decoder.
             x.Mov32(R10, R12, VoiceOffset.CurrentAddress);
             x.And32Imm(R10, unchecked((int)0xFFFFFFF0u));
+            // A stopped voice plays nothing of the block, and key-on starts from cleared
+            // samples and filter history: only the address, flags and IRQ above matter.
+            x.Mov32(RAX, R12, VoiceOffset.Phase);
+            x.Cmp32Imm(RAX, PhaseOff);
+            int stopped0 = x.JeRel32Placeholder();
+            x.Cmp32Imm(RAX, PhaseEnd);
+            int stopped1 = x.JeRel32Placeholder();
             x.MovReg64Imm64(RCX, ramBase);
             x.MovReg32Reg32(RDX, R10);
             x.MovReg64Reg64(R8, R12);
             EmitNativeCall(x, decodeBlockOffset);
+            x.PatchRel32(stopped0, x.Position);
+            x.PatchRel32(stopped1, x.Position);
 
             x.MovReg32Reg32(RAX, R14);
             x.Pop(R14);

@@ -12,6 +12,26 @@ namespace PX86.PS2Emulator.HWController
         private static void EmitReverb(X64Emitter x, SPU2 spu, int core)
         {
             const int history = 0x60, addresses = 0x460, samples = 0x498, writes = 0x4D0;
+            // The 39 samples at R10 + samplesAt by the coefficients at R11 + coefficientsAt, as
+            // four partial sums in `sum` (32-bit, wrapping as the scalar sum does). The 40th
+            // sample is inside the mirrored history and its coefficient is zero.
+            void Fir(byte sum, int samplesAt, int coefficientsAt)
+            {
+                for (int at = 0; at < 80; at += 16)
+                {
+                    byte part = at == 0 ? sum : (byte)1;
+                    x.MovdquLoad(part, R10, samplesAt + at);
+                    x.MovdquLoad(2, R11, coefficientsAt + at);
+                    x.Pmaddwd(part, 2);
+                    if (at != 0) x.Paddd(sum, 1);
+                }
+            }
+            void Sum(X64Reg target, byte sum)
+            {
+                x.Pshufd(1, sum, 0x4E); x.Paddd(sum, 1);
+                x.Pshufd(1, sum, 0xB1); x.Paddd(sum, 1);
+                x.MovdReg32FromXmm(target, sum);
+            }
             foreach (var reg in new[] { RBP, RBX, RSI, RDI, R12, R13, R14, R15 }) x.Push(reg);
             x.MovReg64Imm64(R14, (long)(spu.CoreStates + core));
             x.MovReg64Imm64(R15, (long)spu.REGS8 + core * 0x400);
@@ -71,18 +91,13 @@ namespace PX86.PS2Emulator.HWController
             }
             x.PatchRel32(noIrqs, x.Position);
 
-            // Downsample the selected channel. Zero taps generate no instructions.
+            // Downsample the selected channel.
             x.MovReg32Reg32(RAX, R12); x.Sub32Imm(RAX, 39); x.And32Imm(RAX, 63); x.Shl32Imm(RAX, 1);
             x.MovReg32Reg32(R8, RBP); x.Shl32Imm(R8, 8); x.Add32RegReg(RAX, R8);
             x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, RAX);
-            x.Xor32RegReg(RDI, RDI);
-            for (int tap = 0; tap < 39; tap++)
-            {
-                int coefficient = SPU2Core.ReverbCoefficients[tap];
-                if (coefficient == 0) continue;
-                x.Movsx32FromMem16(RAX, R10, history + tap * 2);
-                x.MovReg32Imm32(R11, coefficient); x.Imul32RegReg(RAX, R11); x.Add32RegReg(RDI, RAX);
-            }
+            x.MovReg64Imm64(R11, (long)_reverbFirNative);
+            Fir(0, history, 0);
+            Sum(RDI, 0);
             x.Sar32Imm(RDI, 15); EmitClamp16(x, RDI, R11);
             x.MovReg64Imm64(R15, (long)spu.REGS8 + 0x774 + core * 0x28);
             x.MovReg32Reg32(RAX, RBP); x.Shl32Imm(RAX, 1);
@@ -140,17 +155,11 @@ namespace PX86.PS2Emulator.HWController
             x.Add32Imm(R12, 1); x.And32Imm(R12, 63); x.MovMem32(R14, 0x5C, R12);
             x.Sub32Imm(R12, 39); x.And32Imm(R12, 63); x.Shl32Imm(R12, 1);
             x.MovReg64Reg64(R10, R14); x.Add64RegReg(R10, R12);
-            x.Xor32RegReg(R8, R8); x.Xor32RegReg(R9, R9);
-            for (int tap = 0; tap < 39; tap++)
-            {
-                int coefficient = System.Math.Min(32767, SPU2Core.ReverbCoefficients[tap] * 2);
-                if (coefficient == 0) continue;
-                x.MovReg32Imm32(R11, coefficient);
-                x.Movsx32FromMem16(RAX, R10, history + 512 + tap * 2);
-                x.Imul32RegReg(RAX, R11); x.Add32RegReg(R8, RAX);
-                x.Movsx32FromMem16(RAX, R10, history + 768 + tap * 2);
-                x.Imul32RegReg(RAX, R11); x.Add32RegReg(R9, RAX);
-            }
+            x.MovReg64Imm64(R11, (long)_reverbFirNative);
+            Fir(0, history + 512, 80);
+            Fir(3, history + 768, 80);
+            Sum(R8, 0);
+            Sum(R9, 3);
             x.Sar32Imm(R8, 15); x.Sar32Imm(R9, 15);
             EmitClamp16(x, R8, R11); EmitClamp16(x, R9, R11);
             x.MovReg32Reg32(RAX, R8); x.MovReg32Reg32(RDX, R9);

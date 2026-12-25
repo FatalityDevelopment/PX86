@@ -242,6 +242,40 @@ namespace PX86.PS2Emulator.EE
 
         public void AddColdPath(int jump, Action<X64Emitter> body) => _coldPaths.Add((jump, body));
 
+        // Where the block's rarely-taken code begins (-1: not split). It is stored away from
+        // the straight-line code (JITx86ExecutableMemory.PlaceEeBlock), so what runs every
+        // frame is packed together in memory; the jumps between the two parts are recorded
+        // here and moved with them (CopySplitTo). Everything from this point on must be
+        // reached through PatchRel32 placeholders.
+        public int ColdStart = -1;
+        private int[] _crossRel32Positions = new int[1024];
+        private int _crossRel32Count;
+
+        public void BeginColdCode() => ColdStart = Position;
+
+        /// <summary>
+        /// Writes the straight-line code at <paramref name="hot"/> and the rest at
+        /// <paramref name="cold"/>, with every jump between them and to absolute targets set.
+        /// </summary>
+        public void CopySplitTo(IntPtr hot, IntPtr cold)
+        {
+            // What a displacement from the straight-line code into the other part gains.
+            int apart = _crossRel32Count == 0 ? 0 : checked((int)(cold.ToInt64() - ColdStart - hot.ToInt64()));
+            for (int i = 0; i < _crossRel32Count; i++)
+            {
+                int at = _crossRel32Positions[i];
+                PatchI32(at, checked(ReadI32(at) + (at < ColdStart ? apart : -apart)));
+            }
+            PatchAbsoluteRel32(hot, cold);
+            fixed (byte* code = Code.AsSpan())
+            {
+                Buffer.MemoryCopy(code, (void*)hot, ColdStart, ColdStart);
+                Buffer.MemoryCopy(code + ColdStart, (void*)cold, Position - ColdStart, Position - ColdStart);
+            }
+        }
+
+        private int ReadI32(int pos) => Code[pos] | (Code[pos + 1] << 8) | (Code[pos + 2] << 16) | (Code[pos + 3] << 24);
+
         public void EmitColdPaths()
         {
             for (int i = 0; i < _coldPaths.Count; i++)
@@ -325,6 +359,8 @@ namespace PX86.PS2Emulator.EE
             SlowCop1StoreCallPatches.Clear();
             DeferredMemoryPathCount = 0;
             _coldPaths.Clear();
+            ColdStart = -1;
+            _crossRel32Count = 0;
             MemoryExceptionJumpPatches.Clear();
             ReturnEpilogueJumpPatches.Clear();
             ChainLink1ReturnPatches.Clear();
@@ -484,6 +520,12 @@ namespace PX86.PS2Emulator.EE
         {
             int next = rel32Pos + 4;
             PatchI32(rel32Pos, targetPos - next);
+            if (ColdStart >= 0 && (rel32Pos < ColdStart) != (targetPos < ColdStart))
+            {
+                if (_crossRel32Count == _crossRel32Positions.Length)
+                    Array.Resize(ref _crossRel32Positions, _crossRel32Count * 2);
+                _crossRel32Positions[_crossRel32Count++] = rel32Pos;
+            }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1335,6 +1377,20 @@ namespace PX86.PS2Emulator.EE
             _absoluteRel32Count++;
         }
 
+        /// <summary>Points jumps left open at an absolute target. False: too many to record.</summary>
+        public bool TryPatchAbsolute(IntPatchBuffer rel32s, long target)
+        {
+            if (rel32s.Count > _absoluteRel32Positions.Length / 2 - _absoluteRel32Count)
+                return false;
+            for (int i = 0; i < rel32s.Count; i++)
+            {
+                _absoluteRel32Positions[_absoluteRel32Count] = rel32s[i];
+                _absoluteRel32Targets[_absoluteRel32Count] = target;
+                _absoluteRel32Count++;
+            }
+            return true;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void CallAbsoluteRel32(long target)
         {
@@ -1350,12 +1406,16 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public void PatchAbsoluteRel32(IntPtr codeAddress)
+        public void PatchAbsoluteRel32(IntPtr codeAddress) => PatchAbsoluteRel32(codeAddress, IntPtr.Zero);
+
+        // cold: where the code from ColdStart on goes (0: right behind the rest).
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private void PatchAbsoluteRel32(IntPtr codeAddress, IntPtr cold)
         {
-            long codeBase = codeAddress.ToInt64();
             for (int i = 0; i < _absoluteRel32Count; i++)
             {
                 int rel32 = _absoluteRel32Positions[i];
+                long codeBase = cold != IntPtr.Zero && rel32 >= ColdStart ? cold.ToInt64() - ColdStart : codeAddress.ToInt64();
                 long nextInstruction = codeBase + rel32 + 4L;
                 long displacement = _absoluteRel32Targets[i] - nextInstruction;
                 if (displacement < int.MinValue || displacement > int.MaxValue)
@@ -2541,6 +2601,18 @@ namespace PX86.PS2Emulator.EE
             U8(0x0F);
             U8(0x73);
             U8((byte)(0xF8 | (xmm & 7))); // /7, register form
+            U8(bytes);
+        }
+
+        public void Psrldq(byte xmm, byte bytes)
+        {
+            U8(0x66);
+            byte rex = 0x40;
+            if ((xmm & 8) != 0) rex |= 0x01;
+            if (rex != 0x40) U8(rex);
+            U8(0x0F);
+            U8(0x73);
+            U8((byte)(0xD8 | (xmm & 7))); // /3, register form
             U8(bytes);
         }
 

@@ -1580,12 +1580,17 @@ namespace PX86.PS2Emulator.EE
             int region = -1;
             if (compileMode == X86CompileMode.Chain)
             {
-                mem = JITx86ExecutableMemory.PlaceEeBlock(global::PX86.PS2Emulator.EE.EE.CodePlace(cache + index), build.CodeLength,
-                    build.Emitter.WindowsUnwindInfoSize, out IntPtr unwindAt, out int slot, out region, out allocatedBytes);
-                build.Emitter.PatchAbsoluteRel32(mem);
-                build.Emitter.Code.CopyTo(mem);
+                mem = JITx86ExecutableMemory.PlaceEeBlock(global::PX86.PS2Emulator.EE.EE.CodePlace(cache + index),
+                    build.Emitter.ColdStart, build.CodeLength - build.Emitter.ColdStart, build.Emitter.WindowsUnwindInfoSize,
+                    out IntPtr unwindAt, out IntPtr cold, out IntPtr coldUnwindAt, out int slot, out region, out allocatedBytes);
+                build.Emitter.CopySplitTo(mem, cold);
                 if (unwindAt != IntPtr.Zero)
                     build.Emitter.CopyWindowsUnwindInfoTo(unwindAt);
+                if (coldUnwindAt != IntPtr.Zero)
+                {
+                    build.Emitter.CopyWindowsUnwindInfoTo(coldUnwindAt);
+                    ((byte*)coldUnwindAt)[1] = 0;   // no prologue here: the frame is complete
+                }
                 global::PX86.PS2Emulator.EE.EE.SetCodePlace(cache + index, slot);
             }
             else
