@@ -11,13 +11,13 @@ namespace PX86.Menus
     // Cancel leave everything as it was.
     internal sealed class FirstBootPage : SettingsPage
     {
-        internal enum Step { Welcome, Screen, Library, Graphics, Controls, Layout, Sticks, SidePanel, Capture, Consoles, Console, Xbox, Pipelines, Ready }
+        internal enum Step { Welcome, Screen, Library, Graphics, Controls, Layout, Sticks, SidePanel, Capture, Updates, Consoles, Console, Xbox, Pipelines, Ready }
 
         // 1 until First Boot was finished or skipped. An installation from before First
         // Boot has settings without the key, and is not asked.
         private const string DueKey = "first_boot";
         private const string PlayKey = "first_boot_play", LayoutKey = "first_boot_layout",
-            GraphicsKey = "first_boot_graphics", ConsolesKey = "first_boot_consoles", PipelinesKey = "first_boot_pipelines", XboxKey = "first_boot_xbox", BiosKey = "first_boot_xbox_bios", McpxKey = "first_boot_xbox_mcpx";
+            GraphicsKey = "first_boot_graphics", ConsolesKey = "first_boot_consoles", PipelinesKey = "first_boot_pipelines", UpdatesKey = "first_boot_updates", XboxKey = "first_boot_xbox", BiosKey = "first_boot_xbox_bios", McpxKey = "first_boot_xbox_mcpx";
         private const string ScreenshotFolder = "gameplay_screenshot_folder", RecordingFolder = "gameplay_recording_folder";
         private static readonly string[] SavedKeys = ["ui_display_mode", "ui_window_size", "sidepanel_size", "sidepanel_position",
             "sidepanel_auto_hide", ScreenshotFolder, RecordingFolder];
@@ -128,6 +128,7 @@ namespace PX86.Menus
             Step.Sticks => "Stick Layout",
             Step.SidePanel => "Side Panel",
             Step.Capture => "Screenshots & Video",
+            Step.Updates => "Updates",
             Step.Consoles or Step.Console => "Your Consoles",
             Step.Xbox => "Xbox",
             Step.Ready => "Your First Game",
@@ -146,6 +147,7 @@ namespace PX86.Menus
             Step.Sticks => "The same layout, for the two sticks. On a console without sticks, the left one plays the D-pad when you use the keyboard.",
             Step.SidePanel => "The side panel is your toolbar during a game, with buttons for screenshots, save states and settings.",
             Step.Capture => "Keep your best moments. PX86 takes screenshots and records video while you play.",
+            Step.Updates => "PX86 keeps getting fixes and new features. Would you like it to check for a new version automatically?",
             Step.Consoles => "Some consoles start with system software, and PX86 has its own for each of them. Would you like to set up each one now?",
             Step.Console => ConsolePage?.SetupText ?? "",
             Step.Xbox => "The Xbox requires its original retail software in order to operate: a BIOS and an MCPX boot ROM. Do you have this software available?",
@@ -240,6 +242,11 @@ namespace PX86.Menus
             FolderChoice(RecordingFolder, "Recordings", "Recordings", visible: At(Step.Capture));
             Note(() => $"During a game, press {Key("gameplay_screenshot_key")} for a screenshot. Press {Key("gameplay_record_key")} to start a recording and again to stop it.", At(Step.Capture));
             Note("These are the folders they are saved in. You can keep them as they are.", At(Step.Capture));
+
+            Choice(UpdatesKey, "Automatic Check", "No", ["Yes", "No"], visible: At(Step.Updates));
+            Note(() => Is(UpdatesKey, "Yes") ? "Each time PX86 starts, it asks GitHub for the newest version. When there is one, you see what changed and decide whether to download it."
+                : "PX86 does not check by itself.", At(Step.Updates));
+            Note("You can check at any time in Settings, under Updates.", At(Step.Updates));
 
             Choice(ConsolesKey, "Set Up Each One", "No", ["Yes", "No"], visible: At(Step.Consoles));
             Note(() => Is(ConsolesKey, "Yes") ? "The next pages ask, one console at a time, whether to use PX86's own software or files of yours: " +
@@ -345,6 +352,7 @@ namespace PX86.Menus
                     Set(page, global::PX86.Settings.GetString(stored, xbox) ?? "", false);
             Set(XboxKey, XboxReady ? "Yes" : "", false);
             Set(GraphicsKey, again ? KeepGraphics : GraphicsLevels[0].Name, false);
+            Set(UpdatesKey, global::PX86.Settings.GetString(UpdateCheck.AutomaticKey) == "1" ? "Yes" : "No", false);
             Set(ConsolesKey, "No", false);
             Set(PipelinesKey, again && !pipelinesOnly ? "Later" : "Now", false);
             if (pipelinesOnly) { steps = [(Step.Pipelines, default)]; index = 0; }
@@ -382,6 +390,7 @@ namespace PX86.Menus
             ClosePopups();
             Dictionary<string, string> values = new(StringComparer.Ordinal);
             foreach (string key in SavedKeys) values[key] = Value(key);
+            values[UpdateCheck.AutomaticKey] = Is(UpdatesKey, "Yes") ? "1" : "0";
             if (WithController)
             {
                 // The controller works in PX86's own menus too.
@@ -731,7 +740,7 @@ namespace PX86.Menus
                     canvas.Fill(new UIRect(22, top + 6, 2, 12), Accent, 1);
                 }
                 canvas.DrawText(name, new UIRect(32, top, 122, 24), 11, false, state == 0 ? MainText : state < 0 ? SecondaryText : MutedText, true);
-                top += 26;
+                top += 25;
             }
             canvas.DrawLine(160, 24, 160, 384, Divider);
             canvas.DrawLine(20, 394, 620, 394, Divider);

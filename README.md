@@ -180,6 +180,8 @@ For Xbox, first choose your BIOS file under **Console Settings**.
 
 You can change them in **Settings**. Settings, save states and memory cards are kept in the `Devices` folder next to `PX86.exe`. Keep that folder when you move or update PX86.
 
+PX86 can tell you when a new version is out, with a list of what changed: **Settings > Updates**. The automatic check is off until you turn it on, there or during First Boot. PX86 never downloads or installs anything by itself.
+
 ## For developers
 
 <p align="center">

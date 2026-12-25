@@ -84,12 +84,28 @@ namespace PX86
             mainMenu.ExitRequested = window.RequestClose;
             mainMenu.StreamRequested = ShowGoLive;
             Register(new GoLiveMenu(this));
+            Register(new UpdateMenu(mainMenu, () => Show("MainMenu")));
+            mainMenu.UpdateFound = ShowUpdate;
             FirstBootMenu firstBoot = new(splash, () => Show("MainMenu"), window.SetDisplayMode, mainMenu.ImportGames);
             Register(firstBoot);
             appSettings.Page.FirstBootRequested = () => { firstBoot.FromSettings = true; Show(firstBoot.Name); };
             appSettings.Page.PipelinesRequested = () => { firstBoot.FromSettings = firstBoot.PipelinesOnly = true; Show(firstBoot.Name); };
             appSettings.Page.RestartRequested = () => { RestartRequested = true; window.RequestClose(); };
             window.SetUserInterface(this);
+        }
+
+        // Only over the library itself, never over a game that is starting.
+        private void ShowUpdate()
+        {
+            lock (stateLock)
+            {
+                if (!requestedVisible || requestedExit || requestedPage != mainMenu.Name) return;
+                presentedPage = null;
+                pagePresented.Reset();
+                requestedPage = UpdateMenu.PageName;
+            }
+            UpdateCheck.Told();
+            SignalHost();
         }
 
         // The host reports the actual tray state after media operations succeed.

@@ -234,6 +234,8 @@ namespace PX86.Menus
         public Action? ApplicationSettingsRequested;
         public Action? ExitRequested;
         public Action? StreamRequested;
+        // The automatic check found a new version.
+        internal Action? UpdateFound;
         public Action<string, string?>? ActiveGameTitleRequested;
 
         public MainMenu() : base("MainMenu", "Library")
@@ -291,6 +293,7 @@ namespace PX86.Menus
             sortOrder = savedSort < SortOptions.Length ? savedSort : 0;
             if (allGameLibraries.Length == 0) LoadConsoleLibrary();
             else LoadGameLibrary();
+            UpdateCheck.StartAutomatic();
         }
 
         public override void OnHide()
@@ -385,6 +388,10 @@ namespace PX86.Menus
         public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds)
         {
             UpdateStreamButton();
+            // It waits until nothing is being done here that leaving the page would undo.
+            if (UpdateCheck.HasNews && NavigationLayer == 0 && !HasTextFocus && LibrarySettled && !discSequenceActive && importingGame == null &&
+                savingLibrary == null && !draggingConsole && !draggingGame && !draggingListScrollbar && !draggingDetailedScrollbar)
+                UpdateFound?.Invoke();
             if (CrossThreadCMD.ReadAck(out bool succeeded))
             {
                 if (pendingManualInsert.HasValue)

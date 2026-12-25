@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ButtonList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, LongText, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ButtonList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
 
         private sealed class Row
         {
@@ -61,6 +61,8 @@ namespace PX86.Menus.ConsoleSettings
             public Func<int, bool>? ItemOn, ItemEnabled;
             // The text its line count was measured for, at which size, and the count.
             public (string Text, int Width, int Font, int Lines) Wrapped = (string.Empty, 0, 0, 1);
+            // A long text: each of its own lines, and how many it takes when wrapped.
+            public (string Text, int Lines)[] LongLines = [];
         }
 
         private const uint MainText = 0x00F7F2EC;
@@ -111,6 +113,8 @@ namespace PX86.Menus.ConsoleSettings
         protected void Subsection(string title, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Subsection, Label = title, Height = 40, VisibleWhen = visible });
         protected void Heading(string title, Func<bool>? visible = null, string hint = "") => AddRow(new Row { Type = Kind.Heading, Label = title, Hint = hint, Height = 28, VisibleWhen = visible });
         protected void Note(string text, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Note, Label = text, Height = 24, VisibleWhen = visible });
+        // Text of any length: only the lines in view are drawn.
+        protected void LongText(Func<string> text, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.LongText, Caption = text, Height = 24, VisibleWhen = visible });
         // Text that changes while the page is open.
         protected void Note(Func<string> text, Func<bool>? visible = null) => AddRow(new Row { Type = Kind.Note, Caption = text, Height = 24, VisibleWhen = visible });
 
@@ -482,6 +486,8 @@ namespace PX86.Menus.ConsoleSettings
                     row.Height = 33 + (row.ListItems?.Invoke().Length ?? 0) * 24;
                 else if (row.Type == Kind.Note)
                     row.Height = 24 + (WrappedLines(row, NoteText(row), NoteWidth, NoteFont) - 1) * NoteLine;
+                else if (row.Type == Kind.LongText)
+                    row.Height = 10 + WrapLongText(row) * NoteLine;
                 else if (row.Type == Kind.Toggle && row.Hint.Length > 0)
                     row.Height = 33 + (WrappedLines(row, row.Hint, HintWidth, HintFont) - 1) * HintLine;
                 row.Top = top;
@@ -514,6 +520,31 @@ namespace PX86.Menus.ConsoleSettings
             if (row.Wrapped.Text != text || row.Wrapped.Width != pixelWidth || row.Wrapped.Font != pixelFont)
                 row.Wrapped = (text, pixelWidth, pixelFont, UserInterface.CountHostTextLines(text, pixelWidth, pixelFont));
             return row.Wrapped.Lines;
+        }
+
+        private int WrapLongText(Row row)
+        {
+            string text = NoteText(row);
+            int pixelWidth = (int)(NoteWidth * textScaleX), pixelFont = Math.Max(10, (int)Math.Round(NoteFont * textScaleY));
+            if (row.Wrapped.Text != text || row.Wrapped.Width != pixelWidth || row.Wrapped.Font != pixelFont)
+            {
+                row.LongLines = Array.ConvertAll(text.Split('\n'), line => (line, UserInterface.CountHostTextLines(line, pixelWidth, pixelFont)));
+                row.Wrapped = (text, pixelWidth, pixelFont, row.LongLines.Sum(line => line.Lines));
+            }
+            return row.Wrapped.Lines;
+        }
+
+        private void DrawLongText(UIRenderContext canvas, Row row, float y)
+        {
+            y += 5;
+            foreach (var (text, lines) in row.LongLines)
+            {
+                float height = lines * NoteLine;
+                if (y > ContentBounds.Y + ContentBounds.Height) return;
+                if (text.Length != 0 && y + height >= ContentBounds.Y)
+                    canvas.DrawParagraph(text, new UIRect(51, y, NoteWidth, height + 2), NoteFont, MutedText);
+                y += height;
+            }
         }
 
         // The target changes on wheel/section input; only the rendered position
@@ -637,6 +668,9 @@ namespace PX86.Menus.ConsoleSettings
                         canvas.DrawParagraph(NoteText(row), new UIRect(51, y + 5, NoteWidth, row.Wrapped.Lines * NoteLine + 2), NoteFont, MutedText);
                     else
                         canvas.DrawText(NoteText(row), new UIRect(51, y + 3, NoteWidth, 18), NoteFont, false, MutedText, true);
+                    return;
+                case Kind.LongText:
+                    DrawLongText(canvas, row, y);
                     return;
                 case Kind.EntryList:
                     DrawEntryList(canvas, row, y);

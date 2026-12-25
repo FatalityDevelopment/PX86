@@ -2,6 +2,10 @@
 
 Fourteen consoles in one application, for 64-bit Windows 10 and 11.
 
+## What's New
+
+- The first public release of PX86
+
 ## Which file do I need?
 
 | File | For whom |

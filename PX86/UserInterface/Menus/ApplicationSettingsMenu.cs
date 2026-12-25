@@ -127,6 +127,7 @@ namespace PX86.Menus
         gameplay_capture_size = 720p
         gameplay_capture_fps = 60
         gameplay_video_mbps = 6
+        update_check_automatic = 0
         debug_metrics_enabled = 1
         debug_metrics_position = Right
         debug_ipc_port = 28011
@@ -173,8 +174,8 @@ namespace PX86.Menus
             .Where(project => all || ConsoleProjects.IsInstalled(project.File))
             .Select(project => (project.Name, GameConsole.PreInitKey(project.Type))).ToArray();
 
-        // At once, for the next start. One console always stays. The list above follows when the page
-        // opens again: the buttons must not move under the pointer.
+        // At once, for the next start. One console always stays. The Pre-Init list
+        // follows when the page opens again.
         private static bool CanChangeConsole(int index)
         {
             string file = ConsoleProjects.All[index].File;
@@ -240,7 +241,6 @@ namespace PX86.Menus
             Dropdown("game_library_visible_rows", "Games Visible", "6", LibraryRowCounts);
 
             Section("Consoles");
-            CheckList(PreInitLabel, PreInitItems(all: true), columns: 2);
             ButtonList("Installed:", ConsoleProjects.All.Select(project => project.Name).ToArray(),
                 index => ConsoleProjects.IsInstalled(ConsoleProjects.All[index].File),
                 index => ConsoleProjects.IsInstalled(ConsoleProjects.All[index].File) ? "Remove" : "Install",
@@ -248,6 +248,7 @@ namespace PX86.Menus
             Note("Games, saves and settings of a removed console are kept.", () => !InGame);
             Button("Restart PX86", "Restart", Restart, visible: () => RestartRequested != null && !InGame && ConsoleProjects.Changed);
             Note("The change shows when PX86 starts again.", () => RestartRequested != null && !InGame && ConsoleProjects.Changed);
+            CheckList(PreInitLabel, PreInitItems(all: true), columns: 2);
 
             Section("Network");
             Dropdown("network_driver", "Driver", "Windows Socket", ["Windows Socket"], enabled: () => false);
@@ -286,6 +287,16 @@ namespace PX86.Menus
                 hint: "Off: viewers see the PX86 screen");
             Toggle(GameplayRecorder.EndWithGameKey, "End With Game", hint: "Leaving a game ends the stream");
 
+            Section("Updates");
+            Toggle(UpdateCheck.AutomaticKey, "Automatic Check", hint: "Each time PX86 starts");
+            Button("New Version", "Check Now", () => UpdateCheck.Start(), () => UpdateCheck.Latest.State != UpdateCheck.State.Checking);
+            Note(() => UpdateCheck.Status);
+            Func<bool> newVersion = () => UpdateCheck.Latest.State == UpdateCheck.State.Available;
+            Button("Download", "Open Page", () => { if (!UpdateCheck.OpenDownload()) ShowNotice("Unable to open your browser."); }, visible: newVersion);
+            Note("Your settings, saves and games stay when you update.", newVersion);
+            Heading("What's New", newVersion);
+            LongText(() => UpdateCheck.Latest.Text, newVersion);
+
             Section("Debugging");
             Toggle("debug_metrics_enabled", "System Metrics Window", true);
             Choice("debug_metrics_position", "Position", "Right", ["Left", "Right"], enabled: () => IsOn("debug_metrics_enabled"));
@@ -309,8 +320,14 @@ namespace PX86.Menus
             account.Restore(Platform);
         }
 
-        // True when the account row changed.
-        internal bool PollAccount() => account.Poll();
+        // True when the account or the update rows changed.
+        private UpdateCheck.Result shownUpdate = UpdateCheck.Latest;
+        internal bool PollAccount()
+        {
+            bool changed = account.Poll() | shownUpdate != UpdateCheck.Latest;
+            shownUpdate = UpdateCheck.Latest;
+            return changed;
+        }
 
         public override void OnSettingsAnimationFrame(double deltaSeconds)
         {
