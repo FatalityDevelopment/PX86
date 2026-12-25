@@ -81,6 +81,8 @@ namespace PX86.NESEmulator
         }
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.NES, "Nintendo", loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limit = fpsLimit;
@@ -288,6 +290,7 @@ namespace PX86.NESEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             bool wasLimited = limit;
             long origin = Stopwatch.GetTimestamp();
             long startCycles = bus.Cycles;
@@ -407,6 +410,7 @@ namespace PX86.NESEmulator
                 }
                 if (frames == bus.ppu.Frames) continue;
                 frames = bus.ppu.Frames;
+                CheatEngine.ExecEngine();
                 now = Stopwatch.GetTimestamp();
                 if (frames < rateFrames) rateFrames = frames;
                 if (now - rateTime >= Stopwatch.Frequency)

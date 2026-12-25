@@ -73,6 +73,8 @@ namespace PX86.SNESEmulator
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public void SetFpsLimit(bool enabled) => LimitFPS = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.SNES, "Super Nintendo", loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             LimitFPS = fpsLimit;
@@ -351,6 +353,7 @@ namespace PX86.SNESEmulator
 
         private unsafe int RunEmulator()
         {
+            ApplyPatches();
             long scpuRan;
             long gsuResult;
             long audioTarget;
@@ -360,6 +363,7 @@ namespace PX86.SNESEmulator
             long throttleTarget = 0;
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
+            ulong vblankSeen = renderer.VBlankStartCount;
             ulong vblanks;
             ulong fields;
             long scaled;
@@ -516,6 +520,12 @@ namespace PX86.SNESEmulator
                     }
                 }
 
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (renderer.VBlankStartCount != vblankSeen)
+                {
+                    vblankSeen = renderer.VBlankStartCount;
+                    CheatEngine.ExecEngine();
+                }
                 // A CPU held after its instruction, or a device hit a memory watch, during the slice.
                 if (Debugger.MemoryWatches.Touched && Debugger.MemoryWatches.Stops()) return PauseEmulator();
 

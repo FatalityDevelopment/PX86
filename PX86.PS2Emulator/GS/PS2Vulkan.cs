@@ -920,7 +920,7 @@ namespace PX86.PS2Emulator.GS
             vkLastBoundTargetH = -1;
             vkSeenRenderTargetEpoch = ulong.MaxValue;
             vkPendCount = 0;
-            video.Reset();
+            video.Reset(coldBoot);
             primitiveStream.Reset(state.CurrentPrimType);
 
             // Same desync as WriteIMR's signal-unmask branch: clearing GS's own

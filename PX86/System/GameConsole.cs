@@ -237,6 +237,8 @@ namespace PX86
         // The running console receives committed settings directly from Apply.
         void ApplyLiveSettings(bool fpsLimit) { }
         void ApplyMetricsSettings() { }
+        // The running game's cheats / patches, or which of them are on, changed.
+        void ApplyPatches() { }
         // The side panel's FPS Limit toggle: this session only, nothing saved or reloaded.
         void SetFpsLimit(bool enabled) { }
         string ReadError();

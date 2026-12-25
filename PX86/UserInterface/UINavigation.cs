@@ -107,13 +107,7 @@ namespace PX86
             {
                 // A controller cannot type: it finishes or cancels the edit and moves on.
                 Active = true;
-                current.OnHostKeyDown(command switch
-                {
-                    NavigationCommand.Back => 0x1B,
-                    NavigationCommand.Left => 0x25,
-                    NavigationCommand.Right => 0x27,
-                    _ => 0x0D
-                }, false);
+                current.OnNavigateText(command);
                 if (command != NavigationCommand.Up && command != NavigationCommand.Down) return;
             }
 

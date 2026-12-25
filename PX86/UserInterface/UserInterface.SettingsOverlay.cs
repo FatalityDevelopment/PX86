@@ -109,6 +109,7 @@ namespace PX86
             if (!appSettings.Page.Apply()) return false;
             UnifiedMemory.Commit();
             GameConsole.ActiveConsole?.ApplyMetricsSettings();
+            if (gameEditorOpen) GameConsole.ActiveConsole?.ApplyPatches();
             if (overlayConsolePage != null)
             {
                 GameConsole.ActiveConsole.ApplyLiveSettings(overlayConsolePage.FpsLimiterEnabled);
@@ -124,8 +125,20 @@ namespace PX86
             return true;
         }
 
-        internal bool CancelInGameSettingsPage()
+        // A cheat / patch popup on the Game tab is waiting for an answer.
+        internal bool InGameSettingsBlocked => settingsOverlayOpen && gameEditorOpen && mainMenu.PatchPopupOpen;
+
+        // Escape inside Cheats / Patches leaves a field, popup or page, not the whole window.
+        internal bool InGameSettingsEscape(int tab)
         {
+            if (tab != SettingsTabGame || !gameEditorOpen || !mainMenu.EditingPatches) return false;
+            mainMenu.OnHostKeyDown(0x1B, false);
+            return true;
+        }
+
+        internal bool CancelInGameSettingsPage(int tab)
+        {
+            if (tab == SettingsTabGame && gameEditorOpen && mainMenu.StepBackFromPatches()) return true;
             if (!overlayDnsOpen) return false;
             overlayDnsOpen = false;
             appSettings.DnsPage.OnSelected();
@@ -233,7 +246,11 @@ namespace PX86
 
         internal void InGameSettingsWheel(int tab, int steps)
         {
-            if (tab == SettingsTabConsole) overlayConsolePage?.OnSettingsWheel(steps);
+            if (tab == SettingsTabGame)
+            {
+                if (gameEditorOpen) mainMenu.OverlayWheel(steps);
+            }
+            else if (tab == SettingsTabConsole) overlayConsolePage?.OnSettingsWheel(steps);
             else if (tab == SettingsTabSystem)
                 (overlayDnsOpen ? (SettingsPage)appSettings.DnsPage : appSettings.Page).OnSettingsWheel(steps);
         }

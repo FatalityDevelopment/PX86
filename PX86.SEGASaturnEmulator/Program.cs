@@ -31,6 +31,8 @@ namespace PX86.SEGASaturnEmulator
         public bool LiveControlsPaused => paused;
         public string? MountedDiscPath => initialized ? hw.disc.Path : null;
         public void SetFpsLimit(bool enabled) => limitFPS = enabled;
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.Saturn, ConsoleName, gameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
@@ -607,12 +609,14 @@ namespace PX86.SEGASaturnEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             long throttleTarget = Stopwatch.GetTimestamp();
             long rateTime = throttleTarget;
             long elapsedCycles = 0;
             long throttleRemainder = 0;
             ulong throttleField = hw.vdp2.Frames;
             ulong frames = hw.vdp2.Frames;
+            ulong vblankSeen = hw.vdp2.Frames;
             ulong presented = renderer.PresentedFrames;
             ulong swaps = hw.vdp1.FramebufferSwaps;
             long masterRateCount = sh2Master.runState->Count;
@@ -745,6 +749,12 @@ namespace PX86.SEGASaturnEmulator
                         ErrorMessageString = hw.vdp2.Error;
                         return result;
                     }
+                }
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (hw.vdp2.Frames != vblankSeen)
+                {
+                    vblankSeen = hw.vdp2.Frames;
+                    CheatEngine.ExecEngine();
                 }
                 if (Debugger.MemoryWatches.TakeStop() && !Grpc.WatchPasses()) return PauseEmulator();
                 if (renderer.Result < 0)

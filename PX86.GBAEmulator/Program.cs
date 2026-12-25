@@ -81,6 +81,8 @@ namespace PX86.GBAEmulator
 
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.GBA, "GameBoy Advance", loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limit = fpsLimit;
@@ -332,6 +334,7 @@ namespace PX86.GBAEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             bool wasLimited = limit;
             long origin = Stopwatch.GetTimestamp();
             long startCycles = cpu.runState->Count;
@@ -457,6 +460,7 @@ namespace PX86.GBAEmulator
                     continue;
 
                 frames = bus.ppu.Frames;
+                CheatEngine.ExecEngine();
                 if (!limit)
                 {
                     wasLimited = false;

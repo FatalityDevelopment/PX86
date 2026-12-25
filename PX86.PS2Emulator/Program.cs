@@ -55,7 +55,6 @@ namespace PX86.PS2Emulator
         private byte[] expansionKernel = [];
         private bool expansionKernelValid = true;
         private bool expansionInitialized;
-        private int expansionTick;
         // The BIOS file in use, or StateBios.
         private string biosPath = string.Empty;
         private const string StateBios = "save state";
@@ -548,6 +547,8 @@ namespace PX86.PS2Emulator
             return loaded;
         }
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.PS2, ConsoleName, gameFile));
+
         public void SetFpsLimit(bool enabled)
         {
             if (initialized)
@@ -750,6 +751,7 @@ namespace PX86.PS2Emulator
             // initialized but stopped. Apply them before the next launch/reset.
             if (freshBoot || !paused) debugger.ApplyAtReset();
             LoadSettings(freshBoot || !paused);
+            ApplyPatches();
             if (!expansionKernelValid)
             {
                 if (error.Length == 0)
@@ -776,7 +778,6 @@ namespace PX86.PS2Emulator
                 // HWController.Reset() resets both VUs through VIF.
                 renderer.Reset();
                 expansionInitialized = false;
-                expansionTick = 0;
                 workerPaused = false;
                 CycleClock.Reset();
             }
@@ -1065,6 +1066,7 @@ namespace PX86.PS2Emulator
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
             ulong throttleRate = 0;
+            ulong vblankSeen = renderer.VBlankStartCount;
 
             Diagnostics.RegisterEmulationThread();
             ee.Setx86Limit(EECycleLimit / 8);
@@ -1311,29 +1313,37 @@ namespace PX86.PS2Emulator
                 if (metrics)
                     SystemMetrics.Mark(ref SystemMetrics.Gs, -1, phaseStart);
 
-                //---------------------------------------------------------------------------------------------------------------- Expansion Pack Runner
-                if (expansionEnabled && !ee.runState->FastBootELF && !ee.runState->isInterrupted &&
-                    !ee.runState->pendingInterrupt && (ee.CPr[12] & 6u) == 0 &&
-                    (ee.CPr[13] & 0xFF00u) == 0 && ++expansionTick >= 1000)
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (renderer.VBlankStartCount != vblankSeen)
                 {
-                    expansionTick = 0;
-                    int returnPc = ee.Position;
-                    long returnSp = ee.GPr[29].s64_1;
-                    ee.GPr[29].u64_1 = 0x05800000;
-                    ee.Position = expansionInitialized ? 0x05400008 : 0x05400000;
-                    do
+                    vblankSeen = renderer.VBlankStartCount;
+                    CheatEngine.ExecEngine();
+
+                    // Paced by the vblank count alone: interrupts are held off while the pack has the EE,
+                    // and any that is pending is taken when the program resumes.
+                    if (expansionEnabled && !ee.runState->FastBootELF && !ee.runState->isInterrupted && (ee.CPr[12] & 6u) == 0)
                     {
-                        result = eeRecompiler ? ee.RunX86Chain(EECycleLimit) : ee.RunX(EECycleLimit);
-                        if (result < 0)
+                        int returnPc = ee.Position;
+                        long returnSp = ee.GPr[29].s64_1;
+                        uint returnStatus = ee.CPr[12];
+                        ee.CPr[12] = returnStatus & ~1u;
+                        ee.GPr[29].u64_1 = 0x05800000;
+                        ee.Position = expansionInitialized ? 0x05400008 : 0x05400000;
+                        do
                         {
-                            error = ee.GetExceptionDetails((int)result);
-                            return (int)result;
+                            result = eeRecompiler ? ee.RunX86Chain(EECycleLimit) : ee.RunX(EECycleLimit);
+                            if (result < 0)
+                            {
+                                error = ee.GetExceptionDetails((int)result);
+                                return (int)result;
+                            }
                         }
+                        while (!ee.runState->PollingMode);
+                        expansionInitialized = true;
+                        ee.Position = returnPc;
+                        ee.GPr[29].s64_1 = returnSp;
+                        ee.CPr[12] = returnStatus;
                     }
-                    while (!ee.runState->PollingMode);
-                    expansionInitialized = true;
-                    ee.Position = returnPc;
-                    ee.GPr[29].s64_1 = returnSp;
                 }
 
                 // The CDVD real-time clock is the one host-time domain the slice advances. It

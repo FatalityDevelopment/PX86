@@ -217,6 +217,8 @@ namespace PX86.PS1Emulator
             return false;
         }
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.PS1, ConsoleName, gameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
@@ -465,6 +467,7 @@ namespace PX86.PS1Emulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             long throttleTarget = Stopwatch.GetTimestamp();
             long throttleRemainder = 0;
             long elapsedCycles = 0;
@@ -473,6 +476,7 @@ namespace PX86.PS1Emulator
             long rateTime = throttleTarget;
             long rateCycles = 0;
             ulong rateFrames = hw.gpu.Frames;
+            ulong vblankSeen = hw.gpu.Frames;
             ulong ratePresented = renderer.PresentedFrames;
             ulong rateDraws = renderer.DrawCount;
 
@@ -632,6 +636,12 @@ namespace PX86.PS1Emulator
 
                 if (metrics)
                     SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (hw.gpu.Frames != vblankSeen)
+                {
+                    vblankSeen = hw.gpu.Frames;
+                    CheatEngine.ExecEngine();
+                }
                 // A DMA transfer hit a memory watch during this slice: stop at its end.
                 if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 

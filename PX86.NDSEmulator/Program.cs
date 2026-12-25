@@ -53,6 +53,8 @@ namespace PX86.NDSEmulator
 
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.NDS, ConsoleName, loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limit = fpsLimit;
@@ -500,6 +502,7 @@ namespace PX86.NDSEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             long origin = Stopwatch.GetTimestamp();
             long scheduledCycles = 0;
             long nextLimiterCheck = ARM9Clock / 200;
@@ -648,7 +651,10 @@ namespace PX86.NDSEmulator
                     return (int)result;
                 }
                 if (hw.ppu.Frames != frame)
+                {
                     renderer.QueueFrame();
+                    CheatEngine.ExecEngine();
+                }
                 // A device's access hit a memory watch during the slice.
                 if (Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
                 if (measure) ticksHW += Stopwatch.GetTimestamp() - stamp;

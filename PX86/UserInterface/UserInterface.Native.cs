@@ -291,6 +291,29 @@ namespace PX86
             finally { CloseClipboard(); }
         }
 
+        internal static bool WriteClipboardText(string text)
+        {
+            const uint GMEM_MOVEABLE = 2;
+            // The clipboard needs an owner window to accept new contents.
+            if (text.Length == 0 || !OpenClipboard(GetFocus())) return false;
+            try
+            {
+                EmptyClipboard();
+                char[] characters = (text + '\0').ToCharArray();
+                IntPtr memory = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)(uint)(characters.Length * sizeof(char)));
+                IntPtr target = memory == IntPtr.Zero ? IntPtr.Zero : GlobalLock(memory);
+                if (target != IntPtr.Zero)
+                {
+                    Marshal.Copy(characters, 0, target, characters.Length);
+                    GlobalUnlock(memory);
+                    if (SetClipboardData(CF_UNICODETEXT, memory) != IntPtr.Zero) return true;
+                }
+                if (memory != IntPtr.Zero) GlobalFree(memory);
+                return false;
+            }
+            finally { CloseClipboard(); }
+        }
+
         private static string LibraryFilters(ConsoleLibrary.ConsoleEntry console)
         {
             string extensions = (string.IsNullOrWhiteSpace(console.FileExtensions)
@@ -467,6 +490,18 @@ namespace PX86
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetClipboardData(uint format);
+
+        [DllImport("user32.dll")]
+        private static extern bool EmptyClipboard();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetClipboardData(uint format, IntPtr memory);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalFree(IntPtr memory);
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr GlobalLock(IntPtr memory);

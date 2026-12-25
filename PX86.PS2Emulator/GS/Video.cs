@@ -54,7 +54,8 @@ namespace PX86.PS2Emulator.GS
             SetNtscDefaults();
         }
 
-        public void Reset()
+        // The vblank count runs for as long as the console does: a program's own GS reset keeps it.
+        public void Reset(bool coldBoot)
         {
             SetNtscDefaults();
 
@@ -65,7 +66,8 @@ namespace PX86.PS2Emulator.GS
             inVBlank = false;
             frameReady = false;
             gsVsyncPending = false;
-            vblankStartCount = 0;
+            if (coldBoot)
+                vblankStartCount = 0;
             absoluteScanline = 0;
         }
 

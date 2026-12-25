@@ -219,6 +219,8 @@ namespace PX86.GCEmulator
             Interlocked.Increment(ref limiterRevision);
         }
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.GameCube, ConsoleName, gameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             SetFpsLimit(fpsLimit);
@@ -537,6 +539,7 @@ namespace PX86.GCEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             const ulong LimiterCheckCycles = GekkoClockHz / 200;
             long origin = Stopwatch.GetTimestamp();
             ulong originCycles = gekko.runState->Cycles;
@@ -545,6 +548,7 @@ namespace PX86.GCEmulator
             int seenLimiterRevision = Volatile.Read(ref limiterRevision);
             long rateTime = origin;
             ulong rateFields = HWController.VI.Fields;
+            ulong vblankSeen = HWController.VI.Fields;
             ulong rateFrames = renderer.PresentedFrames;
             ulong rateDraws = renderer.DrawCount;
             var debugger = (Debugger.Grpc)Grpc;
@@ -759,6 +763,12 @@ namespace PX86.GCEmulator
                 {
                     error = "GameCube Vulkan rendering failed: " + renderer.ErrorContext;
                     return presented;
+                }
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (HWController.VI.Fields != vblankSeen)
+                {
+                    vblankSeen = HWController.VI.Fields;
+                    CheatEngine.ExecEngine();
                 }
                 if (breakpointPause) return PauseEmulator();
                 // A device's access hit a memory watch during the slice.

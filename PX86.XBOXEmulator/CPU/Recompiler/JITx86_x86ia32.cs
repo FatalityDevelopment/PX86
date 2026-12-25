@@ -12,7 +12,7 @@ namespace PX86.XBOXEmulator.CPU
         private const int CodeLimit = MetadataOffset - TailSize;
         private const int TailOffset = CodeLimit;
         internal const int DefaultLinearScanLimit = CPU.SliceCycles;
-        private static CPU cpu = null!;
+        internal static CPU cpu = null!;
         private static CPU.RuntimeState* state;
         private static nint arena, functionTable;
         private static byte* codePages;

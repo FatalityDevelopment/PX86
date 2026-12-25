@@ -421,10 +421,11 @@ namespace PX86
                             else if (clicked == UserInterface.SettingsButtonApply)
                             {
                                 if (settingsUI.ApplyInGameSettings(this)) HideSettingsOverlay(true);
+                                else if (settingsUI.InGameSettingsBlocked) settingsTab = UserInterface.SettingsTabGame;
                             }
                             else if (clicked == UserInterface.SettingsButtonCancel)
                             {
-                                if (!settingsUI.CancelInGameSettingsPage()) HideSettingsOverlay();
+                                if (!settingsUI.CancelInGameSettingsPage(settingsTab)) HideSettingsOverlay();
                             }
                         }
                     }
@@ -442,7 +443,8 @@ namespace PX86
                 case WM_KEYDOWN_SETTINGS:
                     if (wParam.ToInt32() == 0x1B)
                     {
-                        HideSettingsOverlay();
+                        if (settingsUI?.InGameSettingsEscape(settingsTab) == true) InvalidateRect(settingsWindow, IntPtr.Zero, false);
+                        else HideSettingsOverlay();
                         return IntPtr.Zero;
                     }
                     settingsUI?.InGameSettingsKeyDown(settingsTab, wParam.ToInt32(), (GetAsyncKeyState(0x11) & 0x8000) != 0);

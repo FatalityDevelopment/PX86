@@ -339,6 +339,8 @@ namespace PX86.SEGADreamcastEmulator
 
         public void SetFpsLimit(bool enabled) => limitFPS = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.Dreamcast, ConsoleName, gameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             if (!initialized)
@@ -552,6 +554,7 @@ namespace PX86.SEGADreamcastEmulator
         //============================================================================================================================================================== Run Emulator
         private int RunEmulator()
         {
+            ApplyPatches();
             long rateTime = Stopwatch.GetTimestamp();
             ulong frames = hw.pvr.Frames, flips = hw.pvr.Flips;
             bool measuring = false;
@@ -792,6 +795,7 @@ namespace PX86.SEGADreamcastEmulator
                 // The host clock is read for the rates once per completed guest field.
                 if (vblanks == ratedVblanks) continue;
                 ratedVblanks = vblanks;
+                CheatEngine.ExecEngine();
                 long now = Stopwatch.GetTimestamp();
                 if (now - rateTime >= Stopwatch.Frequency)
                 {

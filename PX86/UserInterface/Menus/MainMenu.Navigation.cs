@@ -10,7 +10,7 @@ namespace PX86.Menus
         private static readonly object ConsoleTarget = new(), ConsoleArrowTarget = new(), GameTarget = new(), GameCheckTarget = new(),
             GameScrollTarget = new(), ArtworkTarget = new(), ToolbarTarget = new(), SortTarget = new(), SlotTarget = new(),
             DiscDialogTarget = new(), DeleteDialogTarget = new(), EditorTarget = new(), EditorBackTarget = new(),
-            PatchActionTarget = new(), PatchRowTarget = new(), PatchCheckTarget = new();
+            PatchActionTarget = new(), PatchRowTarget = new(), PatchCheckTarget = new(), PatchFieldTarget = new();
 
         // The console strip and the game list are one stop each: the directions change
         // their selection. Their per-item regions are for the mouse only.
@@ -24,7 +24,7 @@ namespace PX86.Menus
 
         private bool LibrarySettled => settingsTransition == (editingGameSettings ? 1.0 : 0.0);
 
-        internal override bool HasTextFocus => searchFocused || editField != 0;
+        internal override bool HasTextFocus => searchFocused || editField != 0 || TypingPatch;
 
         internal override bool NavigationModal => discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 ||
             quickSlotsOpen || sortMenuOpen || editingPatches;
@@ -33,7 +33,7 @@ namespace PX86.Menus
         {
             get
             {
-                int level = editingPatches ? 2 : editingGameSettings ? 1 : 0;
+                int level = editingPatches ? PatchLayer : editingGameSettings ? 1 : 0;
                 return NavigationModal && !editingPatches ? level + 10 : level;
             }
         }
@@ -53,7 +53,7 @@ namespace PX86.Menus
                 if (pendingDeleteIndex >= 0) return (DeleteDialogTarget, 2);
                 if (quickSlotsOpen) return (SlotTarget, Math.Max(0, Array.FindIndex(quickSlots, slot => slot.Slot == quickSlot)));
                 if (sortMenuOpen) return (SortTarget, sortOrder);
-                if (editingPatches) return workingCheats.Count > 0 ? (PatchRowTarget, Math.Max(0, selectedCheat)) : (PatchActionTarget, 2);
+                if (editingPatches) return PatchDefaultFocus;
                 if (editingGameSettings) return (EditorTarget, EditorTitle);
                 return games.Length > 0 ? (GameTarget, SelectedPart) : (ConsoleTarget, SelectedPart);
             }
@@ -120,26 +120,6 @@ namespace PX86.Menus
             if (!editingGameSettings || editingPatches) return;
             foreach (UIButton button in new[] { changeArtworkButton, browseExpansionButton, editPatchesButton })
                 targets.Add(new UITarget(button, 0, button.Bounds));
-        }
-
-        private void CollectPatchTargets(List<UITarget> targets)
-        {
-            const UITargetUse ownHover = UITargetUse.Both | UITargetUse.OwnHover;
-            if (workingCheats.Count > 0) targets.Add(new UITarget(PatchActionTarget, 1, PatchSelectAllBounds, ownHover));
-            for (int i = 0; i < workingCheats.Count; i++)
-            {
-                float y = PatchListBounds.Y + (i - patchListOffset) * PatchRowHeight;
-                targets.Add(new UITarget(PatchRowTarget, i, new UIRect(53, y + 1, 410, PatchRowHeight - 2), clip: PatchListBounds));
-                targets.Add(new UITarget(PatchCheckTarget, i, new UIRect(57, y + 4, 23, 28), UITargetUse.Pointer, PatchListBounds));
-            }
-            targets.Add(new UITarget(PatchActionTarget, 2, PatchAddBounds, ownHover));
-            if (selectedCheat >= 0)
-            {
-                targets.Add(new UITarget(PatchActionTarget, 3, PatchEditBounds, ownHover));
-                targets.Add(new UITarget(PatchActionTarget, 4, PatchDeleteBounds, ownHover));
-            }
-            targets.Add(new UITarget(PatchActionTarget, 5, PatchSaveBounds, ownHover));
-            targets.Add(new UITarget(PatchActionTarget, 6, PatchBackBounds, ownHover));
         }
 
         private void CollectConsoleTargets(List<UITarget> targets)
@@ -225,13 +205,8 @@ namespace PX86.Menus
             else if (ReferenceEquals(owner, SlotTarget))
                 quickSlotScroll = Math.Clamp(Math.Clamp(quickSlotScroll, part - QuickSlotVisibleRows + 1, part),
                     0, Math.Max(0, quickSlots.Length - QuickSlotVisibleRows));
-            else if (ReferenceEquals(owner, PatchRowTarget) && part < workingCheats.Count)
-            {
-                // Edit and Delete act on the selected cheat, so it follows the focus.
-                selectedCheat = part;
-                patchListOffset = Math.Clamp(Math.Clamp(patchListOffset, part - PatchVisibleRows + 1, part),
-                    0, Math.Max(0, workingCheats.Count - PatchVisibleRows));
-            }
+            else if (ReferenceEquals(owner, PatchRowTarget) && part < patches.Count)
+                ShowPatch(part); // Edit and Delete act on the selected entry, so it follows the focus.
         }
 
         private void ShowSelectedGame()
@@ -280,9 +255,7 @@ namespace PX86.Menus
             }
             if (ReferenceEquals(focus.Owner, PatchRowTarget) && select)
             {
-                CheatRow row = workingCheats[focus.Part];
-                row.Enabled = !row.Enabled;
-                workingCheats[focus.Part] = row;
+                TogglePatch(focus.Part);
                 return true;
             }
 

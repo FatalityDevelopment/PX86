@@ -254,6 +254,8 @@ namespace PX86.XBOXEmulator
             return false;
         }
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.Xbox, ConsoleName, (mountedDiscPath.Length != 0 ? mountedDiscPath : executablePath)));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             SetFpsLimit(fpsLimit);
@@ -465,12 +467,14 @@ namespace PX86.XBOXEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             long target = limitFPS ? Stopwatch.GetTimestamp() : 0, remainder = 0, throttleCycles = 0;
             uint smcErrorWrites = hw.smbus.smc.ErrorWrites;
             long rateTime = Stopwatch.GetTimestamp();
             ulong lastVblanks = hw.gpu.VBlankStartCount, lastFrames = renderer.PresentedFrames;
             ulong lastFlips = hw.gpu.CompletedFlipCount, lastQueuedScanouts = renderer.QueuedScanouts;
             ulong throttleFrame = lastVblanks;
+            ulong vblankSeen = lastVblanks;
             bool limited = limitFPS;
             bool measuring = false;
             while (true)
@@ -706,6 +710,12 @@ namespace PX86.XBOXEmulator
                 if (timed)
                     SystemMetrics.Mark(ref SystemMetrics.Render, -1, phase);
                 if (result < 0) { error = renderer.ErrorContext; return result; }
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (hw.gpu.VBlankStartCount != vblankSeen)
+                {
+                    vblankSeen = hw.gpu.VBlankStartCount;
+                    CheatEngine.ExecEngine();
+                }
                 // A device's transfer hit a memory watch during this slice: stop at its end.
                 if (breakpointPause || Debugger.MemoryWatches.TakeDeviceStop()) return PauseEmulator();
 

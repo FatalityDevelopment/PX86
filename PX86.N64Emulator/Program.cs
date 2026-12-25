@@ -50,6 +50,8 @@ namespace PX86.N64Emulator
 
         public void SetFpsLimit(bool enabled) => limitFPS = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.N64, "Nintendo 64", loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limitFPS = fpsLimit;
@@ -369,6 +371,7 @@ namespace PX86.N64Emulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             // The machine is mutated in place (save states included), never replaced,
             // while this loop runs: keep its parts in locals rather than reloading the
             // field chains on every iteration.
@@ -606,6 +609,7 @@ namespace PX86.N64Emulator
                     continue;
 
                 lastVBlank = vi.Frames;
+                CheatEngine.ExecEngine();
                 // Count new guest output independently of repeated or skipped host presents.
                 uint currentOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
                 ulong currentWrites = renderer.ScanoutWrites;

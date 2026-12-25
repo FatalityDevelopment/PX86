@@ -12,13 +12,6 @@ namespace PX86.Menus
     /// <summary>The host-only console carousel and persistent game-library menu.</summary>
     public sealed partial class MainMenu : UIPage
     {
-        // UI-only placeholders. No cheat file format or game-library storage is assumed.
-        private struct CheatRow
-        {
-            public string Name;
-            public bool Enabled;
-        }
-
         // Windows GDI COLORREF colors (BGR).
         private const uint Background = 0x001F140D;
         private const uint Header = 0x00292119;
@@ -63,17 +56,6 @@ namespace PX86.Menus
         private static readonly UIRect DetailedArtworkBounds = new(38, 127, 181, 284);
         private static readonly UIRect DetailedDragMargin = new(20, 158, 28, 221);
         private static readonly UIRect ExpansionEnabledBounds = new(516, 225, 99, 29);
-        private static readonly UIRect PatchesEnabledBounds = new(516, 298, 99, 29);
-        private static readonly UIRect PatchDialogBounds = new(26, 20, 588, 408);
-        private static readonly UIRect PatchSelectAllBounds = new(51, 94, 139, 29);
-        private static readonly UIRect PatchListBounds = new(48, 130, 422, 216);
-        private static readonly UIRect PatchAddBounds = new(490, 131, 105, 32);
-        private static readonly UIRect PatchEditBounds = new(490, 169, 105, 32);
-        private static readonly UIRect PatchDeleteBounds = new(490, 207, 105, 32);
-        private static readonly UIRect PatchSaveBounds = new(490, 330, 105, 32);
-        private static readonly UIRect PatchBackBounds = new(490, 369, 105, 32);
-        private const int PatchRowHeight = 36;
-        private const int PatchVisibleRows = 6;
         private static readonly byte[] DefaultDVDArtwork = LoadDefaultDVDArtwork();
         private static readonly byte[] DefaultExecutableArtwork = LoadDefaultExecutableArtwork();
         private static readonly byte[] InsertedDiscIcon = LoadEmbeddedArtwork("PX86.Resources.Consoles.Console-InsertedDisc.png");
@@ -203,22 +185,12 @@ namespace PX86.Menus
         private int pendingDeleteIndex = -1;
         private int deleteHover;
         private bool editingGameSettings;
-        private bool editingPatches;
-        private readonly List<CheatRow> savedCheats = new();
-        private readonly List<CheatRow> workingCheats = new();
-        private int cheatConsole = -1;
-        private string cheatGamePath = string.Empty;
-        private string editedCheatName = string.Empty;
-        private int selectedCheat = -1;
-        private int patchListOffset;
-        private int patchHover;
         private double settingsTransition;
         private bool gameSettingsBackHover;
         private string editedGameTitle = string.Empty;
         private byte[] editedArtwork = [];
         private bool artworkChanged;
         private GameLibrary.GameSettings editedSettings;
-        private string editedPatches = string.Empty;
         private int editField;
         private int editCaret;
         private bool editSelectAll;
@@ -334,9 +306,7 @@ namespace PX86.Menus
             discConfirmation = DiscConfirmation.None;
             quickGameKey = string.Empty;
             editingGameSettings = false;
-            editingPatches = false;
-            workingCheats.Clear();
-            selectedCheat = -1;
+            ClosePatches();
             settingsTransition = 0;
             editedArtwork = [];
             editField = 0;
@@ -750,8 +720,17 @@ namespace PX86.Menus
 
             if (pendingDeleteIndex < 0 || pendingDeleteIndex >= games.Length) return;
 
+            DrawDialog(canvas, "DELETE FROM LIBRARY", pendingDeletePaths.Length > 1
+                ? $"Are you sure you wish to delete {pendingDeletePaths.Length} games from this library?"
+                : $"Are you sure you wish to delete '{games[pendingDeleteIndex].Name}'?");
+            DrawDialogButton(canvas, "Yes", DeleteYesBounds, deleteHover == 1);
+            DrawDialogButton(canvas, "No", DeleteNoBounds, deleteHover == 2);
+        }
+
+        private static void DrawDialog(UIRenderContext canvas, string title, string message)
+        {
             // Frost the live fog and menu beneath the dialog, then darken it
-            // enough for the confirmation text to stay readable.
+            // enough for the text to stay readable.
             canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 125);
             canvas.Tint(new UIRect(130, 141, 380, 182), Panel, 48);
             canvas.BlurBackdrop(DeleteDialogBounds);
@@ -760,17 +739,14 @@ namespace PX86.Menus
             canvas.Tint(new UIRect(136, 145, 368, 1), SecondaryText, 65);
             canvas.DrawLine(153, 189, 486, 189, Divider);
             canvas.Tint(new UIRect(136, 318, 368, 1), SecondaryText, 40);
-
-            canvas.DrawText("DELETE FROM LIBRARY", new UIRect(163, 160, 314, 24), 16, true, MainText);
-            string message = pendingDeletePaths.Length > 1
-                ? $"Are you sure you wish to delete {pendingDeletePaths.Length} games from this library?"
-                : $"Are you sure you wish to delete '{games[pendingDeleteIndex].Name}'?";
+            canvas.DrawText(title, new UIRect(163, 160, 314, 24), 16, true, MainText);
             canvas.DrawParagraph(message, new UIRect(164, 202, 313, 58), 14, MainText);
+        }
 
-            if (deleteHover == 1) canvas.Tint(DeleteYesBounds, Accent, 85);
-            if (deleteHover == 2) canvas.Tint(DeleteNoBounds, Accent, 85);
-            canvas.DrawText("Yes", DeleteYesBounds, 14, deleteHover == 1, deleteHover == 1 ? MainText : SecondaryText);
-            canvas.DrawText("No", DeleteNoBounds, 14, deleteHover == 2, deleteHover == 2 ? MainText : SecondaryText);
+        private static void DrawDialogButton(UIRenderContext canvas, string caption, UIRect bounds, bool hovered)
+        {
+            if (hovered) canvas.Tint(bounds, Accent, 85);
+            canvas.DrawText(caption, bounds, 14, hovered, hovered ? MainText : SecondaryText);
         }
 
         private void DrawDiscConfirmation(UIRenderContext canvas)
@@ -938,7 +914,7 @@ namespace PX86.Menus
             DrawSettingsCheckbox(canvas, ExpansionEnabledBounds, editedSettings.ExpansionEnabled, "Enabled", !string.IsNullOrWhiteSpace(editedSettings.ExpansionPack));
 
             canvas.DrawTextRight("Cheats / Patches:", new UIRect(185, 297, 132, 31), 12, true, SecondaryText);
-            canvas.DrawText($"{SelectedCheatCount(savedCheats)} Selected", new UIRect(329, 301, 114, 24), 11, false, SecondaryText, true);
+            canvas.DrawText($"{CountPatches(SavedPatchNames())} Selected", new UIRect(329, 301, 114, 24), 11, false, SecondaryText, true);
             DrawSettingsCheckbox(canvas, PatchesEnabledBounds, editedSettings.PatchesEnabled, "Enabled");
 
             canvas.DrawLine(37, 346, 613, 346, Divider);
@@ -973,79 +949,6 @@ namespace PX86.Menus
                 canvas.DrawLine(x + 1, y + 3, x + 2, y + 4, Accent);
                 canvas.DrawLine(x + 2, y + 4, x + 4, y + 1, Accent);
             }
-        }
-
-        private static int SelectedCheatCount(List<CheatRow> rows)
-        {
-            int count = 0;
-            foreach (CheatRow row in rows)
-                if (row.Enabled) count++;
-            return count;
-        }
-
-        private void DrawPatchEditor(UIRenderContext canvas)
-        {
-            // Keep the animated menu visible through a heavily frosted glass panel.
-            canvas.BlurBackdrop(new UIRect(0, 0, 640, 448));
-            canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 108);
-            canvas.Tint(PatchDialogBounds, Background, 213);
-            canvas.Tint(new UIRect(30, 24, 580, 58), SelectedPanel, 67);
-            canvas.DrawLine(27, 20, 613, 20, SecondaryText);
-            canvas.DrawLine(27, 427, 613, 427, Divider);
-            canvas.DrawLine(26, 21, 26, 427, Divider);
-            canvas.DrawLine(613, 21, 613, 427, Divider);
-            canvas.DrawLine(44, 81, 595, 81, Divider);
-            canvas.DrawText("CHEATS / PATCHES", new UIRect(49, 35, 280, 32), 20, true, MainText, true);
-            canvas.DrawText($"{SelectedCheatCount(workingCheats)} SELECTED", new UIRect(332, 40, 137, 24), 12, true, SecondaryText);
-
-            canvas.Tint(PatchListBounds, Panel, 115);
-            canvas.DrawLine(480, 100, 480, 405, Divider);
-            canvas.DrawLine(49, 126, 469, 126, Divider);
-
-            bool allSelected = workingCheats.Count > 0 && SelectedCheatCount(workingCheats) == workingCheats.Count;
-            if (patchHover == 1 && workingCheats.Count > 0) canvas.Tint(PatchSelectAllBounds, Accent, 43);
-            DrawSettingsCheckbox(canvas, new UIRect(54, 94, 21, 29), allSelected, string.Empty, workingCheats.Count > 0);
-            canvas.DrawText("Select All", new UIRect(80, 96, 103, 26), 13, false, workingCheats.Count > 0 ? MainText : MutedText, true);
-
-            if (workingCheats.Count == 0)
-            {
-                canvas.DrawText("No cheats / patches added yet.", new UIRect(65, 224, 385, 34), 15, false, SecondaryText);
-            }
-            else
-            {
-                for (int row = 0; row < PatchVisibleRows && row + patchListOffset < workingCheats.Count; row++)
-                {
-                    int index = row + patchListOffset;
-                    UIRect bounds = new(53, PatchListBounds.Y + row * PatchRowHeight, 410, PatchRowHeight);
-                    if (index == selectedCheat) canvas.Tint(bounds, Accent, 46);
-                    CheatRow cheat = workingCheats[index];
-                    DrawSettingsCheckbox(canvas, new UIRect(59, bounds.Y + 3, 21, 29), cheat.Enabled, string.Empty);
-                    string name = editField == 3 && index == selectedCheat
-                        ? editedCheatName.Insert(Math.Clamp(editCaret, 0, editedCheatName.Length), "│") : cheat.Name;
-                    canvas.DrawText(name, new UIRect(89, bounds.Y + 5, 365, 27), 13, false, MainText, true);
-                    canvas.DrawLine(56, bounds.Y + bounds.Height - 1, 461, bounds.Y + bounds.Height - 1, Divider);
-                }
-
-                if (workingCheats.Count > PatchVisibleRows)
-                {
-                    float thumbHeight = PatchListBounds.Height * PatchVisibleRows / workingCheats.Count;
-                    float thumbY = PatchListBounds.Y + (PatchListBounds.Height - thumbHeight) * patchListOffset / (workingCheats.Count - PatchVisibleRows);
-                    canvas.Tint(new UIRect(466, thumbY, 3, thumbHeight), Accent, 130);
-                }
-            }
-
-            DrawPatchAction(canvas, "Add", PatchAddBounds, 2, true);
-            DrawPatchAction(canvas, "Edit", PatchEditBounds, 3, selectedCheat >= 0);
-            DrawPatchAction(canvas, "Delete", PatchDeleteBounds, 4, selectedCheat >= 0);
-            canvas.DrawLine(494, 256, 590, 256, Divider);
-            DrawPatchAction(canvas, "Save", PatchSaveBounds, 5, true);
-            DrawPatchAction(canvas, "Back", PatchBackBounds, 6, true);
-        }
-
-        private void DrawPatchAction(UIRenderContext canvas, string caption, UIRect bounds, int action, bool enabled)
-        {
-            if (patchHover == action && enabled) canvas.Tint(bounds, Accent, 55);
-            canvas.DrawText(caption, new UIRect(bounds.X + 12, bounds.Y, bounds.Width - 24, bounds.Height), 14, false, enabled ? MainText : MutedText, true);
         }
 
         private void DrawSearch(UIRenderContext canvas)
@@ -1878,100 +1781,6 @@ namespace PX86.Menus
             return (uint)(b | g << 8 | r << 16);
         }
 
-        private int PatchActionAt(UIRenderContext canvas, int x, int y)
-        {
-            if (workingCheats.Count > 0 && canvas.HitTest(PatchSelectAllBounds, x, y)) return 1;
-            if (canvas.HitTest(PatchAddBounds, x, y)) return 2;
-            if (selectedCheat >= 0 && canvas.HitTest(PatchEditBounds, x, y)) return 3;
-            if (selectedCheat >= 0 && canvas.HitTest(PatchDeleteBounds, x, y)) return 4;
-            if (canvas.HitTest(PatchSaveBounds, x, y)) return 5;
-            if (canvas.HitTest(PatchBackBounds, x, y)) return 6;
-            return 0;
-        }
-
-        private void HandlePatchPointerDown(UIRenderContext canvas, int x, int y)
-        {
-            int action = PatchActionAt(canvas, x, y);
-
-            if (action == 6)
-            {
-                BackPatchEditor();
-                return;
-            }
-
-            if (editField == 3) CommitCheatName();
-
-            switch (action)
-            {
-                case 1:
-                    bool selectAll = SelectedCheatCount(workingCheats) != workingCheats.Count;
-                    for (int i = 0; i < workingCheats.Count; i++)
-                    {
-                        CheatRow row = workingCheats[i];
-                        row.Enabled = selectAll;
-                        workingCheats[i] = row;
-                    }
-                    return;
-
-                case 2:
-                    workingCheats.Add(new CheatRow { Name = $"New Cheat {workingCheats.Count + 1}" });
-                    selectedCheat = workingCheats.Count - 1;
-                    patchListOffset = Math.Max(0, selectedCheat - PatchVisibleRows + 1);
-                    EditCheatName();
-                    return;
-
-                case 3:
-                    EditCheatName();
-                    return;
-
-                case 4:
-                    workingCheats.RemoveAt(selectedCheat);
-                    selectedCheat = workingCheats.Count == 0 ? -1 : Math.Min(selectedCheat, workingCheats.Count - 1);
-                    patchListOffset = Math.Clamp(patchListOffset, 0, Math.Max(0, workingCheats.Count - PatchVisibleRows));
-                    return;
-
-                case 5:
-                    SavePatchEditor();
-                    return;
-            }
-
-            if (!canvas.HitTest(PatchListBounds, x, y)) return;
-
-            int rowIndex = (int)((canvas.ToVirtualY(y) - PatchListBounds.Y) / PatchRowHeight) + patchListOffset;
-            if (rowIndex < 0 || rowIndex >= workingCheats.Count) return;
-
-            selectedCheat = rowIndex;
-            if (canvas.HitTest(new UIRect(57, PatchListBounds.Y + (rowIndex - patchListOffset) * PatchRowHeight, 29, PatchRowHeight), x, y))
-            {
-                CheatRow row = workingCheats[rowIndex];
-                row.Enabled = !row.Enabled;
-                workingCheats[rowIndex] = row;
-            }
-        }
-
-        private void EditCheatName()
-        {
-            if (selectedCheat < 0 || selectedCheat >= workingCheats.Count) return;
-            editedCheatName = workingCheats[selectedCheat].Name;
-            editCaret = editedCheatName.Length;
-            editSelectAll = true;
-            editField = 3;
-        }
-
-        private void CommitCheatName()
-        {
-            if (editField != 3 || selectedCheat < 0 || selectedCheat >= workingCheats.Count) return;
-            string name = editedCheatName.Trim();
-            if (name.Length > 0)
-            {
-                CheatRow row = workingCheats[selectedCheat];
-                row.Name = name;
-                workingCheats[selectedCheat] = row;
-            }
-            editField = 0;
-            editSelectAll = false;
-        }
-
         public override bool OnPointerDown(UIRenderContext canvas, int x, int y)
         {
             if (settingsTransition > 0 && settingsTransition < 1) return true;
@@ -2188,6 +1997,7 @@ namespace PX86.Menus
         public override bool OnPointerMove(UIRenderContext canvas, int x, int y)
         {
             if (settingsTransition > 0 && settingsTransition < 1) return false;
+            if (editingPatches) return PatchPointerMove(canvas, x, y);
             if (editingGameSettings) return false;
             if (pendingDeleteIndex >= 0 || importingGame != null) return false;
 
@@ -2246,10 +2056,7 @@ namespace PX86.Menus
             }
             if (editingPatches)
             {
-                int nextPatchHover = PatchActionAt(canvas, x, y);
-                if (nextPatchHover == patchHover) return false;
-                patchHover = nextPatchHover;
-                return true;
+                return PatchPointerHover(canvas, x, y);
             }
 
             if (editingGameSettings)
@@ -2308,6 +2115,7 @@ namespace PX86.Menus
 
         public override bool OnPointerUp(UIRenderContext canvas, int x, int y)
         {
+            EndPatchDrag();
             if (settingsTransition > 0 && settingsTransition < 1) return true;
             if (editingGameSettings) return true;
             if (importingGame != null) return true;
@@ -2375,6 +2183,7 @@ namespace PX86.Menus
 
         public override void OnPointerCancel()
         {
+            EndPatchDrag();
             draggingConsole = false;
             movedConsole = false;
             draggingGame = false;
@@ -2391,7 +2200,7 @@ namespace PX86.Menus
             if (editingGameSettings)
             {
                 if (editingPatches)
-                    return PatchActionAt(canvas, x, y) != 0 || (workingCheats.Count > 0 && canvas.HitTest(PatchListBounds, x, y));
+                    return PatchInteractiveAt(canvas, x, y);
                 return canvas.HitTest(GameSettingsBackBounds, x, y) || canvas.HitTest(GameTitleBounds, x, y) ||
                     (!string.IsNullOrWhiteSpace(editedSettings.ExpansionPack) && canvas.HitTest(ExpansionEnabledBounds, x, y)) ||
                     canvas.HitTest(PatchesEnabledBounds, x, y);
@@ -2446,8 +2255,7 @@ namespace PX86.Menus
             if (sortMenuOpen) return true;
             if (editingPatches)
             {
-                if (canvas.HitTest(PatchListBounds, x, y))
-                    patchListOffset = Math.Clamp(patchListOffset - steps, 0, Math.Max(0, workingCheats.Count - PatchVisibleRows));
+                ScrollPatches(steps);
                 return true;
             }
             if (editingGameSettings) return true;
@@ -2559,22 +2367,22 @@ namespace PX86.Menus
                 return true;
             }
 
+            if (editingPatches)
+            {
+                PatchKeyDown(key, controlDown);
+                return true;
+            }
+
             if (key == 0x1B) // Escape
             {
-                if (editingPatches && editField == 3)
-                {
-                    editField = 0;
-                    editSelectAll = false;
-                }
-                else if (editingPatches) BackPatchEditor();
-                else if (editField != 0) editField = 0;
+                if (editField != 0) editField = 0;
                 else CancelGameSettings();
                 return true;
             }
 
             if (editField == 0) return true;
 
-            string value = editField == 1 ? editedGameTitle : editedCheatName;
+            string value = editedGameTitle;
             editCaret = Math.Clamp(editCaret, 0, value.Length);
 
             if (controlDown && key == 0x41) // Ctrl+A
@@ -2589,8 +2397,7 @@ namespace PX86.Menus
                 if (!string.IsNullOrEmpty(clipboard))
                 {
                     clipboard = clipboard.Replace("\r", "").Replace("\n", " ");
-                    int limit = editField == 1 ? 256 : 96;
-                    int available = limit - (editSelectAll ? 0 : value.Length);
+                    int available = 256 - (editSelectAll ? 0 : value.Length);
                     if (available > 0) InsertEditedText(clipboard[..Math.Min(clipboard.Length, available)]);
                 }
                 return true;
@@ -2643,8 +2450,7 @@ namespace PX86.Menus
                     break;
 
                 case 0x0D: // Enter finishes the edit.
-                    if (editField == 3) CommitCheatName();
-                    else editField = 0;
+                    editField = 0;
                     break;
             }
 
@@ -2664,10 +2470,15 @@ namespace PX86.Menus
                 if (!char.IsControl(character)) InsertSearchText(character.ToString());
                 return true;
             }
+            if (editingPatches)
+            {
+                if (TypingPatch && !char.IsControl(character)) patchField!.Insert(character.ToString());
+                return true;
+            }
             if (editField == 0 || char.IsControl(character)) return true;
 
-            string value = editField == 1 ? editedGameTitle : editedCheatName;
-            if (editSelectAll || value.Length < (editField == 1 ? 256 : 96)) InsertEditedText(character.ToString());
+            string value = editedGameTitle;
+            if (editSelectAll || value.Length < 256) InsertEditedText(character.ToString());
             return true;
         }
 
@@ -2690,7 +2501,7 @@ namespace PX86.Menus
 
         private void InsertEditedText(string text)
         {
-            string value = editField == 1 ? editedGameTitle : editedCheatName;
+            string value = editedGameTitle;
             if (editSelectAll)
             {
                 SetEditedText(text);
@@ -2703,11 +2514,7 @@ namespace PX86.Menus
             editCaret += text.Length;
         }
 
-        private void SetEditedText(string text)
-        {
-            if (editField == 1) editedGameTitle = text;
-            else if (editField == 3) editedCheatName = text;
-        }
+        private void SetEditedText(string text) => editedGameTitle = text;
 
         private void RefreshQuickSlots()
         {
@@ -3272,7 +3079,7 @@ namespace PX86.Menus
             }
             if (editingPatches)
             {
-                DrawPatchEditor(canvas);
+                DrawPatchEditor(canvas, overlay: true);
             }
             else
             {
@@ -3301,7 +3108,7 @@ namespace PX86.Menus
         internal bool ApplyOverlayGameSettings()
         {
             if (!editingGameSettings) return true;
-            if (editingPatches) SavePatchEditor();
+            if (!ApplyPatches()) return false;
             SaveGameSettings();
             return !editingGameSettings;
         }
@@ -3331,16 +3138,10 @@ namespace PX86.Menus
             artworkChanged = false;
             editedSettings = game.Value.Settings;
             if (string.IsNullOrWhiteSpace(editedSettings.ExpansionPack)) editedSettings.ExpansionEnabled = false;
-            editedPatches = editedSettings.Patches ?? string.Empty;
-            if (cheatConsole != selectedConsole || !string.Equals(cheatGamePath, game.Value.FilePath, StringComparison.OrdinalIgnoreCase))
-            {
-                savedCheats.Clear();
-                cheatConsole = selectedConsole;
-                cheatGamePath = game.Value.FilePath;
-            }
+            ClosePatches();
+            LoadPatches();
             editingGameSettings = true;
             gameSettingsBackHover = false;
-            editingPatches = false;
             editField = 0;
             editSelectAll = false;
             status = string.Empty;
@@ -3386,44 +3187,11 @@ namespace PX86.Menus
             }
         }
 
-        private void OpenPatchEditor()
-        {
-            if (!editingGameSettings) return;
-            editingPatches = true;
-            workingCheats.Clear();
-            workingCheats.AddRange(savedCheats);
-            selectedCheat = -1;
-            patchListOffset = 0;
-            patchHover = 0;
-            editField = 0;
-            editSelectAll = false;
-            UpdateButtons();
-        }
-
-        private void SavePatchEditor()
-        {
-            if (editField == 3) CommitCheatName();
-            savedCheats.Clear();
-            savedCheats.AddRange(workingCheats);
-            BackPatchEditor();
-        }
-
-        private void BackPatchEditor()
-        {
-            editingPatches = false;
-            workingCheats.Clear();
-            selectedCheat = -1;
-            patchHover = 0;
-            editField = 0;
-            editSelectAll = false;
-            UpdateButtons();
-        }
-
         private void CancelGameSettings()
         {
             editingGameSettings = false;
             gameSettingsBackHover = false;
-            editingPatches = false;
+            ClosePatches();
             editField = 0;
             editSelectAll = false;
             // An uncommitted artwork edit never changes the resident game entry.
@@ -3443,7 +3211,6 @@ namespace PX86.Menus
             }
 
             GameEntry game = games[selectedGame];
-            editedSettings.Patches = editedPatches;
             if (string.IsNullOrWhiteSpace(editedSettings.ExpansionPack)) editedSettings.ExpansionEnabled = false;
             game.Name = name;
             if (artworkChanged)
@@ -3451,12 +3218,12 @@ namespace PX86.Menus
                 game.Artwork = editedArtwork;
             }
             game.Settings = editedSettings;
+            PatchFile.Choose(PatchPath, game.Settings);
             games[selectedGame] = game;
             int libraryIndex = Array.FindIndex(gameLibrary.Games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));
             if (libraryIndex >= 0) gameLibrary.Games[libraryIndex] = game;
 
             editingGameSettings = false;
-            editingPatches = false;
             editField = 0;
             SortLibraryEntries();
             selectedGame = Array.FindIndex(games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));

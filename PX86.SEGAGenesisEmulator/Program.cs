@@ -70,6 +70,8 @@ namespace PX86.SEGAGenesisEmulator
         public string ReadError() => ErrorMessageString;
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
+        public void ApplyPatches() => CheatEngine.Load(PatchFile.Selected(Consoles.Sega, ConsoleName, loadedGameFile));
+
         public void ApplyLiveSettings(bool fpsLimit)
         {
             limit = fpsLimit;
@@ -302,12 +304,14 @@ namespace PX86.SEGAGenesisEmulator
 
         private int RunEmulator()
         {
+            ApplyPatches();
             long origin = Stopwatch.GetTimestamp();
             long scheduledCycles = 0;
             long nextLimiterCheck = hw.cpuio.MasterClock / 7 / 200;
             long rateTimestamp = origin;
             ulong rateFrames = renderer.PresentedFrames;
             ulong rateVBlanks = hw.vdp.Frames;
+            ulong vblankSeen = hw.vdp.Frames;
             bool previousLimit = limit;
             long rateM68000 = m68000.runState->Count;
             long rateZ80 = z80.runState->Count;
@@ -450,6 +454,12 @@ namespace PX86.SEGAGenesisEmulator
                 if (measure)
                     SystemMetrics.Mark(ref SystemMetrics.Hardware, -1, stamp);
                 scheduledCycles += sliceCycles;
+                //---------------------------------------------------------------------------------------------------------------- VBlank Runner
+                if (hw.vdp.Frames != vblankSeen)
+                {
+                    vblankSeen = hw.vdp.Frames;
+                    CheatEngine.ExecEngine();
+                }
                 // Accesses of the slice's last instructions, or a device's.
                 if (Debugger.MemoryWatches.Touched) breakpointPause |= Debugger.MemoryWatches.Stops(-1);
                 if (breakpointPause) return PauseEmulator();

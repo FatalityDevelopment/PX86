@@ -114,6 +114,14 @@ namespace PX86
         internal virtual void OnNavigateBack(object? owner) { }
         // What is highlighted this frame, for targets the page lights up itself.
         internal ((object Owner, int Part) Id, float Strength, bool Focused)? Highlight;
+        // A controller cannot type: it finishes or cancels the edit.
+        internal virtual void OnNavigateText(NavigationCommand command) => OnHostKeyDown(command switch
+        {
+            NavigationCommand.Back => 0x1B,
+            NavigationCommand.Left => 0x25,
+            NavigationCommand.Right => 0x27,
+            _ => 0x0D
+        }, false);
         // A text field is being edited: the keyboard types instead of navigating.
         internal virtual bool HasTextFocus => false;
         // The next key or pad press is being recorded.
