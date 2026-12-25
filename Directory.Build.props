@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <!-- The version people see. A release has the same one: tag v1.0a. -->
+    <ReleaseVersion>1.0a</ReleaseVersion>
+    <!-- The same in plain numbers, which is all that Windows takes for a file. -->
+    <Version>1.0.0</Version>
+    <InformationalVersion>$(ReleaseVersion)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- The PS2 BIOS that goes into a release: its version in PX86-PS2Bios, and its SHA-256. -->
+    <PS2BiosVersion>1.0.0</PS2BiosVersion>
+    <PS2BiosHash>cf686b1aa908ef4ac24eee7fdce0e712e68280c725cd2a98ea811e4d9677af90</PS2BiosHash>
+    <Product>PX86 Emulator</Product>
+    <Company>PX86</Company>
+    <Copyright>Copyright (c) 2026 gtlcpimp</Copyright>
+  </PropertyGroup>
+</Project>

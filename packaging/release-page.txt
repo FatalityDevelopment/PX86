@@ -1,0 +1,50 @@
+# PX86 {version}
+
+Fourteen consoles in one application, for 64-bit Windows 10 and 11.
+
+## Which file do I need?
+
+| File | For whom |
+| --- | --- |
+| **PX86-{version}-setup.exe** | **Most people.** Installs PX86 with a Start menu entry. You can choose which consoles to install. |
+| **PX86-{version}-win-x64.zip** | No installation: unzip it and open `PX86.exe`. |
+| **PX86-{version}-win-x64-without-dotnet.zip** | A smaller download for PCs that already have .NET 10. **PX86 does not start without it.** |
+
+The first two include everything PX86 needs. If you are not sure, take one of those.
+
+### The ZIP without .NET
+
+PX86 is written in C# and runs on Microsoft's .NET. For this file, install **both** of these from
+[Microsoft's .NET 10 page](https://dotnet.microsoft.com/download/dotnet/10.0), in the x64 version:
+
+1. **.NET Runtime 10**
+2. **ASP.NET Core Runtime 10**
+
+Or in a terminal:
+
+```powershell
+winget install Microsoft.DotNet.Runtime.10
+winget install Microsoft.DotNet.AspNetCore.10
+```
+
+If a black window opens and closes at once when you start PX86, one of them is missing.
+
+## You also need
+
+- A graphics card with current Vulkan drivers
+- Your own game files
+- For Xbox, an original BIOS. PlayStation 2 comes with PX86's own BIOS, and no other console needs one.
+
+## Updating
+
+Run the new setup, or unzip the new version over the old one. Settings, save states and memory cards are in the `Devices` folder and are kept.
+
+PX86 saves beside `PX86.exe`, so keep it in a folder you can write to, not in `Program Files`.
+
+## Check your download
+
+`SHA256SUMS.txt` has the checksum of each file. In PowerShell, compare it with:
+
+```powershell
+Get-FileHash .\PX86-{version}-win-x64.zip
+```

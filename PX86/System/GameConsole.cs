@@ -156,14 +156,28 @@ namespace PX86
             int previous = launched;
             launched = next;
             if (previous < 0 || previous == next || !backends[previous].Ready) return false;
+            ShutDown(previous);
+            return true;
+        }
 
-            IConsoleBackend old = backends[previous].Backend;
+        // Also one whose initialization failed halfway.
+        public static void ShutDown(Consoles type)
+        {
+            int index = Array.FindIndex(backends, x => x.Type == type);
+            if (index >= 0) ShutDown(index);
+        }
+
+        private static void ShutDown(int index)
+        {
+            IConsoleBackend old = backends[index].Backend;
             UnifiedMemory.Commit();
             old.TearDown();
-            IConsoleBackend fresh = backends[previous].Create();
-            backends[previous].Backend = fresh;
-            backends[previous].Ready = false;
-            return true;
+            IConsoleBackend fresh = backends[index].Create();
+            backends[index].Backend = fresh;
+            backends[index].Ready = false;
+            if (ActiveConsole != old) return;
+            ActiveConsole = fresh;
+            SidePanel = null!;
         }
 
         public static bool IsInitialized(Consoles type) =>

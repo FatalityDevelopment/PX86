@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using PX86.Input;
 
 namespace PX86.Menus.ConsoleSettings
@@ -91,6 +92,84 @@ namespace PX86.Menus.ConsoleSettings
                 Func<bool> visible = () => ControllersMode && configuringPort == index && PortDevice(index).Length > 0;
                 PadLayoutRows(template, port, visible);
             }
+        }
+
+        // Only the choice of a controller, with its default layout: nothing to configure.
+        private protected void ControllerRow(string label, Func<bool> visible) =>
+            AddRow(new Row { Type = Kind.ControllerPort, Label = label, DefaultNumber = 0, PickOnly = true, VisibleWhen = visible });
+
+        // One layout for the keyboard and for the pad of the first port, at the same positions. The
+        // names are controls of the declared ports; their keys are stored as "key_<name>".
+        private protected void ControlLayoutRows(Func<bool> keyboard, Func<bool> pad, Func<bool> enabled, int height, params (string Label, string Key, int X, int Y)[] controls)
+        {
+            PositionedBindings(keyboard, height, Array.ConvertAll(controls, control => (control.Label, "key_" + control.Key, control.X, control.Y)));
+            rows[^1].EnabledWhen = enabled;
+            AddRow(new Row { Type = Kind.PositionedBindings, Positions = controls, Height = height, PadPort = 0, VisibleWhen = pad, EnabledWhen = enabled });
+        }
+
+        // The pad control that a keyboard key plays, by the part of its setting after "key_".
+        protected virtual string PadControlOfKey(string name) => name;
+
+        // Plays the console with this controller in its first port, or with the keyboard when there
+        // is none, and saves that. The layout gives the input for each button position in XInput
+        // terms (PadControl.Default), so it fits every console; null is the console's own default.
+        internal bool UseControls(HostGamepad? device, Func<string, string>? layout)
+        {
+            if (padLayout == null || bothInputs) return true;
+            OnSelected();
+            pending.Clear(); // Only the controls are saved here.
+            SetChanged(ControllerSettings.InputModeKey, device == null ? ControllerSettings.KeyboardMode : ControllerSettings.ControllersMode);
+            if (device is { } pad)
+            {
+                AssignDevice(0, pad);
+                if (layout != null)
+                    foreach (PadControl control in padLayout.Controls)
+                        if (control.Default.Length != 0) Set(ControllerSettings.BindingKey(0, control), layout(control.Default));
+            }
+            else UseKeys(layout);
+            OnDeselected();
+            return pending.Count == 0;
+        }
+
+        private void SetChanged(string key, string value)
+        {
+            if (Value(key) != value) Set(key, value);
+        }
+
+        private void UseKeys(Func<string, string>? layout)
+        {
+            // Also the keys that have no row on the page, such as a second player's.
+            Dictionary<string, string> initial = global::PX86.Settings.GetAllValuesFromString(defaultText);
+            string[] keys = [.. defaults.Keys.Union(initial.Keys).Where(key => key.StartsWith("key_", StringComparison.Ordinal))];
+            string?[] stored = global::PX86.Settings.GetValues(keys, ConsoleName);
+            string Initial(string key) => initial.GetValueOrDefault(key, string.Empty);
+            string Current(string key) => stored[Array.IndexOf(keys, key)] ?? Initial(key);
+            void Change(string key, string value)
+            {
+                if (Current(key) != value) Set(key, value);
+            }
+            if (layout == null)
+            {
+                foreach (string key in keys) Change(key, Initial(key));
+                return;
+            }
+            // Without a stick the D-pad moves, so it takes the keys for moving.
+            bool stick = Array.Exists(padLayout!.Controls, control => control.Default == "LS Up");
+            HashSet<string> used = new(StringComparer.OrdinalIgnoreCase);
+            List<string> others = [];
+            foreach (string key in keys)
+            {
+                int control = ControlIndex(PadControlOfKey(key[4..]));
+                string slot = control < 0 ? string.Empty : padLayout.Controls[control].Default;
+                if (slot.Length == 0) { others.Add(key); continue; }
+                if (!stick && slot.StartsWith("D-Pad ", StringComparison.Ordinal)) slot = "LS " + slot[6..];
+                string value = layout(slot);
+                if (value.Length != 0) used.Add(value);
+                Change(key, value);
+            }
+            // A key of the layout has no second job on the same console.
+            foreach (string key in others)
+                if (used.Contains(Current(key))) Change(key, string.Empty);
         }
 
         private void PadLayoutRows(List<Row> template, int port, Func<bool> visible)
@@ -184,7 +263,7 @@ namespace PX86.Menus.ConsoleSettings
             bool assigned = PortDevice(port).Length > 0;
             string caption = PortCaption(port);
             DrawField(canvas, PortField(y), caption, pickerPort == port, enabled && assigned, caption.Length > 20 ? 9 : 11);
-            DrawSmallButton(canvas, PortSetButton(y), !assigned ? "Set" : configuringPort == port ? "Close" : "Configure", enabled);
+            DrawSmallButton(canvas, PortSetButton(y), !assigned ? "Set" : row.PickOnly ? "Change" : configuringPort == port ? "Close" : "Configure", enabled);
             if (assigned) DrawSmallButton(canvas, PortRemoveButton(y), "Remove", enabled);
         }
 
@@ -200,7 +279,7 @@ namespace PX86.Menus.ConsoleSettings
                 return;
             }
             if (!Contains(PortSetButton(rowY), x, y)) return;
-            if (PortDevice(port).Length > 0)
+            if (PortDevice(port).Length > 0 && !row.PickOnly)
                 configuringPort = configuringPort == port ? -1 : port;
             else
                 OpenPicker(port);

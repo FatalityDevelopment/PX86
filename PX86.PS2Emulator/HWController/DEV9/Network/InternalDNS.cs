@@ -60,8 +60,9 @@ namespace PX86.PS2Emulator.HWController
             Dictionary<string, string> values = new(
                 Settings.GetAllValuesFromString(string.Join('\n', entries)), StringComparer.OrdinalIgnoreCase);
 
-            if (!values.TryGetValue("enabled", out string? enabledText) ||
-                !bool.TryParse(enabledText, out bool enabled) || !enabled)
+            // The switch of System Settings' Internal DNS page, which also reads 1 as on.
+            if (!values.TryGetValue("enabled", out string? enabled) ||
+                (enabled != "1" && !enabled.Equals("true", StringComparison.OrdinalIgnoreCase)))
                 return false;
 
             string wanted = host.Trim().TrimEnd('.');

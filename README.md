@@ -132,12 +132,7 @@ PlayStation 2 emulators normally need a BIOS copied from a real console. PX86 co
 
 It starts game discs, manages memory cards and files, creates network configurations for online games, and sets the language, clock and video output.
 
-| Repository | Contents |
-| --- | --- |
-| [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios) | The boot ROM: kernels, system modules and disc loader |
-| [PX86-PS2BiosBrowser](https://github.com/FatalityDevelopment/PX86-PS2BiosBrowser) | The menus shown above |
-
-Both are licensed under the GNU GPL version 3, separately from PX86. You can select an original BIOS instead in the PlayStation 2 settings.
+Its source, with the kernels, the system modules, the disc loader and these menus, is in [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios). It is licensed under the GNU GPL version 3, separately from PX86. You can select an original BIOS instead in the PlayStation 2 settings.
 
 ## Getting started
 
@@ -145,10 +140,15 @@ Both are licensed under the GNU GPL version 3, separately from PX86. You can sel
 
 - Windows on a 64-bit x86 processor
 - A graphics card with current Vulkan drivers
-- [.NET 10](https://dotnet.microsoft.com/download/dotnet/10.0): the SDK to build PX86, or the .NET and ASP.NET Core runtimes to run it
 - Your own game files, and an original BIOS for Xbox
 
+### Download
+
+The [releases](https://github.com/FatalityDevelopment/PX86/releases) have an installer, where you can choose the consoles, and two ZIP files. One includes .NET; the smaller one needs the .NET 10 and ASP.NET Core 10 runtimes on your PC.
+
 ### Build
+
+Building needs the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
 
 ```powershell
 git clone https://github.com/FatalityDevelopment/PX86.git
@@ -156,7 +156,9 @@ cd PX86
 dotnet build PX86.slnx -c Release
 ```
 
-Then start `PX86\bin\Release\net10.0\PX86.exe`.
+Then start `PX86\bin\Release\net10.0\PX86.exe`. The PS2 BIOS is not in this repository: copy `px86_ps2bios.bin` from a release or from your build of [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios) to `Devices\Consoles\Playstation 2\BIOS` next to `PX86.exe`.
+
+`packaging\release.ps1` makes the files of a release.
 
 ### Play
 
@@ -204,6 +206,6 @@ Bug reports and pull requests are welcome. For a problem with a game, please inc
 
 PX86 is free, source-available software for **noncommercial use**. You may study, change and share it if you keep the credits, publish the source of what you distribute, use the same license, and don't present your version as an official release. The full terms are in [LICENSE](LICENSE).
 
-The PX86 PS2 BIOS and third-party libraries have their own licenses.
+The PX86 PS2 BIOS and third-party libraries have their own licenses: see [THIRD-PARTY-NOTICES](packaging/THIRD-PARTY-NOTICES.txt). CHD support is by CHDSharp, whose original developers are Peterson Fernandes (@purelogiccode) and Gordon Jefferyes (@gjefferyes).
 
 PX86 does not include games or any console manufacturer's firmware. Use only files you have the right to use. Console names, game names and artwork belong to their respective owners. PX86 is not affiliated with or endorsed by them.

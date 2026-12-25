@@ -12,6 +12,13 @@ namespace PX86
         // A native modal loop must never dispatch input to the emulator or any
         // of the independently owned PX86 overlay windows.
         internal static int ModalDialogDepth;
+        // How many opened so far: a click that opened one never gets its button release.
+        internal static int ModalDialogsOpened;
+        internal static void BeginModalDialog()
+        {
+            Interlocked.Increment(ref ModalDialogDepth);
+            Interlocked.Increment(ref ModalDialogsOpened);
+        }
         // The exit confirmation while it is open, so a controller can answer it.
         internal static IntPtr ExitDialog;
         internal static bool ModalInputBlocked => Volatile.Read(ref ModalDialogDepth) != 0;
@@ -478,6 +485,7 @@ namespace PX86
             GameConsole.Recorder.Changed = NotifySidePanel;
             GameConsole.Recorder.LoadOptions();
             MetricsOverlay.LoadOptions();
+            PX86.Menus.MenuFog.LoadOptions();
             lock (uiLock)
             {
                 requestedUI = ui;
@@ -984,7 +992,7 @@ namespace PX86
             };
 
             hook = SetWindowsHookEx(WH_CBT, centerDialog, IntPtr.Zero, GetCurrentThreadId());
-            Interlocked.Increment(ref ModalDialogDepth);
+            BeginModalDialog();
             try { return MessageBox(owner, "Are you sure you wish to close?", "PX86", MB_YESNO | MB_ICONQUESTION); }
             finally
             {

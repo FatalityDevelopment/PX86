@@ -69,7 +69,8 @@ namespace PX86
             windowProc = WindowProc;
 
             // Add new menus here. Each menu is responsible only for its own controls.
-            Register(new StartupSplash());
+            StartupSplash splash = new();
+            Register(splash);
             mainMenu = new MainMenu();
             mainMenu.ActiveGameTitleRequested = (console, title) => { SetSaveStateConsole(console); SetActiveGameTitle(title); };
             Register(mainMenu);
@@ -83,6 +84,11 @@ namespace PX86
             mainMenu.ExitRequested = window.RequestClose;
             mainMenu.StreamRequested = ShowGoLive;
             Register(new GoLiveMenu(this));
+            FirstBootMenu firstBoot = new(splash, () => Show("MainMenu"), window.SetDisplayMode, mainMenu.ImportGames);
+            Register(firstBoot);
+            appSettings.Page.FirstBootRequested = () => { firstBoot.FromSettings = true; Show(firstBoot.Name); };
+            appSettings.Page.PipelinesRequested = () => { firstBoot.FromSettings = firstBoot.PipelinesOnly = true; Show(firstBoot.Name); };
+            appSettings.Page.RestartRequested = () => { RestartRequested = true; window.RequestClose(); };
             window.SetUserInterface(this);
         }
 
@@ -107,7 +113,8 @@ namespace PX86
 
         // Call after every console project has registered so the settings checklist
         // enumerates the backends actually available in this build.
-        public void CompleteConsoleRegistration() => appSettings.Page.RegisterConsoles();
+        // PX86 starts again once this window has closed.
+        internal bool RestartRequested { get; private set; }
 
         public void RegisterConsole(Consoles type, string name, string iconResource, ConsoleSettingsPage? settings, ConsoleMenuAction[] actions, string defaultGameArtwork = "", bool enabled = true)
         {

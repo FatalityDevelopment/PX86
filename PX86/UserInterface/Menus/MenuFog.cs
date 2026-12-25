@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading.Tasks;
 
 namespace PX86.Menus
 {
@@ -16,6 +17,72 @@ namespace PX86.Menus
         private static readonly int[] gpuNoise = BuildGpuNoise();
         private static readonly long startTicks = Stopwatch.GetTimestamp();
         public static double CurrentTime => (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
+
+        // The Background settings: the fog moves or stands still, or a wallpaper replaces it.
+        private const string DefaultWallpaper = "Default";
+        // It shares the menus' texture with the covers and texts.
+        private const int WallpaperWidth = 1280, WallpaperHeight = 900;
+        private static bool animated = true;
+        private static string wallpaperPath = DefaultWallpaper;
+        private static volatile UIBitmap? wallpaper;
+
+        internal static void LoadOptions()
+        {
+            animated = global::PX86.Settings.GetString("ui_animated_background") != "0";
+            string path = global::PX86.Settings.GetString("ui_wallpaper") ?? DefaultWallpaper;
+            if (path == wallpaperPath) return;
+            wallpaperPath = path;
+            wallpaper = null;
+            if (path.Length == 0 || path == DefaultWallpaper) return;
+            Task.Run(() =>
+            {
+                UIBitmap? picture = LoadWallpaper(path);
+                if (path == wallpaperPath) wallpaper = picture;
+            });
+        }
+
+        private static UIBitmap? LoadWallpaper(string path)
+        {
+            if (!UIImages.TryReadPixels(path, null, out int[] pixels, out int width, out int height, fullSize: true))
+            {
+                ConsoleOutput.PrintLine(ConsoleColor.Red, "Wallpaper could not be read: " + path);
+                return null;
+            }
+            double scale = Math.Min(1, Math.Min((double)WallpaperWidth / width, (double)WallpaperHeight / height));
+            int newWidth = Math.Max(1, (int)(width * scale)), newHeight = Math.Max(1, (int)(height * scale));
+            int[] result = new int[newWidth * newHeight];
+            // Each pixel is the average of those it replaces, darkened so that the texts on it stay readable.
+            const int Shade = 85;
+            Parallel.For(0, newHeight, y =>
+            {
+                int top = (int)((long)y * height / newHeight), bottom = Math.Max(top + 1, (int)((long)(y + 1) * height / newHeight));
+                for (int x = 0; x < newWidth; x++)
+                {
+                    int left = (int)((long)x * width / newWidth), right = Math.Max(left + 1, (int)((long)(x + 1) * width / newWidth));
+                    long red = 0, green = 0, blue = 0;
+                    for (int row = top; row < bottom; row++)
+                        for (int column = left; column < right; column++)
+                        {
+                            uint pixel = (uint)pixels[row * width + column];
+                            uint alpha = pixel >> 24;
+                            red += (pixel >> 16 & 255) * alpha;
+                            green += (pixel >> 8 & 255) * alpha;
+                            blue += (pixel & 255) * alpha;
+                        }
+                    long count = (long)(bottom - top) * (right - left) * 255 * 255;
+                    result[y * newWidth + x] = unchecked((int)0xFF000000) | (int)(red * Shade / count) << 16 |
+                        (int)(green * Shade / count) << 8 | (int)(blue * Shade / count);
+                }
+            });
+            return new UIBitmap(result, newWidth, newHeight);
+        }
+
+        // Behind the menus, as the settings ask.
+        public void Draw(UIRenderContext canvas, uint tintRgb)
+        {
+            if (wallpaper is { } picture) canvas.DrawBackground(picture);
+            else Draw(canvas, animated ? CurrentTime : 0, tintRgb);
+        }
 
         public void Draw(UIRenderContext canvas, double seconds, uint tintRgb)
         {

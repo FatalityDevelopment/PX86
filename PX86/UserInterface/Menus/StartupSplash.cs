@@ -113,9 +113,12 @@ namespace PX86.Menus
 
         public override void Draw(UIRenderContext canvas)
         {
-            fog.Draw(canvas, MenuFog.CurrentTime, ConsoleLibrary.GetDefaultBackColor(1));
+            fog.Draw(canvas, ConsoleLibrary.GetDefaultBackColor(1));
             DrawGpuFragments(canvas, (float)animationTime);
         }
+
+        // The complete logo, as the sequence leaves it.
+        internal void DrawLogo(UIRenderContext canvas) => DrawGpuFragments(canvas, (float)RevealDuration);
 
         private void DrawGpuFragments(UIRenderContext canvas, float time)
         {

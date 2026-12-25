@@ -1,3 +1,4 @@
+using System.Reflection;
 using V1 = ConsoleDebug.V1;
 
 namespace PX86.Grpc;
@@ -25,7 +26,7 @@ internal static partial class Cdp
         var hello = new V1.HelloReply
         {
             ProtocolVersion = "1.0", EmulatorName = "PX86",
-            EmulatorVersion = typeof(GameConsole).Assembly.GetName().Version?.ToString() ?? "",
+            EmulatorVersion = typeof(GameConsole).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "",
             MaxMessageBytes = (uint)Array.MaxLength
         };
         foreach (var service in Services) hello.Services.Add(service);

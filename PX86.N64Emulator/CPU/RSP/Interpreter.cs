@@ -19,6 +19,10 @@ namespace PX86.N64Emulator
         // Keep a delay slot or unaligned target single across interpreter slices.
         private bool singleIssue;
 
+        // The recompiler ran until now: the interpreter's pairing starts anew; a taken branch's
+        // slot is known by itself.
+        internal void StartInterpreter() => singleIssue = false;
+
         private int Decode(uint pc, ref RSPAssembly.ICacheEntry decoded)
         {
             uint word = *(uint*)(RAM.SPIMEMPtr + pc);

@@ -12,6 +12,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        ProgramFolder.Init();
         const string usage = """
             PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps1|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
                  [-game <path>] [-state <path>] [debugger options]
@@ -144,6 +145,9 @@ internal static class Program
             Directory.CreateDirectory(Path.Combine(devices, "System"));
             Directory.CreateDirectory(Path.Combine(devices, "Network"));
 
+            // Before anything of this run is saved.
+            bool firstBoot = !noUI && PX86.Menus.FirstBootPage.IsDue();
+
             if (!noUI || selectedConsole.HasValue)
             {
                 (int windowWidth, int windowHeight) = PX86.Menus.ApplicationSettingsPage.SavedWindowSize();
@@ -159,7 +163,6 @@ internal static class Program
                 gs = new GraphicsSystem(window);
                 window.OnCloseRequested = () => CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
                 RegisterSupportedConsoles(gs, ui, selectedConsole);
-                ui?.CompleteConsoleRegistration();
                 GameConsole.Initialize(selectedConsole);
                 if (selectedConsole.HasValue)
                 {
@@ -179,7 +182,7 @@ internal static class Program
                 catch (Exception ex) { ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Discord presence unavailable: " + ex.Message); }
                 ui.FinishAnimation();
                 if (gameFile.Length == 0)
-                    ui.Show("MainMenu");
+                    ui.Show(firstBoot ? PX86.Menus.FirstBootMenu.PageName : "MainMenu");
             }
             if (gameFile.Length != 0)
                 CrossThreadCMD.SendUI("play_rom", gameFile, Path.GetFileNameWithoutExtension(gameFile));
@@ -206,6 +209,15 @@ internal static class Program
                 int slot = CrossThreadCMD.UI_STATE_SLOT;
                 CrossThreadCMD.UIHandling = true;
                 CrossThreadCMD.UI_MSG_READY = false;
+
+                // For every console, so none has to be selected.
+                if (command == PipelineBuild.Command && gs != null)
+                {
+                    PipelineBuild.Run(gs, () => Volatile.Read(ref exitRequested) == 0 && window!.Enabled);
+                    CrossThreadCMD.UIHandling = false;
+                    Interlocked.Increment(ref CrossThreadCMD.UICompletions);
+                    continue;
+                }
 
                 IConsoleBackend console = GameConsole.ActiveConsole;
                 if (console == null || gs == null)
@@ -522,6 +534,8 @@ internal static class Program
             {
                 window?.CompleteShutdown();
                 window?.WaitForClose();
+                if (ui?.RestartRequested == true)
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true })?.Dispose();
             }
         }
     }
@@ -628,40 +642,13 @@ internal static class Program
 
     private static void RegisterSupportedConsoles(GraphicsSystem graphics, UserInterface? ui, Consoles? selected)
     {
-        // Registration order is the persisted Consoles.gdb and carousel order.
-        if (!selected.HasValue || selected == Consoles.GameBoy)
-            RegisterConsoleProject("PX86.GBEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.GameBoyColor)
-            RegisterConsoleProject("PX86.GBCEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.GBA)
-            RegisterConsoleProject("PX86.GBAEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.NDS)
-            RegisterConsoleProject("PX86.NDSEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.NES)
-            RegisterConsoleProject("PX86.NESEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.SNES)
-            RegisterConsoleProject("PX86.SNESEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.N64)
-            RegisterConsoleProject("PX86.N64Emulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.GameCube)
-            RegisterConsoleProject("PX86.GCEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.PS1)
-            RegisterConsoleProject("PX86.PS1Emulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.PS2)
-            RegisterConsoleProject("PX86.PS2Emulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.Xbox)
-            RegisterConsoleProject("PX86.XBOXEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.Sega)
-            RegisterConsoleProject("PX86.SEGAGenesisEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.Saturn)
-            RegisterConsoleProject("PX86.SEGASaturnEmulator.dll", graphics, ui);
-        if (!selected.HasValue || selected == Consoles.Dreamcast)
-            RegisterConsoleProject("PX86.SEGADreamcastEmulator.dll", graphics, ui);
+        foreach (var (type, _, file) in ConsoleProjects.All)
+            if (!selected.HasValue || selected == type) RegisterConsoleProject(file, graphics, ui);
     }
 
     private static void RegisterConsoleProject(string fileName, GraphicsSystem graphics, UserInterface? ui)
     {
-        string path = Path.Combine(AppContext.BaseDirectory, fileName);
+        string path = ConsoleProjects.PathOf(fileName);
         // An unavailable project only matters when its emulator is launched.
         // Do not report a missing DLL during library initialization.
         if (!File.Exists(path)) return;

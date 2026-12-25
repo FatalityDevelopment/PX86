@@ -27,6 +27,10 @@
   <ItemGroup>
     <Folder Include="GameDatabase\" />
   </ItemGroup>
+  <!-- The shader compiler, beside PX86.exe. A copy step and not an item: an item would also go to every console's folder. -->
+  <Target Name="CopyShaderCompiler" AfterTargets="Build">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)/../packaging/shaderc/shaderc_shared.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
   <ItemGroup>
     <!-- Tier-up call counting starts at once. With the default 100 ms delay,
          restarted by every new tier-0 method, a hot emulation loop (GC CP.Decode)

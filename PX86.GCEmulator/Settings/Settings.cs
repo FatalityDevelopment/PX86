@@ -219,6 +219,10 @@ namespace PX86.Menus.ConsoleSettings
 
         private bool ShowKeys() => customizeKeys && KeyboardMode;
 
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["ipl_file", "dsp_rom_file", "dsp_coef_file"];
+        protected override bool SetupNeedsEveryFile => false;
+
         public override void OnSelected()
         {
             customizeKeys = false;

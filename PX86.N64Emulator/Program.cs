@@ -58,8 +58,23 @@ namespace PX86.N64Emulator
             renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
+            ApplyExecutionModes();
             bus.pif.controller.keyboard.LoadBindings();
             GameConsole.Audio.SetConsoleVolume("Nintendo 64");
+        }
+
+        // Which of RunX86Chain and RunX the loop calls: vr4300_execution and rsp_execution.
+        private volatile bool vr4300Recompiler = true, rspRecompiler = true;
+
+        // A traced CPU is interpreted meanwhile. The next slice runs so.
+        internal void ApplyExecutionModes()
+        {
+            if (bus == null || cpu == null) return;
+            RSP rsp = bus.sp.Processor;
+            vr4300Recompiler = Settings.GetString("vr4300_execution", "Nintendo 64") != "Interpreter" && !cpu.Tracing;
+            bool compiled = Settings.GetString("rsp_execution", "Nintendo 64") != "Interpreter" && !rsp.Tracing;
+            if (rspRecompiler && !compiled) rsp.StartInterpreter();
+            rspRecompiler = compiled;
         }
 
         // Used by the UI's dynamic Output Size dropdown; the VI may change modes per game.
@@ -290,6 +305,7 @@ namespace PX86.N64Emulator
             renderer.SetRenderSize(Settings.GetString("render_size", "Nintendo 64"));
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", "Nintendo 64"));
             renderer.SetOutputSize(Settings.GetString("output_size", "Nintendo 64"));
+            ApplyExecutionModes();
             if (renderer.Activate() < 0)
             {
                 ErrorMessageString = "N64 Vulkan activation failed: " + renderer.ErrorContext;
@@ -498,7 +514,7 @@ namespace PX86.N64Emulator
                 int phaseStarted = cpu.runState->CountPhase;
                 // The instruction a memory watch stopped runs once past its watches first.
                 long cpuCycles = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(cpu) : 0;
-                if (cpuCycles == 0) cpuCycles = cpu.RunX86Chain(cpuBudget);
+                if (cpuCycles == 0) cpuCycles = vr4300Recompiler ? cpu.RunX86Chain(cpuBudget) : cpu.RunX(cpuBudget);
                 // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
                 // ends at that instruction, which runs first in the next.
                 if (cpuCycles == CPU.BreakPointOperation && !rspBreakpointHeld && Grpc.WatchPasses())

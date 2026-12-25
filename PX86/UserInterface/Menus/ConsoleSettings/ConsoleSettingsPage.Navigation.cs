@@ -109,9 +109,13 @@ namespace PX86.Menus.ConsoleSettings
                         parts.Add((i, CheckBounds(itemX, itemX + 25, itemY, 25, row.Bindings[i].Label, 11)));
                     }
                     break;
+                case Kind.ButtonList:
+                    for (int i = 0; i < row.Bindings.Length; i++)
+                        if (row.ItemEnabled!(i)) parts.Add((i, ItemButtonBounds(row, y, i)));
+                    break;
                 case Kind.ActionButtons:
                     for (int i = 0; i < row.Options.Length; i++)
-                        if (i >= row.ActionEnabled.Length || row.ActionEnabled[i]()) parts.Add((i, ActionButtonBounds(y, row.Options.Length, i)));
+                        if (i >= row.ActionEnabled.Length || row.ActionEnabled[i]()) parts.Add((i, ActionButtonBounds(row, y, i)));
                     break;
                 case Kind.Button:
                     parts.Add((0, new UIRect(InputX, y + 4, 120, 25)));
@@ -169,7 +173,7 @@ namespace PX86.Menus.ConsoleSettings
                 foreach (var (part, bounds) in PartsOf(row, ContentBounds.Y + row.Top - displayedScroll))
                     targets.Add(new UITarget(row, part, bounds, clip: ContentBounds, column: ContentBounds));
             }
-            for (int i = 0; i < sections.Count; i++)
+            for (int i = 0; i < SectionCount; i++)
                 targets.Add(new UITarget(sections[i], -1, SectionBounds(i)));
             if (contentHeight > ContentBounds.Height)
                 targets.Add(new UITarget(ScrollBarOwner, 0, ScrollBarBounds, UITargetUse.Pointer));

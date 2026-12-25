@@ -221,7 +221,7 @@ namespace PX86
         internal static string? PickSettingsFolder(string label, string? initialDirectory = null)
         {
             if (Interlocked.CompareExchange(ref fileDialogOpen, 1, 0) != 0) return null;
-            Interlocked.Increment(ref Window.ModalDialogDepth);
+            Window.BeginModalDialog();
             IntPtr displayName = IntPtr.Zero;
             IntPtr initialPath = IntPtr.Zero;
             BrowseCallback? callback = null;
@@ -332,7 +332,7 @@ namespace PX86
         internal static string[] PickLibraryFiles(ConsoleLibrary.ConsoleEntry console)
         {
             if (Interlocked.CompareExchange(ref fileDialogOpen, 1, 0) != 0) return [];
-            Interlocked.Increment(ref Window.ModalDialogDepth);
+            Window.BeginModalDialog();
 
             const int BufferChars = 262144;
             IntPtr path = IntPtr.Zero;
@@ -398,7 +398,7 @@ namespace PX86
             // The overlay uses WS_EX_NOACTIVATE, so GetActiveWindow() is not
             // a reliable owner. A real owner makes the common dialog modal.
             if (Interlocked.CompareExchange(ref fileDialogOpen, 1, 0) != 0) return null;
-            Interlocked.Increment(ref Window.ModalDialogDepth);
+            Window.BeginModalDialog();
 
             const int MaxFilePathChars = 32768;
             IntPtr path = IntPtr.Zero;

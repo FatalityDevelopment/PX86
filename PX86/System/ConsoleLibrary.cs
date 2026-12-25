@@ -70,6 +70,13 @@ namespace PX86
             return string.Empty;
         }
 
+        internal static byte[] GetRegisteredArtwork(Consoles type)
+        {
+            for (int i = 0; i < registrations.Count; i++)
+                if (registrations[i].Type == (byte)type) return registrations[i].Artwork;
+            return [];
+        }
+
         public static byte[] GetRegisteredGameArtwork(byte type)
         {
             for (int i = 0; i < registrations.Count; i++)

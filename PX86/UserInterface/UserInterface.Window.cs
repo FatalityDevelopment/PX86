@@ -664,6 +664,7 @@ namespace PX86
                 return;
             }
             int index = HitButton(x, y);
+            int dialogs = Volatile.Read(ref Window.ModalDialogsOpened);
 
             if (index >= 0)
             {
@@ -675,8 +676,13 @@ namespace PX86
             else if (activePage.OnPointerDown(
                 new UIRenderContext(IntPtr.Zero, surfaceWidth, surfaceHeight), x, y))
             {
-                pointerCaptured = true;
-                SetCapture(owner);
+                // The dialog this click opened took the button release: nothing is held down now.
+                if (dialogs != Volatile.Read(ref Window.ModalDialogsOpened)) activePage?.OnPointerCancel();
+                else
+                {
+                    pointerCaptured = true;
+                    SetCapture(owner);
+                }
                 RefreshPageAfterInput();
             }
         }

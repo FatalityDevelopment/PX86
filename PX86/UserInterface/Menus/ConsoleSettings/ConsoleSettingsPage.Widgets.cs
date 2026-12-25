@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ButtonList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
 
         private sealed class Row
         {
@@ -50,10 +50,15 @@ namespace PX86.Menus.ConsoleSettings
             public int DefaultNumber;
             public int DropdownWidth = 303;
             public int PadPort = -1;
+            public bool PickOnly;
+            public bool SetupOnly;
+            public bool Wide;
             public int Maximum = 100;
             public int Top = -1;
             public int Height = 33;
             public int Columns = 1;
+            public Func<int, string>? ItemCaption;
+            public Func<int, bool>? ItemOn, ItemEnabled;
             // The text its line count was measured for, at which size, and the count.
             public (string Text, int Width, int Font, int Lines) Wrapped = (string.Empty, 0, 0, 1);
         }
@@ -69,7 +74,7 @@ namespace PX86.Menus.ConsoleSettings
         private const uint ButtonEdge = 0x007B6853;
         private const float InputX = 160;
         private const float ContentX = 20;
-        private UIRect ContentBounds => new(ContentX, 46, 456, ContentHeight);
+        private UIRect ContentBounds => new(ContentX, 46, 456, setup ? SetupHeight : ContentHeight);
         // A page in a smaller panel shows fewer rows at once.
         protected virtual int ContentHeight => 373;
         private readonly List<Row> rows = new();
@@ -140,10 +145,10 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         // Collapsed selector. Section headers are display-only; no value is written for them.
-        protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null, int width = 303)
+        protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null, int width = 303, Func<bool>? visible = null)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.Dropdown, DropdownWidth = width, Key = key, Label = label, Options = options, GroupHeaders = headers ?? [], EnabledWhen = enabled });
+            AddRow(new Row { Type = Kind.Dropdown, DropdownWidth = width, Key = key, Label = label, Options = options, GroupHeaders = headers ?? [], EnabledWhen = enabled, VisibleWhen = visible });
         }
 
         protected void Dropdown(string key, string label, string initial, Func<string[]> options, string[]? headers = null)
@@ -223,20 +228,36 @@ namespace PX86.Menus.ConsoleSettings
             return (66 + index / lines * (390f / row.Columns), y + 33 + index % lines * 28);
         }
 
+        // Names in two columns, each with its own button. One that is not on has a dimmed name.
+        protected void ButtonList(string label, string[] items, Func<int, bool> on, Func<int, string> caption, Func<int, bool> enabled,
+            Action<int> pressed, Func<bool>? visible = null)
+        {
+            AddRow(new Row { Type = Kind.ButtonList, Label = label, Bindings = items.Select(item => (item, string.Empty)).ToArray(), ItemOn = on,
+                ItemCaption = caption, ItemEnabled = enabled, SelectItem = pressed, VisibleWhen = visible,
+                Columns = 2, Height = 33 + CheckLines(items.Length, 2) * 28 });
+        }
+
+        private static UIRect ItemButtonBounds(Row row, float y, int index)
+        {
+            var (x, top) = CheckItem(row, y, index);
+            return new UIRect(x + 116, top, 62, 23);
+        }
+
         protected void SetCheckList(string label, (string Label, string Key)[] items)
         {
             Row? row = rows.Find(item => item.Type == Kind.CheckList && item.Label == label);
             if (row == null) return;
-            foreach (var (_, key) in items) Register(key, "0");
+            foreach (var (_, key) in items)
+                if (!defaults.ContainsKey(key)) Register(key, "0");
             row.Bindings = items;
             row.Height = 33 + CheckLines(items.Length, row.Columns) * 28;
             Layout();
         }
 
-        protected void ActionButtons(string[] captions, Action[] actions, Func<bool>[] enabled, Func<bool>? visible = null)
+        protected void ActionButtons(string[] captions, Action[] actions, Func<bool>[] enabled, Func<bool>? visible = null, bool wide = false)
         {
             AddRow(new Row { Type = Kind.ActionButtons, Options = captions, Actions = actions,
-                ActionEnabled = enabled, VisibleWhen = visible });
+                ActionEnabled = enabled, VisibleWhen = visible, Wide = wide, Height = wide ? 30 : 33 });
         }
 
         protected void ClearSettingRows()
@@ -364,6 +385,7 @@ namespace PX86.Menus.ConsoleSettings
             if (save)
             {
                 pending.Add(key);
+                if (key == SystemKey) UseOwnSystem(OwnSystemChosen);
                 AfterChange(key);
             }
         }
@@ -382,11 +404,13 @@ namespace PX86.Menus.ConsoleSettings
             if (row.Type == Kind.Section) sections.Add(row);
         }
 
+        private string defaultText = string.Empty;
         public virtual void OnSelected() => LoadSettings(string.Empty);
 
         // The owning page supplies its configuration text; no defaults live here.
         protected void LoadSettings(string settingsText)
         {
+            defaultText = settingsText;
             string[] keys = defaults.Keys.ToArray();
             string path = ConsoleName == null
                 ? Path.Combine(AppContext.BaseDirectory, "Devices", "System", "Settings.cfg")
@@ -421,7 +445,8 @@ namespace PX86.Menus.ConsoleSettings
         }
         internal void CancelOverlaySettings() => OnSelected();
 
-        public virtual void OnDeselected()
+        // Ends an edit and closes whatever is open over the rows.
+        private protected void ClosePopups()
         {
             FinishEdit(true);
             openDropdown = null;
@@ -430,6 +455,11 @@ namespace PX86.Menus.ConsoleSettings
             scrollbarDragging = false;
             ClosePicker();
             CancelPadCapture();
+        }
+
+        public virtual void OnDeselected()
+        {
+            ClosePopups();
             if (pending.Count == 0) return;
             Dictionary<string, string> updates = new(StringComparer.Ordinal);
             foreach (string key in pending) updates.Add(key, values[key]);
@@ -437,7 +467,7 @@ namespace PX86.Menus.ConsoleSettings
             else notice = ConsoleName == null ? "Unable to save system settings." : "Unable to save console settings.";
         }
 
-        private bool Visible(Row row) => row.VisibleWhen?.Invoke() ?? true;
+        private bool Visible(Row row) => InSelection(row) && (row.VisibleWhen?.Invoke() ?? true);
         private bool Enabled(Row row) => row.EnabledWhen?.Invoke() ?? true;
 
         private void Layout()
@@ -447,7 +477,7 @@ namespace PX86.Menus.ConsoleSettings
             foreach (Row row in rows)
             {
                 if (row.Type == Kind.Section) section++;
-                if (!Visible(row) || (sectionTabs && section != selectedSection)) { row.Top = -1; continue; }
+                if (!Visible(row) || (sectionTabs && !setup && section != selectedSection)) { row.Top = -1; continue; }
                 if (row.Type == Kind.EntryList)
                     row.Height = 33 + (row.ListItems?.Invoke().Length ?? 0) * 24;
                 else if (row.Type == Kind.Note)
@@ -627,6 +657,16 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.ScreenPosition:
                     DrawScreenPositions(canvas, row, y);
                     return;
+                case Kind.ButtonList:
+                    canvas.DrawText(row.Label, new UIRect(51, y + 6, 390, 20), 11, false, SecondaryText, true);
+                    for (int i = 0; i < row.Bindings.Length; i++)
+                    {
+                        var (itemX, itemY) = CheckItem(row, y, i);
+                        canvas.DrawText(row.Bindings[i].Label, new UIRect(itemX, itemY + 1, 112, 22), 11, false,
+                            row.ItemOn!(i) ? SecondaryText : MutedText, true);
+                        DrawSmallButton(canvas, ItemButtonBounds(row, y, i), row.ItemCaption!(i), row.ItemEnabled!(i));
+                    }
+                    return;
                 case Kind.ActionButtons:
                     DrawActionButtons(canvas, row, y, enabled);
                     return;
@@ -634,7 +674,7 @@ namespace PX86.Menus.ConsoleSettings
                     DrawBindings(canvas, row, y, ink);
                     return;
                 case Kind.PositionedBindings:
-                    DrawPositionedBindings(canvas, row, y, ink);
+                    DrawPositionedBindings(canvas, row, y, SecondaryText); // Also readable while it is only shown.
                     return;
                 case Kind.PartialStick:
                     DrawPartialStick(canvas, row, y, enabled);
@@ -749,10 +789,11 @@ namespace PX86.Menus.ConsoleSettings
             }
         }
 
-        private static UIRect ActionButtonBounds(float y, int count, int index)
+        private static UIRect ActionButtonBounds(Row row, float y, int index)
         {
-            float width = (303f - (count - 1) * 8) / count;
-            return new UIRect(InputX + index * (width + 8), y + 4, width, 25);
+            int count = row.Options.Length;
+            float width = ((row.Wide ? 412f : 303f) - (count - 1) * 8) / count;
+            return new UIRect((row.Wide ? 51 : InputX) + index * (width + 8), y + 4, width, 25);
         }
 
         private static UIRect ScreenLayoutBounds(float y, int index) =>
@@ -822,7 +863,7 @@ namespace PX86.Menus.ConsoleSettings
         private static void DrawActionButtons(UIRenderContext canvas, Row row, float y, bool enabled)
         {
             for (int index = 0; index < row.Options.Length; index++)
-                DrawSmallButton(canvas, ActionButtonBounds(y, row.Options.Length, index), row.Options[index],
+                if (row.Options[index].Length != 0) DrawSmallButton(canvas, ActionButtonBounds(row, y, index), row.Options[index],
                     enabled && (index >= row.ActionEnabled.Length || row.ActionEnabled[index]()));
         }
 
@@ -1033,7 +1074,7 @@ namespace PX86.Menus.ConsoleSettings
 
         private void DrawSections(UIRenderContext canvas)
         {
-            for (int i = 0; i < sections.Count; i++)
+            for (int i = 0; i < SectionCount; i++)
             {
                 Row section = sections[i];
                 float top = 52 + i * 29;
@@ -1083,7 +1124,7 @@ namespace PX86.Menus.ConsoleSettings
             capturing = null;
             captureKeys.Clear();
             Layout();
-            for (int i = 0; i < sections.Count; i++)
+            for (int i = 0; i < SectionCount; i++)
             {
                 if (!canvas.HitTest(SectionBounds(i), x, y)) continue;
                 SelectSection(i);
@@ -1262,10 +1303,19 @@ namespace PX86.Menus.ConsoleSettings
                         if (py >= rowY + 28 && chosen >= 0 && chosen < length)
                             row.SelectItem?.Invoke(chosen);
                         return true;
+                    case Kind.ButtonList:
+                        foreach (var (item, bounds) in PartsOf(row, rowY))
+                        {
+                            if (!Contains(bounds, px, py)) continue;
+                            row.SelectItem!(item);
+                            Layout();
+                            break;
+                        }
+                        return true;
                     case Kind.ActionButtons:
                         for (int index = 0; index < row.Options.Length; index++)
                         {
-                            if (!Contains(ActionButtonBounds(rowY, row.Options.Length, index), px, py)) continue;
+                            if (!Contains(ActionButtonBounds(row, rowY, index), px, py)) continue;
                             if (index < row.ActionEnabled.Length && !row.ActionEnabled[index]()) break;
                             if (index < row.Actions.Length) row.Actions[index]();
                             Layout();
@@ -1392,7 +1442,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             if (openDropdown != null || pickerPort >= 0) return true;
             Layout();
-            for (int i = 0; i < sections.Count; i++)
+            for (int i = 0; i < SectionCount; i++)
                 if (canvas.HitTest(SectionBounds(i), x, y)) return true;
             if (canvas.HitTest(ScrollBarBounds, x, y)
                 && contentHeight > ContentBounds.Height) return true;
@@ -1525,7 +1575,7 @@ namespace PX86.Menus.ConsoleSettings
             return true;
         }
 
-        private static string KeyCaption(string value)
+        protected static string KeyCaption(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return "[none]";
             // Humanize legacy saved bindings such as VKDC without changing their stored values.

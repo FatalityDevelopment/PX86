@@ -148,6 +148,9 @@ namespace PX86.Menus.ConsoleSettings
             return 0;
         }
 
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["bios_file"];
+
         public override void OnSelected()
         {
             customizeKeys = false;

@@ -135,7 +135,7 @@ namespace PX86
             using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             hash.AppendData([(byte)kind, optimize ? (byte)1 : (byte)0]);
             hash.AppendData(text);
-            return Path.Combine(AppContext.BaseDirectory, "vk_shader_cache",
+            return Path.Combine(ProgramFolder.Files, "vk_shader_cache",
                 name + "." + Convert.ToHexString(hash.GetHashAndReset()) + ".spv");
         }
 
@@ -181,8 +181,8 @@ namespace PX86
         private static IEnumerable<string> Candidates()
         {
             const string File = "shaderc_shared.dll";
-            yield return Path.Combine(AppContext.BaseDirectory, File);
-            yield return Path.Combine(AppContext.BaseDirectory, "runtimes", "win-x64", "native", File);
+            yield return Path.Combine(ProgramFolder.Files, File);
+            yield return Path.Combine(ProgramFolder.Files, "runtimes", "win-x64", "native", File);
             var sdks = new List<string?>
             {
                 Environment.GetEnvironmentVariable("VULKAN_SDK"),

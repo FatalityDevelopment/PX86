@@ -75,6 +75,8 @@ namespace PX86
         public int Height { get; private set; }
         // Overlay-only presentation palette. It never changes cached image pixels.
         internal bool NeutralColors { get; set; }
+        // Fades everything that is drawn while it is below 1.
+        internal float Opacity { get; set; } = 1;
 
         public UIVulkanCanvas(int width, int height)
         {
@@ -88,6 +90,7 @@ namespace PX86
             Width = width;
             Height = height;
             currentClip = (0, 0, width, height);
+            Opacity = 1;
             clips.Clear();
             textureIndices.Clear();
             Commands.Clear();
@@ -122,7 +125,7 @@ namespace PX86
             Commands.Add(new UIDrawCommand
             {
                 Shape = shape, X = x, Y = y, Width = width, Height = height,
-                Color = color, Radius = radius, Opacity = opacity, Texture = -1,
+                Color = color, Radius = radius, Opacity = opacity * Opacity, Texture = -1,
                 ClipLeft = currentClip.Left, ClipTop = currentClip.Top,
                 ClipRight = currentClip.Right, ClipBottom = currentClip.Bottom,
             });
@@ -146,7 +149,7 @@ namespace PX86
             {
                 Shape = UIShape.Texture, X = x, Y = y, Width = width, Height = height,
                 U = u, V = v, UWidth = uw, VHeight = vh, Texture = texture,
-                Color = color, Opacity = alpha,
+                Color = color, Opacity = alpha * Opacity,
                 ClipLeft = currentClip.Left, ClipTop = currentClip.Top,
                 ClipRight = currentClip.Right, ClipBottom = currentClip.Bottom,
             });
@@ -162,7 +165,7 @@ namespace PX86
             Commands.Add(new UIDrawCommand
             {
                 Shape = UIShape.Line, X = x1, Y = y1, Width = x2 - x1, Height = y2 - y1,
-                Radius = thickness, Opacity = 1, Color = color, Texture = -1,
+                Radius = thickness, Opacity = Opacity, Color = color, Texture = -1,
                 ClipLeft = currentClip.Left, ClipTop = currentClip.Top,
                 ClipRight = currentClip.Right, ClipBottom = currentClip.Bottom,
             });

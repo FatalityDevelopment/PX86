@@ -8,7 +8,7 @@ namespace PX86.Menus.ConsoleSettings
         // Matches ConsoleLibrary's name in Consoles.gdb and the Settings.cfg directory.
         public const string Console = "Playstation 2";
         public const string DefaultSettings = """
-        bios_file = 
+        bios_file = Devices/Consoles/Playstation 2/BIOS/px86_ps2bios.bin
         console_id_override = 
         console_id_override_enabled = 0
         ilink_id_override = 
@@ -48,7 +48,6 @@ namespace PX86.Menus.ConsoleSettings
         key_right_stick_partial = Shift
         right_stick_partial_level = 50
         fps_limiter_enabled = 1
-        brightness = 50
         volume = 100
         usb_keyboard_enabled = 1
         usb_keyboard_mode = Hot-Key Swap Inputs
@@ -59,7 +58,6 @@ namespace PX86.Menus.ConsoleSettings
         usb_storage_size = 1 GB
         usb_storage_read_only = 0
         dev9_network_enabled = 1
-        dev9_internal_dns_enabled = 1
         dev9_hdd_mode = Folder Mode
         dev9_hdd_path = Devices/Consoles/Playstation 2/HardDrives/hdd0
         dev9_hdd_size = 40 GB
@@ -223,7 +221,6 @@ namespace PX86.Menus.ConsoleSettings
             Toggle("fps_limiter_enabled","FPS Limiter",true);
             Dropdown("render_size","Render Size","Native (No Scaling)",RenderSizes,RenderSizeGroups);
             Note("Internal resolution; changes take effect at the next frame.");
-            Slider("brightness","Brightness",50);
 
             Section("Audio");
             Slider("volume","Volume",100);
@@ -240,7 +237,7 @@ namespace PX86.Menus.ConsoleSettings
 
             Section("DEV9");
             Toggle("dev9_network_enabled","Network Adapter");
-            Toggle("dev9_internal_dns_enabled","Internal DNS",enabled: () => IsOn("dev9_network_enabled"));
+            Note("Internal DNS is set up for every console in System Settings, under Network.");
             Choice("dev9_hdd_mode","Hard Drive Mode","Folder Mode",["Folder Mode", "Image Mode"]);
             PathChoice("dev9_hdd_path","Hard Drive","dev9_hdd_mode",defaultFolder: "HardDrives");
             Dropdown("dev9_hdd_size","Hard Drive Size","40 GB",DiskSizes,enabled: () => Is("dev9_hdd_mode","Folder Mode"),width: 80);
@@ -289,6 +286,14 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         private bool ShowKeys() => customizeKeys && KeyboardMode;
+
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["bios_file"];
+        private static readonly string ProvidedBios = PX86.Settings.GetAllValuesFromString(DefaultSettings)["bios_file"];
+        protected override bool UsesOwnSystem => !Is("bios_file", ProvidedBios);
+        protected override void UseOwnSystem(bool own) => Set("bios_file", own ? "" : ProvidedBios);
+        protected override string SetupIntroduction => "PX86 comes with a PlayStation 2 BIOS of its own. You can also use the BIOS of your own console.";
+        protected override string ProvidedSystemHelp => "There is nothing else to do. It starts your games, and has menus for memory cards, files, network and settings.";
 
         public override void OnSelected()
         {

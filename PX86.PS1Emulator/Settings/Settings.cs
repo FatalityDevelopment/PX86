@@ -329,6 +329,13 @@ namespace PX86.Menus.ConsoleSettings
         private bool ShowAnalogKeys2() => ShowKeys2() && Is("p2_controller_layout", "Analog ON");
         private bool ShowDigitalKeys2() => ShowKeys2() && !Is("p2_controller_layout", "Analog ON");
 
+        // With analog off, the D-pad has the keys of the stick.
+        protected override string PadControlOfKey(string name) => !name.StartsWith("off_", StringComparison.Ordinal) ? name :
+            name.StartsWith("off_dpad_", StringComparison.Ordinal) ? "left_stick_" + name[9..] : name[4..];
+
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["bios_file"];
+
         public override void OnSelected()
         {
             customizeKeys = customizeKeys2 = false;

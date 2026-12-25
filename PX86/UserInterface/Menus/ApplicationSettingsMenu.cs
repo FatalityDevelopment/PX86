@@ -136,7 +136,7 @@ namespace PX86.Menus
         private static readonly string[] LibraryViewModes = ["List", "Carousel"];
         private static readonly string[] LibraryRowCounts = ["3", "4", "5", "6", "7", "8", "9", "10"];
 
-        private const string BorderlessMode = "Full Screen (Borderless Window)";
+        internal const string BorderlessMode = "Full Screen (Borderless Window)";
         internal static bool SavedBorderless => global::PX86.Settings.GetString("ui_display_mode") == BorderlessMode;
         private bool Windowed => !Is("ui_display_mode", BorderlessMode);
 
@@ -148,7 +148,8 @@ namespace PX86.Menus
                 ShowNotice("Unable to save display mode.");
         }
 
-        private static readonly string[] WindowSizes =
+        internal static readonly string[] WindowSizeGroups = ["4:3", "5:4", "16:9", "16:10", "Special"];
+        internal static readonly string[] WindowSizes =
         [
             "4:3", "640 x 480", "800 x 600", "1024 x 768",
             "5:4", "1280 x 1024",
@@ -157,21 +158,40 @@ namespace PX86.Menus
             "Special", "640 x 448", "960 x 672", "1280 x 896", "1600 x 1120", "Custom"
         ];
 
+        // First Boot replaces the library page, so it is not offered over a running game.
+        internal Action? FirstBootRequested, PipelinesRequested;
+        internal bool InGame;
         private readonly Action showDns;
         private readonly Action<int, int, bool> applyDisplay;
         private bool ipExpanded;
         private bool customizeKeys;
         private bool ShowKeys() => customizeKeys;
-        private (Consoles Type, string Name)[] registeredConsoles = [];
+        internal Action? RestartRequested;
 
-        internal void RegisterConsoles()
+        private const string PreInitLabel = "Pre-Init on startup:";
+        private static (string Label, string Key)[] PreInitItems(bool all = false) => ConsoleProjects.All
+            .Where(project => all || ConsoleProjects.IsInstalled(project.File))
+            .Select(project => (project.Name, GameConsole.PreInitKey(project.Type))).ToArray();
+
+        // At once, for the next start. One console always stays. The list above follows when the page
+        // opens again: the buttons must not move under the pointer.
+        private static bool CanChangeConsole(int index)
         {
-            if (registeredConsoles.Length != 0) return;
-            registeredConsoles = GameConsole.RegisteredConsoles();
-            (string Label, string Key)[] items = new (string, string)[registeredConsoles.Length];
-            for (int i = 0; i < items.Length; i++)
-                items[i] = (registeredConsoles[i].Name, GameConsole.PreInitKey(registeredConsoles[i].Type));
-            SetCheckList("Pre-Init on startup:", items);
+            string file = ConsoleProjects.All[index].File;
+            return ConsoleProjects.IsInstalled(file) ? PreInitItems().Length > 1 : ConsoleProjects.CanInstall(file);
+        }
+
+        private void ChangeConsole(int index)
+        {
+            var (_, name, file) = ConsoleProjects.All[index];
+            bool install = !ConsoleProjects.IsInstalled(file);
+            if (!ConsoleProjects.SetInstalled(file, install))
+                ShowNotice($"Unable to {(install ? "install" : "remove")} {name}.");
+        }
+
+        private void Restart()
+        {
+            if (Apply()) RestartRequested?.Invoke();
         }
 
         public ApplicationSettingsPage(Action showDns, Action<int, int, bool> applyDisplay) : base(null, "System Settings")
@@ -181,12 +201,15 @@ namespace PX86.Menus
             Section("User Interface");
             Subsection("Window");
             Dropdown("ui_display_mode", "Display Mode", "Window", ["Window", BorderlessMode]);
-            Dropdown("ui_window_size", "Size", "1024 x 768", WindowSizes, ["4:3", "5:4", "16:9", "16:10", "Special"], enabled: () => Windowed);
+            Dropdown("ui_window_size", "Size", "1024 x 768", WindowSizes, WindowSizeGroups, enabled: () => Windowed);
             NumberPair("ui_custom_width", "ui_custom_height", "Custom Size", 1024, 768, () => Windowed && Is("ui_window_size", "Custom"));
             Shortcut("ui_fullscreen_key", "Toggle Full Screen", Window.VK_F11);
             Subsection("Background");
             Toggle("ui_animated_background", "Animated Background", true, enabled: () => Is("ui_wallpaper", "Default"));
             Dropdown("ui_wallpaper", "Wallpaper", "Default", WallpaperOptions, AddWallpaper, "Add", "ui_wallpaper_files");
+            Subsection("Setup", () => FirstBootRequested != null && !InGame);
+            Button("First Boot", "Open", () => FirstBootRequested?.Invoke(), visible: () => FirstBootRequested != null && !InGame);
+            Button("Pipelines", "Build", () => PipelinesRequested?.Invoke(), visible: () => PipelinesRequested != null && !InGame);
 
             Section("Metrics Overlay");
             Func<bool> overlayOn = () => IsOn(MetricsOverlay.EnabledKey);
@@ -217,7 +240,14 @@ namespace PX86.Menus
             Dropdown("game_library_visible_rows", "Games Visible", "6", LibraryRowCounts);
 
             Section("Consoles");
-            CheckList("Pre-Init on startup:", []);
+            CheckList(PreInitLabel, PreInitItems(all: true), columns: 2);
+            ButtonList("Installed:", ConsoleProjects.All.Select(project => project.Name).ToArray(),
+                index => ConsoleProjects.IsInstalled(ConsoleProjects.All[index].File),
+                index => ConsoleProjects.IsInstalled(ConsoleProjects.All[index].File) ? "Remove" : "Install",
+                CanChangeConsole, ChangeConsole, () => !InGame);
+            Note("Games, saves and settings of a removed console are kept.", () => !InGame);
+            Button("Restart PX86", "Restart", Restart, visible: () => RestartRequested != null && !InGame && ConsoleProjects.Changed);
+            Note("The change shows when PX86 starts again.", () => RestartRequested != null && !InGame && ConsoleProjects.Changed);
 
             Section("Network");
             Dropdown("network_driver", "Driver", "Windows Socket", ["Windows Socket"], enabled: () => false);
@@ -292,6 +322,7 @@ namespace PX86.Menus
         {
             ipExpanded = customizeKeys = false;
             LoadSettings(DefaultSettings);
+            SetCheckList(PreInitLabel, PreInitItems());
             if (Windowed) Set("ui_display_mode", "Window", false);
             int view = int.TryParse(Value("game_library_view_mode"), out int savedView) ? savedView : 0;
             int sort = int.TryParse(Value("game_library_sort_order"), out int savedSort) ? savedSort : 0;
@@ -365,11 +396,7 @@ namespace PX86.Menus
             }
             values["game_library_view_mode"] = Math.Max(0, Array.IndexOf(LibraryViewModes, Value("game_library_view_mode"))).ToString(CultureInfo.InvariantCulture);
             values["game_library_sort_order"] = Math.Max(0, Array.IndexOf(MainMenu.SortOptions, Value("game_library_sort_order"))).ToString(CultureInfo.InvariantCulture);
-            foreach (var (type, _) in registeredConsoles)
-            {
-                string key = GameConsole.PreInitKey(type);
-                values[key] = Value(key);
-            }
+            foreach (var (_, key) in PreInitItems()) values[key] = Value(key);
             if (!NetworkSettings.Save(fields))
             {
                 ShowNotice("Unable to save NetOverride.cfg.");
@@ -384,6 +411,7 @@ namespace PX86.Menus
             StreamPlatform.ApplySaveLogin();
             GameConsole.Recorder.LoadOptions();
             MetricsOverlay.LoadOptions();
+            MenuFog.LoadOptions();
             applyDisplay(width, height, !Windowed);
             global::PX86.Grpc.GrpcServer.Configure();
             DiscardPendingChanges();

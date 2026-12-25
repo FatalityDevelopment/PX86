@@ -102,6 +102,10 @@ namespace PX86.Menus.ConsoleSettings
             Slider("volume", "Volume", 100);
         }
 
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["bios_file"];
+        protected override string OwnSystemHelp => "Choose the BIOS file copied from your own console. It brings the start-up screen.";
+
         public override void OnSelected()
         {
             customizeKeys = false;

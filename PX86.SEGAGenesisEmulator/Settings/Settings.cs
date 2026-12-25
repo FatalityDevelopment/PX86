@@ -100,6 +100,8 @@ namespace PX86.Menus.ConsoleSettings
         private bool ShowSixButtonKeys() => customizeKeys && KeyboardMode && !Is("pad_type", "Three Button");
         private bool ShowThreeButtonKeys() => customizeKeys && KeyboardMode && Is("pad_type", "Three Button");
 
+        protected override string PadControlOfKey(string name) => name.StartsWith("3_", StringComparison.Ordinal) ? name[2..] : name;
+
         public override void OnSelected()
         {
             customizeKeys = false;

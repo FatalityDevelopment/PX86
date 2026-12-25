@@ -9,8 +9,7 @@
     <RootNamespace>PX86.XBOXEmulator</RootNamespace>
     <AssemblyName>PX86.XBOXEmulator</AssemblyName>
     <XboxShaderOutput>$(BaseIntermediateOutputPath)$(Configuration)/$(TargetFramework)/XboxShaders/</XboxShaderOutput>
-    <XboxGlslc Condition="'$(XboxGlslc)' == '' and '$(VULKAN_SDK)' != ''">$(VULKAN_SDK)/Bin/glslc.exe</XboxGlslc>
-    <XboxGlslc Condition="'$(XboxGlslc)' == ''">glslc</XboxGlslc>
+    <XboxGlslc Condition="'$(XboxGlslc)' == ''">$(MSBuildProjectDirectory)/../packaging/shaderc/glslc.exe</XboxGlslc>
     <XboxShaderOptions>-O --target-env=vulkan1.3</XboxShaderOptions>
     <XboxShaderCompilerInput Condition="Exists('$(XboxGlslc)')">$(XboxGlslc)</XboxShaderCompilerInput>
   </PropertyGroup>
@@ -50,7 +49,7 @@
       <FileWrites Include="$(XboxShaderOutput)%(XboxShader.Filename)%(XboxShader.Extension).spv" />
     </ItemGroup>
   </Target>
-  <Target Name="DeployConsoleBackend" AfterTargets="Build">
+  <Target Name="DeployConsoleBackend" AfterTargets="Build" Condition="'$(ArtifactsPath)' == ''">
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
   </Target>
 </Project>

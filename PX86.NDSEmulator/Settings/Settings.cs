@@ -157,6 +157,9 @@ namespace PX86.Menus.ConsoleSettings
             Slider("volume", "Volume", 100);
         }
 
+        // What First Boot asks for.
+        protected override string[] SetupFiles => ["bios9_file", "bios7_file", "firmware_file"];
+
         public override void OnSelected()
         {
             customizeKeys = false;

@@ -176,6 +176,21 @@ namespace PX86.N64Emulator
                     break;
                 }
 
+                // An interrupt comes before the word's breakpoint, as in the recompiler's dispatcher.
+                if (BreakpointCount != 0 && BreakpointIndex(address) is var marked and >= 0 && Breakpoints[marked].OpType != 0)
+                {
+                    int handled = HandleBreakpoint(Breakpoints + marked);
+                    if (handled < 0)
+                    {
+                        if (handled != BreakPointOperation)
+                            LastError = $"VR4300 breakpoint operation {Breakpoints[marked].OpType} is unknown.";
+                        return handled;
+                    }
+                }
+
+                // What the bus brings the RCP up to on a hardware access.
+                runState->SliceTicks = (ulong)cyclesRan;
+
                 // Translate only when entering a different executable page. The TLB
                 // invalidates runState->ExecRAM when its guest mapping changes.
                 if (runState->ExecRAM == null)
@@ -202,12 +217,23 @@ namespace PX86.N64Emulator
                     runState->ExecPage = index >> 10;
                 }
 
+                if (Tracing) Program.instance!.Grpc.Executed(0, address);
+
                 uint offset = (uint)index & 1023;
                 uint raw32 = runState->ExecRAM[offset];
                 ref VR4300.ICacheEntry instruction = ref runState->ExecCache[offset];
 
                 if (instruction.Width != 4 || instruction.Raw32 != raw32)
                 {
+                    // Changed with no one told (the framebuffer shares RDRAM): the blocks compiled from
+                    // the old word go, which the new decode would hide from the recompiler.
+                    if (instruction.cacheValid && instruction.Raw32 != raw32)
+                    {
+                        long region = runState->ExecCache + offset - CodeICache;
+                        if ((ulong)region < (ulong)CodeICacheEntries)
+                            JITx86_VR4300.InvalidateOverlappingBlocksForWrite(CodeICache, CodeICacheEntries, (int)region, 1);
+                        instruction.cacheValid = false;
+                    }
                     int opcode = VR4300.Fetch(raw32);
                     if (opcode < 0)
                     {

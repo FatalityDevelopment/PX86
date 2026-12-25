@@ -62,6 +62,7 @@ namespace PX86
             overlayHover = null;
             overlayDnsOpen = false;
             appSettings.OverlayDNSRequested = OpenOverlayDNS;
+            appSettings.Page.InGame = true;
             string? activeFile;
             lock (stateLock) activeFile = activeGameFileName;
             gameEditorOpen = mainMenu.BeginOverlayGameSettings(activeFile);
@@ -120,6 +121,7 @@ namespace PX86
             settingsOverlayOpen = false;
             overlayDnsOpen = false;
             appSettings.OverlayDNSRequested = null;
+            appSettings.Page.InGame = false;
             gameEditorOpen = false;
             overlayConsolePage = null;
             return true;
@@ -155,6 +157,7 @@ namespace PX86
             settingsOverlayOpen = false;
             overlayDnsOpen = false;
             appSettings.OverlayDNSRequested = null;
+            appSettings.Page.InGame = false;
             gameEditorOpen = false;
             overlayConsolePage = null;
         }

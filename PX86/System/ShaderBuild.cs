@@ -19,6 +19,9 @@ namespace PX86
         private static bool building;
         private static long started;
 
+        // The build's share that is done, 0 to 1, also when everything loads from the caches.
+        internal static volatile float Progress;
+
         // The driver keeps its own cache of compiled pipelines and does not say when it misses.
         // Loading everything takes a second or so: past this, it is compiling.
         private const double LoadingSeconds = 3;
@@ -43,6 +46,7 @@ namespace PX86
                 done = 0;
                 shown = -1;
                 building = false;
+                Progress = 0;
                 started = System.Diagnostics.Stopwatch.GetTimestamp();
             }
         }
@@ -60,6 +64,7 @@ namespace PX86
             {
                 if (console == null) return;
                 done += steps;
+                Progress = (float)Math.Clamp(done / total, 0, 1);
                 building = building || System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds > LoadingSeconds;
                 if (!building) return;
                 // 100% belongs to End, once the renderer is ready.
@@ -75,6 +80,7 @@ namespace PX86
             lock (sync)
             {
                 if (console == null) return;
+                if (succeeded) Progress = 1;
                 ConsoleOutput.PrintProgress(succeeded ? ConsoleColor.Cyan : ConsoleColor.Red, $"[{console}] " +
                     (!succeeded ? $"Building shaders... {Math.Max(shown, 0)}% Failed."
                     : building ? "Building shaders... 100% Done." : "Shaders already built"));

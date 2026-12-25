@@ -36,6 +36,7 @@ namespace PX86
 
         public bool GpuEnabled => gpu != null;
         internal bool NeutralColors => gpu?.NeutralColors == true;
+        internal float Opacity { set { if (gpu != null) gpu.Opacity = value; } }
 
         // Grey presentation for the in-game settings overlay only. The same
         // settings controls retain their normal palette in the launcher.
@@ -175,6 +176,17 @@ namespace PX86
             gpu.Image(UIRasterCache.Pixels(pixels, sourceWidth, sourceHeight, immutable: true), r.Left, r.Top,
                 r.Right - r.Left, r.Bottom - r.Top, alpha: alpha, u: source.X / sourceWidth,
                 v: source.Y / sourceHeight, uw: source.Width / sourceWidth, vh: source.Height / sourceHeight);
+        }
+
+        // A picture over the whole page, cut at its longer side instead of stretched.
+        internal void DrawBackground(UIBitmap image)
+        {
+            if (gpu == null) return;
+            var r = GetBounds(new UIRect(0, 0, 640, 448));
+            float width = r.Right - r.Left, height = r.Bottom - r.Top;
+            float scale = Math.Max(width / image.Width, height / image.Height);
+            gpu.Image(image, r.Left + (width - image.Width * scale) * 0.5f, r.Top + (height - image.Height * scale) * 0.5f,
+                image.Width * scale, image.Height * scale);
         }
 
         public void DrawFog(int[] pixels, int width, int height, double seconds, uint tint)

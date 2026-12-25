@@ -497,6 +497,12 @@ namespace PX86.Menus
                 UpdateButtons();
             }
 
+            if (chosenGamesWait && CanImportGames())
+            {
+                chosenGamesWait = false;
+                BeginGameImport(chosenGames.Keys.ToArray());
+            }
+
             if (importingGame?.IsCompleted == true)
             {
                 Task<List<GameInfo>> completed = importingGame;
@@ -506,8 +512,8 @@ namespace PX86.Menus
                     byte activeType = consoles[selectedConsole].ConsoleType;
                     completed.Result.Sort((a, b) =>
                     {
-                        int left = a.ConsoleType == null || a.ConsoleType == activeType ? -1 : a.ConsoleType.Value;
-                        int right = b.ConsoleType == null || b.ConsoleType == activeType ? -1 : b.ConsoleType.Value;
+                        int left = ImportConsole(a) is { } first && first != activeType ? first : -1;
+                        int right = ImportConsole(b) is { } second && second != activeType ? second : -1;
                         return left.CompareTo(right);
                     });
                     foreach (GameInfo game in completed.Result)
@@ -570,7 +576,7 @@ namespace PX86.Menus
         public override void Draw(UIRenderContext canvas)
         {
             uint fogColor = (uint)((int)fogRed << 16 | (int)fogGreen << 8 | (int)fogBlue);
-            fog.Draw(canvas, MenuFog.CurrentTime, fogColor);
+            fog.Draw(canvas, fogColor);
             canvas.DrawLine(21, ConsoleStripBottom, 619, ConsoleStripBottom, Divider);
             DrawCarousel(canvas);
 
@@ -2800,6 +2806,23 @@ namespace PX86.Menus
             BeginGameImport(paths);
         }
 
+        // Games First Boot chose, each for its console. They wait for the library to open.
+        private readonly Dictionary<string, byte> chosenGames = new(StringComparer.OrdinalIgnoreCase);
+        private bool chosenGamesWait;
+        internal void ImportGames(IEnumerable<(Consoles Console, string Path)> chosen)
+        {
+            if (!importActive && !chosenGamesWait) chosenGames.Clear();
+            foreach (var (console, path) in chosen)
+            {
+                chosenGames[path] = (byte)console;
+                chosenGamesWait = true;
+            }
+        }
+
+        // The console of a file that does not tell it itself: the one it was chosen for.
+        private byte? ImportConsole(GameInfo game) =>
+            game.ConsoleType ?? (chosenGames.TryGetValue(game.FilePath, out byte console) ? console : null);
+
         private bool CanImportGames() => ConsoleAvailable() && savingLibrary == null &&
             importingGame == null && refreshingArtwork == null && pendingImports.Count == 0;
 
@@ -2834,7 +2857,7 @@ namespace PX86.Menus
             while (pendingImports.Count > 0)
             {
                 GameInfo game = pendingImports.Peek();
-                byte consoleType = game.ConsoleType ?? currentConsole;
+                byte consoleType = ImportConsole(game) ?? currentConsole;
                 int target = Array.FindIndex(consoles, console => console.Enabled && console.ConsoleType == consoleType);
                 if (target < 0)
                 {

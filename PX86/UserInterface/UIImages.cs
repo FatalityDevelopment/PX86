@@ -147,7 +147,7 @@ namespace PX86
         // Decode unchanged BGRA/alpha data for the UI-owned Vulkan atlas.
         // No GDI paint operation occurs on the GPU rendering path.
         internal static bool TryReadPixels(string? relativePath, byte[]? encoded,
-            out int[] pixels, out int width, out int height)
+            out int[] pixels, out int width, out int height, bool fullSize = false)
         {
             pixels = Array.Empty<int>();
             width = 0;
@@ -217,7 +217,7 @@ namespace PX86
                         // The original encoded artwork remains unchanged in Games.gdb.
                         // Draw only a display-resolution copy: six 768x768 covers
                         // cannot fit the UI's 2048x2048 atlas at the same time.
-                        int maximumDimension = encoded != null ? 320 : 768;
+                        int maximumDimension = fullSize ? int.MaxValue : encoded != null ? 320 : 768;
                         int divisor = 1;
                         while ((w + divisor - 1) / divisor > maximumDimension ||
                                (h + divisor - 1) / divisor > maximumDimension)

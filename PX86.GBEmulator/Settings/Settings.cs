@@ -62,6 +62,12 @@ namespace PX86.Menus.ConsoleSettings
             Slider("volume", "Volume", 100);
         }
 
+        // Chosen keys are never taken for the old defaults, which Keyboard replaces.
+        protected override void AfterChange(string key)
+        {
+            if (key.StartsWith("key_", StringComparison.Ordinal)) Set("keybindings_version", "2");
+        }
+
         public override void OnSelected()
         {
             PX86.GBEmulator.HWController.Keyboard.MigrateDefaultBindings();

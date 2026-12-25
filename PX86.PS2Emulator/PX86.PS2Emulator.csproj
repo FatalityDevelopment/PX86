@@ -20,7 +20,7 @@
     <ProjectReference Include="../PX86/PX86.csproj" />
     <EmbeddedResource Include="BootLoader/ELFSerialDatabase.json" />
   </ItemGroup>
-  <Target Name="DeployConsoleBackend" AfterTargets="Build">
+  <Target Name="DeployConsoleBackend" AfterTargets="Build" Condition="'$(ArtifactsPath)' == ''">
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
   </Target>
 </Project>

@@ -102,7 +102,7 @@ namespace PX86.N64Emulator
             while (!dpc.SubmissionPending && rspCyclesPending > 0 && !rspBreakpointHeld)
             {
                 int rspBudget = (int)Math.Min(rspCyclesPending, int.MaxValue);
-                int rspCycles = (int)rsp.RunX86Chain(rspBudget);
+                int rspCycles = rspRecompiler ? (int)rsp.RunX86Chain(rspBudget) : rsp.RunX(rspBudget);
                 if (rspCycles == RSP.BreakPointOperation)
                 {
                     rspBreakpointHeld = true;
