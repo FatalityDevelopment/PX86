@@ -921,21 +921,21 @@ namespace PX86.N64Emulator.HWController
         // first because each takes many times as long as all the rest.
         private int CreateComputePipelines()
         {
-            var jobs = new System.Collections.Generic.List<(string Name, uint Subgroup, ShaderSource Compile)>();
+            var jobs = new System.Collections.Generic.List<(string Name, ShaderSource Compile)>();
             for (int i = 0; i < RDPSegments.TileVariants; i++)
             {
                 int variant = i;
-                jobs.Add(("tile", tileSubgroupSize, (out byte[] spirv, out string error) => GPUShader.CompileRDPTiles(variant, out spirv, out error)));
-                jobs.Add(("enhanced tile", tileSubgroupSize, (out byte[] spirv, out string error) =>
+                jobs.Add(("tile", (out byte[] spirv, out string error) => GPUShader.CompileRDPTiles(variant, out spirv, out error)));
+                jobs.Add(("enhanced tile", (out byte[] spirv, out string error) =>
                     GPUShader.CompileEnhancedRDPTiles(rdramLocalEnabled, variant, out spirv, out error)));
             }
             int fixedJobs = jobs.Count;
-            jobs.Add(("VI", 0, GPUShader.CompileVI));
-            jobs.Add(("native fill", 0, GPUShader.CompileRDPFills));
-            jobs.Add(("enhanced fill", 0, GPUShader.CompileEnhancedRDPFills));
-            jobs.Add(("resolve", 0, GPUShader.CompileRDPResolve));
-            jobs.Add(("texture-load", 0, GPUShader.CompileRDPLoads));
-            if (asyncRdp) jobs.Add(("writeback", 0, GPUShader.CompileRDPWriteback));
+            jobs.Add(("VI", GPUShader.CompileVI));
+            jobs.Add(("native fill", GPUShader.CompileRDPFills));
+            jobs.Add(("enhanced fill", GPUShader.CompileEnhancedRDPFills));
+            jobs.Add(("resolve", GPUShader.CompileRDPResolve));
+            jobs.Add(("texture-load", GPUShader.CompileRDPLoads));
+            if (asyncRdp) jobs.Add(("writeback", GPUShader.CompileRDPWriteback));
 
             var built = new VkPipeline[jobs.Count];
             int failed = 0;
@@ -944,7 +944,7 @@ namespace PX86.N64Emulator.HWController
                 var job = jobs[i];
                 if (job.Compile(out byte[] spirv, out string error) < 0)
                     ErrorContext = error;
-                else if (CreateComputePipeline(spirv, out built[i], job.Name, job.Subgroup) == 0)
+                else if (CreateComputePipeline(spirv, out built[i], job.Name) == 0)
                     return;
                 Interlocked.Exchange(ref failed, 1);
             });
@@ -963,10 +963,7 @@ namespace PX86.N64Emulator.HWController
             return failed != 0 ? -2 : 0;
         }
 
-        // Subgroup size required of the tile pipelines (0: the driver's choice); see CreateDevice.
-        private uint tileSubgroupSize;
-
-        private int CreateComputePipeline(byte[] spirv, out VkPipeline pipeline, string name, uint subgroupSize = 0)
+        private int CreateComputePipeline(byte[] spirv, out VkPipeline pipeline, string name)
         {
             pipeline = VkPipeline.Null;
             VkResult result;
@@ -977,13 +974,11 @@ namespace PX86.N64Emulator.HWController
                 result = api.vkCreateShaderModule(in moduleInfo, out VkShaderModule module);
                 if (result == VkResult.Success)
                 {
-                    var required = new VkPipelineShaderStageRequiredSubgroupSizeCreateInfo { requiredSubgroupSize = subgroupSize };
                     var info = new VkComputePipelineCreateInfo
                     {
                         layout = pipelineLayout,
                         stage = new VkPipelineShaderStageCreateInfo
                         {
-                            pNext = subgroupSize != 0 ? &required : null,
                             stage = VkShaderStageFlags.Compute, module = module, pName = entry
                         }
                     };

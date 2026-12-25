@@ -131,7 +131,7 @@ namespace PX86.SEGADreamcastEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)

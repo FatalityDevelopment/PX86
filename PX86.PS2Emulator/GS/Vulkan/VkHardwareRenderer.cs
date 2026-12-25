@@ -17512,7 +17512,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // Refreshes the bound target's feedback shadow: end the pass, copy the batch's
         // scissor rect of the target into its shadow image, and re-establish attachment
         // access. The draw then samples the shadow — never the live attachment
-        // (feedback loops device-lose on drivers without ROAA/interlock; those tiers
+        // (feedback loops device-lose on drivers without interlock; those tiers
         // later remove this copy). Copying only the scissor rect keeps DATE-heavy UI
         // batches from paying a full-target copy each flush.
         private VkImageView RefreshFeedbackShadow(int sx0, int sy0, int sx1, int sy1)

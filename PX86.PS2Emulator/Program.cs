@@ -201,7 +201,7 @@ namespace PX86.PS2Emulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         // The system metrics window: the loop measures only while it is shown.
@@ -849,7 +849,7 @@ namespace PX86.PS2Emulator
                 workerPaused = false;
             }
             if (freshBoot || !paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             paused = false;
             graphics.SetCaptionPlaying("[PS2] " + (gameTitle.Length == 0 ? "BIOS" : gameTitle));
             if (SystemMetrics.Enabled)

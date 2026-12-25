@@ -345,9 +345,16 @@ void rasterHigh(ivec2 local) {
                     t=ivec2(floor(sourceUV));
                 } else {
                     // Indexed textures contain native texels, not enhanced
-                    // color samples. Retain the native half-texel bias without
-                    // permitting a fractional boundary sample to wrap pages.
-                    t=ivec2(floor(sourceUV+0.5));
+                    // color samples. The native bias is half a texel at a pixel's
+                    // corner, so each enhanced sample is taken from its centre,
+                    // half a pixel back: the samples of one native pixel surround
+                    // the native coordinate, and a polygon's last ones stay inside
+                    // its texture instead of reading the texel past its edge.
+                    float back=(float(scaleD)/float(2*scaleN)-0.5)/float(area);
+                    vec2 shift=vec2((a.x-c.x)-(a.y-c.y),(b.x-a.x)-(b.y-a.y))*back;
+                    precise vec2 centreUV=vec2(t0)+vec2(t1-t0)*(w.y+shift.x)+vec2(t2-t0)*(w.z+shift.y);
+                    centreUV=clamp(centreUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
+                    t=ivec2(floor(centreUV+0.5));
                 }
             }
             drawPixel(q,color,t,q.y-p.top,p.height);

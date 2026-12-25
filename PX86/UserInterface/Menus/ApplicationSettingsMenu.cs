@@ -128,7 +128,7 @@ namespace PX86.Menus
         gameplay_capture_fps = 60
         gameplay_video_mbps = 6
         update_check_automatic = 0
-        debug_metrics_enabled = 1
+        debug_metrics_enabled = 0
         debug_metrics_position = Right
         debug_ipc_port = 28011
         debug_ipc_enabled = 0
@@ -298,7 +298,7 @@ namespace PX86.Menus
             LongText(() => UpdateCheck.Latest.Text, newVersion);
 
             Section("Debugging");
-            Toggle("debug_metrics_enabled", "System Metrics Window", true);
+            Toggle("debug_metrics_enabled", "System Metrics Window");
             Choice("debug_metrics_position", "Position", "Right", ["Left", "Right"], enabled: () => IsOn("debug_metrics_enabled"));
             NumberToggle("debug_ipc_port", "debug_ipc_enabled", "gRPC Socket", false, "28011");
         }

@@ -118,7 +118,7 @@ namespace PX86.PS1Emulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -320,7 +320,7 @@ namespace PX86.PS1Emulator
             paused = false;
             running = true;
             gs.SetCaptionPlaying("[PS1] " + (gameFile.Length == 0 ? "BIOS" : Path.GetFileNameWithoutExtension(gameFile)));
-            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             return 0;
         }
 

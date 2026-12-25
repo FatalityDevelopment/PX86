@@ -24,7 +24,7 @@ namespace PX86.Menus.ConsoleSettings
         fps_limiter_enabled = 1
         render_size = Native (No Scaling)
         gekko_execution = Recompiler
-        dsp_execution = Interpreter
+        dsp_execution = Recompiler
         mc0_mode = Folder Mode
         mc0_path = Devices/Consoles/GameCube/MemoryCards/mc0
         mc1_mode = Folder Mode
@@ -165,7 +165,7 @@ namespace PX86.Menus.ConsoleSettings
             Heading("Gekko (CPU)");
             Choice("gekko_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
             Heading("DSP (Processor)");
-            Choice("dsp_execution", "Execution Mode", "Interpreter", ["Recompiler", "Interpreter"]);
+            Choice("dsp_execution", "Execution Mode", "Recompiler", ["Recompiler", "Interpreter"]);
             Note("Execution-mode changes apply on the next game start.");
         }
 

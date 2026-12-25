@@ -162,7 +162,7 @@ namespace PX86.GameDatabase
             Title = ResolvedTitle(local, match),
             LookupTitle = local.LookupTitle,
             Serial = local.Serial, Region = string.IsNullOrWhiteSpace(match?.Region) ? local.Region : match.Region,
-            Hash = local.Hash, Hashes = local.Hashes, DatabaseId = match?.Id ?? 0,
+            Hashes = local.Hashes, DatabaseId = match?.Id ?? 0,
             Artwork = artwork.Length > 0 ? artwork : local.Artwork
         };
 
@@ -290,9 +290,9 @@ namespace PX86.GameDatabase
                         }
 
                         await using Stream body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                        using MemoryStream data = new();
-                        byte[] buffer = new byte[65536];
                         long responseSize = response.Content.Headers.ContentLength.GetValueOrDefault();
+                        using MemoryStream data = new((int)responseSize);
+                        byte[] buffer = new byte[65536];
                         int lastReportedPercent = -1;
                         int read;
                         while ((read = await body.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
@@ -378,7 +378,7 @@ namespace PX86.GameDatabase
                                     continue;
                                 GameInfo missing = games[offset + match.Index];
                                 ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                                    $"GameDB unmatched: {missing.Console} | {missing.Title} | lookupName={ImportLookupName(missing.FilePath)} | serial={missing.Serial} | SHA256={missing.Hash}");
+                                    $"GameDB unmatched: {missing.Console} | {missing.Title} | lookupName={ImportLookupName(missing.FilePath)} | serial={missing.Serial} | SHA1={string.Join(", ", missing.Hashes)}");
                                 if (++reported == 5)
                                     break;
                             }

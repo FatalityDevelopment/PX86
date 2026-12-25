@@ -164,7 +164,7 @@ namespace PX86.NDSEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -457,7 +457,7 @@ namespace PX86.NDSEmulator
             running = true;
             gs.SetCaptionRates(string.Empty);
             gs.SetCaptionPlaying("[NDS] " + gameTitle);
-            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             int result = RunEmulator();
             running = false;
             gs.LinkGameCursor(null);

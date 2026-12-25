@@ -233,7 +233,7 @@ namespace PX86.GCEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -431,7 +431,8 @@ namespace PX86.GCEmulator
             // Settings changes during gameplay take effect on the next start.
             if (!paused)
             {
-                bool nativeGekko = Settings.GetString("gekko_execution", ConsoleName) == "Recompiler";
+                // Only changed settings are in the file: one that is missing is the default, Recompiler.
+                bool nativeGekko = Settings.GetString("gekko_execution", ConsoleName) != "Interpreter";
                 if (nativeGekko)
                 {
                     gekko.Setx86Limit((int)(CpuSliceCycles / 8));
@@ -449,7 +450,7 @@ namespace PX86.GCEmulator
                 // interprets has any.
                 gekko.SetInterpreterCaches(false);
                 gekko.SetInterpreterCaches(!nativeGekko);
-                dspRecompiler = Settings.GetString("dsp_execution", ConsoleName) == "Recompiler";
+                dspRecompiler = Settings.GetString("dsp_execution", ConsoleName) != "Interpreter";
             }
             if (renderer.Activate() < 0)
             {
@@ -479,7 +480,7 @@ namespace PX86.GCEmulator
             if (!running && !paused)
             {
                 SystemMetrics.Reset();
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             }
             running = true;
             try { return RunEmulator(); }

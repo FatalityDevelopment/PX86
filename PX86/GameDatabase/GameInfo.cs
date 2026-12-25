@@ -12,7 +12,6 @@ namespace PX86.GameDatabase
         public string LookupTitle { get; init; } = string.Empty;
         public string Serial { get; init; } = string.Empty;
         public string Region { get; init; } = string.Empty;
-        public string Hash { get; init; } = string.Empty;
         public string[] Hashes { get; init; } = [];
         public long DatabaseId { get; init; }
         public byte[] Artwork { get; init; } = [];

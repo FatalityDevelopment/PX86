@@ -93,7 +93,7 @@ namespace PX86.SEGAGenesisEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -295,7 +295,7 @@ namespace PX86.SEGAGenesisEmulator
             gs.SetCaptionRates(string.Empty);
             paused = false;
             running = true;
-            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             int resultCode = RunEmulator();
             running = false;
             if (resultCode < 0 || resultCode == (int)CrossThreadCMD.CMD.Restart) Stop();

@@ -49,7 +49,7 @@ namespace PX86.SNESEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -340,7 +340,7 @@ namespace PX86.SNESEmulator
             gs.SetCaptionPlaying($"[SNES] {GameTitle}");
             running = true;
             SystemMetrics.Reset();
-            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             try
             {
                 return RunEmulator();

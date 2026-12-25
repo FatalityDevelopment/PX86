@@ -138,7 +138,7 @@ namespace PX86.XBOXEmulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         private void SetMetricsVisible(bool visible)
@@ -388,7 +388,7 @@ namespace PX86.XBOXEmulator
             gs.LinkInput(hw.usb0.keyboard.KeyDown, hw.usb0.keyboard.KeyUp, hw.usb0.keyboard.InputLost, null);
             gs.LinkResize(renderer.Resize);
             gs.SetCaptionPlaying("[XBOX] " + (mountedDiscPath.Length == 0 ? "BIOS" : gameTitle));
-            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+            SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             result = renderer.Advance(0); // enqueue the host clear before the first CPU slice
             if (result == 0) result = RunEmulator();
             else error = renderer.ErrorContext;

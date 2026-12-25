@@ -313,7 +313,7 @@ namespace PX86.N64Emulator
             }
 
             if (!paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
             paused = false;
             bus.pif.controller.keyboard.LoadBindings();
             gs.LinkInput(bus.pif.controller.keyboard.KeyDown, bus.pif.controller.keyboard.KeyUp,
@@ -342,7 +342,7 @@ namespace PX86.N64Emulator
         public void ApplyMetricsSettings()
         {
             if (running || paused)
-                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") != "0");
+                SetMetricsVisible(Settings.GetString("debug_metrics_enabled") == "1");
         }
 
         // The system metrics window: the loop measures only while it is shown.

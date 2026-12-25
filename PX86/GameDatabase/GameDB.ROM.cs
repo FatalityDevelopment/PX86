@@ -11,6 +11,7 @@ namespace PX86.GameDatabase
     public static partial class GameDB
     {
         private const int HeaderSize = 0x10200;
+        private const long LargestHashedROM = 64 * 1024 * 1024;
         private static readonly byte[] GameBoyLogo =
         [
             0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83,
@@ -111,57 +112,41 @@ namespace PX86.GameDatabase
             byte? consoleType = ConsoleId(console);
             if (!consoleType.HasValue) return null;
 
-            string sha256;
-            string sha1;
-            string md5;
-            string[] hashes;
-            try
+            string[] hashes = [];
+            // GameDB knows the hashes of small cartridges only. A larger file is found by its serial and
+            // name, from the header alone. One kind of hash is enough: GameDB has every kind of each.
+            if (console != "NDS" && fileLength <= LargestHashedROM)
             {
-                using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using IncrementalHash sha256Hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                using IncrementalHash sha1Hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-                using IncrementalHash md5Hash = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
-                bool copierHeader = console == "SNES" && stream.Length % 0x8000 == 512;
-                using IncrementalHash? cleanSha256 = copierHeader ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
-                using IncrementalHash? cleanSha1 = copierHeader ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1) : null;
-                using IncrementalHash? cleanMd5 = copierHeader ? IncrementalHash.CreateHash(HashAlgorithmName.MD5) : null;
-                long position = 0;
-                byte[] buffer = new byte[128 * 1024];
-                int read;
-                while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                try
                 {
-                    sha256Hash.AppendData(buffer, 0, read);
-                    sha1Hash.AppendData(buffer, 0, read);
-                    md5Hash.AppendData(buffer, 0, read);
-                    if (copierHeader)
+                    using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+                    using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+                    bool copierHeader = console == "SNES" && stream.Length % 0x8000 == 512;
+                    using IncrementalHash? clean = copierHeader ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1) : null;
+                    long position = 0;
+                    byte[] buffer = new byte[128 * 1024];
+                    int read;
+                    while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
                     {
-                        int skip = (int)Math.Clamp(512 - position, 0, read);
-                        if (read > skip)
+                        hash.AppendData(buffer, 0, read);
+                        if (clean != null)
                         {
-                            cleanSha256!.AppendData(buffer, skip, read - skip);
-                            cleanSha1!.AppendData(buffer, skip, read - skip);
-                            cleanMd5!.AppendData(buffer, skip, read - skip);
+                            int skip = (int)Math.Clamp(512 - position, 0, read);
+                            if (read > skip) clean.AppendData(buffer, skip, read - skip);
                         }
+                        position += read;
                     }
-                    position += read;
+                    hashes = clean == null ? [Convert.ToHexString(hash.GetHashAndReset())]
+                        : [Convert.ToHexString(hash.GetHashAndReset()), Convert.ToHexString(clean.GetHashAndReset())];
                 }
-
-                sha256 = Convert.ToHexString(sha256Hash.GetHashAndReset());
-                sha1 = Convert.ToHexString(sha1Hash.GetHashAndReset());
-                md5 = Convert.ToHexString(md5Hash.GetHashAndReset());
-                hashes = copierHeader
-                    ? [sha256, sha1, md5, Convert.ToHexString(cleanSha256!.GetHashAndReset()),
-                        Convert.ToHexString(cleanSha1!.GetHashAndReset()), Convert.ToHexString(cleanMd5!.GetHashAndReset())]
-                    : [sha256, sha1, md5];
+                catch (IOException) { return null; }
+                catch (UnauthorizedAccessException) { return null; }
             }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
 
             return new GameInfo
             {
                 ConsoleType = consoleType.Value, Console = console, MediaType = 2, FilePath = path,
-                Title = title, LookupTitle = headerTitle, Serial = serial, Region = region, Hash = sha256,
-                Hashes = hashes
+                Title = title, LookupTitle = headerTitle, Serial = serial, Region = region, Hashes = hashes
             };
         }
 

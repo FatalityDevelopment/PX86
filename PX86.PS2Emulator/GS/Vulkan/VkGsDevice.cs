@@ -32,7 +32,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             data.AsSpan(0, 32).SequenceEqual(pipelineCacheHeader);
 
         // Optional-extension capability flags (the DATE/feedback tier ladder).
-        public bool HasRasterizationOrderAttachmentAccess { get; private set; }
         public bool HasFragmentShaderInterlock { get; private set; }
         public bool HasExtendedDynamicState3BlendState { get; private set; }
         public bool HasAttachmentFeedbackLoopLayout { get; private set; }
@@ -273,13 +272,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // Probe the full supported feature set, then enable exactly what we use.
             // Chains are built back-to-front so each optional struct is only linked in
             // when its extension is exposed by the driver.
-            bool extRoaa = HasDeviceExtension(available, "VK_EXT_rasterization_order_attachment_access");
             bool extInterlock = HasDeviceExtension(available, "VK_EXT_fragment_shader_interlock");
             bool extEds3 = HasDeviceExtension(available, "VK_EXT_extended_dynamic_state3");
             bool extFeedback = HasDeviceExtension(available, "VK_EXT_attachment_feedback_loop_layout");
             bool extLineRaster = HasDeviceExtension(available, "VK_EXT_line_rasterization");
 
-            var probeRoaa = new VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT();
             var probeInterlock = new VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT();
             var probeEds3 = new VkPhysicalDeviceExtendedDynamicState3FeaturesEXT();
             var probeFeedback = new VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT();
@@ -293,7 +290,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 if (extFeedback) { probeFeedback.pNext = next; next = &probeFeedback; }
                 if (extEds3) { probeEds3.pNext = next; next = &probeEds3; }
                 if (extInterlock) { probeInterlock.pNext = next; next = &probeInterlock; }
-                if (extRoaa) { probeRoaa.pNext = next; next = &probeRoaa; }
                 probe13.pNext = next;
                 probe12.pNext = &probe13;
                 probe2.pNext = &probe12;
@@ -333,10 +329,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 shaderDemoteToHelperInvocation = probe13.shaderDemoteToHelperInvocation,
             };
 
-            var enableRoaa = new VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT
-            {
-                rasterizationOrderColorAttachmentAccess = probeRoaa.rasterizationOrderColorAttachmentAccess,
-            };
             var enableInterlock = new VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT
             {
                 fragmentShaderPixelInterlock = probeInterlock.fragmentShaderPixelInterlock,
@@ -356,7 +348,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 bresenhamLines = probeLineRaster.bresenhamLines,
             };
 
-            HasRasterizationOrderAttachmentAccess = enableRoaa.rasterizationOrderColorAttachmentAccess;
             HasFragmentShaderInterlock = enableInterlock.fragmentShaderPixelInterlock;
             HasExtendedDynamicState3BlendState = enableEds3.extendedDynamicState3ColorBlendEnable && enableEds3.extendedDynamicState3ColorBlendEquation && enableEds3.extendedDynamicState3ColorWriteMask;
             HasAttachmentFeedbackLoopLayout = enableFeedback.attachmentFeedbackLoopLayout;
@@ -385,11 +376,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     extensions.Add("VK_EXT_fragment_shader_interlock");
                     enableInterlock.pNext = next; next = &enableInterlock;
-                }
-                if (HasRasterizationOrderAttachmentAccess)
-                {
-                    extensions.Add("VK_EXT_rasterization_order_attachment_access");
-                    enableRoaa.pNext = next; next = &enableRoaa;
                 }
                 enable13.pNext = next;
                 enable12.pNext = &enable13;
@@ -420,7 +406,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             Queue = queue;
 
             PX86.ConsoleOutput.PrintLine(ConsoleColor.Green,
-                $"[VULKAN] {DeviceName} | ROAA:{(HasRasterizationOrderAttachmentAccess ? "yes" : "no")} interlock:{(HasFragmentShaderInterlock ? "yes" : "no")} EDS3-blend:{(HasExtendedDynamicState3BlendState ? "yes" : "no")} feedback-loop:{(HasAttachmentFeedbackLoopLayout ? "yes" : "no")} bresenham-lines:{(HasBresenhamLines ? "yes" : "no")}");
+                $"[VULKAN] {DeviceName} | interlock:{(HasFragmentShaderInterlock ? "yes" : "no")} EDS3-blend:{(HasExtendedDynamicState3BlendState ? "yes" : "no")} feedback-loop:{(HasAttachmentFeedbackLoopLayout ? "yes" : "no")} bresenham-lines:{(HasBresenhamLines ? "yes" : "no")}");
         }
 
         private void CreateSwapchain(int width, int height)

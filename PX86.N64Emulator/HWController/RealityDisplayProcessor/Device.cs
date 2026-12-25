@@ -131,23 +131,11 @@ namespace PX86.N64Emulator.HWController
             {
                 queueFamilyIndex = queueFamily, queueCount = 1, pQueuePriorities = &priority
             };
-            // The tile shaders run one workgroup per tile and walk its operations serially, so
-            // their speed is the latency of one instruction stream: wave32 issues each vector
-            // instruction in one pass where wave64 takes two, and a 64-invocation tile becomes
-            // two waves on two SIMDs. Request it where the device can fix the subgroup size.
-            var supported13 = new VkPhysicalDeviceVulkan13Features();
-            var supportedFeatures = new VkPhysicalDeviceFeatures2 { pNext = &supported13 };
+            var supportedFeatures = new VkPhysicalDeviceFeatures2();
             instanceApi.vkGetPhysicalDeviceFeatures2(physicalDevice, &supportedFeatures);
-            var properties13 = new VkPhysicalDeviceVulkan13Properties();
-            var properties2 = new VkPhysicalDeviceProperties2 { pNext = &properties13 };
-            instanceApi.vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
-            tileSubgroupSize = supported13.subgroupSizeControl &&
-                (properties13.requiredSubgroupSizeStages & VkShaderStageFlags.Compute) != 0 &&
-                properties13.minSubgroupSize <= 32 && 32 <= properties13.maxSubgroupSize ? 32u : 0u;
             var enabled13 = new VkPhysicalDeviceVulkan13Features
             {
-                synchronization2 = true,
-                subgroupSizeControl = tileSubgroupSize != 0
+                synchronization2 = true
             };
             // Images with memory only where games draw (GPU.EnhancedMemory.cs).
             VkPhysicalDeviceProperties limits = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice);
