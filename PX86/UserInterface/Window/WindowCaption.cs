@@ -30,8 +30,6 @@ namespace PX86
         private const int LOGPIXELSY = 90;
         private const int SM_CXSIZE = 30;
         private const int SM_CXEDGE = 45;
-        private const int DWMWA_CAPTION_BUTTON_BOUNDS = 5;
-        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         // Black chroma key: magenta contaminated the antialiased white glyph edges.
         private const uint COLOR_KEY = 0x00000000;
 
@@ -119,11 +117,8 @@ namespace PX86
             ReleaseDC(hwnd, dc);
 
             int windowWidth = window.right - window.left;
-            int controlsLeft;
-            if (DwmGetWindowAttribute(owner, DWMWA_CAPTION_BUTTON_BOUNDS, out RECT buttons, Marshal.SizeOf<RECT>()) == 0 &&
-                buttons.left > 0 && buttons.left < windowWidth)
-                controlsLeft = buttons.left;
-            else
+            int controlsLeft = WindowFrame.CaptionButtonsLeft(owner);
+            if (controlsLeft == 0)
                 controlsLeft = windowWidth - GetSystemMetrics(SM_CXSIZE) * 3;
 
             int edge = Math.Max(2, GetSystemMetrics(SM_CXEDGE) * 2);
@@ -135,13 +130,9 @@ namespace PX86
 
             if (centered)
             {
-                // DWM's visible frame excludes the invisible resize borders.
-                RECT visibleFrame = window;
-                if (DwmGetWindowAttribute(owner, DWMWA_EXTENDED_FRAME_BOUNDS,
-                    out RECT frame, Marshal.SizeOf<RECT>()) == 0 && frame.right > frame.left)
-                    visibleFrame = frame;
-
-                int middle = visibleFrame.left + (visibleFrame.right - visibleFrame.left) / 2;
+                // The visible frame excludes the invisible resize borders.
+                WindowFrame.Borders(owner, out int borderLeft, out _, out int borderRight, out _);
+                int middle = window.left + borderLeft + (windowWidth - borderLeft - borderRight) / 2;
                 int rightLimit = window.left + controlsLeft - edge;
                 if (rightOverlay != null && rightOverlay.hwnd != IntPtr.Zero &&
                     IsWindowVisible(rightOverlay.hwnd) && GetWindowRect(rightOverlay.hwnd, out RECT ratesRect))
@@ -257,6 +248,5 @@ namespace PX86
         [DllImport("gdi32.dll")] private static extern uint SetTextColor(IntPtr dc, uint color);
         [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern bool GetTextExtentPoint32(IntPtr dc, string text, int length, out SIZE size);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int DrawText(IntPtr dc, string text, int length, ref RECT rect, int format);
-        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
     }
 }

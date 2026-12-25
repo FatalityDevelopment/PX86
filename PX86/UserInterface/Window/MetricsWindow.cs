@@ -30,7 +30,6 @@ namespace PX86
         private const uint METRICS_FOREGROUND = 0x00FFFFFF; // COLORREF white
         private const int SW_HIDE = 0;
         private const int SW_SHOWNOACTIVATE = 4;
-        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_NOZORDER = 0x0004;
         private const int LOGPIXELSY = 90;
@@ -160,13 +159,11 @@ namespace PX86
             int height = rect.bottom - rect.top;
 
             // Align visible frame edges, excluding invisible resizing borders.
-            if (DwmGetWindowAttribute(owner, DWMWA_EXTENDED_FRAME_BOUNDS,
-                out RECT mainFrame, Marshal.SizeOf<RECT>()) == 0 &&
-                mainFrame.right > mainFrame.left && mainFrame.bottom > mainFrame.top)
+            if (WindowFrame.Borders(owner, out int mainLeft, out int mainTop, out int mainRight, out int mainBottom))
             {
-                x = dockLeft ? mainFrame.left : mainFrame.right;
-                y = mainFrame.top;
-                height = mainFrame.bottom - mainFrame.top;
+                x = dockLeft ? rect.left + mainLeft : rect.right - mainRight;
+                y += mainTop;
+                height -= mainTop + mainBottom;
             }
 
             int visibleWidth = DefaultWidth;
@@ -175,17 +172,12 @@ namespace PX86
             if (GetWindowRect(hwnd, out RECT debugOuter))
             {
                 visibleWidth = debugOuter.right - debugOuter.left;
-                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                    out RECT debugFrame, Marshal.SizeOf<RECT>()) == 0 &&
-                    debugFrame.right > debugFrame.left && debugFrame.bottom > debugFrame.top)
+                if (WindowFrame.Borders(hwnd, out leftInset, out int topInset, out rightInset, out int bottomInset))
                 {
-                    visibleWidth = debugFrame.right - debugFrame.left;
-                    leftInset = debugFrame.left - debugOuter.left;
-                    rightInset = debugOuter.right - debugFrame.right;
-                    int topInset = debugFrame.top - debugOuter.top;
+                    visibleWidth -= leftInset + rightInset;
                     y -= topInset;
                     if (matchHeight)
-                        height += topInset + debugOuter.bottom - debugFrame.bottom;
+                        height += topInset + bottomInset;
                 }
             }
             x = dockLeft ? x - visibleWidth - rightInset : x - leftInset;
@@ -272,7 +264,6 @@ namespace PX86
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr hwnd, string appName, string? idList);
         [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
-        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string module);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern ushort RegisterClass(ref WNDCLASS wc);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowEx(uint ex, string cls, string name, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
