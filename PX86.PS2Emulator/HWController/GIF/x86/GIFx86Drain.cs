@@ -837,16 +837,17 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(R15, slot, RCX);
         }
 
-        // EAX = a qword's cycles on the current path: 2 a tag, 32 PACKED, 64 otherwise.
+        // EAX = a qword's EE cycles on the current path. The link to the GS takes 64 bits per
+        // bus clock (2 EE cycles): a tag or a PACKED qword (one register) 2, a REGLIST or
+        // IMAGE qword (128 bits of data) 4.
         private static void EmitCyclesPerQword(X64Emitter x)
         {
             x.MovReg32Imm32(RAX, 2);
             x.CmpMem32Imm8(R15, P1.ExpectingTag, 0);
             int done = x.JnzRel32Placeholder();
-            x.MovReg32Imm32(RAX, 32);
             x.CmpMem32Imm8(R15, P1.Format, 0);
             int done2 = x.JzRel32Placeholder();
-            x.MovReg32Imm32(RAX, 64);
+            x.MovReg32Imm32(RAX, 4);
             Here(x, done, done2);
         }
 
