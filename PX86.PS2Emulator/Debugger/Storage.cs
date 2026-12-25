@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using PX86.Grpc;
+using PX86.Menus.ConsoleSettings;
 using PX86.PS2Emulator.HWController;
 using PX86.PS2Emulator.HWController.SIO2;
 
@@ -66,18 +67,30 @@ public sealed unsafe partial class Grpc
         new(Image, "8 MB card image", [MemoryCard.RawCardSize], [".ps2", ".raw"]),
         new(Folder, "Folder of saves", [MemoryCard.RawCardSize], [])
     ];
-    // A folder drive keeps its size with it, and a new one is 40 GB.
+    // A folder drive keeps its size with it.
     private static readonly StorageFormatInfo[] DiskFormats =
     [
         new(Image, "Hard disk image", [40 * GiB, 80 * GiB, 120 * GiB], [".raw", ".img", ".hdd"]),
-        new(Folder, "Folder drive", [40 * GiB], [])
+        new(Folder, "Folder drive", FolderSizes(Playstation2.DiskSizes, "40 GB"), [])
     ];
-    // A folder stick has room for its files and more.
     private static readonly StorageFormatInfo[] StickFormats =
     [
         new(Image, "FAT32 image", [GiB, 2 * GiB, 4 * GiB, 8 * GiB, 16 * GiB, 32 * GiB], [".img", ".raw", ".ima"]),
-        new(Folder, "Folder of files", [8 * GiB], [])
+        new(Folder, "Folder of files", FolderSizes(Playstation2.StickSizes, "1 GB"), [])
     ];
+    // What new folders were made to report, until they are put in: a folder of files does not
+    // hold its size itself.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ulong> folderSizes = new(StringComparer.OrdinalIgnoreCase);
+
+    // The usual size first: it is the one a request without a size gets.
+    private static ulong[] FolderSizes(string[] names, string usual)
+    {
+        List<ulong> sizes = [Playstation2.SizeOf(usual, "")];
+        foreach (string name in names) if (name != usual) sizes.Add(Playstation2.SizeOf(name, ""));
+        return sizes.ToArray();
+    }
+
+    private static string SizeName(string[] names, ulong size) => Array.Find(names, name => Playstation2.SizeOf(name, "") == size) ?? "";
     private const string Stick = "usb0";
 
     private static MemoryCard Card(int slot) => Sio2.instance.memoryCards[slot, 0];
@@ -101,7 +114,7 @@ public sealed unsafe partial class Grpc
                 : Card(i).HasCard ? new(Card(i).GetMCPath(), Card(i).McUseDir ? Folder : Image, MemoryCard.RawCardSize) : null;
             slots.Add(new($"mc{i}", $"Memory card slot {i + 1}", StorageMediumKind.MemoryCard, CardFormats, HotSwap: true, medium));
         }
-        StorageMediumInfo? stick = values == null ? null : Stored(values, "usb_storage", 8 * GiB);
+        StorageMediumInfo? stick = values == null ? null : Stored(values, "usb_storage", Playstation2.SizeOf(values.GetValueOrDefault("usb_storage_size", ""), "1 GB"));
         if (stick != null) stick = Path.Exists(stick.Path) ? stick with { ReadOnly = values!.GetValueOrDefault("usb_storage_read_only", "0") == "1" } : null;
         else if (values == null && Usb.Storage.Medium is { } inserted)
             stick = new(inserted.Path, inserted is FolderMedium ? Folder : Image, (ulong)inserted.Sectors * StorageMedium.SectorSize, inserted.ReadOnly);
@@ -110,7 +123,7 @@ public sealed unsafe partial class Grpc
         {
             // Before the first game there is no drive yet, only its settings.
             var drive = values == null ? Dev9.instance.hardDrive : null;
-            StorageMediumInfo? medium = values != null ? Stored(values, "dev9_hdd", 40 * GiB)
+            StorageMediumInfo? medium = values != null ? Stored(values, "dev9_hdd", Playstation2.SizeOf(values.GetValueOrDefault("dev9_hdd_size", ""), "40 GB"))
                 : drive!.Present ? new(drive.StoragePath, drive.IsFolderDrive ? Folder : Image, drive.SectorCount * 512UL) : null;
             slots.Add(new("hdd", "Hard disk", StorageMediumKind.HardDisk, DiskFormats, HotSwap: false, medium, Adapter));
         }
@@ -125,7 +138,11 @@ public sealed unsafe partial class Grpc
 
     public override void CreateStorage(string slot, string format, ulong size, string path)
     {
-        if (format == Folder) Directory.CreateDirectory(path);
+        if (format == Folder)
+        {
+            Directory.CreateDirectory(path);
+            folderSizes[Path.TrimEndingDirectorySeparator(path)] = size;
+        }
         else if (slot == "hdd") Dev9.HardDrive.CreateImage(path, (long)size);
         else if (slot == Stick) FatVolume.CreateImage(path, (long)size);
         else MemoryCard.CreateImage(path);
@@ -141,9 +158,10 @@ public sealed unsafe partial class Grpc
         if (slot == Stick)
         {
             var before = Usb.Storage.Medium is { } old ? (old.Path, old is FolderMedium, old.ReadOnly) : ("", false, false);
-            ChangeStick(path, folder, readOnly);
+            string sizeBefore = Program.ReadConsoleSettings().GetValueOrDefault("usb_storage_size", "");
+            ChangeStick(path, folder, readOnly, folder && folderSizes.TryGetValue(path, out ulong size) ? SizeName(Playstation2.StickSizes, size) : "");
             if (Usb.Storage.Medium != null) return;
-            ChangeStick(before.Item1, before.Item2, before.Item3);
+            ChangeStick(before.Item1, before.Item2, before.Item3, sizeBefore);
             throw new ArgumentException("That cannot be used as a USB stick");
         }
         // It has to be there for reading and writing: the console does both without asking.
@@ -154,6 +172,10 @@ public sealed unsafe partial class Grpc
                 : new FileInfo(path).Length is var length && (length % 512 != 0 || length < 1 << 20 || length > 128L << 30))
                 throw new ArgumentException(folder ? "That folder is neither empty nor a folder drive" : "Not a hard disk image");
             AtReset(("dev9_hdd_path", path), ("dev9_hdd_mode", folder ? FolderMode : ImageMode));
+            // The drive keeps the size it has, or gets the one it was made for.
+            if (!folder) return;
+            ulong own = HddShadow.SizeOf(Path.Combine(path, ".part")) * 512UL;
+            if (own != 0 || folderSizes.TryGetValue(path, out own)) AtReset(("dev9_hdd_size", SizeName(Playstation2.DiskSizes, own)));
             return;
         }
         int index = slot[^1] - '0';
@@ -186,11 +208,12 @@ public sealed unsafe partial class Grpc
     });
 
     // Out first: every change of a setting takes effect at once.
-    private void ChangeStick(string path, bool folder, bool readOnly) => OnEmulationThread(() =>
+    private void ChangeStick(string path, bool folder, bool readOnly, string size = "") => OnEmulationThread(() =>
     {
         Settings.ChangeForGame(Console, "usb_storage_path", "");
         Settings.ChangeForGame(Console, "usb_storage_mode", folder ? FolderMode : ImageMode);
         Settings.ChangeForGame(Console, "usb_storage_read_only", readOnly ? "1" : "0");
+        if (size.Length != 0) Settings.ChangeForGame(Console, "usb_storage_size", size);
         if (path.Length != 0) Settings.ChangeForGame(Console, "usb_storage_path", path);
     });
 

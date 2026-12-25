@@ -125,7 +125,7 @@ namespace PX86.PS2Emulator.HWController
                 }
                 cluster = next;
             }
-            return node.Directory || total * ClusterSize >= node.Size;
+            return node.Directory || total * (ulong)ClusterSize >= node.Size;
         }
 
         private bool Walk(Node directory, List<Node> all, BitArray used, Dictionary<uint, Node> byCluster)

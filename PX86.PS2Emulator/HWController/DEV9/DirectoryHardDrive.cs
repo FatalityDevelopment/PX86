@@ -90,14 +90,20 @@ namespace PX86.PS2Emulator.HWController
             public string HostPath { get; set; } = "";
         }
 
+        // totalSectors: the size the drive is to report; 0 keeps the one it has.
         public DirectoryHardDrive(string path, uint totalSectors)
         {
             root = System.IO.Path.GetFullPath(path);
             Directory.CreateDirectory(root);
             bool existed = File.Exists(System.IO.Path.Combine(root, ".part"));
-            table = new HddShadow(System.IO.Path.Combine(root, ".part"), totalSectors);
+            table = new HddShadow(System.IO.Path.Combine(root, ".part"), totalSectors == 0 ? Dev9.HardDrive.DefaultTotalSectors : totalSectors);
             if (!table.Valid || table.TotalSectors < 2 || table.TotalSectors > 0x10000000 ||
                 (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return;
+            if (totalSectors != 0 && totalSectors != table.TotalSectors)
+            {
+                if (EndsWithin(totalSectors)) table.Resize(totalSectors);
+                else ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"[HDD] The drive stays at {table.TotalSectors >> 21} GB: its partitions do not fit on {totalSectors >> 21} GB.");
+            }
             if (!existed) ImportLegacySectors();
             Valid = RefreshPartitions();
             if (!Valid) { ReleaseHostFiles(); return; }
@@ -118,6 +124,29 @@ namespace PX86.PS2Emulator.HWController
                 : 0;
             table.StoreGuestRecords((uint)GuestRecords);
             ReleaseHostFiles();
+        }
+
+        // Whether everything on the drive lies below this size.
+        private bool EndsWithin(uint size)
+        {
+            if (size >= TotalSectors) return true;
+            foreach (uint key in table.Keys)
+                if (key >= size && key < TotalSectors) return false;
+            byte[] header = new byte[1024];
+            HashSet<uint> visited = [];
+            uint sector = 0;
+            do
+            {
+                if (!visited.Add(sector) || sector >= size - 1) return false;
+                header.AsSpan().Clear();
+                table.Read(sector, header.AsSpan(0, 512));
+                table.Read(sector + 1, header.AsSpan(512, 512));
+                // A blank drive, or no partition table at all.
+                if (U32(header, 4) != 0x00415041 || !Checksum(header)) return sector == 0;
+                if ((ulong)sector + U32(header, 68) > size) return false;
+                sector = U32(header, 8);
+            } while (sector != 0);
+            return true;
         }
 
         public void Read(uint sector, Span<byte> data)

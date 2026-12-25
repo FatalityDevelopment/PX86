@@ -15,9 +15,8 @@ namespace PX86.PS2Emulator.HWController
     // whole again; then the folder is brought to the same state (FolderMedium_Store.cs).
     internal sealed partial class FolderMedium : StorageMedium
     {
-        private const uint PerCluster = 64; // sectors: one mask of 64 bits
-        private const int ClusterSize = (int)PerCluster * SectorSize;
-        private const uint SmallestVolume = 1 << 18, FreeRoom = 1 << 17, LargestVolume = 0x03FFF000; // clusters: 8 GB, 4 GB, 2 TB
+        private uint PerCluster => volume.SectorsPerCluster; // up to 64: one mask of 64 bits
+        private int ClusterSize => (int)PerCluster * SectorSize;
 
         private readonly record struct Run(uint Start, uint Count);
 
@@ -56,19 +55,32 @@ namespace PX86.PS2Emulator.HWController
         // Directories that were read or written, cluster by cluster.
         private readonly Dictionary<uint, byte[]> directoryData = [];
         private uint nextCluster = FatVolume.RootCluster;
+        private long used; // clusters
         private int leftOut;
 
-        internal FolderMedium(string path, bool readOnly) : base(path)
+        // size: what the stick says it holds, in bytes. More files than that make it larger.
+        internal FolderMedium(string path, bool readOnly, long size) : base(path)
         {
             if (!Directory.Exists(Path)) throw new DirectoryNotFoundException("Folder not found: " + Path);
             ReadOnly = readOnly || !Writable();
             if (!ReadOnly) KeepRemains();
-            root = new Node { Directory = true, HostName = Path, OnHost = true, Name = "" };
+            long sectors = Math.Min(size / SectorSize, uint.MaxValue);
             List<Node> all = [];
-            Scan(root, all);
-            uint used = nextCluster - FatVolume.RootCluster, size = SmallestVolume;
-            while (size < used + FreeRoom && size < LargestVolume) size *= 2;
-            volume = new FatVolume(Math.Min(size, LargestVolume), PerCluster);
+            while (true)
+            {
+                volume = FatVolume.Fit(sectors);
+                root = new Node { Directory = true, HostName = Path, OnHost = true, Name = "" };
+                Scan(root, all);
+                if (used <= volume.Clusters) break;
+                // Larger, with a quarter free. Larger clusters may take more, so the files are laid out anew.
+                if (sectors == uint.MaxValue) throw new IOException("More than a FAT32 stick holds: " + Path);
+                long needed = used * PerCluster;
+                do sectors = Math.Min(sectors * 2, uint.MaxValue); while (sectors < uint.MaxValue && sectors / 4 * 3 < needed);
+                all.Clear();
+                (nextCluster, used, leftOut) = (FatVolume.RootCluster, 0, 0);
+            }
+            if (sectors != size / SectorSize && size / SectorSize <= uint.MaxValue)
+                ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"[USB] The files need more room than the selected {size >> 20} MB: the stick is {sectors >> 11} MB.");
             table = new uint[volume.FatSectors * (SectorSize / 4)];
             table[0] = 0x0FFFFFF8;
             table[1] = FatVolume.EndOfChain;
@@ -76,11 +88,11 @@ namespace PX86.PS2Emulator.HWController
                 foreach (Run run in node.Runs)
                     for (uint i = 0; i < run.Count; i++)
                         table[run.Start + i] = i + 1 < run.Count ? run.Start + i + 1 : FatVolume.EndOfChain;
-            head = volume.Head(volume.Clusters - used, nextCluster);
-            Sectors = volume.Sectors;
+            head = volume.Head(volume.Clusters - (uint)used, nextCluster);
+            Sectors = sectors;
             known = all;
             extents = Extents(all);
-            UnwrittenStamp = Describe(all);
+            UnwrittenStamp = Describe(all) + " " + Sectors;
             if (leftOut != 0)
                 ConsoleOutput.PrintLine(ConsoleColor.Yellow, $"[USB] Not on the stick, as FAT32 has no room for them: {leftOut} (a file ends at 4 GB)");
         }
@@ -122,19 +134,20 @@ namespace PX86.PS2Emulator.HWController
             }
             byte[][] shortNames = FatVolume.ShortNames(names);
             for (int i = 0; i < names.Count; i++) directory.Children[i].ShortName = shortNames[i];
-            Allocate(directory, (uint)(entries * FatVolume.EntrySize + ClusterSize - 1) / ClusterSize);
+            Allocate(directory, (uint)((entries * FatVolume.EntrySize + ClusterSize - 1) / ClusterSize));
             foreach (Node node in directory.Children)
             {
                 if (node.Directory) { Scan(node, all); continue; }
                 all.Add(node);
-                Allocate(node, (uint)(((ulong)node.Size + ClusterSize - 1) / ClusterSize));
+                Allocate(node, (uint)(((long)node.Size + ClusterSize - 1) / ClusterSize));
             }
         }
 
         private void Allocate(Node node, uint count)
         {
-            if (count == 0) return;
-            if (nextCluster + (ulong)count > LargestVolume) throw new IOException("More than a FAT32 stick holds: " + Path);
+            used += count;
+            // Without room the volume grows, and all is laid out again.
+            if (count == 0 || used > volume.Clusters) return;
             node.First = nextCluster;
             node.Runs.Add(new Run(nextCluster, count));
             nextCluster += count;

@@ -48,6 +48,7 @@ namespace PX86.Menus.ConsoleSettings
             public string DefaultFolder = string.Empty;
             public bool ExpansionPack;
             public int DefaultNumber;
+            public int DropdownWidth = 303;
             public int PadPort = -1;
             public int Maximum = 100;
             public int Top = -1;
@@ -139,10 +140,10 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         // Collapsed selector. Section headers are display-only; no value is written for them.
-        protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null)
+        protected void Dropdown(string key, string label, string initial, string[] options, string[]? headers = null, Func<bool>? enabled = null, int width = 303)
         {
             Register(key, initial);
-            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, Options = options, GroupHeaders = headers ?? [], EnabledWhen = enabled });
+            AddRow(new Row { Type = Kind.Dropdown, DropdownWidth = width, Key = key, Label = label, Options = options, GroupHeaders = headers ?? [], EnabledWhen = enabled });
         }
 
         protected void Dropdown(string key, string label, string initial, Func<string[]> options, string[]? headers = null)
@@ -161,7 +162,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             Register(key, initial);
             Register(listKey, string.Empty);
-            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options, Callback = add, Hint = addLabel });
+            AddRow(new Row { Type = Kind.Dropdown, Key = key, Label = label, OptionsProvider = options, DropdownWidth = 225, Callback = add, Hint = addLabel });
         }
 
         protected void NumberPair(string leftKey, string rightKey, string label, int leftDefault, int rightDefault, Func<bool>? enabled = null)
@@ -556,7 +557,7 @@ namespace PX86.Menus.ConsoleSettings
         private static string[] DropOptions(Row row) => row.OptionsProvider?.Invoke() ?? row.Options;
 
         private static UIRect DropdownFieldBounds(Row row, float y) =>
-            new(InputX, y + 4, row.Callback == null ? 303 : 225, 25);
+            new(InputX, y + 4, row.DropdownWidth, 25);
 
         private UIRect DropdownPopupBounds(Row row, int count)
         {
@@ -565,7 +566,7 @@ namespace PX86.Menus.ConsoleSettings
             float top = y + 31;
             if (top + height > ContentBounds.Y + ContentBounds.Height) top = y - height - 2;
             top = Math.Clamp(top, ContentBounds.Y, ContentBounds.Y + ContentBounds.Height - height);
-            return new UIRect(InputX, top, row.Callback == null ? 303 : 225, height);
+            return new UIRect(InputX, top, row.DropdownWidth, height);
         }
 
         private void OpenDropdown(Row row)

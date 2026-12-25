@@ -501,13 +501,14 @@ namespace PX86.PS2Emulator
                     ConsoleOutput.PrintLine(ConsoleColor.Red, "Host directory not found: " + hostPath);
             }
 
-            if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_storage_mode", "usb_storage_read_only"))
+            if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_storage_mode", "usb_storage_size", "usb_storage_read_only"))
                 Usb.Configure(Enabled(values, "usb_keyboard_enabled", true),
                     AbsolutePath(Setting(values, "usb_storage_path")),
                     Setting(values, "usb_storage_mode", "Folder Mode") == "Folder Mode",
+                    (long)Playstation2.SizeOf(Setting(values, "usb_storage_size", "1 GB"), "1 GB"),
                     Enabled(values, "usb_storage_read_only"), running || paused);
 
-            if (Changed(values, "dev9_network_enabled", "dev9_hdd_mode", "dev9_hdd_path"))
+            if (Changed(values, "dev9_network_enabled", "dev9_hdd_mode", "dev9_hdd_path", "dev9_hdd_size"))
             {
                 bool network = Enabled(values, "dev9_network_enabled", true);
                 string hddPath = AbsolutePath(Setting(values, "dev9_hdd_path"));
@@ -516,7 +517,7 @@ namespace PX86.PS2Emulator
                 if (hddPath.Length != 0)
                 {
                     if (Setting(values, "dev9_hdd_mode", "Folder Mode") == "Folder Mode")
-                        hw.dev9.AttachHddFolder(hddPath);
+                        hw.dev9.AttachHddFolder(hddPath, (uint)(Playstation2.SizeOf(Setting(values, "dev9_hdd_size", "40 GB"), "") / 512));
                     else
                         hw.dev9.AttachHddImage(hddPath);
                 }

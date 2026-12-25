@@ -131,6 +131,28 @@ namespace PX86.PS2Emulator.HWController
             Valid = true;
         }
 
+        public void Resize(uint totalSectors)
+        {
+            System.Span<byte> word = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(word, totalSectors);
+            stream.Position = 4;
+            stream.Write(word);
+            UpdateResident(4, word);
+            stream.Flush(true);
+            TotalSectors = totalSectors;
+            Release();
+        }
+
+        // The size of the drive in a folder, 0 when there is none.
+        internal static uint SizeOf(string path)
+        {
+            if (!File.Exists(path)) return 0;
+            using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            System.Span<byte> header = stackalloc byte[8];
+            return file.ReadAtLeast(header, 8, throwOnEndOfStream: false) == 8 && BinaryPrimitives.ReadUInt32LittleEndian(header) == Magic
+                ? BinaryPrimitives.ReadUInt32LittleEndian(header[4..]) : 0;
+        }
+
         public bool Read(uint sector, System.Span<byte> data)
         {
             if (!records.TryGetValue(sector, out long offset)) return false;

@@ -187,7 +187,7 @@ namespace PX86.PS2Emulator.HWController
             ResetIdleState();
         }
 
-        public void AttachFolder(string path, uint totalSectors = DefaultTotalSectors)
+        public void AttachFolder(string path, uint totalSectors = 0)
         {
             if (string.IsNullOrWhiteSpace(path))
             {

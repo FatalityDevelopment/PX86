@@ -56,11 +56,13 @@ namespace PX86.Menus.ConsoleSettings
         usb_headset_enabled = 0
         usb_storage_mode = Folder Mode
         usb_storage_path = Devices/Consoles/Playstation 2/Mass_Storage/mass0
+        usb_storage_size = 1 GB
         usb_storage_read_only = 0
         dev9_network_enabled = 1
         dev9_internal_dns_enabled = 1
         dev9_hdd_mode = Folder Mode
         dev9_hdd_path = Devices/Consoles/Playstation 2/HardDrives/hdd0
+        dev9_hdd_size = 40 GB
         mc0_mode = Folder Mode
         mc0_path = Devices/Consoles/Playstation 2/MemoryCards/mc0
         mc1_mode = Folder Mode
@@ -164,6 +166,20 @@ namespace PX86.Menus.ConsoleSettings
             return 0;
         }
 
+        // What a folder used as a stick or as a hard drive says it holds. An image has its own
+        // size.
+        public static readonly string[] StickSizes = ["128 MB", "256 MB", "512 MB", "1 GB"];
+        public static readonly string[] DiskSizes = ["8 GB", "20 GB", "40 GB", "80 GB"];
+
+        // The bytes one of these names; anything else counts as the other size given, 0 for none.
+        public static ulong SizeOf(string value, string otherwise)
+        {
+            foreach (string known in (System.ReadOnlySpan<string>)[value, otherwise])
+                if (System.Array.IndexOf(StickSizes, known) >= 0 || System.Array.IndexOf(DiskSizes, known) >= 0)
+                    return ulong.Parse(known.AsSpan(0, known.Length - 3)) << (known[^2] == 'G' ? 30 : 20);
+            return 0;
+        }
+
         public Playstation2() : base(Console,"PlayStation 2 Settings")
         {
             // All controller coordinates are relative to the same 456-unit content pane.
@@ -219,6 +235,7 @@ namespace PX86.Menus.ConsoleSettings
             Toggle("usb_headset_enabled","Headset",enabled: () => false);
             Choice("usb_storage_mode","Mass Storage Mode","Folder Mode",["Folder Mode", "Image Mode"]);
             PathChoice("usb_storage_path","Mass Storage","usb_storage_mode",defaultFolder: "Mass_Storage");
+            Dropdown("usb_storage_size","Mass Storage Size","1 GB",StickSizes,enabled: () => Is("usb_storage_mode","Folder Mode"),width: 80);
             Toggle("usb_storage_read_only","Mass Storage Write Protection");
 
             Section("DEV9");
@@ -226,6 +243,7 @@ namespace PX86.Menus.ConsoleSettings
             Toggle("dev9_internal_dns_enabled","Internal DNS",enabled: () => IsOn("dev9_network_enabled"));
             Choice("dev9_hdd_mode","Hard Drive Mode","Folder Mode",["Folder Mode", "Image Mode"]);
             PathChoice("dev9_hdd_path","Hard Drive","dev9_hdd_mode",defaultFolder: "HardDrives");
+            Dropdown("dev9_hdd_size","Hard Drive Size","40 GB",DiskSizes,enabled: () => Is("dev9_hdd_mode","Folder Mode"),width: 80);
 
             Section("Memory Cards");
             Choice("mc0_mode","Slot 1 Mode","Folder Mode",["Folder Mode", "Image Mode"]);

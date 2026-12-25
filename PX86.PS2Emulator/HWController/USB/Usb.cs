@@ -17,7 +17,7 @@ namespace PX86.PS2Emulator.HWController
         internal static void RestoreKeyboardAttachment(bool connected) => KeyboardInserted = connected;
 
         internal static readonly UsbStorage Storage = new();
-        private static (string Path, bool Folder, bool ReadOnly) storageSetting = ("", false, false);
+        private static (string Path, bool Folder, long Size, bool ReadOnly) storageSetting = ("", false, 0, false);
         private static int replugFrames;
 
         // The device in a root port, null when the port is empty.
@@ -25,11 +25,12 @@ namespace PX86.PS2Emulator.HWController
             ? KeyboardInserted ? Keyboard : null
             : Storage.Medium != null && replugFrames == 0 ? Storage : null;
 
+        // storageSize: what a folder reports; an image has its own.
         // live: the console is switched on. Otherwise the stick is opened when it is.
-        public static void Configure(bool keyboardInserted, string storagePath, bool storageFolder, bool storageReadOnly, bool live)
+        public static void Configure(bool keyboardInserted, string storagePath, bool storageFolder, long storageSize, bool storageReadOnly, bool live)
         {
             KeyboardInserted = keyboardInserted;
-            var setting = (storagePath, storageFolder, storageReadOnly);
+            var setting = (storagePath, storageFolder, storageFolder ? storageSize : 0, storageReadOnly);
             if (setting != storageSetting)
             {
                 CloseStorage();
@@ -48,7 +49,7 @@ namespace PX86.PS2Emulator.HWController
             if (storageSetting.Path.Length == 0) return;
             try
             {
-                StorageMedium medium = storageSetting.Folder ? new FolderMedium(storageSetting.Path, storageSetting.ReadOnly)
+                StorageMedium medium = storageSetting.Folder ? new FolderMedium(storageSetting.Path, storageSetting.ReadOnly, storageSetting.Size)
                     : new ImageMedium(storageSetting.Path, storageSetting.ReadOnly);
                 Storage.Insert(medium);
                 replugFrames = delay;

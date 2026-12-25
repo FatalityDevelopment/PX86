@@ -32,7 +32,7 @@ namespace PX86.PS2Emulator.HWController
         internal static FatVolume Fit(long sectors)
         {
             uint perCluster = 1;
-            while (perCluster < 64 && sectors / perCluster > 0x40000) perCluster *= 2;
+            while (perCluster < 64 && sectors / perCluster > 0x20000) perCluster *= 2;
             uint clusters = (uint)Math.Min((sectors - HeadSectors) / perCluster, 0x0FFFFFF0);
             FatVolume volume = new(clusters, perCluster);
             while (volume.Sectors > sectors) volume = new(clusters -= (uint)Math.Max(1, (volume.Sectors - sectors + perCluster - 1) / perCluster), perCluster);

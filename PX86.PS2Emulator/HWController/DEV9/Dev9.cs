@@ -257,7 +257,8 @@ namespace PX86.PS2Emulator.HWController
             ResetSpeedRuntimeState(clearFifo: true);
         }
 
-        public void AttachHddFolder(string path, uint totalSectors = DefaultTotalSectors)
+        // totalSectors: the size the drive reports; 0 keeps the one it has.
+        public void AttachHddFolder(string path, uint totalSectors = 0)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
@@ -346,7 +347,7 @@ namespace PX86.PS2Emulator.HWController
             instance.AttachHdd(clearSectors);
         }
 
-        public static void AttachHddFolderStatic(string path, uint totalSectors = DefaultTotalSectors)
+        public static void AttachHddFolderStatic(string path, uint totalSectors = 0)
         {
             instance.AttachHddFolder(path, totalSectors);
         }
