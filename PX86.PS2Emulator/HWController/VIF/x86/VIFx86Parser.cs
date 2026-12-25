@@ -365,7 +365,10 @@ namespace PX86.PS2Emulator.HWController
             x.Cmp32Imm(RDX, 0);
             exits.Add(x.JnzRel32Placeholder());
             // A run of them (padding): each rewrites everything the one before it left, so only
-            // the last is decoded. A NOP with the I bit ends the run.
+            // the last is decoded. A NOP with the I bit is taken alone: VIF stalls right after it,
+            // with the padding still waiting and nothing past it asked of the DMA.
+            x.CmpMem32Imm8(RBP, SpillIBit, -1);
+            int nopStalls = x.JnzRel32Placeholder();
             int nopRun = x.Position;
             x.MovReg32Reg32(RDX, RDI); x.Add32Imm(RDX, 1);
             x.Cmp32RegReg(RDX, R12);
@@ -378,6 +381,7 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(x.JmpRel32Placeholder(), nopRun);
             x.PatchRel32(nopLast, x.Position);
             x.PatchRel32(nopNext, x.Position);
+            x.PatchRel32(nopStalls, x.Position);
             EmitSlot(x, R15, RDI, 0, R10);
             EmitDecode(x);
             x.Add32Imm(RDI, 1);

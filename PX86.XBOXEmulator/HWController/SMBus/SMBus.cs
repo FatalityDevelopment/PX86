@@ -59,10 +59,6 @@ namespace PX86.XBOXEmulator.HWController
         public readonly byte[] EEPROM = new byte[256];
         public bool EEPROMReady, EEPROMDirty;
         internal uint EEPROMWrites;
-        internal string ReadDebugState() =>
-            $"SMBus EEPROMReady={EEPROMReady} status={status:X2} control={control:X2} remaining={remaining} last={LastAddress:X2}/{LastCommand:X2}/{LastData:X4}/{LastStatus:X2} " +
-            $"watchdogPassed={smc.WatchdogPassed} resetOnEject={smc.ResetOnEject} EEPROMDirty={EEPROMDirty} writes={EEPROMWrites}\nSMBus failures (address/command/control:count): " +
-            string.Join(" ", FailedCommands.OrderBy(p => p.Key).Select(p => $"{p.Key >> 16:X2}/{(p.Key >> 8) & 255:X2}/{p.Key & 255:X2}:{p.Value}"));
         public void Reset(bool cold = true)
         {
             status = control = address = command = AuxControl = 0;

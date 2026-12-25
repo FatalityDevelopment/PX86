@@ -246,31 +246,6 @@ namespace PX86.XBOXEmulator.HWController
             }
             return 1;
         }
-        // Debugger only: read the actual DMA descriptor and PCM ring without
-        // changing playback position or issuing a guest MMIO access.
-        internal string ReadAudioState()
-        {
-            string ChannelState(Channel c, string name)
-            {
-                string text = $"{name}: BDL={c.BDL:X8} CIV={c.CIV} LVI={c.LVI} PIV={c.PIV} CR={c.Control:X2} SR={c.Status:X4} PICB={c.Count} address={c.Address:X8} loaded={c.Loaded} end={c.End}";
-                uint descriptor = c.BDL + (uint)c.CIV * 8;
-                if (descriptor < c.BDL || descriptor > Memory.RAM.SIZE_RAM - 8) return text;
-                byte* mem = (byte*)ram.MainAddress;
-                uint address = *(uint*)(mem + descriptor) & ~1u, flags = *(uint*)(mem + descriptor + 4);
-                int count = (ushort)flags;
-                int peak = 0, nonzero = 0;
-                if ((ulong)address + (uint)count * 2 <= Memory.RAM.SIZE_RAM)
-                    for (int i = 0; i < count; i++)
-                    {
-                        int v = *(short*)(mem + address + i * 2);
-                        if (v != 0) nonzero++;
-                        peak = Math.Max(peak, Math.Abs(v));
-                    }
-                return text + $"\n  descriptor={descriptor:X8} buffer={address:X8} flags={flags:X8} nonzero={nonzero}/{count} peak={peak}";
-            }
-            return $"ACI link={linkReady} busmaster={(pci.AC97Command & 4) != 0} global={control:X8}/{GlobalStatus:X8} digital={digitalControl:X8}\n" +
-                ChannelState(pcm, "PCM") + "\n" + ChannelState(spdif, "SPDIF");
-        }
         public int Advance(int cycles)
         {
             if (!linkReady || (pci.AC97Command & 4) == 0 || ((pcm.Control | spdif.Control) & 1) == 0) return 0;

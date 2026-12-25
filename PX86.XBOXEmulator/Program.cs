@@ -456,12 +456,6 @@ namespace PX86.XBOXEmulator
             GameConsole.Audio.Stop();
             paused = true;
             SavePersistentState(true);
-            // Capture the stopped CPU once, on the Pause command or a pausing breakpoint.
-            ConsoleOutput.PrintLine(ConsoleColor.Yellow,
-                $"Xbox PC={cpu.PC:X8} EIP={cpu.EIP:X8} clocks={cpu.TotalCycles} retired={cpu.RetiredInstructions} EFLAGS={cpu.EFLAGS:X8}\n" +
-                $"EAX={cpu.GPr[0]:X8} ECX={cpu.GPr[1]:X8} EDX={cpu.GPr[2]:X8} EBX={cpu.GPr[3]:X8} ESP={cpu.GPr[4]:X8} EBP={cpu.GPr[5]:X8} ESI={cpu.GPr[6]:X8} EDI={cpu.GPr[7]:X8}\n" +
-                $"CR0={cpu.CR0:X8} CR3={cpu.CR3:X8} CR4={cpu.CR4:X8} VBS={hw.gpu.VBlankStartCount} SMBus={hw.smbus.CompletedTransfers}/{hw.smbus.FailedTransfers}");
-            ReadDebugState();
             return 0;
         }
 

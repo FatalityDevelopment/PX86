@@ -17,7 +17,6 @@ namespace PX86.XBOXEmulator.HWController
             gpeStatus |= bits;
             pic.SetInterrupt(PIC.IRQ.LPC, IRQ);
         }
-        internal string ReadDebugState() => $"LPC PM timer={timer:X8} status={pmStatus:X4} enable={pmEnable:X4} control={pmControl:X4} GPE={gpeStatus:X4}/{gpeEnable:X4} global={GlobalStatus:X4}/{globalEnable:X4}/{globalControl:X4}";
 
         // PM28 is a summary of enabled sources plus independently latched events.
         // The bit layout here follows the related AMD-766 PM register map;

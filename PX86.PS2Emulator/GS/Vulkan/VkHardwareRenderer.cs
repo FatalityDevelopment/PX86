@@ -10514,6 +10514,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (!cachedTrackPrimitiveSpans)
                 return;
 
+            if (batchPrimitiveCount == 0 && cachedTexHazardPossible && !currentCfg.UseUV)
+                RecordSelfReadCorners(in a, in b, in c, vertexCount);
+
             // Spans are in bound-target pixels, like the batch bounds (TrackBatchVertex).
             int ox = boundOffsetX << 4, oy = boundOffsetY << 4;
             int ax = a.X + ox, ay = a.Y + oy, bx = b.X + ox, by = b.Y + oy, cx = c.X + ox, cy = c.Y + oy;
@@ -12494,6 +12497,113 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return true;
         }
 
+        // The bound-target pixels the batch's self-sampled texels lie on (SelfReadMeetsOwnWrites).
+        private int selfReadX0, selfReadY0, selfReadX1, selfReadY1;
+
+        // The texel under each corner of the batch's first primitive when its coordinates are STQ
+        // and it may sample its own target (RecordBatchPrimitive). selfStqFlat: one Q all over,
+        // so the texel moves in a straight line between the corners.
+        private float selfStqU0, selfStqV0, selfStqU1, selfStqV1, selfStqU2, selfStqV2;
+        private bool selfStqFlat;
+
+        private void RecordSelfReadCorners(in VkHwVertex a, in VkHwVertex b, in VkHwVertex c, int vertexCount)
+        {
+            float width = 1 << (int)((currentCfg.Tex0 >> 26) & 0xFUL), height = 1 << (int)((currentCfg.Tex0 >> 30) & 0xFUL);
+            selfStqFlat = a.Q > 0f && (vertexCount < 2 || b.Q == a.Q) && (vertexCount < 3 || c.Q == a.Q);
+            selfStqU0 = a.S / a.Q * width; selfStqV0 = a.T / a.Q * height;
+            selfStqU1 = b.S / b.Q * width; selfStqV1 = b.T / b.Q * height;
+            selfStqU2 = c.S / c.Q * width; selfStqV2 = c.T / c.Q * height;
+        }
+
+        // Does the one primitive of this batch, sampling its own target, read pixels it also
+        // writes other than each its own? (drawX0.. = the pixels it writes, exclusive at the end.)
+        private bool SelfReadMeetsOwnWrites(in VkDrawConfig cfg, uint texPsm, bool mipMapped, int sourceX, int sourceY,
+            int drawX0, int drawY0, int drawX1, int drawY1)
+        {
+            int texW = 1 << (int)((cfg.Tex0 >> 26) & 0xFUL), texH = 1 << (int)((cfg.Tex0 >> 30) & 0xFUL);
+            uint wrapU = (uint)(cfg.Clamp & 3UL), wrapV = (uint)((cfg.Clamp >> 2) & 3UL);
+            int minU = (int)((cfg.Clamp >> 4) & 1023UL), maxU = (int)((cfg.Clamp >> 14) & 1023UL);
+            int minV = (int)((cfg.Clamp >> 24) & 1023UL), maxV = (int)((cfg.Clamp >> 34) & 1023UL);
+
+            // The filter the fragment stage picks (UseLinearFilter): MMIN only with a mip range,
+            // by a level that varies over the primitive unless it is fixed.
+            bool linear = ((cfg.Tex1 >> 5) & 1UL) != 0UL;
+            if (((cfg.Tex1 >> 2) & 7UL) != 0UL)
+            {
+                uint mmin = (uint)((cfg.Tex1 >> 6) & 7UL);
+                bool minLinear = mmin == 1u || mmin == 4u || mmin == 5u;
+                bool fixedLevel = cfg.UseUV || (cfg.Tex1 & 1UL) != 0UL;
+                int k = (int)((uint)(cfg.Tex1 >> 32) << 20) >> 20;
+                linear = !fixedLevel ? linear || minLinear : k > 0 ? minLinear : linear;
+            }
+
+            bool texelIsPixel = !mipMapped &&
+                (IsHighLanePsm(texPsm) || PsmBitsPerPixel(texPsm) == PsmBitsPerPixel(boundColor.Psm));
+            selfReadX0 = selfReadY0 = 0;
+            selfReadX1 = boundColor.Width;
+            selfReadY1 = boundColor.Height;
+            if (!texelIsPixel)
+                return true;
+
+            bool bounded = batchBoundsValid && (cfg.UseUV || !batchStqUnbounded);
+            int margin = cfg.UseUV ? 0 : 16; // the host's float division and interpolation
+            TextureAxisRange(texW, batchMinU - margin, batchMaxU + margin, bounded, wrapU, minU, maxU, linear,
+                out int readX0, out int readX1);
+            TextureAxisRange(texH, batchMinV - margin, batchMaxV + margin, bounded, wrapV, minV, maxV, linear,
+                out int readY0, out int readY1);
+            selfReadX0 = sourceX + readX0;
+            selfReadY0 = sourceY + readY0;
+            selfReadX1 = sourceX + readX1;
+            selfReadY1 = sourceY + readY1;
+            if (!RectsOverlap(selfReadX0, selfReadY0, selfReadX1, selfReadY1, drawX0, drawY0, drawX1, drawY1))
+                return false;
+
+            bool sprite = cfg.PrimClass == 3u;
+            if (linear || !cachedTrackPrimitiveSpans || (!sprite && cfg.PrimClass != 2u))
+                return true;
+
+            ref readonly BatchPrimitiveSpan span = ref batchPrimitiveSpans[0];
+            double u0, v0, u1, v1, u2, v2;
+            if (cfg.UseUV)
+            {
+                u0 = span.RawU0 / 16.0; u1 = span.RawU1 / 16.0; u2 = span.RawU2 / 16.0;
+                v0 = span.RawV0 / 16.0; v1 = span.RawV1 / 16.0; v2 = span.RawV2 / 16.0;
+            }
+            else
+            {
+                if (!selfStqFlat || !cachedTexHazardPossible)
+                    return true;
+                u0 = selfStqU0; u1 = selfStqU1; u2 = selfStqU2;
+                v0 = selfStqV0; v1 = selfStqV1; v2 = selfStqV2;
+            }
+            return !AxisReadsOwnPixel(sprite, span.RawX0 / 16.0, span.RawX1 / 16.0, span.RawX2 / 16.0,
+                    u0 + sourceX, u1 + sourceX, u2 + sourceX, drawX0, drawX1 - 1,
+                    sourceX + (wrapU == 2u ? minU : 0), sourceX + (wrapU == 2u ? maxU : texW - 1), wrapU) ||
+                !AxisReadsOwnPixel(sprite, span.RawY0 / 16.0, span.RawY1 / 16.0, span.RawY2 / 16.0,
+                    v0 + sourceY, v1 + sourceY, v2 + sourceY, drawY0, drawY1 - 1,
+                    sourceY + (wrapV == 2u ? minV : 0), sourceY + (wrapV == 2u ? maxV : texH - 1), wrapV);
+        }
+
+        // Along one axis: does every pixel from first to last sample the texel lying on itself?
+        // p = the corners, t = the texels at them (in target pixels), low..high = the texels the
+        // wrap mode leaves where they are.
+        private static bool AxisReadsOwnPixel(bool sprite, double p0, double p1, double p2, double t0, double t1, double t2,
+            int first, int last, int low, int high, uint wrap)
+        {
+            if (wrap == 3u || first < low || last > high)
+                return false;
+            // Texel minus pixel changes linearly over the primitive: from 0 to under 1 at its
+            // ends, it is so everywhere between them.
+            if (!sprite)
+                return OnItself(t0 - p0) && OnItself(t1 - p1) && OnItself(t2 - p2);
+            if (p1 == p0)
+                return first == last && OnItself(t0 - first);
+            double slope = (t1 - t0) / (p1 - p0);
+            return OnItself(t0 + (first - p0) * slope - first) && OnItself(t0 + (last - p0) * slope - last);
+        }
+
+        private static bool OnItself(double texelMinusPixel) => texelMinusPixel >= 0.0 && texelMinusPixel < 1.0;
+
         // Compact channel-routing bits used by the GS texture-shuffle detector and
         // fragment shader. Keep these beside the detector so source-range edits to
         // target lookup cannot accidentally cut the support block away again.
@@ -13590,17 +13700,29 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // Non-overlap batches stay in one rendering instance. Dependency-wave
             // batches use the same live attachment, but insert an explicit GPU image
             // dependency between waves so later fragments observe earlier color writes.
+            // A primitive sampling its own target anywhere but at the pixel it writes reads the
+            // target as it was before it: live, a pixel could find its texel already written,
+            // depending on the order the GPU shades them in. The shadow holds it as it was. An
+            // earlier primitive's pixels are not in question: the batch was flushed there
+            // (FlushTextureReadAfterWriteHazardIfNeeded).
+            bool texFromShadow = texIsSelf && device.HasAttachmentFeedbackLoopLayout && batchPrimitiveCount == 1 &&
+                SelfReadMeetsOwnWrites(in drawCfg, flushTexPsm, mipMappedTexture, texSourceX, texSourceY,
+                    drawX0, drawY0, drawX1, drawY1);
+            bool texIsLive = texIsSelf && !texFromShadow;
             bool nativeFeedbackLoop = device.HasAttachmentFeedbackLoopLayout && !interlockDraw &&
-                (needsFeedback || texIsSelf);
+                (needsFeedback || texIsLive);
 
             // Only when a page this batch reads is stale, and then every stale tile: a pass stepping through the target a page per batch
             // then finds the pages of its later steps already current, and copies nothing.
             if (overlayIsSelf && (boundColor.ShadowImage == VkImage.Null || !boundColor.ShadowValid ||
                 boundColor.ShadowStaleIn(indexedReadX0, indexedReadY0, indexedReadX1, indexedReadY1)))
                 RefreshFeedbackShadow(0, 0, boundColor.Width, boundColor.Height);
+            if (texFromShadow && (boundColor.ShadowImage == VkImage.Null || !boundColor.ShadowValid ||
+                boundColor.ShadowStaleIn(selfReadX0, selfReadY0, selfReadX1, selfReadY1)))
+                RefreshFeedbackShadow(0, 0, boundColor.Width, boundColor.Height);
 
             VkImageView feedbackView = nativeFeedbackLoop ? boundColor.View : dummyView;
-            if ((needsFeedback || texIsSelf) && !fullFeedbackBarrier && !nativeFeedbackLoop && !interlockDraw)
+            if ((needsFeedback || texIsLive) && !fullFeedbackBarrier && !nativeFeedbackLoop && !interlockDraw)
             {
                 int feedbackX0 = drawX0;
                 int feedbackY0 = drawY0;
@@ -13637,12 +13759,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // ordered fixed-function blender, not as a sampled read.
             int feedbackReadX0 = int.MaxValue, feedbackReadY0 = int.MaxValue;
             int feedbackReadX1 = int.MinValue, feedbackReadY1 = int.MinValue;
-            if (needsFeedback || !texIsSelf)
+            if (needsFeedback || !texIsLive)
             {
                 feedbackReadX0 = drawX0; feedbackReadY0 = drawY0;
                 feedbackReadX1 = drawX1; feedbackReadY1 = drawY1;
             }
-            if (nativeFeedbackLoop && texIsSelf)
+            if (nativeFeedbackLoop && texIsLive)
             {
                 int selfTexW = (int)(ubo.TexWh & 0xFFFFu);
                 int selfTexH = (int)(ubo.TexWh >> 16);
@@ -13660,7 +13782,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 feedbackReadX1 = Math.Max(feedbackReadX1, texSourceX + sx1);
                 feedbackReadY1 = Math.Max(feedbackReadY1, texSourceY + sy1);
             }
-            bool feedbackDateOnly = needsFeedback && !texIsSelf;
+            bool feedbackDateOnly = needsFeedback && !texIsLive;
 
             // Destination-only feedback drawn as ordered waves (EmitOrderedNativeFeedbackWaves):
             // overlapping primitives, all recorded, and not the AFAIL two-pass ordering,
@@ -13781,8 +13903,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 : texOverlay != null
                     ? (overlayIsSelf ? boundColor.ShadowView : texOverlay.View)
                 : texSource == null ? dummyView :
-                    (texIsSelf ? (nativeFeedbackLoop ? boundColor.View : boundColor.ShadowView) : texSource.View);
-            VkImageLayout texLayout = texIsSelf && nativeFeedbackLoop
+                    (texIsSelf ? (nativeFeedbackLoop && texIsLive ? boundColor.View : boundColor.ShadowView) : texSource.View);
+            VkImageLayout texLayout = texIsLive && nativeFeedbackLoop
                 ? AttachmentFeedbackLoopLayout : VkImageLayout.General;
             VkDescriptorSet texSet = GetOrCreateRtTexSet(texView, linearFilter: false, texLayout);
             VkDescriptorSet feedbackSet = interlockDraw ? GetOrCreateInterlockSet(boundColor.View) :

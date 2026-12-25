@@ -26,9 +26,6 @@ namespace PX86.XBOXEmulator.HWController
         private long controlReports;
         private ulong lastSetup;
         private int lastSetupResult;
-        internal string ReadDebugState() =>
-            $"addr={Address} cfg={Configured} controlActive={controlActive} lastSetup(bytes LE)={lastSetup:X16} result={lastSetupResult} reports={InputReports} controlReports={controlReports}" +
-            (ports.Length == 0 ? string.Empty : $" ports {string.Join(" ", ports.Select((p, i) => $"{i + 1}:{p:X8}"))}");
         internal USBDevice(XidController pad)
         {
             this.pad = pad; children = []; ports = []; resets = []; hubDescriptor = [];

@@ -26,19 +26,6 @@ namespace PX86.XBOXEmulator.HWController
         private int failedCondition;
         private ulong failedSetup;
         private bool failedSetupValid;
-        internal string ReadDebugState()
-        {
-            string state = $"OHCI {irq} control={control:X8} command={command:X8} irq={interrupts:X8}/{enabled:X8} frame={frame:X4} HCCA={hcca:X8} " +
-                $"controlED={controlHead:X8}/{controlCurrent:X8} bulkED={bulkHead:X8}/{bulkCurrent:X8} periodicED={periodicCurrent:X8} done={doneHead:X8} DI={doneDelay} TD={CompletedTransfers} failed={FailedTransfers}\n" +
-                $"  root ports {string.Join(" ", ports.Select((p, i) => $"{i + 1}:{p:X8}"))}";
-            if (FailedTransfers != 0)
-                state += $"\n  last failed ED={failedEd:X8} flags={failedEdFlags:X8} TD={failedTd:X8} flags={failedTdFlags:X8} CBP={failedCbp:X8} BE={failedEnd:X8} CC={failedCondition}" +
-                    (failedSetupValid ? $" SETUP(bytes LE)={failedSetup:X16}" : string.Empty);
-            if (daughterboard != null && revision == 0xB2) state += "\n  daughterboard " + daughterboard.ReadDebugState();
-            if (controllerHub != null) state += "\n  pad hub " + controllerHub.ReadDebugState();
-            if (controller != null) state += "\n  XID " + controller.ReadDebugState();
-            return state;
-        }
         public long ControllerReports => controller?.InputReports ?? 0;
         public int ControllerAddress => controller?.Address ?? 0;
         public int ControllerConfigured => controller?.Configured ?? 0;

@@ -122,54 +122,6 @@ namespace PX86.XBOXEmulator.HWController
             }
             return 0;
         }
-        // Debugger-only inspection of both DSP FIFO0 physical scatter/gather rings.
-        internal string ReadAudioState()
-        {
-            var text = new System.Text.StringBuilder();
-            text.AppendLine($"APU SECTL={registers[0x2000 / 4]:X8} FECTL={registers[0x1100 / 4]:X8} ISTS={Pending:X8} IEN={registers[0x1004 / 4]:X8} XGSCNT={sampleCount} queued={queued} EP pending={epFramePending}");
-            text.AppendLine($"APU voice lists={registers[0x2054 / 4]:X4}/{registers[0x2060 / 4]:X4}/{registers[0x206C / 4]:X4}");
-            foreach (Processor dsp in new[] { gp, ep })
-            {
-                DMAState state = dspDMA[dsp.Global ? 0 : 1];
-                text.AppendLine($"{dsp.Name} PC={dsp.GlobalIndex:X6} retired={dsp.RetiredInstructions} reset={dsp.runState.ResetHeld} waiting={dsp.Waiting} active={dsp.runState.FrameActive} status={dsp.runState.FrameStatus:X8} DMA={state.Next:X6}/{state.Start:X6}/{state.Control:X6}/{state.Configuration:X6}");
-            }
-            int mixNonzero = 0, mixPeak = 0;
-            for (uint i = 0; i < 1024; i++)
-            {
-                gp.Read(0, 0x1400 + i, out uint word);
-                int sample = (int)(word << 8) >> 8;
-                if (sample != 0) mixNonzero++;
-                mixPeak = Math.Max(mixPeak, Math.Abs(sample));
-            }
-            text.AppendLine($"GP MIXBUF nonzero={mixNonzero}/1024 peak={mixPeak}");
-            for (int unit = 0; unit < 2; unit++)
-            {
-                uint table = registers[(0x2044 + unit * 8) / 4], max = registers[(0x20D8 + unit * 8) / 4];
-                int fifo = (0x3024 + unit * 0x1000) / 4;
-                uint start = registers[fifo] & 0xFFFFFF, end = registers[fifo + 1] & 0xFFFFFF;
-                uint cursor = registers[fifo + 2] & 0xFFFFFF;
-                text.Append($"\n{(unit == 0 ? "GP" : "EP")} FIFO0 table={table:X8} max={max:X8} base={start:X8} end={end:X8} cursor={cursor:X8}");
-                if (start >= end) continue;
-                byte* mem = (byte*)ram.MainAddress;
-                for (uint page = start >> 12; page <= (end - 1) >> 12 && page <= max && page < (start >> 12) + 16; page++)
-                {
-                    if (ReadRAM((ulong)table + 8ul * page, 4, out uint entry) < 0) break;
-                    uint address = entry & 0xFFFFF000;
-                    if (address > Memory.RAM.SIZE_RAM - 4096) break;
-                    int lo = (int)(Math.Max(start, page << 12) & 4095);
-                    int hi = (int)(Math.Min(end, (page + 1) << 12) - (page << 12));
-                    int peak = 0, nonzero = 0;
-                    for (int i = (lo + 1) & ~1; i + 1 < hi; i += 2)
-                    {
-                        int v = *(short*)(mem + address + i);
-                        if (v != 0) nonzero++;
-                        peak = Math.Max(peak, Math.Abs(v));
-                    }
-                    text.Append($"\n  SGE[{page}]={entry:X8} RAM={address:X8} nonzero={nonzero} peak={peak}");
-                }
-            }
-            return text.ToString();
-        }
         private int BootstrapDSP(Processor dsp)
         {
             // MCPX boot ROM transfers 2048 24-bit program words from scratch

@@ -15,16 +15,6 @@ namespace PX86.XBOXEmulator.HWController
         private ulong remainder;
         private byte port61;
         public PIT(PIC controller) { pic = controller; }
-        internal string ReadDebugState()
-        {
-            string[] state = new string[3];
-            for (int i = 0; i < 3; i++)
-            {
-                ref Counter c = ref counters[i];
-                state[i] = $"PIT{i} mode={c.Mode} reload={c.Reload} count={c.Count} gate={c.Gate} out={c.Output} running={c.Running} null={c.NullCount}";
-            }
-            return string.Join("\n", state);
-        }
         public void Reset()
         {
             Array.Clear(counters);
