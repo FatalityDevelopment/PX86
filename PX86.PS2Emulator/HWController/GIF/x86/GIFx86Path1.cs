@@ -232,6 +232,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ---- frame ----
             Mark(x, "frame");
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.SubRspImm32(40);

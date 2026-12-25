@@ -161,6 +161,7 @@ namespace PX86.PS2Emulator.HWController
             System.Runtime.InteropServices.NativeMemory.Clear(unpackShapes, ShapeEntries * 64);
 
             X64Emitter x = new X64Emitter();
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -FrameBytes);
@@ -1198,6 +1199,7 @@ namespace PX86.PS2Emulator.HWController
             var openExits = new System.Collections.Generic.List<int>();
             int openUnpackEntry = x.Position;
             Label(x, "open unpack");
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -FrameBytes);
@@ -1254,6 +1256,7 @@ namespace PX86.PS2Emulator.HWController
             // Returns 1 when it ran here (taken or latched again), 0 with the unit untouched.
             int retryEntry = x.Position;
             Label(x, "retry held");
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -FrameBytes);

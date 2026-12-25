@@ -416,6 +416,7 @@ namespace PX86.PS2Emulator.VU.VU1
 
         private static void EmitPrologue(X64Emitter x)
         {
+            x.Vzeroupper();
             for (int i = 0; i < Reg.Preserved.Length; i++)
             {
                 x.Push(Reg.Preserved[i]);

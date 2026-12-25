@@ -160,6 +160,7 @@ namespace PX86.PS2Emulator.VU.VU0
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitPrologue(X64Emitter x)
         {
+            x.Vzeroupper();
             for (int i = 0; i < Reg.Preserved.Length; i++)
             {
                 x.Push(Reg.Preserved[i]);

@@ -416,6 +416,7 @@ namespace PX86.PS2Emulator.EE
             // FrameBase+1080 is reserved exclusively for managed/HW callback continuations.
 
             // Windows x64: RCX=cycles. Preserve all state in nonvolatile registers.
+            x.Vzeroupper();
             x.Push(X64Reg.RBX); x.RecordUnwindPush(X64Reg.RBX);
             x.Push(X64Reg.RBP); x.RecordUnwindPush(X64Reg.RBP);
             x.Push(X64Reg.RSI); x.RecordUnwindPush(X64Reg.RSI);

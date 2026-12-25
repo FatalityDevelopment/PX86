@@ -85,6 +85,7 @@ namespace PX86.PS2Emulator.HWController
             // Sift up from the new last slot: R9 = heap, R10 = index, the item in
             // RAX (due), R11 (sequence), RDX (handler), R8 (state).
             int ePush = x.Position;
+            x.Vzeroupper();
             x.MovReg64Imm64(R9, (long)Ptr);
             x.Mov64(RAX, R9, HTick);
             x.Add64RegReg(RAX, RCX);                                     // due
@@ -155,6 +156,7 @@ namespace PX86.PS2Emulator.HWController
             x.Add64Imm(RAX, 1);
             x.MovMem64(R9, HTick, RAX);
             int eContinue = x.Position;
+            x.Vzeroupper();
             x.SubRspImm32(0x28);
             int loop = x.Position;
             x.MovReg64Imm64(R9, (long)Ptr);

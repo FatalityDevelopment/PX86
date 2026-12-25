@@ -106,6 +106,7 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(notLaunched, x.Position);
             }
 
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -QueueFrame);
@@ -398,6 +399,7 @@ namespace PX86.PS2Emulator.HWController
             // managed CheckQueueCore's (an open command, a pending interrupt, a queued start).
             // Called from the walk (SchedulerNative[5] set), it leaves [5] set.
             int passEntry = x.Position;
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -QueueFrame);
@@ -430,6 +432,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ---- void ResumeDeferred(): ResumeDeferredInput (FBRST.STC's resume) ----
             int resumeEntry = x.Position;
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -QueueFrame);

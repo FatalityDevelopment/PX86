@@ -2263,6 +2263,15 @@ namespace PX86.PS2Emulator.EE
         // Used only when the CPU and OS support AVX (UseAvx); the SSE forms stay the fallback.
         internal static readonly bool UseAvx = System.Runtime.Intrinsics.X86.Avx.IsSupported;
 
+        // Clears the upper halves of the vector registers. .NET code can call emitted code with
+        // them still in use, and until they are cleared every change between SSE and VEX
+        // instructions can cost many cycles. Every entry that leads to vector code starts with it.
+        public void Vzeroupper()
+        {
+            if (!UseAvx) return;
+            U8(0xC5); U8(0xF8); U8(0x77);
+        }
+
         private void VexPrefix(int map, int pp, byte reg, byte vvvv, bool rmHigh)
         {
             bool r = (reg & 8) != 0;

@@ -53,6 +53,7 @@ namespace PX86.PS2Emulator.HWController
             var done = new List<int>();
             var managed = new List<int>();
 
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.Add64Imm(X64Reg.RSP, -StoreFrame);

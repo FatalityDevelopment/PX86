@@ -241,6 +241,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // Match the proven EE dispatcher ABI. At entry RSP is 8 mod 16; eight
             // pushes leave it 8 mod 16 and the shared private frame restores 16-byte
             // alignment for every nested call.
+            x.Vzeroupper();
             x.Push(X64Reg.RBX); x.RecordUnwindPush(X64Reg.RBX);
             x.Push(X64Reg.RBP); x.RecordUnwindPush(X64Reg.RBP);
             x.Push(X64Reg.RSI); x.RecordUnwindPush(X64Reg.RSI);

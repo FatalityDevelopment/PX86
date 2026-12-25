@@ -528,6 +528,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         public void Ret() => U8(0xC3);
 
+        // Clears the upper halves of the vector registers. .NET code can call emitted code with
+        // them still in use, and until they are cleared every change between SSE and VEX
+        // instructions can cost many cycles. Every entry that leads to vector code starts with it.
+        public void Vzeroupper()
+        {
+            if (!System.Runtime.Intrinsics.X86.Avx.IsSupported) return;
+            U8(0xC5); U8(0xF8); U8(0x77);
+        }
+
         // CET shadow stack. RDSSPQ r64 (F3 REX.W 0F 1E /1) reads the shadow-stack pointer and
         // INCSSPQ r64 (F3 REX.W 0F AE /5) pops the low byte of r64 entries off it. Where shadow
         // stacks are not enabled both are no-ops: RDSSP leaves its register as it was.

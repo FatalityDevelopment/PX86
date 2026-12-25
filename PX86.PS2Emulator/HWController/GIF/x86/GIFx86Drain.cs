@@ -168,6 +168,7 @@ namespace PX86.PS2Emulator.HWController
             // ================= Drain =================
             core.Place(x);
             Mark(x, "drain");
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.SubRspImm32(CoreFrame);
@@ -664,6 +665,7 @@ namespace PX86.PS2Emulator.HWController
             // ================= Step =================
             int eStep = x.Position;
             Mark(x, "step");
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.SubRspImm32(CoreFrame);

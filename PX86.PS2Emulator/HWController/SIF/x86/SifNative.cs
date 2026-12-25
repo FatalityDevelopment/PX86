@@ -1233,6 +1233,7 @@ namespace PX86.PS2Emulator.HWController
             void Entry(string name, long block, Action body)
             {
                 entries[name] = x.Position;
+                x.Vzeroupper();
                 x.Push(RBX); x.Push(RSI); x.Push(RDI); x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
                 x.SubRspImm32(32);                                           // 8 + 56 + 32: aligned
                 x.MovReg64Imm64(R12, block);

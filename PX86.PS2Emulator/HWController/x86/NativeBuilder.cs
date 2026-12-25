@@ -830,6 +830,10 @@ namespace PX86.PS2Emulator.HWController.X86
 
         private static nint Install(ReadOnlySpan<byte> code, string description)
         {
+            // vzeroupper first: these are called straight from .NET code (X64Emitter.Vzeroupper).
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
+                code = (byte[])[0xC5, 0xF8, 0x77, .. code];
+
             nint memory = VirtualAlloc(
                 0,
                 (nuint)code.Length,

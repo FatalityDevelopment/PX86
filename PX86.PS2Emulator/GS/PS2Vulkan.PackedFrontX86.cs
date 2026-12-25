@@ -247,6 +247,7 @@ namespace PX86.PS2Emulator.GS
             var toFifo = new List<int>();
             int V = Pk.V;
 
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             // The one argument: RCX (Windows x64), RDI (System V).

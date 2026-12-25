@@ -73,6 +73,7 @@ namespace PX86.PS2Emulator.HWController
                 bool from = which == 0;
                 int b = from ? 0xD000 : 0xD400;
                 eHandler[which] = x.Position;
+                x.Vzeroupper();
                 x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
                 x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
                 x.SubRspImm32(PFrame);

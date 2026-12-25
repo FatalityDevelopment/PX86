@@ -100,6 +100,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ================= the handler =================
             int eHandler = x.Position;
+            x.Vzeroupper();
             x.Push(RBX); x.Push(RBP); x.Push(RSI); x.Push(RDI);
             x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.SubRspImm32(GFrame);

@@ -451,6 +451,7 @@ internal static unsafe class SmartV2Native
         // Public wrappers: RBX the catalog for the internal routine.
         int publishEntry = x.Position;
         labels.Add(("publish entry", publishEntry));
+        x.Vzeroupper();
         x.Push(RBX);
         x.MovReg64Imm64(RBX, (long)cat);
         x.PatchRel32(x.CallRel32Placeholder(), publish);
@@ -458,6 +459,7 @@ internal static unsafe class SmartV2Native
         x.Ret();
         int unpublishEntry = x.Position;
         labels.Add(("unpublish entry", unpublishEntry));
+        x.Vzeroupper();
         x.Push(RBX);
         x.MovReg64Imm64(RBX, (long)cat);
         x.PatchRel32(x.CallRel32Placeholder(), unpublish);
@@ -472,6 +474,7 @@ internal static unsafe class SmartV2Native
         const int L_KLo = 0x00, L_KHi = 0x04, L_First = 0x08, L_End = 0x0C;
         int completeEntry = x.Position;
         labels.Add(("complete upload", completeEntry));
+        x.Vzeroupper();
         {
             x.Push(RBX); x.Push(RSI); x.Push(RDI); x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
             x.SubRspImm32(frame);
@@ -726,6 +729,7 @@ internal static unsafe class SmartV2Native
         // ================= int EnsureFast(ECX pair) =================
         int ensureEntry = x.Position;
         labels.Add(("ensure entry", ensureEntry));
+        x.Vzeroupper();
         {
             x.Push(RBX); x.Push(RSI); x.Push(RDI); x.Push(R12); x.Push(R13); x.Push(R14);
             x.SubRspImm32(8);

@@ -210,6 +210,7 @@ namespace PX86.PS2Emulator.HWController
             void Entry(string name, Sub target, Action<X64Emitter> args = null)
             {
                 entries[name] = x.Position;
+                x.Vzeroupper();
                 x.Push(R14); x.Push(R15);
                 x.SubRspImm32(40);                                    // 8 + 16 + 40: aligned
                 x.MovReg64Imm64(R15, (long)Dmac_IOP.S);
