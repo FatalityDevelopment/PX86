@@ -1116,7 +1116,8 @@ uint ReadClut(uint idx)
 
     uint hi = g_clut[u_texSource.z + ((entry + 256u) & 0x3FFu)] & 0xFFFFu;
     uint p = lo | (hi << 16);
-    return cpsm == 0x01u ? Expand24Native(p) : p;
+    // A PSMCT24 palette is read like PSMCT32: its entries keep their own alpha, TEXA is not used.
+    return p;
 }
 
 uvec2 GetMipBaseWidth(uint level)
@@ -2498,7 +2499,8 @@ uint DecodeReadClut(uint idx)
 
     uint hi = g_clut[(entry + 256u) & 0x3FFu] & 0xFFFFu;
     uint p = lo | (hi << 16);
-    return p_cpsm == 0x01u ? DecodeExpand24(p) : p;
+    // A PSMCT24 palette is read like PSMCT32: its entries keep their own alpha, TEXA is not used.
+    return p;
 }
 
 void main()
