@@ -196,7 +196,6 @@ internal sealed record IsaAssembler(int Alignment, bool BigEndian, Func<string, 
 
     // +$05, -$1C
     private static string Signed(long value) => (value < 0 ? "-$" : "+$") + Math.Abs(value).ToString("X2");
-    private static string Digits(long value) => "$" + value.ToString(value > 0xFFFF ? "X6" : value > 0xFF ? "X4" : "X2");
 
     // A decimal number fits a field of either size.
     private static string Sm83(SourceAssembler.Symbol symbol) => symbol.Name switch
@@ -218,7 +217,7 @@ internal sealed record IsaAssembler(int Alignment, bool BigEndian, Func<string, 
         long value = symbol.Within(0, 0xFFFF);
         // JMP and JSR have no short address, and only these index a zero page address by Y.
         bool absolute = name is "jmp" or "jsr" || IndexedByY(symbol) && name is not ("ldx" or "stx" or "lax" or "sax");
-        return absolute ? "$" + value.ToString("X4") : Digits(value);
+        return absolute ? "$" + value.ToString("X4") : symbol.Digits(value);
     }
 
     private static bool IndexedByY(SourceAssembler.Symbol symbol) => symbol.After.Replace(" ", "").StartsWith(",y", StringComparison.OrdinalIgnoreCase);
@@ -228,12 +227,12 @@ internal sealed record IsaAssembler(int Alignment, bool BigEndian, Func<string, 
         string name = symbol.Name;
         if (name is "brl" or "per") return Signed(symbol.Distance(3, 1, 16));
         if (name[0] == 'b' && name is not ("bit" or "brk")) return Signed(symbol.Distance(2, 1, 8));
-        if (symbol.Hash) return Digits(symbol.Value < 0 ? (ushort)symbol.Within(-0x8000, 0) : symbol.Within(0, 0xFFFF));
+        if (symbol.Hash) return symbol.Digits(symbol.Value < 0 ? (ushort)symbol.Within(-0x8000, 0) : symbol.Within(0, 0xFFFF));
         if (name is "jsl" || name is "jml" && !symbol.Before.TrimEnd().EndsWith('[')) return "$" + symbol.Within(0, 0xFFFFFF).ToString("X6");
         // In the bank the instruction is in.
         if (name is "jmp" or "jsr" && !symbol.Before.TrimEnd().EndsWith('(') && symbol.Final && symbol.Value >> 16 == (long)(symbol.Pc >> 16)) return "$" + (symbol.Value & 0xFFFF).ToString("X4");
         if (name is "jmp" or "jsr" or "jml" or "pea" || IndexedByY(symbol) && symbol.Value <= 0xFF && name is not ("ldx" or "stx")) return "$" + symbol.Within(0, 0xFFFF).ToString("X4");
-        return Digits(symbol.Within(0, 0xFFFFFF));
+        return symbol.Digits(symbol.Within(0, 0xFFFFFF));
     }
 
     private static string Spc700Number(SourceAssembler.Symbol symbol)
@@ -247,7 +246,7 @@ internal sealed record IsaAssembler(int Alignment, bool BigEndian, Func<string, 
         long value = symbol.Within(0, 0xFFFF);
         // Only MOV to and from X indexes a direct page address by Y.
         bool absolute = name is "jmp" or "call" or "tset1" or "tclr1" || after.StartsWith("+y") && !(name == "mov" && (before == "x," || after == "+y,x"));
-        return absolute ? "$" + value.ToString("X4") : Digits(value);
+        return absolute ? "$" + value.ToString("X4") : symbol.Digits(value);
     }
 
     private static string SuperFxNumber(SourceAssembler.Symbol symbol) =>
@@ -291,8 +290,8 @@ internal static partial class Cdp
 internal sealed class SourceAssembler(IsaAssembler isa)
 {
     // A symbol or expression in an instruction. Bracketed: inside brackets with something else.
-    // Before, After: the operands as written, left and right of it.
-    internal readonly record struct Symbol(string Name, long Value, ulong Pc, bool Bracketed, bool Hash, bool Final, int Column, string Before, string After)
+    // Before, After: the operands as written, left and right of it. Least: the digits it must have.
+    internal readonly record struct Symbol(string Name, long Value, ulong Pc, bool Bracketed, bool Hash, bool Final, int Column, string Before, string After, int Least)
     {
         internal SourceException Error(string message) => new(Column, message);
         // From `origin` bytes past the instruction, to be a multiple of `step` in `bits` bits. While
@@ -304,8 +303,14 @@ internal sealed class SourceAssembler(IsaAssembler isa)
             if (distance % step != 0) throw Error("The target is not aligned");
             return distance >= -reach && distance < reach ? distance : throw Error("The target is too far");
         }
-        internal long Within(long least, long most, bool from = false) =>
-            !Final ? 0 : Value >= least && Value <= most ? from ? Value - least : Value : throw Error(from ? "The address is too far" : $"{Value} is out of range ({least} to {most})");
+        // While the addresses still move, the nearest there is: the size of an instruction can depend on it.
+        internal long Within(long least, long most, bool from = false)
+        {
+            if (Final && (Value < least || Value > most)) throw Error(from ? "The address is too far" : $"{Value} is out of range ({least} to {most})");
+            return Math.Clamp(Value, least, most) - (from ? least : 0);
+        }
+        // Two, four or six digits: the size of the address in the instruction.
+        internal string Digits(long value) => "$" + value.ToString("X" + Math.Max(Least, value > 0xFFFF ? 6 : value > 0xFF ? 4 : 2));
     }
 
     internal readonly record struct Operand(string Text, int Column);
@@ -317,7 +322,7 @@ internal sealed class SourceAssembler(IsaAssembler isa)
         internal int Column => column;
     }
 
-    private const int MaxBytes = 16 << 20, MaxMistakes = 1000, MaxPasses = 40;
+    private const int MaxBytes = 16 << 20, MaxMistakes = 1000, MaxPasses = 40, FreePasses = 10;
 
     // One statement.
     internal sealed class Line
@@ -329,6 +334,7 @@ internal sealed class SourceAssembler(IsaAssembler isa)
         internal string? Label;   // placed here
         internal string? Constant; // name = OperandText
         internal int Length;      // bytes, as of the last pass
+        internal Dictionary<int, int>? Digits; // of its numbers by column, as of the last pass
         internal Symbols Names = null!;
 
         internal long Value(Operand operand) => new Expression(operand.Text, operand.Column, this).Evaluate();
@@ -349,6 +355,7 @@ internal sealed class SourceAssembler(IsaAssembler isa)
         internal readonly Dictionary<string, long> Values = new();
         internal readonly List<(int Number, int Line, long Value)> Numeric = new();
         internal bool Final;
+        internal bool Growing; // Sizes that follow each other in a circle only settle when none shrinks again.
 
         internal long Find(string name, int column, Line line) => Values.TryGetValue(name, out long value) ? value
             : Final ? throw new SourceException(column, $"Unknown symbol '{name}'") : (long)line.Pc;
@@ -405,6 +412,7 @@ internal sealed class SourceAssembler(IsaAssembler isa)
                 break;
             }
             bool moved = false;
+            names.Growing = pass >= FreePasses;
             ulong at = 0; // bytes
             int numeric = 0;
             data.Clear();
@@ -432,8 +440,13 @@ internal sealed class SourceAssembler(IsaAssembler isa)
                     if (line.Mnemonic.Length == 0) continue;
                     byte[] bytes = line.Mnemonic[0] == '.' ? Data(line, at) : Instruction(line, at);
                     if (at + (ulong)bytes.Length > MaxBytes) throw line.Error("The output is too long");
-                    moved |= bytes.Length != line.Length;
-                    line.Length = bytes.Length;
+                    if (bytes.Length != line.Length)
+                    {
+                        // The labels behind it would be wrong.
+                        if (names.Final) throw line.Error("The length of the instruction does not settle");
+                        moved = true;
+                        line.Length = bytes.Length;
+                    }
                     if (names.Final) data.AddRange(bytes);
                 }
                 catch (SourceException error) when (names.Final)
@@ -525,7 +538,9 @@ internal sealed class SourceAssembler(IsaAssembler isa)
                 if (index.Length > 2 && index[^1] is 'x' or 'X' or 'y' or 'Y' && index[..^1].TrimEnd() is [.., '+'] left && !Mentions(index[^1..], line)) last = first + left.Length - 1;
                 int column = line.OperandColumn + start + first;
                 long value = line.Value(piece[first..last], column);
-                string number = isa.Number(new(line.Mnemonic, value, line.Pc, bracketed, hash, line.Names.Final, column, text[..(start + first)], text[(start + last)..]));
+                string number = isa.Number(new(line.Mnemonic, value, line.Pc, bracketed, hash, line.Names.Final, column, text[..(start + first)], text[(start + last)..],
+                    line.Names.Growing ? line.Digits?.GetValueOrDefault(column) ?? 0 : 0));
+                if (number[0] == '$') (line.Digits ??= new())[column] = number.Length - 1;
                 piece = piece[..first] + (hash && !number.StartsWith('#') ? "#" : "") + number + piece[last..];
             }
             result.Append(piece);
