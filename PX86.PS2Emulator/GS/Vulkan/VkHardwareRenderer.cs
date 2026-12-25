@@ -2106,6 +2106,66 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private int presentCount;
         private int appliedRenderLines;
 
+        // A batch that is one axis-aligned rectangle (a sprite, or two triangles): the texels its
+        // GS pixels read, bilinear neighbours included. The fragments above scale 1 past the last
+        // GS sample would otherwise blend in the texel after them, which a picture drawn in
+        // separately uploaded strips leaves holding other data: a line at every joint.
+        private void LimitToGsTexels(in VkDrawConfig cfg, ref DrawUbo ubo)
+        {
+            VkHwVertex* v = (VkHwVertex*)vertexRing.HostPointer(batchVertexOffset);
+            float texW = 1 << (int)((cfg.Tex0 >> 26) & 0xFUL), texH = 1 << (int)((cfg.Tex0 >> 30) & 0xFUL);
+            float q = v[0].Q;
+            int x0 = v[0].X, x1 = x0, y0 = v[0].Y, y1 = y0;
+            for (int i = 1; i < batchCount; i++)
+            {
+                x0 = Math.Min(x0, v[i].X); x1 = Math.Max(x1, v[i].X);
+                y0 = Math.Min(y0, v[i].Y); y1 = Math.Max(y1, v[i].Y);
+            }
+            float uAtX0 = float.NaN, uAtX1 = float.NaN, vAtY0 = float.NaN, vAtY1 = float.NaN;
+            for (int i = 0; i < batchCount; i++)
+            {
+                if (!cfg.UseUV && v[i].Q != q)
+                    return;
+                float tu = cfg.UseUV ? v[i].U / 16f : v[i].S / q * texW;
+                float tv = cfg.UseUV ? v[i].V / 16f : v[i].T / q * texH;
+                if (!SetEdge(v[i].X, x0, x1, tu, ref uAtX0, ref uAtX1) ||
+                    !SetEdge(v[i].Y, y0, y1, tv, ref vAtY0, ref vAtY1))
+                    return;
+            }
+            if (GsTexelRange(x0, x1, uAtX0, uAtX1, out float minU, out float maxU) &&
+                GsTexelRange(y0, y1, vAtY0, vAtY1, out float minV, out float maxV))
+            {
+                ubo.TexMinU = minU; ubo.TexMaxU = maxU;
+                ubo.TexMinV = minV; ubo.TexMaxV = maxV;
+            }
+
+            // False unless the vertex is on one of the two edges with that edge's coordinate.
+            static bool SetEdge(int p, int p0, int p1, float t, ref float at0, ref float at1)
+            {
+                ref float at = ref (p == p0 ? ref at0 : ref at1);
+                if (p != p0 && p != p1)
+                    return false;
+                if (float.IsNaN(at))
+                    at = t;
+                return MathF.Abs(at - t) < 1f / 64f;
+            }
+
+            // Centres of the first and last texel read by the GS samples in [p0, p1) (12.4).
+            static bool GsTexelRange(int p0, int p1, float t0, float t1, out float min, out float max)
+            {
+                min = max = 0f;
+                int first = (p0 + 15) & ~15, last = ((p1 + 15) & ~15) - 16;
+                if (last < first)
+                    return false;
+                float slope = (t1 - t0) / (p1 - p0);
+                float a = t0 + (first - p0) * slope, b = t0 + (last - p0) * slope;
+                // The GS takes the coordinate in 1/16 texel; the margin covers rounding.
+                min = MathF.Floor(MathF.Floor(MathF.Min(a, b) * 16f - 8.05f) / 16f) + 0.5f;
+                max = MathF.Ceiling(MathF.Floor(MathF.Max(a, b) * 16f - 7.95f) / 16f) + 0.5f;
+                return true;
+            }
+        }
+
         // Std140 mirror of the DrawConstants UBO in VkShaders.
         [StructLayout(LayoutKind.Sequential)]
         private struct DrawUbo
@@ -2136,6 +2196,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // shift (GS pixels).
             // z = sprites snap to the native pixels they cover (above scale 1).
             public float ResolutionScale, PointLineShift, SpriteSnap, ResolutionPad2;
+            // u_texRange: the texel coordinates a rectangle may sample (LimitToGsTexels).
+            public float TexMinU, TexMinV, TexMaxU, TexMaxV;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -12902,6 +12964,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 // sprite back to integer GS pixels throws away that geometry detail.
                 // Keep snapping only for detected pixel-exact texture-shuffle transfers.
                 SpriteSnap = 0f,
+                TexMinU = -1e9f, TexMinV = -1e9f, TexMaxU = 1e9f, TexMaxV = 1e9f,
                 RtScaleX = 2.0f / ViewportGsExtent(boundColor.Width),
                 RtScaleY = 2.0f / ViewportGsExtent(boundColor.Height),
                 ZScale = 1.0f / zmax,
@@ -13469,6 +13532,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             bool drawReadsClutInFragment = drawCfg.TextureEnabled &&
                 (liveHighLaneSource || (decoded == null && IsIndexedPsm(flushTexPsm)));
+            if (VkSurfaceCache.RenderScale > 1f && drawCfg.TextureEnabled && !mipMappedTexture &&
+                texSource == null && texOverlay == null && batchCount >= 4 && batchCount <= 6 &&
+                batchBoundsValid && !batchStqUnbounded && (drawCfg.Tex1 & 0x1E0UL) != 0UL)
+                LimitToGsTexels(in drawCfg, ref ubo);
             if (ubo.SpriteSnap != 0f)
             {
                 // The fragment stage measures a snapped sprite's corners from gl_FragCoord,

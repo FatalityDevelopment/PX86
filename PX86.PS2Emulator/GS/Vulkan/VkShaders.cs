@@ -47,6 +47,7 @@ layout(std140, set = 0, binding = 0) uniform DrawConstants {
     uvec4 u_dimx;      // x=DIMX lo32, y=DIMX hi32, zw=bound-target offset of a snapped sprite's corners
     uvec4 u_depth;     // x=ZPSM, y=fragment depth clamp, z=AA1 interior Z, w=shader write masks (bit 8 on; pass mask | AFAIL pass-2 mask << 4)
     vec4 u_resolution; // x=internal resolution scale (target images are their GS size times it), y=point/line centre shift, z=sprites snap to native pixels, w unused
+    vec4 u_texRange;   // xy..zw: texel coordinates a rectangle's own GS pixels reach (centres of the outermost texels they read)
 };
 #define GS_SCALE u_resolution.x
 // Image pixel px samples GS position px/GS_SCALE + 0.05/16 (at scale 1 the native sample
@@ -940,6 +941,9 @@ void main()
         int texH = int(u_tex0.w >> 16);
         vec4 tex;
 
+        // Above scale 1 the fragments past a rectangle's last GS sample would blend in a texel
+        // the GS never reads: the game may have left anything there.
+        uvTexel = clamp(uvTexel, u_texRange.xy, u_texRange.zw);
         tex = FastSampleImage(uvTexel, texW, texH, UseLinearFilter(v_stq.z));
 
         // Alpha stored as byte / 255 (target or decoded texture) to the 0x80 = 1.0 domain,
@@ -1665,6 +1669,8 @@ void main()
             vec2 d = vec2(GS_PIXEL_OF(gl_FragCoord.xy)) * GS_SCALE + vec2(0.5) - gl_FragCoord.xy;
             uvTexel += dFdx(uvTexel) * d.x + dFdy(uvTexel) * d.y;
         }
+        // Only the texels the rectangle's GS pixels read (as in the fast variant above).
+        uvTexel = clamp(uvTexel, u_texRange.xy, u_texRange.zw);
         vec4 tex;
         bool decodedMip = (u_clamp.w & 128u) != 0u;
         if (decodedMip || (u_clamp.w & 8u) == 0u)
