@@ -501,9 +501,11 @@ namespace PX86.PS2Emulator
                     ConsoleOutput.PrintLine(ConsoleColor.Red, "Host directory not found: " + hostPath);
             }
 
-            if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_headset_enabled"))
-                Usb.Configure(Enabled(values, "usb_keyboard_enabled", true), false, false,
-                    AbsolutePath(Setting(values, "usb_storage_path")));
+            if (Changed(values, "usb_keyboard_enabled", "usb_storage_path", "usb_storage_mode", "usb_storage_read_only"))
+                Usb.Configure(Enabled(values, "usb_keyboard_enabled", true),
+                    AbsolutePath(Setting(values, "usb_storage_path")),
+                    Setting(values, "usb_storage_mode", "Folder Mode") == "Folder Mode",
+                    Enabled(values, "usb_storage_read_only"), running || paused);
 
             if (Changed(values, "dev9_network_enabled", "dev9_hdd_mode", "dev9_hdd_path"))
             {
@@ -1413,6 +1415,7 @@ namespace PX86.PS2Emulator
             iop.SetInterpreterCaches(false);
             hw.sio2.memoryCards[0, 0].FlushDirectoryChanges();
             hw.sio2.memoryCards[1, 0].FlushDirectoryChanges();
+            Usb.CloseStorage();
             renderer.NoRender();
             hw.gif.ReleaseRingPages();
             KeyboardPad.ClearPressed();

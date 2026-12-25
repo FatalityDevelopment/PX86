@@ -56,6 +56,7 @@ namespace PX86.Menus.ConsoleSettings
         usb_headset_enabled = 0
         usb_storage_mode = Folder Mode
         usb_storage_path = Devices/Consoles/Playstation 2/Mass_Storage/mass0
+        usb_storage_read_only = 0
         dev9_network_enabled = 1
         dev9_internal_dns_enabled = 1
         dev9_hdd_mode = Folder Mode
@@ -218,6 +219,7 @@ namespace PX86.Menus.ConsoleSettings
             Toggle("usb_headset_enabled","Headset",enabled: () => false);
             Choice("usb_storage_mode","Mass Storage Mode","Folder Mode",["Folder Mode", "Image Mode"]);
             PathChoice("usb_storage_path","Mass Storage","usb_storage_mode",defaultFolder: "Mass_Storage");
+            Toggle("usb_storage_read_only","Mass Storage Write Protection");
 
             Section("DEV9");
             Toggle("dev9_network_enabled","Network Adapter");

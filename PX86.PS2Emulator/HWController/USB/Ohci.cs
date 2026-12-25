@@ -1,4 +1,5 @@
 using PX86;
+using System;
 using PX86.PS2Emulator.Memory;
 
 namespace PX86.PS2Emulator.HWController
@@ -262,13 +263,13 @@ namespace PX86.PS2Emulator.HWController
         private static void ResetRootHub()
         {
             StopFrames();
-            portResetFrames = 0;
+            Array.Clear(portResetFrames);
             regs[HcRhDescriptorA >> 2] = 0x00001202u;
             regs[HcRhDescriptorB >> 2] = 0;
             regs[HcRhStatus >> 2] = 0;
             regs[HcRhPortStatus1 >> 2] = BuildPortStatus(0);
             regs[HcRhPortStatus2 >> 2] = BuildPortStatus(1);
-            Usb.Keyboard.ResetBus();
+            for (int port = 0; port < 2; port++) Usb.Device(port)?.ResetBus();
             for (uint off = HcRhDescriptorA; off <= HcRhPortStatus2; off += 4)
                 MirrorToIopHw(off);
             if (((regs[HcRhPortStatus1 >> 2] | regs[HcRhPortStatus2 >> 2]) & PortConnected) != 0)
@@ -280,11 +281,13 @@ namespace PX86.PS2Emulator.HWController
             for (int port = 0; port < 2; port++)
             {
                 uint off = HcRhPortStatus1 + (uint)port * 4;
-                bool connected = Usb.IsRootPortConnected(port);
+                bool connected = Usb.Device(port) != null;
                 uint old = regs[off >> 2];
                 if (((old & PortConnected) != 0) == connected) continue;
-                regs[off >> 2] = (old & ~(PortConnected | PortEnabled | 0x14u)) | 0x10000u | (connected ? PortConnected : 0);
-                if (port == 0) Usb.Keyboard.ResetBus();
+                regs[off >> 2] = (old & ~(PortConnected | PortEnabled | 0x14u)) | 0x10000u | (connected ? PortConnected : 0) |
+                    ((old & PortEnabled) != 0 ? 0x20000u : 0);
+                portResetFrames[port] = 0;
+                Usb.Device(port)?.ResetBus();
                 RaiseInterrupt(0x40);
                 MirrorToIopHw(off);
             }
@@ -294,7 +297,7 @@ namespace PX86.PS2Emulator.HWController
         {
             uint status = PortPower;
 
-            if (Usb.IsRootPortConnected(port))
+            if (Usb.Device(port) != null)
                 status |= PortConnected | 0x10000u;
 
             return status;
@@ -322,7 +325,7 @@ namespace PX86.PS2Emulator.HWController
             if ((value & 0x10) != 0 && (current & (PortConnected | PortPower)) == (PortConnected | PortPower))
             {
                 current = (current | 0x10) & ~PortEnabled;
-                if (offset == HcRhPortStatus1) portResetFrames = 10;
+                portResetFrames[(offset - HcRhPortStatus1) >> 2] = 10;
             }
 
             current &= ~(value & PortChangeMask);

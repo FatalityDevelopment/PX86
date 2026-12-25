@@ -114,6 +114,7 @@ namespace PX86.PS2Emulator.HWController
             spu2.Reset();
             dram.Reset();
             ipu.ColdReset();
+            Usb.OpenStorage();
             Ohci.Reset();
 
             iopRemainderCycles = 0;

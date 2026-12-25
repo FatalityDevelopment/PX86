@@ -1,32 +1,26 @@
 using PX86;
 using System;
-using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using static System.Net.Mime.MediaTypeNames;
 
 namespace PX86.PS2Emulator.HWController
 {
-    internal sealed class UsbKeyboard
+    internal sealed class UsbKeyboard : UsbDevice
     {
-        internal const int Nak = -1, Stall = -2;
         private readonly object sync = new();
         private readonly bool[] keys = new bool[256];
         private readonly byte[] reports = new byte[64 * 8];
         private readonly byte[] currentReport = new byte[8];
-        private readonly byte[] control = new byte[256];
-        private int reportHead, reportCount, controlLength, controlOffset, expectedLength;
-        private byte request, requestType;
-        private ushort value;
-        private bool controlValid, controlIn, statusStage, halted;
-        private byte configuration, protocol = 1, idle;
+        private int reportHead, reportCount;
+        private bool halted;
+        private byte protocol = 1, idle;
         private uint lastReportFrame;
         public static bool IsSendingMessage = false;
         private string SendMessageBuffer;
         public static bool SendingMessageState = false;
         public static bool SentMessageShifted = false;
         public static uint SendMessageDelay = 2750;
-        public byte Address { get; private set; }
         public byte Leds { get; private set; }
 
         private static readonly byte[] DeviceDescriptor =
@@ -49,12 +43,12 @@ namespace PX86.PS2Emulator.HWController
             7, 5, 0x81, 3, 8, 0, 10
         };
 
-        public void ResetBus()
+        internal override void ResetBus()
         {
-            Address = configuration = idle = Leds = 0;
+            base.ResetBus();
+            idle = Leds = 0;
             protocol = 1;
-            halted = controlValid = statusStage = false;
-            controlOffset = controlLength = expectedLength = 0;
+            halted = false;
             lastReportFrame = 0;
             lock (sync)
             {
@@ -234,68 +228,26 @@ namespace PX86.PS2Emulator.HWController
             reportCount++;
         }
 
-        public int Transfer(int endpoint, int pid, Span<byte> packet, uint frame)
+        protected override int Data(int endpoint, int pid, Span<byte> packet, int toggle, uint frame)
         {
-            if (endpoint == 1)
+            if (endpoint != 1 || pid != 2 || configuration == 0 || halted) return Stall;
+            if (packet.Length < 8) return Stall;
+            lock (sync)
             {
-                if (pid != 2 || configuration == 0 || halted) return Stall;
-                if (packet.Length < 8) return Stall;
-                lock (sync)
+                if (reportCount == 0 && (idle == 0 || unchecked(frame - lastReportFrame) < idle * 4u)) return Nak;
+                if (reportCount != 0)
                 {
-                    if (reportCount == 0 && (idle == 0 || unchecked(frame - lastReportFrame) < idle * 4u)) return Nak;
-                    if (reportCount != 0)
-                    {
-                        reports.AsSpan(reportHead * 8, 8).CopyTo(packet);
-                        reportHead = (reportHead + 1) & 63;
-                        reportCount--;
-                    }
-                    else currentReport.CopyTo(packet);
+                    reports.AsSpan(reportHead * 8, 8).CopyTo(packet);
+                    reportHead = (reportHead + 1) & 63;
+                    reportCount--;
                 }
-                lastReportFrame = frame;
-                return 8;
+                else currentReport.CopyTo(packet);
             }
-            if (endpoint != 0) return Stall;
-            if (pid == 0)
-            {
-                controlValid = false;
-                if (packet.Length != 8) return Stall;
-                requestType = packet[0]; request = packet[1];
-                value = BinaryPrimitives.ReadUInt16LittleEndian(packet[2..]);
-                ushort index = BinaryPrimitives.ReadUInt16LittleEndian(packet[4..]);
-                expectedLength = BinaryPrimitives.ReadUInt16LittleEndian(packet[6..]);
-                controlOffset = controlLength = 0;
-                controlIn = (requestType & 0x80) != 0;
-                statusStage = expectedLength == 0;
-                if (!Setup(index)) return Stall;
-                controlLength = Math.Min(controlLength, expectedLength);
-                controlValid = true;
-                return 8;
-            }
-            if (!controlValid) return Stall;
-            if (statusStage)
-            {
-                if (pid != (controlIn ? 1 : 2) || (pid == 1 && packet.Length != 0)) return Stall;
-                CommitControl();
-                controlValid = false;
-                return 0;
-            }
-            if (controlIn)
-            {
-                if (pid != 2) return Stall;
-                int length = Math.Min(packet.Length, controlLength - controlOffset);
-                control.AsSpan(controlOffset, length).CopyTo(packet);
-                controlOffset += length;
-                if (controlOffset == expectedLength || length < packet.Length) statusStage = true;
-                return length;
-            }
-            if (pid != 1 || controlOffset + packet.Length > expectedLength || expectedLength > control.Length) return Stall;
-            packet.CopyTo(control.AsSpan(controlOffset));
-            controlOffset += packet.Length;
-            if (controlOffset == expectedLength) statusStage = true;
-            return packet.Length;
+            lastReportFrame = frame;
+            return 8;
         }
 
-        private bool Setup(ushort index)
+        protected override bool Setup(ushort index)
         {
             if (request == 6 && (requestType == 0x80 || requestType == 0x81))
             {
@@ -305,16 +257,9 @@ namespace PX86.PS2Emulator.HWController
                 else if (type == 2 && id == 0 && requestType == 0x80 && index == 0) descriptor = ConfigurationDescriptor;
                 else if (type == 0x21 && id == 0 && requestType == 0x81 && index == 0) descriptor = ConfigurationDescriptor.AsSpan(18, 9);
                 else if (type == 0x22 && id == 0 && requestType == 0x81 && index == 0) descriptor = ReportDescriptor;
-                else if (type == 3 && requestType == 0x80 && (index == 0 || index == 0x409))
-                {
-                    if (id == 0) { control[0] = 4; control[1] = 3; control[2] = 9; control[3] = 4; controlLength = 4; return true; }
-                    string text = id switch { 1 => "PX86", 2 => "USB Keyboard", _ => "" };
-                    if (text.Length == 0) return false;
-                    controlLength = 2 + Encoding.Unicode.GetBytes(text, control.AsSpan(2));
-                    control[0] = (byte)controlLength; control[1] = 3; return true;
-                }
+                else if (type == 3 && requestType == 0x80) return StringDescriptor(id, index, "PX86", "USB Keyboard");
                 else return false;
-                descriptor.CopyTo(control); controlLength = descriptor.Length; return true;
+                return Answer(descriptor);
             }
             if (requestType == 0 && request == 5) return value < 128 && index == 0 && expectedLength == 0;
             if (requestType == 0 && request == 9) return value <= 1 && index == 0 && expectedLength == 0;
@@ -343,7 +288,7 @@ namespace PX86.PS2Emulator.HWController
             return false;
         }
 
-        private void CommitControl()
+        protected override void CommitControl()
         {
             if (requestType == 0 && request == 5) Address = (byte)value;
             if (requestType == 0 && request == 9) { configuration = (byte)value; halted = false; }

@@ -11,7 +11,8 @@ namespace PX86.PS2Emulator.HWController
         private static ulong eventGeneration, frameCycles;
         private static uint frameNumber;
         private static uint lastIopCount;
-        private static int doneDelay = 7, portResetFrames;
+        private static int doneDelay = 7;
+        private static readonly int[] portResetFrames = new int[2];
         private static bool frameScheduled;
         private static readonly byte[] packetBuffer = new byte[1024];
 
@@ -29,8 +30,12 @@ namespace PX86.PS2Emulator.HWController
             HWController.instance.ScheduleEvent(1, frameEvent, ++eventGeneration);
         }
 
+        internal static bool Running => frameScheduled;
+
         private static void StopFrames()
         {
+            // Without frames nobody waits for the storage's quiet second.
+            Usb.Storage.FlushMedium();
             eventGeneration++;
             frameScheduled = false;
             frameCycles = 0;
@@ -69,17 +74,9 @@ namespace PX86.PS2Emulator.HWController
         internal static void RunFrame()
         {
             if ((regs[HcControl >> 2] & 0xC0) != 0x80) return;
-            if (portResetFrames != 0 && --portResetFrames == 0)
-            {
-                uint port = regs[HcRhPortStatus1 >> 2];
-                if ((port & (PortPower | PortConnected | 0x10)) == (PortPower | PortConnected | 0x10))
-                {
-                    regs[HcRhPortStatus1 >> 2] = (port & ~0x14u) | PortEnabled | 0x100000;
-                    Usb.Keyboard.ResetBus();
-                    MirrorToIopHw(HcRhPortStatus1);
-                    RaiseInterrupt(0x40);
-                }
-            }
+            for (int i = 0; i < 2; i++)
+                if (portResetFrames[i] != 0 && --portResetFrames[i] == 0) EndPortReset(i);
+            Usb.Frame();
             frameNumber++;
             regs[HcFmNumber >> 2] = frameNumber & 0xFFFF;
             if ((frameNumber & 0x7FFF) == 0) RaiseInterrupt(0x20);
@@ -88,16 +85,12 @@ namespace PX86.PS2Emulator.HWController
             if (hcca == 0) { RaiseInterrupt(4); return; }
             if (!ValidMemory(hcca, 256)) { ControllerError(); return; }
             WriteWord(hcca + 128, frameNumber & 0xFFFF); // frame number plus zero pad
-            int budget = 256;
+            // The frame's bit times, less its start-of-frame packet.
+            int bits = (int)(regs[HcFmInterval >> 2] & 0x3FFF) + 1 - 42;
             uint control = regs[HcControl >> 2];
-            if ((control & 4) != 0)
-                ServiceList(ReadWord(hcca + (frameNumber & 31) * 4), HcPeriodCurrentEd, true, ref budget);
-            if ((control & 0x10) != 0 && (regs[HcCommandStatus >> 2] & CommandControlListFilled) != 0)
-                if (!ServiceList(regs[HcControlHeadEd >> 2], HcControlCurrentEd, false, ref budget))
-                    regs[HcCommandStatus >> 2] &= ~CommandControlListFilled;
-            if ((control & 0x20) != 0 && (regs[HcCommandStatus >> 2] & CommandBulkListFilled) != 0)
-                if (!ServiceList(regs[HcBulkHeadEd >> 2], HcBulkCurrentEd, false, ref budget))
-                    regs[HcCommandStatus >> 2] &= ~CommandBulkListFilled;
+            if ((control & 4) != 0) ServicePeriodic(ReadWord(hcca + (frameNumber & 31) * 4), ref bits);
+            ServiceControlAndBulk(control, ref bits);
+            if ((regs[HcControl >> 2] & 0xC0) != 0x80) return;
             MirrorToIopHw(HcCommandStatus);
             if (doneDelay == 0 && regs[HcDoneHead >> 2] != 0 && (regs[HcInterruptStatus >> 2] & 2) == 0)
             {
@@ -113,38 +106,103 @@ namespace PX86.PS2Emulator.HWController
             RaiseInterrupt(4);
         }
 
-        private static bool ServiceList(uint address, uint currentRegister, bool periodic, ref int budget)
+        private static void EndPortReset(int index)
         {
-            bool active = false;
-            int endpoints = 0;
-            while ((address &= 0xFFFFFFF0) != 0 && budget > 0 && endpoints++ < 256)
-            {
-                if (!ValidMemory(address, 16)) { ControllerError(); break; }
-                regs[currentRegister >> 2] = address;
-                uint flags = ReadWord(address), tail = ReadWord(address + 4) & 0xFFFFFFF0;
-                uint head = ReadWord(address + 8), next = ReadWord(address + 12);
-                if ((flags & 0xC000) == 0 && (head & 1) == 0)
-                {
-                    while ((head & 0xFFFFFFF0) != tail && budget-- > 0)
-                    {
-                        active = true;
-                        if (!ServiceTd(address, flags, head)) break;
-                        head = ReadWord(address + 8);
-                        if (periodic || (head & 1) != 0) break;
-                    }
-                }
-                if (next == address) break;
-                address = next;
-            }
-            regs[currentRegister >> 2] = 0;
-            MirrorToIopHw(currentRegister);
-            return active;
+            uint offset = HcRhPortStatus1 + (uint)index * 4;
+            uint port = regs[offset >> 2];
+            if ((port & (PortPower | PortConnected | 0x10)) != (PortPower | PortConnected | 0x10)) return;
+            regs[offset >> 2] = (port & ~0x14u) | PortEnabled | 0x100000;
+            Usb.Device(index)?.ResetBus();
+            MirrorToIopHw(offset);
+            RaiseInterrupt(0x40);
         }
 
-        private static bool ServiceTd(uint ed, uint edFlags, uint head)
+        // What a visit to an endpoint gave.
+        private enum Visit { Nothing, Moved, NoTime, Error }
+
+        // Each endpoint of the periodic list gets one transaction.
+        private static void ServicePeriodic(uint address, ref int bits)
+        {
+            for (int endpoints = 0; (address &= 0xFFFFFFF0) != 0 && endpoints < 256; endpoints++)
+            {
+                regs[HcPeriodCurrentEd >> 2] = address;
+                if (ServiceEndpoint(address, 0, ref bits, out uint next) is Visit.NoTime or Visit.Error || next == address) break;
+                address = next;
+            }
+            regs[HcPeriodCurrentEd >> 2] = 0;
+            MirrorToIopHw(HcPeriodCurrentEd);
+        }
+
+        // The rest of the frame goes to the two other lists in turn: as many control endpoints as
+        // the ratio says, then a bulk endpoint, one transaction each. A list keeps its place from
+        // one frame to the next.
+        private static void ServiceControlAndBulk(uint control, ref int bits)
+        {
+            ListTurn controlTurn = new() { Idle = (control & 0x10) == 0 }, bulkTurn = new() { Idle = (control & 0x20) == 0 };
+            int ratio = (int)(control & 3) + 1;
+            for (int visits = 0; visits < 4096 && !(controlTurn.Idle && bulkTurn.Idle); visits++)
+            {
+                bool more = true;
+                for (int i = 0; i < ratio && more && !controlTurn.Idle; i++)
+                    more = ServiceNext(HcControlHeadEd, HcControlCurrentEd, CommandControlListFilled, ref controlTurn, ref bits);
+                if (more && !bulkTurn.Idle)
+                    more = ServiceNext(HcBulkHeadEd, HcBulkCurrentEd, CommandBulkListFilled, ref bulkTurn, ref bits);
+                if (!more) break;
+            }
+            MirrorToIopHw(HcControlCurrentEd);
+            MirrorToIopHw(HcBulkCurrentEd);
+        }
+
+        // Idle: nothing is left to do for the list in this frame. Devices change their answer only
+        // from frame to frame, so a whole round without a transfer is the last one.
+        private struct ListTurn { internal bool Idle, Started, Moved; }
+
+        // The list's next endpoint. False when the frame is over.
+        private static bool ServiceNext(uint headRegister, uint currentRegister, uint filled, ref ListTurn turn, ref int bits)
+        {
+            uint address = regs[currentRegister >> 2];
+            if (address == 0)
+            {
+                if ((regs[HcCommandStatus >> 2] & filled) == 0 || turn.Started && !turn.Moved) { turn.Idle = true; return true; }
+                regs[HcCommandStatus >> 2] &= ~filled;
+                turn.Started = true;
+                turn.Moved = false;
+                address = regs[headRegister >> 2];
+                if (address == 0) { turn.Idle = true; return true; }
+                regs[currentRegister >> 2] = address;
+            }
+            Visit visit = ServiceEndpoint(address, filled, ref bits, out uint next);
+            if (visit is Visit.NoTime or Visit.Error) return false;
+            turn.Moved |= visit == Visit.Moved;
+            regs[currentRegister >> 2] = next == address ? 0 : next;
+            return true;
+        }
+
+        private static Visit ServiceEndpoint(uint address, uint filled, ref int bits, out uint next)
+        {
+            next = 0;
+            if (!ValidMemory(address, 16)) { ControllerError(); return Visit.Error; }
+            uint flags = ReadWord(address), tail = ReadWord(address + 4) & 0xFFFFFFF0, head = ReadWord(address + 8);
+            next = ReadWord(address + 12) & 0xFFFFFFF0;
+            if ((flags & 0xC000) != 0 || (head & 1) != 0 || (head & 0xFFFFFFF0) == tail) return Visit.Nothing;
+            // Work is waiting here: the list is looked at again.
+            regs[HcCommandStatus >> 2] |= filled;
+            return ServiceTd(address, flags, head, ref bits);
+        }
+
+        private static UsbDevice? AddressedDevice(uint address)
+        {
+            for (int i = 0; i < 2; i++)
+                if ((regs[(HcRhPortStatus1 >> 2) + i] & 0x117) == 0x103 && Usb.Device(i) is { } device && device.Address == address)
+                    return device;
+            return null;
+        }
+
+        // One transaction of the endpoint's first transfer descriptor.
+        private static Visit ServiceTd(uint ed, uint edFlags, uint head, ref int bits)
         {
             uint td = head & 0xFFFFFFF0;
-            if (!ValidMemory(td, 16)) { ControllerError(); return false; }
+            if (!ValidMemory(td, 16)) { ControllerError(); return Visit.Error; }
             uint flags = ReadWord(td), cbp = ReadWord(td + 4), next = ReadWord(td + 8), end = ReadWord(td + 12);
             int direction = (int)((edFlags >> 11) & 3);
             if (direction == 0) direction = (int)((flags >> 19) & 3);
@@ -153,35 +211,36 @@ namespace PX86.PS2Emulator.HWController
             {
                 if ((cbp & ~4095u) == (end & ~4095u))
                 {
-                    if (end < cbp) { ControllerError(); return false; }
+                    if (end < cbp) { ControllerError(); return Visit.Error; }
                     length = (int)(end - cbp + 1);
                 }
                 else length = (int)(4096 - (cbp & 4095) + (end & 4095) + 1);
             }
             int maxPacket = (int)((edFlags >> 16) & 0x7FF);
-            if (maxPacket == 0 || maxPacket > packetBuffer.Length || direction > 2) { ControllerError(); return false; }
+            if (maxPacket == 0 || maxPacket > packetBuffer.Length || direction > 2) { ControllerError(); return Visit.Error; }
             int requested = Math.Min(length, maxPacket);
+            // Token, data and handshake packets take 13 bytes besides the data.
+            if ((requested + 13) * 8 > bits) return Visit.NoTime;
             Span<byte> packet = packetBuffer.AsSpan(0, requested);
-            if (!TransferMemory(cbp, end, packet, false, direction != 2)) { ControllerError(); return false; }
-            bool connected = Usb.KeyboardInserted && (regs[HcRhPortStatus1 >> 2] & 0x117) == 0x103 &&
-                (edFlags & 127) == Usb.Keyboard.Address;
-            int result = connected ? Usb.Keyboard.Transfer((int)((edFlags >> 7) & 15), direction, packet, frameNumber) : -3;
-            if (result == UsbKeyboard.Nak) return false;
+            if (!TransferMemory(cbp, end, packet, false, direction != 2)) { ControllerError(); return Visit.Error; }
+            int toggle = (flags & 0x02000000) == 0 ? (int)((head >> 1) & 1) : (int)((flags >> 24) & 1);
+            int result = AddressedDevice(edFlags & 127)?.Transfer((int)((edFlags >> 7) & 15), direction, packet, toggle, frameNumber) ?? UsbDevice.NoAnswer;
+            bits -= 8 * (result >= 0 ? Math.Min(result, requested) + 13 : direction == 2 ? 8 : requested + 13);
+            if (result == UsbDevice.Nak) return Visit.Nothing;
             int cc = 0;
-            if (result == UsbKeyboard.Stall) cc = 4;
+            if (result == UsbDevice.Stall) cc = 4;
             else if (result < 0)
             {
                 uint errors = ((flags >> 26) & 3) + 1;
-                if (errors < 3) { WriteWord(td, (flags & ~0x0C000000u) | (errors << 26)); return false; }
-                cc = 5;
+                if (errors < 3) { WriteWord(td, (flags & ~0x0C000000u) | (errors << 26)); return Visit.Nothing; }
+                cc = result == UsbDevice.WrongToggle ? 3 : 5;
             }
             else
             {
                 if (result > requested) cc = 8;
                 else
                 {
-                    if (direction == 2 && !TransferMemory(cbp, end, packet[..result], true, true)) { ControllerError(); return false; }
-                    int toggle = (flags & 0x02000000) == 0 ? (int)((head >> 1) & 1) : (int)((flags >> 24) & 1);
+                    if (direction == 2 && !TransferMemory(cbp, end, packet[..result], true, true)) { ControllerError(); return Visit.Error; }
                     head = (head & ~2u) | (uint)((toggle ^ 1) << 1);
                     flags = (flags & ~0x0F000000u) | 0x02000000u | (uint)((toggle ^ 1) << 24);
                     cbp = result == length ? 0 : AdvanceBuffer(cbp, end, result);
@@ -190,7 +249,7 @@ namespace PX86.PS2Emulator.HWController
                     {
                         WriteWord(td, flags);
                         WriteWord(ed + 8, head);
-                        return true;
+                        return Visit.Moved;
                     }
                     if (result < length && (flags & 0x40000) == 0) cc = 9;
                 }
@@ -199,8 +258,8 @@ namespace PX86.PS2Emulator.HWController
             WriteWord(ed + 8, (next & 0xFFFFFFF0) | (head & 2) | (cc != 0 ? 1u : 0u));
             WriteWord(td + 8, regs[HcDoneHead >> 2]);
             regs[HcDoneHead >> 2] = td;
-            doneDelay = Math.Min(doneDelay, (int)((flags >> 21) & 7));
-            return cc == 0;
+            doneDelay = cc != 0 ? 0 : Math.Min(doneDelay, (int)((flags >> 21) & 7));
+            return Visit.Moved;
         }
 
         private static uint AdvanceBuffer(uint cbp, uint end, int count) =>

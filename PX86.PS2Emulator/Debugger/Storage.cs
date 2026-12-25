@@ -8,7 +8,7 @@ using PX86.PS2Emulator.HWController.SIO2;
 
 namespace PX86.PS2Emulator.Debugger;
 
-// The two memory card slots, the hard disk, and the hardware that can be added. A change is in the
+// The two memory card slots, the USB stick, the hard disk, and the hardware that can be added. A change is in the
 // console's settings for this game's run alone, so a reset keeps it; the user's settings are not
 // written. Cards and USB devices change at once; the expansion bay, which a console has to be
 // switched off for, at the next reset.
@@ -72,6 +72,13 @@ public sealed unsafe partial class Grpc
         new(Image, "Hard disk image", [40 * GiB, 80 * GiB, 120 * GiB], [".raw", ".img", ".hdd"]),
         new(Folder, "Folder drive", [40 * GiB], [])
     ];
+    // A folder stick has room for its files and more.
+    private static readonly StorageFormatInfo[] StickFormats =
+    [
+        new(Image, "FAT32 image", [GiB, 2 * GiB, 4 * GiB, 8 * GiB, 16 * GiB, 32 * GiB], [".img", ".raw", ".ima"]),
+        new(Folder, "Folder of files", [8 * GiB], [])
+    ];
+    private const string Stick = "usb0";
 
     private static MemoryCard Card(int slot) => Sio2.instance.memoryCards[slot, 0];
 
@@ -94,6 +101,11 @@ public sealed unsafe partial class Grpc
                 : Card(i).HasCard ? new(Card(i).GetMCPath(), Card(i).McUseDir ? Folder : Image, MemoryCard.RawCardSize) : null;
             slots.Add(new($"mc{i}", $"Memory card slot {i + 1}", StorageMediumKind.MemoryCard, CardFormats, HotSwap: true, medium));
         }
+        StorageMediumInfo? stick = values == null ? null : Stored(values, "usb_storage", 8 * GiB);
+        if (stick != null) stick = Path.Exists(stick.Path) ? stick with { ReadOnly = values!.GetValueOrDefault("usb_storage_read_only", "0") == "1" } : null;
+        else if (values == null && Usb.Storage.Medium is { } inserted)
+            stick = new(inserted.Path, inserted is FolderMedium ? Folder : Image, (ulong)inserted.Sectors * StorageMedium.SectorSize, inserted.ReadOnly);
+        slots.Add(new(Stick, "USB storage", StorageMediumKind.Other, StickFormats, HotSwap: true, stick));
         if (Bay(values) == Adapter)
         {
             // Before the first game there is no drive yet, only its settings.
@@ -115,16 +127,25 @@ public sealed unsafe partial class Grpc
     {
         if (format == Folder) Directory.CreateDirectory(path);
         else if (slot == "hdd") Dev9.HardDrive.CreateImage(path, (long)size);
+        else if (slot == Stick) FatVolume.CreateImage(path, (long)size);
         else MemoryCard.CreateImage(path);
     }
 
     public override void InsertStorage(string slot, string path, string format, bool readOnly)
     {
         RequireGame();
-        if (readOnly) throw new ArgumentException("This console's media cannot be write-protected");
+        if (readOnly && slot != Stick) throw new ArgumentException("This console's media cannot be write-protected");
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         bool folder = Directory.Exists(path);
         if (format.Length != 0 && folder != (format == Folder)) throw new ArgumentException(folder ? "That is a folder" : "That is not a folder");
+        if (slot == Stick)
+        {
+            var before = Usb.Storage.Medium is { } old ? (old.Path, old is FolderMedium, old.ReadOnly) : ("", false, false);
+            ChangeStick(path, folder, readOnly);
+            if (Usb.Storage.Medium != null) return;
+            ChangeStick(before.Item1, before.Item2, before.Item3);
+            throw new ArgumentException("That cannot be used as a USB stick");
+        }
         // It has to be there for reading and writing: the console does both without asking.
         if (!folder) using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)) { }
         if (slot == "hdd")
@@ -151,6 +172,7 @@ public sealed unsafe partial class Grpc
     {
         RequireGame();
         if (slot == "hdd") AtReset(("dev9_hdd_path", ""));
+        else if (slot == Stick) ChangeStick("", false, false);
         else ChangeCard(slot[^1] - '0', "", false);
     }
 
@@ -163,12 +185,25 @@ public sealed unsafe partial class Grpc
         Settings.ChangeForGame(Console, $"mc{slot}_path", path);
     });
 
+    // Out first: every change of a setting takes effect at once.
+    private void ChangeStick(string path, bool folder, bool readOnly) => OnEmulationThread(() =>
+    {
+        Settings.ChangeForGame(Console, "usb_storage_path", "");
+        Settings.ChangeForGame(Console, "usb_storage_mode", folder ? FolderMode : ImageMode);
+        Settings.ChangeForGame(Console, "usb_storage_read_only", readOnly ? "1" : "0");
+        if (path.Length != 0) Settings.ChangeForGame(Console, "usb_storage_path", path);
+    });
+
     public override void FlushStorage(string slot)
     {
         if (!Loaded) return;
         OnEmulationThread(() =>
         {
-            if (slot != "hdd") Card(slot[^1] - '0').SaveIfDirty();
+            if (slot == Stick)
+            {
+                if (!Usb.Storage.FlushMedium()) throw new IOException("The stick could not be written");
+            }
+            else if (slot != "hdd") Card(slot[^1] - '0').SaveIfDirty();
             else if (!Dev9.instance.hardDrive.FlushStorage()) throw new IOException("The drive could not be written");
         });
     }
