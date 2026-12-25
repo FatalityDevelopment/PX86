@@ -61,6 +61,8 @@ foreach ($folder in $work, $out) {
 # (that path counts from PX86.dll).
 $shared = Join-Path $build 'with-dotnet'
 Push-Location $root
+# The compiler writes the paths of the sources into the files. These names go there instead of the folders of this PC.
+$oldMap = $env:PathMap; $env:PathMap = "$root=/PX86,$work=/build"
 try {
     & dotnet build PX86.slnx -c Release --artifacts-path $build -v q -nologo -clp:ErrorsOnly
     if ($LASTEXITCODE) { throw 'PX86 did not build' }
@@ -69,9 +71,13 @@ try {
         if ($LASTEXITCODE) { throw 'PX86 was not published' }
     }
 }
-finally { Pop-Location }
+finally { $env:PathMap = $oldMap; Pop-Location }
 $consoles = Get-ChildItem $root -Directory -Filter 'PX86.*Emulator' | ForEach-Object Name
 foreach ($console in $consoles) { Copy-Item "$build\bin\$console\release\$console.dll" $app }
+foreach ($file in Get-ChildItem "$app\PX86*.dll") {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file.FullName)).Replace("`0", '')
+    if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$($file.Name) has a path of this PC in it" }
+}
 Copy-Item "$PSScriptRoot\shaderc\shaderc_shared.dll" $app
 foreach ($file in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item "$($crt.FullName)\$file" $app }
 
