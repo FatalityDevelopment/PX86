@@ -67,7 +67,7 @@ namespace PX86.XBOXEmulator
 
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
-            if (!initialized || !paused || running || data.Length is < 1 or > 4096) return false;
+            if (!initialized || (!paused || running) && !EmulationThread.Serving || data.Length is < 1 or > 4096) return false;
             if (region == 0 && (ulong)offset + (uint)data.Length <= RAM.SIZE_RAM)
             {
                 // Same physical backing and instruction ownership as CPU/DMA writes.
@@ -130,7 +130,7 @@ namespace PX86.XBOXEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!initialized || !paused || running || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number)) return false;
+            if (!initialized || (!paused || running) && !EmulationThread.Serving || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number)) return false;
             if (processor is 1 or 2) return (processor == 1 ? hw.apu.gp : hw.apu.ep).WriteDebugRegister(name, number);
             if (processor != 0 || cpu.runState->BusPending != 0 || cpu.runState->PortPending != 0) return false;
             int index = x86ia32.GetRegVal(name);

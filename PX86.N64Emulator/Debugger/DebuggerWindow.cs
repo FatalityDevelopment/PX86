@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using PX86;
 using RspAssembly = PX86.RSP;
 using System;
@@ -109,32 +108,11 @@ namespace PX86.N64Emulator
             return bytes;
         }
 
-        private readonly ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
-        // Set after each enqueue, cleared before draining: the emulation loop tests this
-        // flag every iteration instead of the queue's IsEmpty.
-        private volatile bool debuggerWritesQueued;
-
-        // UI writes are applied on the emulation thread between execution quanta.
-        // This keeps live RAM editing safe for recompiler code-cache invalidation.
-        private void ApplyDebuggerMemoryWrites()
-        {
-            debuggerWritesQueued = false;
-            while (pendingDebuggerWrites.TryDequeue(out var write))
-                WriteDebuggerMemory(write.Region, write.Offset, write.Data);
-        }
-
+        // Edits come here paused or on the emulation thread (EmulationThread), which keeps the
+        // recompiler's code caches safe.
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             if (data == null || data.Length == 0 || data.Length > 4096) return false;
-            if (running && !paused)
-            {
-                var regions = ((IConsoleDebugger)this).MemoryRegions();
-                if ((uint)region >= (uint)regions.Length ||
-                    (ulong)offset + (uint)data.Length > (uint)regions[region].Length) return false;
-                pendingDebuggerWrites.Enqueue((region, offset, (byte[])data.Clone()));
-                debuggerWritesQueued = true;
-                return true;
-            }
             return WriteDebuggerMemory(region, offset, data);
         }
 
@@ -250,7 +228,7 @@ namespace PX86.N64Emulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!paused || !ulong.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out ulong number)) return false;
+            if (!paused && !EmulationThread.Serving || !ulong.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out ulong number)) return false;
             name = name.ToLowerInvariant();
             if (processor == 0 && cpu != null && cpu.runState != null)
             {

@@ -15,6 +15,7 @@ namespace PX86.XBOXEmulator.Debugger;
 public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
 {
     public override string SystemId => "xbox";
+    public override string[] CheatFormats => ["xbox-raw", "raw"];
     public override string Name => "Xbox";
 
     public override Processor[] Processors { get; } =
@@ -214,7 +215,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         {
             var dsp = processor == 1 ? backend.hw.apu.gp : backend.hw.apu.ep;
             if (writing)
-                return backend.paused && !backend.running &&
+                return (backend.paused && !backend.running || EmulationThread.Serving) &&
                     dsp.WriteDebugRegister(reg.Id, (uint)BinaryPrimitives.ReadUInt64LittleEndian(bytes));
             ulong dspValue = reg.Index switch
             {

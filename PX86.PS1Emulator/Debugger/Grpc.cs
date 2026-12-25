@@ -86,7 +86,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     public override bool AccessRegister(int processor, Register reg, Span<byte> bytes, bool writing)
     {
         var cpu = backend.cpu;
-        if (processor != 0 || cpu == null || cpu.runState == null || writing && !backend.DebuggerWindow!.Paused) return false;
+        if (processor != 0 || cpu == null || cpu.runState == null || writing && !backend.DebuggerWindow!.Paused && !EmulationThread.Serving) return false;
         uint value = writing ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : 0;
         int index = reg.Index;
         switch (reg.Bank)

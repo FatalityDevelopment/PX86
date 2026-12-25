@@ -90,6 +90,8 @@ internal static partial class Cdp
         if (target.SupportsWatches) result.Capabilities.Add("trace.access");
         if (target.SupportsModules) result.Capabilities.Add("modules");
         if (target.SupportsSymbols || SymbolMaps.Any(target)) result.Capabilities.Add("symbols");
+        result.Capabilities.Add("cheats.native");
+        result.CheatFormats.AddRange(target.CheatFormats);
         if (target.Spaces.Length > 0) result.Capabilities.AddRange(["memory.watch", "search", "snapshots", "snapshots.history"]);
         foreach (var slot in target.StorageSlots()) result.Storage.Add(StorageSlot(slot));
         foreach (var slot in target.ExpansionSlots()) result.Expansions.Add(ExpansionSlot(slot));

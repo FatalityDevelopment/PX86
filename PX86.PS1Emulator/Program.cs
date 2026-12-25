@@ -485,6 +485,7 @@ namespace PX86.PS1Emulator
 
             while (true)
             {
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 //---------------------------------------------------------------------------------------------------------------- Cross Thread Commands
                 CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
                 if (command != CrossThreadCMD.CMD.None)

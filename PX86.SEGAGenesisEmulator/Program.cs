@@ -318,6 +318,7 @@ namespace PX86.SEGAGenesisEmulator
             SystemMetrics.Reset();
             while (true)
             {
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 switch ((CrossThreadCMD.CMD)CrossThreadCMD.GameCMD)
                 {
                     case CrossThreadCMD.CMD.Pause:

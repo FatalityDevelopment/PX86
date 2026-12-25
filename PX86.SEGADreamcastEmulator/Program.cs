@@ -569,7 +569,7 @@ namespace PX86.SEGADreamcastEmulator
 
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 if (Debugger.Debugger.RequestsPending) Debugger.Debugger.ApplyBreakpointRequests();
                 if (settingsPending)
                     LoadSettings();
@@ -851,7 +851,6 @@ namespace PX86.SEGADreamcastEmulator
         //============================================================================================================================================================== Stop / Tear down
         private int Stop()
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             if (!initialized) return 0;
             running = paused = false;
             renderer?.Stop();

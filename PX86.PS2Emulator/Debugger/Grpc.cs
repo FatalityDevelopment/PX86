@@ -15,6 +15,7 @@ namespace PX86.PS2Emulator.Debugger;
 public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
 {
     public override string SystemId => "ps2";
+    public override string[] CheatFormats => ["ps2-raw", "raw"];
     public override string Name => "PlayStation 2";
     public override Processor[] Processors { get; } =
     [
@@ -124,14 +125,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     }
 
     public override byte[] Read(uint address, byte length) => Debugger.Read(address, length);
-    public override bool Write(uint address, byte[] data)
-    {
-        // A GS readback still on its way would land on top of the write: the emulation thread
-        // makes it instead, after the readback.
-        if (address < RAM.SIZE_EE && GS.PS2Vulkan.DownloadsQueued && backend.running && !backend.paused)
-            return ((IConsoleDebugger)backend).WriteMemory(2, address, data);
-        return Debugger.Write(address, data, (byte)data.Length);
-    }
+    public override bool Write(uint address, byte[] data) => Debugger.Write(address, data, (byte)data.Length);
 
     public override bool AccessRegister(int processor, Register reg, Span<byte> bytes, bool writing)
     {

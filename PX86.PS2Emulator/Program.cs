@@ -1076,10 +1076,10 @@ namespace PX86.PS2Emulator
 
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty)
+                if (EmulationThread.Waiting)
                 {
                     PS2Vulkan.FinishDownloads();
-                    ApplyDebuggerMemoryWrites();
+                    EmulationThread.Serve();
                 }
                 if (settingsPending)
                 {
@@ -1404,7 +1404,6 @@ namespace PX86.PS2Emulator
         //============================================================================================================================================================== Stop / Tear down
         public void Stop()
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             if (!initialized)
                 return;
             vu1.StopVuThread();

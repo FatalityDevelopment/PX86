@@ -401,7 +401,7 @@ namespace PX86.N64Emulator
 
             while (true)
             {
-                if (debuggerWritesQueued) ApplyDebuggerMemoryWrites();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -687,7 +687,6 @@ namespace PX86.N64Emulator
 
         public void Stop(bool restarting = false)
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             if (renderer != null)
                 renderer.Stop();
             gs.ClearConsoleCallbacks();

@@ -551,7 +551,6 @@ namespace PX86.GCEmulator
             ulong vblankSeen = HWController.VI.Fields;
             ulong rateFrames = renderer.PresentedFrames;
             ulong rateDraws = renderer.DrawCount;
-            var debugger = (Debugger.Grpc)Grpc;
 
             //JITx86_Gekko.EnableTraceLog = true;
             //JITx86_DSP.EnableTraceLog = true;
@@ -645,7 +644,7 @@ namespace PX86.GCEmulator
                 if (dsp.BreakpointRequestsPending) dsp.ApplyBreakpointRequests();
                 if (Debugger.MemoryWatches.Dirty) Debugger.MemoryWatches.Apply(gekko);
                 Debugger.MemoryWatches.ClearHit();
-                if (debugger.Waiting != null) debugger.ServeWaiting();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 // A traced CPU runs in its interpreter.
                 bool gekkoNative = gekkoRecompiler && !gekko.Traced, dspNative = dspRecompiler && !dsp.Traced;
                 // A slice whose DSP part a breakpoint stopped finishes before the next starts.

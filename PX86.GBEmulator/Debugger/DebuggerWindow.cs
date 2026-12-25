@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using PX86;
 using System;
 using System.Collections.Generic;
@@ -82,25 +81,12 @@ namespace PX86.GBEmulator
             }
         }
 
-        private readonly ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
-
-        private void ApplyDebuggerMemoryWrites()
-        {
-            while (pendingDebuggerWrites.TryDequeue(out var write))
-                WriteDebuggerMemory(write.Region, write.Offset, write.Data);
-        }
-
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             if (data == null || data.Length == 0 || data.Length > 4096) return false;
             var regions = ((IConsoleDebugger)this).MemoryRegions();
             if ((uint)region >= (uint)regions.Length ||
                 (ulong)offset + (uint)data.Length > (uint)regions[region].Length) return false;
-            if (running && !paused)
-            {
-                pendingDebuggerWrites.Enqueue((region, offset, (byte[])data.Clone()));
-                return true;
-            }
             return WriteDebuggerMemory(region, offset, data);
         }
 
@@ -162,7 +148,7 @@ namespace PX86.GBEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!paused || processor != 0 || cpu == null || cpu.runState == null || cpu.GPr == null ||
+            if (!paused && !EmulationThread.Serving || processor != 0 || cpu == null || cpu.runState == null || cpu.GPr == null ||
                 !uint.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out uint number)) return false;
             name = name.ToLowerInvariant();
             if (name == "pc")

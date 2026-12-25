@@ -15,9 +15,9 @@ internal static partial class Cdp
         Handle<V1.ListBreakpointsRequest, V1.ListBreakpointsReply>("Breakpoints/List", Locked<V1.ListBreakpointsRequest, V1.ListBreakpointsReply>(ListBreakpoints, game: false));
         Handle<V1.ReadMemoryRequest, V1.ReadMemoryReply>("Memory/Read", Locked<V1.ReadMemoryRequest, V1.ReadMemoryReply>((c, r, cancel) => ReadMemory(c, r.Range, cancel)));
         Handle<V1.ReadManyRequest, V1.ReadManyReply>("Memory/ReadMany", Locked<V1.ReadManyRequest, V1.ReadManyReply>(ReadMany));
-        Handle<V1.WriteMemoryRequest, V1.WriteMemoryReply>("Memory/Write", Locked<V1.WriteMemoryRequest, V1.WriteMemoryReply>(WriteMemory, changes: true));
+        Handle<V1.WriteMemoryRequest, V1.WriteMemoryReply>("Memory/Write", Locked<V1.WriteMemoryRequest, V1.WriteMemoryReply>((context, request, cancel) => context.Exclusive(() => WriteMemory(context, request, cancel)), changes: true));
         Handle<V1.ReadRegistersRequest, V1.ReadRegistersReply>("Registers/Read", Locked<V1.ReadRegistersRequest, V1.ReadRegistersReply>(ReadRegisters));
-        Handle<V1.WriteRegisterRequest, V1.WriteRegisterReply>("Registers/Write", Locked<V1.WriteRegisterRequest, V1.WriteRegisterReply>(WriteRegister, changes: true));
+        Handle<V1.WriteRegisterRequest, V1.WriteRegisterReply>("Registers/Write", Locked<V1.WriteRegisterRequest, V1.WriteRegisterReply>((context, request, cancel) => context.Exclusive(() => WriteRegister(context, request, cancel)), changes: true));
         Handle<V1.DisassembleRequest, V1.DisassembleReply>("Code/Disassemble", Locked<V1.DisassembleRequest, V1.DisassembleReply>(Disassemble));
         Handle<V1.TranslateRequest, V1.TranslateReply>("Memory/Translate", Locked<V1.TranslateRequest, V1.TranslateReply>(Translate));
         Handle<V1.CallStackRequest, V1.CallStackReply>("Threads/CallStack", Locked<V1.CallStackRequest, V1.CallStackReply>(CallStack));
@@ -439,7 +439,6 @@ internal static partial class Cdp
         int cpu = context.Cpu(request.Cpu);
         var registers = context.Target.Processors[cpu].Registers;
         if (registers.Length == 0) throw RpcError.Unsupported();
-        context.RequirePaused();
         var reg = Array.Find(registers, entry => entry.Id == request.Register || entry.Alias == request.Register)
             ?? throw RpcError.Invalid("Unknown register");
         if (!reg.Writable) throw new RpcError(7, "Read-only register");

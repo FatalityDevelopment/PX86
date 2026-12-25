@@ -67,11 +67,10 @@ internal static partial class Cdp
         GrpcAdapter target = context.Target;
         int cpu = context.Cpu(request.Cpu);
         if (!target.SupportsStack || request.Thread.Length > 0 && !target.SupportsThreads(cpu)) throw RpcError.Unsupported();
-        context.RequirePaused();
         List<(uint Entry, uint PC, uint SP, uint Size)> frames = [];
         var thread = request.Thread.Length != 0 ? target.Threads(cpu).FirstOrDefault(t => t.Id == request.Thread) ?? throw new RpcError(5, "Unknown thread") : null;
         // The thread on the CPU is the CPU as it is now.
-        if (!(thread == null || thread.State == ConsoleThreadState.Running ? target.Stack(cpu, frames) : target.ThreadStack(cpu, thread.Id, frames)))
+        if (!context.Exclusive(() => thread == null || thread.State == ConsoleThreadState.Running ? target.Stack(cpu, frames) : target.ThreadStack(cpu, thread.Id, frames)))
             throw RpcError.Unavailable("No stack");
         var symbols = SymbolsOf(target);
         var stack = new V1.CallStackReply();

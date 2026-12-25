@@ -82,27 +82,13 @@ namespace PX86.SEGADreamcastEmulator
             return backing.Slice((int)offset, length).ToArray();
         }
 
-        private readonly System.Collections.Concurrent.ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
-
-        // Memory edits made while the machine runs, at a slice boundary.
-        private void ApplyDebuggerMemoryWrites()
-        {
-            while (pendingDebuggerWrites.TryDequeue(out var write))
-                WriteDebuggerMemory(write.Region, write.Offset, write.Data);
-        }
-
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             Span<byte> backing = DebugRegion(region);
             if (!initialized || region is 1 or 5 or 7 || data == null || data.Length == 0 || data.Length > 4096 ||
                 (ulong)offset + (uint)data.Length > (ulong)backing.Length)
                 return false;
-            if (running && !paused)
-            {
-                pendingDebuggerWrites.Enqueue((region, offset, (byte[])data.Clone()));
-                return true;
-            }
-            return paused && WriteDebuggerMemory(region, offset, data);
+            return (paused || EmulationThread.Serving) && WriteDebuggerMemory(region, offset, data);
         }
 
         private bool WriteDebuggerMemory(int region, uint offset, byte[] data)
@@ -158,7 +144,7 @@ namespace PX86.SEGADreamcastEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!initialized || !paused || (uint)processor > 1 || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
+            if (!initialized || !paused && !EmulationThread.Serving || (uint)processor > 1 || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();
             if (processor == 1)

@@ -479,6 +479,8 @@ namespace PX86.XBOXEmulator
             bool measuring = false;
             while (true)
             {
+                // Not over a device access the CPU is in the middle of: after a later slice then.
+                if (EmulationThread.Waiting && cpu.runState->BusPending == 0 && cpu.runState->PortPending == 0) EmulationThread.Serve();
                 CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
                 switch (command)
                 {

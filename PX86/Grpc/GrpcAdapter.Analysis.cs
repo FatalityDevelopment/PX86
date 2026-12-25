@@ -45,6 +45,9 @@ public abstract partial class GrpcAdapter
     public virtual bool SupportsSymbols => false;
     public virtual IReadOnlyList<ConsoleSymbol> Symbols() => [];
 
+    // The code formats its cheat engine runs, its usual one first (Handlers/Cheats.cs).
+    public virtual string[] CheatFormats => ["raw"];
+
     public virtual bool SupportsModules => false;
     public virtual IReadOnlyList<ConsoleModule> Modules() => [];
 

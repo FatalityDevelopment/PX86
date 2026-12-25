@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using PX86;
 using GSUAssembly = PX86.GSU;
 using System;
@@ -147,25 +146,12 @@ namespace PX86.SNESEmulator
             }
         }
 
-        private readonly ConcurrentQueue<(int Region, uint Offset, byte[] Data)> pendingDebuggerWrites = new();
-
-        private void ApplyDebuggerMemoryWrites()
-        {
-            while (pendingDebuggerWrites.TryDequeue(out var write))
-                WriteDebuggerMemory(write.Region, write.Offset, write.Data);
-        }
-
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             if (data == null || data.Length == 0 || data.Length > 4096) return false;
             var regions = ((IConsoleDebugger)this).MemoryRegions();
             if ((uint)region >= (uint)regions.Length ||
                 (ulong)offset + (uint)data.Length > (uint)regions[region].Length) return false;
-            if (running && !paused)
-            {
-                pendingDebuggerWrites.Enqueue((region, offset, (byte[])data.Clone()));
-                return true;
-            }
             return WriteDebuggerMemory(region, offset, data);
         }
 
@@ -243,7 +229,7 @@ namespace PX86.SNESEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!paused || !uint.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out uint number)) return false;
+            if (!paused && !EmulationThread.Serving || !uint.TryParse(value, System.Globalization.NumberStyles.HexNumber, null, out uint number)) return false;
             name = name.ToLowerInvariant();
             if (processor == 0 && scpu != null && scpu.runState != null)
             {

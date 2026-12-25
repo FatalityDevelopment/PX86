@@ -92,7 +92,7 @@ namespace PX86.SEGASaturnEmulator
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             byte* memory = DebugRegion(region, out int size);
-            if (memory == null || region == 0 || !paused || running || data == null || data.Length is < 1 or > 4096 ||
+            if (memory == null || region == 0 || (!paused || running) && !EmulationThread.Serving || data == null || data.Length is < 1 or > 4096 ||
                 (ulong)offset + (uint)data.Length > (ulong)size)
                 return false;
             data.CopyTo(new Span<byte>(memory + offset, data.Length));
@@ -127,7 +127,7 @@ namespace PX86.SEGASaturnEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (sh2Master == null || !paused || running || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
+            if (sh2Master == null || (!paused || running) && !EmulationThread.Serving || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();
             if (processor is 0 or 1)

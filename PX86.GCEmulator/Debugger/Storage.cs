@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using PX86.Grpc;
 using PX86.GCEmulator.HWController;
@@ -59,45 +58,5 @@ public sealed partial class Grpc
         catch (InvalidDataException error) { throw new InvalidOperationException(error.Message); }
     }
 
-    // Work for the emulation thread, taken once by whichever thread runs it.
-    internal sealed class Call(Action work)
-    {
-        private int taken;
-        internal readonly ManualResetEventSlim Done = new();
-        internal Exception? Error;
-        internal bool Take() => Interlocked.Exchange(ref taken, 1) == 0;
-        internal void Run()
-        {
-            try { work(); }
-            catch (Exception error) { Error = error; }
-            Done.Set();
-        }
-    }
-    internal volatile Call? Waiting;
-
-    private void OnEmulation(Action work)
-    {
-        if (!backend.running) { work(); return; }
-        Call call = new(work);
-        Waiting = call;
-        long deadline = Environment.TickCount64 + 5000;
-        while (!call.Done.Wait(10))
-        {
-            bool late = Environment.TickCount64 > deadline;
-            if (backend.running && !late || !call.Take()) continue;
-            // It paused or stopped without taking the work, or hangs.
-            Waiting = null;
-            if (late) throw new InvalidOperationException("The console does not answer");
-            call.Run();
-        }
-        if (call.Error != null) ExceptionDispatchInfo.Throw(call.Error);
-    }
-
-    // Emulation thread, between slices.
-    internal void ServeWaiting()
-    {
-        Call? call = Waiting;
-        Waiting = null;
-        if (call?.Take() == true) call.Run();
-    }
+    private void OnEmulation(Action work) => EmulationThread.Run(() => !backend.running, work);
 }

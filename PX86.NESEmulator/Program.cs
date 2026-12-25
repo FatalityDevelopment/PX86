@@ -303,7 +303,7 @@ namespace PX86.NESEmulator
             long now;
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -499,7 +499,6 @@ namespace PX86.NESEmulator
 
         public void Stop()
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             bus?.cartridge.Flush();
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();

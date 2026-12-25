@@ -197,7 +197,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     public override (int Region, uint Offset) WriteRegion(int space, uint offset) => (space is >= 2 and <= 6 ? space - 1 : -1, offset);
     public override bool Write(uint address, byte[] data)
     {
-        if (!backend.paused || backend.running || backend.m68000 == null || data.Length == 0) return false;
+        if ((!backend.paused || backend.running) && !EmulationThread.Serving || backend.m68000 == null || data.Length == 0) return false;
         for (int pass = 0; pass < 2; pass++)
             for (int i = 0; i < data.Length; i++)
             {
@@ -261,7 +261,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
 
     public override bool AccessRegister(int processor, Register reg, Span<byte> bytes, bool writing)
     {
-        if (reg.Bank != 0 || backend.m68000 == null || (writing && (!backend.paused || backend.running))) return false;
+        if (reg.Bank != 0 || backend.m68000 == null || writing && (!backend.paused || backend.running) && !EmulationThread.Serving) return false;
         ulong value = writing ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : 0;
         int index = reg.Index;
         if (processor == 0)

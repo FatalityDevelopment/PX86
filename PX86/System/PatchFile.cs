@@ -36,8 +36,16 @@ namespace PX86
             if (path.Length != 0) chosen[path] = settings;
         }
 
-        // What the console applies to a game: its selected entries while its patches are enabled.
+        // What the console applies to a game: its selected entries, and those a debugger added.
         public static List<Entry> Selected(Consoles type, string console, string gameFile)
+        {
+            List<Entry> entries = SavedSelection(type, console, gameFile);
+            Grpc.Cdp.AppendCheats(gameFile ?? string.Empty, entries);
+            return entries;
+        }
+
+        // The selected entries of the game's file, while its patches are enabled.
+        private static List<Entry> SavedSelection(Consoles type, string console, string gameFile)
         {
             string path = PathFor(console, gameFile);
             if (path.Length == 0 || !File.Exists(path)) return new();

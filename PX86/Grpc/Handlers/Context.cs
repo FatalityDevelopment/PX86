@@ -10,9 +10,10 @@ internal sealed class CdpContext
     internal readonly IConsoleBackend Console;
     private CdpContext(GrpcAdapter target, IConsoleBackend console) { Target = target; Console = console; }
 
-    internal bool Paused => Console.DebuggerWindow?.Paused == true &&
-        Volatile.Read(ref CrossThreadCMD.ResumeStarts) == Volatile.Read(ref CrossThreadCMD.ResumeCompletions);
-    internal bool Loaded => Target.Running || Console.DebuggerWindow?.Paused == true;
+    internal bool Paused => Console.DebuggerWindow?.Paused == true && !Resuming;
+    // Paused no longer, and for a moment not running yet either: its game is loaded all the same.
+    private static bool Resuming => Volatile.Read(ref CrossThreadCMD.ResumeStarts) != Volatile.Read(ref CrossThreadCMD.ResumeCompletions);
+    internal bool Loaded => Target.Running || Console.DebuggerWindow?.Paused == true || Resuming;
     internal IConsoleDebugger Debugger => Console.DebuggerWindow ?? throw RpcError.Unsupported();
 
     // The active console; a game must be loaded unless `game` is false.
@@ -49,6 +50,20 @@ internal sealed class CdpContext
     {
         if (!Paused || CrossThreadCMD.UI_MSG_READY || CrossThreadCMD.GameCMD != (int)CrossThreadCMD.CMD.None)
             throw RpcError.Unavailable("Pause the console and wait until it is idle");
+    }
+
+    // Work that needs the machine to itself: here while paused, otherwise on the emulation thread
+    // between two slices. Done when this returns, however the console runs.
+    internal T Exclusive<T>(Func<T> work)
+    {
+        T result = default!;
+        EmulationThread.Run(() => !Loaded || Paused && !Target.Running, () =>
+        {
+            if (!Loaded) throw RpcError.Unavailable();
+            UnifiedMemory.Commit();
+            result = work();
+        });
+        return result;
     }
 
     internal static void Accepted(bool success)

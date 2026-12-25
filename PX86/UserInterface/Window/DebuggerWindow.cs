@@ -1560,12 +1560,6 @@ namespace PX86
                 Refresh(true);
                 return;
             }
-            if (editKind == 3 && debugger?.Paused != true)
-            {
-                status = "Pause the emulator before editing processor registers.";
-                InvalidateRect(hwnd, IntPtr.Zero, false);
-                return;
-            }
             if (editKind == 2)
             {
                 if (hex.Length > editLength * 2)
@@ -1578,17 +1572,27 @@ namespace PX86
                 // Reconstruct the backing byte sequence from the numeric value shown in the editor.
                 if ((viewMode == 0 && AssemblyNumericValue(editLength)) ||
                     (viewMode >= 2 && !AlignedBigEndian)) Array.Reverse(bytes);
-                if (debugger == null || !debugger.WriteMemory(memoryRegion, editOffset, bytes))
+                if (debugger == null || !Edited(() => debugger.WriteMemory(memoryRegion, editOffset, bytes)))
                 { status = "Memory write failed at " + editOffset.ToString("X8") + " in " + regions[memoryRegion].Name + "."; InvalidateRect(hwnd, IntPtr.Zero, false); return; }
             }
             if (editKind == 3)
             {
-                if (editRegister < 0 || editRegister >= registers.Count || debugger?.WriteRegister(processor, registers[editRegister].Name, hex) != true)
+                if (editRegister < 0 || editRegister >= registers.Count || debugger == null ||
+                    !Edited(() => debugger.WriteRegister(processor, registers[editRegister].Name, hex)))
                 { status = "Register write is not supported by this processor debugger."; InvalidateRect(hwnd, IntPtr.Zero, false); return; }
             }
             status = string.Empty;
             editKind = 0;
             Refresh(true);
+        }
+
+        // An edit while the console runs is made on its own thread.
+        private static bool Edited(Func<bool> edit)
+        {
+            bool done = false;
+            try { EmulationThread.Run(() => GameConsole.ActiveConsole?.Grpc?.Running != true, () => done = edit()); }
+            catch (InvalidOperationException) { return false; }
+            return done;
         }
 
         private void BeginEdit(int x, int y)
@@ -1599,13 +1603,6 @@ namespace PX86
             if (row < 0 || row >= AvailableRows) return;
             IConsoleDebugger? debugger = GameConsole.ActiveConsole?.DebuggerWindow;
             if (debugger == null) return;
-            // Memory is writable live. Only processor register changes require pause.
-            if (group == 2 && RegisterAt(x, y) != null && !debugger.Paused)
-            {
-                status = "Pause the emulator before editing processor registers.";
-                InvalidateRect(hwnd, IntPtr.Zero, false);
-                return;
-            }
             bool asciiClicked = false;
             if (group == 0 && row < lineOffsets.Count)
             {

@@ -328,7 +328,7 @@ namespace PX86.GBCEmulator
             long target;
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -485,7 +485,6 @@ namespace PX86.GBCEmulator
 
         public void Stop()
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             Save();
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();

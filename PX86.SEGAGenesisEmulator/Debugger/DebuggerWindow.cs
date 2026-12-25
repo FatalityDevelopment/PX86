@@ -79,7 +79,7 @@ namespace PX86.SEGAGenesisEmulator
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             byte* memory = DebugRegion(region, out int size);
-            if (memory == null || !paused || running || data == null || data.Length is < 1 or > 4096 ||
+            if (memory == null || (!paused || running) && !EmulationThread.Serving || data == null || data.Length is < 1 or > 4096 ||
                 (ulong)offset + (uint)data.Length > (ulong)size)
                 return false;
             data.CopyTo(new Span<byte>(memory + offset, data.Length));
@@ -108,7 +108,7 @@ namespace PX86.SEGAGenesisEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (m68000 == null || !paused || running || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
+            if (m68000 == null || (!paused || running) && !EmulationThread.Serving || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();
             if (processor == 0)

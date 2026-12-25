@@ -76,7 +76,7 @@ namespace PX86.NDSEmulator
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
             Span<byte> backing = DebugRegion(region);
-            if (arm9 == null || !paused || running || region is 3 or 5 || data == null || data.Length is < 1 or > 4096 ||
+            if (arm9 == null || (!paused || running) && !EmulationThread.Serving || region is 3 or 5 || data == null || data.Length is < 1 or > 4096 ||
                 (ulong)offset + (uint)data.Length > (ulong)backing.Length)
                 return false;
             data.CopyTo(backing[(int)offset..]);
@@ -95,7 +95,7 @@ namespace PX86.NDSEmulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (arm9 == null || !paused || running || (uint)processor > 1 ||
+            if (arm9 == null || (!paused || running) && !EmulationThread.Serving || (uint)processor > 1 ||
                 !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();

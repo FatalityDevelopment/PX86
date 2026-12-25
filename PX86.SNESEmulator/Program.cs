@@ -375,7 +375,7 @@ namespace PX86.SNESEmulator
 
             while (true)
             {
-                if (!pendingDebuggerWrites.IsEmpty) ApplyDebuggerMemoryWrites();
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 switch (CrossThreadCMD.GameCMD)
                 {
                     case (int)CrossThreadCMD.CMD.Restart:
@@ -580,7 +580,6 @@ namespace PX86.SNESEmulator
         // Keep initialized device objects, but never retain a game's contents.
         public void Stop(bool restarting = false)
         {
-            while (pendingDebuggerWrites.TryDequeue(out _)) { }
             GameConsole.Audio.Stop();
             gs.ClearConsoleCallbacks();
 

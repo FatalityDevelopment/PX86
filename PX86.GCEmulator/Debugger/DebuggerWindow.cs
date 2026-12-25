@@ -102,7 +102,7 @@ namespace PX86.GCEmulator
             if (DspRegion(region) is { } dspWords)
             {
                 // IRAM and DRAM, while stopped; compiled DSP code of changed IRAM words goes.
-                if (region == 4 || !paused || running || data == null || data.Length is < 1 or > 4096 ||
+                if (region == 4 || (!paused || running) && !EmulationThread.Serving || data == null || data.Length is < 1 or > 4096 ||
                     (ulong)offset + (uint)data.Length > (ulong)dspWords.Length * 2)
                     return false;
                 for (int i = 0; i < data.Length; i++)
@@ -116,7 +116,7 @@ namespace PX86.GCEmulator
                 return true;
             }
             byte* memory = (byte*)DebugRegion(region, out uint size);
-            if (memory == null || region == 1 || !paused || running || data == null || data.Length is < 1 or > 4096 ||
+            if (memory == null || region == 1 || (!paused || running) && !EmulationThread.Serving || data == null || data.Length is < 1 or > 4096 ||
                 (ulong)offset + (uint)data.Length > size)
                 return false;
             for (int i = 0; i < data.Length; i++) memory[(offset + (uint)i) ^ 3] = data[i];
@@ -152,7 +152,7 @@ namespace PX86.GCEmulator
         {
             if (processor == 1)
             {
-                if (dsp == null || !paused || running || !ushort.TryParse(value, NumberStyles.HexNumber, null, out ushort word)) return false;
+                if (dsp == null || (!paused || running) && !EmulationThread.Serving || !ushort.TryParse(value, NumberStyles.HexNumber, null, out ushort word)) return false;
                 name = name.ToLowerInvariant();
                 if (name == "pc")
                 {
@@ -165,7 +165,7 @@ namespace PX86.GCEmulator
                 dsp.R[index] = word;
                 return true;
             }
-            if (processor != 0 || gekko == null || !paused || running ||
+            if (processor != 0 || gekko == null || (!paused || running) && !EmulationThread.Serving ||
                 !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();

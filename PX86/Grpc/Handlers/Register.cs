@@ -16,6 +16,7 @@ internal static partial class Cdp
         RegisterEmulator();
         RegisterTrace();
         RegisterSoftware();
+        RegisterCheats();
         RegisterStorage();
         RegisterSearch();
         RegisterSnapshots();

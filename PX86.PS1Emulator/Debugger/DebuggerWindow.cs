@@ -77,7 +77,7 @@ namespace PX86.PS1Emulator
 
         bool IConsoleDebugger.WriteMemory(int region, uint offset, byte[] data)
         {
-            if (!initialized || !paused || data.Length == 0 || data.Length > 4096)
+            if (!initialized || !paused && !EmulationThread.Serving || data.Length == 0 || data.Length > 4096)
                 return false;
             Span<byte> backing = region is 0 or 1 or 3 or 4 ? DebuggerRegion(region) : [];
             if ((ulong)offset + (uint)data.Length > (ulong)backing.Length)
@@ -117,7 +117,7 @@ namespace PX86.PS1Emulator
 
         bool IConsoleDebugger.WriteRegister(int processor, string name, string value)
         {
-            if (!initialized || !paused || processor != 0 || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
+            if (!initialized || !paused && !EmulationThread.Serving || processor != 0 || !uint.TryParse(value, NumberStyles.HexNumber, null, out uint number))
                 return false;
             name = name.ToLowerInvariant();
             switch (name)

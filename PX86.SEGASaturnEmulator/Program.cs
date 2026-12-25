@@ -626,6 +626,7 @@ namespace PX86.SEGASaturnEmulator
             long lastClock = hw.vdp2.Clock;
             while (true)
             {
+                if (EmulationThread.Waiting) EmulationThread.Serve();
                 CrossThreadCMD.CMD command = (CrossThreadCMD.CMD)CrossThreadCMD.GameCMD;
                 if (command != CrossThreadCMD.CMD.None)
                 {
