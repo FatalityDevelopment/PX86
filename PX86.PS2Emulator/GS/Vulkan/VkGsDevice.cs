@@ -86,10 +86,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FramesInFlight];
         private VkSemaphore frameTimeline;
-        // Counts every queue submission (signalled as it retires), so the recorder can ask
-        // whether the GPU has run out of work (GpuCaughtUp) without waiting.
-        private VkSemaphore submitTimeline;
-        private ulong submitSerial;
         private ulong submittedFrameCount;
         private int frameSlot;
         private uint acquiredImageIndex;
@@ -539,14 +535,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
             };
             var semInfo = new VkSemaphoreCreateInfo { pNext = &timelineType };
             CheckResult(Api.vkCreateSemaphore(in semInfo, out frameTimeline), "vkCreateSemaphore(timeline)");
-            CheckResult(Api.vkCreateSemaphore(in semInfo, out submitTimeline), "vkCreateSemaphore(submit timeline)");
-        }
-
-        // True when every submission so far has retired: the GPU is idle unless fed now.
-        public bool GpuCaughtUp()
-        {
-            ulong done;
-            return Api.vkGetSemaphoreCounterValue(submitTimeline, &done) == VkResult.Success && done >= submitSerial;
         }
 
         public void NoteSurfaceResized() => swapchainDirty = true;
@@ -742,17 +730,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             submittedFrameCount++;
             SubmitCount++;
 
-            var signals = stackalloc VkSemaphoreSubmitInfo[2];
-            signals[0] = new VkSemaphoreSubmitInfo
+            var signal = new VkSemaphoreSubmitInfo
             {
                 semaphore = frameTimeline,
                 value = submittedFrameCount,
-                stageMask = VkPipelineStageFlags2.AllCommands,
-            };
-            signals[1] = new VkSemaphoreSubmitInfo
-            {
-                semaphore = submitTimeline,
-                value = ++submitSerial,
                 stageMask = VkPipelineStageFlags2.AllCommands,
             };
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
@@ -760,8 +741,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
-                signalSemaphoreInfoCount = 2,
-                pSignalSemaphoreInfos = signals,
+                signalSemaphoreInfoCount = 1,
+                pSignalSemaphoreInfos = &signal,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null),
@@ -789,14 +770,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 semaphore = acquireSemaphores[frameSlot],
                 stageMask = VkPipelineStageFlags2.ColorAttachmentOutput,
             };
-            var signals = stackalloc VkSemaphoreSubmitInfo[3];
+            var signals = stackalloc VkSemaphoreSubmitInfo[2];
             int signalCount = 0;
-            signals[signalCount++] = new VkSemaphoreSubmitInfo
-            {
-                semaphore = submitTimeline,
-                value = ++submitSerial,
-                stageMask = VkPipelineStageFlags2.AllCommands,
-            };
             if (imageAcquired)
             {
                 signals[signalCount++] = new VkSemaphoreSubmitInfo
@@ -1285,17 +1260,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             submittedFrameCount += FramesInFlight;
             SubmitCount++;
 
-            var signals = stackalloc VkSemaphoreSubmitInfo[2];
-            signals[0] = new VkSemaphoreSubmitInfo
+            var signal = new VkSemaphoreSubmitInfo
             {
                 semaphore = frameTimeline,
                 value = submittedFrameCount,
-                stageMask = VkPipelineStageFlags2.AllCommands,
-            };
-            signals[1] = new VkSemaphoreSubmitInfo
-            {
-                semaphore = submitTimeline,
-                value = ++submitSerial,
                 stageMask = VkPipelineStageFlags2.AllCommands,
             };
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
@@ -1303,8 +1271,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
-                signalSemaphoreInfoCount = 2,
-                pSignalSemaphoreInfos = signals,
+                signalSemaphoreInfoCount = 1,
+                pSignalSemaphoreInfos = &signal,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(readback)");
@@ -1333,18 +1301,10 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(Api.vkEndCommandBuffer(cmd), "vkEndCommandBuffer(in-slot)");
             SubmitCount++;
             var cmdInfo = new VkCommandBufferSubmitInfo { commandBuffer = cmd };
-            var submitted = new VkSemaphoreSubmitInfo
-            {
-                semaphore = submitTimeline,
-                value = ++submitSerial,
-                stageMask = VkPipelineStageFlags2.AllCommands,
-            };
             var submit = new VkSubmitInfo2
             {
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &cmdInfo,
-                signalSemaphoreInfoCount = 1,
-                pSignalSemaphoreInfos = &submitted,
             };
             ShadowedStream?.FlushShadow(); ShadowedStream2?.FlushShadow();
             CheckResult(Api.vkQueueSubmit2(Queue, submit, VkFence.Null), "vkQueueSubmit2(in-slot)");
@@ -1400,7 +1360,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     acquireSemaphores[i] = VkSemaphore.Null;
                 }
                 if (frameTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(frameTimeline); frameTimeline = VkSemaphore.Null; }
-                if (submitTimeline != VkSemaphore.Null) { Api.vkDestroySemaphore(submitTimeline); submitTimeline = VkSemaphore.Null; }
                 DestroySwapchainViews();
                 if (swapchain != VkSwapchainKHR.Null) { Api.vkDestroySwapchainKHR(swapchain); swapchain = VkSwapchainKHR.Null; }
                 FreeSubAllocBlocks();

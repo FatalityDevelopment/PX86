@@ -567,7 +567,7 @@ namespace PX86.Setup
             Heading(License, "License", "Please read the license of PX86. You have to accept it to install PX86.");
             var text = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Look.Field, ForeColor = Look.Soft, BorderStyle = BorderStyle.None, Font = Look.Letters(12.5f), Text = LicenseText() };
             DarkScrollBar(text);
-            Add(License, text, 0, 84, 508, 306).Select(0, 0);
+            Add(License, text, 0, 98, 508, 292).Select(0, 0);
             Add(License, accept, 0, 402, 300, 28).Checked = update;
             accept.CheckedChanged += (s, e) => Buttons();
 

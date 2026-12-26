@@ -5307,7 +5307,7 @@ namespace PX86.PS2Emulator.GS
                     double tickMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     double primMs = (primWait - titlePrimWaitTicks) * tickMs / seconds;
                     double imageMs = (imageWait - titleImageWaitTicks) * tickMs / seconds;
-                    double busyPct = (gpuBusy - titleGpuBusyTicks) * tickMs / seconds / 10.0;
+                    double busyPct = (gpuBusy - titleGpuBusyTicks) * 100.0 / FastClock.Frequency / seconds;
                     titlePrimWaitTicks = primWait;
                     titleImageWaitTicks = imageWait;
                     titleGpuBusyTicks = gpuBusy;
@@ -5322,12 +5322,13 @@ namespace PX86.PS2Emulator.GS
                     titleDraws = draws;
 
                     long[] kinds = Vulkan.VkHardwareRenderer.GpuJobKindTicks;
-                    double batchMs = (kinds[Vulkan.VkHardwareRenderer.JobKindPrimitiveBatch] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindPrimitiveBatch]) * tickMs / seconds;
-                    double stateMs = (kinds[Vulkan.VkHardwareRenderer.JobKindSetState] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindSetState]) * tickMs / seconds;
-                    double presentMs = (kinds[Vulkan.VkHardwareRenderer.JobKindPresent] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindPresent]) * tickMs / seconds;
-                    double uploadMs = (kinds[Vulkan.VkHardwareRenderer.JobKindUpload] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindUpload]) * tickMs / seconds;
-                    double clutMs = (kinds[Vulkan.VkHardwareRenderer.JobKindClut] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindClut]) * tickMs / seconds;
-                    double targetMs = (kinds[Vulkan.VkHardwareRenderer.JobKindTarget] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindTarget]) * tickMs / seconds;
+                    double jobTickMs = 1000.0 / FastClock.Frequency;
+                    double batchMs = (kinds[Vulkan.VkHardwareRenderer.JobKindPrimitiveBatch] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindPrimitiveBatch]) * jobTickMs / seconds;
+                    double stateMs = (kinds[Vulkan.VkHardwareRenderer.JobKindSetState] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindSetState]) * jobTickMs / seconds;
+                    double presentMs = (kinds[Vulkan.VkHardwareRenderer.JobKindPresent] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindPresent]) * jobTickMs / seconds;
+                    double uploadMs = (kinds[Vulkan.VkHardwareRenderer.JobKindUpload] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindUpload]) * jobTickMs / seconds;
+                    double clutMs = (kinds[Vulkan.VkHardwareRenderer.JobKindClut] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindClut]) * jobTickMs / seconds;
+                    double targetMs = (kinds[Vulkan.VkHardwareRenderer.JobKindTarget] - titleJobKindTicks[Vulkan.VkHardwareRenderer.JobKindTarget]) * jobTickMs / seconds;
                     Array.Copy(kinds, titleJobKindTicks, kinds.Length);
 
                     long clutLoads = Vulkan.VkGsDevice.ClutLoadCount;

@@ -490,6 +490,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         // Time the worker was busy (written by the worker only; read for the title-bar busy
         // percentage): the jobs, with the GS front-end records that produced them.
+        // In FastClock ticks, like everything the worker loop times.
         internal static long GpuBusyTicks;
         // Per job kind (indexed by GpuJobKind), and the number of draws Flush records.
         internal static readonly long[] GpuJobKindTicks = new long[16];
@@ -518,18 +519,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // second), every half millisecond: the wait at each readback is the GPU work still
         // unsubmitted or queued when it comes, and it halves again (2.7 -> 2.1 ms a readback,
         // twice the submits) -- content that never reads back keeps the millisecond.
-        private static readonly long GpuSubmitIntervalTicks = System.Diagnostics.Stopwatch.Frequency *
-            1000 / 1000000;
-        private static readonly long GpuSubmitReadbackIntervalTicks = System.Diagnostics.Stopwatch.Frequency *
-            500 / 1000000;
-        private static readonly long ReadbackRecentTicks = System.Diagnostics.Stopwatch.Frequency;
-        // While reading back, work also goes over the moment the GPU has finished everything
-        // handed to it (VkGsDevice.GpuCaughtUp), at most this often: the wait at a readback is
-        // the GPU work still queued or unsubmitted when it comes, and an idle GPU holding
-        // nothing while the recorder accumulates is that wait growing. Asked no more often
-        // than this, and only once the job count says there is something to hand over.
-        private static readonly long GpuSubmitIdleCheckTicks = System.Diagnostics.Stopwatch.Frequency *
-            100 / 1000000;
+        private static readonly long GpuSubmitIntervalTicks = FastClock.Frequency / 1000;
+        private static readonly long GpuSubmitReadbackIntervalTicks = FastClock.Frequency / 2000;
+        private static readonly long ReadbackRecentTicks = FastClock.Frequency;
         // When the EE last read GS memory back (DownloadRect, on the EE thread).
         private long lastReadbackTicks = long.MinValue / 2;
         private const int GpuSubmitTimedMinJobs = 16;
@@ -538,7 +530,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private void SubmitRecordedWorkForOverlap()
         {
             jobsSinceGpuSubmit = 0;
-            lastGpuSubmitTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            lastGpuSubmitTicks = FastClock.Now();
             if (!device.FrameOpen)
                 return;
             if (batchCount != 0)
@@ -560,7 +552,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             Diagnostics.RegisterGpuWorker();
             int idleSpins = 0;
-            workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            workerAccountedTicks = FastClock.Now();
             while (!gpuWorkerStop || !GpuRingEmpty)
             {
                 // One GS front-end record (it may queue jobs behind those already here), then the
@@ -590,7 +582,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     idleSpins++;
                     System.Threading.Thread.SpinWait(40);
-                    workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                    workerAccountedTicks = FastClock.Now();
                     continue;
                 }
 
@@ -605,7 +597,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 gpuWorkerParked = false;
                 Volatile.Write(ref gpuWakePosted, 0);
                 idleSpins = 0;
-                workerAccountedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                workerAccountedTicks = FastClock.Now();
             }
         }
 
@@ -624,24 +616,35 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 job.Execute(this);
             }
-            catch (VkGsDevice.VkDeviceLostException ex)
+            catch (Exception ex)
+            {
+                WorkerJobFailed(job.Kind, ex);
+            }
+            AccountWorkerJob(job.Kind);
+        }
+
+        private void WorkerJobFailed(GpuJobKind kind, Exception ex)
+        {
+            if (ex is VkGsDevice.VkDeviceLostException)
             {
                 // Terminal. Report it once with the job that hit it and stop; the
                 // device cannot be submitted to again, so continuing only reprints
                 // this stack for every frame the emulator keeps producing.
                 PX86.ConsoleOutput.PrintLine(ConsoleColor.Red,
-                    $"[GPU-WORKER] VULKAN DEVICE LOST during {job.Kind}. The GPU driver reset the " +
+                    $"[GPU-WORKER] VULKAN DEVICE LOST during {kind}. The GPU driver reset the " +
                     "device; rendering is stopped for this session. Cause is upstream of the submit " +
                     "-- a GPU timeout or an out-of-range access built into the command buffer.");
                 PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, ex.ToString());
-                gpuWorkerFailed = true;
             }
-            catch (Exception ex)
-            {
+            else
                 PX86.ConsoleOutput.PrintLine(ConsoleColor.Red, $"[GPU-WORKER] job threw: {ex}");
-                gpuWorkerFailed = true;
-            }
-            long ended = System.Diagnostics.Stopwatch.GetTimestamp();
+            gpuWorkerFailed = true;
+        }
+
+        // A job has run: its time, and the recorded work handed to the GPU on schedule.
+        private void AccountWorkerJob(GpuJobKind kind)
+        {
+            long ended = FastClock.Now();
             long jobTicks = ended - workerAccountedTicks;
             workerAccountedTicks = ended;
             jobsSinceGpuSubmit++;
@@ -654,12 +657,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
             {
                 long sinceSubmit = ended - lastGpuSubmitTicks;
                 bool readingBack = ended - Volatile.Read(ref lastReadbackTicks) < ReadbackRecentTicks;
-                if (sinceSubmit >= (readingBack ? GpuSubmitReadbackIntervalTicks : GpuSubmitIntervalTicks) ||
-                    (readingBack && sinceSubmit >= GpuSubmitIdleCheckTicks && device.GpuCaughtUp()))
+                if (sinceSubmit >= (readingBack ? GpuSubmitReadbackIntervalTicks : GpuSubmitIntervalTicks))
                     SubmitRecordedWorkForOverlap();
             }
             GpuBusyTicks += jobTicks;
-            GpuJobKindTicks[(int)job.Kind] += jobTicks;
+            GpuJobKindTicks[(int)kind] += jobTicks;
         }
 
         // The GS front end runs on the worker (PS2Vulkan's front queue): a job it produces runs
@@ -672,9 +674,54 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private void RunFromFront(ref GpuJob job)
         {
+            if (!GpuRingEmpty)
+                RunQueuedJobs();
+            ExecuteWorkerJob(ref job);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void RunQueuedJobs()
+        {
             while (GpuRingTryPop(out GpuJob queued))
                 ExecuteWorkerJob(ref queued);
-            ExecuteWorkerJob(ref job);
+        }
+
+        // The three jobs that are nearly all of them, run from the front end without a GpuJob:
+        // clearing and copying one (0x1D0 bytes) cost more than the clock read and the call.
+        private void RunBatchFromFront(PX86.PS2Emulator.GS.PS2Vulkan.VkPrimitiveBatch batch)
+        {
+            if (!GpuRingEmpty)
+                RunQueuedJobs();
+            if (gpuWorkerFailed || gpuWorkerStop)
+            {
+                batch.Release();
+                return;
+            }
+            try { batch.Execute(this); }
+            catch (Exception ex) { WorkerJobFailed(GpuJobKind.PrimitiveBatch, ex); }
+            AccountWorkerJob(GpuJobKind.PrimitiveBatch);
+        }
+
+        private void RunStateFromFront(in VkDrawConfig cfg)
+        {
+            if (!GpuRingEmpty)
+                RunQueuedJobs();
+            if (gpuWorkerFailed || gpuWorkerStop)
+                return;
+            try { SetState(in cfg); }
+            catch (Exception ex) { WorkerJobFailed(GpuJobKind.SetState, ex); }
+            AccountWorkerJob(GpuJobKind.SetState);
+        }
+
+        private void RunClutLoadFromFront(ulong tex0, ulong texclut)
+        {
+            if (!GpuRingEmpty)
+                RunQueuedJobs();
+            if (gpuWorkerFailed || gpuWorkerStop)
+                return;
+            try { QueueClutLoad(tex0, texclut); }
+            catch (Exception ex) { WorkerJobFailed(GpuJobKind.QueueClutLoad, ex); }
+            AccountWorkerJob(GpuJobKind.QueueClutLoad);
         }
 
         // Enqueue one already-self-contained unit of GPU work. Callers must copy any
@@ -737,8 +784,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 NoteBatchWritesForDownloadImage(batch);
             if (RunsFromFront)
             {
-                var run = new GpuJob { Kind = GpuJobKind.PrimitiveBatch, PrimitiveBatch = batch };
-                RunFromFront(ref run);
+                RunBatchFromFront(batch);
                 return;
             }
             GpuRingPush(new GpuJob { Kind = GpuJobKind.PrimitiveBatch, U32A = (uint)batch.Index, U32B = (uint)batch.Count });
@@ -765,9 +811,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             switch (job.Kind)
             {
                 case GpuJobKind.SetState:
-                    RecordDrawWriteSpans(in job.DrawConfig);
-                    if (*ClutElideKeyPtr != 0 && DrawStateMayWriteClutElidePages())
-                        *ClutElideKeyPtr = 0;
+                    NoteQueuedState(in job.DrawConfig);
                     break;
                 case GpuJobKind.UploadImageTransferQueue:
                     if (*ClutElideKeyPtr != 0)
@@ -831,8 +875,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
             if (RunsFromFront)
             {
-                GpuJob run = job;
-                RunFromFront(ref run);
+                // Run in place: executing a job changes nothing in it.
+                RunFromFront(ref Unsafe.AsRef(in job));
                 return;
             }
             GpuRingPush(in job);
@@ -843,7 +887,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void EnqueueQueueClutLoad(ulong tex0, ulong texclut)
         {
-            EnqueueGpuJob(new GpuJob { Kind = GpuJobKind.QueueClutLoad, U64A = tex0, U64B = texclut });
+            if (gpuWorkerThread != null && RunsFromFront)
+            {
+                if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
+                    PublishDeferredUploads();
+                RunClutLoadFromFront(tex0, texclut);
+            }
+            else
+                EnqueueGpuJob(new GpuJob { Kind = GpuJobKind.QueueClutLoad, U64A = tex0, U64B = texclut });
             // After this request the worker's CLUT cache holds it (loaded, or found current),
             // or for CLD 4/5 its CBP register already matched. The same request again is a
             // no-op there for as long as nothing writes the palette's blocks: no draw under a
@@ -926,8 +977,26 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 I32A = pictureLines, BoolA = modeChanged, BoolB = keepCurrentScale,
                 BoolC = forceCacheRebuild });
 
-        public void EnqueueSetState(in VkDrawConfig cfg) =>
-            EnqueueGpuJob(new GpuJob { Kind = GpuJobKind.SetState, DrawConfig = cfg });
+        public void EnqueueSetState(in VkDrawConfig cfg)
+        {
+            if (gpuWorkerThread == null || !RunsFromFront)
+            {
+                EnqueueGpuJob(new GpuJob { Kind = GpuJobKind.SetState, DrawConfig = cfg });
+                return;
+            }
+            if (DeferredUploadsPending && UploadPublisherId == DeferredUploadsThread)
+                PublishDeferredUploads();
+            NoteQueuedState(in cfg);
+            RunStateFromFront(in cfg);
+        }
+
+        // What a state change tells the enqueuing side: the pages draws under it can write.
+        private void NoteQueuedState(in VkDrawConfig cfg)
+        {
+            RecordDrawWriteSpans(in cfg);
+            if (*ClutElideKeyPtr != 0 && DrawStateMayWriteClutElidePages())
+                *ClutElideKeyPtr = 0;
+        }
 
         public void EnqueueLocalToLocalCopy(uint srcBase, uint srcWidthPx, uint srcPsm, int srcX, int srcY,
             uint dstBase, uint dstWidthPx, uint dstPsm, int dstX, int dstY, int width, int height,
@@ -9345,7 +9414,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // reason out of the retirement counters the enqueue below would charge it to.
             downloadImageValid = false;
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            Volatile.Write(ref lastReadbackTicks, started);
+            Volatile.Write(ref lastReadbackTicks, FastClock.Now());
             dlBase = srcBaseBytes; dlWidthPixels = srcWidthPixels; dlPsm = srcPsm;
             dlX = srcX; dlY = srcY; dlW = width; dlH = height; dlBpp = bitsPerPixel;
             if (System.Threading.Thread.CurrentThread == gpuWorkerThread && !PS2Vulkan.InFrontRecord)

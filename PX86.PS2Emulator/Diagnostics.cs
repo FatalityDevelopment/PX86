@@ -309,7 +309,7 @@ namespace PX86.PS2Emulator
         {
             VkHardwareRenderer.DrawCount, VkGsDevice.CmdRenderPassCount, VkGsDevice.CmdBarrierCount, VkGsDevice.CmdDispatchCount,
             VkGsDevice.SubmitCount, VkGsDevice.ClutLoadCount, VkGsDevice.ClutSnapshotCount, VkGsDevice.DecodeCount, VkGsDevice.UploadCount,
-            VkHardwareRenderer.GpuBusyTicks, VkGsDevice.FenceWaitTicks, PS2Vulkan.PrimBatchWaitTicks, VkImageTransferQueue.RentWaitTicks,
+            (long)(VkHardwareRenderer.GpuBusyTicks * ((double)System.Diagnostics.Stopwatch.Frequency / FastClock.Frequency)), VkGsDevice.FenceWaitTicks, PS2Vulkan.PrimBatchWaitTicks, VkImageTransferQueue.RentWaitTicks,
             VkGsDevice.ReadbackCount, VkGsDevice.ReadbackWaitTicks,
         };
 
