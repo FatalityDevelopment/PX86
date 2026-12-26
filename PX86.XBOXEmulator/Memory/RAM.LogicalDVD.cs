@@ -17,10 +17,13 @@ namespace PX86.XBOXEmulator.Memory
             "1C79F38FFDD02556A62727DB7059518996DFDDB0B4B0A6D060F9071F41A33A52");
         private bool retail3944, logicalDVDActive;
         internal bool LogicalDVDActive => logicalDVDActive;
+        // PX86's own BIOS starts a logical disc as it is; nothing in it is adapted.
+        internal bool OwnFirmware { get; private set; }
 
         private void IdentifyLogicalDVDFirmware(ReadOnlySpan<byte> flash)
         {
             retail3944 = false;
+            OwnFirmware = HWController.EEPROM.IsOwnFirmware(flash);
             const int bankSize = 0x40000;
             if (flash.Length < bankSize || flash.Length % bankSize != 0) return;
             ReadOnlySpan<byte> bank = flash[..bankSize];

@@ -83,12 +83,13 @@ namespace PX86.XBOXEmulator.HWController
             buffer[offset + 2] = dvdPartition;
             buffer[offset + 3] = 1;
             // An image without the physical security record can never complete
-            // the challenge exchange. With logical-DVD compatibility active the
-            // kernel already classifies it as the Xbox game disc; report the
+            // the challenge exchange. With logical-DVD compatibility active, or
+            // under PX86's own BIOS, the kernel has started it as the Xbox game disc; report the
             // drive state to match, since titles whose certificate allows DVD
             // media only (XAPI 4928+) read
             // this page and return to the dashboard when it is unauthenticated.
-            buffer[offset + 4] = dvdSecurity == null && ram.LogicalDVDActive ? (byte)1 : dvdAuth;
+            buffer[offset + 4] = dvdSecurity == null && (ram.LogicalDVDActive ||
+                ram.OwnFirmware && LogicalDVDCompatibility && dvdBootXbe) ? (byte)1 : dvdAuth;
             buffer[offset + 5] = dvdSecurity == null ? (byte)0xD1 : dvdSecurity[0];
             buffer[offset + 7] = dvdChallengeID;
             SetBE(offset + 8, dvdChallenge, 4);
