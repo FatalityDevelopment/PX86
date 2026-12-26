@@ -43,11 +43,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $bios = ([xml](Get-Content Directory.Build.props)).Project.PropertyGroup.PS2BiosVersion
-          gh release download "v$bios" --repo FatalityDevelopment/PX86-PS2Bios --pattern px86_ps2bios.bin --dir "$env:RUNNER_TEMP\bios"
-          if ($LASTEXITCODE) { throw "The PS2 BIOS v$bios has no public release" }
+          $versions = ([xml](Get-Content Directory.Build.props)).Project.PropertyGroup
+          gh release download "v$($versions.PS2BiosVersion)" --repo FatalityDevelopment/PX86-PS2Bios --pattern px86_ps2bios.bin --dir "$env:RUNNER_TEMP\bios"
+          if ($LASTEXITCODE) { throw "The PS2 BIOS v$($versions.PS2BiosVersion) has no public release" }
+          gh release download "v$($versions.XboxBiosVersion)" --repo FatalityDevelopment/PX86-XBoxBios --pattern "px86_xbox*.bin" --dir "$env:RUNNER_TEMP\bios"
+          if ($LASTEXITCODE) { throw "The Xbox BIOS v$($versions.XboxBiosVersion) has no public release" }
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
-          packaging\release.ps1 -Bios "$env:RUNNER_TEMP\bios\px86_ps2bios.bin" -Tag $tag
+          packaging\release.ps1 -Bios "$env:RUNNER_TEMP\bios" -Tag $tag
       - if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

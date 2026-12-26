@@ -24,7 +24,7 @@
 
 PX86 is a collection of console emulators for Windows, written from the ground up in C# on .NET 10 with Vulkan graphics. The emulators are developed together and share the same library, settings, save states, recording and debugger, so moving from a Game Boy cartridge to an Xbox disc feels like switching channels.
 
-**13 of the 14 systems start games without any original firmware.** PlayStation 2 comes with PX86's own open source BIOS. Only the Xbox needs a file from the original console.
+**All 14 systems start games without any original firmware.** PlayStation 2 and Xbox come with PX86's own open source BIOS.
 
 > **Work in progress:** PX86 is under active development. Compatibility and speed vary by system and by game.
 
@@ -33,7 +33,7 @@ PX86 is a collection of console emulators for Windows, written from the ground u
 | System | Processor emulation | Render size | Firmware | Game files |
 | --- | --- | --- | --- | --- |
 | **PlayStation 2** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-ps2-bios) included | `.iso` `.bin` `.img` `.elf` |
-| **Xbox** | Recompiler | Up to 4K | **Original BIOS required** | `.iso` `.xiso` `.xbe` |
+| **Xbox** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-xbox-bios) included | `.iso` `.xiso` `.xbe` |
 | **GameCube** | Recompiler | Up to 4K | Built in | `.iso` `.gcm` `.dol` |
 | **Dreamcast** | Recompiler | Up to 4K | Built in | `.gdi` `.cue` `.iso` `.chd` `.elf` |
 | **Nintendo 64** | Recompiler | Up to 4K | None needed | `.z64` `.n64` `.v64` |
@@ -134,13 +134,19 @@ It starts game discs, manages memory cards and files, creates network configurat
 
 Its source, with the kernels, the system modules, the disc loader and these menus, is in [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios). It is licensed under the GNU GPL version 3, separately from PX86. You can select an original BIOS instead in the PlayStation 2 settings.
 
+## The PX86 Xbox BIOS
+
+The Xbox has an original BIOS too: a boot ROM, a kernel and a start animation written for PX86, with nothing copied from the console's own. It starts game discs, and the dashboard if you have one on the hard disk.
+
+Its source is in [PX86-XBoxBios](https://github.com/FatalityDevelopment/PX86-XBoxBios), under the GNU GPL version 3, separately from PX86. You can select an original BIOS and MCPX boot ROM instead in the Xbox settings.
+
 ## Getting started
 
 ### Requirements
 
 - Windows on a 64-bit x86 processor
 - A graphics card with current Vulkan drivers
-- Your own game files, and an original BIOS for Xbox
+- Your own game files
 
 ### Download
 
@@ -156,7 +162,10 @@ cd PX86
 dotnet build PX86.slnx -c Release
 ```
 
-Then start `PX86\bin\Release\net10.0\PX86.exe`. The PS2 BIOS is not in this repository: copy `px86_ps2bios.bin` from a release or from your build of [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios) to `Devices\Consoles\Playstation 2\BIOS` next to `PX86.exe`.
+Then start `PX86\bin\Release\net10.0\PX86.exe`. The BIOS files are not in this repository. Copy them from a release, or from your builds of [PX86-PS2Bios](https://github.com/FatalityDevelopment/PX86-PS2Bios) and [PX86-XBoxBios](https://github.com/FatalityDevelopment/PX86-XBoxBios), to these folders next to `PX86.exe`:
+
+- `px86_ps2bios.bin` to `Devices\Consoles\Playstation 2\BIOS`
+- `px86_xboxbios.bin` and `px86_xboxmcpx.bin` to `Devices\Consoles\Xbox\BIOS`
 
 `packaging\release.ps1` makes the files of a release.
 
@@ -165,8 +174,6 @@ Then start `PX86\bin\Release\net10.0\PX86.exe`. The PS2 BIOS is not in this repo
 1. Pick a console in the carousel.
 2. Choose **Add** and select your games.
 3. Select a game and choose **Play** or **Play (Fast Boot)**.
-
-For Xbox, first choose your BIOS file under **Console Settings**.
 
 ### Default shortcuts
 

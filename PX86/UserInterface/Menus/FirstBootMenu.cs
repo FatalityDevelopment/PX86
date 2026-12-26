@@ -11,17 +11,16 @@ namespace PX86.Menus
     // Cancel leave everything as it was.
     internal sealed class FirstBootPage : SettingsPage
     {
-        internal enum Step { Welcome, Screen, Library, Graphics, Controls, Layout, Sticks, SidePanel, Capture, Updates, Consoles, Console, Xbox, Pipelines, Ready }
+        internal enum Step { Welcome, Screen, Library, Graphics, Controls, Layout, Sticks, SidePanel, Capture, Updates, Consoles, Console, Pipelines, Ready }
 
         // 1 until First Boot was finished or skipped. An installation from before First
         // Boot has settings without the key, and is not asked.
         private const string DueKey = "first_boot";
         private const string PlayKey = "first_boot_play", LayoutKey = "first_boot_layout",
-            GraphicsKey = "first_boot_graphics", ConsolesKey = "first_boot_consoles", PipelinesKey = "first_boot_pipelines", UpdatesKey = "first_boot_updates", XboxKey = "first_boot_xbox", BiosKey = "first_boot_xbox_bios", McpxKey = "first_boot_xbox_mcpx";
+            GraphicsKey = "first_boot_graphics", ConsolesKey = "first_boot_consoles", PipelinesKey = "first_boot_pipelines", UpdatesKey = "first_boot_updates";
         private const string ScreenshotFolder = "gameplay_screenshot_folder", RecordingFolder = "gameplay_recording_folder";
         private static readonly string[] SavedKeys = ["ui_display_mode", "ui_window_size", "sidepanel_size", "sidepanel_position",
             "sidepanel_auto_hide", ScreenshotFolder, RecordingFolder];
-        private static readonly (string Page, string Stored)[] XboxFiles = [(BiosKey, "bios_file"), (McpxKey, "mcpx_rom_file")];
 
         private const string KeepGraphics = "Keep the Current Settings";
         private static readonly (string Name, int Lines)[] GraphicsLevels =
@@ -101,14 +100,13 @@ namespace PX86.Menus
                 if (step == Step.Console)
                 {
                     if (Is(ConsolesKey, "Yes"))
-                        next.AddRange(Pages.Where(item => item.Console != Consoles.Xbox && item.Page.HasSetup).Select(item => (step, item.Console)));
+                        next.AddRange(Pages.Where(item => item.Page.HasSetup).Select(item => (step, item.Console)));
                 }
                 else if (step switch
                 {
                     Step.Graphics => Pages.Any(item => item.Page.HasRenderSize),
                     Step.Layout or Step.Sticks => WithKeyboard || WithController,
-                    Step.Consoles => Pages.Any(item => item.Console != Consoles.Xbox && item.Page.HasSetup),
-                    Step.Xbox => XboxConsole != null,
+                    Step.Consoles => Pages.Any(item => item.Page.HasSetup),
                     _ => true
                 }) next.Add((step, default));
             }
@@ -130,7 +128,6 @@ namespace PX86.Menus
             Step.Capture => "Screenshots & Video",
             Step.Updates => "Updates",
             Step.Consoles or Step.Console => "Your Consoles",
-            Step.Xbox => "Xbox",
             Step.Ready => "Your First Game",
             _ => "Build Pipelines"
         };
@@ -150,7 +147,6 @@ namespace PX86.Menus
             Step.Updates => "PX86 keeps getting fixes and new features. Would you like it to check for a new version automatically?",
             Step.Consoles => "Some consoles start with system software, and PX86 has its own for each of them. Would you like to set up each one now?",
             Step.Console => ConsolePage?.SetupText ?? "",
-            Step.Xbox => "The Xbox requires its original retail software in order to operate: a BIOS and an MCPX boot ROM. Do you have this software available?",
             Step.Ready => "PX86 is set up. This is how you start your first game:",
             _ => PipelinesStarted ? "Graphics pipelines are required to play. PX86 builds them for your graphics card, one console after another."
                 : "Graphics pipelines are required to play. PX86 builds them once for your graphics card. Would you like to build them now, or later?"
@@ -250,14 +246,8 @@ namespace PX86.Menus
 
             Choice(ConsolesKey, "Set Up Each One", "No", ["Yes", "No"], visible: At(Step.Consoles));
             Note(() => Is(ConsolesKey, "Yes") ? "The next pages ask, one console at a time, whether to use PX86's own software or files of yours: " +
-                    string.Join(", ", Pages.Where(item => item.Console != Consoles.Xbox && item.Page.HasSetup).Select(item => item.Page.ConsoleName)) + "."
+                    string.Join(", ", Pages.Where(item => item.Page.HasSetup).Select(item => item.Page.ConsoleName)) + "."
                 : "Every console uses the software that comes with PX86. You can change that at any time in Console Settings.", At(Step.Consoles));
-
-            Choice(XboxKey, "Software Available", "", ["Yes", "No"], visible: At(Step.Xbox));
-            PathChoice(BiosKey, "BIOS", fileNameOnly: true, visible: () => Current == Step.Xbox && Is(XboxKey, "Yes"));
-            PathChoice(McpxKey, "MCPX Boot ROM", fileNameOnly: true, visible: () => Current == Step.Xbox && Is(XboxKey, "Yes"));
-            Note(() => Is(XboxKey, "Yes") ? "Choose the two files, copied from your own console." :
-                "PX86 cannot include this software. All the other consoles work without any files.", At(Step.Xbox));
 
             Choice(PipelinesKey, "Build Them", "Now", ["Now", "Later"], () => !PipelinesStarted, At(Step.Pipelines));
             Note(() => !BuildsPipelines ? "Each console then builds its own when you first start it, and you wait for it then."
@@ -314,8 +304,6 @@ namespace PX86.Menus
                 if (keyOf(button.Input) is var other && other != key && Value(other) == value) Set(other, string.Empty);
         }
 
-        private static string? XboxConsole => PageFor(Consoles.Xbox)?.ConsoleName;
-
         internal static bool IsDue()
         {
             string? stored = global::PX86.Settings.GetString(DueKey);
@@ -347,20 +335,12 @@ namespace PX86.Menus
             Set(PlayKey, again ? "" : "Keyboard", false);
             Set(LayoutKey, "Default");
             SelectSteps(Step.Welcome);
-            if (XboxConsole is { } xbox)
-                foreach (var (page, stored) in XboxFiles)
-                    Set(page, global::PX86.Settings.GetString(stored, xbox) ?? "", false);
-            Set(XboxKey, XboxReady ? "Yes" : "", false);
             Set(GraphicsKey, again ? KeepGraphics : GraphicsLevels[0].Name, false);
             Set(UpdatesKey, global::PX86.Settings.GetString(UpdateCheck.AutomaticKey) == "1" ? "Yes" : "No", false);
             Set(ConsolesKey, "No", false);
             Set(PipelinesKey, again && !pipelinesOnly ? "Later" : "Now", false);
             if (pipelinesOnly) { steps = [(Step.Pipelines, default)]; index = 0; }
         }
-
-        private bool XboxReady => Value(BiosKey).Length != 0 && Value(McpxKey).Length != 0;
-        // The Xbox stays unplayable with the open answers.
-        internal bool XboxMissing => Current == Step.Xbox && !(Is(XboxKey, "Yes") && XboxReady);
 
         internal void Close()
         {
@@ -403,14 +383,6 @@ namespace PX86.Menus
             foreach (var (_, page) in Pages)
                 if (!page.SaveSetup()) { Status = "Unable to save the settings of " + page.ConsoleName + "."; return false; }
 
-            if (XboxConsole is { } xbox && Is(XboxKey, "Yes"))
-            {
-                Dictionary<string, string> files = new(StringComparer.Ordinal);
-                foreach (var (page, stored) in XboxFiles)
-                    if (Value(page) != (global::PX86.Settings.GetString(stored, xbox) ?? "")) files[stored] = Value(page);
-                if (!global::PX86.Settings.SetValues(files, xbox)) { Status = "Unable to save the Xbox files."; return false; }
-            }
-
             if (WithKeyboard || WithController)
             {
                 HostGamepad? device = WithController
@@ -434,7 +406,7 @@ namespace PX86.Menus
     internal sealed class FirstBootMenu : UIPage
     {
         internal const string PageName = "FirstBoot";
-        internal const int SkipButton = 1, BackButton = 2, NextButton = 3, StayButton = 4, ContinueButton = 5, AddGamesButton = 6, RemoveGamesButton = 7, ConsoleButtons = 100;
+        internal const int SkipButton = 1, BackButton = 2, NextButton = 3, AddGamesButton = 4, RemoveGamesButton = 5, ConsoleButtons = 100;
         private static readonly object ButtonTarget = new();
 
         // The steps on the left, the open one on the right. The rows start 20 from X and 46 from Y.
@@ -497,7 +469,6 @@ namespace PX86.Menus
             again = FromSettings;
             FromSettings = false;
             hovered = pressed = -1;
-            warning = false;
             page.Open(again, PipelinesOnly);
             PipelinesOnly = false;
             defaultsFrom = -1;
@@ -533,16 +504,12 @@ namespace PX86.Menus
         private string SkipLabel => Building ? "Stop" : again ? "Cancel" : "Use Defaults";
         private string NextLabel => page.BuildsNext ? "Build" : page.Last ? "Finish" : "Next";
         private bool Building => page.PipelinesStarted && PipelineBuild.Running;
-        // Shown over the Xbox step when it goes on without the software.
-        private bool warning;
-        private static readonly UIRect WarningBounds = new(140, 142, 360, 158), StayBounds = new(254, 262, 112, 28), ContinueBounds = new(376, 262, 112, 28);
-
         private bool CanSkip => Building ? !PipelineBuild.Stopping : !page.PipelinesStarted && (page.Only || page.Current < FirstBootPage.Step.Pipelines);
         private bool CanGoBack => !page.First && !page.Only && !(page.PipelinesStarted && page.Current == FirstBootPage.Step.Pipelines);
         private bool CanGoOn => !Building;
 
         private int HitButton(UIRenderContext canvas, int x, int y) =>
-            !Ready ? -1 : warning ? canvas.HitTest(StayBounds, x, y) ? StayButton : canvas.HitTest(ContinueBounds, x, y) ? ContinueButton : -1 :
+            !Ready ? -1 :
             HitLibrary(canvas, x, y) is var library and >= 0 ? library :
             CanGoOn && canvas.HitTest(NextBounds, x, y) ? NextButton :
             CanGoBack && canvas.HitTest(BackBounds, x, y) ? BackButton :
@@ -559,9 +526,6 @@ namespace PX86.Menus
                 case SkipButton when Building: PipelineBuild.Stop(); return;
                 case SkipButton when !again: defaultsFrom = page.Index; Move(0); return;
                 case BackButton: Move(-1); return;
-                case NextButton when page.XboxMissing && !warning: warning = true; return;
-                case StayButton: warning = false; return;
-                case ContinueButton: warning = false; Move(1); return;
                 case NextButton when page.BuildsNext: if (Save()) page.StartPipelines(); return;
                 case NextButton when !page.Last: Move(1); return;
                 case NextButton when Building || !Save(): return;
@@ -619,16 +583,16 @@ namespace PX86.Menus
             if (!Ready) { welcomeTime = ButtonsStart + ButtonsFade; return true; }
             // What is open over the rows takes the click first.
             pressed = Rows.SettingsNavigationLayer > 0 ? -1 : HitButton(canvas, x, y);
-            if (pressed < 0 && !warning) Rows.OnSettingsPointerDown(canvas.Offset(X, Y), x, y);
+            if (pressed < 0) Rows.OnSettingsPointerDown(canvas.Offset(X, Y), x, y);
             return true;
         }
         public override bool OnPointerMove(UIRenderContext canvas, int x, int y) =>
-            pressed < 0 && !warning && Rows.OnSettingsPointerMove(canvas.Offset(X, Y), x, y);
+            pressed < 0 && Rows.OnSettingsPointerMove(canvas.Offset(X, Y), x, y);
         public override bool OnPointerUp(UIRenderContext canvas, int x, int y)
         {
             int button = pressed;
             pressed = -1;
-            if (button < 0 && !warning) Rows.OnSettingsPointerUp(canvas.Offset(X, Y), x, y);
+            if (button < 0) Rows.OnSettingsPointerUp(canvas.Offset(X, Y), x, y);
             else if (button >= 0 && button == HitButton(canvas, x, y)) Press(button);
             return true;
         }
@@ -644,8 +608,8 @@ namespace PX86.Menus
             return hovered != before;
         }
         public override bool IsInteractiveAt(UIRenderContext canvas, int x, int y) =>
-            HitButton(canvas, x, y) >= 0 || !warning && Rows.IsSettingsInteractiveAt(canvas.Offset(X, Y), x, y);
-        public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps) => !warning && Rows.OnSettingsWheel(steps);
+            HitButton(canvas, x, y) >= 0 || Rows.IsSettingsInteractiveAt(canvas.Offset(X, Y), x, y);
+        public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps) => Rows.OnSettingsWheel(steps);
 
         public override bool CapturesHostKeyboard() => Rows.CapturesSettingsKeyboard();
         public override bool OnHostKeyDown(int key, bool controlDown) => Rows.OnSettingsKeyDown(key, controlDown);
@@ -656,12 +620,6 @@ namespace PX86.Menus
         internal override void CollectTargets(List<UITarget> targets)
         {
             if (!Ready || afterFade != null) return;
-            if (warning)
-            {
-                targets.Add(new UITarget(ButtonTarget, StayButton, StayBounds));
-                targets.Add(new UITarget(ButtonTarget, ContinueButton, ContinueBounds));
-                return;
-            }
             Rows.CollectSettingsTargets(targets);
             for (int i = 0; i < targets.Count; i++)
             {
@@ -675,9 +633,9 @@ namespace PX86.Menus
             if (CanGoBack) targets.Add(new UITarget(ButtonTarget, BackButton, BackBounds));
             if (CanGoOn) targets.Add(new UITarget(ButtonTarget, NextButton, NextBounds));
         }
-        internal override int NavigationLayer => warning ? 20 : Rows.SettingsNavigationLayer;
+        internal override int NavigationLayer => Rows.SettingsNavigationLayer;
         internal override bool NavigationModal => NavigationLayer > 0;
-        internal override (object Owner, int Part)? DefaultFocus => (ButtonTarget, warning ? StayButton : Building ? SkipButton : NextButton);
+        internal override (object Owner, int Part)? DefaultFocus => (ButtonTarget, Building ? SkipButton : NextButton);
         internal override (object Owner, int Part)? TakeFocusRequest() => Rows.TakeSettingsFocusRequest();
         internal override void OnNavigationFocus(object owner, int part)
         {
@@ -688,8 +646,7 @@ namespace PX86.Menus
         // Back never skips the setup by accident: on the first page it does nothing.
         internal override void OnNavigateBack(object? owner)
         {
-            if (warning) Press(StayButton);
-            else if (CanGoBack) Press(BackButton);
+            if (CanGoBack) Press(BackButton);
             else if (again && CanSkip && !Building) Press(SkipButton);
         }
         internal override bool HasTextFocus => Rows.HasSettingsTextFocus;
@@ -849,15 +806,7 @@ namespace PX86.Menus
 
         public override void DrawOverlay(UIRenderContext canvas)
         {
-            if (!warning) { Rows.DrawSettingsOverlay(canvas.Offset(X, Y)); return; }
-            canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 130);
-            canvas.Fill(WarningBounds, 0x00231B14, 6);
-            canvas.DrawLine(WarningBounds.X, WarningBounds.Y, WarningBounds.X + WarningBounds.Width, WarningBounds.Y, Accent);
-            canvas.DrawText("Xbox Software Missing", new UIRect(160, 152, 320, 26), 17, true, MainText, true);
-            canvas.DrawParagraph("The Xbox will not be playable until its software is provided. You can add the files at any time in the Xbox settings.",
-                new UIRect(160, 186, 320, 66), 13, SecondaryText);
-            DrawButton(canvas, "Go Back", StayBounds, StayButton);
-            DrawButton(canvas, "Continue", ContinueBounds, ContinueButton);
+            Rows.DrawSettingsOverlay(canvas.Offset(X, Y));
         }
     }
 }

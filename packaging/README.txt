@@ -13,7 +13,7 @@ START
 YOU NEED
   Windows 10 or 11 on a 64-bit x86 processor
   A graphics card with current Vulkan drivers
-  Your own game files, and for Xbox an original BIOS
+  Your own game files. No console needs a BIOS from you.
 
 THE FOLDERS
   PX86.exe      starts PX86

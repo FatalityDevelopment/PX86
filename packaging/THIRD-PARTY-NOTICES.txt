@@ -8,6 +8,13 @@ PX86 PS2 BIOS (px86_ps2bios.bin)
     https://github.com/FatalityDevelopment/PX86-PS2Bios/tree/v{biosversion}
     SHA-256 of this copy: {bios}
 
+PX86 Xbox BIOS (px86_xboxbios.bin, px86_xboxmcpx.bin)
+    GNU General Public License, version 3: text 1
+    Programs of their own, which the emulated console runs. Their source:
+    https://github.com/FatalityDevelopment/PX86-XBoxBios/tree/v{xboxbiosversion}
+    SHA-256 of these copies: {xboxbios}
+                             {xboxmcpx}
+
 CHDSharp (CHDSharpLib.dll, VendoredFlac.dll, VendoredLZMA.dll, VendoredZLib.dll, VendoredZSTD.dll)
     Original developers: Peterson Fernandes (@purelogiccode) and Gordon Jefferyes (@gjefferyes)
     https://github.com/purelogiccode/CHDSharp

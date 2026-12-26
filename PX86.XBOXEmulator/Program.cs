@@ -308,8 +308,9 @@ namespace PX86.XBOXEmulator
                 hw.smbus.smc.ShortAnimation = fast;
                 ResetDirectLaunch(fast);
                 SetFpsLimit(Settings.GetString("fps_limiter_enabled", ConsoleName) != "0");
-                string? biosPath = Settings.GetString("bios_file", ConsoleName);
-                string? mcpxPath = Settings.GetString("mcpx_rom_file", ConsoleName);
+                Dictionary<string, string> settings = ReadConsoleSettings();
+                string? biosPath = settings.GetValueOrDefault("bios_file");
+                string? mcpxPath = settings.GetValueOrDefault("mcpx_rom_file");
                 if (string.IsNullOrWhiteSpace(biosPath) || string.IsNullOrWhiteSpace(mcpxPath))
                 {
                     error = "Select the BIOS and MCPX Boot ROM under Xbox System settings.";

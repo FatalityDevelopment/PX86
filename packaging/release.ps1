@@ -6,9 +6,9 @@
 #   SHA256SUMS.txt                            the checksums of these
 #   release-page.md                           the text for the release page on GitHub
 #
-#   packaging\release.ps1                       the PS2 BIOS comes from ..\PX86-PS2Bios
-#   packaging\release.ps1 -Bios file            another copy of px86_ps2bios.bin
-#   packaging\release.ps1 -Tag v1.0a           for the real release: the version and the PS2 BIOS must be those in Directory.Build.props
+#   packaging\release.ps1                       the BIOS files come from ..\PX86-PS2Bios and ..\PX86-XBoxBios
+#   packaging\release.ps1 -Bios folder          a folder with px86_ps2bios.bin, px86_xboxbios.bin and px86_xboxmcpx.bin
+#   packaging\release.ps1 -Tag v1.0a           for the real release: the version and the BIOS files must be those in Directory.Build.props
 #
 # The same script runs on a developer's PC and on GitHub. It needs the .NET 10 SDK and Visual Studio
 # (Visual C++ runtime files). It builds in the temporary
@@ -24,15 +24,20 @@ if ($Tag -and $Tag -ne "v$version") { throw "The tag is $Tag, but Directory.Buil
 "PX86 $version"
 
 # What comes from outside the repository; all of it is looked for before the build starts
-if (!$Bios) {
-    $Bios = 'release', 'build\release' | ForEach-Object { Join-Path $root "..\PX86-PS2Bios\$_\px86_ps2bios.bin" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-if (!$Bios -or !(Test-Path $Bios)) { throw 'px86_ps2bios.bin was not found. Build PX86-PS2Bios next to this repository, or give the file with -Bios' }
-if ((Get-Item $Bios).Length -ne 4MB) { throw "$Bios is not a 4 MB ROM" }
-if ((Get-FileHash $Bios).Hash -ne $properties.PS2BiosHash) {
-    $text = "$Bios is not the PS2 BIOS $($properties.PS2BiosVersion) that Directory.Build.props names"
-    if ($Tag) { throw $text }
-    Write-Warning $text       # for tests on this PC
+$roms = foreach ($rom in @(
+        @{ File = 'px86_ps2bios.bin'; From = 'PX86-PS2Bios'; Console = 'Playstation 2'; Size = 4MB; Version = $properties.PS2BiosVersion; Hash = $properties.PS2BiosHash },
+        @{ File = 'px86_xboxbios.bin'; From = 'PX86-XBoxBios'; Console = 'Xbox'; Size = 1MB; Version = $properties.XboxBiosVersion; Hash = $properties.XboxBiosHash },
+        @{ File = 'px86_xboxmcpx.bin'; From = 'PX86-XBoxBios'; Console = 'Xbox'; Size = 512; Version = $properties.XboxBiosVersion; Hash = $properties.XboxMcpxHash })) {
+    $rom.Path = if ($Bios) { Join-Path $Bios $rom.File } else { Join-Path $root "..\$($rom.From)\build\release\$($rom.File)" }
+    if (!(Test-Path $rom.Path)) { throw "$($rom.Path) was not found. Build $($rom.From) next to this repository, or give a folder with the ROMs with -Bios" }
+    if ((Get-Item $rom.Path).Length -ne $rom.Size) { throw "$($rom.Path) does not have $($rom.Size) bytes" }
+    $rom.Found = (Get-FileHash $rom.Path).Hash.ToLower()
+    if ($rom.Found -ne $rom.Hash) {
+        $text = "$($rom.Path) is not the one of $($rom.From) $($rom.Version) that Directory.Build.props names"
+        if ($Tag) { throw $text }
+        Write-Warning $text       # for tests on this PC
+    }
+    $rom
 }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -47,7 +52,7 @@ $dotnet = $runtimes | Where-Object { $_.Name -eq 'Microsoft.NETCore.App' } | Sor
     Where-Object { $v = $_.Version; $runtimes | Where-Object { $_.Name -eq 'Microsoft.AspNetCore.App' -and $_.Version -eq $v } } | Select-Object -First 1
 if (!$dotnet) { throw 'The .NET 10 and ASP.NET Core 10 runtimes were not found' }
 $dotnetRoot = Split-Path (Split-Path $dotnet.Folder)
-"PS2 BIOS      $((Resolve-Path $Bios).Path)"
+$roms | ForEach-Object { "BIOS          $((Resolve-Path $_.Path).Path)" }
 "Visual C++    $($crt.Parent.Parent.Name)"
 ".NET          $($dotnet.Version)"
 
@@ -94,14 +99,18 @@ function Place([string]$From) {
 Place "$app\PX86.exe"
 Remove-Item "$app\PX86.exe", "$app\LICENSE.txt"      # the license is libwebp's, which the notices have too
 
-# The PS2 BIOS, where the settings expect it
-$biosFolder = Join-Path $stage 'PX86\Devices\Consoles\Playstation 2\BIOS'
-New-Item -ItemType Directory $biosFolder | Out-Null
-Copy-Item $Bios "$biosFolder\px86_ps2bios.bin"
+# The BIOS files, where the settings expect them
+foreach ($rom in $roms) {
+    $folder = Join-Path $stage "PX86\Devices\Consoles\$($rom.Console)\BIOS"
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    Copy-Item $rom.Path $folder
+}
 
 # Texts
 function Fill([string]$From, [string]$To) {
-    $filled = [IO.File]::ReadAllText($From).Replace('{version}', $version).Replace('{dotnet}', $dotnet.Version).Replace('{biosversion}', $properties.PS2BiosVersion).Replace('{bios}', (Get-FileHash $Bios).Hash.ToLower())
+    $filled = [IO.File]::ReadAllText($From).Replace('{version}', $version).Replace('{dotnet}', $dotnet.Version)
+    $filled = $filled.Replace('{biosversion}', $properties.PS2BiosVersion).Replace('{bios}', $roms[0].Found)
+    $filled = $filled.Replace('{xboxbiosversion}', $properties.XboxBiosVersion).Replace('{xboxbios}', $roms[1].Found).Replace('{xboxmcpx}', $roms[2].Found)
     if ($To -like '*.txt') { $filled = $filled.Replace("`r`n", "`n").Replace("`n", "`r`n") }
     [IO.File]::WriteAllText($To, $filled)
 }

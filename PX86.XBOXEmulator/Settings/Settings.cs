@@ -6,8 +6,8 @@ namespace PX86.Menus.ConsoleSettings
     {
         public const string Console = "Xbox";
         public const string DefaultSettings = """
-        bios_file =
-        mcpx_rom_file =
+        bios_file = Devices/Consoles/Xbox/BIOS/px86_xboxbios.bin
+        mcpx_rom_file = Devices/Consoles/Xbox/BIOS/px86_xboxmcpx.bin
         dsp_execution = Recompiler
         logical_dvd_compatibility = 1
         hdd_mode = Folder Mode
@@ -193,6 +193,14 @@ namespace PX86.Menus.ConsoleSettings
         }
 
         private bool ShowKeys() => customizeKeys && KeyboardMode;
+
+        // What First Boot asks for. The two files belong together.
+        protected override string[] SetupFiles => ["bios_file", "mcpx_rom_file"];
+        private static readonly System.Collections.Generic.Dictionary<string, string> Provided = PX86.Settings.GetAllValuesFromString(DefaultSettings);
+        protected override bool UsesOwnSystem => System.Array.Exists(SetupFiles, file => !Is(file, Provided[file]));
+        protected override void UseOwnSystem(bool own) { foreach (string file in SetupFiles) Set(file, own ? "" : Provided[file]); }
+        protected override string SetupIntroduction => "PX86 comes with an Xbox BIOS and MCPX boot ROM of its own. You can also use those of your own console.";
+        protected override string ProvidedSystemHelp => "There is nothing else to do. It starts your games.";
 
         public override void OnSelected()
         {

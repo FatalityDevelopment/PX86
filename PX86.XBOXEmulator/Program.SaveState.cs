@@ -5,6 +5,15 @@ public sealed unsafe partial class Program
     private string pendingState = string.Empty;
     private bool stateLoadStarted;
 
+    // The defaults that the settings show, with the saved values on top. Defaults are not
+    // written into the user's file.
+    private static Dictionary<string, string> ReadConsoleSettings()
+    {
+        Dictionary<string, string> values = Settings.GetAllValuesFromString(PX86.Menus.ConsoleSettings.Xbox.DefaultSettings);
+        foreach ((string key, string value) in Settings.GetAllValues(ConsoleName)) values[key] = value;
+        return values;
+    }
+
     internal void SetStateError(string message) => error = message;
 
     internal void WriteState(BinaryWriter writer)
@@ -29,7 +38,7 @@ public sealed unsafe partial class Program
     internal void SaveFirmware(BinaryWriter writer) => cpu.memory.ram.SaveFirmware(writer);
     // Where the BIOS and the MCPX boot ROM are selected from.
     private static string[] FirmwareFolders() => new[] { "bios_file", "mcpx_rom_file" }
-        .Select(name => Settings.GetString(name, ConsoleName)).Where(path => !string.IsNullOrWhiteSpace(path))
+        .Select(ReadConsoleSettings().GetValueOrDefault).Where(path => !string.IsNullOrWhiteSpace(path))
         .Select(path => Path.GetDirectoryName(Path.GetFullPath(path!, AppContext.BaseDirectory))!)
         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 

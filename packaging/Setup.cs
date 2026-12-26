@@ -141,7 +141,7 @@ namespace PX86.Setup
                         done += entry.Length;
                         ConsoleChoice console = ConsoleChoice.All.FirstOrDefault(c => name.Equals("app/" + c.File, StringComparison.OrdinalIgnoreCase));
                         progress((int)(done * 100 / total), console != null ? aside.Contains(name) ? null : console.Name
-                            : name.StartsWith("app/dotnet/", StringComparison.Ordinal) ? ".NET" : name.StartsWith("Devices/", StringComparison.Ordinal) ? "PlayStation 2 BIOS" : "PX86");
+                            : name.StartsWith("app/dotnet/", StringComparison.Ordinal) ? ".NET" : name.StartsWith("Devices/Consoles/Xbox/", StringComparison.Ordinal) ? "Xbox BIOS" : name.StartsWith("Devices/", StringComparison.Ordinal) ? "PlayStation 2 BIOS" : "PX86");
                     }
                 }
                 using (Stream from = Assembly.GetExecutingAssembly().GetManifestResourceStream("Uninstall.exe"))
