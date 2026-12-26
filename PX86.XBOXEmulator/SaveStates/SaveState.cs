@@ -10,6 +10,8 @@ internal static class SaveState
     private const string EntryName = "xbox.sbin";
     // The HDD cache partitions this state depends on; absent in older states.
     private const string CacheEntryName = "cache";
+    // The BIOS and the MCPX boot ROM; older states have only their checksums.
+    private const string FirmwareEntryName = "bios";
 
     internal static bool Save(string path, Program console)
     {
@@ -36,6 +38,8 @@ internal static class SaveState
                 using var checksum = archive.CreateEntry("sha256", CompressionLevel.NoCompression).Open();
                 checksum.Write(digest);
                 checksum.Dispose();
+                using (var writer = new BinaryWriter(archive.CreateEntry(FirmwareEntryName, CompressionLevel.Fastest).Open()))
+                    console.SaveFirmware(writer);
                 using var caches = new MemoryStream();
                 using (var writer = new BinaryWriter(caches, Encoding.UTF8, leaveOpen: true))
                     if (!console.SaveCaches(writer, folder)) caches.SetLength(0);
@@ -106,7 +110,15 @@ internal static class SaveState
                 using var buffered = new BinaryReader(new BufferedStream(caches.Open(), 1 << 16));
                 mountCaches = console.ReadCaches(buffered, Path.GetDirectoryName(Path.GetFullPath(path))!);
             }
-            console.ReadState(reader, version);
+            byte[]? firmware = null;
+            if (archive.GetEntry(FirmwareEntryName) is ZipArchiveEntry roms)
+            {
+                if (roms.Length > 512 + 0x100000) throw new InvalidDataException("The save state's Xbox BIOS is damaged.");
+                firmware = new byte[roms.Length];
+                using var stream = roms.Open();
+                stream.ReadExactly(firmware);
+            }
+            console.ReadState(reader, version, firmware);
             mountCaches?.Invoke();
             if (input.ReadByte() != -1) throw new InvalidDataException("Unexpected trailing Xbox state data.");
             return true;

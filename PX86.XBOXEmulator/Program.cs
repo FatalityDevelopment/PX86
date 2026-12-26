@@ -326,7 +326,7 @@ namespace PX86.XBOXEmulator
                     error = "Xbox firmware load failed: " + failure.Message;
                     return HardwareUnavailable;
                 }
-                hw.pci.Revision = Settings.GetString("mcpx_revision", ConsoleName) == "C3" ? (byte)0xC3 : (byte)0xB2;
+                hw.pci.Revision = HWController.EEPROM.FindRevision(eepromPath, bios, mcpx);
                 bool nativeDSP = Settings.GetString("dsp_execution", ConsoleName) != "Interpreter";
                 if (hw.apu.gp.SetNativeMode(nativeDSP) < 0) { error=hw.apu.gp.LastError; return HardwareUnavailable; }
                 if (hw.apu.ep.SetNativeMode(nativeDSP) < 0) { error=hw.apu.ep.LastError; return HardwareUnavailable; }

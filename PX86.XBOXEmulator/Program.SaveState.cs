@@ -26,12 +26,24 @@ public sealed unsafe partial class Program
     internal Action? ReadCaches(BinaryReader reader, string folder) => hw.ide.ReadCaches(reader, folder);
     internal void CompactCaches(string folder, HashSet<UInt128> live) => hw.ide.CompactCaches(folder, live);
 
-    internal void ReadState(BinaryReader reader, int version)
+    internal void SaveFirmware(BinaryWriter writer) => cpu.memory.ram.SaveFirmware(writer);
+    // Where the BIOS and the MCPX boot ROM are selected from.
+    private static string[] FirmwareFolders() => new[] { "bios_file", "mcpx_rom_file" }
+        .Select(name => Settings.GetString(name, ConsoleName)).Where(path => !string.IsNullOrWhiteSpace(path))
+        .Select(path => Path.GetDirectoryName(Path.GetFullPath(path!, AppContext.BaseDirectory))!)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    internal void ReadState(BinaryReader reader, int version, byte[]? firmware)
     {
-        if (!cpu.memory.ram.CheckIdentity(reader) || reader.ReadByte() != hw.pci.Revision || !hw.ide.CheckMediaIdentity(reader))
-            throw new InvalidDataException("Save state requires the same Xbox firmware, MCPX revision, disc and HDD mode.");
+        var roms = cpu.memory.ram.FindFirmware(reader, firmware, FirmwareFolders());
+        if (reader.ReadByte() != hw.pci.Revision || !hw.ide.CheckMediaIdentity(reader))
+            throw new InvalidDataException("Save state requires the same disc, hard disk and Xbox version (1.0, or 1.1 and later).");
+        if (roms is not (byte[] bios, byte[] mcpx))
+            throw new InvalidDataException("This save state was made on another Xbox BIOS or MCPX boot ROM and does not contain it. Put those files in the folder of the selected BIOS.");
         // All compatibility checks precede changes to the live console.
         stateLoadStarted = true;
+        // Loading the CPU drops everything decoded or compiled from the previous ROMs.
+        if (cpu.memory.ram.LoadROM(bios, mcpx) < 0) throw new InvalidDataException("The save state's Xbox BIOS is damaged.");
         cpu.LoadState(reader);
         hw.pci.LoadState(reader);
         cpu.memory.ram.LoadState(reader, hw.pci.ROMDisabled);

@@ -8,7 +8,6 @@ namespace PX86.Menus.ConsoleSettings
         public const string DefaultSettings = """
         bios_file =
         mcpx_rom_file =
-        mcpx_revision = B2
         dsp_execution = Recompiler
         logical_dvd_compatibility = 1
         hdd_mode = Folder Mode
@@ -86,7 +85,6 @@ namespace PX86.Menus.ConsoleSettings
             Section("System");
             PathChoice("bios_file", "BIOS", fileNameOnly: true, defaultFolder: "BIOS");
             PathChoice("mcpx_rom_file", "MCPX Boot ROM", fileNameOnly: true, defaultFolder: "BIOS");
-            Choice("mcpx_revision", "MCPX Revision", "B2", ["B2", "C3"]);
 
             Section("Controller");
 
@@ -136,7 +134,7 @@ namespace PX86.Menus.ConsoleSettings
             Note("For logical Xbox disc images, permits verified retail 3944 kernel media classification in RAM only. Off preserves strict physical authentication. Applies on next start.");
             Choice("hdd_mode", "Hard Disk Mode", "Folder Mode", ["Folder Mode", "Image Mode"]);
             PathChoice("hdd_path", "Hard Disk", "hdd_mode", defaultFolder: "HDD");
-            Note("Folder Mode uses C, E, X, Y and Z subfolders. Place retail dashboard files in C. Storage changes apply on next start.");
+            Note("Folder Mode uses C and E subfolders; X, Y and Z, the games' caches, are image files. Place retail dashboard files in C. Storage changes apply on next start.");
 
             Section("Advanced Settings");
             Subsection("Processors");

@@ -141,6 +141,19 @@ namespace PX86.XBOXEmulator.HWController
             key = security[8..24];
             return 0;
         }
+        private static readonly byte[] BootROM10 = Convert.FromHexString(
+            "E99E3A772BF5F5D262786AEE895664EB96136196E37732FE66E14AE062F20335");
+        // The console an EEPROM belongs to: 0xB2 = 1.0, 0xC3 = 1.1 and later. Only the key of its own
+        // revision decrypts it. A console without one yet is that of its boot ROM; PX86's own runs on both.
+        public static byte FindRevision(string path, ReadOnlySpan<byte> bios, ReadOnlySpan<byte> mcpx)
+        {
+            try
+            {
+                if (File.Exists(path)) return ReadKey(File.ReadAllBytes(path), 0xC3, out _) == 0 ? (byte)0xC3 : (byte)0xB2;
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { return 0xB2; } // Load reports it
+            return IsOwnFirmware(bios) || SHA256.HashData(mcpx).AsSpan().SequenceEqual(BootROM10) ? (byte)0xB2 : (byte)0xC3;
+        }
         public static int Load(string path, byte revision, out byte[] bytes, out string error)
         {
             bytes = []; error = string.Empty;
@@ -157,7 +170,7 @@ namespace PX86.XBOXEmulator.HWController
                 if (bytes.Length != 256)
                 { error = "Xbox EEPROM must contain 256 bytes: " + path; return -2; }
                 if (ReadKey(bytes, revision, out _) < 0)
-                { error = "Xbox EEPROM authentication does not match the selected MCPX revision. Existing file preserved: " + path; return -2; }
+                { error = "The Xbox EEPROM file is damaged or not from an Xbox: its key does not fit. Existing file preserved: " + path; return -2; }
                 // Guest owns factory/user settings, including their checksums. Never silently repair them.
                 return 0;
             }

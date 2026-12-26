@@ -4,8 +4,8 @@ using PX86.XBOXEmulator.HWController;
 
 namespace PX86.XBOXEmulator.Debugger;
 
-// The hard disk, the console's one save medium: a folder (its C, E, X, Y and Z partitions as
-// subfolders) or a raw image of the whole ATA disk. The console finds it at power-on only, so
+// The hard disk, the console's one save medium: a folder (its C and E partitions as subfolders,
+// the cache partitions X, Y and Z as images) or a raw image of the whole ATA disk. The console finds it at power-on only, so
 // another one is taken at the next reset, and it does not start without one.
 internal sealed class Storage(Program backend)
 {
@@ -40,8 +40,7 @@ internal sealed class Storage(Program backend)
     internal void Create(string format, string path)
     {
         if (format == Raw) { FatxFolderDisk.CreateImage(path); return; }
-        using var disk = new FatxFolderDisk(path);
-        disk.Flush(closing: true);
+        new FatxFolderDisk(path).Dispose(); // makes its partitions
     }
 
     internal void Insert(string path, string format, bool readOnly)
