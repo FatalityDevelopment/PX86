@@ -11,7 +11,7 @@
     <PS2BiosHash>cf686b1aa908ef4ac24eee7fdce0e712e68280c725cd2a98ea811e4d9677af90</PS2BiosHash>
     <!-- The same for the Xbox: its version in PX86-XBoxBios, and the SHA-256 of the BIOS and of the MCPX boot ROM. -->
     <XboxBiosVersion>1.0.0</XboxBiosVersion>
-    <XboxBiosHash>4b8234ba5075e3e97f33917f6536d9c0d26a9f9d166073511554e5315f6ea743</XboxBiosHash>
+    <XboxBiosHash>8f8ff2349ae383974e2470f6dd9e3e9abf5909916e4b7693c00708fa4d3d31ee</XboxBiosHash>
     <XboxMcpxHash>d58c9b0dbcc5ad8df365aea2677c12a4b02dabf25678866dd85773cdb8b820d8</XboxMcpxHash>
     <Product>PX86 Emulator</Product>
     <Company>PX86</Company>
