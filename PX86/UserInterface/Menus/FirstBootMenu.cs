@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using PX86.GameDatabase;
 using PX86.Input;
 using PX86.Menus.ConsoleSettings;
 
@@ -167,6 +170,43 @@ namespace PX86.Menus
             var (type, name) = LibraryConsoles[LibraryConsole];
             AddGames(type, UserInterface.PickLibraryFiles(new ConsoleLibrary.ConsoleEntry { ConsoleType = (byte)type, Name = name }));
         }
+        // The search through a folder goes on beside the page. Stopping it keeps what was found.
+        private Task<List<(byte Console, string Path)>>? search;
+        private CancellationTokenSource? searchStop;
+        private int searchFound;
+        internal bool Searching => search != null;
+        internal int SearchFound => Volatile.Read(ref searchFound);
+
+        internal void PickFolder()
+        {
+            if (search != null) { searchStop!.Cancel(); return; }
+            byte chosen = (byte)LibraryConsoles[LibraryConsole].Type;
+            if (UserInterface.PickSettingsFolder("a folder with games") is { } folder) SearchFolder(folder, chosen);
+        }
+
+        internal void SearchFolder(string folder, byte chosen)
+        {
+            byte[] present = Array.ConvertAll(LibraryConsoles, console => (byte)console.Type);
+            searchFound = 0;
+            Status = "";
+            CancellationToken stop = (searchStop = new()).Token;
+            search = Task.Run(() => GameDB.IdentifyConsolesAsync(GameDB.GameFilesIn(folder, chosen, present, stop), chosen, stop, count => Volatile.Write(ref searchFound, count)));
+        }
+
+        internal void PollSearch()
+        {
+            if (search is not { IsCompleted: true } done) return;
+            search = null;
+            searchStop!.Dispose();
+            var found = done.IsCompletedSuccessfully ? done.Result : [];
+            foreach (var console in found.GroupBy(game => (Consoles)game.Console).Where(group => Array.Exists(LibraryConsoles, item => item.Type == group.Key)))
+                AddGames(console.Key, console.Select(game => game.Path).ToArray());
+            // Show a console that got some.
+            if (found.Count != 0 && !found.Exists(game => (Consoles)game.Console == LibraryConsoles[LibraryConsole].Type))
+                LibraryConsole = Math.Max(0, Array.FindIndex(LibraryConsoles, item => found.Exists(game => (Consoles)game.Console == item.Type)));
+            if (found.Count == 0) Status = "No games were found in that folder.";
+        }
+
         internal void RemoveGames() => games.RemoveAll(game => game.Console == LibraryConsoles[LibraryConsole].Type);
 
         internal void AddGames(Consoles console, string[] paths)
@@ -178,7 +218,7 @@ namespace PX86.Menus
         internal string[] Text => Current != Step.Ready ? [] :
         [
             "1.  Choose a console at the top of the library.",
-            games.Count != 0 ? "2.  Your chosen games are added now. Press Add for more." : "2.  Press Add and select your games.",
+            games.Count != 0 ? "2.  Your chosen games are added now. Press Add for more." : "2.  Press Add and select your games, or Add Folder for all games in a folder.",
             "3.  Pick a game and start it.",
             "Want to change the picture, sound or controls? Console Settings has them for each console."
         ];
@@ -406,7 +446,7 @@ namespace PX86.Menus
     internal sealed class FirstBootMenu : UIPage
     {
         internal const string PageName = "FirstBoot";
-        internal const int SkipButton = 1, BackButton = 2, NextButton = 3, AddGamesButton = 4, RemoveGamesButton = 5, ConsoleButtons = 100;
+        internal const int SkipButton = 1, BackButton = 2, NextButton = 3, AddGamesButton = 4, RemoveGamesButton = 5, AddFolderButton = 6, ConsoleButtons = 100;
         private static readonly object ButtonTarget = new();
 
         // The steps on the left, the open one on the right. The rows start 20 from X and 46 from Y.
@@ -493,6 +533,7 @@ namespace PX86.Menus
             welcomeTime += step;
             pageTime += step;
             leaveTime += step;
+            page.PollSearch();
             if (afterFade is { } next && leaveTime >= LeaveFade)
             {
                 afterFade = null;
@@ -504,9 +545,9 @@ namespace PX86.Menus
         private string SkipLabel => Building ? "Stop" : again ? "Cancel" : "Use Defaults";
         private string NextLabel => page.BuildsNext ? "Build" : page.Last ? "Finish" : "Next";
         private bool Building => page.PipelinesStarted && PipelineBuild.Running;
-        private bool CanSkip => Building ? !PipelineBuild.Stopping : !page.PipelinesStarted && (page.Only || page.Current < FirstBootPage.Step.Pipelines);
-        private bool CanGoBack => !page.First && !page.Only && !(page.PipelinesStarted && page.Current == FirstBootPage.Step.Pipelines);
-        private bool CanGoOn => !Building;
+        private bool CanSkip => !page.Searching && (Building ? !PipelineBuild.Stopping : !page.PipelinesStarted && (page.Only || page.Current < FirstBootPage.Step.Pipelines));
+        private bool CanGoBack => !page.Searching && !page.First && !page.Only && !(page.PipelinesStarted && page.Current == FirstBootPage.Step.Pipelines);
+        private bool CanGoOn => !Building && !page.Searching;
 
         private int HitButton(UIRenderContext canvas, int x, int y) =>
             !Ready ? -1 :
@@ -522,6 +563,7 @@ namespace PX86.Menus
             {
                 case >= ConsoleButtons: page.LibraryConsole = button - ConsoleButtons; return;
                 case AddGamesButton: page.PickGames(); return;
+                case AddFolderButton: page.PickFolder(); return;
                 case RemoveGamesButton: page.RemoveGames(); return;
                 case SkipButton when Building: PipelineBuild.Stop(); return;
                 case SkipButton when !again: defaultsFrom = page.Index; Move(0); return;
@@ -729,14 +771,16 @@ namespace PX86.Menus
             {
                 if (!InLibrary) yield break;
                 for (int i = 0; i < page.LibraryConsoles.Length; i++) yield return ConsoleButtons + i;
-                yield return AddGamesButton;
-                if (page.GamesOf(page.LibraryConsole).Length != 0) yield return RemoveGamesButton;
+                if (!page.Searching) yield return AddGamesButton;
+                yield return AddFolderButton;
+                if (!page.Searching && page.GamesOf(page.LibraryConsole).Length != 0) yield return RemoveGamesButton;
             }
         }
         private UIRect LibraryBounds(int button)
         {
-            if (button == AddGamesButton) return new(396, 222, 104, 28);
-            if (button == RemoveGamesButton) return new(508, 222, 104, 28);
+            if (button == AddGamesButton) return new(356, 222, 82, 28);
+            if (button == AddFolderButton) return new(443, 222, 82, 28);
+            if (button == RemoveGamesButton) return new(530, 222, 82, 28);
             int columns = Math.Max(7, (page.LibraryConsoles.Length + 1) / 2), console = button - ConsoleButtons;
             float width = (float)Width / columns;
             return new(Left + console % columns * width, 116 + console / columns * 48, width, 46);
@@ -764,18 +808,19 @@ namespace PX86.Menus
 
             string name = page.LibraryConsoles[page.LibraryConsole].Name;
             string[] games = page.GamesOf(page.LibraryConsole);
-            canvas.DrawText(name, new UIRect(Left + 8, 216, 200, 26), 18, true, MainText, true);
-            canvas.DrawText(games.Length switch { 0 => "No games chosen", 1 => "1 game chosen", _ => games.Length + " games chosen" },
-                new UIRect(Left + 8, 242, 200, 18), 12, false, SecondaryText, true);
+            canvas.DrawText(name, new UIRect(Left + 8, 216, 164, 26), 18, true, MainText, true);
+            canvas.DrawText(page.Searching ? $"Looking for games: {page.SearchFound}" : games.Length switch { 0 => "No games chosen", 1 => "1 game chosen", _ => games.Length + " games chosen" },
+                new UIRect(Left + 8, 242, 164, 18), 12, false, SecondaryText, true);
             foreach (int button in LibraryButtons.Where(button => button < ConsoleButtons)) canvas.Tint(LibraryBounds(button), 0x00C97D40, 28);
-            DrawButton(canvas, "Add Games", LibraryBounds(AddGamesButton), AddGamesButton);
-            if (games.Length != 0) DrawButton(canvas, "Remove All", LibraryBounds(RemoveGamesButton), RemoveGamesButton);
+            if (!page.Searching) DrawButton(canvas, "Add Games", LibraryBounds(AddGamesButton), AddGamesButton);
+            DrawButton(canvas, page.Searching ? "Stop" : "Add Folder", LibraryBounds(AddFolderButton), AddFolderButton);
+            if (!page.Searching && games.Length != 0) DrawButton(canvas, "Remove All", LibraryBounds(RemoveGamesButton), RemoveGamesButton);
 
             const int Shown = 5;
             int lines = games.Length > Shown ? Shown - 1 : games.Length;
             for (int i = 0; i < lines; i++) canvas.DrawText(games[i], new UIRect(Left + 8, 270 + i * 17, Width - 16, 16), 11, false, MainText, true);
             if (games.Length > lines) canvas.DrawText($"and {games.Length - lines} more", new UIRect(Left + 8, 270 + lines * 17, Width - 16, 16), 11, false, SecondaryText, true);
-            canvas.DrawText(page.Games.Count == 0 ? "You can also add games later, with Add in the library." : "PX86 adds your games with their names and covers when the setup is done.",
+            if (page.Status.Length == 0) canvas.DrawText(page.Games.Count == 0 ? "Add Folder finds every game inside, for all consoles. You can also add games later, in the library." : "PX86 adds your games with their names and covers when the setup is done.",
                 new UIRect(Left, 362, Width, 20), 12, false, SecondaryText, true);
         }
 

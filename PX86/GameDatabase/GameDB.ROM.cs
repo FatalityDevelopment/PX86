@@ -26,7 +26,7 @@ namespace PX86.GameDatabase
             return identified == null ? null : await ResolveGameMetadataAsync(identified, cancellationToken).ConfigureAwait(false);
         }
 
-        private static async Task<GameInfo?> IdentifyGameROMAsync(string path, CancellationToken cancellationToken)
+        private static async Task<GameInfo?> IdentifyGameROMAsync(string path, CancellationToken cancellationToken, bool withHash = true)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
@@ -115,7 +115,7 @@ namespace PX86.GameDatabase
             string[] hashes = [];
             // GameDB knows the hashes of small cartridges only. A larger file is found by its serial and
             // name, from the header alone. One kind of hash is enough: GameDB has every kind of each.
-            if (console != "NDS" && fileLength <= LargestHashedROM)
+            if (withHash && console != "NDS" && fileLength <= LargestHashedROM)
             {
                 try
                 {

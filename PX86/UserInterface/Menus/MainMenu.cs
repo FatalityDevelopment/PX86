@@ -127,6 +127,7 @@ namespace PX86.Menus
         private readonly UIButton streamButton;
         private readonly UIButton gameSettingsButton;
         private readonly UIButton addButton;
+        private readonly UIButton addFolderButton;
         private readonly UIButton deleteButton;
         private readonly Dictionary<Consoles, List<(ConsoleMenuAction Action, UIButton Button)>> consoleActions = new();
         private readonly UIDropdown quickSlotSelector;
@@ -248,7 +249,8 @@ namespace PX86.Menus
             exitButton = new UIButton("Exit", new UIRect(10, 1, 48, 20), () => ExitRequested?.Invoke()) { MenuStyle = true };
             streamButton = new UIButton("Go Live", new UIRect(278, 1, 84, 20), () => StreamRequested?.Invoke()) { Light = GoLiveLight };
             gameSettingsButton = new UIButton("Game Settings", new UIRect(471, 147, 158, 25), () => OpenGameSettings()) { MenuStyle = true };
-            addButton = new UIButton("Add", new UIRect(471, 183, 158, 25), AddGame) { MenuStyle = true };
+            addButton = new UIButton("Add", new UIRect(471, 183, 56, 25), AddGame) { MenuStyle = true };
+            addFolderButton = new UIButton("Add Folder", new UIRect(531, 183, 98, 25), AddFolder) { MenuStyle = true };
             deleteButton = new UIButton("Delete", new UIRect(471, 210, 158, 25), DeleteGame) { MenuStyle = true };
             saveSettingsButton = new UIButton("Save Changes", new UIRect(382, 355, 129, 32), SaveGameSettings) { MenuStyle = true };
             cancelSettingsButton = new UIButton("Cancel", new UIRect(514, 355, 102, 32), CancelGameSettings) { MenuStyle = true };
@@ -261,6 +263,7 @@ namespace PX86.Menus
             Add(streamButton);
             Add(gameSettingsButton);
             Add(addButton);
+            Add(addFolderButton);
             Add(deleteButton);
             Add(saveSettingsButton);
             Add(cancelSettingsButton);
@@ -507,7 +510,8 @@ namespace PX86.Menus
             if (chosenGamesWait && CanImportGames())
             {
                 chosenGamesWait = false;
-                BeginGameImport(chosenGames.Keys.ToArray());
+                string[] paths = chosenGames.Keys.ToArray();
+                BeginGameImport(() => paths, $"Identifying games (0/{paths.Length})");
             }
 
             if (importingGame?.IsCompleted == true)
@@ -618,6 +622,7 @@ namespace PX86.Menus
             consoleSettingsButton.Draw(canvas, false);
             gameSettingsButton.Draw(canvas, false);
             addButton.Draw(canvas, false);
+            addFolderButton.Draw(canvas, false);
             deleteButton.Draw(canvas, false);
             foreach (var group in consoleActions.Values)
                 foreach (var item in group)
@@ -680,7 +685,7 @@ namespace PX86.Menus
             else if (games.Length == 0)
             {
                 canvas.DrawText(searchText.Length == 0 ? "NO GAMES ADDED" : "NO MATCHING GAMES", new UIRect(45, 232, 385, 34), 20, true, MainText);
-                canvas.DrawText(searchText.Length == 0 ? "Select Add to build your library." : "Change or clear your search.",
+                canvas.DrawText(searchText.Length == 0 ? "Select Add or Add Folder to build your library." : "Change or clear your search.",
                     new UIRect(42, 272, 392, 24), 13, false, SecondaryText);
             }
             else if (detailedView)
@@ -2672,12 +2677,12 @@ namespace PX86.Menus
             UpdateStreamButton();
             applicationSettingsButton.Enabled = true;
             gameSettingsButton.Visible = libraryVisible;
-            addButton.Visible = libraryVisible;
+            addButton.Visible = addFolderButton.Visible = libraryVisible;
             deleteButton.Visible = libraryVisible;
             consoleSettingsButton.Enabled = available && consoleAvailable &&
                 consoleActions.ContainsKey((Consoles)consoles[selectedConsole].ConsoleType);
             gameSettingsButton.Enabled = selected;
-            addButton.Enabled = available && consoleAvailable && pendingImports.Count == 0;
+            addButton.Enabled = addFolderButton.Enabled = available && consoleAvailable && pendingImports.Count == 0;
             deleteButton.Enabled = selected;
             Consoles activeType = consoleAvailable ? (Consoles)consoles[selectedConsole].ConsoleType : (Consoles)255;
             foreach (var group in consoleActions)
@@ -2810,7 +2815,18 @@ namespace PX86.Menus
             if (!CanImportGames()) return;
             searchFocused = false;
             string[] paths = PX86.UserInterface.PickLibraryFiles(consoles[selectedConsole]);
-            BeginGameImport(paths);
+            if (paths.Length != 0) BeginGameImport(() => paths, $"Identifying games (0/{paths.Length})");
+        }
+
+        // Every game in a folder and its subfolders. Each goes to its own console, as with files.
+        private void AddFolder()
+        {
+            if (!CanImportGames()) return;
+            searchFocused = false;
+            if (PX86.UserInterface.PickSettingsFolder("a folder with games") is not { } folder) return;
+            byte chosen = consoles[selectedConsole].ConsoleType;
+            byte[] present = Array.ConvertAll(Array.FindAll(consoles, console => console.Enabled), console => console.ConsoleType);
+            BeginGameImport(() => GameDB.GameFilesIn(folder, chosen, present), "Looking for games");
         }
 
         // Games First Boot chose, each for its console. They wait for the library to open.
@@ -2833,22 +2849,21 @@ namespace PX86.Menus
         private bool CanImportGames() => ConsoleAvailable() && savingLibrary == null &&
             importingGame == null && refreshingArtwork == null && pendingImports.Count == 0;
 
-        private void BeginGameImport(string[] paths)
+        private void BeginGameImport(Func<string[]> find, string stage)
         {
-            if (paths.Length == 0) return;
             importedGameCount = 0;
             importedArtworkCount = 0;
             skippedGameCount = 0;
             importActive = true;
             importCompletedSeconds = 0;
             Volatile.Write(ref importPercent, 0);
-            Volatile.Write(ref importStage, $"Identifying games (0/{paths.Length})");
-            importingGame = Task.Run(() => GameDB.ResolveGameFilesAsync(paths, default, (percent, stage) =>
+            Volatile.Write(ref importStage, stage);
+            importingGame = Task.Run(() => GameDB.ResolveGameFilesAsync(find(), default, (percent, stage) =>
             {
                 Volatile.Write(ref importPercent, percent);
                 Volatile.Write(ref importStage, stage);
             }));
-            status = $"Identifying {paths.Length} files...";
+            status = stage;
             UpdateButtons();
         }
 

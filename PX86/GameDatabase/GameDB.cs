@@ -88,7 +88,7 @@ namespace PX86.GameDatabase
             return games;
         }
 
-        private static async Task<GameInfo?> IdentifyGameFileAsync(string path, CancellationToken cancellationToken)
+        private static async Task<GameInfo?> IdentifyGameFileAsync(string path, CancellationToken cancellationToken, bool hash = true)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
@@ -106,7 +106,7 @@ namespace PX86.GameDatabase
                 if (disc != null || extension.Equals(".chd", StringComparison.OrdinalIgnoreCase)) return disc;
             }
 
-            GameInfo? rom = await IdentifyGameROMAsync(path, cancellationToken).ConfigureAwait(false);
+            GameInfo? rom = await IdentifyGameROMAsync(path, cancellationToken, hash).ConfigureAwait(false);
             if (rom != null) return rom;
 
             if (!IsExecutableExtension(extension)) return null;

@@ -176,7 +176,7 @@ Then start `PX86\bin\Release\net10.0\PX86.exe`. The BIOS files are not in this r
 ### Play
 
 1. Pick a console in the carousel.
-2. Choose **Add** and select your games.
+2. Choose **Add** and select your games, or **Add Folder** to add every game in a folder and its subfolders.
 3. Select a game and choose **Play** or **Play (Fast Boot)**.
 
 ### Default shortcuts
@@ -196,10 +196,10 @@ PX86 can tell you when a new version is out, with a list of what changed: **Sett
 ## For developers
 
 <p align="center">
-  <a href="Screenshots/debugger/processors.png"><img src="Screenshots/debugger/processors.png" alt="A paused PlayStation 2 game beside the debugger's EE registers and disassembly" width="860"></a>
+  <a href="Screenshots/debugger/processors.png"><img src="Screenshots/debugger/processors.png" alt="A PlayStation 2 game stopped at a breakpoint, beside the debugger's EE registers and disassembly" width="860"></a>
 </p>
 
-- **Built-in debugger** for every system: memory as assembly or aligned data, breakpoints, and disassembly beside live registers for each processor
+- **Built-in debugger** for every system: edit memory and code, set breakpoints and memory watches with conditions, step, search memory, and see disassembly beside live registers for each processor
 - **Remote debugging over gRPC:** breakpoints, memory watches, stepping, tracing, memory search, snapshots, controller input and screenshots. See the [gRPC reference](PX86/Grpc/README.md).
 - **Command line** launches, with or without a window:
 
