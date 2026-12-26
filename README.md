@@ -24,7 +24,7 @@
 
 PX86 is a collection of console emulators for Windows, written from the ground up in C# on .NET 10 with Vulkan graphics. The emulators are developed together and share the same library, settings, save states, recording and debugger, so moving from a Game Boy cartridge to an Xbox disc feels like switching channels.
 
-**All 14 systems start games without any original firmware.** PlayStation 2 and Xbox come with PX86's own open source BIOS.
+**No original firmware is required.** PlayStation 2 and Xbox come with PX86's own open source BIOS, and the other systems that use a BIOS have a built-in replacement. Neither has been tested extensively, so compatibility may vary.
 
 > **Work in progress:** PX86 is under active development. Compatibility and speed vary by system and by game.
 
@@ -48,7 +48,7 @@ PX86 is a collection of console emulators for Windows, written from the ground u
 | **Game Boy** | Interpreter | Native | None needed | `.gb` `.sgb` |
 
 - **Recompiler** means the console's main processor code is translated to x86-64 while the game runs. An interpreter can be selected instead, except on Xbox.
-- **Built in** means PX86 has its own replacement for the console's firmware. You can still use your own BIOS files, and features such as the console's own menu need them.
+- **Built in** means PX86 has its own replacement for the console's firmware (HLE), so games can run without a BIOS file. It has not been tested extensively, and compatibility may vary. You can still use your own BIOS files, and features such as the console's own menu need them.
 
 ## Games in action
 
@@ -137,6 +137,10 @@ Its source, with the kernels, the system modules, the disc loader and these menu
 ## The PX86 Xbox BIOS
 
 The Xbox has an original BIOS too: a boot ROM, a kernel and a start animation written for PX86, with nothing copied from the console's own. It starts game discs, and the dashboard if you have one on the hard disk.
+
+| Start animation | PX86 logo |
+| :---: | :---: |
+| <a href="Screenshots/bios/xbox_start.png"><img src="Screenshots/bios/xbox_start.png" alt="The orb lights up in the start animation of the PX86 Xbox BIOS" width="420"></a> | <a href="Screenshots/bios/xbox_logo.png"><img src="Screenshots/bios/xbox_logo.png" alt="Lightning powers the PX86 logo of the PX86 Xbox BIOS" width="420"></a> |
 
 Its source is in [PX86-XBoxBios](https://github.com/FatalityDevelopment/PX86-XBoxBios), under the GNU GPL version 3, separately from PX86. You can select an original BIOS and MCPX boot ROM instead in the Xbox settings.
 

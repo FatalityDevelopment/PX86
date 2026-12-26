@@ -38,7 +38,7 @@ If a black window opens and closes at once when you start PX86, one of them is m
 - A graphics card with current Vulkan drivers
 - Your own game files
 
-No console needs a BIOS from you: PlayStation 2 and Xbox come with PX86's own.
+No console requires a BIOS from you: PlayStation 2 and Xbox come with PX86's own. The other systems that use one have a built-in replacement. Compatibility may vary, and your own BIOS files can be used instead.
 
 ## Updating
 

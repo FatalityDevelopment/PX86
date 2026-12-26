@@ -8,7 +8,7 @@
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- The PS2 BIOS that goes into a release: its version in PX86-PS2Bios, and its SHA-256. -->
     <PS2BiosVersion>1.0.0</PS2BiosVersion>
-    <PS2BiosHash>cf686b1aa908ef4ac24eee7fdce0e712e68280c725cd2a98ea811e4d9677af90</PS2BiosHash>
+    <PS2BiosHash>d3bb96e872a5e0610f066352d5a46cad8d8bf260d98591532a95b7cdc395584e</PS2BiosHash>
     <!-- The same for the Xbox: its version in PX86-XBoxBios, and the SHA-256 of the BIOS and of the MCPX boot ROM. -->
     <XboxBiosVersion>1.0.0</XboxBiosVersion>
     <XboxBiosHash>dbbf90b0e71efdec3a16426dbaee1bad65f6287800e30d81ea9777c693ebd3ec</XboxBiosHash>
