@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  Official website, news and announcements: <a href="https://px86.net/"><strong>px86.net</strong></a>
+</p>
+
+<p align="center">
+  <a href="https://px86.net/">Website</a> ·
+  <a href="https://px86.net/download.html">Download</a> ·
   <a href="#supported-systems">Systems</a> ·
   <a href="#games-in-action">Games</a> ·
   <a href="#features">Features</a> ·

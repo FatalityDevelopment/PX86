@@ -2,6 +2,8 @@
 
 Fourteen consoles in one application, for 64-bit Windows 10 and 11.
 
+Official website, news and announcements: **[px86.net](https://px86.net/)**
+
 ## What's New
 
 - The first public release of PX86
