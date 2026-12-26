@@ -337,7 +337,7 @@ namespace PX86.XBOXEmulator
                 Debugger.Debugger.ReapplyDSPBreakpoints(hw.apu.gp, hw.apu.ep);
                 if (HWController.EEPROM.Load(eepromPath, hw.pci.Revision, out byte[] eeprom, out error) < 0)
                     return HardwareUnavailable;
-                Array.Copy(eeprom, hw.smbus.EEPROM, 256);
+                Array.Copy(HWController.EEPROM.ForFirmware(eeprom, hw.pci.Revision, bios), hw.smbus.EEPROM, 256);
                 hw.smbus.EEPROMReady = true;
                 hw.smbus.EEPROMDirty = false;
                 rtcLoaded = false;
@@ -801,7 +801,7 @@ namespace PX86.XBOXEmulator
         {
             if (hw.smbus.EEPROMReady && hw.smbus.EEPROMDirty)
             {
-                if (HWController.EEPROM.Save(eepromPath, hw.smbus.EEPROM, out string failure) == 0)
+                if (HWController.EEPROM.Save(eepromPath, HWController.EEPROM.ForFile(hw.smbus.EEPROM, hw.pci.Revision), out string failure) == 0)
                     hw.smbus.EEPROMDirty = false;
                 else ConsoleOutput.PrintLine(ConsoleColor.Red, failure);
             }

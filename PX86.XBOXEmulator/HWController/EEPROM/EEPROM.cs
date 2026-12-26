@@ -48,6 +48,36 @@ namespace PX86.XBOXEmulator.HWController
         private static byte[] HMAC(byte revision, byte[] data) => revision == 0xC3
             ? Hash(Hash(data, Inner11), Outer11) : Hash(Hash(data, Inner10), Outer10);
 
+        // PX86's own BIOS (PX86-XBoxBios) has keys of its own instead of the original ones: these texts.
+        private static byte[] OwnHMAC(byte revision, byte[] data) => HMACSHA1.HashData(
+            revision == 0xC3 ? "PX86-XBoxBios EEPROM 1.1"u8 : "PX86-XBoxBios EEPROM 1.0"u8, data);
+        // Its kernel lies in the flash ROM as it is in memory, with this mark in front of the PE header.
+        internal const uint OwnMark = 0x36385850, OwnMarkAt = 0x20; // "PX86"
+        public static bool IsOwnFirmware(ReadOnlySpan<byte> bios)
+        {
+            for (int at = 0, next; (next = bios[at..].IndexOf("MZ"u8)) >= 0; at += next + 1)
+                if (bios.Length - at - next >= 0x40 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bios[(at + next + (int)OwnMarkAt)..]) == OwnMark) return true;
+            return false;
+        }
+        // The EEPROM as the chosen BIOS reads it. The file always has the original encryption, so the same
+        // console, with its HDD key and region, works with either BIOS.
+        public static byte[] ForFirmware(byte[] bytes, byte revision, ReadOnlySpan<byte> bios) =>
+            IsOwnFirmware(bios) ? Encrypt(bytes, revision, HMAC, OwnHMAC) : (byte[])bytes.Clone();
+        public static byte[] ForFile(byte[] bytes, byte revision) => Encrypt(bytes, revision, OwnHMAC, HMAC);
+        // From one encryption of the security section to the other. Bytes that do not have the first stay as they are.
+        private static byte[] Encrypt(byte[] bytes, byte revision, Func<byte, byte[], byte[]> from, Func<byte, byte[], byte[]> to)
+        {
+            byte[] result = (byte[])bytes.Clone();
+            if (bytes.Length != 256) return result;
+            byte[] hash = bytes[..20], security = bytes[20..48];
+            Crypt(security, from(revision, hash));
+            if (!CryptographicOperations.FixedTimeEquals(hash, from(revision, security))) return result;
+            hash = to(revision, security);
+            Crypt(security, to(revision, hash));
+            hash.CopyTo(result, 0); security.CopyTo(result, 20);
+            return result;
+        }
+
         private static void Crypt(byte[] bytes, byte[] key)
         {
             byte[] s = new byte[256];

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using PX86.Grpc;
+using PX86.XBOXEmulator.HWController;
 using PX86.XBOXEmulator.Memory;
 
 namespace PX86.XBOXEmulator.Debugger;
@@ -276,7 +277,18 @@ internal sealed unsafe class Kernel(Program backend)
         return text.ToString();
     }
 
-    // KiSwapThread's way out: EBP, EDI, ESI and EBX back from the stack, ADD ESP,10h, RET.
+    // PX86's own BIOS says in its image header where a thread that left the CPU goes on, and where its EBP
+    // and its caller's address are from its ESP on: a mark, the offset in the image, two halfwords.
+    private bool OwnSwitch(out uint back, out uint frame, out uint caller)
+    {
+        Span<byte> mark = stackalloc byte[12];
+        back = frame = caller = 0;
+        if (!Read(RetailBase + EEPROM.OwnMarkAt, mark) || U32(mark) != EEPROM.OwnMark) return false;
+        (back, frame, caller) = (RetailBase + U32(mark, 4), U16(mark, 8), U16(mark, 10));
+        return true;
+    }
+
+    // An original kernel has no such mark. KiSwapThread's way out: EBP, EDI, ESI and EBX back from the stack, ADD ESP,10h, RET.
     private static ReadOnlySpan<byte> SwapExit => [0x8B, 0x2C, 0x24, 0x8B, 0x7C, 0x24, 0x04, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x5C, 0x24, 0x0C, 0x83, 0xC4, 0x10, 0xC3];
 
     internal bool Stack(string id, List<(uint Entry, uint PC, uint SP, uint Size)> frames)
@@ -286,10 +298,19 @@ internal sealed unsafe class Kernel(Program backend)
         var (pc, sp) = Saved(thread);
         if (pc == 0) return false;
         frames.Add((0, pc, sp, 0));
-        Span<byte> code = stackalloc byte[64];
         // A kernel (or a thread not yet started) that leaves the switch another way: this frame only.
-        if (!Read(pc, code) || code.IndexOf(SwapExit) < 0 || !Read(sp, out uint ebp) || !Read(sp + 16, out uint caller)) return true;
-        frames.Add((0, caller, sp + 20, 0));
+        if (OwnSwitch(out uint back, out uint frameAt, out uint callerAt))
+        {
+            if (pc != back) return true;
+        }
+        else
+        {
+            Span<byte> code = stackalloc byte[64];
+            if (!Read(pc, code) || code.IndexOf(SwapExit) < 0) return true;
+            (frameAt, callerAt) = (0, 16);
+        }
+        if (!Read(sp + frameAt, out uint ebp) || !Read(sp + callerAt, out uint caller)) return true;
+        frames.Add((0, caller, sp + callerAt + 4, 0));
         uint low = sp, high = U32(thread, ThreadStackBase);
         for (int depth = 0; depth < 32 && ebp > low && ebp <= high - 8 && (ebp & 3) == 0; depth++)
         {
