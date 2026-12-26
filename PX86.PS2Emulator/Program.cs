@@ -88,7 +88,9 @@ namespace PX86.PS2Emulator
         {
             ConsoleOutput.PrintLine(ConsoleColor.Green, "[PS2] Initializing...");
             // Before anything compiles a VU program (Init builds and caches some): the
-            // emitters read it at compile time, and cached programs are reused.
+            // emitters read it at compile time. Later changes go through LoadSettings, which
+            // drops the programs compiled under the other setting.
+            if (!initialized)
             {
                 bool vuFastMath = Enabled(ReadConsoleSettings(), "vu_fast_math");
                 PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
@@ -443,10 +445,8 @@ namespace PX86.PS2Emulator
             ee.Recompile = eeRecompiler;
             // A running EE takes the mode at once: the interpreter's caches with it.
             if (running) ee.SetInterpreterCaches(!eeRecompiler);
-            // Opt-in, inexact: read by the smartV2 VU emitters when a program compiles.
-            bool vuFastMath = Enabled(values, "vu_fast_math");
-            PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
-            PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
+            // Opt-in, inexact: a change drops the VU programs compiled under the other setting.
+            hw.vif.SetVuFastMath(Enabled(values, "vu_fast_math"));
             iopRecompiler = Setting(values, "iop_execution", "Recompiler") == "Recompiler" &
                 !Debugger.ExecutionTrace.Apply(1, ref iop.BreakpointCount, (running || paused) && iop.runState->isBranching != 0);
             if (running) iop.SetInterpreterCaches(!iopRecompiler);

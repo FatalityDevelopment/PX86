@@ -77,6 +77,24 @@ namespace PX86.PS2Emulator.HWController
             PX86.PS2Emulator.EE.JITx86.RebuildChain(vifNativeMode);
         }
 
+        // "Fast VU Math" changes the code a VU program compiles to: everything smartV2 compiled
+        // under the other setting goes, and what is in micro memory is compiled again when it
+        // next runs. Between two slices only, as SetVuMode.
+        public void SetVuFastMath(bool enabled)
+        {
+            if (VU.VU1.VU1_JITx86.VuFastMath == enabled && VU.VU0.VU0_V2.VuFastMath == enabled)
+                return;
+            bool resumeWorker = linkedVu1 != null && linkedVu1.PauseVuThreadForState();
+            VU.VU1.VU1_JITx86.VuFastMath = enabled;
+            VU.VU0.VU0_V2.VuFastMath = enabled;
+            if (linkedVu0 != null)
+                GetVu0MicroProgramCache(linkedVu0).SmartV2Vu0ResetCatalog();
+            if (linkedVu1 != null)
+                GetVu1MicroProgramCache(linkedVu1).SmartV2ResetCatalog();
+            if (resumeWorker)
+                linkedVu1.ResumeVuThreadAfterState();
+        }
+
         public bool vu0InterpreterMode => vu0Mode == 0;
         public bool vu0CdMode => vu0Mode == 1;
         public bool vu0SmartVuMode => vu0Mode == 2;
