@@ -915,7 +915,7 @@ namespace PX86.SEGADreamcastEmulator
                     new ConsoleMenuAction("────────", ""),
                     new ConsoleMenuAction("Quick Play", "quick_play", 1),
                     new ConsoleMenuAction("────────", ""),
-                    new ConsoleMenuAction("Boot BIOS", "boot_bios"),
+                    new ConsoleMenuAction("Boot BIOS", "boot_bios") { Available = () => PX86.Menus.ConsoleSettings.SEGADreamcast.FullBoot },
                     new ConsoleMenuAction("Launch File", "launch_file", filePatterns: "*.elf;*.bin")
                 ], "Console-DVD.png");
         }

@@ -13,7 +13,7 @@ namespace PX86.Menus.ConsoleSettings
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios9_file", Console)) ||
             System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", Console, "BIOS", "bios9.bin"));
 
-        // Full Boot runs the console's own boot program, which only the files have.
+        // Full Boot and Boot BIOS run the console's own boot program, which only the files have.
         public static bool FullBoot => UseBIOS && new[] { "bios9_file", "bios7_file", "firmware_file" }.All(file => !string.IsNullOrWhiteSpace(PX86.Settings.GetString(file, Console)));
 
         public const string DefaultSettings = """

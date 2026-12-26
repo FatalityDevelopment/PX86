@@ -10,7 +10,7 @@ namespace PX86.Menus.ConsoleSettings
         public static bool UseBIOS => PX86.Settings.GetString("use_bios", Console) is { } choice ? choice == "1" :
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
 
-        // Full Boot runs the console's own boot program, which only the file has.
+        // Full Boot and Boot BIOS run the console's own boot program, which only the file has.
         public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("bios_file", Console));
 
         public const string DefaultSettings = """

@@ -14,7 +14,7 @@ namespace PX86.NDSEmulator
                 new ConsoleMenuAction("────────", ""),
                 new ConsoleMenuAction("Quick Play", "quick_play", 4),
                 new ConsoleMenuAction("────────", ""),
-                new ConsoleMenuAction("Boot BIOS", "boot_bios")
+                new ConsoleMenuAction("Boot BIOS", "boot_bios") { Available = () => PX86.Menus.ConsoleSettings.NintendoDS.FullBoot }
             ], "Console-Default-NDS.png");
         }
     }

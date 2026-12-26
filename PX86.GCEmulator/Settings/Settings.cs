@@ -13,7 +13,7 @@ namespace PX86.Menus.ConsoleSettings
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("dsp_rom_file", Console)) ||
             !string.IsNullOrWhiteSpace(PX86.Settings.GetString("dsp_coef_file", Console));
 
-        // Full Boot runs the console's own boot program, which only the file has.
+        // Full Boot and Boot BIOS run the console's own boot program, which only the file has.
         public static bool FullBoot => UseBIOS && !string.IsNullOrWhiteSpace(PX86.Settings.GetString("ipl_file", Console));
 
         public const string DefaultSettings = """

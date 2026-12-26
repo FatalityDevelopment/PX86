@@ -18,6 +18,10 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 The first two include everything PX86 needs. If you are not sure, take one of those.
 
+### If Windows shows a warning
+
+PX86 is new and not signed yet, so Windows may say "Windows protected your PC" and "Unknown publisher". Click **More info**, then **Run anyway**.
+
 ### The ZIP without .NET
 
 PX86 is written in C# and runs on Microsoft's .NET. For this file, install **both** of these from
