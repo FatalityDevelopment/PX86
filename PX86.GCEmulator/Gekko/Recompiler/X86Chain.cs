@@ -18,8 +18,8 @@ namespace PX86.GCEmulator.Gekko
             int StringIndex, int StringCount, int StringValue, int QuantScale,
             int QuantType, int QuantWidth, int QuantWord, int BaseAddress,
             int GlobalIndex, int MappingValid, int JitInstructionCache,
-            int JitInstructionWords, int JitVirtualBase, int JitInstructionCount, int CodePage,
-            int CodePhysicalPage, int CodeBackingIndex, int CodeValid,
+            int JitVirtualBase, int JitInstructionCount, int CodePage,
+            int CodePhysicalPage, int CodeBackingIndex, int CodeStale,
             int ActiveCodeHead, int ActiveCodeEntry, int ActiveCodeInvalidated, int InvalidateSavedMap,
             int InvalidateSavedOffset, int InvalidateSavedR8,
             int InterruptPending, int DecrementerPending, int Cycles,
@@ -43,12 +43,11 @@ namespace PX86.GCEmulator.Gekko
                 (int)((byte*)&p->QuantWord - root), (int)((byte*)&p->BaseAddress - root),
                 (int)((byte*)&p->GlobalIndex - root), (int)((byte*)&p->MappingValid - root),
                 (int)((byte*)&p->JitInstructionCache - root),
-                (int)((byte*)&p->JitInstructionWords - root),
                 (int)((byte*)&p->JitVirtualBase - root),
                 (int)((byte*)&p->JitInstructionCount - root),
                 (int)((byte*)&p->CodePage - root),
                 (int)((byte*)&p->CodePhysicalPage - root), (int)((byte*)&p->CodeBackingIndex - root),
-                (int)((byte*)&p->CodeValid - root),
+                (int)((byte*)&p->CodeStale - root),
                 (int)((byte*)&p->ActiveCodeHead - root), (int)((byte*)&p->ActiveCodeEntry - root),
                 (int)((byte*)&p->ActiveCodeInvalidated - root),
                 (int)((byte*)&p->InvalidateSavedMap - root), (int)((byte*)&p->InvalidateSavedOffset - root),
@@ -68,8 +67,8 @@ namespace PX86.GCEmulator.Gekko
             int StringIndex, int StringCount, int StringValue, int QuantScale,
             int QuantType, int QuantWidth, int QuantWord, int BaseAddress,
             int GlobalIndex, int MappingValid, int JitInstructionCache,
-            int JitInstructionWords, int JitVirtualBase, int JitInstructionCount, int CodePage,
-            int CodePhysicalPage, int CodeBackingIndex, int CodeValid,
+            int JitVirtualBase, int JitInstructionCount, int CodePage,
+            int CodePhysicalPage, int CodeBackingIndex, int CodeStale,
             int ActiveCodeHead, int ActiveCodeEntry, int ActiveCodeInvalidated, int InvalidateSavedMap,
             int InvalidateSavedOffset, int InvalidateSavedR8,
             int InterruptPending, int DecrementerPending, int Cycles,
@@ -87,12 +86,11 @@ namespace PX86.GCEmulator.Gekko
             StringValueOffset = Layout.StringValue, QuantScaleOffset = Layout.QuantScale,
             QuantTypeOffset = Layout.QuantType, QuantWidthOffset = Layout.QuantWidth,
             QuantWordOffset = Layout.QuantWord;
-        internal static readonly int CodeValidOffset = Layout.CodeValid,
+        internal static readonly int CodeStaleOffset = Layout.CodeStale,
             CodePhysicalPageOffset = Layout.CodePhysicalPage,
             CodeBackingIndexOffset = Layout.CodeBackingIndex;
         internal static readonly int CodePageOffset = Layout.CodePage;
         internal static readonly int JitInstructionCacheOffset = Layout.JitInstructionCache;
-        internal static readonly int JitInstructionWordsOffset = Layout.JitInstructionWords;
         internal static readonly int JitVirtualBaseOffset = Layout.JitVirtualBase;
         internal static readonly int JitInstructionCountOffset = Layout.JitInstructionCount;
 
@@ -116,11 +114,18 @@ namespace PX86.GCEmulator.Gekko
         internal const int ModeFpTraps = 1, ModePse = 2, ModeSo = 3;
         // Not an assumption: an entry stub's count ran out (X86EntryStubs.cs).
         internal const int ModePromote = 4;
+        // Nor this: the head of a known idle loop (X86IdleLoops.cs).
+        internal const int ModeIdle = 5;
         // XER.SO is assumed clear by blocks without an XER write: their compares
         // and record forms omit it, guarded once at the block head. A set SO
         // switches to the dynamic form for good (flush + recompile).
         internal static bool SoAssumedClear = true;
-        internal static bool FpTrapChecks;
+        // The FPSCR enable bits the code checks for: an operation is followed by a trap
+        // check only when it can raise one of them. With FEX itself in the mask (a trap was
+        // already pending) every operation is.
+        internal const uint FpTrapPending = 0x40000000u, FpTrapEnables = 0xF8u;
+        internal static uint FpTrapMask;
+        internal static bool FpCompareTraps => (FpTrapMask & (FpTrapPending | 0x80u)) != 0;
         internal static bool PseAssumed = true;
 
         // Called from a compiled guard: the assumption failed. Recompile all
@@ -130,7 +135,8 @@ namespace PX86.GCEmulator.Gekko
         internal static void SwitchCompileMode(int mode)
         {
             if (mode == ModePromote) { PromoteStub(); return; }
-            if (mode == ModeFpTraps) FpTrapChecks = true;
+            if (mode == ModeIdle) { SkipIdleTurns(); return; }
+            if (mode == ModeFpTraps) FpTrapMask |= owner!.GPr[1202].u32 & (FpTrapPending | FpTrapEnables);
             else if (mode == ModePse) PseAssumed = !PseAssumed;
             else if (mode == ModeSo) SoAssumedClear = false;
             FlushCodeCache(owner!);
@@ -141,34 +147,81 @@ namespace PX86.GCEmulator.Gekko
         // executed, so filling one never writes a page holding code). One per
         // direct exit site (linked entry, PC), recycled with the arena.
         private const int LinkCellCount = 1 << 20, LinkCellBytes = 16;
-        // Then one valid byte per compiled block: set when it is published at
-        // its head, cleared whenever the head stops holding it.
-        private const int LinkValidCount = 1 << 20;
-        private const int CodeArenaSize = ExecutableArenaSize - LinkCellCount * LinkCellBytes - LinkValidCount;
-        private static nint linkCells, linkValid;
-        private static int linkCellsUsed, linkValidUsed;
+        private const int CodeArenaSize = ExecutableArenaSize - LinkCellCount * LinkCellBytes;
+        private static nint linkCells;
+        private static int linkCellsUsed;
         // The head ChainRecompile compiles and its instruction page's select.
         private static X64Emitter.LinkInfo compileLink;
-        private static byte* LinkedValid(nint entry)
+        // Neither value can be a translated entry's flags (bit 1 is never set in them).
+        internal const uint CodeTagNone = 0xFFFFFFFF, CodeTagPhysical = 0xFFFFFFFE;
+
+        // The first cells: where any LR/CTR branch goes when its own cell holds
+        // another target, indexed by the target's PC. A branch jumps through
+        // them from any page, so they are filled with far entries only.
+        internal const int IndirectCells = 8192;
+        internal static nint IndirectTable;
+        // The page selection records of the compiled blocks, two cells each.
+        private static readonly Dictionary<(uint Page, bool Translated, uint VirtualBase, uint PhysicalPage, int Backing), nint> pageSelections = new();
+        private static bool PrepareCells()
         {
-            byte* check = (byte*)entry - X64Emitter.LinkedEntryBytes + X64Emitter.LinkedValidOffset;
-            return check + 7 + *(int*)(check + 2);
+            if (linkCellsUsed != 0) return true;
+            if (!CommitLinks(IndirectCells)) return false;
+            for (int i = 0; i < IndirectCells; i++) ResetCell(linkCells + (nint)i * LinkCellBytes, far: true);
+            linkCellsUsed = IndirectCells;
+            return true;
+        }
+        // An empty cell goes to the resolve link; +12 is where a target's linked
+        // entry lies from its head entry.
+        private static void ResetCell(nint cell, bool far)
+        {
+            *(nint*)cell = SlowHandlers[X64Emitter.HandlerChainResolve];
+            *(uint*)(cell + 8) = 0;
+            *(int*)(cell + 12) = -(far ? X64Emitter.LinkedEntryBytes + X64Emitter.FarEntryBytes : X64Emitter.LinkedEntryBytes);
+        }
+        private static nint PageSelection(in X64Emitter.LinkInfo link)
+        {
+            if (!PrepareCells()) return 0;
+            var key = (link.Page, link.Translated, link.VirtualBase, link.PhysicalPage, link.Backing);
+            if (pageSelections.TryGetValue(key, out nint record)) return record;
+            if (!CommitLinks(2)) return 0;
+            record = linkCells + (nint)linkCellsUsed * LinkCellBytes;
+            linkCellsUsed += 2;
+            *(nint*)record = link.Cache;
+            *(uint*)(record + 8) = link.VirtualBase;
+            *(uint*)(record + 12) = link.Count;
+            *(uint*)(record + 16) = link.Page;
+            *(uint*)(record + 20) = link.PhysicalPage;
+            *(int*)(record + 24) = link.Backing;
+            *(uint*)(record + 28) = CodeTagNone;
+            pageSelections.Add(key, record);
+            return record;
+        }
+        // A block that is no longer its head's code: its near entry (a far one
+        // runs into it) goes to the resolve link.
+        private static void RetireEntry(nint entry)
+        {
+            nint near = entry - X64Emitter.LinkedEntryBytes;
+            *(byte*)near = 0xe9;
+            *(int*)(near + 1) = checked((int)(SlowHandlers[X64Emitter.HandlerChainResolve] - (near + 5)));
         }
         // Every place a head's native entry is cleared or replaced.
         internal static void UnlinkEntry(nint entry)
         {
             if (entry == 0) return;
-            *LinkedValid(entry) = 0;
+            RetireEntry(entry);
             DropBlockStubs(entry);
+        }
+        // An instruction page translation was dropped: every selection record is checked again.
+        internal static void RecheckPageSelections()
+        {
+            foreach (nint record in pageSelections.Values) *(uint*)(record + 28) = CodeTagNone;
         }
         internal static readonly nint[] SlowHandlers = new nint[2 * X64Emitter.HandlerCount];
         // Quantization constants (16-byte pairs) in the shared handler code.
         internal static nint QuantConstants;
         private static int executableArenaBase;
-        internal static readonly nint[] BackingWords = GC.AllocateArray<nint>(5, pinned: true);
         internal static readonly uint[] BackingCounts = GC.AllocateArray<uint>(5, pinned: true);
         internal static nint PhysicalMapPointer, InstructionMapPointer;
-        internal static nint BackingWordsPointer { get { fixed (nint* p = BackingWords) return (nint)p; } }
         internal static nint BackingCountsPointer { get { fixed (uint* p = BackingCounts) return (nint)p; } }
 
         private static void ClearNativeEntries(Gekko cpu)
@@ -191,19 +244,9 @@ namespace PX86.GCEmulator.Gekko
         {
             cpu.runState->ReservedStoreMap = (nint)TLB.ReservedStoreTable;
             cpu.runState->GprBank = (nint)cpu.GPr;
-            for (int field = 0; field < 8; field++)
-            {
-                int shift = 28 - field * 4;
-                cpu.runState->CrFieldBits[field] = 8u << shift;
-                cpu.runState->CrFieldBits[8 + field] = 4u << shift;
-                cpu.runState->CrFieldBits[16 + field] = 2u << shift;
-                if (field == 0)
-                {
-                    cpu.runState->CrField0Bits[0] = 8u << shift;
-                    cpu.runState->CrField0Bits[1] = 4u << shift;
-                    cpu.runState->CrField0Bits[2] = 2u << shift;
-                }
-            }
+            cpu.runState->CrFieldBits[0] = 8;
+            cpu.runState->CrFieldBits[1] = 4;
+            cpu.runState->CrFieldBits[2] = 2;
             cpu.runState->PublishStoreMap();
         }
 
@@ -236,8 +279,8 @@ namespace PX86.GCEmulator.Gekko
             InitializeCodeOwners(cpu);
             executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, ReserveOnly, PageNoAccess);
             executableArenaBase = 0;
-            executableArenaUsed = 0;
-            executableArenaCommitted = linkCellsCommitted = linkValidCommitted = 0;
+            executableArenaUsed = coldArenaUsed = 0;
+            executableArenaCommitted = coldArenaCommitted = linkCellsCommitted = 0;
             executableArenaFull = false;
             // The first step holds the chain and the shared handlers.
             if (executableArena == 0 || !CommitArena(0, ref executableArenaCommitted, 1, CodeCommitStep))
@@ -248,10 +291,9 @@ namespace PX86.GCEmulator.Gekko
             }
             // Per-backing instruction-word pointers and lengths for the native
             // page select (the same values ChainSelect derives per call).
-            for (int backing = 0; backing < BackingWords.Length; backing++)
+            for (int backing = 0; backing < BackingCounts.Length; backing++)
             {
                 var handle = cpu.tlb.tableHandles[backing];
-                BackingWords[backing] = (nint)handle.backing32;
                 BackingCounts[backing] = handle.words;
             }
             PhysicalMapPointer = (nint)cpu.tlb.JitPhysicalMap;
@@ -280,8 +322,9 @@ namespace PX86.GCEmulator.Gekko
             SlowHandlers[X64Emitter.HandlerChainResolve] = SlowHandlers[X64Emitter.HandlerChainResolve + X64Emitter.HandlerCount] =
                 chainEntry + resolveOffset;
             linkCells = executableArena + CodeArenaSize;
-            linkValid = linkCells + LinkCellCount * LinkCellBytes;
-            linkCellsUsed = linkValidUsed = 0;
+            IndirectTable = linkCells;
+            linkCellsUsed = 0;
+            pageSelections.Clear();
             foreach (var jump in handlers.HandlerJumps)
                 *(int*)(handlerBase + jump.At) = checked((int)(ChainLinkPtr - (handlerBase + jump.At + 4)));
             executableArenaBase = (int)(handlerBase - executableArena) + ((handlerCode.Length + 63) & ~63);
@@ -355,49 +398,55 @@ namespace PX86.GCEmulator.Gekko
         // frames: only that chain owns registered Windows unwind information.
         private static nint AllocateBlockCode(ReadOnlySpan<byte> bytes)
         {
-            if (bytes.Length == 0 || executableArena == 0) return 0;
-            int aligned = (bytes.Length + ExecutableAlignment - 1) & ~(ExecutableAlignment - 1);
-            if (aligned > CodeArenaSize - executableArenaUsed)
+            nint entry = AllocateCode(bytes.Length, false);
+            if (entry != 0) bytes.CopyTo(new Span<byte>((void*)entry, bytes.Length));
+            return entry;
+        }
+        // Rare paths fill the second half: the code that runs stays together.
+        private const int ColdArenaStart = CodeArenaSize / 2 & ~(CodeCommitStep - 1);
+        private static nint AllocateCode(int bytes, bool cold)
+        {
+            if (executableArena == 0) return 0;
+            int start = cold ? ColdArenaStart : 0, size = cold ? CodeArenaSize - ColdArenaStart : ColdArenaStart;
+            ref int used = ref cold ? ref coldArenaUsed : ref executableArenaUsed;
+            ref int committed = ref cold ? ref coldArenaCommitted : ref executableArenaCommitted;
+            int alignment = cold ? 16 : ExecutableAlignment;
+            int aligned = (bytes + alignment - 1) & ~(alignment - 1);
+            if (aligned > size - used || !CommitArena(start, ref committed, used + aligned, CodeCommitStep))
             {
                 executableArenaFull = true;
                 return 0;
             }
-            if (!CommitArena(0, ref executableArenaCommitted, executableArenaUsed + aligned, CodeCommitStep))
-            {
-                executableArenaFull = true;
-                return 0;
-            }
-            nint entry = executableArena + executableArenaUsed;
-            fixed (byte* source = bytes)
-                Buffer.MemoryCopy(source, (void*)entry, bytes.Length, bytes.Length);
-            executableArenaUsed += aligned;
+            nint entry = executableArena + start + used;
+            used += aligned;
             return entry;
         }
 
-        // The arena is one reservation; each of its three parts (code, exit cells, valid bytes) is
+        // The arena is one reservation; each of its parts (code, rare paths, exit cells) is
         // committed a step at a time as it fills, and stays committed when it is recycled.
         private const int CodeCommitStep = 4 << 20, LinkCommitStep = 256 << 10;
-        private static int executableArenaCommitted, linkCellsCommitted, linkValidCommitted;
+        private static int executableArenaCommitted, coldArenaCommitted, linkCellsCommitted;
         private static bool CommitArena(int start, ref int committed, int needed, int step)
         {
             if (needed <= committed) return true;
             int bytes = (needed - committed + step - 1) & ~(step - 1);
-            if (start == 0) bytes = Math.Min(bytes, CodeArenaSize - committed);
+            if (start == ColdArenaStart) bytes = Math.Min(bytes, CodeArenaSize - ColdArenaStart - committed);
             if (VirtualAlloc(executableArena + start + committed, (nuint)bytes, CommitOnly, PageExecuteReadWrite) == 0) return false;
             committed += bytes;
             return true;
         }
         // Room for one more block (or stub) with this many exit cells.
         private static bool CommitLinks(int cells) =>
-            cells <= LinkCellCount - linkCellsUsed && linkValidUsed < LinkValidCount &&
-            CommitArena(CodeArenaSize, ref linkCellsCommitted, (linkCellsUsed + cells) * LinkCellBytes, LinkCommitStep) &&
-            CommitArena(CodeArenaSize + LinkCellCount * LinkCellBytes, ref linkValidCommitted, linkValidUsed + 1, LinkCommitStep);
+            cells <= LinkCellCount - linkCellsUsed &&
+            CommitArena(CodeArenaSize, ref linkCellsCommitted, (linkCellsUsed + cells) * LinkCellBytes, LinkCommitStep);
 
         // Reset/stop and full-arena flush: every head was already cleared.
         private static void ReleaseExecutableSlabs()
         {
-            linkCellsUsed = linkValidUsed = 0;
+            linkCellsUsed = 0;
+            pageSelections.Clear();
             executableArenaUsed = executableArenaBase;
+            coldArenaUsed = 0;
             executableArenaFull = false;
         }
 
@@ -567,13 +616,14 @@ namespace PX86.GCEmulator.Gekko
             state->WriteEpoch = RAM.GX_RAM_WRITE_EPOCH;
             state->InstructionVersion = cpu.tlb.InstructionVersion;
             state->JitInstructionCache = cache;
-            state->JitInstructionWords = (nint)backing;
             state->JitVirtualBase = mapping.vBase;
             state->JitInstructionCount = backingWords;
             state->CodePage = state->PC >> 12;
             state->CodePhysicalPage = (mapping.pBase + offset) >> 12;
             state->CodeBackingIndex = mapping.backingIndex;
             state->CodeValid = true;
+            state->CodeTag = (*cpu.MSR & 0x20) == 0 ? CodeTagPhysical :
+                (state->InstructionVersion << 4) | ((*cpu.MSR & 0x4000) != 0 ? 9u : 1u);
             return 0;
         }
 
@@ -625,13 +675,13 @@ namespace PX86.GCEmulator.Gekko
                 bool translated = (*cpu.MSR & 0x20) != 0;
                 TLB.MapEntry* map = (translated ? cpu.tlb.JitInstructionMap : cpu.tlb.JitPhysicalMap) + page;
                 int backingIndex = map->backingIndex;
-                bool known = (uint)backingIndex < (uint)BackingWords.Length;
+                bool known = (uint)backingIndex < (uint)BackingCounts.Length;
                 compileLink = new X64Emitter.LinkInfo(
                     headIndex < state->JitInstructionCount ? (nint)((Gekko.JitICacheEntry*)state->JitInstructionCache + headIndex) : 0,
                     page, translated, (nint)map, map->vBase, map->pBase, backingIndex,
                     known ? ((nint*)InstructionBanksPointer)[backingIndex] : 0,
-                    known ? BackingWords[backingIndex] : 0, known ? BackingCounts[backingIndex] : 0,
-                    unchecked(state->PC - map->vBase + map->pBase) >> 12);
+                    known ? BackingCounts[backingIndex] : 0,
+                    unchecked(state->PC - map->vBase + map->pBase) >> 12, map->ramType);
             }
             // A label of a compiled block that owns this word: a stub head.
             if (headIndex < state->JitInstructionCount &&
@@ -724,7 +774,7 @@ namespace PX86.GCEmulator.Gekko
             // No code is left that was compiled without them: the next game starts with
             // every assumption again, not without those the last one broke.
             SoAssumedClear = PseAssumed = true;
-            FpTrapChecks = false;
+            FpTrapMask = 0;
         }
 
         // The game closed: what it compiled is gone, and so is the memory that held it. The chain
@@ -736,7 +786,8 @@ namespace PX86.GCEmulator.Gekko
             int kept = (executableArenaBase + 4095) & ~4095;
             VirtualFree(executableArena + kept, (nuint)(ExecutableArenaSize - kept), Decommit);
             executableArenaCommitted = kept;
-            linkCellsCommitted = linkValidCommitted = 0;
+            coldArenaCommitted = 0;
+            linkCellsCommitted = 0;
             gekkoOwners.Release();
         }
 

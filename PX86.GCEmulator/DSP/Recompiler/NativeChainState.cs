@@ -17,11 +17,13 @@ namespace PX86.GCEmulator.DSP
         {
             if (cycles <= 0) return 0;
             if (NativeChain == null && !InitializeNativeChain()) return HardwareUnavailable;
-            long retired = NativeChain((nint)nativeState, cycles);
+            long idle = JITx86_DSP.RunIdleTurns(this, cycles);
+            if (idle < 0 || idle == cycles) return idle;
+            long retired = NativeChain((nint)nativeState, cycles - idle);
             if (retired < 0 && retired != BreakPointOperation)
                 LastError = string.IsNullOrEmpty(LastError) ?
                     $"DSP native recompiler error {retired} at 0x{unchecked((ushort)(runState->BaseAddress + runState->GlobalIndex)):X4}." : LastError;
-            return retired;
+            return retired < 0 ? retired : retired + idle;
         }
 
         private bool InitializeNativeChain()

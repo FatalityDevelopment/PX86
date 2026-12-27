@@ -139,6 +139,7 @@ namespace PX86.GCEmulator.Gekko
             gekkoOwners.ReleaseAll();
             blockLabels.Clear();
             promotedStubs.Clear();
+            ClearIdleLoops();
             Array.Clear(instructionBankArea, CodePageMapOffset, 1 << 20);
             owner?.tlb.ClearCodePages();
         }
@@ -162,7 +163,6 @@ namespace PX86.GCEmulator.Gekko
             head->x86DelegatePtr = entry;
             head->isLongBlock = count > X86BlockScanner.MaxInlineCompiledCallInstructions;
             head->cacheValid = true;
-            *LinkedValid(entry) = 1;
         }
 
         // Called while compiling, not on the execution fast path. A word's

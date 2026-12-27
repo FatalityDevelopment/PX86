@@ -15,6 +15,8 @@ namespace PX86.GCEmulator.Gekko
                 // with |x| < 2^31 the conversion cannot be invalid, DAZ cannot
                 // apply, and it is inexact exactly when converting the integer
                 // back differs. All other inputs take the original sequence.
+                bool inRun = fpRunActive;
+                if (inRun) EmitFpInexactFirst();
                 EmitFprXmm(0, op.Rb);
                 Bytes(0x66, 0x49, 0x0f, 0x7e, 0xc1);   // movq r9,xmm0
                 Bytes(0x49, 0xd1, 0xe1);               // shl r9,1 (drop sign)
@@ -50,7 +52,9 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.ICacheEntry full = op;
                 DeferStub(precise, () =>
                 {
+                    if (inRun) StmxcsrRbx(MxcsrSavedOffset);
                     EmitFpuIntegerFull(ref full, pc, retiredBefore);
+                    if (inRun) LdmxcsrRbx(MxcsrSavedOffset);
                     int back = LongJump(); Patch(back, continuation);
                 });
                 return true;

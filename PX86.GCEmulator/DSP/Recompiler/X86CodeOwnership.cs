@@ -67,6 +67,7 @@ namespace PX86.GCEmulator.DSP
         internal static void ClearNativeCache(DSP cpu)
         {
             InvalidateLoopEnds();
+            ClearIdleTurns();
             ClearOwners(cpu.ramInstructions);
             ClearOwners(cpu.romInstructions);
         }
@@ -79,6 +80,7 @@ namespace PX86.GCEmulator.DSP
         {
             if ((uint)backing > 1 || words <= 0 || word < 0 || word >= 4096) return;
             InvalidateLoopEnds();
+            ClearIdleTurns();
             ICacheEntry* cache = backing == 0 ? cpu.ramInstructions : cpu.romInstructions;
             if (cache == null) return;
             int end = (int)Math.Min(4096L, (long)word + words);

@@ -21,8 +21,9 @@ namespace PX86.GCEmulator.Gekko
         private static readonly List<uint> localTargets = new();
         private static readonly List<int> compileDynamicJumps = new();
         private static readonly List<(int First, int Last)> compileSections = new();
-        // Members of the section's current slot group (X64Emitter.PlanSlotGroup).
+        // The slot group being planned, and per instruction its open group (X64Emitter.PlanSlotGroup).
         private static readonly List<int> slotMembers = new(X64Emitter.MaxMemoryGroup);
+        private static sbyte[] compileSlots = new sbyte[2048];
         private static readonly Dictionary<(int Target, int Watch), int> compileBackedges = new();
         // The EE-style build path retains every reachable edge in the owned
         // CFG. Straight-line regions retire at their CFG exits, not after each
@@ -35,6 +36,7 @@ namespace PX86.GCEmulator.Gekko
             {
                 Array.Resize(ref compileLeaders, span);
                 Array.Resize(ref compileTargets, span);
+                Array.Resize(ref compileSlots, span);
                 Array.Resize(ref compileOffsets, span);
                 Array.Resize(ref compileWalked, span);
                 Array.Resize(ref compileBranches, span);
@@ -87,7 +89,7 @@ namespace PX86.GCEmulator.Gekko
             // edges and for the original fault and unordered paths.
             Span<byte> selections = stackalloc byte[span];
             selections.Clear();
-            for (int i = 0; i + 14 < span && !FpTrapChecks; i++)
+            for (int i = 0; i + 14 < span && !FpCompareTraps; i++)
             {
                 ref readonly Assembly.ICacheEntry a = ref scan.Instructions[i];
                 if (a.Index != Assembly.OpIndexes.ASM_LFS) continue;
@@ -132,7 +134,15 @@ namespace PX86.GCEmulator.Gekko
             emitter.RelativeChainLink = true;
             emitter.LinkPage = scan.Address >> 12;
             // The linked entry precedes the head entry (see EmitLinkedEntry).
+            compileLink = compileLink with { Selection = PageSelection(compileLink) };
+            if (compileLink.Selection == 0)
+            {
+                executableArenaFull = true;
+                cpu.LastError = $"Gekko JIT exit cells exhausted at 0x{scan.Address:X8}.";
+                return Gekko.HardwareUnavailable;
+            }
             emitter.EmitLinkedEntries(compileLink);
+            if (IsIdleLoop(scan.Address)) emitter.EmitIdleCheck(scan.Address);
             for (int gqr = 0; gqr < 8; gqr++) emitter.GqrValues[gqr] = cpu.SPr[912 + gqr];
             // XER.SO can change inside a block only through MTSPR XER.
             emitter.SoAssumed = JITx86_Gekko.SoAssumedClear && !writesXer;
@@ -144,6 +154,7 @@ namespace PX86.GCEmulator.Gekko
             jumps.Clear();
             var dynamicBranchJumps = compileDynamicJumps;
             dynamicBranchJumps.Clear();
+            bool tableCheckCell = false;
             var backwardReturns = compileBackwardReturns;
             backwardReturns.Clear();
             var backedges = compileBackedges;
@@ -274,6 +285,10 @@ namespace PX86.GCEmulator.Gekko
                 }
             }
             int previousLast = -1;
+            sbyte[] slotOf = compileSlots;
+            Array.Fill(slotOf, (sbyte)-1, 0, span);
+            Span<int> slotEnd = stackalloc int[X64Emitter.MemorySlots], slotFloor = stackalloc int[X64Emitter.MemorySlots];
+            slotEnd.Fill(-1);
             for (int sectionNo = 0; sectionNo < sections.Count; sectionNo++)
             {
                 var (first, last) = sections[(sectionNo + firstSection) % sections.Count];
@@ -299,29 +314,48 @@ namespace PX86.GCEmulator.Gekko
                 }
                 int inSection = 0;
                 bool aborted = false;
-                slotMembers.Clear();
-                int slotNext = 0, slotFloor = 0;
+                if (!fallThroughOnly) slotEnd.Fill(-1);
+                // The instructions reached only through this section: a slot
+                // group runs on past a branch not taken.
+                int slotLimit = last;
+                for (int next = sectionNo + 1; next < sections.Count && slotLimit - last < X64Emitter.MaxSlotDistance; next++)
+                {
+                    var (from, to) = sections[(next + firstSection) % sections.Count];
+                    if (from != slotLimit + 1 || jumpTarget[from] || scan.Addresses[slotLimit] + 4 != scan.Addresses[from]) break;
+                    slotLimit = to;
+                }
                 for (int i = first; i <= last; i++)
                 {
                     Assembly.ICacheEntry op = scan.Instructions[i];
                     uint pc = scan.Addresses[i];
                     int before = emitter.Length;
-                    // Same-base accesses across register-only instructions:
-                    // one translation in the first, a slot test in each.
-                    if (slotNext >= slotMembers.Count &&
-                        emitter.PlanSlotGroup(scan.Instructions, i, last, slotMembers,
-                            out slotFloor, out int slotSpan, out bool slotStores))
+                    // Separated same-base accesses: one translation in the
+                    // first, a slot test in each other one.
+                    if (slotOf[i] < 0)
                     {
-                        slotNext = 0;
-                        emitter.EmitSlotGroupHeader(scan.Instructions, scan.Addresses, slotMembers, slotFloor, slotSpan,
-                            slotStores, inSection);
+                        int free = 0;
+                        while (free < slotEnd.Length && slotEnd[free] >= i) free++;
+                        if (free < slotEnd.Length && emitter.PlanSlotGroup(scan.Instructions, i, last, slotLimit, slotMembers,
+                            slotOf, out slotFloor[free], out int slotSpan, out bool slotStores))
+                        {
+                            foreach (int member in slotMembers) slotOf[member] = (sbyte)free;
+                            slotEnd[free] = slotMembers[^1];
+                            emitter.EmitSlotGroupHeader(scan.Instructions, scan.Addresses, slotMembers, free, slotFloor[free], slotSpan,
+                                slotStores, inSection);
+                        }
                     }
-                    if (slotNext < slotMembers.Count && slotMembers[slotNext] == i)
+                    if (slotOf[i] >= 0)
                     {
-                        slotNext++;
-                        emitter.EmitSlotMember(scan.Instructions, scan.Addresses, i, slotFloor, inSection);
-                        if ((GprWrites(in op) & cachedBit) != 0) emitter.LoadCachedGpr();
+                        int slot = slotOf[i];
+                        bool pair = i < last && slotOf[i + 1] == slot && emitter.IsWidePairedLoad(in op, in scan.Instructions[i + 1]);
+                        emitter.EmitSlotMember(scan.Instructions, scan.Addresses, i, slot, slotFloor[slot], pair, inSection);
                         scan.Emitted[i] = true;
+                        if (pair)
+                        {
+                            scan.Emitted[++i] = true;
+                            compiled++;
+                            inSection++;
+                        }
                         if (instructionNative != null && instructionBytes != null)
                         {
                             int count = emitter.Length - before;
@@ -368,7 +402,7 @@ namespace PX86.GCEmulator.Gekko
                         // The adjacent arithmetic instruction already has the
                         // same FP and PSE guards. Without traps it replaces
                         // FPRF before any observer, but keeps all sticky flags.
-                        if (i < last && !JITx86_Gekko.FpTrapChecks)
+                        if (i < last && !X64Emitter.FpOperationTraps(op.Index))
                             emitter.NextPairedResult = scan.Instructions[i + 1].Index is
                                 Assembly.OpIndexes.ASM_PS_ADD or Assembly.OpIndexes.ASM_PS_SUB or
                                 Assembly.OpIndexes.ASM_PS_MUL or Assembly.OpIndexes.ASM_PS_DIV or
@@ -393,7 +427,7 @@ namespace PX86.GCEmulator.Gekko
                     // original entries for branches arriving from elsewhere.
                     emitter.ConditionalFmrDestination = -1;
                     if (op.Index == Assembly.OpIndexes.ASM_BC && i > first && i + 3 < span &&
-                        (op.BO & 20) == 4 && op.LK == 0 && !JITx86_Gekko.FpTrapChecks &&
+                        (op.BO & 20) == 4 && op.LK == 0 && !FpCompareTraps &&
                         scan.Instructions[i - 1].Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU &&
                         (scan.Instructions[i - 1].Rd >> 2) == (op.BI >> 2) &&
                         compileBranches[i].Index == i + 2 &&
@@ -498,6 +532,7 @@ namespace PX86.GCEmulator.Gekko
                                 PredictReturn(returns.First);
                                 if (returns.Second >= 0) PredictReturn(returns.Second);
                             }
+                            tableCheckCell |= predicted;
                             dynamicBranchJumps.Add(emitter.EmitCfgDynamicSite(lastPC, checkCell: !predicted));
                             void PredictReturn(int target)
                             {
@@ -568,7 +603,7 @@ namespace PX86.GCEmulator.Gekko
                     }
                     for (int t = lo; t < hi; t++)
                         leaves.Add((emitter.EmitCfgTargetEqualTest(localTargets[t]), localTargets[t]));
-                    emitter.EmitCfgTableExit();
+                    emitter.EmitCfgTableExit(tableCheckCell);
                 }
                 Search(0, localTargets.Count);
                 foreach (var leaf in leaves)
@@ -615,6 +650,7 @@ namespace PX86.GCEmulator.Gekko
                 if (first != entryIndex && jumpTarget[first] && codeOffsets[first] >= 0 &&
                     (scan.Addresses[first] >> 12) == (scan.Address >> 12))
                     compileLabels.Add((scan.Addresses[first], codeOffsets[first]));
+            emitter.BeginColdCode();
             emitter.FinishDeferredStubs();
             emitter.FinishColdFpTrapCode();
             int sharedOffset = emitter.Length;
@@ -654,22 +690,24 @@ namespace PX86.GCEmulator.Gekko
                 cpu.LastError = $"Gekko JIT exit cells exhausted at 0x{scan.Address:X8}.";
                 return Gekko.HardwareUnavailable;
             }
-            nint code = AllocateBlockCode(emitter.FinishCode());
-            if (code != 0)
+            int coldAt = emitter.ColdAt;
+            nint code = AllocateCode(coldAt, false), cold = code == 0 ? 0 : AllocateCode(emitter.CodeBytes - coldAt, true);
+            nint Place(int at) => at < coldAt ? code + at : cold + (at - coldAt);
+            if (cold == 0) code = 0;
+            else
             {
+                ReadOnlySpan<byte> bytes = emitter.FinishCode((int)(cold - code) - coldAt);
+                bytes[..coldAt].CopyTo(new Span<byte>((void*)code, coldAt));
+                bytes[coldAt..].CopyTo(new Span<byte>((void*)cold, bytes.Length - coldAt));
                 foreach (var jump in emitter.HandlerJumps)
-                    *(int*)(code + jump.At) = checked((int)(SlowHandlers[jump.Handler] - (code + jump.At + 4)));
+                    *(int*)Place(jump.At) = checked((int)(SlowHandlers[jump.Handler] - (Place(jump.At) + 4)));
                 foreach (var constant in emitter.ConstantRefs)
-                    *(int*)(code + constant.At) = checked((int)(QuantConstants + constant.Offset - (code + constant.At + 4)));
-                byte* valid = (byte*)linkValid + linkValidUsed++;
-                *valid = 0;   // set when published
-                *(int*)(code + emitter.LinkedValidAt) = checked((int)((nint)valid - (code + emitter.LinkedValidAt + 5)));
+                    *(int*)Place(constant.At) = checked((int)(QuantConstants + constant.Offset - (Place(constant.At) + 4)));
                 foreach (int at in linkSites)
                 {
                     nint cell = linkCells + (nint)linkCellsUsed++ * LinkCellBytes;
-                    *(nint*)cell = SlowHandlers[X64Emitter.HandlerChainResolve];
-                    *(uint*)(cell + 8) = 0;
-                    *(int*)(code + at) = checked((int)(cell - (code + at + 4)));
+                    ResetCell(cell, far: false);
+                    *(int*)Place(at) = checked((int)(cell - (Place(at) + 4)));
                 }
             }
             nint entry = code == 0 ? 0 : code + X64Emitter.FarEntryBytes + X64Emitter.LinkedEntryBytes;

@@ -578,58 +578,60 @@ namespace PX86.GCEmulator.DSP
             FinalizeLazyStatus();
         }
 
-        // This block's link: its exit cell names the head it last linked to.
-        // When the successor is that head and the chain link's checks pass
-        // (no error, HALT, external IRQ or pending exception, cycles left;
-        // the head still compiled), enter it exactly as the dispatcher does,
-        // through this block's own jump. Anything else takes the chain link
-        // with R11 = the cell, and the dispatcher records its head there.
+        // This block's link. When the chain link's checks pass (no error,
+        // HALT, external IRQ or pending exception, cycles left; a compiled
+        // head at the successor), enter that head exactly as the dispatcher
+        // does, through this block's own jump, which the host predicts by
+        // itself. Anything else takes the chain link.
         private void EmitCachedLink()
         {
-            nint cell = JITx86_DSP.AllocateLinkCell();
             List<int> miss = new();
-            Load16(0, 13, JITx86_DSP.OffsetGlobalIndex);
-            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
-            ShlImm(1, 16);
-            Or32(0, 1);                                         // key
-            Mov64Imm(11, cell);
-            RegMemory(0x3B, 0, 11, 8);                          // cmp eax,[cell.key]
-            miss.Add(Jcc(5));
             Cmp32ZeroMemory(3, JITx86_DSP.OffsetError);
             miss.Add(Jcc(5));
             Load32(1, 15, HWController.DSPInterface.CONTROL * 4);
             TestImm(1, 6);                                      // HALT or external IRQ
-            miss.Add(Jcc(5));
+            int control = Jcc(5), controlled = Length;
             Cmp32ZeroMemory(13, JITx86_DSP.OffsetPendingExceptions);
-            miss.Add(Jcc(5));
-            Load64(10, 11, 0);                                  // ICacheEntry*
-            Cmp8ZeroMemory(10, 64);                             // compiled
-            miss.Add(Jcc(4));
-            Cmp8ZeroMemory(10, 65);                             // head
+            int pending = Jcc(5), masked = Length;
+            Load16(1, 13, JITx86_DSP.OffsetGlobalIndex);
+            CmpImm(1, 4096);
+            miss.Add(Jcc(3));
+            Bytes(0x44, 0x6b, 0xd1, 88);                        // imul r10d,ecx,sizeof(ICacheEntry)
+            Load32(11, 13, JITx86_DSP.OffsetBackingIndex);
+            Mov64(0, 7);                                        // IRAM
+            CmpImm(11, 1);
+            miss.Add(Jcc(7));
+            Bytes(0x48, 0x0f, 0x44, 0xc6);                      // cmove rax,rsi: IROM
+            Add64(10, 0);
+            Cmp8ZeroMemory(10, 64);                             // a compiled head
             miss.Add(Jcc(4));
             Load64(0, 10, 56);                                  // native entry
-            Test64(0);
-            miss.Add(Jcc(4));
             Load64(8, 3, JITx86_DSP.OffsetSliceEnd);
-            Load64(9, 13, JITx86_DSP.OffsetCycles);
-            Cmp64(9, 8);
-            miss.Add(Jcc(3));                                   // JAE: slice done
-            Sub64(8, 9);
+            RegMemory(0x2B, 8, 13, JITx86_DSP.OffsetCycles, true);
+            miss.Add(Jcc(6));                                   // JBE: slice done
             Load32(2, 10, 80);                                  // nativeCount
             Cmp64(8, 2);
             int enoughCycles = Jcc(3);
             Load32(2, 10, 84);                                  // precise variant
             Add64(0, 2);
             Patch(enoughCycles, Length);
-            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
-            Store32(3, JITx86_DSP.OffsetActiveBacking, 1);
-            Load16(1, 13, JITx86_DSP.OffsetGlobalIndex);
+            Store32(3, JITx86_DSP.OffsetActiveBacking, 11);
             Store32(3, JITx86_DSP.OffsetActiveHead, 1);
             Store8Imm(3, JITx86_DSP.OffsetActiveCodeInvalidated, 0);
             Store64(3, JITx86_DSP.OffsetActiveCacheEntry, 10);
             JmpReg(0);
+            // An interrupt the program has masked stays pending: only an enabled one needs the chain.
+            Patch(control, Length);
+            TestImm(1, 4);
+            miss.Add(Jcc(5));
+            Test16ImmMemory(12, DSP.SR * 2, 0x800);
+            miss.Add(Jcc(5));
+            Patch(Jmp(), controlled);
+            Patch(pending, Length);
+            Test16ImmMemory(12, DSP.SR * 2, 0x200);
+            Patch(Jcc(4), masked);
             foreach (int edge in miss) Patch(edge, Length);
-            Mov64Imm(0, (long)JITx86_DSP.ChainLinkCell);
+            Mov64Imm(0, (long)JITx86_DSP.ChainLink);
             JmpReg(0);
         }
 

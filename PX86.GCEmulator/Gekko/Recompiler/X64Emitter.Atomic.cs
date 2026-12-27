@@ -15,13 +15,9 @@ namespace PX86.GCEmulator.Gekko
         private void EmitSetAtomicCr0(bool success)
         {
             LoadSpecialEax(Gekko.XER);
-            Imm(0x25, unchecked((int)Gekko.XER_SO));
-            Bytes(0xc1, 0xe8, 3);
-            if (success) Imm(0x0d, unchecked((int)0x20000000));
-            LoadEdx(1200);
-            Bytes(0x81, 0xe2); Dword(0x0fffffff);
-            Bytes(0x09, 0xd0);
-            StoreCrEax();
+            Bytes(0xc1, 0xe8, 31);                             // SO
+            if (success) Bytes(0x83, 0xc8, 2);                 // EQ
+            StoreCrFieldAl(0);
         }
 
         private bool EmitAtomic(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)

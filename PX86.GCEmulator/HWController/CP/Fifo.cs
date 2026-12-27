@@ -153,17 +153,20 @@ namespace PX86.GCEmulator.HWController
             return result;
         }
 
+        // Display lists go through in long pieces: vertex runs and adjacent primitives stay whole.
+        private const uint CommandBytes = 4096;
+        private static readonly byte* commandBytes = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(CommandBytes, 64);
         private static int Consume(ulong endBurst)
         {
             // Temporary endian conversion for the FIFO/display-list bus. The guest
             // data remains in MAIN_RAM; this is not a second persistent backing.
-            byte* list = stackalloc byte[1024];
+            byte* list = commandBytes;
             while ((RAM.HW_REGS[STATUS_CONTROL] & 1) != 0)
             {
                 if (ListRemaining != 0)
                 {
                     int word = (int)(ListAddress >> 2);
-                    int length = (int)Math.Min(ListRemaining, 1024u);
+                    int length = (int)Math.Min(ListRemaining, CommandBytes);
                     RAM.ResolveGpuWrites(ListAddress, (uint)length);
                     if (Debugger.MemoryWatches.Active) Debugger.MemoryWatches.Device(ListAddress, (uint)length, false);
                     BinaryPrimitives.ReverseEndianness(new Span<uint>(RAM.MAIN_RAM + word, length / 4),

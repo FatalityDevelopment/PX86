@@ -107,7 +107,7 @@ namespace PX86.GCEmulator.Gekko
             }
             if (op.Index is not Assembly.OpIndexes.ASM_PS_SEL)
                 StashFprf(4);
-            EmitFpEnabledExceptionInRun(pc, retiredBefore);
+            EmitFpEnabledExceptionInRun(op.Index, pc, retiredBefore);
             // Both results are ready: publish one complete FPR for the next
             // paired operation instead of two stores it cannot forward from.
             Bytes(0x66, 0x0f, 0x14, 0xe5); // unpcklpd xmm4,xmm5
@@ -214,7 +214,7 @@ namespace PX86.GCEmulator.Gekko
             // when the next fused operation takes B directly from this result.
             byte lanes = (byte)(0xc0 | result << 3 | result);
             Bytes(0x66, 0x0f, 0x5a, lanes); // cvtpd2ps
-            if (ForwardPairedStorePc != uint.MaxValue && op.Record == 0 && !JITx86_Gekko.FpTrapChecks)
+            if (ForwardPairedStorePc != uint.MaxValue && op.Record == 0 && !FpOperationTraps(op.Index))
             {
                 Bytes(0x66, 0x0f, 0x6f, (byte)(0xe0 | result)); // movdqa xmm4,result
                 pairedStoreFpr = 128 + op.Rd * 16;
@@ -222,7 +222,7 @@ namespace PX86.GCEmulator.Gekko
             }
             Bytes(0x0f, 0x5a, lanes); // cvtps2pd
             if (!NextPairedResult) StashFprf(result);
-            EmitFpEnabledExceptionInRun(pc, retiredBefore);
+            EmitFpEnabledExceptionInRun(op.Index, pc, retiredBefore);
             Bytes(0x66, 0x0f, 0x11, (byte)(0x81 | result << 3)); Dword(128 + op.Rd * 16);
             if (pairedXmm0 == op.Rd) pairedXmm0 = -1;
             if (pairedXmm3 == op.Rd) pairedXmm3 = -1;

@@ -322,16 +322,27 @@ namespace PX86.GCEmulator.Gekko
             uint gqrValue = GqrValues[gqrIndex];
             // Both the map and lane guards leave the same effective
             // address in EDX and share one quantized transfer.
+            bool inRun = fpRunActive;
+            splitPairEdge = -1;
             List<int> genericEdges = ((store ? gqrValue : gqrValue >> 16) & 7) >= 4
-                ? EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue)
+                ? EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue, inRun)
                 : EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex, pc);
             // GQR selects a non-float type, the access is misaligned, crosses a
-            // page/reservation line, misses the RAM map, or (inside an FP run)
-            // loads a value needing host MXCSR semantics: the shared handler.
+            // page or misses the RAM map: the shared handler.
             int continuation = length;
             ulong metadata = SlowMetadata(pc, retiredBefore, gqrIndex | (one ? 8 : 0), op.Rd, store, update, op.Ra);
             int handler = store ? HandlerQuantizedStore : HandlerQuantizedLoad;
             DeferStub(genericEdges, () => EmitSlowStub(metadata, continuation, handler));
+            if (splitPairEdge >= 0)
+            {
+                Assembly.ICacheEntry pair = op;
+                DeferStub(splitPairEdge, () =>
+                {
+                    List<int> slow = EmitQuantizedIntegerFast(ref pair, store, indexed, update, one, gqrIndex, gqrValue, inRun, split: true);
+                    int back = LongJump(); Patch(back, continuation);
+                    DeferStub(slow, () => EmitSlowStub(metadata, continuation, handler));
+                });
+            }
             return true;
         }
     }

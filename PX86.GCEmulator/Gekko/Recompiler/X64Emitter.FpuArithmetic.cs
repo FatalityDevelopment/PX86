@@ -38,6 +38,7 @@ namespace PX86.GCEmulator.Gekko
         private bool fpSectionEnabled;
         public void BeginCfgSection(bool fallThroughOnly = false)
         {
+            slotLink = null;
             singleStoreFpr = -1;
             pairedStoreFpr = -1;
             pairedXmm0 = pairedXmm3 = -1;
@@ -295,7 +296,7 @@ namespace PX86.GCEmulator.Gekko
             if (single)
             {
                 EmitPseGuard(pc, retiredBefore);
-                if (op.Record == 0 && !JITx86_Gekko.FpTrapChecks)
+                if (op.Record == 0 && !FpOperationTraps(op.Index))
                 {
                     singleStoreFpr = op.Rd;
                     singleStorePc = unchecked(pc + 4);
@@ -383,7 +384,7 @@ namespace PX86.GCEmulator.Gekko
             if (single) EmitRoundToSingle(0);
             if (op.Index is not Assembly.OpIndexes.ASM_FSEL)
                 StashFprf(0);
-            EmitFpEnabledExceptionInRun(pc, retiredBefore);
+            EmitFpEnabledExceptionInRun(op.Index, pc, retiredBefore);
             EmitFpPostResult(op.Rd, single, false);
             if (op.Record != 0)
             {

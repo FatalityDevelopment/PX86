@@ -82,12 +82,8 @@ namespace PX86.GCEmulator.Gekko
             {
                 EndFpRun();
                 Bytes(0x8b, 0x81); Dword(1202 * 4); // eax = FPSCR
-                Bytes(0xc1, 0xe8, 0x04);            // shr eax,4
-                Imm(0x25, 0x0f000000);
-                LoadEdx(1200);                       // edx = CR
-                Bytes(0x81, 0xe2); Dword(unchecked((int)0xf0ffffff));
-                Bytes(0x09, 0xd0);                   // or eax,edx
-                StoreCrEax();
+                Bytes(0xc1, 0xe8, 28);              // shr eax,28
+                StoreCrFieldAl(1);
             }
             return true;
         }

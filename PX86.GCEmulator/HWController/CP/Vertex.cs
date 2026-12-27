@@ -10,6 +10,7 @@ namespace PX86.GCEmulator.HWController
         // sentinel. Attribute conversion and indexed RAM access remain on GPU.
         // A burst may contain several complete records; copy them directly
         // without staging each one into GX_VERTEX_FIFO or re-decoding layout.
+        private static readonly byte* vertexMaxima = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(32, 32);
         public static int LoadVertices(int slot, byte* source, int count)
         {
             ref VertexFormat layout = ref vertexFormats[slot];
@@ -33,7 +34,6 @@ namespace PX86.GCEmulator.HWController
             // the largest high byte selects the last span. The low byte
             // matters only for distinguishing an all-zero index stream.
             // Reduce all attributes together, staying inside each record.
-            byte* maxima = stackalloc byte[32];
             byte* record = source;
             int scan = indexed == 0 && indexWidth == 0 ? 0 : count;
             bool reduce = batch && indexed != 0 && count >= 3 && stride is >= 8 and <= 32 && Vector128.IsHardwareAccelerated;
@@ -62,10 +62,10 @@ namespace PX86.GCEmulator.HWController
                 // The first and last vectors may overlap. Their shared
                 // positions hold the same maximum. A sentinel discards
                 // the reduction and takes the ordinary capture below.
-                left.Store(maxima);
-                if (stride < 16) left.GetUpper().Store(maxima + stride - 8);
-                else if (stride > 16) right.Store(maxima + stride - 16);
-                record = maxima;
+                left.Store(vertexMaxima);
+                if (stride < 16) left.GetUpper().Store(vertexMaxima + stride - 8);
+                else if (stride > 16) right.Store(vertexMaxima + stride - 16);
+                record = vertexMaxima;
                 scan = 1;
             }
             for (int i = 0; batch && i < scan; i++, record += stride)

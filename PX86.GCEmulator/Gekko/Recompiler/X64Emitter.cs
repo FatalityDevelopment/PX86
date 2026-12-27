@@ -141,11 +141,10 @@ namespace PX86.GCEmulator.Gekko
             Byte(0x85); Byte(0xc0);                // test eax,eax
             if (SoAssumed)
             {
-                Byte(0xba); Dword(4 << 28);        // mov edx,GT
-                CmovCrBits(0x48, 0);               // cmovs edx,LT
-                CmovCrBits(0x44, 16);              // cmovz edx,EQ
-                Bytes(0x81, 0xA1); Dword(1200 * 4); Dword(0x0FFFFFFF);
-                Bytes(0x09, 0x91); Dword(1200 * 4);
+                Byte(0xba); Dword(4);              // mov edx,GT
+                CmovCrBit(0x48, CrLt);             // cmovs
+                CmovCrBit(0x44, CrEq);             // cmovz
+                StoreCrFieldDl(0);
                 return;
             }
             Byte(0xba); Dword(4);                  // mov edx,4 (GT)
@@ -153,16 +152,11 @@ namespace PX86.GCEmulator.Gekko
             Byte(0x41); Byte(0x0f); Byte(0x48); Byte(0xd1); // cmovs edx,r9d
             Byte(0x41); Byte(0xb9); Dword(2);      // mov r9d,2 (EQ)
             Byte(0x41); Byte(0x0f); Byte(0x44); Byte(0xd1); // cmovz edx,r9d
-            // XER.SO is bit 31. Add it as the low bit of CR0 before
-            // shifting the entire nibble; no separate mask is necessary.
+            // XER.SO is bit 31: the low bit of CR0.
             Byte(0x44); Byte(0x8b); Byte(0x89); Dword(160 * 4 + Gekko.XER * 4);
             Byte(0x41); Byte(0xc1); Byte(0xe9); Byte(31); // shr r9d,31
             Byte(0x44); Byte(0x09); Byte(0xca); // or edx,r9d
-            Byte(0xc1); Byte(0xe2); Byte(28); // shl edx,28
-            // Merge into CR with two native memory operations instead of
-            // loading CR into a register, masking, ORing and storing it.
-            Bytes(0x81, 0xA1); Dword(1200 * 4); Dword(0x0FFFFFFF);
-            Bytes(0x09, 0x91); Dword(1200 * 4); // or [CR],edx
+            StoreCrFieldDl(0);
         }
 
         private static uint RotateMask(byte begin, byte end)

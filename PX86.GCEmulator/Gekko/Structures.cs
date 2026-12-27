@@ -58,21 +58,28 @@ namespace PX86.GCEmulator.Gekko
             public uint PC;
             // The hottest native scratch fields sit within 127 bytes of the
             // state base (RBX), so compiled code addresses them with disp8.
-            public int BlockInstructions;
             public uint HostMxcsr;
             public uint GuestMxcsr;
             public uint MxcsrScratch;
-            public uint MxcsrSaved;
+            // CR while compiled code runs, a byte per field: field n is at 7 - n.
+            public fixed byte CrFields[8];
             public ulong FprfValue;
-            // CR0's LT/GT/EQ bits (CrFieldBits[0], [8], [16]) for compiled compares.
-            public fixed uint CrField0Bits[3];
+            // A CR field's LT, GT and EQ bits for compiled compares.
+            public fixed uint CrFieldBits[3];
             public byte FpRun;
+            // Bit 0: FprfValue has to be classified. Bit 1: FpccValue then replaces FPCC.
             public byte FprfPending;
             // 1 when the guest MXCSR control bits (FPSCR.RN/NI) differ from
             // the host's: only then does a run end reload the host MXCSR.
             public byte MxcsrSwitch;
             public ulong SliceEnd;
             public int Error;
+            // Not 0: the code page has to be selected. A linked entry tests it together with Error.
+            public int CodeStale;
+            public bool CodeValid { get => CodeStale == 0; set => CodeStale = value ? 0 : 1; }
+            public uint FpccValue;
+            public int BlockInstructions;
+            public uint MxcsrSaved;
             // Native slices use the authoritative CPU cycle counter, not a
             // separate completed-block counter. These scratch limits are
             // rebuilt for each RunX86Chain entry.
@@ -94,18 +101,26 @@ namespace PX86.GCEmulator.Gekko
             public int QuantType;
             public int QuantWidth;
             public uint QuantWord;
-            // Host address of a slot group's base + floor (0: the group's
-            // translation failed; its members take their slow handlers).
-            public nint GroupSlot;
+            // Host address of each open slot group's base + floor. 0: the span has no
+            // shared translation (any more), and a member makes its own.
+            public fixed long GroupSlots[4];
+            public nint GroupHost;
+            // An idle loop's head compares its state with the known turn while Cycles is
+            // below this: once a slice.
+            public ulong IdleGate;
             // Native chain's currently selected physically pinned instruction bank.
+            // These 32 bytes are copied as one record by a block's far entry
+            // (JITx86_Gekko.PageSelection).
             public nint JitInstructionCache;
-            public nint JitInstructionWords;
             public uint JitVirtualBase;
             public uint JitInstructionCount;
             public uint CodePage;
             public uint CodePhysicalPage;
             public int CodeBackingIndex;
-            public bool CodeValid;
+            public int CodeReserved;
+            // What an instruction map entry's flags must be under the selected
+            // translation mode: CodeTagPhysical with MSR.IR clear.
+            public uint CodeTag;
             public nint ActiveCodeHead;
             public nint ActiveCodeEntry;
             public bool ActiveCodeInvalidated;
@@ -169,7 +184,6 @@ namespace PX86.GCEmulator.Gekko
             // block boundary as an eager update. Managed code sees them synced.
             // CR field constants for compiled compares: [0..7] LT, [8..15] GT,
             // [16..23] EQ, pre-shifted to CR field n (filled at chain init).
-            public fixed uint CrFieldBits[24];
             public ulong TbSyncCycles;
             public ulong RealSliceEnd;
             public void PublishStoreMap() { StoreMap = ReservationValid ? ReservedStoreMap : WriteMap; }

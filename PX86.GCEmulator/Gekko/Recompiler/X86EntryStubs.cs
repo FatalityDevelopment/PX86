@@ -63,13 +63,20 @@ namespace PX86.GCEmulator.Gekko
             blockLabels[entry] = labels;
         }
 
+        private static bool IsEntryStub(int head, nint entry)
+        {
+            foreach (BlockLabels labels in blockLabels.Values)
+                if (labels.Stubs != null && labels.Stubs.Contains((head, entry))) return true;
+            return false;
+        }
+
         // The block at this entry stops being its head's code: its stubs go too.
         private static void DropBlockStubs(nint entry)
         {
             if (!blockLabels.Remove(entry, out BlockLabels? labels) || labels.Stubs == null) return;
             foreach (var (head, stub) in labels.Stubs)
             {
-                *LinkedValid(stub) = 0;
+                RetireEntry(stub);
                 if (Gekko.JitICache[head].x86DelegatePtr == stub)
                     Gekko.JitICache[head].x86DelegatePtr = 0;
                 if (owner != null && owner.runState->ActiveCodeEntry == stub)
@@ -89,7 +96,9 @@ namespace PX86.GCEmulator.Gekko
                 if (!LiveOwner(item) || !blockLabels.TryGetValue(executableArena + (nint)item.Entry, out BlockLabels? labels)) continue;
                 int label = Array.BinarySearch(labels.Pcs, state->PC);
                 if (label < 0) continue;
-                if (!CommitLinks(1)) return 0;
+                nint selection = PageSelection(compileLink);
+                if (selection == 0 || !CommitLinks(1)) return 0;
+                compileLink = compileLink with { Selection = selection };
                 X64Emitter emitter = chainEmitter;
                 var (countAt, jump) = emitter.EmitEntryStub(compileLink, state->PC, labels.SoAssumed, labels.CachedGpr);
                 if (emitter.LinkSites.Count != 0 || emitter.ConstantRefs.Count != 0) return 0;
@@ -102,9 +111,6 @@ namespace PX86.GCEmulator.Gekko
                 nint cell = linkCells + (nint)linkCellsUsed++ * LinkCellBytes;
                 *(int*)cell = StubPromoteEntries;
                 *(int*)(code + countAt) = checked((int)(cell - (code + countAt + 5)));
-                byte* valid = (byte*)linkValid + linkValidUsed++;
-                *valid = 0;
-                *(int*)(code + emitter.LinkedValidAt) = checked((int)((nint)valid - (code + emitter.LinkedValidAt + 5)));
                 nint entry = code + X64Emitter.FarEntryBytes + X64Emitter.LinkedEntryBytes;
 
                 PublishHead(head, state->PC, entry, labels.Count);

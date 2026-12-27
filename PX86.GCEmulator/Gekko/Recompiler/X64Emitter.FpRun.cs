@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Assembly = PX86.Gekko;
 
 namespace PX86.GCEmulator.Gekko
 {
@@ -28,8 +29,8 @@ namespace PX86.GCEmulator.Gekko
     //  * Code inside a run never raises MXCSR flags that the per-op design did
     //    not merge: converting loads divert NaN/infinity/zero-exponent values to
     //    a host-mode conversion, and the operations that read or write FPSCR, or
-    //    convert with host rounding (FCMP, FCTIW, PSQ_ST, MFFS/MTFS*), end the run
-    //    first.
+    //    convert with host rounding (FCTIW, PSQ_ST, MFFS/MTFS*), end the run
+    //    first. FCMP and FCTIWZ send the operands that could out of line.
     public sealed unsafe partial class X64Emitter
     {
         private static int StateOffset(Func<nint, nint> field)
@@ -45,7 +46,9 @@ namespace PX86.GCEmulator.Gekko
         internal static readonly int FpRunOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FpRun));
         internal static readonly int FprfPendingOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FprfPending));
         internal static readonly int MxcsrSwitchOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->MxcsrSwitch));
+        internal static readonly int CodeTagOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->CodeTag));
         internal static readonly int InstructionVersionOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->InstructionVersion));
+        internal static readonly int FpccValueOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FpccValue));
         internal static readonly int FprfValueOffset = StateOffset(p => (nint)(&((Gekko.RuntimeState*)p)->FprfValue));
 
         // MXCSR flags (IE=1, DE=2, ZE=4, OE=8, UE=16, PE=32) -> FPSCR bits, the
@@ -181,13 +184,50 @@ namespace PX86.GCEmulator.Gekko
                 JITx86_Gekko.PseAssumed ? (byte)0x84 : (byte)0x85, JITx86_Gekko.ModePse, pc, retiredBefore);
         }
 
-        // MSR.FE0/FE1 guarded clear in this CFG section (MSR is constant in it).
+        // No FP exception can trap in this CFG section but those its operations check for:
+        // no other one is enabled and none is pending, or MSR.FE0/FE1 is clear (MSR is
+        // constant in a section; an FPSCR write that can enable one drops the guard).
         private bool feGuarded;
         private void EmitFeGuard(uint pc, int retiredBefore)
         {
             if (feGuarded) return;
             feGuarded = true;
-            EmitCompileModeGuard(0x81, 1201 * 4, 0x900, 0x85, JITx86_Gekko.ModeFpTraps, pc, retiredBefore);
+            if ((JITx86_Gekko.FpTrapMask & JITx86_Gekko.FpTrapPending) != 0) return;
+            Bytes(0xf7, 0x81); Dword(1202 * 4);            // test dword [FPSCR],FEX|unchecked enables
+            Dword(unchecked((int)((JITx86_Gekko.FpTrapPending | JITx86_Gekko.FpTrapEnables) & ~JITx86_Gekko.FpTrapMask)));
+            int edge = Near(0x85), resume = length;
+            ulong meta = ((ulong)pc << 32) | ((ulong)(uint)retiredBefore << 23) | (byte)JITx86_Gekko.ModeFpTraps;
+            DeferStub(edge, () =>
+            {
+                Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x900);
+                Patch(Near(0x84), resume);
+                Bytes(0x49, 0xbb); Qword(unchecked((long)meta));
+                JumpToHandler(HandlerModeSwitch);
+            });
+        }
+
+        // The operation can raise an exception the compiled code checks for.
+        internal static bool FpOperationTraps(int index)
+        {
+            uint mask = JITx86_Gekko.FpTrapMask;
+            if (mask == 0) return false;
+            if ((mask & JITx86_Gekko.FpTrapPending) != 0) return true;
+            switch (index)
+            {
+                case Assembly.OpIndexes.ASM_FSEL:
+                case Assembly.OpIndexes.ASM_PS_SEL:
+                    return false;
+                case Assembly.OpIndexes.ASM_FDIV:
+                case Assembly.OpIndexes.ASM_FDIVS:
+                case Assembly.OpIndexes.ASM_FRES:
+                case Assembly.OpIndexes.ASM_FRSQRTE:
+                case Assembly.OpIndexes.ASM_PS_DIV:
+                case Assembly.OpIndexes.ASM_PS_RES:
+                case Assembly.OpIndexes.ASM_PS_RSQRTE:
+                    return true;
+                default:
+                    return (mask & ~0x10u) != 0;           // all but divide by zero
+            }
         }
         private bool fpRunActive;
         private bool fpRunUnknown;
@@ -225,11 +265,10 @@ namespace PX86.GCEmulator.Gekko
         private void BeginFpRun(uint pc, int retiredBefore)
         {
             if (fpRunActive && !fpRunUnknown) return;
-            // MSR cannot change inside a CFG section. Without FP exception
-            // enables no per-operation trap check is compiled; an enabled MSR
-            // switches the compiler to per-operation checks (code cache flush)
-            // and re-executes this operation.
-            if (!JITx86_Gekko.FpTrapChecks) EmitFeGuard(pc, retiredBefore);
+            // An exception enabled that the code does not check for switches the
+            // compiler to checking for it (code cache flush) and re-executes
+            // this operation.
+            EmitFeGuard(pc, retiredBefore);
             // A run left open by the code before this section (a branch or
             // block link does not close it) simply continues.
             int open = -1;
@@ -333,29 +372,57 @@ namespace PX86.GCEmulator.Gekko
             int resume = length;
             DeferStub(pending, () =>
             {
-                Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
-                Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);
-                EmitFpClassifyBits();
+                EmitMergePendingFprf(false);
                 int back = LongJump(); Patch(back, resume);
             });
             // Inside a run the next FPRF-setting result must mark it again.
             if (fpRunActive) fpRunFprf = false;
         }
 
-        // FCMP replaces FPCC and preserves only C from the last result.
-        // R8D carries the rest of FPSCR through the compare, including the
-        // unordered path. No intermediate classification is written back.
+        private void EmitMergePendingFprf(bool full)
+        {
+            Bytes(0xf6); RbxOperand(0, FprfPendingOffset); Byte(1);
+            int noValue = Near(0x84);
+            Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);  // mov r10,[rbx+FprfValue]
+            if (full) EmitFpClassifyBitsFull(); else EmitFpClassifyBits();
+            Patch(noValue, length);
+            Bytes(0xf6); RbxOperand(0, FprfPendingOffset); Byte(2);
+            int noCompare = ShortJump(0x74);
+            Bytes(0x81, 0xa1); Dword(1202 * 4); Dword(~0xF000);
+            Bytes(0x8b); RbxOperand(2, FpccValueOffset);        // mov edx,[rbx+FpccValue]
+            Bytes(0x09, 0x91); Dword(1202 * 4);                 // or [FPSCR],edx
+            PatchShort(noCompare, length);
+            Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
+        }
+
+        // The first inexact result sets FX together with XX. FCTIWZ sets XX itself,
+        // so what the open run has raised goes into FPSCR before it.
+        private void EmitFpInexactFirst()
+        {
+            Bytes(0xf6, 0x81); Dword(1202 * 4 + 3); Byte(0x02);  // FPSCR.XX
+            int first = Near(0x84);
+            int resume = length;
+            DeferStub(first, () =>
+            {
+                Byte(0x80); RbxOperand(7, FpRunOffset); Byte(0);
+                Patch(Near(0x84), resume);
+                StmxcsrRbx(MxcsrScratchOffset);
+                LdmxcsrRbx(GuestMxcsrOffset);
+                Byte(0xf6); RbxOperand(0, MxcsrScratchOffset); Byte(0x3f);
+                Patch(Near(0x84), resume);
+                EmitMergeScratchFlags();
+                Patch(LongJump(), resume);
+            });
+        }
+
+        // For an unordered compare: FPSCR without FPCC in R8D, with C from the last result.
         private void EmitMaterializeFprfForCompare()
         {
             Bytes(0x44, 0x8b, 0x81); Dword(1202 * 4); // mov r8d,[FPSCR]
             Bytes(0x41, 0x81, 0xe0); Dword(~0xF000);
-            int none = -1;
-            if (!fprfPendingKnown)
-            {
-                Byte(0x80); RbxOperand(7, FprfPendingOffset); Byte(0);
-                none = ShortJump(0x74);
-            }
+            Byte(0xf6); RbxOperand(0, FprfPendingOffset); Byte(1);
             Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
+            int none = ShortJump(0x74);
             Bytes(0x41, 0x81, 0xe0); Dword(~0x10000);   // clear C
             Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);
             Bytes(0x4d, 0x85, 0xd2);                    // test r10,r10
@@ -372,8 +439,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x41, 0x81, 0xc8); Dword(0x10000);
             PatchShort(ordinary, length);
             PatchShort(positiveZero, length);
-            if (none >= 0) PatchShort(none, length);
-            fprfPendingKnown = false;
+            PatchShort(none, length);
         }
 
         // Shared per block: merge [rbx+MxcsrScratch] flags into FPSCR, return
@@ -476,11 +542,9 @@ namespace PX86.GCEmulator.Gekko
         {
             Byte(0x80); RbxOperand(7, FprfPendingOffset); Byte(0);
             int none = Near(0x84);
-            Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(0);
             RestoreRegisterBank();
             eaxSource = -1;
-            Bytes(0x4c, 0x8b); RbxOperand(2, FprfValueOffset);
-            EmitFpClassifyBitsFull();
+            EmitMergePendingFprf(true);
             Patch(none, length);
         }
 
@@ -554,13 +618,14 @@ namespace PX86.GCEmulator.Gekko
             EmitMxcsrSwitchFromEax();
         }
 
-        // Per-op enabled-exception check. Only MSR.FE0/FE1 make FEX observable
+        // Per-op enabled-exception check, for an operation that can raise one the
+        // code checks for. Only MSR.FE0/FE1 make FEX observable
         // between operations; then the run's flags are merged now (exactly as
         // the per-op merge did) and FEX decides the trap.
         private readonly List<(int Edge, int Resume, uint PC, int Retired)> fpTrapStubs = new();
-        private void EmitFpEnabledExceptionInRun(uint pc, int retiredBefore)
+        private void EmitFpEnabledExceptionInRun(int index, uint pc, int retiredBefore)
         {
-            if (!JITx86_Gekko.FpTrapChecks) return;
+            if (!FpOperationTraps(index)) return;
             Bytes(0xf7, 0x81); Dword(1201 * 4); Dword(0x900);
             int edge = Near(0x85);
             fpTrapStubs.Add((edge, length, pc, retiredBefore));

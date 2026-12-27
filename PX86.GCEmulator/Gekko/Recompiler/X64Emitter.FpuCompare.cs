@@ -123,41 +123,46 @@ namespace PX86.GCEmulator.Gekko
                 return false;
 
             EmitFpAccess(pc, retiredBefore, paired);
-            // Without per-op trap checks MSR.FE0/FE1 is guarded clear once per
-            // section: no FP-enabled exception can be taken here.
-            bool traps = JITx86_Gekko.FpTrapChecks;
-            if (!traps) EmitFeGuard(pc, retiredBefore);
-            // Dispatch closes the FP run before every scalar or paired
-            // compare. UCOMISD uses the restored host MXCSR.
-            EmitMaterializeFprfForCompare();
+            // The only exception of a compare is an invalid operation.
+            bool traps = JITx86_Gekko.FpCompareTraps;
+            EmitFeGuard(pc, retiredBefore);
             int lane = op.Index is Assembly.OpIndexes.ASM_PS_CMPO1 or Assembly.OpIndexes.ASM_PS_CMPU1 ? 8 : 0;
             int a = 128 + op.Ra * 16 + lane, b = 128 + op.Rb * 16 + lane;
-            int field = op.Rd >> 2, shiftField = 28 - field * 4;
+            int field = op.Rd >> 2;
             comparisonField = field;
             // Ordered operands (no NaN): FCMPU/FCMPO change only the CR field
             // and FPSCR.FPCC; no VXSNAN/VXVC, FX or summary bit can change.
             // A NaN operand takes the complete original sequence out of line.
-            int nanOperand = -1;
+            int nanOperand = -1, continuation = 0;
+            ulong meta = ((ulong)pc << 32) | (ordered ? 1ul << 15 : 0) | ((ulong)(uint)field << 12) |
+                ((ulong)(uint)((b - 128) >> 3) << 6) | (uint)((a - 128) >> 3);
+            // NaN operand: the shared handler (the result is unordered).
+            Action unordered = () =>
+            {
+                EmitMaterializeFprfForCompare();
+                EmitSlowStub(meta, continuation, HandlerFpCompareNaN);
+            };
             if (selected)
                 Bytes(0x0f, 0x2e, 0xc1);              // ucomiss xmm0,xmm1, already ordered
-            else
+            else if (!fpRunActive)
             {
                 Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a); // movsd xmm0,[FRA]
                 Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b); // ucomisd xmm0,[FRB]
                 nanOperand = Near(0x8a);                 // jp
             }
-            Bytes(0xba); Dword(4 << shiftField);      // GT
-            CmovCrBits(0x42, field);                  // cmovb edx,LT
-            CmovCrBits(0x44, 16 + field);             // cmovz edx,EQ
-            Bytes(0x8b, 0x81); Dword(1200 * 4);       // mov eax,[CR]
-            Imm(0x25, unchecked((int)~(15u << shiftField)));
-            Bytes(0x09, 0xd0);                        // or eax,edx
-            Bytes(0x89, 0x81); Dword(1200 * 4);       // mov [CR],eax
-            Bytes(0x89, 0xd0);                        // FPCC = the same nibble at bit 12
-            if (shiftField > 12) Bytes(0xc1, 0xe8, (byte)(shiftField - 12));
-            else if (shiftField < 12) Bytes(0xc1, 0xe0, (byte)(12 - shiftField));
-            Bytes(0x44, 0x09, 0xc0);                  // or eax,r8d
-            Bytes(0x89, 0x81); Dword(1202 * 4);       // mov [FPSCR],eax
+            else EmitCompareInRun(a, b, unordered);
+            Bytes(0xba); Dword(4);                    // GT
+            CmovCrBit(0x42, CrLt);                    // cmovb
+            CmovCrBit(0x44, CrEq);                    // cmovz
+            StoreCrFieldDl(field);
+            // FPCC = the same nibble at bit 12, kept pending like FPRF.
+            Bytes(0x89, 0xd0, 0xc1, 0xe0, 12);
+            Bytes(0x89); RbxOperand(0, FpccValueOffset);      // mov [rbx+FpccValue],eax
+            if (fprfPendingKnown || (fpRunActive && fpRunFprf))
+            { Byte(0xc6); RbxOperand(0, FprfPendingOffset); Byte(3); }
+            else { Byte(0x80); RbxOperand(1, FprfPendingOffset); Byte(2); } // or byte [pending],2
+            fprfPendingKnown = false;
+            fpRunFprf = false;
             if (selected) return true;
             int fastDone = -1, fastNoTrap = -1;
             if (traps)
@@ -168,24 +173,56 @@ namespace PX86.GCEmulator.Gekko
                 fastNoTrap = Near(0x84);
                 EmitFault(Gekko.EXC_Program, 0x00100000u, pc, retiredBefore);
             }
-            int continuation = length;
+            continuation = length;
             if (traps) { Patch(fastDone, continuation); Patch(fastNoTrap, continuation); }
             if (!traps)
             {
-                // NaN operand: the shared handler (the result is unordered).
-                ulong meta = ((ulong)pc << 32) | (ordered ? 1ul << 15 : 0) | ((ulong)(uint)field << 12) |
-                    ((ulong)(uint)((b - 128) >> 3) << 6) | (uint)((a - 128) >> 3);
-                deferredMemory.Add((nanOperand, -1, -1, meta, continuation, HandlerFpCompareNaN, -1));
+                if (nanOperand >= 0) DeferStub(nanOperand, unordered);
                 return true;
             }
             Assembly.ICacheEntry full = op;
             DeferStub(nanOperand, () =>
             {
+                EmitMaterializeFprfForCompare();
                 Bytes(0x44, 0x89, 0x81); Dword(1202 * 4); // save C for the full compare
                 EmitFloatingCompareFull(ref full, a, b, ordered, pc, retiredBefore, traps);
                 int back = LongJump(); Patch(back, continuation);
             });
             return true;
+        }
+
+        // The compare with the guest MXCSR loaded. An infinity or NaN, which may raise a
+        // flag, and two operands that are equal only because subnormals count as zero
+        // are compared again with the host's. LDMXCSR leaves the result in EFLAGS.
+        private void EmitCompareInRun(int a, int b, Action unordered)
+        {
+            int first = CheckExponent(a), second = a == b ? -1 : CheckExponent(b);
+            Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a);
+            Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b);
+            int equal = Near(0x84);
+            int resume = length;
+            DeferStub(equal, () =>
+            {
+                Bytes(0x48, 0x8b, 0x81); Dword(a);
+                Bytes(0x48, 0x3b, 0x81); Dword(b);
+                Patch(Near(0x84), resume);
+                Patch(first, length);
+                if (second >= 0) Patch(second, length);
+                StmxcsrRbx(MxcsrSavedOffset);
+                LdmxcsrRbx(HostMxcsrOffset);
+                Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a);
+                Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b);
+                LdmxcsrRbx(MxcsrSavedOffset);
+                Patch(Near(0x8b), resume);
+                unordered();
+            });
+        }
+        private int CheckExponent(int fpr)
+        {
+            Bytes(0x8b, 0x81); Dword(fpr + 4);         // mov eax,[FPR.high]
+            Bytes(0x01, 0xc0);                         // add eax,eax
+            Imm(0x3d, unchecked((int)0xffe00000));
+            return Near(0x83);
         }
 
         // FCMPU/FCMPO/PS_CMP* with a NaN operand, without FP trap checks: the
@@ -197,16 +234,10 @@ namespace PX86.GCEmulator.Gekko
         private void EmitFpCompareNaNHandler()
         {
             Bytes(0x4c, 0x89, 0x93); Dword(HandlerContinuationOffset);
-            Bytes(0x49, 0x89, 0xca);                                  // mov r10,rcx: bank
             Bytes(0x44, 0x89, 0xd8);                                  // eax = metadata
             Bytes(0xc1, 0xe8, 12); Bytes(0x83, 0xe0, 7);              // CR field
-            Bytes(0x8d, 0x0c, 0x85); Dword(0);                        // ecx = field*4
-            Bytes(0xf7, 0xd9); Bytes(0x83, 0xc1, 28);                 // cl = 28 - field*4
-            Bytes(0xba); Dword(15); Bytes(0xd3, 0xe2); Bytes(0xf7, 0xd2);
-            Bytes(0x41, 0x21, 0x92); Dword(1200 * 4);                 // and [r10+CR],~field
-            Bytes(0xba); Dword(1); Bytes(0xd3, 0xe2);
-            Bytes(0x41, 0x09, 0x92); Dword(1200 * 4);                 // or [r10+CR],FU
-            Bytes(0x4c, 0x89, 0xd1);                                  // mov rcx,r10
+            Bytes(0x48, 0xf7, 0xd8);                                  // neg rax
+            Bytes(0xc6, 0x84, 0x03); Dword(CrFieldOffset(0)); Byte(1); // byte [rbx+rax+field 0] = FU
             Bytes(0x41, 0x81, 0xc8); Dword(0x1000);                   // FPCC = FU
             Bytes(0x44, 0x89, 0x81); Dword(1202 * 4);                 // mov [FPSCR],r8d
             Bytes(0x45, 0x31, 0xc9);                                  // xor r9d,r9d
@@ -242,7 +273,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x44, 0x09, 0xc8);                                  // or eax,r9d
             EmitUpdateFpscrSummary();
             Bytes(0x89, 0x81); Dword(1202 * 4);                       // FPSCR = eax
-            Bytes(0x8b, 0x91); Dword(1200 * 4);                       // EDX forwards FU to an adjacent branch
+            Bytes(0xba); Dword(1);                                    // EDX forwards FU to an adjacent branch
             EmitHandlerReturn();
         }
 
@@ -262,21 +293,10 @@ namespace PX86.GCEmulator.Gekko
             Patch(unordered, length);
             Bytes(0xba); Dword(1); // unordered
             Patch(fieldDoneEq, length); Patch(fieldDoneLt, length); Patch(fieldDoneGt, length);
-            // Field in EDX; capture comparison result in the requested CR nibble.
-            int shift = 28 - (op.Rd >> 2) * 4;
-            Bytes(0x89, 0xd0); // mov eax,edx
-            if (shift != 0) Bytes(0xc1, 0xe0, (byte)shift);
-            Bytes(0x8b, 0x91); Dword(1200 * 4);
-            Bytes(0x81, 0xe2); Dword(unchecked((int)~(15u << shift)));
-            Bytes(0x09, 0xd0);
-            StoreCrEax();
+            StoreCrFieldDl(op.Rd >> 2);
             // FPRF comparison field lives in FPSCR bits 12..15.
             Bytes(0x8b, 0x81); Dword(1202 * 4);
             Imm(0x25, unchecked((int)~0x0000F000u));
-            // Recover the compare nibble from the CR field just written.
-            Bytes(0x8b, 0x91); Dword(1200 * 4);
-            if (shift != 0) Bytes(0xc1, 0xea, (byte)shift);
-            Bytes(0x81, 0xe2); Dword(15);
             Bytes(0xc1, 0xe2, 12);
             Bytes(0x09, 0xd0);
             StoreEax(1202);
@@ -301,10 +321,7 @@ namespace PX86.GCEmulator.Gekko
             {
                 // VXVC is raised for unordered comparisons except when a
                 // signalling NaN is already being trapped with VE enabled.
-                Bytes(0x8b, 0x81); Dword(1200 * 4);
-                if (shift != 0) Bytes(0xc1, 0xe8, (byte)shift);
-                Bytes(0x83, 0xe0, 15);
-                Bytes(0x83, 0xf8, 1);
+                Byte(0x80); RbxOperand(7, CrFieldOffset(op.Rd >> 2)); Byte(1);
                 int notNaN = Near(0x85);
                 Bytes(0x41, 0xf7, 0xc1); Dword(0x01000000);
                 int setInvalid = Near(0x84); // not a signaling NaN

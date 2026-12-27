@@ -23,7 +23,7 @@ namespace PX86.GCEmulator.Gekko
         private const int ExecutableArenaSize = 512 * 1024 * 1024;
         private const int ExecutableAlignment = 16;
         private static nint executableArena;
-        private static int executableArenaUsed;
+        private static int executableArenaUsed, coldArenaUsed;
         private static bool executableArenaFull;
 
         [DllImport("kernel32.dll", SetLastError = true)]

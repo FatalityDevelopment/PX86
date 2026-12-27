@@ -46,9 +46,6 @@ namespace PX86.GCEmulator.DSP
             // invalidation sets ActiveCodeInvalidated before this can be used.
             public nint ActiveCacheEntry;
             public ulong NativeSameHeadLinks;
-            // The exit cell of the block whose link missed (set by the link
-            // entry that carries one); the dispatcher fills it on success.
-            public nint PendingLinkCell;
             public nint Registers;
             public nint Runtime;
             public nint DataMap;
@@ -95,32 +92,6 @@ namespace PX86.GCEmulator.DSP
         internal static int OffsetLazyResult = OffsetOf(28);
         internal static int OffsetLazyMode = OffsetOf(29);
         internal static readonly int OffsetTargetMap = TargetMapOffset();
-        internal static readonly int OffsetPendingLinkCell = PendingLinkCellOffset();
-        private static int PendingLinkCellOffset()
-        {
-            ChainState state = default;
-            return (int)((byte*)&state.PendingLinkCell - (byte*)&state);
-        }
-
-        // Per-block exit cells: {ICacheEntry* of the last linked head, its
-        // key (backing << 16 | index)}. A cell is only a prediction: its use
-        // re-reads that entry's validity and native entry, so cells are never
-        // cleared, may be shared after wrap-around, and survive recycling.
-        private const int LinkCellCount = 1 << 14;
-        private static readonly long[] linkCells = InitializeLinkCells();
-        private static int nextLinkCell;
-        private static long[] InitializeLinkCells()
-        {
-            long[] cells = GC.AllocateArray<long>(LinkCellCount * 2, pinned: true);
-            for (int i = 0; i < LinkCellCount; i++) cells[i * 2 + 1] = 0x7FFFFFFF; // no key
-            return cells;
-        }
-        internal static nint AllocateLinkCell()
-        {
-            int index = nextLinkCell;
-            nextLinkCell = (index + 1) & (LinkCellCount - 1);
-            fixed (long* cells = linkCells) return (nint)(cells + index * 2);
-        }
         private static int TargetMapOffset()
         {
             ChainState state = default;
@@ -212,8 +183,6 @@ namespace PX86.GCEmulator.DSP
         private static DSP? owner;
         private static nint chainEntry;
         internal static nint ChainLink;
-        // The chain link entered with R11 = the missing block's exit cell.
-        internal static nint ChainLinkCell;
         internal static nint LoopUnwind;
         private static nint functionTable;
         // One executable arena reserved with the chain and committed a step at
@@ -299,7 +268,7 @@ namespace PX86.GCEmulator.DSP
             if (!ReferenceEquals(owner, cpu)) return;
             DisposeCode();
             owner = null;
-            ChainLink = ChainLinkCell = 0;
+            ChainLink = 0;
             LoopUnwind = 0;
         }
 
@@ -317,7 +286,7 @@ namespace PX86.GCEmulator.DSP
             }
             if (owner != null) DisposeChain(owner);
             owner = cpu;
-            byte[] code = new X64DspEmitter().EmitChain(out int linkOffset, out int linkCellOffset, out int loopOffset);
+            byte[] code = new X64DspEmitter().EmitChain(out int linkOffset, out int loopOffset);
             chainEntry = AllocateChain(code);
             if (chainEntry == 0)
             {
@@ -336,7 +305,6 @@ namespace PX86.GCEmulator.DSP
                 return false;
             }
             ChainLink = chainEntry + linkOffset;
-            ChainLinkCell = chainEntry + linkCellOffset;
             LoopUnwind = chainEntry + loopOffset;
             byte[] shared = new X64DspEmitter().EmitSharedColdHandlers(out int readOffset, out int writeOffset);
             Marshal.Copy(shared, 0, arena, shared.Length);

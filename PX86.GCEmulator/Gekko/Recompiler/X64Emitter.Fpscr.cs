@@ -41,12 +41,8 @@ namespace PX86.GCEmulator.Gekko
         private void EmitRecordCr1FromFpscr()
         {
             LoadEax(1202);
-            Bytes(0xc1, 0xe8, 0x04); // shr eax,4
-            Imm(0x25, 0x0F000000);
-            LoadEdx(1200);
-            Bytes(0x81, 0xe2); Dword(unchecked((int)0xF0FFFFFF));
-            Bytes(0x09, 0xd0);
-            StoreCrEax();
+            Bytes(0xc1, 0xe8, 28); // shr eax,28
+            StoreCrFieldAl(1);
         }
 
         private bool EmitFloatingStatus(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
@@ -78,15 +74,10 @@ namespace PX86.GCEmulator.Gekko
             if (op.Index == Assembly.OpIndexes.ASM_MCRFS)
             {
                 int source = 28 - (op.Ra >> 2) * 4;
-                int destination = 28 - (op.Rd >> 2) * 4;
                 LoadEax(1202);
                 if (source != 0) Bytes(0xc1, 0xe8, (byte)source);
                 Imm(0x25, 15);
-                if (destination != 0) Bytes(0xc1, 0xe0, (byte)destination);
-                LoadEdx(1200);
-                Bytes(0x81, 0xe2); Dword(unchecked((int)~(15u << destination)));
-                Bytes(0x09, 0xd0);
-                StoreCrEax();
+                StoreCrFieldAl(op.Rd >> 2);
                 LoadEax(1202);
                 Imm(0x25, unchecked((int)~((15u << source) & 0x9FF80700u)));
             }
@@ -121,6 +112,9 @@ namespace PX86.GCEmulator.Gekko
             StoreEax(1202);
             // FPSCR.RN/NI may have changed: the next FP run uses the new mode.
             EmitRefreshGuestMxcsr();
+            // Only these can enable an exception or leave one pending.
+            if (op.Index is Assembly.OpIndexes.ASM_MTFSB1 or Assembly.OpIndexes.ASM_MTFSF or Assembly.OpIndexes.ASM_MTFSFI)
+                feGuarded = false;
             if (op.Record != 0 && op.Index != Assembly.OpIndexes.ASM_MCRFS)
                 EmitRecordCr1FromFpscr();
             return true;

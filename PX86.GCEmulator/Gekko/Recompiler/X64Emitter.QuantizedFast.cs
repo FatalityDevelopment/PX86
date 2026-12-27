@@ -47,16 +47,13 @@ namespace PX86.GCEmulator.Gekko
                 if (!one)
                 {
                     Bytes(0xf3, 0x41, 0x0f, 0x7e, 0x04, 0x12); // movq xmm0,[RAM]
-                    if (fpRunActive) EmitRunLaneCheck(fails, paired: true);
-                    Bytes(0x0f, 0x5a, 0xc0);                   // cvtps2pd xmm0,xmm0
+                    EmitWidenPair();
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr); // movupd [FPR],xmm0
                 }
                 else
                 {
                     Bytes(0x41, 0x8b, 0x04, 0x12);             // mov eax,[r10+rdx]
-                    if (fpRunActive) EmitRunLaneCheck(fails);
-                    Bytes(0x66, 0x0f, 0x6e, 0xc0);             // movd xmm0,eax
-                    Bytes(0xf3, 0x0f, 0x5a, 0xc0);             // cvtss2sd xmm0,xmm0
+                    EmitWidenSingle();
                     // A following paired operation reads the whole FPR. One
                     // 128-bit store lets that load forward from this write;
                     // separate ps0/ps1 stores stall the wider host load.
@@ -103,6 +100,10 @@ namespace PX86.GCEmulator.Gekko
                 return;
             }
             Bytes(0xf3, 0x0f, 0x6f, 0x81); Dword(fpr);         // movdqu xmm0,[FPR]: x0,x1
+            EmitPairedSingleBits();
+        }
+        private void EmitPairedSingleBits()
+        {
             Bytes(0x66, 0x0f, 0x6f, 0xc8);                     // movdqa xmm1,xmm0
             Bytes(0x66, 0x0f, 0x73, 0xd1, 29);                 // psrlq xmm1,29
             Bytes(0x66, 0x0f, 0x70, 0xc9, 0x08);               // pshufd xmm1,xmm1: low dwords
@@ -219,9 +220,11 @@ namespace PX86.GCEmulator.Gekko
         // widening and cvtdq2pd (exact; no MXCSR dependence or flags). Stores:
         // the generic clamp-then-truncate as maxpd/minpd/cvttpd2dq, with NaN
         // taking the minimum as in the generic transfer. Pairs must lie in
-        // one host word (s16 pair 4-aligned, byte pair 2-aligned).
+        // one host word (s16 pair 4-aligned, byte pair 2-aligned). A halfword pair
+        // across two words of a page is the split form, out of line: EDX = EA.
+        private int splitPairEdge;
         private List<int> EmitQuantizedIntegerFast(ref Assembly.ICacheEntry op, bool store, bool indexed,
-            bool update, bool one, int gqr, uint gqrValue)
+            bool update, bool one, int gqr, uint gqrValue, bool inRun, bool split = false)
         {
             List<int> fails = new();
             uint half = store ? gqrValue : gqrValue >> 16;
@@ -230,14 +233,27 @@ namespace PX86.GCEmulator.Gekko
             if (scale >= 32) scale -= 64;
             int width = (type & 1) + 1;
             bool signedType = type >= 6;
-            EmitEffectiveAddress(op.Ra, op.Rb, (short)(op.Immediate << 4) >> 4, indexed);
-            Bytes(0x81, 0xb9); Dword((160 + 912 + gqr) * 4); Dword(unchecked((int)gqrValue)); // cmp GQR,compiled
-            fails.Add(Near(0x85));
-            int alignMask = one ? (width == 2 ? 1 : 0) : (width == 2 ? 3 : 1);
-            if (alignMask != 0)
+            if (split)
             {
-                Bytes(0xf6, 0xc2, (byte)alignMask);            // test dl,mask
+                Bytes(0xf6, 0xc2, 1);                          // test dl,1
                 fails.Add(Near(0x85));
+                Bytes(0x8d, 0x42, 2);                          // lea eax,[rdx+2]
+                Bytes(0xa9); Dword(0xfff);
+                fails.Add(Near(0x84));                         // the second lane is on the next page
+            }
+            else
+            {
+                EmitEffectiveAddress(op.Ra, op.Rb, (short)(op.Immediate << 4) >> 4, indexed);
+                Bytes(0x81, 0xb9); Dword((160 + 912 + gqr) * 4); Dword(unchecked((int)gqrValue)); // cmp GQR,compiled
+                fails.Add(Near(0x85));
+                int alignMask = one ? (width == 2 ? 1 : 0) : (width == 2 ? 3 : 1);
+                splitPairEdge = -1;
+                if (alignMask != 0)
+                {
+                    Bytes(0xf6, 0xc2, (byte)alignMask);        // test dl,mask
+                    if (alignMask == 3) splitPairEdge = Near(0x85);
+                    else fails.Add(Near(0x85));
+                }
             }
             int fpr = 128 + op.Rd * 16;
             // Stores inside an FP run must leave the run's MXCSR flags as they
@@ -248,7 +264,7 @@ namespace PX86.GCEmulator.Gekko
             // scale only NaN lanes fail; lanes whose scaled value would be
             // subnormal (it truncates to 0 either way) are zeroed so the
             // scaling cannot underflow.
-            bool runFlags = store && fpRunActive;
+            bool runFlags = store && inRun;
             bool precheck = runFlags && System.Runtime.Intrinsics.X86.Sse42.IsSupported;
             bool flagCompare = runFlags && !precheck && System.Runtime.Intrinsics.X86.Sse41.IsSupported;
             if (precheck)
@@ -285,7 +301,14 @@ namespace PX86.GCEmulator.Gekko
                 {
                     if (width == 2)
                     {
-                        Bytes(0x66, 0x41, 0x0f, 0x6e, 0x04, 0x12);   // movd xmm0,[r10+rdx]
+                        if (split)
+                        {
+                            Bytes(0x41, 0x0f, 0xb7, 0x44, 0x12, 0xfe);       // movzx eax,word [r10+rdx-2]
+                            Bytes(0xc1, 0xe0, 16);
+                            Bytes(0x66, 0x41, 0x8b, 0x44, 0x12, 4);          // mov ax,[r10+rdx+4]
+                            Bytes(0x66, 0x0f, 0x6e, 0xc0);                   // movd xmm0,eax
+                        }
+                        else Bytes(0x66, 0x41, 0x0f, 0x6e, 0x04, 0x12); // movd xmm0,[r10+rdx]
                         Bytes(0xf2, 0x0f, 0x70, 0xc0, 0x05);         // pshuflw: hi,hi,lo,lo halves
                         Bytes(0x66, 0x0f, 0x72, signedType ? (byte)0xe0 : (byte)0xd0, 16); // psrad/psrld 16
                     }
@@ -360,7 +383,13 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0xf2, 0x0f, 0x70, 0xc0, 0x02);             // pshuflw: lane1, lane0 low halves
                     if (width == 1) Bytes(0x66, 0x0f, signedType ? (byte)0x63 : (byte)0x67, 0xc0); // packsswb/packuswb
                     Bytes(0x66, 0x0f, 0x7e, 0xc0);                   // movd eax,xmm0
-                    if (width == 2) Bytes(0x41, 0x89, 0x04, 0x12);   // mov [r10+rdx],eax
+                    if (split)
+                    {
+                        Bytes(0x66, 0x41, 0x89, 0x44, 0x12, 4);      // mov [r10+rdx+4],ax
+                        Bytes(0xc1, 0xe8, 16);
+                        Bytes(0x66, 0x41, 0x89, 0x44, 0x12, 0xfe);   // mov [r10+rdx-2],ax
+                    }
+                    else if (width == 2) Bytes(0x41, 0x89, 0x04, 0x12); // mov [r10+rdx],eax
                     else
                     {
                         Bytes(0x83, 0xf2, 0x02);
@@ -382,8 +411,39 @@ namespace PX86.GCEmulator.Gekko
 
         // Inside an FP run a lane converts natively only when its conversion is
         // independent of the guest MXCSR and raises no flags: a normal or zero
-        // single. Others take the generic (host-MXCSR) transfer.
+        // single. Others are converted out of line with the host's.
         // One lane in EAX or up to four in XMM0 on AVX hosts. Keep the address and map intact.
+        private void EmitHostMxcsr(Action body, int resume)
+        {
+            StmxcsrRbx(MxcsrScratchOffset);
+            LdmxcsrRbx(HostMxcsrOffset);
+            body();
+            LdmxcsrRbx(MxcsrScratchOffset);
+            int back = LongJump(); Patch(back, resume);
+        }
+        // XMM0 = the two singles in its low half as doubles.
+        private void EmitWidenPair()
+        {
+            List<int> special = new();
+            if (fpRunActive) EmitRunLaneCheck(special, paired: true);
+            Bytes(0x0f, 0x5a, 0xc0);                                     // cvtps2pd xmm0,xmm0
+            int resume = length;
+            if (special.Count != 0) DeferStub(special, () => EmitHostMxcsr(() => Bytes(0x0f, 0x5a, 0xc0), resume));
+        }
+        // XMM0 = the single in EAX as a double.
+        private void EmitWidenSingle()
+        {
+            List<int> special = new();
+            if (fpRunActive) EmitRunLaneCheck(special);
+            Bytes(0x66, 0x0f, 0x6e, 0xc0);                               // movd xmm0,eax
+            Bytes(0xf3, 0x0f, 0x5a, 0xc0);                               // cvtss2sd xmm0,xmm0
+            int resume = length;
+            if (special.Count != 0) DeferStub(special, () => EmitHostMxcsr(() =>
+            {
+                Bytes(0x66, 0x0f, 0x6e, 0xc0);
+                Bytes(0xf3, 0x0f, 0x5a, 0xc0);
+            }, resume));
+        }
         private void EmitRunLaneCheck(List<int> fails, bool paired = false)
         {
             if (paired && System.Runtime.Intrinsics.X86.Avx.IsSupported)

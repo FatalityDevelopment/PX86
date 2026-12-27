@@ -177,8 +177,7 @@ namespace PX86.GCEmulator.GX
             {
                 int page = vertexUploadPages[i];
                 RAM.ResolveGpuWrites((uint)page * RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
-                Buffer.MemoryCopy((byte*)source + page * RAM.GX_RAM_PAGE_SIZE,
-                    (byte*)drawMapped[4] + used, RAM.GX_RAM_PAGE_SIZE, RAM.GX_RAM_PAGE_SIZE);
+                CopyToGpu((byte*)source + page * RAM.GX_RAM_PAGE_SIZE, (byte*)drawMapped[4] + used, RAM.GX_RAM_PAGE_SIZE);
                 vertexPageOffsets[batch, page] = (uint)used / 4;
                 used += RAM.GX_RAM_PAGE_SIZE;
                 vertexPageVersions[batch, page] = RAM.GX_RAM_PAGE_STAMP[page];
@@ -193,15 +192,14 @@ namespace PX86.GCEmulator.GX
                     int block = half * 64 + BitOperations.TrailingZeroCount(changed);
                     changed &= changed - 1;
                     fixed (uint* offsets = &vertexPageOffsets[batch, block * 64])
-                        Buffer.MemoryCopy(offsets, (uint*)drawMapped[5] + mapUsed, 64 * sizeof(uint), 64 * sizeof(uint));
+                        CopyToGpu(offsets, (uint*)drawMapped[5] + mapUsed, 64 * sizeof(uint));
                     vertexMapBlocks[batch, block] = (uint)mapUsed;
                     mapUsed += 64;
                 }
             }
             vertexMapRoot[batch] = (uint)mapUsed;
             fixed (uint* blocks = &vertexMapBlocks[batch, 0])
-                Buffer.MemoryCopy(blocks, (uint*)drawMapped[5] + mapUsed,
-                    RAM.GX_RAM_PAGE_COUNT / 64 * sizeof(uint), RAM.GX_RAM_PAGE_COUNT / 64 * sizeof(uint));
+                CopyToGpu(blocks, (uint*)drawMapped[5] + mapUsed, RAM.GX_RAM_PAGE_COUNT / 64 * sizeof(uint));
             vertexMapUsed[batch] = mapUsed + RAM.GX_RAM_PAGE_COUNT / 64;
             vertexArrayUsed[batch] = used;
             drawStateValid = false;

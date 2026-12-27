@@ -249,14 +249,12 @@ namespace PX86.GCEmulator.GX
                             // matrices, normal matrices, post-transform matrices plus
                             // lights, and the XF registers (the rest of the mirror is
                             // never addressed by the GPU), 3.3 of 16.8 KiB.
-                            Buffer.MemoryCopy(xf, registers, 0x100 * sizeof(uint), 0x100 * sizeof(uint));
-                            Buffer.MemoryCopy(xf + 0x400, registers + 0x400 * sizeof(uint), 0x60 * sizeof(uint), 0x60 * sizeof(uint));
-                            Buffer.MemoryCopy(xf + 0x500, registers + 0x500 * sizeof(uint), 0x180 * sizeof(uint), 0x180 * sizeof(uint));
-                            Buffer.MemoryCopy(xf + 0x1000, registers + 0x1000 * sizeof(uint), 0x58 * sizeof(uint), 0x58 * sizeof(uint));
-                            Buffer.MemoryCopy(bp, registers + 0x1058 * sizeof(uint),
-                                DrawStateBytes - 0x1058 * sizeof(uint), RAM.GX_BP_REGS.Length * sizeof(uint));
-                            Buffer.MemoryCopy(tev, registers + 0x1158 * sizeof(uint),
-                                DrawStateBytes - 0x1158 * sizeof(uint), RAM.GX_TEV_REGS.Length * sizeof(uint));
+                            CopyToGpu(xf, registers, 0x100 * sizeof(uint));
+                            CopyToGpu(xf + 0x400, registers + 0x400 * sizeof(uint), 0x60 * sizeof(uint));
+                            CopyToGpu(xf + 0x500, registers + 0x500 * sizeof(uint), 0x180 * sizeof(uint));
+                            CopyToGpu(xf + 0x1000, registers + 0x1000 * sizeof(uint), 0x58 * sizeof(uint));
+                            CopyToGpu(bp, registers + 0x1058 * sizeof(uint), RAM.GX_BP_REGS.Length * sizeof(uint));
+                            CopyToGpu(tev, registers + 0x1158 * sizeof(uint), RAM.GX_TEV_REGS.Length * sizeof(uint));
                         }
                         // The vertex byte offset comes from the Vulkan draw's firstVertex/
                         // vertexOffset, so the same GPU register snapshot can serve many draws.
@@ -387,7 +385,7 @@ namespace PX86.GCEmulator.GX
                 // this draw's start so baseVertex still identifies a whole record.
                 int baseVertex = (vertexBytesUsed + recordBytes - 1) / recordBytes;
                 int vertexOffset = baseVertex * recordBytes;
-                Buffer.MemoryCopy(RAM.GX_VERTEX_RECORDS, (byte*)drawMapped[0] + vertexOffset, vertexBytes, vertexBytes);
+                CopyToGpu(RAM.GX_VERTEX_RECORDS, (byte*)drawMapped[0] + vertexOffset, vertexBytes);
 
                 // Vulkan adds baseVertex before the shader applies this VAT's
                 // packed stride. Attribute decoding remains on the GPU.

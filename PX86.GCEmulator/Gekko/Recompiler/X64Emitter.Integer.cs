@@ -222,31 +222,22 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_MTCRF:
                 {
                     uint fields = (uint)(((op.Ra & 15) << 4) | (op.Rb >> 1));
-                    uint mask = 0;
-                    for (int field = 0; field < 8; field++)
-                        if ((fields & (1u << field)) != 0) mask |= 15u << (field * 4);
                     LoadEax(op.Rd);
-                    Imm(0x25, unchecked((int)mask));
-                    LoadEdx(1200);
-                    Bytes(0x81, 0xe2); Dword(unchecked((int)~mask));
-                    Bytes(0x09, 0xd0);
-                    StoreCrEax();
+                    if (fields == 0xff) { SplitCrEax(); return true; }
+                    for (int field = 0; field < 8; field++)
+                    {
+                        if ((fields & (0x80u >> field)) == 0) continue;
+                        Bytes(0x89, 0xc2);                                   // mov edx,eax
+                        if (field != 7) Bytes(0xc1, 0xea, (byte)(28 - field * 4));
+                        Bytes(0x83, 0xe2, 15);
+                        StoreCrFieldDl(field);
+                    }
                     return true;
                 }
                 case Assembly.OpIndexes.ASM_MCRF:
-                {
-                    int dst = 28 - (op.Rd >> 2) * 4;
-                    int src = 28 - (op.Ra >> 2) * 4;
-                    LoadCrEax();
-                    if (src != 0) Bytes(0xc1, 0xe8, (byte)src);
-                    Imm(0x25, 15);
-                    if (dst != 0) Bytes(0xc1, 0xe0, (byte)dst);
-                    LoadEdx(1200);
-                    Bytes(0x81, 0xe2); Dword(unchecked((int)~(15u << dst)));
-                    Bytes(0x09, 0xd0);
-                    StoreCrEax();
+                    LoadCrFieldEax(op.Ra >> 2);
+                    StoreCrFieldAl(op.Rd >> 2);
                     return true;
-                }
                 case Assembly.OpIndexes.ASM_CRAND:
                 case Assembly.OpIndexes.ASM_CRANDC:
                 case Assembly.OpIndexes.ASM_CREQV:
@@ -256,24 +247,26 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_CRORC:
                 case Assembly.OpIndexes.ASM_CRXOR:
                 {
-                    uint mask = 1u << (31 - op.Rd);
+                    // Bit positions within a field.
+                    int sa = 3 - (op.Ra & 3), sb = 3 - (op.Rb & 3), sd = 3 - (op.Rd & 3);
+                    int target = CrFieldOffset(op.Rd >> 2);
+                    byte mask = (byte)(1 << sd);
                     var kind = op.Index;
                     if (op.Ra == op.Rb)
                     {
                         // x op x: constant (crclr/crset) or a copy/complement.
                         if (kind is Assembly.OpIndexes.ASM_CRXOR or Assembly.OpIndexes.ASM_CRANDC)
-                        { Bytes(0x81, 0xa1); Dword(1200 * 4); Dword(unchecked((int)~mask)); return true; }
+                        { Byte(0x80); RbxOperand(4, target); Byte((byte)~mask); return true; }
                         if (kind is Assembly.OpIndexes.ASM_CREQV or Assembly.OpIndexes.ASM_CRORC)
-                        { Bytes(0x81, 0x89); Dword(1200 * 4); Dword(unchecked((int)mask)); return true; }
+                        { Byte(0x80); RbxOperand(1, target); Byte(mask); return true; }
                         if (kind is Assembly.OpIndexes.ASM_CRAND or Assembly.OpIndexes.ASM_CROR && op.Ra == op.Rd)
                             return true;                                    // bit unchanged
                     }
-                    // Rotate bits a and b onto bit d, combine, insert bit d.
-                    int sa = 31 - op.Ra, sb = 31 - op.Rb, sd = 31 - op.Rd;
-                    LoadCrEax();
-                    Bytes(0x89, 0xc2);  // mov edx,eax
-                    if (sa != sd) Bytes(0xc1, 0xc8, (byte)((sa - sd) & 31));   // ror eax
-                    if (sb != sd) Bytes(0xc1, 0xca, (byte)((sb - sd) & 31));   // ror edx
+                    // Shift bits a and b onto bit d, combine, insert bit d.
+                    LoadCrFieldEax(op.Ra >> 2);
+                    LoadCrFieldEdx(op.Rb >> 2);
+                    if (sa != sd) Bytes(0xc1, sa > sd ? (byte)0xe8 : (byte)0xe0, (byte)Math.Abs(sa - sd));
+                    if (sb != sd) Bytes(0xc1, sb > sd ? (byte)0xea : (byte)0xe2, (byte)Math.Abs(sb - sd));
                     switch (kind)
                     {
                         case Assembly.OpIndexes.ASM_CRAND: Bytes(0x21, 0xd0); break;
@@ -285,22 +278,17 @@ namespace PX86.GCEmulator.Gekko
                         case Assembly.OpIndexes.ASM_CRORC: Bytes(0xf7, 0xd2, 0x09, 0xd0); break;
                         default: Bytes(0x31, 0xd0); break;
                     }
-                    Imm(0x25, unchecked((int)mask));
-                    Bytes(0x81, 0xa1); Dword(1200 * 4); Dword(unchecked((int)~mask)); // and [CR],~mask
-                    Bytes(0x09, 0x81); Dword(1200 * 4);                              // or [CR],eax
+                    Bytes(0x83, 0xe0, mask);
+                    Bytes(0x0f, 0xb6); RbxOperand(2, target);
+                    Bytes(0x83, 0xe2, (byte)(15 ^ mask), 0x09, 0xd0);                // eax |= the other bits
+                    StoreCrFieldAl(op.Rd >> 2);
                     return true;
                 }
                 case Assembly.OpIndexes.ASM_MCRXR:
                 {
-                    int dst = 28 - (op.Rd >> 2) * 4;
                     LoadSpecialEax(Gekko.XER);
                     Bytes(0xc1, 0xe8, 0x1c);
-                    Imm(0x25, 15);
-                    if (dst != 0) Bytes(0xc1, 0xe0, (byte)dst);
-                    LoadEdx(1200);
-                    Bytes(0x81, 0xe2); Dword(unchecked((int)~(15u << dst)));
-                    Bytes(0x09, 0xd0);
-                    StoreCrEax();
+                    StoreCrFieldAl(op.Rd >> 2);
                     LoadSpecialEax(Gekko.XER);
                     Imm(0x25, 0x0FFFFFFF);
                     StoreSpecialEax(Gekko.XER);

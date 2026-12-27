@@ -26,7 +26,7 @@ namespace PX86.GCEmulator.Gekko
             HandlerLoadSinglePse = 14, HandlerFpCompareNaN = 15,
             HandlerChainLink = 16,      // not a handler: the chain link (absolute)
             HandlerChainResolve = 17,   // not a handler: the chain's resolve link
-            HandlerCount = 18;
+            HandlerSlotMiss = 18, HandlerCount = 22;
 
         internal static ulong SlowMetadata(uint pc, int retired, int bits, int reg, bool store, bool update, int ra) =>
             ((ulong)pc << 32) | ((ulong)(uint)retired << 23) | ((ulong)(uint)(ra & 31) << 18) |
@@ -72,7 +72,8 @@ namespace PX86.GCEmulator.Gekko
             if (spr == 269) Bytes(0x48, 0xc1, 0xe8, 32);
         }
         internal static readonly int CrFieldBitsOffset = StateOffset(p => (nint)(((Gekko.RuntimeState*)p)->CrFieldBits));
-        internal static readonly int CrField0BitsOffset = StateOffset(p => (nint)(((Gekko.RuntimeState*)p)->CrField0Bits));
+        internal static readonly int CrFieldsOffset = StateOffset(p => (nint)(((Gekko.RuntimeState*)p)->CrFields));
+        private static int CrFieldOffset(int field) => CrFieldsOffset + 7 - field;
         // Set by the block compiler: this block compiles compares/record forms
         // without XER.SO (head guard emitted by EmitSoGuard).
         internal bool SoAssumed;
@@ -82,11 +83,51 @@ namespace PX86.GCEmulator.Gekko
             EmitCompileModeGuard(0x81, (160 + Gekko.XER) * 4, unchecked((int)0x80000000), 0x85,
                 JITx86_Gekko.ModeSo, pc, 0);
         }
-        // cmov<cc> edx,[rbx+CrFieldBits[index]]
-        private void CmovCrBits(byte cc, int index)
+        private const int CrLt = 0, CrGt = 1, CrEq = 2;
+        // cmov<cc> edx,[rbx+CrFieldBits[bit]]
+        private void CmovCrBit(byte cc, int bit) { Bytes(0x0f, cc); RbxOperand(2, CrFieldBitsOffset + bit * 4); }
+        private void StoreCrFieldDl(int field) { Byte(0x88); RbxOperand(2, CrFieldOffset(field)); }
+        private void StoreCrFieldAl(int field) { Byte(0x88); RbxOperand(0, CrFieldOffset(field)); }
+        private void LoadCrFieldEax(int field) { Bytes(0x0f, 0xb6); RbxOperand(0, CrFieldOffset(field)); }
+        private void LoadCrFieldEdx(int field) { Bytes(0x0f, 0xb6); RbxOperand(2, CrFieldOffset(field)); }
+        // EAX = CR from its fields, and back. RDX is clobbered.
+        private void JoinCrEax()
         {
-            Bytes(0x0f, cc);
-            RbxOperand(2, (index & 7) == 0 ? CrField0BitsOffset + (index >> 3) * 4 : CrFieldBitsOffset + index * 4);
+            Bytes(0x48, 0x8b); RbxOperand(0, CrFieldsOffset);
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 4, 0x48, 0x09, 0xd0);   // rax |= rax >> 4
+            Bytes(0x48, 0xba); Qword(0x00ff00ff00ff00ff);
+            Bytes(0x48, 0x21, 0xd0);
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 8, 0x48, 0x09, 0xd0);
+            Bytes(0x48, 0xba); Qword(0x0000ffff0000ffff);
+            Bytes(0x48, 0x21, 0xd0);
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xea, 16, 0x09, 0xd0);
+        }
+        private void SplitCrEax()
+        {
+            Bytes(0x89, 0xc0);                                                // zero extend
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xe2, 16, 0x48, 0x09, 0xd0);  // rax |= rax << 16
+            Bytes(0x48, 0xba); Qword(0x0000ffff0000ffff);
+            Bytes(0x48, 0x21, 0xd0);
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xe2, 8, 0x48, 0x09, 0xd0);
+            Bytes(0x48, 0xba); Qword(0x00ff00ff00ff00ff);
+            Bytes(0x48, 0x21, 0xd0);
+            Bytes(0x48, 0x89, 0xc2, 0x48, 0xc1, 0xe2, 4, 0x48, 0x09, 0xd0);
+            Bytes(0x48, 0xba); Qword(0x0f0f0f0f0f0f0f0f);
+            Bytes(0x48, 0x21, 0xd0);
+            Bytes(0x48, 0x89); RbxOperand(0, CrFieldsOffset);
+        }
+        // Between the bank's CR, which managed code sees, and the fields. RCX = the bank.
+        private void EmitPublishCr()
+        {
+            RestoreRegisterBank();
+            JoinCrEax();
+            Bytes(0x89, 0x81); Dword(1200 * 4);
+        }
+        private void EmitTakeCr()
+        {
+            RestoreRegisterBank();
+            Bytes(0x8b, 0x81); Dword(1200 * 4);
+            SplitCrEax();
         }
         // ModRM (+disp) of [rbx+offset] with the given reg field: disp8 when it fits.
         // JITx86_Gekko.PlainMmioReadsPointer kinds; the HW_REGS backing index.
@@ -119,15 +160,19 @@ namespace PX86.GCEmulator.Gekko
         // Per site: lea r11,[rip+record]; jmp handler. The 16-byte record
         // (metadata, continuation relative to the record) is data appended
         // after the block's code by FinishCode, not executed.
-        private readonly List<(int DispAt, ulong Meta, int Continuation)> slowRecords = new();
+        private readonly List<(int DispAt, ulong Meta, int Continuation, int Access, byte Coded)> slowRecords = new();
         private void EmitSlowStub(ulong metadata, int continuation, int handler)
         {
             Bytes(0x4c, 0x8d, 0x1d); int at = length; Dword(0);      // lea r11,[rip+record]
-            slowRecords.Add((at, metadata, continuation));
+            slowRecords.Add((at, metadata, continuation, 0, 0));
             JumpToHandler(handler + HandlerCount);
         }
-        internal ReadOnlySpan<byte> FinishCode()
+        internal int CodeBytes => slowRecords.Count == 0 ? length : ((length + 7) & ~7) + slowRecords.Count * 16;
+        // split: how much farther the rare part lies from the block than in the buffer.
+        internal ReadOnlySpan<byte> FinishCode(int split = 0)
         {
+            foreach (var (at, target) in coldLinks)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(at), target - at - 4 + (at < ColdAt ? split : -split));
             if (slowRecords.Count == 0) return Code;
             int recordsAt = (length + 7) & ~7;
             int end = recordsAt + slowRecords.Count * 16;
@@ -135,12 +180,12 @@ namespace PX86.GCEmulator.Gekko
             for (int i = length; i < recordsAt; i++) code[i] = 0xcc;
             for (int i = 0; i < slowRecords.Count; i++)
             {
-                var (at, meta, continuation) = slowRecords[i];
+                var (at, meta, continuation, access, coded) = slowRecords[i];
                 int record = recordsAt + i * 16;
-                BitConverter.TryWriteBytes(code.AsSpan(at), record - (at + 4));
+                BitConverter.TryWriteBytes(code.AsSpan(at), record - (at + 4) + (at < ColdAt ? split : 0));
                 BitConverter.TryWriteBytes(code.AsSpan(record), meta);
-                BitConverter.TryWriteBytes(code.AsSpan(record + 8), continuation - record);
-                code.AsSpan(record + 12, 4).Clear();
+                BitConverter.TryWriteBytes(code.AsSpan(record + 8), continuation - record - (continuation < ColdAt ? split : 0));
+                BitConverter.TryWriteBytes(code.AsSpan(record + 12), (access - record) << 8 | coded);
             }
             return code.AsSpan(0, end);
         }
@@ -188,16 +233,98 @@ namespace PX86.GCEmulator.Gekko
             Shared(HandlerStoreSingle, EmitStoreSingleHandler);
             Shared(HandlerLoadSingle, () => EmitLoadSingleHandler(false));
             Shared(HandlerLoadSinglePse, () => EmitLoadSingleHandler(true));
+            for (int kind = HandlerIntegerMemory; kind <= HandlerQuantizedStore; kind++)
+            {
+                entry[HandlerSlotMiss + kind] = entry[HandlerSlotMiss + kind + HandlerCount] = length;
+                EmitSlotMissHandler(kind, entry[kind + HandlerCount]);
+            }
             EmitHandlerEntries(entry, HandlerFpCompareNaN);
             EmitFpCompareNaNHandler();
             FinishDeferredStubs();
             EmitQuantConstantTable();
+            foreach (var (at, offset) in constantRefs) Patch(at, QuantTableOffset + offset);
             // Handler code reaching another handler (faults) links internally.
             // Jumps to the chain link stay in HandlerJumps for absolute patching.
             foreach (var (at, handler) in handlerJumps)
                 if (handler != HandlerChainLink) Patch(at, entry[handler]);
             handlerJumps.RemoveAll(jump => jump.Handler != HandlerChainLink);
             return entry;
+        }
+
+        // A slot group member without a shared translation (EDX = EA, R11 = its
+        // record): R10 for its access alone and the page stamp of a store, or
+        // its slow handler. EAX and the FP registers are preserved.
+        private void EmitSlotMissHandler(int kind, int slowEntry)
+        {
+            List<int> slow = new();
+            Bytes(0x45, 0x8b, 0x03);                                 // r8d = metadata
+            int aligned = -1, aligned2 = -1;
+            if (kind == HandlerIntegerMemory)
+            {
+                Bytes(0x41, 0xf7, 0xc0); Dword(32 << 8);
+                int notWord = ShortJump(0x74);
+                Bytes(0xf6, 0xc2, 3); slow.Add(Near(0x85));
+                aligned = ShortJump(0xeb);
+                PatchShort(notWord, length);
+                Bytes(0x41, 0xf7, 0xc0); Dword(16 << 8);
+                aligned2 = ShortJump(0x74);
+                Bytes(0xf6, 0xc2, 1); slow.Add(Near(0x85));
+            }
+            else
+            {
+                Bytes(0xf6, 0xc2, 3); slow.Add(Near(0x85));
+                if (kind != HandlerFloatingMemory)
+                {
+                    Bytes(0x45, 0x89, 0xc1); Bytes(0x41, 0xc1, 0xe9, 8); Bytes(0x41, 0x83, 0xe1, 7); // r9d = GQR index
+                    Bytes(0x42, 0xf7, 0x84, 0x89); Dword((160 + 912) * 4);                            // test [GQR],type
+                    Dword(kind == HandlerQuantizedStore ? 7 : 0x70000);
+                    slow.Add(Near(0x85));
+                }
+                else
+                {
+                    Bytes(0x41, 0xf7, 0xc0); Dword(64 << 8);
+                    aligned = ShortJump(0x74);
+                }
+                // An access (16 bytes: a pair of loads) across two pages.
+                Bytes(0x41, 0x89, 0xd1); Bytes(0x41, 0x81, 0xe1); Dword(0xfff);
+                Bytes(0x41, 0x81, 0xf9); Dword(kind == HandlerFloatingMemory ? 0xff8 : 0xff0);
+                slow.Add(Near(0x87));
+            }
+            if (aligned >= 0) PatchShort(aligned, length);
+            if (aligned2 >= 0) PatchShort(aligned2, length);
+            PageIndexR9();
+            Bytes(0x41, 0xf7, 0xc0); Dword(1 << 16);                 // store?
+            int load = ShortJump(0x74);
+            Bytes(0x4d, 0x01, 0xf1);                                 // r9 = write-map entry
+            Bytes(0x45, 0x39, 0x79, 24); slow.Add(Near(0x85));
+            Bytes(0x4d, 0x8b, 0x51, 0x04);                           // r10 = host bias
+            Bytes(0x45, 0x8b, 0x09); Bytes(0x41, 0xf7, 0xd9);        // r9d = EA - vBase
+            Bytes(0x41, 0x01, 0xd1); Bytes(0x41, 0xc1, 0xe9, 12);
+            Bytes(0x4b, 0x89, 0x34, 0xcc);                           // GX page stamp
+            int mapped = ShortJump(0xeb);
+            PatchShort(load, length);
+            Bytes(0x4d, 0x01, 0xe9);                                 // r9 = read-map entry
+            Bytes(0x45, 0x39, 0x79, 24); slow.Add(Near(0x85));
+            Bytes(0x4d, 0x8b, 0x51, 0x04);
+            PatchShort(mapped, length);
+            if (kind == HandlerIntegerMemory)
+            {
+                Bytes(0x41, 0xf7, 0xc0); Dword(8 << 8);
+                int notByte = ShortJump(0x74);
+                Bytes(0x83, 0xf2, 3);
+                int swapped = ShortJump(0xeb);
+                PatchShort(notByte, length);
+                Bytes(0x41, 0xf7, 0xc0); Dword(16 << 8);
+                int word = ShortJump(0x74);
+                Bytes(0x83, 0xf2, 2);
+                PatchShort(swapped, length); PatchShort(word, length);
+            }
+            Bytes(0x49, 0x01, 0xd2);                                 // r10 += EA
+            Bytes(0x4d, 0x63, 0x43, 12);                             // r8 = access << 8 | coded offset
+            Bytes(0x45, 0x0f, 0xb6, 0xc8); Bytes(0x4d, 0x29, 0xca);  // r10 -= coded offset
+            Bytes(0x49, 0xc1, 0xf8, 8); Bytes(0x4d, 0x01, 0xd8);
+            Bytes(0x41, 0xff, 0xe0);                                 // jmp r8
+            foreach (int edge in slow) Patch(edge, slowEntry);
         }
 
         private void EmitHandlerUpdate()
@@ -250,7 +377,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x89, 0xd0); Bytes(0x41, 0x2b, 0x01);              // eax = backing offset
             Bytes(0xc1, 0xe8, 12);                                   // page
             Bytes(0x49, 0xba); Qword((long)Debugger.MemoryWatches.Pages);
-            Bytes(0x41, 0xf6, 0x04, 0x02, Debugger.MemoryWatches.WritePage); // test byte [r10+rax]
+            Bytes(0x41, 0xf6, 0x04, 0x02, Debugger.MemoryWatches.WritePage | Debugger.MemoryWatches.ReadPage); // test byte [r10+rax]
             bus.Add(Near(0x85));
             // So is one with a deferred EFB copy: the bus completes the copy under the store first.
             Bytes(0x49, 0xba); Qword(Memory.RAM.GpuPendingPagesPointer);
@@ -460,6 +587,7 @@ namespace PX86.GCEmulator.Gekko
         private void EmitModeSwitchHandler()
         {
             Bytes(0x4c, 0x89, 0x9b); Dword(HandlerMetaOffset);
+            EmitPublishCr();
             Bytes(0x41, 0x0f, 0xb6, 0xcb);                                       // ecx = mode
             CallHost((long)(delegate* unmanaged[Cdecl]<int, void>)&JITx86_Gekko.SwitchCompileMode);
             Bytes(0x4c, 0x8b, 0x9b); Dword(HandlerMetaOffset);
@@ -685,9 +813,7 @@ namespace PX86.GCEmulator.Gekko
             Patch(noFlags, length);
             Bytes(0x80, 0xbb); Dword(FprfPendingOffset); Byte(0);
             int noFprf = Near(0x84);
-            Bytes(0xc6, 0x83); Dword(FprfPendingOffset); Byte(0);
-            Bytes(0x4c, 0x8b, 0x93); Dword(FprfValueOffset);
-            EmitFpClassifyBitsFull();
+            EmitMergePendingFprf(true);
             Patch(noFprf, length);
             Patch(closed, length);
         }
@@ -707,12 +833,39 @@ namespace PX86.GCEmulator.Gekko
         // Generic PSQ transfer (any GQR type, device pages, misalignment, page
         // crossing): the original per-op sequence with the FPR, GQR and W taken
         // from the metadata. Access code byte: GQR index | W << 3.
+        // A float pair stored to the GX gather port is one 8-byte append, without
+        // a floating-point operation. R11 = metadata, EDX = EA.
+        private void EmitGatherFloatPair()
+        {
+            List<int> other = new();
+            Bytes(0x41, 0xf7, 0xc3); Dword(1 << 17 | 1 << 11); other.Add(Near(0x85)); // update form, one lane
+            Bytes(0xf6, 0xc2, 31); other.Add(Near(0x85));
+            Bytes(0x44, 0x89, 0xd8, 0xc1, 0xe8, 8, 0x83, 0xe0, 7);
+            Bytes(0xf6, 0x84, 0x81); Dword((160 + 912) * 4); Byte(7); other.Add(Near(0x85)); // GQR[n] store type
+            PageIndexR9(); Bytes(0x4d, 0x01, 0xf1);                  // r9 = store-map entry
+            Bytes(0x41, 0x8b, 0x41, 24);
+            Imm(0x25, unchecked((int)~Memory.TLB.FLAG_SLOW));
+            Bytes(0x44, 0x39, 0xf8); other.Add(Near(0x85));
+            Bytes(0x66, 0x41, 0x83, 0x79, 28, 1); other.Add(Near(0x85));
+            Bytes(0x89, 0xd0);
+            EmitFifoPhysicalCheck(other);
+            Bytes(0x44, 0x89, 0xd8, 0x83, 0xe0, 31, 0xc1, 0xe0, 4);  // eax = FPR * 16
+            Bytes(0xf3, 0x0f, 0x6f, 0x84, 0x01); Dword(128);         // movdqu xmm0,[FPR]
+            EmitPairedSingleBits();
+            Bytes(0x66, 0x48, 0x0f, 0x7e, 0xd2);                     // movq rdx,xmm2
+            Bytes(0x48, 0xc1, 0xc2, 32);                             // rol rdx,32: ps0 first
+            Bytes(0x41, 0xb8); Dword(8);
+            EmitGatherAppend(other);
+            EmitHandlerReturn();
+            foreach (int edge in other) Patch(edge, length);
+        }
         private void EmitQuantizedHandler(bool store)
         {
             Bytes(0x4c, 0x89, 0x93); Dword(HandlerContinuationOffset);
             Bytes(0x4c, 0x89, 0x9b); Dword(HandlerMetaOffset);
             Bytes(0x89, 0x93); Dword(HandlerEAOffset);
             Bytes(0x89, 0x93); Dword(JITx86_Gekko.MultipleAddressOffset);
+            if (store) EmitGatherFloatPair();
             EmitHandlerRunSuspend();
             Bytes(0x0f, 0xb6, 0x83); Dword(HandlerMetaOffset);       // FPR * 16
             Bytes(0x83, 0xe0, 31); Bytes(0xc1, 0xe0, 4);

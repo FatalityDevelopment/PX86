@@ -7,9 +7,9 @@ namespace PX86.GCEmulator.Gekko
 {
     public static unsafe class X86BlockScanner
     {
-        // Short compiled calls are still worth retaining in their caller.
-        // Larger callees use their published head rather than duplicating
-        // their CFG and every instruction owner in each new caller.
+        // Short callees are retained in their caller. Larger ones use their
+        // own head rather than duplicating their CFG and every instruction
+        // owner in each caller.
         internal const int MaxInlineCompiledCallInstructions = 16;
 
         public sealed class Block
@@ -126,6 +126,29 @@ namespace PX86.GCEmulator.Gekko
                 if (queued.Add(target)) pending.Push(target);
             }
 
+            // The callee is a short run of instructions that ends in its return and calls nothing.
+            bool SmallLeaf(uint target)
+            {
+                if ((target & 3) != 0) return false;
+                if (!pages.TryGetValue(target >> 12, out TLB.MapEntry mapping))
+                {
+                    int translation = cpu.tlb.Translate(target, false, true, out mapping, out _);
+                    cpu.runState->ExceptionCause = originalExceptionCause;
+                    if (translation != 0) return false;
+                    pages.Add(target >> 12, mapping);
+                }
+                if (mapping.mem32 == null || (uint)mapping.backingIndex >= (uint)cpu.tlb.tableHandles.Length) return false;
+                uint index = unchecked(target - mapping.vBase) >> 2;
+                var table = cpu.tlb.tableHandles[mapping.backingIndex];
+                for (int i = 0; i < MaxInlineCompiledCallInstructions && index + i < table.words; i++)
+                {
+                    uint raw = table.backing32[index + i];
+                    if (raw == 0x4E800020) return true;
+                    if (raw >> 26 == 18 || raw >> 26 == 19) return false;
+                }
+                return false;
+            }
+
             while (pending.Count != 0 && retained.Count < maximumInstructions)
             {
                 uint pc = pending.Pop();
@@ -189,16 +212,19 @@ namespace PX86.GCEmulator.Gekko
                 if (opIndex == Assembly.OpIndexes.ASM_B)
                 {
                     uint target = X86ControlFlowRules.DirectTarget(pc, in op);
+                    bool retain = op.LK != 0 ? SmallLeaf(target) : target > pc;
                     if (op.LK != 0)
                     {
                         uint continuation = unchecked(pc + 4);
-                        if (!returns.Contains(continuation)) returns.Add(continuation);
+                        if (retain && !returns.Contains(continuation)) returns.Add(continuation);
                         Queue(continuation);
                     }
-                    // Calls may retain a callee in either address direction.
+                    // Only short callees, in either address direction: a call and
+                    // its return link natively, while a copy of a larger callee in
+                    // every caller overflows the host's instruction caches.
                     // A backward non-call edge reuses a retained local target
                     // or chains to its head; it does not grow the CFG backwards.
-                    if (op.LK != 0 || target > pc)
+                    if (retain)
                         Queue(target, true, op.LK != 0);
                     continue;
                 }

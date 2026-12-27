@@ -590,16 +590,12 @@ namespace PX86.GCEmulator.GX
                         {
                             int words = sizes[level] / 4;
                             if (split) words /= 2;
-                            Buffer.MemoryCopy(raw + sources[level] / 4, upload + starts[level] / 4,
-                                rawBytes + paletteBytes - starts[level], words * 4L);
+                            CopyToGpu(raw + sources[level] / 4, upload + starts[level] / 4, words * 4L);
                             if (split)
-                                Buffer.MemoryCopy(raw + oddSources[level] / 4,
-                                    upload + starts[level] / 4 + words,
-                                    rawBytes + paletteBytes - starts[level] - words * 4, words * 4L);
+                                CopyToGpu(raw + oddSources[level] / 4, upload + starts[level] / 4 + words, words * 4L);
                         }
                         if (paletteBytes != 0)
-                            Buffer.MemoryCopy(tmem + paletteAddress / 4, upload + rawBytes / 4,
-                                paletteBytes, paletteBytes);
+                            CopyToGpu(tmem + paletteAddress / 4, upload + rawBytes / 4, paletteBytes);
                     }
 
                     if (scratch == null)

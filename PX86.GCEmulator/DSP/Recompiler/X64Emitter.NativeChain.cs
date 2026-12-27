@@ -9,7 +9,7 @@ namespace PX86.GCEmulator.DSP
         // RDI = DSP IRAM iCache, RSI = DSP IROM iCache, RBP = hardware stacks.
         // Blocks JMP into/out of this ONE frame; they never call a managed
         // per-instruction dispatch or construct a second ABI frame.
-        internal byte[] EmitChain(out int linkOffset, out int linkCellOffset, out int loopOffset)
+        internal byte[] EmitChain(out int linkOffset, out int loopOffset)
         {
             PushNative(3); PushNative(5); PushNative(6); PushNative(7);
             PushNative(12); PushNative(13); PushNative(14); PushNative(15);
@@ -38,7 +38,6 @@ namespace PX86.GCEmulator.DSP
             Store8Imm(3, JITx86_DSP.OffsetLazyMode, 0);
             Mov32Imm(0, 0);
             Store64(3, JITx86_DSP.OffsetActiveCacheEntry, 0);
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 0);
 
             int dispatch = Length;
             Load64(0, 13, JITx86_DSP.OffsetCycles);
@@ -74,9 +73,6 @@ namespace PX86.GCEmulator.DSP
             Patch(external, service);
             Patch(internalPending, service);
             EmitChainPendingStatus(); // the service pushes SR
-            // The serviced vector is not the missing block's successor.
-            Mov32Imm(0, 0);
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 0);
             Mov64(1, 3); // RCX = ChainState*
             Mov64Imm(0, (long)(delegate* unmanaged[Cdecl]<nint, int>)&JITx86_DSP.ServiceInterrupt);
             CallReg(0);
@@ -133,19 +129,6 @@ namespace PX86.GCEmulator.DSP
             Load32(2, 10, 84); // ICacheEntry.nativeSlowOffset
             Add64(0, 2);
             Patch(enoughCycles, Length);
-            // A link that missed its block's exit cell: record this head.
-            Load64(11, 3, JITx86_DSP.OffsetPendingLinkCell);
-            Test64(11);
-            int noCell = Jcc(4);
-            Store64(11, 0, 10);
-            Load16(2, 13, JITx86_DSP.OffsetGlobalIndex);
-            Load32(1, 13, JITx86_DSP.OffsetBackingIndex);
-            ShlImm(1, 16);
-            Or32(2, 1);
-            Store32(11, 8, 2);
-            Xor32(2, 2);
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 2);
-            Patch(noCell, Length);
             JmpReg(0);
 
             int compile = Length;
@@ -163,15 +146,8 @@ namespace PX86.GCEmulator.DSP
 
             // Every compiled guest block ends with JMP here. Cycle retirement
             // is already committed by the native opcode, never by interpreter
-            // or per-block managed dispatch. A block whose exit cell missed
-            // enters one entry earlier with R11 = that cell.
-            linkCellOffset = Length;
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 11);
-            int linkBody = Jmp();
+            // or per-block managed dispatch.
             linkOffset = Length;
-            Mov32Imm(0, 0);
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 0);
-            Patch(linkBody, Length);
             // A tight DSP loop very often returns to the same compiled head.
             // Do not reconstruct its physical iCache address or call the
             // compiler on every iteration. The normal chain checks remain the
@@ -223,8 +199,6 @@ namespace PX86.GCEmulator.DSP
             Add64(0, 2);
             Patch(fastRelink, Length);
             Inc64Memory(3, JITx86_DSP.OffsetNativeSameHeadLinks);
-            Xor32(11, 11);
-            Store64(3, JITx86_DSP.OffsetPendingLinkCell, 11);
             JmpReg(0);
             int ordinaryLink = Length;
             Patch(invalidatedRelink, ordinaryLink);

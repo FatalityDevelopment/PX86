@@ -103,10 +103,14 @@ namespace PX86.GCEmulator.Memory
         private static bool GpuPendingPage(uint physicalPage) =>
             physicalPage < RAM.GX_RAM_PAGE_COUNT && RAM.GpuPendingPages[physicalPage] != 0;
         // A debugger memory watch covers bytes of this main RAM page (Debugger.MemoryWatches):
-        // its read (or write) views keep FLAG_SLOW, so every access takes Translate's watch test.
+        // its views keep FLAG_SLOW, so every access takes Translate's watch test. A read watch
+        // holds the write view too: a load sharing a store's translation goes through it.
         private static bool WatchedPage(uint physicalPage, bool write) =>
             physicalPage < Debugger.MemoryWatches.PageCount &&
-            (Debugger.MemoryWatches.Pages[physicalPage] & (write ? Debugger.MemoryWatches.WritePage : Debugger.MemoryWatches.ReadPage)) != 0;
+            (Debugger.MemoryWatches.Pages[physicalPage] & (write ? Debugger.MemoryWatches.WritePage | Debugger.MemoryWatches.ReadPage : Debugger.MemoryWatches.ReadPage)) != 0;
+
+        internal bool OnlyCodeSlowsStores(uint physicalPage) =>
+            CodePageMap != null && CodePageMap[physicalPage & 0xFFFFF] != 0 && !GpuPendingPage(physicalPage) && !WatchedPage(physicalPage, true);
 
         // The watched bits of a main RAM page changed: its physical views again, from what keeps a
         // page slow (device, compiled code, pending EFB copy, watch). Translated entries are
@@ -315,8 +319,11 @@ namespace PX86.GCEmulator.Memory
             {
                 NativeMemory.Clear(instructionTable, MapBytes);
                 instructionVersion = 1;
+                Gekko.JITx86_Gekko.RecheckPageSelections();
             }
-            if (cpu.runState != null) cpu.runState->InstructionVersion = instructionVersion;
+            if (cpu.runState == null) return;
+            cpu.runState->InstructionVersion = instructionVersion;
+            cpu.runState->CodeTag = Gekko.JITx86_Gekko.CodeTagNone;
         }
 
         // TLBIE. Gekko's TLBs are 2-way set associative with 64 sets indexed
@@ -354,16 +361,19 @@ namespace PX86.GCEmulator.Memory
         public void InvalidateTranslationPage(uint page)
         {
             List<uint> pages = setPages[page & (TlbSets - 1)];
+            uint code = instructionTable[page].flags;
             foreach (uint cached in pages)
             {
                 table[cached].flags = 0;
                 writeTable[cached].flags = 0;
+                code |= instructionTable[cached].flags;
                 instructionTable[cached].flags = 0;
             }
             pages.Clear();
             table[page].flags = 0;
             writeTable[page].flags = 0;
             instructionTable[page].flags = 0;
+            if (code != 0) Gekko.JITx86_Gekko.RecheckPageSelections();
         }
 
         // One entry per backing, shared by its physical pages and effective aliases.

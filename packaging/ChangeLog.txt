@@ -31,6 +31,26 @@ CHANGED
     - Effects that copy the picture in narrow strips no longer wait after
       every strip: about 10% faster at 4K where they are used a lot.
 
+  GameCube
+    - Games run about 20 to 85% faster than in 1.0.1a, most of them by a
+      third or more.
+    - Checks for floating-point errors run only where an error can happen.
+    - A game that waits for the graphics processor or another thread in a
+      loop no longer costs the time of every single turn.
+    - The same for the sound processor, which spends much of its time
+      waiting for its next task.
+    - The recompiler makes far fewer copies of the same code, so it needs
+      less memory and fits the processor's cache better.
+    - The sound processor's recompiled code goes from one block to the next
+      with fewer instructions.
+    - Vertices reach the graphics card's memory faster, and long display
+      lists need fewer separate draws.
+    - Compares, branches and floating-point code take fewer instructions, and
+      packed vertex data is read and written without a detour.
+    - Memory accesses close to each other look up their address only once,
+      and code that rarely runs is kept apart from the code that always does.
+    - Going from one piece of recompiled code to the next takes fewer checks.
+
 FIXED
 
   General

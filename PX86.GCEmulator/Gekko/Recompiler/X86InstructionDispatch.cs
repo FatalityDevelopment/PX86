@@ -55,7 +55,7 @@ namespace PX86.GCEmulator.Gekko
                 comparisonCrInEdx = (op.Rd & 1) == 0 && op.Index is
                     Assembly.OpIndexes.ASM_CMP or Assembly.OpIndexes.ASM_CMPI or
                     Assembly.OpIndexes.ASM_CMPL or Assembly.OpIndexes.ASM_CMPLI;
-                if (!JITx86_Gekko.FpTrapChecks && op.Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU)
+                if (!JITx86_Gekko.FpCompareTraps && op.Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU)
                     comparisonCrInEdx = true;
                 int destination = -1;
                 bool known = false;
@@ -125,15 +125,15 @@ namespace PX86.GCEmulator.Gekko
         {
             switch (op.Index)
             {
-                // Compares close the run: their host-MXCSR compare would cost
-                // two MXCSR loads inside it, more than closing the run here.
                 case Assembly.OpIndexes.ASM_FCMPO:
                 case Assembly.OpIndexes.ASM_FCMPU:
                 case Assembly.OpIndexes.ASM_PS_CMPO0:
                 case Assembly.OpIndexes.ASM_PS_CMPO1:
                 case Assembly.OpIndexes.ASM_PS_CMPU0:
                 case Assembly.OpIndexes.ASM_PS_CMPU1:
-                    return true;
+                    return JITx86_Gekko.FpCompareTraps;
+                case Assembly.OpIndexes.ASM_FCTIWZ:
+                    return op.Record != 0 || JITx86_Gekko.FpTrapMask != 0;
                 case Assembly.OpIndexes.ASM_MCRFS:
                 case Assembly.OpIndexes.ASM_MFFS:
                 case Assembly.OpIndexes.ASM_MTFSB0:
@@ -141,9 +141,6 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_MTFSF:
                 case Assembly.OpIndexes.ASM_MTFSFI:
                 case Assembly.OpIndexes.ASM_FCTIW:
-                case Assembly.OpIndexes.ASM_FCTIWZ:
-                case Assembly.OpIndexes.ASM_LMW:
-                case Assembly.OpIndexes.ASM_STMW:
                 case Assembly.OpIndexes.ASM_LWARX:
                 case Assembly.OpIndexes.ASM_STWCX_:
                 case Assembly.OpIndexes.ASM_LSWI:

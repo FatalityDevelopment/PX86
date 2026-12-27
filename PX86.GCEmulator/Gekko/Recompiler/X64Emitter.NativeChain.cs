@@ -37,6 +37,9 @@ namespace PX86.GCEmulator.Gekko
             MovRbxImmediate((long)cpu.runState);
             // Host MXCSR and the guest FP-run MXCSR for this slice.
             EmitChainFpEntry();
+            Bytes(0x49, 0x89, 0xca);                                 // mov r10,rcx
+            EmitTakeCr();
+            Bytes(0x4c, 0x89, 0xd1);                                 // mov rcx,r10
             // The Gekko CPU's cycle counter is the only retirement counter.
             // RCX holds the requested slice length on Win64 entry.
             ReadChainRax(JITx86_Gekko.Layout.Cycles);
@@ -58,9 +61,10 @@ namespace PX86.GCEmulator.Gekko
             WriteChainRax(JITx86_Gekko.SliceEndOffset);
             StoreChainInt(JITx86_Gekko.ErrorOffset, 0);
             StoreChainInt(JITx86_Gekko.BlockInstructionsOffset, 0);
-            StoreChainByte(JITx86_Gekko.CodeValidOffset, 0);
+            StoreChainInt(JITx86_Gekko.CodeStaleOffset, 1);
             StoreChainByte(JITx86_Gekko.Layout.PollingMode, 0);
             Bytes(0x48, 0xc7, 0x83); Dword(LinkFarCellOffset); Dword(0);
+            Bytes(0x48, 0xc7, 0x83); Dword(IdleGateOffset); Dword(-1);
             MovRaxImmediate((long)JITx86_Gekko.stampPin.AddrOfPinnedObject());
             WriteChainRax(JITx86_Gekko.PageStampsOffset);
             ReadChainEax(JITx86_Gekko.Layout.BaseAddress);
@@ -100,8 +104,8 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x83, 0xBB); Dword(JITx86_Gekko.ErrorOffset); Bytes(0);
                 errorEnds.Add(Near(0x8C));
                 selects.Add(Near(0x8F));
-                Bytes(0x80, 0xBB); Dword(JITx86_Gekko.CodeValidOffset); Bytes(0);
-                pageSelects.Add(Near(0x84));
+                Bytes(0x80, 0xBB); Dword(JITx86_Gekko.CodeStaleOffset); Bytes(0);
+                pageSelects.Add(Near(0x85));
                 ReadChainEax(JITx86_Gekko.PCOffset);
                 Bytes(0xC1, 0xE8, 12);
                 Bytes(0x3B, 0x83); Dword(JITx86_Gekko.CodePageOffset);
@@ -143,8 +147,13 @@ namespace PX86.GCEmulator.Gekko
                 StoreChainInt(JITx86_Gekko.BlockInstructionsOffset, 0); // CFG path begins here
                 if (fill != 0)
                 {
-                    Bytes(0x4c, 0x8d, 0x80);                             // lea r8,[rax-linked entry]
-                    Dword(-(fill == 2 ? LinkedEntryBytes + FarEntryBytes : LinkedEntryBytes));
+                    // The linked entry: far from another page, else the cell's.
+                    if (fill == 2) { Bytes(0x4c, 0x8d, 0x80); Dword(-(LinkedEntryBytes + FarEntryBytes)); } // lea r8,[rax-far]
+                    else
+                    {
+                        Bytes(0x4d, 0x63, 0x42, 0x0c);                   // movsxd r8,dword [r10+12]
+                        Bytes(0x49, 0x01, 0xc0);                         // add r8,rax
+                    }
                     Bytes(0x4d, 0x89, 0x02);                             // mov [r10],r8
                     Bytes(0x41, 0x89, 0x4a, 0x08);                       // mov [r10+8],ecx: its PC
                 }
@@ -178,6 +187,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x4D, 0x01, 0xD1);                                           // add r9,r10
             Bytes(0x49, 0x83, 0x79, 12, 0);                                    // mem32 == null
             managed.Add(Near(0x84));
+            Bytes(0xba); Dword(unchecked((int)JITx86_Gekko.CodeTagPhysical));  // edx = tag
             int mapped = LongJump();
             Patch(translated, length);
             MovR10Immediate((long)JITx86_Gekko.InstructionMapPointer);
@@ -194,6 +204,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0x39, 0xD1);
             managed.Add(Near(0x85));
             Patch(mapped, length);
+            Bytes(0x89, 0x93); Dword(CodeTagOffset);
             Bytes(0x66, 0x41, 0x83, 0x79, 28, 0);                                 // ramType > CACHED
             managed.Add(Near(0x8F));
             Bytes(0x45, 0x0F, 0xBF, 0x51, 30);                                 // r10d = backing
@@ -211,9 +222,6 @@ namespace PX86.GCEmulator.Gekko
             managed.Add(Near(0x83));
             Bytes(0x42, 0x8B, 0x14, 0x90);                                     // edx = count
             Bytes(0x89, 0x93); Dword(JITx86_Gekko.JitInstructionCountOffset);
-            MovRaxImmediate((long)JITx86_Gekko.BackingWordsPointer);
-            Bytes(0x4A, 0x8B, 0x04, 0xD0);                                     // rax = [rax+r10*8]
-            Bytes(0x48, 0x89, 0x83); Dword(JITx86_Gekko.JitInstructionWordsOffset);
             Bytes(0x4C, 0x89, 0x9B); Dword(JITx86_Gekko.JitInstructionCacheOffset);
             Bytes(0x41, 0x8B, 0x11);                                           // edx = vBase
             Bytes(0x89, 0x93); Dword(JITx86_Gekko.JitVirtualBaseOffset);
@@ -222,7 +230,7 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0xC1, 0xE9, 12);
             Bytes(0x89, 0x8B); Dword(JITx86_Gekko.CodePhysicalPageOffset);
             Bytes(0x44, 0x89, 0x93); Dword(JITx86_Gekko.CodeBackingIndexOffset);
-            StoreChainByte(JITx86_Gekko.CodeValidOffset, 1);
+            StoreChainInt(JITx86_Gekko.CodeStaleOffset, 0);
             // A resolve that needed this select dispatches once more here and,
             // on success, points its cell at the far linked entry.
             Bytes(0x4c, 0x8b, 0x93); Dword(LinkFarCellOffset);                 // r10 = pending cell
@@ -250,12 +258,15 @@ namespace PX86.GCEmulator.Gekko
 
             int recompile = length;
             EmitChainFpFlush();
+            EmitPublishCr();
             Bytes(0x48, 0x89, 0xD9); // RCX = native RuntimeState
             Bytes(0x48, 0x89); RbxOperand(7, JITx86_Gekko.Layout.Cycles);
             MovRaxImmediate((long)(delegate* unmanaged[Cdecl]<nint, nint>)&JITx86_Gekko.ChainRecompile);
             Bytes(0xFF, 0xD0);
             Bytes(0x48, 0x8b); RbxOperand(7, JITx86_Gekko.Layout.Cycles);
-            Bytes(0x48, 0x85, 0xC0);
+            Bytes(0x49, 0x89, 0xc2);                                 // mov r10,rax
+            EmitTakeCr();                                            // an instruction may have been interpreted
+            Bytes(0x4d, 0x85, 0xd2);                                 // test r10,r10
             int compileMissing = Near(0x84);
             // A native compilation callback clobbers volatile registers.
             // Re-enter the direct physical-cache head dispatcher.
@@ -314,6 +325,7 @@ namespace PX86.GCEmulator.Gekko
             foreach (int jump in selects) Patch(jump, select);
             foreach (int jump in recompiles) Patch(jump, recompile);
             EmitChainFpFlush();
+            EmitPublishCr();
             Bytes(0x48, 0x89, 0xD9);
             Bytes(0x48, 0x89); RbxOperand(7, JITx86_Gekko.Layout.Cycles);
             MovRaxImmediate((long)(delegate* unmanaged[Cdecl]<nint, void>)&JITx86_Gekko.ChainFinish);

@@ -661,6 +661,7 @@ namespace PX86.GCEmulator
                 }
                 else
                 {
+                    if (gekkoNative) Gekko.JITx86_Gekko.WatchIdleLoops(gekko);
                     ulong sliceStart = gekko.runState->Cycles;
                     // The instruction a memory watch stopped runs once past its watches first.
                     long stepped = Debugger.MemoryWatches.Stopped ? Debugger.MemoryWatches.StepPastStop(gekko) : 0;
