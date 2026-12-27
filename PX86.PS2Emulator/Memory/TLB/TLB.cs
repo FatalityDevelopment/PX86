@@ -68,6 +68,12 @@ namespace PX86.PS2Emulator.Memory
             {
                 table = GC.AllocateArray<MapEntry>(1 << 20, pinned: true); // never moved: moving writes every page
                 Initialize_IOP_Table();
+                unsafe
+                {
+                    for (int i = 0; i < table.Length; i++)
+                        if (table[i].mem32 != null)
+                            table[i].bias = table[i].mem8 - table[i].vBase;
+                }
             }
 
         }

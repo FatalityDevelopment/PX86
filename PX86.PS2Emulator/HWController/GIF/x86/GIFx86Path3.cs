@@ -130,6 +130,36 @@ namespace PX86.PS2Emulator.HWController
                     x.Mov64(RDX, R15, GP3Sequence);
                     x.Mov64(R8, R15, GP3Flags);
                     x.MovReg32Reg32(R9, RSI);
+                    x.Cmp32Imm(R9, 8);
+                    int few = x.JlRel32Placeholder();
+                    // Four slots at a time.
+                    x.MovqXmmFromReg64(0, RBX);
+                    x.Lea64(RAX, RBX, 1);
+                    x.MovqXmmFromReg64(1, RAX);
+                    x.Punpcklqdq(0, 1);
+                    x.MovReg32Imm32(RAX, 2);
+                    x.MovqXmmFromReg64(1, RAX);
+                    x.Punpcklqdq(1, 1);
+                    x.MovReg32Reg32(RAX, RCX);
+                    x.Shl64Imm(RAX, 3);
+                    x.Add64RegReg(RDX, RAX);
+                    x.Add64RegReg(R8, RCX);
+                    x.Xor32RegReg(RCX, RCX);
+                    int four = x.Position;
+                    x.MovdquStore(RDX, 0, 0);
+                    x.U8(0x66); x.U8(0x0F); x.U8(0xD4); x.U8(0xC1);    // paddq xmm0, xmm1
+                    x.MovdquStore(RDX, 16, 0);
+                    x.U8(0x66); x.U8(0x0F); x.U8(0xD4); x.U8(0xC1);    // paddq xmm0, xmm1
+                    x.MovMem32Imm32(R8, 0, 0);
+                    x.Add64Imm(RDX, 32);
+                    x.Add64Imm(R8, 4);
+                    x.Add64Imm(RBX, 4);
+                    x.Sub32Imm(R9, 4);
+                    x.Cmp32Imm(R9, 4);
+                    x.PatchRel32(x.JgeRel32Placeholder(), four);
+                    x.Test32RegReg(R9, R9);
+                    int filled = x.JzRel32Placeholder();
+                    Here(x, few);
                     int fill = x.Position;
                     x.MovMem64BaseIndexScale8Disp32(RDX, RCX, 0, RBX);
                     x.MovMem8Imm8BaseIndex(R8, RCX, 0);
@@ -137,6 +167,7 @@ namespace PX86.PS2Emulator.HWController
                     x.Add32Imm(RCX, 1);
                     x.Sub32Imm(R9, 1);
                     x.PatchRel32(x.JnzRel32Placeholder(), fill);
+                    Here(x, filled);
                     // The rest, from slot 0.
                     x.MovReg32Reg32(RAX, RSI);
                     x.Shl64Imm(RAX, 4);

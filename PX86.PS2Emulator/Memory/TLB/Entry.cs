@@ -27,6 +27,8 @@ namespace PX86.PS2Emulator.Memory
             // RAMs (main RAM's for every page no other code-cached RAM backs, as the
             // store's own backing choice defaulted). Lives in the entry's padding.
             [FieldOffset(20)] public byte* icache;
+            // The IOP's table: the backing less vBase, so [bias + address] is the byte (0 = unmapped).
+            [FieldOffset(20)] public byte* bias;
             // A watched page's bitmaps (RAM_TYPE_WATCH_*): their byte offset in the watch pool
             // (Debugger MemoryWatches). Lives in the entry's padding.
             [FieldOffset(28)] public int watchSlot;

@@ -7,53 +7,43 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         public static class X86BlockEmitter
         {
             private const int BaseFrameBytes = 40;
-            // Translation reuse caches the authoritative MapEntry* itself rather than
-            // copying mem32/vBase/size/ramType into four parallel arrays.  The TLB map
-            // backing is stable for the native-chain lifetime (RBP points at the same
-            // table), so a cached entry pointer remains valid until the guest base GPR
-            // is invalidated.  Reading the entry fields on a hit is both shorter and
-            // avoids four stores every time a new mapping is seeded.
-            private const int ResolvedMapEntryBase = BaseFrameBytes;
-            private const int ResolvedMapEntryStride = 8;
-            internal const int ResolvedFrameBytes = ResolvedMapEntryBase + (32 * ResolvedMapEntryStride); // 296
 
             // Preserve Windows x64 call alignment for standalone blocks.  The optional
             // RBP save changes the push parity, so the TLB-map form needs one extra qword.
-            private static int FrameBytes(X64RegPlan p) => p.UseTlbMapBase ? ResolvedFrameBytes + 8 : ResolvedFrameBytes;
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public static void LoadResolvedMapEntry(X64Emitter x, int gpr, X64Reg dst) =>
-                x.Mov64(dst, X64Reg.RSP, ResolvedMapEntryBase + ((gpr & 31) * ResolvedMapEntryStride));
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public static void StoreResolvedMapEntry(X64Emitter x, int gpr, X64Reg src) =>
-                x.MovMem64(X64Reg.RSP, ResolvedMapEntryBase + ((gpr & 31) * ResolvedMapEntryStride), src);
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public static void ClearResolvedMemoryBase(X64Emitter x, int gpr) =>
-                x.MovMem64Imm32(X64Reg.RSP, ResolvedMapEntryBase + ((gpr & 31) * ResolvedMapEntryStride), 0);
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            internal static void EmitClearAllResolvedMemorySlots(X64Emitter x)
-            {
-                x.Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
-                for (int reg = 0; reg < 32; reg++)
-                    x.MovMem64(X64Reg.RSP, ResolvedMapEntryBase + reg * ResolvedMapEntryStride, X64Reg.RAX);
-            }
+            private static int FrameBytes(X64RegPlan p) => p.UseTlbMapBase ? BaseFrameBytes + 8 : BaseFrameBytes;
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             internal static void EmitRetireCount(X64Emitter x, X64RegPlan p)
             {
                 // IOP execution uses one COUNT cycle per successful instruction.
-                // Chain mode keeps COUNT live in R15D for the entire invocation;
-                // standalone blocks retain the architectural-memory path.
+                p.PendingCount++;
+            }
+
+            // Adds the retired instructions not yet in COUNT, on this path only: the other
+            // paths out of here still owe them. Chain mode keeps COUNT live in R15D for the
+            // entire invocation; standalone blocks work on the architectural memory.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void EmitPendingCount(X64Emitter x, X64RegPlan p, int sign = 1)
+            {
+                if (p.PendingCount == 0)
+                    return;
                 if (p.CompileMode == X86CompileMode.Chain)
-                    x.Add32Imm(p.Count, 1);
+                    x.Add32Imm(p.Count, p.PendingCount * sign);
                 else
-                    x.AddMem32Imm8(p.CPrBase, X64RegPlan.CprOffset(9), 1);
+                    x.AddMem32Imm32(p.CPrBase, X64RegPlan.CprOffset(9), p.PendingCount * sign);
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            internal static void EmitFlushCount(X64Emitter x, X64RegPlan p)
+            {
+                EmitPendingCount(x, p);
+                p.PendingCount = 0;
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             internal static void EmitPublishCount(X64Emitter x, X64RegPlan p)
             {
+                EmitPendingCount(x, p);
                 if (p.CompileMode == X86CompileMode.Chain)
                     x.MovMem32(p.CPrBase, X64RegPlan.CprOffset(9), p.Count);
             }
@@ -63,6 +53,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (p.CompileMode == X86CompileMode.Chain)
                     x.Mov32(p.Count, p.CPrBase, X64RegPlan.CprOffset(9));
+                EmitPendingCount(x, p, -1);
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -92,25 +83,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     x.MovReg64Imm64(p.CPrBase, (long)iop.CPrPtr);
                     x.MovReg64Imm64(p.IsBranchingBase, (long)iop.runState);
                     if (p.UseTlbMapBase) x.MovReg64Imm64(p.TlbMapBase, (long)iop.tlbMapTablePtr);
-                }
-
-                // Standalone blocks own a fresh frame and must seed their selected
-                // translation slots. Chain blocks share one persistent RunX86Chain frame;
-                // its slots are cleared once at chain entry and then survive across native
-                // block handoffs. Every cache hit is range-validated before use.
-                if (p.CompileMode == X86CompileMode.Standalone)
-                {
-                    uint reuseMask = p.MemoryResolveCacheMask;
-                    if (reuseMask != 0)
-                    {
-                        x.Xor32RegReg(X64Reg.RAX, X64Reg.RAX);
-                        while (reuseMask != 0)
-                        {
-                            int reg = System.Numerics.BitOperations.TrailingZeroCount(reuseMask);
-                            x.MovMem64(X64Reg.RSP, ResolvedMapEntryBase + reg * ResolvedMapEntryStride, X64Reg.RAX);
-                            reuseMask &= reuseMask - 1;
-                        }
-                    }
                 }
             }
 
@@ -147,8 +119,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
                 toFinish.Add(x.JgeRel32Placeholder());
                 x.MovReg64Imm64(X64Reg.RDI, entryPtr);
-                x.Movzx32FromMem8(X64Reg.RAX, X64Reg.RDI, EntryCacheValid);
-                x.Test32RegReg(X64Reg.RAX, X64Reg.RAX);
+                x.CmpMem8Imm8(X64Reg.RDI, EntryCacheValid, 0);
                 toLoop.Add(x.JzRel32Placeholder());
                 x.Mov64(X64Reg.RAX, X64Reg.RDI, EntryDelegate);
                 x.Test64RegReg(X64Reg.RAX, X64Reg.RAX);
@@ -182,8 +153,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 var toLoop = new List<int>(2);
                 x.Cmp32(X64Reg.R15, X64Reg.R13, 11 * 4);
                 shared.Add(x.JzRel32Placeholder());
-                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsParked);
-                x.Test32RegReg(X64Reg.RDX, X64Reg.RDX);
+                x.CmpMem8Imm8(X64Reg.R14, RunStateIsParked, 0);
                 shared.Add(x.JnzRel32Placeholder());
                 x.MovMem32Imm32(X64Reg.R14, RunStateGlobalIndex, targetIndex);
                 EmitLinkTail(x, entryPtr, toFinish, toLoop);
@@ -202,18 +172,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.Cmp32(X64Reg.R15, X64Reg.R13, 11 * 4);
                 int shared = x.JzRel32Placeholder();
                 x.MovMem32Imm32(X64Reg.R14, RunStateGlobalIndex, targetIndex);
-                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStateIsInterrupted);
-                x.Test32RegReg(X64Reg.RDX, X64Reg.RDX);
-                int skipPolling = x.JnzRel32Placeholder();
+                x.CmpMem8Imm8(X64Reg.R14, RunStateIsInterrupted, 0);
+                int keepPolling = x.JnzRel32Placeholder();
                 x.Movzx32FromMem8(X64Reg.RDX, X64Reg.RDI, ICacheOwnersAndFlagsOffset);
                 x.And32Imm(X64Reg.RDX, (int)global::PX86.PS2Emulator.IOP.IOP.JitICacheEntry.FlagPolling);
                 x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
-                x.PatchRel32(skipPolling, x.Position);
-                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStatePollingMode);
+                int pollingKnown = x.Position;
                 x.MovMem8FromReg8(X64Reg.R14, RunStateWasPolling, X64Reg.RDX);
                 x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcCtrl);
-                x.Mov32(X64Reg.RDX, X64Reg.RAX, 0);
-                x.Test32Imm(X64Reg.RDX, 1);
+                x.TestMem32Imm(X64Reg.RAX, 0, 1);
                 int noExternalCtrl = x.JzRel32Placeholder();
                 x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcStat);
                 x.Mov32(X64Reg.RDX, X64Reg.RAX, 0);
@@ -221,10 +188,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.And32(X64Reg.RDX, X64Reg.RAX, 0);
                 int external = x.JnzRel32Placeholder();
                 x.PatchRel32(noExternalCtrl, x.Position);
-                x.Mov32(X64Reg.RDX, X64Reg.R13, 13 * 4);
-                x.And32Imm(X64Reg.RDX, unchecked((int)~0x00000400u));
-                x.MovMem32(X64Reg.R13, 13 * 4, X64Reg.RDX);
+                x.AndMem32Imm32(X64Reg.R13, 13 * 4, unchecked((int)~0x00000400u));
                 EmitLinkTail(x, entryPtr, toFinish, toLoop);
+
+                // While an interrupt is being served the mode stays what it was.
+                x.PatchRel32(keepPolling, x.Position);
+                x.Movzx32FromMem8(X64Reg.RDX, X64Reg.R14, RunStatePollingMode);
+                x.PatchRel32(x.JmpRel32Placeholder(), pollingKnown);
 
                 x.PatchRel32(external, x.Position);
                 x.MovReg64Imm64(X64Reg.RDI, entryPtr);
@@ -269,6 +239,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 int epilogue = x.Position;
                 x.PatchEpiloguePatches(epilogue);
+                EmitPendingCount(x, p);
                 if (p.CompileMode == X86CompileMode.Chain)
                 {
                     // The dedicated normal linker publishes the successor directly from
@@ -280,7 +251,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 {
                     EmitPublishGlobalIndex(x, p, endIndex);
                     EmitWriteIsBranching(x, p, 0);
-                    EmitReturnBlock(x, p, result);
+                    x.MovEaxImm32(result);
+                    EmitLeave(x, p);
                 }
             }
 
@@ -289,6 +261,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 int epilogue = x.Position;
                 x.PatchEpiloguePatches(epilogue);
+                EmitPendingCount(x, p);
 
                 if (p.CompileMode == X86CompileMode.Chain &&
                     (uint)targetIndex < (uint)p.ICacheCount)
@@ -311,12 +284,14 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // exactly their existing behavior.
                 EmitPublishGlobalIndex(x, p, targetIndex);
                 EmitWriteIsBranching(x, p, 3);
-                EmitReturnBlock(x, p, 0);
+                x.MovEaxImm32(0);
+                EmitLeave(x, p);
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             public static void EmitVerticalBlockExitBlock(X64Emitter x, X64RegPlan p, int endIndex, int result)
             {
+                EmitPendingCount(x, p);
                 if (p.CompileMode == X86CompileMode.Chain)
                 {
                     int targetIndex = endIndex + 1;
@@ -341,7 +316,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // contract.
                 EmitPublishGlobalIndex(x, p, endIndex);
                 EmitWriteIsBranching(x, p, 4);
-                EmitReturnBlock(x, p, result);
+                x.MovEaxImm32(result);
+                EmitLeave(x, p);
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -404,8 +380,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 x.PatchRel32(doneVector, x.Position);
                 EmitWriteIsBranching(x, p, 5);
-                EmitRetireCount(x, p);
+                p.PendingCount++;
                 EmitRegisterJumpExitBlock(x, p);
+                p.PendingCount--;
             }
 
             // Publish a compile-time-constant register-jump target into the pinned
@@ -448,6 +425,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             public static void EmitReturnEaxBlock(X64Emitter x, X64RegPlan p)
+            {
+                EmitPendingCount(x, p);
+                EmitLeave(x, p);
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static void EmitLeave(X64Emitter x, X64RegPlan p)
             {
                 if (p.CompileMode == X86CompileMode.Chain)
                 {

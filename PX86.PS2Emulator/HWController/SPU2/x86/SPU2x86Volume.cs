@@ -27,9 +27,9 @@ namespace PX86.PS2Emulator.HWController
             // Entire sweep uses volatile GPRs only. This is called twice for every voice
             // every sample, so touching R12-R14 here would force six save/restore
             // instructions around every SampleVoice call.
-            x.Movzx32FromMem16(RAX, RCX, regOffset);
-            x.Test32Imm(RAX, 0x8000);
+            x.TestMem8Imm8(RCX, regOffset + 1, 0x80);
             toDone.Add(x.JzRel32Placeholder());
+            x.Movzx32FromMem16(RAX, RCX, regOffset);
 
             // R10=shift, R11=signed step seed, R8=counter increment, R9=level step.
             x.MovReg32Reg32(R10, RAX);

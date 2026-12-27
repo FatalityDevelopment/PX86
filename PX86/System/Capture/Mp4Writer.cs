@@ -68,7 +68,7 @@ internal sealed class Mp4Writer : ICaptureOutput
     private readonly bool audio;
     private uint sequence;
     private byte[]? pending;
-    private long lastVideo;
+    private long lastVideo, soundEnd, lengthAt;
     private bool lastKey;
 
     internal Mp4Writer(string path, int width, int height, int fps, byte[] config, bool audio = true)
@@ -127,6 +127,7 @@ internal sealed class Mp4Writer : ICaptureOutput
         Track(false);
         if (audio) Track(true);
         long mvex = Begin("mvex");
+        long mehd = Begin("mehd"); U32(1u << 24); lengthAt = box.Position; Zero(8); End(mehd);
         for (uint id = 1; id <= (audio ? 2 : 1); id++)
         {
             long trex = Begin("trex");
@@ -193,9 +194,15 @@ internal sealed class Mp4Writer : ICaptureOutput
         U32(0); U32(length); U32((uint)data.Length); U32(key ? 0x02000000u : 0x01010000u);
         End(trun); End(traf); End(moof);
         Patch(offset, (uint)box.Position + 8);
-        U32((uint)data.Length + 8); Type("mdat");
+        // Windows ends the file at a header that lies across a 512 KB mark: fill up to the mark instead.
+        int header = (int)box.Position + 8;
+        long end = file.Position + header + data.Length;
+        int fill = (int)(-end & 0x7FFFF);
+        if (fill >= header) fill = 0;
+        U32((uint)(data.Length + fill) + 8); Type("mdat");
         Flush();
         file.Write(data);
+        for (; fill > 0; fill--) file.WriteByte(0);
         if (id == 1 && key) file.Flush();
     }
 
@@ -206,10 +213,24 @@ internal sealed class Mp4Writer : ICaptureOutput
         lastKey = key;
         lastVideo = time;
     }
-    public void Audio(byte[] sample, long time) => Fragment(2, sample, time, 1024, true);
+    public void Audio(byte[] sample, long time)
+    {
+        Fragment(2, sample, time, 1024, true);
+        soundEnd = time + 1024;
+    }
     public void Dispose()
     {
-        try { if (pending != null) Fragment(1, pending, lastVideo, (uint)duration, lastKey); }
+        // The last picture stays until the sound ends.
+        try
+        {
+            if (pending == null) return;
+            long last = Math.Max(duration, soundEnd - lastVideo);
+            Fragment(1, pending, lastVideo, (uint)last, lastKey);
+            Span<byte> length = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64BigEndian(length, lastVideo + last);
+            file.Position = lengthAt;
+            file.Write(length);
+        }
         finally { file.Dispose(); box.Dispose(); }
     }
 }

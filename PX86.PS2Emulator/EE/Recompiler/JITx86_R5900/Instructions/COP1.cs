@@ -198,7 +198,7 @@ namespace PX86.PS2Emulator.EE
             x.Mov32(p.T0, p.FPrBase, p.FprOffsetFromBase(op.Fs << FprShift));
             x.And32Imm(p.T0, 0x7FFFFFFF);
             x.MovMem32(p.FPrBase, p.FprOffsetFromBase(op.Fd << FprShift), p.T0);
-            ClearFcr31(x, p, FpuFlagO | FpuFlagU);
+            if (!p.FpuFlagsDead) ClearFcr31(x, p, FpuFlagO | FpuFlagU);
             return true;
         }
 
@@ -223,7 +223,7 @@ namespace PX86.PS2Emulator.EE
             x.Mov32(p.T0, p.FPrBase, p.FprOffsetFromBase(op.Fs << FprShift));
             x.Xor32Imm(p.T0, unchecked((int)0x80000000u));
             x.MovMem32(p.FPrBase, p.FprOffsetFromBase(op.Fd << FprShift), p.T0);
-            ClearFcr31(x, p, FpuFlagO | FpuFlagU);
+            if (!p.FpuFlagsDead) ClearFcr31(x, p, FpuFlagO | FpuFlagU);
             return true;
         }
 
@@ -587,7 +587,7 @@ namespace PX86.PS2Emulator.EE
             if (max) x.Cmovg32RegReg(p.T2, p.T0); else x.Cmovl32RegReg(p.T2, p.T0);
             x.PatchRel32(done, x.Position);
             x.MovMem32(p.FPrBase, p.FprOffsetFromBase(op.Fd << FprShift), p.T2);
-            ClearFcr31(x, p, FpuFlagO | FpuFlagU);
+            if (!p.FpuFlagsDead) ClearFcr31(x, p, FpuFlagO | FpuFlagU);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1014,7 +1014,8 @@ namespace PX86.PS2Emulator.EE
             x.Lea32BaseIndexDisp(t2, t0, t0, 0x01000000);
             x.Shr32Imm(t2, 25);
             int exceptional = x.JzRel32Placeholder();
-            x.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~ClearMask));
+            if (!p.FpuFlagsDead)
+                x.AndMem32Imm32(fcrBase, fcr31, unchecked((int)~ClearMask));
             int done = x.Position;
             x.MovMem32(resultBase, resultDisp, t0);
             x.AddColdPath(exceptional, c =>

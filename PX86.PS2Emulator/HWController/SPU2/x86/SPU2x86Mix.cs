@@ -106,7 +106,6 @@ namespace PX86.PS2Emulator.HWController
         private static void EmitMixOneCore(X64Emitter x, SPU2 spu,
             int sampleVoiceOffset, int coreId)
         {
-            long runtimeBase = (long)spu.RuntimeState;
             long regsBase = (long)spu.REGS8;
             long ramBase = (long)spu.SPU_RAM8;
             long coreState = (long)(spu.CoreStates + coreId);
@@ -126,93 +125,94 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(R13, voiceBase);
             x.MovReg64Imm64(R14, voiceRegsBase);
 
+            // Stopped voices run straight through; the sampled ones follow the loop. RDX = 0
+            // from one voice to the next.
+            var sampled = new System.Collections.Generic.List<int>[SPU2Core.VoiceCount];
+            var resume = new int[SPU2Core.VoiceCount];
+            x.Xor32RegReg(RDX, RDX);
             for (int i = 0; i < SPU2Core.VoiceCount; i++)
             {
+                int state = i * 0xC0, regs = i * 0x10;
                 // A stopped voice between block crossings, neither volume sweeping, its pitch
                 // its own: what SampleVoice does for it is these stores and the cursor.
-                var sampled = new System.Collections.Generic.List<int>();
-                x.Mov32(RAX, R13, VoiceOffset.Flags);
-                x.Test32Imm(RAX, Spu2VoiceState.FlagHitIrqAddress | Spu2VoiceState.FlagKeyOn |
-                    Spu2VoiceState.FlagEndReached | Spu2VoiceState.FlagModulated);
-                sampled.Add(x.JnzRel32Placeholder());
-                x.Mov32(RAX, R13, VoiceOffset.Phase);
+                sampled[i] = new System.Collections.Generic.List<int>();
+                x.TestMem8Imm8(R13, state + VoiceOffset.Flags, Spu2VoiceState.FlagHitIrqAddress |
+                    Spu2VoiceState.FlagKeyOn | Spu2VoiceState.FlagEndReached | Spu2VoiceState.FlagModulated);
+                sampled[i].Add(x.JnzRel32Placeholder());
+                x.Mov32(RAX, R13, state + VoiceOffset.Phase);
                 x.Cmp32Imm(RAX, PhaseEnd);
                 int stopped = x.JeRel32Placeholder();
-                x.Cmp32Imm(RAX, PhaseOff);
-                sampled.Add(x.JnzRel32Placeholder());
+                x.Test32RegReg(RAX, RAX);
+                sampled[i].Add(x.JnzRel32Placeholder());
                 x.PatchRel32(stopped, x.Position);
-                x.Movzx32FromMem16(RAX, R13, VoiceOffset.VolLReg);
-                x.Movzx32FromMem16(RCX, R13, VoiceOffset.VolRReg);
-                x.Or32RegReg(RAX, RCX);
-                x.Test32Imm(RAX, 0x8000);
-                sampled.Add(x.JnzRel32Placeholder());
-                x.Mov32(R8, R13, VoiceOffset.Counter);
+                x.TestMem8Imm8(R13, state + VoiceOffset.VolLReg + 1, 0x80);
+                sampled[i].Add(x.JnzRel32Placeholder());
+                x.TestMem8Imm8(R13, state + VoiceOffset.VolRReg + 1, 0x80);
+                sampled[i].Add(x.JnzRel32Placeholder());
+                x.Mov32(R8, R13, state + VoiceOffset.Counter);
                 x.Cmp32Imm(R8, 28 << 12);
-                sampled.Add(x.JaeRel32Placeholder());
-                x.Movzx32FromMem16(RAX, R14, RegPitch);
+                sampled[i].Add(x.JaeRel32Placeholder());
+                x.Movzx32FromMem16(RAX, R14, regs + RegPitch);
                 x.And32Imm(RAX, 0x3FFF);
                 x.Add32RegReg(R8, RAX);
-                x.MovMem32(R13, VoiceOffset.Counter, R8);
-                x.Xor32RegReg(RAX, RAX);
-                x.MovMem32(R13, VoiceOffset.OutX, RAX);
-                x.MovMem16FromReg16(R14, RegEnvx, RAX);
-                x.Mov32(RAX, R13, VoiceOffset.VolLValue);
-                x.MovMem16FromReg16(R14, RegVolxl, RAX);
-                x.Mov32(RAX, R13, VoiceOffset.VolRValue);
-                x.MovMem16FromReg16(R14, RegVolxr, RAX);
-                int voiceDone = x.JmpRel32Placeholder();
-                foreach (int j in sampled) x.PatchRel32(j, x.Position);
+                x.MovMem32(R13, state + VoiceOffset.Counter, R8);
+                x.MovMem32(R13, state + VoiceOffset.OutX, RDX);
+                x.MovMem16FromReg16(R14, regs + RegEnvx, RDX);
+                // VOLXL and VOLXR in one store.
+                x.MovdXmmFromMem32(0, R13, state + VoiceOffset.VolLValue);
+                x.PinsrwMem(0, R13, state + VoiceOffset.VolRValue, 1);
+                x.MovdStore(R14, regs + RegVolxl, 0);
+                resume[i] = x.Position;
+
+                if (i == 1 || i == 3)
+                    EmitVoiceTapWrite(x, ramBase, state, coreId, i);
+            }
+            int voicesDone = x.JmpRel32Placeholder();
+
+            for (int i = 0; i < SPU2Core.VoiceCount; i++)
+            {
+                int state = i * 0xC0, regs = i * 0x10;
+                foreach (int j in sampled[i]) x.PatchRel32(j, x.Position);
 
                 // SampleVoice(state, regs, noise, previousOut). Every call target is raw
                 // emitted x64. R13/R14 and all four accumulators are nonvolatile and the
                 // sample routine preserves them.
-                x.MovReg64Reg64(RCX, R13);
-                x.MovReg64Reg64(RDX, R14);
+                x.Lea64(RCX, R13, state);
+                x.Lea64(RDX, R14, regs);
                 x.Mov32(R8, RBP, noiseOff);
                 if (i == 0)
                     x.MovReg32Imm32(R9, int.MinValue);
                 else
-                    x.Mov32(R9, R13, VoiceOffset.OutX - 0xC0);
+                    x.Mov32(R9, R13, state + VoiceOffset.OutX - 0xC0);
 
                 EmitNativeCall(x, sampleVoiceOffset);
 
-                // A voice whose output is 0 adds 0 to every bus (sample * VOLX >> 15): most
-                // of the 48 are stopped, still sampled for their address, ENDX and IRQ.
-                x.Cmp32Imm(RAX, 0);
+                // A voice whose output is 0 adds 0 to every bus (sample * VOLX >> 15).
+                x.Test32RegReg(RAX, RAX);
                 int silent = x.JzRel32Placeholder();
 
-                // Four routing tests share one core-state base load. This is in the 2.3M
-                // voice-update/sec loop, so do not reload a 64-bit absolute pointer for
-                // every individual dry/wet test.
                 x.MovReg64Imm64(R10, coreState);
 
                 // left = sample * VOLXL >> 15
-                x.Movsx32FromMem16(R8, R14, RegVolxl);
+                x.Movsx32FromMem16(R8, R14, regs + RegVolxl);
                 x.Imul32RegReg(R8, RAX);
                 x.Sar32Imm(R8, 15);
                 EmitAccumulateGateLoaded(x, CoreVoiceDryL, 1 << i, RBX, R8);
                 EmitAccumulateGateLoaded(x, CoreVoiceWetL, 1 << i, RDI, R8);
 
                 // right = sample * VOLXR >> 15
-                x.Movsx32FromMem16(R8, R14, RegVolxr);
+                x.Movsx32FromMem16(R8, R14, regs + RegVolxr);
                 x.Imul32RegReg(R8, RAX);
                 x.Sar32Imm(R8, 15);
                 EmitAccumulateGateLoaded(x, CoreVoiceDryR, 1 << i, RSI, R8);
                 EmitAccumulateGateLoaded(x, CoreVoiceWetR, 1 << i, R12, R8);
                 x.PatchRel32(silent, x.Position);
 
-                EmitNativeEndx(x, regsBase, R13, coreId, i);
-                x.PatchRel32(voiceDone, x.Position);
-
-                if (i == 1 || i == 3)
-                    EmitVoiceTapWrite(x, regsBase, ramBase, runtimeBase, R13, coreId, i);
-
-                if (i != SPU2Core.VoiceCount - 1)
-                {
-                    x.Add64Imm(R13, 0xC0);
-                    x.Add64Imm(R14, 0x10);
-                }
+                EmitNativeEndx(x, regsBase, R13, state, coreId, i);
+                x.Xor32RegReg(RDX, RDX);
+                x.PatchRel32(x.JmpRel32Placeholder(), resume[i]);
             }
+            x.PatchRel32(voicesDone, x.Position);
 
             x.MovMem32(RBP, resultDryL, RBX);
             x.MovMem32(RBP, resultDryR, RSI);
@@ -233,9 +233,9 @@ namespace PX86.PS2Emulator.HWController
         }
 
         private static void EmitNativeEndx(X64Emitter x, long regsBase,
-            X64Reg stateReg, int coreId, int voice)
+            X64Reg stateReg, int stateOffset, int coreId, int voice)
         {
-            x.Mov32(R10, stateReg, VoiceOffset.Flags);
+            x.Mov32(R10, stateReg, stateOffset + VoiceOffset.Flags);
             x.Test32Imm(R10, Spu2VoiceState.FlagEndReached);
             int noEnd = x.JzRel32Placeholder();
 
@@ -249,67 +249,43 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem16FromReg16(R11, halfOff, RAX);
 
             x.And32Imm(R10, ~Spu2VoiceState.FlagEndReached);
-            x.MovMem32(stateReg, VoiceOffset.Flags, R10);
+            x.MovMem32(stateReg, stateOffset + VoiceOffset.Flags, R10);
             x.PatchRel32(noEnd, x.Position);
         }
 
-        private static void EmitVoiceTapWrite(X64Emitter x, long regsBase, long ramBase,
-            long runtimeBase, X64Reg stateReg, int coreId, int voice)
+        // OutX was stored by this frame, already 16 bits wide. EmitFrameTapIrq tests the address.
+        private static void EmitVoiceTapWrite(X64Emitter x, long ramBase, int stateOffset, int coreId, int voice)
         {
-            uint baseHalfword;
-            if (coreId == 0)
-                baseHalfword = voice == 1 ? 0x0400u : 0x0600u;
-            else
-                baseHalfword = voice == 1 ? 0x0C00u : 0x0E00u;
-
-            x.MovReg64Imm64(R10, runtimeBase);
-            x.Mov32(R8, R10, XR_OutPos);
-            x.Add32Imm(R8, (int)baseHalfword); // halfword address
-
-            EmitCheckMixerIrqHalfword(x, R8, regsBase, runtimeBase);
-
-            x.Mov32(R11, stateReg, VoiceOffset.OutX);
-            EmitClamp16(x, R11, RAX);
-            x.Shl32Imm(R8, 1);
-            x.And32Imm(R8, (int)SpuRamMask);
+            int baseHalfword = (coreId == 0 ? 0x0400 : 0x0C00) + (voice == 1 ? 0 : 0x0200);
+            x.Mov32(R8, RBP, XR_OutPos);
+            x.Mov32(R11, R13, stateOffset + VoiceOffset.OutX);
             x.MovReg64Imm64(R10, ramBase);
-            x.Add64RegReg(R10, R8);
-            x.MovMem16FromReg16(R10, 0, R11);
+            x.MovMem16BaseIndexScale2Disp32(R10, R8, baseHalfword * 2, R11);
         }
 
-        private static void EmitCheckMixerIrqHalfword(X64Emitter x, X64Reg addrReg,
-            long regsBase, long runtimeBase)
-        {
-            EmitCheckOneCoreExactIrq(x, addrReg, 0, Core0Attr, Core0IrqAddr,
-                regsBase, runtimeBase);
-            EmitCheckOneCoreExactIrq(x, addrReg, 1, Core1Attr, Core1IrqAddr,
-                regsBase, runtimeBase);
-        }
-
-        private static void EmitCheckOneCoreExactIrq(X64Emitter x, X64Reg addrReg,
-            int coreId, int attrOff, int irqOff, long regsBase, long runtimeBase)
+        // The frame writes one halfword at OutPos of each 0x200-halfword buffer from 0x400 up to
+        // 0x2000: one test per core covers all fourteen.
+        private static void EmitFrameTapIrq(X64Emitter x, long regsBase)
         {
             x.MovReg64Imm64(R10, regsBase);
-            x.Movzx32FromMem16(RAX, R10, attrOff);
-            x.Test32Imm(RAX, 0x0040);
-            int disabled = x.JzRel32Placeholder();
-
-            x.Movzx32FromMem16(R9, R10, irqOff);
-            x.Shl32Imm(R9, 16);
-            x.Movzx32FromMem16(RAX, R10, irqOff + 2);
-            x.Or32RegReg(R9, RAX);
-            x.And32Imm(R9, (int)SpuAddrMask);
-            x.Cmp32RegReg(R9, addrReg);
-            int noHit = x.JnzRel32Placeholder();
-
-            x.MovReg64Imm64(R10, runtimeBase);
-            x.Mov32(RAX, R10, XR_EventFlags);
-            x.Or32Imm(RAX, 1 << coreId);
-            x.MovMem32(R10, XR_EventFlags, RAX);
-
-            int done = x.Position;
-            x.PatchRel32(disabled, done);
-            x.PatchRel32(noHit, done);
+            for (int core = 0; core < 2; core++)
+            {
+                x.TestMem8Imm8(R10, core == 0 ? Core0Attr : Core1Attr, 0x40);
+                int disabled = x.JzRel32Placeholder();
+                x.Mov32(RAX, R10, core == 0 ? Core0IrqAddr : Core1IrqAddr);
+                x.Rol32Imm(RAX, 16);
+                x.And32Imm(RAX, (int)SpuAddrMask);
+                x.Sub32(RAX, RBP, XR_OutPos);
+                x.Test32Imm(RAX, 0x1FF);
+                int between = x.JnzRel32Placeholder();
+                x.Sub32Imm(RAX, 0x400);
+                x.Cmp32Imm(RAX, 0x1C00);
+                int outside = x.JaeRel32Placeholder();
+                x.OrMem32Imm32(RBP, XR_EventFlags, 1 << core);
+                x.PatchRel32(disabled, x.Position);
+                x.PatchRel32(between, x.Position);
+                x.PatchRel32(outside, x.Position);
+            }
         }
     }
 }

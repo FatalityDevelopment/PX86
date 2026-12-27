@@ -498,7 +498,7 @@ namespace PX86.XBOXEmulator.GPU
             int status = 0;
             int pending = consumer;
             frame = queuedFrames[pending];
-            if (!gameplayCapture.OverlayChanged && SameResidentScanout())
+            if (!gameplayCapture.NeedsPicture && SameResidentScanout())
             {
                 status = CollectPresentedSlots();
                 if (status < 0) return status;

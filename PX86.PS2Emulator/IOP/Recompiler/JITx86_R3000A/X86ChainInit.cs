@@ -141,14 +141,14 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static readonly int EntryIsBlockHead = EntryBlockHeadOffset();
         private static readonly int EntryIsBlockJit = EntryBlockJitOffset();
         private static readonly int EntryDelegate = EntryDelegateOffset();
-        // Shared RunX86Chain frame. 0..679 is the block-local ABI used by
-        // persistent resolved-map reuse and managed-call continuation slots.
-        private const int ChainOldBranchRsp = 688;   // dword: branch state snapshot carried across a native block
-        private const int ChainCountStartRsp = 692;  // dword
-        private const int ChainCycleLimitRsp = 696;  // qword
-        private const int ChainInterruptModeRsp = 704; // dword: 0 normal, 1 entry-parked
-        private const int ChainEntrySspRsp = 712;    // qword: shadow-stack pointer at entry (X64Emitter.EmitSaveShadowStack)
-        private const int ChainFrameBytes = 728;     // 8 mod 16
+        // Shared RunX86Chain frame. 0..47 is the block-local ABI: the callees' home space and
+        // the managed-call continuation slot.
+        private const int ChainOldBranchRsp = 48;   // dword: branch state snapshot carried across a native block
+        private const int ChainCountStartRsp = 52;  // dword
+        private const int ChainCycleLimitRsp = 56;  // qword
+        private const int ChainInterruptModeRsp = 64; // dword: 0 normal, 1 entry-parked
+        private const int ChainEntrySspRsp = 72;    // qword: shadow-stack pointer at entry (X64Emitter.EmitSaveShadowStack)
+        private const int ChainFrameBytes = 88;     // 8 mod 16
 
         private const int IopIntcStatIndex = (0x1070 & 0x0FFF) >> 2;
         private const int IopIntcMaskIndex = (0x1074 & 0x0FFF) >> 2;
@@ -269,10 +269,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             LoadPtr(x, X64Reg.RAX, CtxInstructionsRan);
             x.MovMem64(X64Reg.RAX, 0, X64Reg.RDX);
             x.MovMem32(X64Reg.RSP, ChainCountStartRsp, X64Reg.R15);
-
-            // Resolved mapping state is a chain-lifetime cache. Seed all mem32 slots
-            // once here; compiled blocks range-validate any non-zero slot before use.
-            X86BlockEmitter.EmitClearAllResolvedMemorySlots(x);
 
             // A reported suicide loop stops only when exception breaking is enabled.
             // Ordinary entry skips the flag check; parked checks

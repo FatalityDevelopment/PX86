@@ -11,6 +11,35 @@ CHANGED
   PlayStation 2
     - The main processor's recompiler produces shorter code: 3 to 5% fewer
       instructions for the same work.
+    - Floating-point math on the main processor clears its status flags
+      only where something can read them.
+    - The I/O processor's recompiler produces shorter code for memory access.
+    - The vector unit's recompiler works out result flags only where
+      something can read them.
+    - The sound chip needs 10 to 25% less time for every sample, with the
+      same output. Its reverb takes about half as long.
+    - Triangles that read back the very pixels they draw over are drawn
+      together instead of one by one. Scenes made of many of them run up to
+      40% faster.
+    - Fewer separate draws for the graphics card, and quicker drawing of
+      sprites.
+    - Less work on the graphics thread when a game keeps switching back and
+      forth between the same drawing settings.
+    - Less work for the graphics card at high render sizes: depth that no
+      drawing touches is no longer copied back and forth. Scenes that did
+      this a lot run about 10% faster at 4K.
+    - Effects that copy the picture in narrow strips no longer wait after
+      every strip: about 10% faster at 4K where they are used a lot.
+
+FIXED
+
+  General
+    - Recordings stood still while a game showed a picture that did not change
+      or made no sound, so they ended early or missed that part. They now go
+      on until recording stops, also when started on a still picture.
+    - Some recordings stopped early in Windows' video player, although the
+      rest was in the file.
+    - Recordings now show their length in Explorer and in video players.
 
 
 ================================================================================

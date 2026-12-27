@@ -207,6 +207,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             public int Bits;
             public int FaultIndex;
             public int ExceptionCode;
+            public int PendingCount;
+            // The load's value is taken from EAX by what follows it.
+            public bool Hot;
         }
 
         public readonly DeferredMemoryPath[] DeferredMemoryPaths = new DeferredMemoryPath[1024];
@@ -265,6 +268,31 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             RexBaseIndex(true, dst, index, baseReg, false);
             U8(0x8D);
             ModRmBaseIndex(Low3(dst), baseReg, index, 0, 2);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Mov64BaseIndex(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            RexBaseIndex(true, dst, index, baseReg, false);
+            U8(0x8B);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Sub32BaseIndex(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            RexBaseIndex(false, dst, index, baseReg, false);
+            U8(0x2B);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void CmpMem32Imm8BaseIndex(X64Reg baseReg, X64Reg index, int disp, sbyte imm)
+        {
+            RexBaseIndex(false, X64Reg.RAX, index, baseReg, false);
+            U8(0x83);
+            ModRmBaseIndex(7, baseReg, index, disp);
+            U8((byte)imm);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

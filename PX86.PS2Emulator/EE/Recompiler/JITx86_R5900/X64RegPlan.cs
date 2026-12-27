@@ -183,6 +183,9 @@ namespace PX86.PS2Emulator.EE
         // The bank remains authoritative; only redundant operand normalization is
         // omitted. Knowledge is discarded at non-linear entries like the GPR cache.
         public uint FpuNormalizedMask;
+        // O and U of the COP1 instruction being emitted are cleared by a later one before anything
+        // can read them.
+        public bool FpuFlagsDead;
         public bool FAccNormalized;
         public int FpuNormalizedProducer = -1;
         // Chain-only normalized COP1 operand cache in XMM7/XMM8. The FPR bank
@@ -418,6 +421,7 @@ namespace PX86.PS2Emulator.EE
             GprCacheWantMask = 0xFFFFFFFFu;
             GprCacheNearMask = 0xFFFFFFFFu;
             FpuNormalizedMask = 0;
+            FpuFlagsDead = false;
             FAccNormalized = false;
             FpuNormalizedProducer = -1;
             FpuOperandCacheGuest[0] = -1;

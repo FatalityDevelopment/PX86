@@ -14,7 +14,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 {
     public static unsafe partial class JITx86_R3000A
     {
-        public static long MemoryBaseReuseCompileCount;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         public delegate int BlockDelegateX86();
 
@@ -43,6 +42,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         internal const int TlbMapEntryMem16Offset = 12;
         internal const int TlbMapEntryMem32Offset = 12;
         internal const int TlbMapEntryMem64Offset = 12;
+        internal static readonly int TlbMapEntryBiasOffset = (int)Marshal.OffsetOf<PX86.PS2Emulator.Memory.TLB.MapEntry>(nameof(PX86.PS2Emulator.Memory.TLB.MapEntry.bias));
         internal static readonly int TlbMapEntrySize = sizeof(PX86.PS2Emulator.Memory.TLB.MapEntry);
 
         private static readonly object TraceLock = new object();
@@ -652,6 +652,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             p.ICacheBasePtr = (long)iop.JitICache;
             p.ICacheCount = cache.Count;
             p.EmittingDelaySlot = true;
+            p.UseTlbMapBase = true;
             X64Emitter x = _pendingDelayEmitter ??= new X64Emitter();
             x.Reset();
             X86BlockEmitter.EmitInitBlock(x, p, iop);
@@ -1928,8 +1929,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         {
             x.Mov32(X64Reg.RCX, p.GPrBase, Gpr(31));
             EmitRegisterJumpResolve(x, p, X64Reg.RCX, endIndex);
-            X86BlockEmitter.EmitRetireCount(x, p);
+            p.PendingCount++;
             X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
+            p.PendingCount--;
         }
 
         private static void EmitHleRedirectExitBlock(X64Emitter x, X64RegPlan p, int endIndex)
@@ -1939,8 +1941,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // managed runner and native chain consume the normal handoff fields.
             x.Mov32(X64Reg.RCX, p.IsBranchingBase, RunStateRedirectAddress);
             EmitRegisterJumpResolve(x, p, X64Reg.RCX, endIndex);
-            X86BlockEmitter.EmitRetireCount(x, p);
+            p.PendingCount++;
             X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
+            p.PendingCount--;
         }
 
         private static void EmitLinkWrite(X64Emitter x, X64RegPlan p, int linkReg, int instructionIndex)
@@ -2059,11 +2062,18 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // Against $zero the other register is compared in place.
                     if ((op.Rs & 31) == 0 || (op.Rt & 31) == 0)
                     {
-                        x.CmpMem32Imm8(p.GPrBase, X64RegPlan.GprOffset(((op.Rs & 31) == 0 ? op.Rt : op.Rs) & 31), 0);
+                        int other = ((op.Rs & 31) == 0 ? op.Rt : op.Rs) & 31;
+                        if (p.HotIn == other) x.Test32RegReg(p.T0, p.T0);
+                        else x.CmpMem32Imm8(p.GPrBase, X64RegPlan.GprOffset(other), 0);
                         return x.JeRel32Placeholder();
                     }
-                    x.Mov32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rs & 31));
-                    x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rt & 31));
+                    if (p.HotIn == (op.Rt & 31))
+                        x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rs & 31));
+                    else
+                    {
+                        LoadGprT0(x, p, op.Rs);
+                        x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rt & 31));
+                    }
                     return x.JeRel32Placeholder();
 
                 case global::PX86.R3000A.OpIndexes.ASM_BNE:
@@ -2071,11 +2081,18 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // Against $zero the other register is compared in place.
                     if ((op.Rs & 31) == 0 || (op.Rt & 31) == 0)
                     {
-                        x.CmpMem32Imm8(p.GPrBase, X64RegPlan.GprOffset(((op.Rs & 31) == 0 ? op.Rt : op.Rs) & 31), 0);
+                        int other = ((op.Rs & 31) == 0 ? op.Rt : op.Rs) & 31;
+                        if (p.HotIn == other) x.Test32RegReg(p.T0, p.T0);
+                        else x.CmpMem32Imm8(p.GPrBase, X64RegPlan.GprOffset(other), 0);
                         return x.JnzRel32Placeholder();
                     }
-                    x.Mov32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rs & 31));
-                    x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rt & 31));
+                    if (p.HotIn == (op.Rt & 31))
+                        x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rs & 31));
+                    else
+                    {
+                        LoadGprT0(x, p, op.Rs);
+                        x.Cmp32(p.T0, p.GPrBase, X64RegPlan.GprOffset(op.Rt & 31));
+                    }
                     return x.JnzRel32Placeholder();
 
                 case global::PX86.R3000A.OpIndexes.ASM_BGEZ:

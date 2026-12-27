@@ -204,6 +204,9 @@ namespace PX86
             private bool primed;
             private bool initialized;
 
+            private int captured, lastWrite;
+            private long silentFrames, silentTime;
+
             // Resampler: output lies between frames a and b at fraction phase.
             private bool haveFrames;
             private double phase;
@@ -297,6 +300,22 @@ namespace PX86
                 rate = speed = next;
             }
 
+            // A console can run without making sound: the media clock then follows the silence played.
+            private void CountSilence(int write, int frames)
+            {
+                if (write != lastWrite)
+                {
+                    lastWrite = write;
+                    silentFrames = silentTime = 0;
+                    return;
+                }
+                silentFrames += frames;
+                if (silentFrames < SampleRate / 4) return;
+                long time = silentFrames * 48000 / SampleRate;
+                Interlocked.Add(ref owner.captureBase, time - silentTime);
+                silentTime = time;
+            }
+
             private bool NextFrame(ref int read, int write, out float left, out float right)
             {
                 if (!haveFrames)
@@ -362,8 +381,13 @@ namespace PX86
                 FollowTurbo(write, sampleCount / 2);
                 if (AudioTap.Reading && available > 0) AudioTap.Write(owner.samples, read, write, SampleRate);
                 if (GameConsole.Recorder.Active && available > 0)
-                    GameConsole.Recorder.Audio(owner.samples, read, write, SampleRate, owner.captureBase,
+                {
+                    int from = unchecked(captured - read) > 0 && unchecked(write - captured) >= 0 ? captured : read;
+                    GameConsole.Recorder.Audio(owner.samples, from, write, SampleRate, owner.captureBase,
                         owner.Muted ? 0 : owner.Volume / 3276800f);
+                    captured = write;
+                }
+                CountSilence(write, sampleCount / 2);
 
                 // Bound host-device latency without disturbing the emulated DSP timeline.
                 if (available > maximumQueuedFrames)

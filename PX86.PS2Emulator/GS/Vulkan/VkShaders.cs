@@ -1639,6 +1639,15 @@ void main()
             discard;
     }
 
+#ifdef GS_OWN_TEXEL
+    // Every fragment samples the pixel it writes (batchOwnPixels): one read of the target
+    // inside the critical section is both the texel and the destination.
+    ivec2 pix = ivec2(gl_FragCoord.xy);
+    bool keep = true;
+    beginInvocationInterlockARB();
+    vec4 dst = imageLoad(u_target, pix);
+    c = ApplyGsTfx(v_color, vec4(dst.rgb, dst.a * (255.0 / 128.0)));
+#else
     if ((u_clamp.w & 1u) != 0u) // textured
     {
         vec2 uvTexel;
@@ -1741,6 +1750,7 @@ void main()
         }
         c = ApplyGsTfx(v_color, tex);
     }
+#endif
 
     c = ApplyAa1Coverage(c);
 
@@ -1772,20 +1782,30 @@ void main()
             afailFragment = !pass;
         else
 #endif
+#ifdef GS_OWN_TEXEL
+        keep = pass == (mode != 2u);
+#else
         if (mode == 0u) { if (!pass) discard; }
         else if (mode == 1u) { if (!pass) discard; }
         else { if (pass) discard; }
+#endif
     }
 
+#ifndef GS_OWN_TEXEL
     ivec2 pix = ivec2(gl_FragCoord.xy);
+#endif
     bool needDst = (u_blend2.y & 1u) != 0u;
+#ifndef GS_OWN_TEXEL
     vec4 dst = vec4(0.0);
+#endif
 #ifdef GS_INTERLOCK
     // From here to the store, one fragment of this pixel at a time, in primitive order.
     // No discard inside: a rejected fragment only skips its store.
+#ifndef GS_OWN_TEXEL
     beginInvocationInterlockARB();
     dst = imageLoad(u_target, pix);
     bool keep = true;
+#endif
     // The Z that split batches wrote here and the depth buffer does not hold yet (tagged with
     // their number), tested as the GS tests it -- the fixed-function early test already passed
     // the Z from before them, which every Z they write can only advance from.

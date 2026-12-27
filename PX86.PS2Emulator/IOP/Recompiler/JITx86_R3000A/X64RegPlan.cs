@@ -30,32 +30,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             public long NormalChainLinkPtr;
             public long StaticBranchChainLinkPtr;
             public bool UseTlbMapBase;
-            public uint MemoryResolveCacheMask;
-            public uint MemoryBaseCompileSeenMask;
             // Compiler-only: an architectural GPR whose write-through value is still
             // present in T0 (RAX). Never defer the architectural backing write.
             // Reset at control-flow joins and for any emitter that may clobber T0.
             public int HotAluGpr;
-            public bool AllowHotAluReuse;
-            // Only used by the direct-RAM-load guard grouping in the block builder.
-            // Ordinary accesses must always test CP0 Status bit 16 individually.
+            // What HotAluGpr was when the instruction being emitted started: its sources may
+            // take it from T0, and it sets HotAluGpr again if T0 holds a GPR when it ends.
+            public int HotIn;
+            // Inside a straight run of accesses whose first one tested CP0 Status bit 16.
             public bool OmitIsolatedModeGuard;
-            public bool DeferDirectLoadCount;
-            public readonly int[] MemoryBaseUses = new int[32];
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public bool NoteMemoryBaseCompileAccess(int reg)
-            {
-                reg &= 31;
-                if (reg == 0) return false;
-                uint bit = 1u << reg;
-                bool seen = (MemoryBaseCompileSeenMask & bit) != 0;
-                MemoryBaseCompileSeenMask |= bit;
-                return seen;
-            }
-
-            public void KillMemoryBaseCompileReuse(uint mask) => MemoryBaseCompileSeenMask &= ~mask;
-
+            // Emitting the copy of such a run for isolated cache mode: accesses do nothing.
+            public bool IsolatedCopy;
+            // Instructions retired but not yet added to COUNT. Every exit, and everything that
+            // shows or takes COUNT, adds them on its own path; joins need them added first.
+            public int PendingCount;
+            // The instruction emitted right after the control pair being emitted (-1 = none).
+            public int NextIndex;
             public long ICacheBasePtr;
             public int ICacheCount;
 
@@ -98,6 +88,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
             public void ClearConstGpr(int reg) => ConstGprMask &= ~(1u << (reg & 31));
             public void ClearAllConstGpr() => ConstGprMask = 0;
+
+            // T0 still holds what HotIn says after an instruction that wrote only reg.
+            public void KeepHot(int reg) => HotAluGpr = HotIn == (reg & 31) ? 0 : HotIn;
 
             public const int Register32Shift = 2;
             public const int Register32Bytes = 1 << Register32Shift;

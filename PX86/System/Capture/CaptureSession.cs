@@ -145,12 +145,13 @@ internal interface ICaptureSink
 // The mixer produces packed guest samples. The capture worker owns all
 // resampling, transform coding and packet distribution. A pipeline with a screen draws its
 // own picture, only while an output shows it.
-internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? source, int height, int fps, ulong bitrate, StreamScreen? screen = null)
+internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? source, int height, int fps, ulong bitrate, StreamScreen? screen = null, bool game = false)
 {
     internal readonly int Width = height * 16 / 9, Height = height, Fps = fps;
     internal readonly TaskCompletionSource<byte[]?> Configuration = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task Completion = Task.CompletedTask;
     internal volatile VideoEncoder? Encoder;
+    private const int StillTime = 48000 / 4;
     private readonly PcmRing pcm = new();
     private long next;
     private volatile bool stopping;
@@ -179,7 +180,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? sour
             float[] block = new float[AacEncoder.Hop * 2];
             Encoder = source.Attach(this, (uint)Width, (uint)Height, (uint)Fps, bitrate);
             Configuration.TrySetResult(Avc.Pack(Encoder.Headers, true));
-            long audio = -1, end = -1;
+            long audio = -1, end = -1, pictureEnd = -1;
             bool primed = false;
             long deadline = 0;
             while (true)
@@ -188,6 +189,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? sour
                 {
                     source.AwaitPresenter();
                     deadline = Environment.TickCount64 + 1500;
+                    if (Still(out long stopped)) end = stopped;
                 }
                 if (deadline != 0 && (!Encoder.Busy || Environment.TickCount64 >= deadline)) break;
                 if (screen != null)
@@ -206,17 +208,33 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? sour
                 }
                 if (!Encoder.Read(out byte[] data, out long time, out bool key))
                 {
+                    if (!stopping && Still(out long now))
+                    {
+                        end = now;
+                        EncodeAudioTo(now);
+                    }
                     Thread.Sleep(1);
                     continue;
                 }
                 if (audio < 0) audio = time;
                 recorder.Publish(new(Avc.Pack(data), time, true, key), this);
-                end = time + 48000 / Fps;
-                // Allow for the playback callback and one overlapping AAC window.
-                while (audio + 2 * AacEncoder.Hop <= time - 2048)
-                    EncodeAudio();
+                end = pictureEnd = time + 48000 / Fps;
+                EncodeAudioTo(time);
             }
             while (audio >= 0 && audio < end) EncodeAudio();
+
+            // The game runs on without a new picture: the last one stays, the sound goes on.
+            bool Still(out long now)
+            {
+                now = GameConsole.Audio.CaptureTime;
+                return game && audio >= 0 && !Encoder.Busy && now - pictureEnd >= StillTime;
+            }
+
+            // Allow for the playback callback and one overlapping AAC window.
+            void EncodeAudioTo(long time)
+            {
+                while (audio + 2 * AacEncoder.Hop <= time - 2048) EncodeAudio();
+            }
 
             void EncodeAudio()
             {

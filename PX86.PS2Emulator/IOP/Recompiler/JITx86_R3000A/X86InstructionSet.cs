@@ -57,6 +57,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (emitter == null)
                     return false;
 
+                p.HotIn = p.HotAluGpr;
+                p.HotAluGpr = 0;
                 if (!emitter(x, p, ref op))
                     return false;
 
@@ -64,9 +66,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // past this point, so only successful nonterminal instructions retire.
                 if (op.Index != global::PX86.R3000A.OpIndexes.ASM_SYSCALL &&
                     op.Index != global::PX86.R3000A.OpIndexes.ASM_BREAK &&
-                    !IsUnconditionalTrap(op.Index) &&
-                    !p.DeferDirectLoadCount)
-                    X86BlockEmitter.EmitRetireCount(x, p);
+                    !IsUnconditionalTrap(op.Index))
+                    p.PendingCount++;
                 return true;
             }
 

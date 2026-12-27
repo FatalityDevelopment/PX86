@@ -409,7 +409,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 // FTZ/DAZ. A masked overflow under round-toward-zero delivers +/-FLT_MAX,
                 // never Inf, and finite operands make no NaN, so the result is already in
                 // range and a PMINSD/PMINUD pair here would never change a bit.
-                if (needsMacStatusFlags)
+                bool byWay = needsMacStatusFlags && _smartV2Emit && _smartFlagWays != FlagWaysBoth && SmartV2CompactMac;
+                if (needsMacStatusFlags && !byWay)
                     EmitMacBits(x, mask, 0);
                 if (direct >= 0) { }
                 else if (accumulator && _smartEmit)
@@ -426,6 +427,14 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.MovdquStore(Reg.Vu, Vu.ACC, Reg.AccXmm);
                 }
                 else StoreVector(x, p.U_FD, mask);
+                if (byWay)
+                {
+                    if (_smartFlagsAfterLower && _smartFlagWays != FlagWaysNone)
+                        _smartLateFlags = mask;
+                    else
+                        EmitFlagsByWay(x, mask);
+                    return;
+                }
             }
             else if (needsMacStatusFlags)
             {
@@ -449,6 +458,43 @@ namespace PX86.PS2Emulator.VU.VU1
                     PublishMacStatus(x);
                 }
             }
+        }
+
+        // MAC and STATUS of the result in XMM0, where only one way out of the branch sees them: out
+        // of line on that way. The other way owes STATUS its sticky Z and S alone, which this
+        // changes only while one of them is still clear.
+        private static void EmitFlagsByWay(X64Emitter x, int mask)
+        {
+            bool stopOnly = _smartFlagsAtStopOnly, fold = _smartFoldFlags, inline = _smartFlagClockInline;
+            int now = _smartFlagNow;
+            void Publish()
+            {
+                _smartMacDemand = 0xFFFF;
+                _smartFlagsAtStopOnly = stopOnly;
+                _smartFoldFlags = fold;
+                _smartFlagClockInline = inline;
+                _smartFlagNow = now;
+                EmitMacBits(x, mask, 0);
+                PublishMacStatus(x);
+            }
+            const int StickyZS = 0xC0;
+            int seen = -1;
+            if (_smartFlagWays != FlagWaysNone)
+            {
+                x.CmpMem8Imm8(X64Reg.RSP, Reg.ScratchBranch, 0);
+                seen = _smartFlagWays == FlagWaysTaken ? x.JnzRel32Placeholder() : x.JzRel32Placeholder();
+            }
+            x.Mov32(RAX, Reg.Vu, Vu.STATUS);
+            x.And32Imm(RAX, StickyZS);
+            x.Cmp32Imm(RAX, StickyZS);
+            int sticky = x.JnzRel32Placeholder();
+            int on = x.Position;
+            x.AddColdPath(sticky, _ =>
+            {
+                if (seen >= 0) x.PatchRel32(seen, x.Position);
+                Publish();
+                x.PatchRel32(x.JmpRel32Placeholder(), on);
+            });
         }
 
         // Builds the MAC word for the result in XMM0 into R8: sign, zero, underflow
@@ -679,8 +725,9 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);
         }
 
-        // smartV2: MAC and STATUS as the newest pipe entry, ready for the next pair. Emitted in
-        // the delay pair of a computed jump with no flag write still in flight.
+        // smartV2: MAC and STATUS as the newest pipe entry, ready for the next pair or with the
+        // newest entry there if that is later. Emitted in the delay pair of a computed jump with
+        // no flag write of its own image still in flight.
         private static void PublishSettledFlags(X64Emitter x, int nowOffset)
         {
             x.Mov32(R9, Reg.Vu, Vu.NextFlagWrite);
@@ -692,6 +739,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Sub64RegReg(RAX, R10);
             x.Add64(RAX, Reg.State, St.SmartFlagDelta);
             x.Add64Imm(RAX, nowOffset + 1);
+            x.MovReg32Reg32(RCX, R9);
+            x.Add32Imm(RCX, 3); x.And32Imm(RCX, 3);
+            x.Mov64BaseIndexScale8Disp32(RCX, Reg.Vu, RCX, Vu.FlagReady);
+            x.Cmp64RegReg(RAX, RCX);
+            x.Cmovl64RegReg(RAX, RCX);
             x.MovMem64BaseIndexScale8Disp32(Reg.Vu, R9, Vu.FlagReady, RAX);
             x.Add32Imm(R9, 1); x.And32Imm(R9, 3);
             x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);

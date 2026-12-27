@@ -568,6 +568,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // STATUS ring slots. The newest producer required by a real flag read/exit still
             // publishes normally; older producers become sticky-only.
             bool[] visibleMacStatus = ReuseSmartScratch(ref arrayScratch.Bools, 4, PairCount);
+            byte[] flagWays = new byte[PairCount];
             {
                 bool[] superseders = ReuseSmartScratch(ref arrayScratch.Bools, 5, PairCount);
                 bool[] passResult = ReuseSmartScratch(ref arrayScratch.Bools, 6, PairCount);
@@ -681,6 +682,30 @@ namespace PX86.PS2Emulator.VU.VU1
                 for (int i = 0; i < PairCount; i++)
                     visibleMacStatus[i] = passResult[i] ||
                         (superseders[i] && inProgram[i] && flagProducer[i]);
+
+                // The flags of a conditional branch's own pair and of its delay pair are often seen
+                // on one way out only (a loop's exit). The newest producer four pairs behind an
+                // observer is seen from its own way out, so on the other way nothing misses them.
+                for (int b = 0; b < PairCount - 1; b++)
+                {
+                    int slot = b + 1;
+                    int t = staticTarget[b];
+                    if (!inProgram[b] || !isBranch[b] || isUnconditional[b] || t < 0 || isBranch[slot] ||
+                        (b > 0 && inProgram[b - 1] && (isBranch[b - 1] || d[b - 1].E_BIT)) ||
+                        d[b].E_BIT || d[b].T_BIT || d[b].D_BIT || d[slot].E_BIT || d[slot].T_BIT || d[slot].D_BIT)
+                        continue;
+                    int f = (b + 2) & PairIndexMask;
+                    byte Ways(int age)
+                    {
+                        bool taken = !inProgram[t] || obs[(t * 3) * 5 + (age + 1)];
+                        bool notTaken = !inProgram[f] || obs[(f * 3) * 5 + (age + 1)];
+                        return (byte)(taken ? notTaken ? FlagWaysBoth : FlagWaysTaken : notTaken ? FlagWaysNotTaken : FlagWaysNone);
+                    }
+                    if (visibleMacStatus[slot])
+                        flagWays[slot] = Ways(-1);
+                    if (visibleMacStatus[b] && !flagReader[slot])
+                        flagWays[b] = Ways(superseders[slot] ? 1 : -1);
+                }
             }
 
             bool[] stickyOnly = new bool[PairCount];
@@ -1438,11 +1463,12 @@ namespace PX86.PS2Emulator.VU.VU1
             // ---- compile-time flag reads -------------------------------------------
             // A CLIP or MAC read sees the newest producer whose result is at least four
             // cycles old. Walking back from the reader through straight-line code -- no pair
-            // on the way that anything else jumps into, no variable-length stall (DIV/SQRT/
-            // RSQRT/EFU/WAITQ/WAITP), no FSSET, no stop -- and proving no FMAC interlocks
-            // on that path gives every producer's exact age. That producer stores its
-            // word to a latch slot (slot = pair & 7) and the read becomes one load. Anything
-            // else keeps the run-time scan.
+            // on the way that anything else jumps into, no FSSET, no stop -- the number of
+            // pairs is a producer's least age, and its exact age while nothing on that path
+            // stalls (an FMAC interlock, DIV/SQRT/RSQRT/EFU/WAITQ/WAITP). Four pairs or more
+            // are always enough; a closer producer needs its exact age. The one found stores
+            // its word to a latch slot (slot = pair & 7) and the read becomes one load.
+            // Anything else keeps the run-time scan.
             int[] flagReadSource = new int[PairCount];
             int[] flagReadProducer = ReuseSmartScratch(ref arrayScratch.Ints, 7, PairCount);
             int[] upperLatch = new int[PairCount];
@@ -1458,7 +1484,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (!readsClip && !readsMac)
                     continue;
 
-                int age = 0;              // cycles from the pair at k to the reader's issue
+                int age = 0;              // cycles from the pair at k to the reader's issue, at least
+                bool exactAge = true;     // ... and at most
                 int k = r;
                 int found = -1;
                 bool upperFound = true;
@@ -1474,50 +1501,50 @@ namespace PX86.PS2Emulator.VU.VU1
                     // another pipeline history. Only bind a latch when the preceding
                     // three issued pairs rule out any FMAC stall at this step.
                     ref VU1.VU_ICacheEntry reader = ref d[k];
-                    bool stallFree = true;
-                    if ((reader.FmacRead0 | reader.FmacRead1 | reader.FmacRead2 | reader.FmacRead3) != 0)
+                    if (exactAge && (reader.FmacRead0 | reader.FmacRead1 | reader.FmacRead2 | reader.FmacRead3) != 0)
                     {
                         int cursor = k;
                         for (int back = 0; back < 3; back++)
                         {
                             if (cursor == 0 || root[cursor] || !inProgram[cursor - 1])
                             {
-                                stallFree = false;
+                                exactAge = false;
                                 break;
                             }
                             uint writes = producerWord[--cursor];
                             if (DescriptorConflicts(writes & 0xFFFFu, in reader) ||
                                 DescriptorConflicts(writes >> 16, in reader))
                             {
-                                stallFree = false;
+                                exactAge = false;
                                 break;
                             }
                         }
                     }
-                    if (!stallFree)
-                        break;
                     age++;
                     k = prev;
                     VU1.VU_ICacheEntry pk = d[k];
-                    if (!pk.I_BIT)
-                    {
-                        int kop = pk.LowerIndex;
-                        if (LowerWritesQ(kop) || LowerWritesP(kop) ||
-                            kop == L.ASM_LOWER_WAITQ || kop == L.ASM_LOWER_WAITP || kop == L.ASM_LOWER_FSSET)
-                            break;
-                    }
-                    if (pk.E_BIT || pk.T_BIT || pk.D_BIT)
+                    int kop = pk.I_BIT ? -1 : pk.LowerIndex;
+                    if (kop == L.ASM_LOWER_FSSET || pk.E_BIT || pk.T_BIT || pk.D_BIT)
                         break;
+                    // It waits before it issues: only the pairs before it get older.
+                    bool pairExact = exactAge;
+                    if (LowerWritesQ(kop) || LowerWritesP(kop) || kop == L.ASM_LOWER_WAITQ || kop == L.ASM_LOWER_WAITP)
+                        exactAge = false;
 
                     bool upperProduces = readsClip
                         ? pk.UpperIndex == U.ASM_UPPER_CLIP
                         : flagProducer[k] && visibleMacStatus[k];
                     bool lowerProduces = readsClip && !pk.I_BIT && pk.LowerIndex == L.ASM_LOWER_FCSET &&
                         pk.UpperIndex != U.ASM_UPPER_CLIP;
+                    if (age < 4)
+                    {
+                        // In flight when the reader looks, if its age is known.
+                        if (!pairExact && (readsClip ? upperProduces || lowerProduces : flagProducer[k]))
+                            break;
+                        continue;
+                    }
                     if (!upperProduces && !lowerProduces)
                         continue;
-                    if (age < 4)
-                        continue;          // still in flight when the reader looks
                     found = k;
                     upperFound = upperProduces;
                     break;
@@ -1526,9 +1553,10 @@ namespace PX86.PS2Emulator.VU.VU1
                     continue;
 
                 // The latch must not be rewritten between producer and reader by another
-                // latching producer on the same slot.
-                bool clash = false;
-                for (int q = found + 1; q < r && !clash; q++)
+                // latching producer on the same slot, the reader's own pair and the other
+                // half of the producer's included.
+                bool clash = (upperFound ? lowerLatch[found] : upperLatch[found]) >= 0;
+                for (int q = found + 1; q <= r && !clash; q++)
                     if ((q & 7) == (found & 7) && (upperLatch[q] >= 0 || lowerLatch[q] >= 0))
                         clash = true;
                 if (clash)
@@ -1546,7 +1574,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (flagReadSource[r] < 0)
                     continue;
                 int src = flagReadProducer[r];
-                for (int q = src + 1; q < r; q++)
+                for (int q = src + 1; q <= r; q++)
                     if ((q & 7) == (src & 7) && (upperLatch[q] >= 0 || lowerLatch[q] >= 0))
                     {
                         flagReadSource[r] = -1;
@@ -1621,34 +1649,51 @@ namespace PX86.PS2Emulator.VU.VU1
             bool[] macRing = new bool[PairCount];
             bool[] clipRing = new bool[PairCount];
             bool[] macStore = new bool[PairCount];
-            // Cycles since the last MAC/STATUS write, at least (4 = none still in flight), going
-            // into each pair: one after anything that can be jumped into. A JR/JALR whose landing
-            // is four or more cycles past the last write leaves exactly MAC and STATUS as the
-            // newest ready flags, so its delay pair queues them once (jrPublish) and the
-            // producers before it, usually a whole loop of them, only store the two words.
+            // Cycles since this image's last MAC/STATUS write, at least (4 = none still in flight),
+            // going into each pair over every way through the image. A JR/JALR whose landing is
+            // four or more cycles past it leaves exactly MAC and STATUS as the newest flags, so
+            // its delay pair queues them once (jrPublish) and the producers before it, usually a
+            // whole loop of them, only store the two words. Code outside the image queues its
+            // own flags before it jumps in, and those may be in flight still: what the delay
+            // pair queues is never ready before the newest entry there.
             bool[] jrSettled = new bool[PairCount];
             bool[] jrPublish = new bool[PairCount];
             {
-                int[] settledIn = new int[PairCount];
-                for (int i = 0; i < PairCount; i++)
-                    settledIn[i] = root[i] ? 1 : 4;
-                for (int i = 0; i < PairCount; i++)
-                    if (inProgram[i] && isBranch[i] && staticTarget[i] >= 0)
-                        settledIn[staticTarget[i]] = 1;
-                int since = 1;
-                for (int i = 0; i < PairCount; i++)
+                int[] since = new int[PairCount];
+                System.Array.Fill(since, 4);
+                bool branchInDelay = false;
+                for (int i = 1; i < PairCount; i++)
+                    branchInDelay |= inProgram[i] && isBranch[i] && inProgram[i - 1] && isBranch[i - 1];
+                for (bool changed = !branchInDelay; changed;)
                 {
-                    if (!inProgram[i])
+                    changed = false;
+                    for (int i = 0; i < PairCount; i++)
                     {
-                        since = 1;
-                        continue;
+                        if (!inProgram[i])
+                            continue;
+                        bool writes = flagProducer[i] || (!d[i].I_BIT && d[i].LowerIndex == L.ASM_LOWER_FSSET);
+                        int after = writes ? 1 : System.Math.Min(4, since[i] + 1);
+                        bool delay = i > 0 && inProgram[i - 1] && isBranch[i - 1];
+                        int n = (i + 1) & PairIndexMask;
+                        if ((!delay || !isUnconditional[i - 1]) && after < since[n])
+                        {
+                            since[n] = after;
+                            changed = true;
+                        }
+                        int target = delay ? staticTarget[i - 1] : -1;
+                        if (target >= 0 && after < since[target])
+                        {
+                            since[target] = after;
+                            changed = true;
+                        }
                     }
-                    int before = System.Math.Min(since, settledIn[i]);
-                    bool writes = flagProducer[i] || (!d[i].I_BIT && d[i].LowerIndex == L.ASM_LOWER_FSSET);
-                    since = writes ? 1 : System.Math.Min(4, before + 1);
+                }
+                for (int i = 1; i < PairCount && !branchInDelay; i++)
+                {
                     int b = i - 1;
-                    jrSettled[i] = since >= 4 && b >= 0 && inProgram[b] && !d[b].I_BIT &&
-                        (d[b].LowerIndex == L.ASM_LOWER_JR || d[b].LowerIndex == L.ASM_LOWER_JALR) && !isBranch[i] &&
+                    jrSettled[i] = inProgram[i] && inProgram[b] && !d[b].I_BIT &&
+                        (d[b].LowerIndex == L.ASM_LOWER_JR || d[b].LowerIndex == L.ASM_LOWER_JALR) &&
+                        !flagProducer[i] && (d[i].I_BIT || d[i].LowerIndex != L.ASM_LOWER_FSSET) && since[i] >= 3 &&
                         !d[b].E_BIT && !d[b].T_BIT && !d[b].D_BIT &&
                         !d[i].E_BIT && !d[i].T_BIT && !d[i].D_BIT;
                 }
@@ -2416,6 +2461,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 _smartQDue = qLeft[i] == 0;
                 _smartSkipFlagRing = needsMacStatus[i] && !macStore[i];
                 _smartFlagsAtStopOnly = macStore[i] && !macRing[i];
+                _smartFlagsAfterLower = isBranch[i];
+                _smartFlagWays = macStore[i] && upperLatch[i] < 0 ? flagWays[i] : FlagWaysBoth;
                 _smartPublishSettled = jrPublish[i];
                 _smartSkipClipRing = (d[i].UpperIndex == U.ASM_UPPER_CLIP ||
                     (!d[i].I_BIT && d[i].LowerIndex == L.ASM_LOWER_FCSET)) && !clipRing[i];
@@ -2706,6 +2753,7 @@ namespace PX86.PS2Emulator.VU.VU1
             _smartSkipFlagRing = false;
             _smartSkipClipRing = false;
             _smartFlagsAtStopOnly = false;
+            _smartFlagWays = FlagWaysBoth;
             _smartPublishSettled = false;
             _smartStickyOnly = false;
             _smartQDue = false;

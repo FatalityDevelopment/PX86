@@ -27,26 +27,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         internal static class X86BlockBuilder
         {
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void FlushNopCount(X64Emitter x, X64RegPlan p, ref int pendingNops)
-            {
-                if (pendingNops == 0)
-                    return;
-                if (p.CompileMode == X86CompileMode.Chain)
-                {
-                    x.Add32Imm(p.Count, pendingNops);
-                }
-                else if (pendingNops <= sbyte.MaxValue)
-                {
-                    x.AddMem32Imm8(p.CPrBase, X64RegPlan.CprOffset(9), (sbyte)pendingNops);
-                }
-                else
-                {
-                    x.AddMem32Imm32(p.CPrBase, X64RegPlan.CprOffset(9), pendingNops);
-                }
-                pendingNops = 0;
-            }
-
             private sealed class ArrayIndexSet
             {
                 private int _min;
@@ -185,10 +165,11 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 p.ICacheCount = cache.Count;
                 p.ClearAllConstGpr();
                 p.HotAluGpr = 0;
-                p.AllowHotAluReuse = true;
+                p.HotIn = 0;
                 p.OmitIsolatedModeGuard = false;
-                p.DeferDirectLoadCount = false;
-                ConfigureMemoryReuse(cache, indices, p);
+                p.IsolatedCopy = false;
+                p.PendingCount = 0;
+                ChooseMapBase(cache, indices, p);
                 X86BlockEmitter.EmitInitBlock(x, p, iop);
 
                 int minIndex = indices[0];
@@ -238,7 +219,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         consumedDelays.Add(idx);
                 }
 
-                int pendingNops = 0;
+                List<IsolatedRun> isolatedRuns = _isolatedRuns ??= new List<IsolatedRun>(16);
+                isolatedRuns.Clear();
+                IsolatedRun isolatedRun = default;
+                int runEnd = -1;
                 for (int pos = 0; pos < indices.Length; pos++)
                 {
                     int index = indices[pos];
@@ -249,9 +233,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     }
 
                     bool isNop = cache[index].Index == global::PX86.R3000A.OpIndexes.ASM_SLL && cache[index].u32 == 0;
-                    // A target must not execute the COUNT credit for NOPs preceding it.
-                    if (!isNop || jumpTargets.Contains(index) || shape.IsInlineReturnDelay(index))
-                        FlushNopCount(x, p, ref pendingNops);
+                    // A target must not execute the COUNT credit of what precedes it.
+                    if (jumpTargets.Contains(index))
+                        X86BlockEmitter.EmitFlushCount(x, p);
 
                     if (!consumedDelays.Contains(index))
                         labels[index] = x.Position;
@@ -272,80 +256,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         p.HotAluGpr = 0;
                     }
 
-                    // Only the five non-trapping RRR ALU emitters explicitly keep
-                    // their write-through result in T0. All other emitters may
-                    // overwrite T0, even when their architectural destination is
-                    // unrelated to the cached guest register.
-                    if (!isNop && op.Index != global::PX86.R3000A.OpIndexes.ASM_ADDU &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_SUBU &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_AND &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_OR &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_XOR)
-                        p.HotAluGpr = 0;
-
-                    // For two or more consecutive compile-time-addressed ordinary
-                    // RAM loads, neither CP0 Status nor COUNT is observable between
-                    // accesses: no MTC0/RFE, MMIO, fault, branch target or callback.
-                    // Test IsC once and retire N cycles once at the shared exit.
-                    int directLoadRun = CountDirectRamLoadRun(iop, cache, indices,
-                                                              pos, jumpTargets, shape, p);
-                    if (directLoadRun >= 2)
+                    // The first access of a straight run tests isolated cache mode for all of them.
+                    if (pos > runEnd && IsMemoryOp(op.Index) && !shape.IsInlineReturnDelay(index))
                     {
+                        runEnd = LastAccessOfRun(cache, indices, pos, jumpTargets, shape);
                         x.TestMem32Imm(p.CPrBase, X64RegPlan.CprOffset(12), 1 << 16);
-                        int isolatedRun = x.JnzRel32Placeholder();
+                        isolatedRun = new IsolatedRun
+                        {
+                            Entry = x.JnzRel32Placeholder(), First = pos, Last = runEnd,
+                            PendingCount = p.PendingCount, Hot = p.HotAluGpr, ConstMask = p.ConstGprMask,
+                            Consts = p.ConstGprMask != 0 && runEnd != pos ? (uint[])p.ConstGprVal.Clone() : null
+                        };
                         p.OmitIsolatedModeGuard = true;
-                        p.DeferDirectLoadCount = true;
-                        p.HotAluGpr = 0;
-                        for (int k = 0; k < directLoadRun; k++)
-                        {
-                            ref ICacheEntry runOp = ref cache[indices[pos + k]];
-                            runOp.iIndex = indices[pos + k];
-                            if (!set.TryEmit(x, p, ref runOp))
-                            {
-                                p.OmitIsolatedModeGuard = false;
-                                p.DeferDirectLoadCount = false;
-                                result.TerminalBounceIndex = runOp.iIndex;
-                                return result;
-                            }
-                            TrackConstants(p, ref runOp);
-                            result.NativeOpCount++;
-                        }
-                        p.OmitIsolatedModeGuard = false;
-                        p.DeferDirectLoadCount = false;
-                        // There are no runtime error exits or callbacks in this
-                        // region. Both isolated and ordinary paths retire exactly
-                        // the same N instructions at their common continuation.
-                        x.PatchRel32(isolatedRun, x.Position);
-                        if (p.CompileMode == X86CompileMode.Chain)
-                            x.Add32Imm(p.Count, directLoadRun);
-                        else if (directLoadRun <= sbyte.MaxValue)
-                            x.AddMem32Imm8(p.CPrBase, X64RegPlan.CprOffset(9), (sbyte)directLoadRun);
-                        else
-                            x.AddMem32Imm32(p.CPrBase, X64RegPlan.CprOffset(9), directLoadRun);
-
-                        // Keep the ordinary builder's end-of-span exit. Skipping
-                        // this would fall through into the late memory footers when
-                        // a grouped load ends at a block boundary.
-                        int lastRunPos = pos + directLoadRun - 1;
-                        int lastRunIndex = indices[lastRunPos];
-                        int afterRunIndex = lastRunPos + 1 < indices.Length
-                            ? indices[lastRunPos + 1] : -1;
-                        bool elidedReturnGap =
-                            lastRunPos + 1 < indices.Length &&
-                            afterRunIndex == lastRunIndex + 2 &&
-                            shape.IsInlineReturnJump(lastRunIndex + 1) &&
-                            shape.IsInlineReturnDelay(afterRunIndex);
-                        if (afterRunIndex < 0 ||
-                            (afterRunIndex != lastRunIndex + 1 && !elidedReturnGap))
-                        {
-                            X86BlockEmitter.EmitNormalBlockExitBlock(x, p, lastRunIndex, 0);
-                            p.ClearAllConstGpr();
-                            p.HotAluGpr = 0;
-                        }
-                        pos = lastRunPos;
-                        continue;
                     }
 
+                    int followed = pos + (shape.IsInlineReturnDelay(index) ? 1 : 2);
+                    p.NextIndex = followed < indices.Length ? indices[followed] : -1;
                     if (shape.IsInlineBranch(index) || shape.IsElidedAlwaysTakenBranch(index))
                     {
                         if (pos + 1 >= indices.Length || indices[pos + 1] != index + 1 ||
@@ -358,6 +284,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                         result.NativeOpCount += 2;
                         pos++;
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -374,6 +301,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                         result.NativeOpCount += 2;
                         pos++;
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -389,6 +317,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         }
 
                         result.NativeOpCount++;
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -401,7 +330,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     }
 
                     if (isNop)
-                        pendingNops++;
+                        p.PendingCount++;
                     else if (!set.TryEmit(x, p, ref op))
                     {
                         result.TerminalBounceIndex = index;
@@ -409,8 +338,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     }
                     else
                     {
-                        InvalidateResolvedMemoryBaseAfterWrite(x, p, ref op);
                         TrackConstants(p, ref op);
+                    }
+
+                    if (pos == runEnd && p.OmitIsolatedModeGuard)
+                    {
+                        p.OmitIsolatedModeGuard = false;
+                        isolatedRun.Resume = x.Position;
+                        isolatedRun.HotAfter = p.HotAluGpr;
+                        isolatedRuns.Add(isolatedRun);
                     }
 
                     result.NativeOpCount++;
@@ -422,6 +358,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                     if (terminalInstruction)
                     {
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -435,8 +372,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                     if (verticalBodyEnd)
                     {
-                        FlushNopCount(x, p, ref pendingNops);
                         X86BlockEmitter.EmitVerticalBlockExitBlock(x, p, index, 0);
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                         continue;
@@ -453,8 +390,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                                (nextIndex != index + 1 && !gapIsElidedTerminalReturn);
                     if (gap)
                     {
-                        FlushNopCount(x, p, ref pendingNops);
                         X86BlockEmitter.EmitNormalBlockExitBlock(x, p, index, 0);
+                        p.PendingCount = 0;
                         p.ClearAllConstGpr();
                         p.HotAluGpr = 0;
                     }
@@ -472,6 +409,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
 
                 x.BeginColdCode();
+                if (!EmitIsolatedRuns(x, p, set, cache, indices, isolatedRuns))
+                    return result;
                 EmitSpecialMemoryFooter(x);
                 X86BlockEmitter.EmitNativeInvalidationFooter(x, p);
                 result.Emitter = x;
@@ -513,7 +452,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 int target = op.iTarget;
                 if (op.Index == global::PX86.R3000A.OpIndexes.ASM_JAL)
-                    EmitLinkWrite(x, p, 31, op.iIndex); InvalidateResolvedMemoryLinkRegister(x, p, 31);
+                    EmitLinkWrite(x, p, 31, op.iIndex);
 
                 // A plain J-to-self is the IOP idle/park form. Publish the park byte
                 // but still execute the architectural delay slot and return through
@@ -622,9 +561,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (link)
                 {
                     EmitLinkWrite(x, p, 31, op.iIndex);
-                    InvalidateResolvedMemoryLinkRegister(x, p, 31);
                 }
+                p.HotIn = link ? 0 : p.HotAluGpr;
                 int takenRel = EmitBranchConditionToTaken(x, p, ref op, out bool constKnown, out bool constTaken);
+                int pendingCount = p.PendingCount;
                 if (!constKnown && takenRel < 0)
                     return false;
 
@@ -645,7 +585,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                             if (terminalTaken)
                                 X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                patches.Add(new BranchPatch { Rel32 = EmitJump(x, p), TargetIndex = target });
                         }
                     }
                     else
@@ -661,7 +601,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         if (terminalFallthrough)
                             X86BlockEmitter.EmitNormalBlockExitBlock(x, p, delayIndex, 0);
                         else
-                            patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = fallthrough });
+                            patches.Add(new BranchPatch { Rel32 = EmitJump(x, p), TargetIndex = fallthrough });
                     }
                     return true;
                 }
@@ -675,6 +615,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (delayTerminated)
                     {
                         x.PatchRel32(takenRel, x.Position);
+                        p.PendingCount = pendingCount;
                         if (!EmitDelay(x, p, set, ref delay, out delayTerminated))
                             return false;
                         if (!delayTerminated)
@@ -682,7 +623,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                             if (terminalTaken)
                                 X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                             else
-                                patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                                patches.Add(new BranchPatch { Rel32 = EmitJump(x, p), TargetIndex = target });
                         }
                         return true;
                     }
@@ -691,9 +632,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (terminalFallthrough)
                     X86BlockEmitter.EmitNormalBlockExitBlock(x, p, delayIndex, 0);
                 else
-                    patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = fallthrough });
+                    patches.Add(new BranchPatch { Rel32 = EmitJump(x, p), TargetIndex = fallthrough });
 
                 x.PatchRel32(takenRel, x.Position);
+                p.PendingCount = pendingCount;
                 if (!EmitDelay(x, p, set, ref delay, out bool takenDelayTerminated))
                     return false;
                 if (!takenDelayTerminated)
@@ -701,7 +643,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     if (terminalTaken)
                         X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
                     else
-                        patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                        EmitLastJump(x, p, patches, target);
                 }
                 return true;
             }
@@ -732,6 +674,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.Mov32(p.T0, p.GPrBase, X64RegPlan.GprOffset(31));
                 x.Cmp32RegReg(p.T0, p.T1);
                 int raMatches = x.JeRel32Placeholder();
+                int pendingCount = p.PendingCount;
 
                 // Redirected RA: capture the real runtime JR target, execute the delay,
                 // then perform the standard register-jump handoff.
@@ -747,6 +690,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // Expected RA: execute the same architectural delay slot and resume at
                 // the scanner-owned continuation label.
                 x.PatchRel32(raMatches, x.Position);
+                p.PendingCount = pendingCount;
                 ref ICacheEntry inlineDelay = ref cache[delayIndex];
                 inlineDelay.iIndex = delayIndex;
                 if (!EmitDelay(x, p, set, ref inlineDelay, out bool inlineTerminated))
@@ -776,7 +720,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 EmitRegisterJumpResolve(x, p, X64Reg.RCX, jumpIndex);
 
                 if (op.Index == global::PX86.R3000A.OpIndexes.ASM_JALR && op.Rd != 0)
-                    EmitLinkWrite(x, p, op.Rd, op.iIndex); InvalidateResolvedMemoryLinkRegister(x, p, op.Rd);
+                    EmitLinkWrite(x, p, op.Rd, op.iIndex);
 
                 if (!EmitDelay(x, p, set, ref delay, out bool terminated))
                     return false;
@@ -795,7 +739,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 // All IOP control pairs execute a delay slot. The branch/jump has
                 // succeeded before entering it; a fault in the slot retires only this.
-                X86BlockEmitter.EmitRetireCount(x, p);
+                p.PendingCount++;
+                p.HotAluGpr = 0;
                 p.ClearAllConstGpr();
                 p.EmittingDelaySlot = true;
                 bool emitted = set.TryEmit(x, p, ref delay);
@@ -805,7 +750,6 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     terminated = false;
                     return false;
                 }
-                InvalidateResolvedMemoryBaseAfterWrite(x, p, ref delay);
 
                 terminated =
                     delay.Index == global::PX86.R3000A.OpIndexes.ASM_SYSCALL ||
@@ -838,7 +782,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     (target > sourceIndex || allowBackwardNative);
                 if (nativeTarget)
                 {
-                    patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
+                    EmitLastJump(x, p, patches, target);
                     return;
                 }
 
@@ -848,51 +792,79 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     X86BlockEmitter.EmitNormalBlockExitBlock(x, p, sourceIndex + 1, 0);
             }
 
-            // Guard sharing is deliberately restricted to statically mapped RAM
-            // *loads*. Any potential MMIO, write invalidation, misalignment, changing
-            // base, branch entry or mapping fault uses the existing per-access check.
+            // The last access of the straight run starting at an access: nothing in it can change
+            // CP0 Status bit 16 (only MTC0 does) or be entered from outside, so one test covers it.
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static int CountDirectRamLoadRun(IOP iop, IopDecodedOps cache,
-                int[] indices, int pos, ArrayIndexSet jumpTargets, X86BlockShape shape, X64RegPlan p)
+            private static int LastAccessOfRun(IopDecodedOps cache, int[] indices, int pos,
+                ArrayIndexSet jumpTargets, X86BlockShape shape)
             {
-                int firstIndex = indices[pos];
-                ref ICacheEntry first = ref cache[firstIndex];
-                int baseReg = first.Rs & 31;
-                if (!p.TryGetConstGpr(baseReg, out uint baseValue))
-                    return 0;
-                int count = 0;
-                for (int k = pos; k < indices.Length && count < 32; k++)
+                int last = pos;
+                for (int k = pos; k < indices.Length; k++)
                 {
                     int index = indices[k];
-                    if (index != firstIndex + count || (count != 0 && jumpTargets.Contains(index)))
+                    if ((uint)index >= (uint)cache.Count || index != indices[pos] + (k - pos))
                         break;
-                    if ((uint)index >= (uint)cache.Count)
+                    if (k != pos && jumpTargets.Contains(index))
                         break;
-                    // These positions carry extra block-builder semantics even
-                    // when the guest instruction itself is an ordinary load.
-                    if (shape.IsInlineReturnDelay(index) ||
-                        (shape.IsVerticalBranchBlock &&
-                         index >= shape.VerticalTargetIndex &&
-                         index < shape.VerticalBranchIndex &&
-                         index + 1 == shape.VerticalBranchIndex))
+                    if (shape.IsInlineReturnDelay(index) || shape.IsInlineBranch(index) ||
+                        shape.IsElidedAlwaysTakenBranch(index))
                         break;
                     ref ICacheEntry op = ref cache[index];
-                    if (op.Rs != baseReg || op.Rt == baseReg)
+                    if (op.Index < 0 || IsControlFlow(op.Index) || op.Index == global::PX86.R3000A.OpIndexes.ASM_MTC0 ||
+                        IsTerminalSystemControl(op.Index))
                         break;
-                    if (op.Index != global::PX86.R3000A.OpIndexes.ASM_LB && op.Index != global::PX86.R3000A.OpIndexes.ASM_LBU &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_LH && op.Index != global::PX86.R3000A.OpIndexes.ASM_LHU &&
-                        op.Index != global::PX86.R3000A.OpIndexes.ASM_LW)
+                    if (IsMemoryOp(op.Index))
+                        last = k;
+                    if (shape.IsVerticalBranchBlock &&
+                        index >= shape.VerticalTargetIndex &&
+                        index < shape.VerticalBranchIndex &&
+                        index + 1 == shape.VerticalBranchIndex)
                         break;
-                    uint ea = unchecked(baseValue + (uint)(int)op.Imm);
-                    if ((op.Index == global::PX86.R3000A.OpIndexes.ASM_LW && (ea & 3) != 0) ||
-                        ((op.Index == global::PX86.R3000A.OpIndexes.ASM_LH || op.Index == global::PX86.R3000A.OpIndexes.ASM_LHU) && (ea & 1) != 0))
-                        break;
-                    ref PX86.PS2Emulator.Memory.TLB.MapEntry entry = ref iop.tlb.table[ea >> 12];
-                    if (entry.mem32 == null || entry.ramType > PX86.PS2Emulator.Memory.TLB.RAM_TYPE_CACHED)
-                        break;
-                    count++;
                 }
-                return count;
+                return last;
+            }
+
+            private struct IsolatedRun
+            {
+                public int Entry, Resume, First, Last, PendingCount, Hot, HotAfter;
+                public uint ConstMask;
+                public uint[] Consts;
+            }
+            [ThreadStatic] private static List<IsolatedRun> _isolatedRuns;
+
+            // Isolated cache mode's way through the runs above: the same instructions with the
+            // accesses left out, back to the end of the run.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private static bool EmitIsolatedRuns(X64Emitter x, X64RegPlan p, X86InstructionSet set,
+                IopDecodedOps cache, int[] indices, List<IsolatedRun> runs)
+            {
+                p.IsolatedCopy = true;
+                p.EmittingDelaySlot = false;
+                bool complete = true;
+                foreach (IsolatedRun run in runs)
+                {
+                    x.PatchRel32(run.Entry, x.Position);
+                    p.PendingCount = run.PendingCount;
+                    p.HotAluGpr = run.Hot;
+                    p.ConstGprMask = run.ConstMask;
+                    if (run.Consts != null)
+                        Array.Copy(run.Consts, p.ConstGprVal, run.Consts.Length);
+                    for (int k = run.First; k <= run.Last && complete; k++)
+                    {
+                        ref ICacheEntry op = ref cache[indices[k]];
+                        op.iIndex = indices[k];
+                        if (op.u32 == 0)
+                            p.PendingCount++;
+                        else
+                            complete = set.TryEmit(x, p, ref op);
+                        TrackConstants(p, ref op);
+                    }
+                    if (run.HotAfter != 0)
+                        x.Mov32(p.T0, p.GPrBase, X64RegPlan.GprOffset(run.HotAfter));
+                    x.PatchRel32(x.JmpRel32Placeholder(), run.Resume);
+                }
+                p.IsolatedCopy = false;
+                return complete;
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -906,72 +878,27 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void ConfigureMemoryReuse(IopDecodedOps cache, int[] indices, X64RegPlan p)
+            private static void ChooseMapBase(IopDecodedOps cache, int[] indices, X64RegPlan p)
             {
-                Array.Clear(p.MemoryBaseUses, 0, p.MemoryBaseUses.Length);
-                p.MemoryResolveCacheMask = 0;
-                p.MemoryBaseCompileSeenMask = 0;
-                int dynamicMemoryOps = 0;
+                // Chain mode owns RBP as the permanent TLB-map base; standalone blocks load it.
+                p.UseTlbMapBase = false;
                 for (int i = 0; i < indices.Length; i++)
-                {
-                    int index = indices[i];
-                    if ((uint)index >= (uint)cache.Count) continue;
-                    ref ICacheEntry op = ref cache[index];
-                    if (!IsMemoryOp(op.Index)) continue;
-                    if (op.Rs != 0) p.MemoryBaseUses[op.Rs & 31]++;
-                    dynamicMemoryOps++;
-                }
-                // No base reuse: a reused MapEntry's range check spans its whole region, so an
-                // access could reach a debugger-watched page (Debugger.MemoryWatches) unseen;
-                // every access resolves its own page.
-
-                // Chain mode already owns RBP as the permanent TLB-map base, so every
-                // dynamic memory op should use it. Standalone blocks still require enough
-                // traffic to amortize their push/load/pop setup cost.
-                p.UseTlbMapBase = p.CompileMode == X86CompileMode.Chain
-                    ? dynamicMemoryOps != 0
-                    : dynamicMemoryOps >= 4;
+                    if ((uint)indices[i] < (uint)cache.Count && IsMemoryOp(cache[indices[i]].Index))
+                        p.UseTlbMapBase = true;
             }
 
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static int WrittenGpr(ref ICacheEntry op)
+            // The last jump of a pair: nothing when its target is what is emitted next.
+            private static void EmitLastJump(X64Emitter x, X64RegPlan p, List<BranchPatch> patches, int target)
             {
-                switch (op.Index)
-                {
-                    case global::PX86.R3000A.OpIndexes.ASM_ADDI: case global::PX86.R3000A.OpIndexes.ASM_ADDIU:
-                    case global::PX86.R3000A.OpIndexes.ASM_SLTI: case global::PX86.R3000A.OpIndexes.ASM_SLTIU:
-                    case global::PX86.R3000A.OpIndexes.ASM_ANDI: case global::PX86.R3000A.OpIndexes.ASM_ORI: case global::PX86.R3000A.OpIndexes.ASM_XORI:
-                    case global::PX86.R3000A.OpIndexes.ASM_LUI:
-                    case global::PX86.R3000A.OpIndexes.ASM_LB: case global::PX86.R3000A.OpIndexes.ASM_LBU: case global::PX86.R3000A.OpIndexes.ASM_LH:
-                    case global::PX86.R3000A.OpIndexes.ASM_LHU: case global::PX86.R3000A.OpIndexes.ASM_LW: case global::PX86.R3000A.OpIndexes.ASM_LWL:
-                    case global::PX86.R3000A.OpIndexes.ASM_LWR: case global::PX86.R3000A.OpIndexes.ASM_MFC0:
-                        return op.Rt & 31;
-
-                    case global::PX86.R3000A.OpIndexes.ASM_ADD: case global::PX86.R3000A.OpIndexes.ASM_ADDU:
-                    case global::PX86.R3000A.OpIndexes.ASM_SUB: case global::PX86.R3000A.OpIndexes.ASM_SUBU:
-                    case global::PX86.R3000A.OpIndexes.ASM_AND: case global::PX86.R3000A.OpIndexes.ASM_OR: case global::PX86.R3000A.OpIndexes.ASM_XOR:
-                    case global::PX86.R3000A.OpIndexes.ASM_NOR: case global::PX86.R3000A.OpIndexes.ASM_SLT: case global::PX86.R3000A.OpIndexes.ASM_SLTU:
-                    case global::PX86.R3000A.OpIndexes.ASM_SLL: case global::PX86.R3000A.OpIndexes.ASM_SRL: case global::PX86.R3000A.OpIndexes.ASM_SRA:
-                    case global::PX86.R3000A.OpIndexes.ASM_SLLV: case global::PX86.R3000A.OpIndexes.ASM_SRLV: case global::PX86.R3000A.OpIndexes.ASM_SRAV:
-                    case global::PX86.R3000A.OpIndexes.ASM_MFHI: case global::PX86.R3000A.OpIndexes.ASM_MFLO:
-                        return op.Rd & 31;
-                }
-                return 0;
+                X86BlockEmitter.EmitPendingCount(x, p);
+                if (target != p.NextIndex)
+                    patches.Add(new BranchPatch { Rel32 = x.JmpRel32Placeholder(), TargetIndex = target });
             }
 
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void InvalidateResolvedMemoryBaseAfterWrite(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
+            private static int EmitJump(X64Emitter x, X64RegPlan p)
             {
-                // Resolved slots cache a validated mapping RANGE rather than a guest
-                // register value. A GPR write does not invalidate that mapping: the next
-                // access recomputes EA and accepts the slot only when EA-vBase < size.
-            }
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            private static void InvalidateResolvedMemoryLinkRegister(X64Emitter x, X64RegPlan p, int reg)
-            {
-                // Same rule as ordinary GPR writes; range validation makes explicit
-                // slot clearing unnecessary even for JAL/JALR link-register updates.
+                X86BlockEmitter.EmitPendingCount(x, p);
+                return x.JmpRel32Placeholder();
             }
 
             private static bool IsLikelyBranch(ref ICacheEntry op) => false;

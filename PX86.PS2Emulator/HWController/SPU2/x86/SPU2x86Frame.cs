@@ -116,37 +116,26 @@ namespace PX86.PS2Emulator.HWController
 
             // Diagnostics observe raw core1 voice accumulators and scaled input, before the
             // ClampMix performed by MixCore.
-            EmitCopyRuntime32(x, runtimeBase, XR_Scratch2, XR_LastCore1InputL);
-            EmitCopyRuntime32(x, runtimeBase, XR_Scratch3, XR_LastCore1InputR);
-            EmitCopyRuntime32(x, runtimeBase, XR_Core1DryL, XR_LastCore1VoiceDryL);
-            EmitCopyRuntime32(x, runtimeBase, XR_Core1DryR, XR_LastCore1VoiceDryR);
-            EmitCopyRuntime32(x, runtimeBase, XR_Core1WetL, XR_LastCore1VoiceWetL);
-            EmitCopyRuntime32(x, runtimeBase, XR_Core1WetR, XR_LastCore1VoiceWetR);
+            x.MovqLoad(0, RBP, XR_Scratch2); x.MovqStore(RBP, XR_LastCore1InputL, 0);
+            x.MovdquLoad(1, RBP, XR_Core1DryL); x.MovdquStore(RBP, XR_LastCore1VoiceDryL, 1);
+
+            // Clamp the eight voice busses exactly where managed MixCore does, then write the
+            // four per-core monitor taps into SPU RAM.
+            x.MovdquLoad(0, RBP, XR_Core0DryL);
+            x.Packssdw(0, 1);
+            x.Pmovsxwd(1, 0); x.MovdquStore(RBP, XR_Core0DryL, 1);
+            x.Pshufd(1, 0, 0xEE); x.Pmovsxwd(1, 1); x.MovdquStore(RBP, XR_Core1DryL, 1);
+            x.Mov32(R8, RBP, XR_OutPos);
+            x.MovReg64Imm64(R10, ramBase);
+            for (int tap = 0; tap < 8; tap++)
+                x.PextrwMemBaseIndexScale2Disp32(R10, R8, 0x2000 + tap * 0x400, 0, (byte)tap);
+
+            EmitFrameTapIrq(x, regsBase);
 
             // MixCore updates noise after voice sampling. Keep exact unsigned LFSR math in
             // native state so the reference and x64 backends see the same next-frame sample.
             EmitUpdateNoiseNative(x, core0State);
             EmitUpdateNoiseNative(x, core1State);
-
-            // Clamp voice busses exactly where managed MixCore does, then write the four
-            // per-core monitor taps into SPU RAM with native IRQ probes.
-            EmitClampRuntimeField(x, runtimeBase, XR_Core0DryL);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core0DryR);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core0WetL);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core0WetR);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core1DryL);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core1DryR);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core1WetL);
-            EmitClampRuntimeField(x, runtimeBase, XR_Core1WetR);
-
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1000, XR_Core0DryL);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1200, XR_Core0DryR);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1400, XR_Core0WetL);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1600, XR_Core0WetR);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1800, XR_Core1DryL);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1A00, XR_Core1DryR);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1C00, XR_Core1WetL);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x1E00, XR_Core1WetR);
 
             // ------------------------------ core 0 --------------------------------------
             // RBX/RSI = dry, RDI/R12 = wet. External input for core0 is always zero.
@@ -186,8 +175,13 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(core0MasterDone, x.Position);
 
             // Core0 output feed is also written to its two hardware output taps.
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x0800, XR_Scratch4);
-            EmitWriteRuntimeTap(x, regsBase, ramBase, runtimeBase, 0x0A00, XR_Scratch5);
+            // The tap clamps independently of the value that continues through the mixer
+            // (-32768 * -32768 gives +32768).
+            x.MovqLoad(0, RBP, XR_Scratch4); x.Packssdw(0, 0);
+            x.Mov32(R8, RBP, XR_OutPos);
+            x.MovReg64Imm64(R10, ramBase);
+            x.PextrwMemBaseIndexScale2Disp32(R10, R8, 0x1000, 0, 0);
+            x.PextrwMemBaseIndexScale2Disp32(R10, R8, 0x1400, 0, 1);
 
             // core1External = ApplyVolume(core0External, core1 external volume). Runtime
             // Left/Right are temporary here and become final output later in the routine.
@@ -276,20 +270,6 @@ namespace PX86.PS2Emulator.HWController
             x.Sar32Imm(value, 15);
         }
 
-        private static void EmitCopyRuntime32(X64Emitter x, long runtimeBase,
-            int sourceOffset, int destinationOffset)
-        {
-            x.Mov32(RAX, RBP, sourceOffset);
-            x.MovMem32(RBP, destinationOffset, RAX);
-        }
-
-        private static void EmitClampRuntimeField(X64Emitter x, long runtimeBase, int offset)
-        {
-            x.Mov32(RAX, RBP, offset);
-            EmitClamp16(x, RAX, R8);
-            x.MovMem32(RBP, offset, RAX);
-        }
-
         private static void EmitGateAddRuntimeLoaded(X64Emitter x, X64Reg gateMask, int gateBit,
             int runtimeValueOffset, X64Reg accumulator)
         {
@@ -315,26 +295,6 @@ namespace PX86.PS2Emulator.HWController
             x.Sar32Imm(RAX, 15);
             x.Add32RegReg(dryR, RAX);
 
-        }
-
-        private static void EmitWriteRuntimeTap(X64Emitter x, long regsBase, long ramBase,
-            long runtimeBase, int baseHalfword, int runtimeValueOffset)
-        {
-            x.Mov32(R8, RBP, XR_OutPos);
-            x.Add32Imm(R8, baseHalfword);
-            x.And32Imm(R8, (int)SpuAddrMask);
-            x.Mov32(R11, RBP, runtimeValueOffset);
-            // WriteSpuRam() clamps independently of the value that continues through the
-            // mixer (important for the -32768 * -32768 == +32768 edge case).
-            EmitClamp16(x, R11, RAX);
-
-            EmitCheckMixerIrqHalfword(x, R8, regsBase, runtimeBase);
-
-            x.Shl32Imm(R8, 1);
-            x.And32Imm(R8, (int)SpuRamMask);
-            x.MovReg64Imm64(R10, ramBase);
-            x.Add64RegReg(R10, R8);
-            x.MovMem16FromReg16(R10, 0, R11);
         }
 
         // Exact native translation of SPU2Core.UpdateNoise(). It intentionally uses the same

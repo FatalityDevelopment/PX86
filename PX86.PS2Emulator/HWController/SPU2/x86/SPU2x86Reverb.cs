@@ -53,6 +53,15 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(RDI, R14, 0x58); x.Shr32Imm(RDI, 1);
             x.Mov32(R12, R14, 0x5C);
 
+            // Every tap is (cycles / 2 + displacement) mod size: the position's remainder once,
+            // then one subtraction for a displacement inside the buffer.
+            x.MovReg32Reg32(RAX, RDI); x.Xor32RegReg(RDX, RDX); x.Div32Reg(RSI);
+            x.MovReg32Reg32(R9, RDX);
+            x.MovReg32Reg32(R8, RBP); x.Shl32Imm(R8, 2);
+            x.MovReg64Reg64(R10, R15); x.Add64RegReg(R10, R8);
+            x.MovReg64Reg64(R11, R15); x.Sub64RegReg(R11, R8);
+            var outside = new int[14];
+            var reduced = new int[14];
             for (int tap = 0; tap < 14; tap++)
             {
                 int reg = tap switch {
@@ -60,34 +69,47 @@ namespace PX86.PS2Emulator.HWController
                     6 => 0x2F4, 7 => 0x2FC, 8 => 0x314, 9 => 0x31C,
                     10 or 11 => 0x32C, _ => 0x334
                 };
-                x.MovReg32Reg32(R8, RBP); x.Shl32Imm(R8, 2);
-                x.MovReg64Reg64(R10, R15);
-                if (tap == 3) x.Sub64RegReg(R10, R8); else x.Add64RegReg(R10, R8);
-                x.Movzx32FromMem16(RAX, R10, reg); x.Shl32Imm(RAX, 16);
-                x.Movzx32FromMem16(RDX, R10, reg + 2); x.Or32RegReg(RAX, RDX);
+                x.Mov32(RAX, tap == 3 ? R11 : R10, reg); x.Rol32Imm(RAX, 16);
                 if (tap == 2 || tap == 5) x.Sub32Imm(RAX, 1);
                 if (tap == 10 || tap == 12)
                 {
-                    int size = tap == 10 ? 0x2E4 : 0x2E8;
-                    x.Movzx32FromMem16(R8, R15, size); x.Shl32Imm(R8, 16);
-                    x.Movzx32FromMem16(RDX, R15, size + 2); x.Or32RegReg(R8, RDX);
+                    x.Mov32(R8, R15, tap == 10 ? 0x2E4 : 0x2E8); x.Rol32Imm(R8, 16);
                     x.Sub32RegReg(RAX, R8);
                 }
-                x.Add32RegReg(RAX, RDI);
-                x.Cmp32RegReg(RAX, RSI); int inRange = x.JbRel32Placeholder();
-                x.Xor32RegReg(RDX, RDX); x.Div32Reg(RSI); x.MovReg32Reg32(RAX, RDX);
-                x.PatchRel32(inRange, x.Position);
+                x.Cmp32RegReg(RAX, RSI); outside[tap] = x.JaeRel32Placeholder();
+                x.Add32RegReg(RAX, R9);
+                x.MovReg32Reg32(RDX, RAX); x.Sub32RegReg(RDX, RSI);
+                x.Cmovae32RegReg(RAX, RDX);
+                reduced[tap] = x.Position;
                 x.Add32RegReg(RAX, RBX); x.And32Imm(RAX, 0xFFFFF);
                 x.MovMem32(R14, addresses + tap * 4, RAX);
-                x.Shl32Imm(RAX, 1); x.MovReg64Reg64(R10, R13); x.Add64RegReg(R10, RAX);
-                x.Movsx32FromMem16(RAX, R10, 0); x.MovMem32(R14, samples + tap * 4, RAX);
+                x.Movsx32FromMem16BaseIndexScale2Disp32(RAX, R13, RAX, 0);
+                x.MovMem32(R14, samples + tap * 4, RAX);
             }
-            x.Mov32(RAX, R14, CoreFxEnable); x.Cmp32Imm(RAX, 0);
+            x.CmpMem32Imm8(R14, CoreFxEnable, 0);
             int noIrqs = x.JzRel32Placeholder();
-            for (int tap = 0; tap < 14; tap++)
+            x.MovReg64Imm64(R10, (long)spu.REGS8);
+            for (int irqCore = 0; irqCore < 2; irqCore++)
             {
-                x.Mov32(R8, R14, addresses + tap * 4);
-                EmitCheckMixerIrqHalfword(x, R8, (long)spu.REGS8, (long)spu.RuntimeState);
+                x.TestMem8Imm8(R10, irqCore == 0 ? Core0Attr : Core1Attr, 0x40);
+                int disabled = x.JzRel32Placeholder();
+                x.Mov32(RAX, R10, irqCore == 0 ? Core0IrqAddr : Core1IrqAddr);
+                x.Rol32Imm(RAX, 16); x.And32Imm(RAX, (int)SpuAddrMask);
+                x.MovdXmmFromReg32(0, RAX); x.Pshufd(0, 0, 0);
+                x.MovdquLoad(1, R14, addresses); x.Pcmpeqd(1, 0);
+                for (int at = 16; at < 56; at += 16)
+                {
+                    // The last two addresses twice over.
+                    if (at == 48) { x.MovqLoad(2, R14, addresses + at); x.Pshufd(2, 2, 0x44); }
+                    else x.MovdquLoad(2, R14, addresses + at);
+                    x.Pcmpeqd(2, 0); x.PorXmm(1, 2);
+                }
+                x.Movmskps(RAX, 1); x.Test32RegReg(RAX, RAX);
+                int noHit = x.JzRel32Placeholder();
+                x.MovReg64Imm64(R11, (long)spu.RuntimeState);
+                x.OrMem32Imm32(R11, XR_EventFlags, 1 << irqCore);
+                x.PatchRel32(noHit, x.Position);
+                x.PatchRel32(disabled, x.Position);
             }
             x.PatchRel32(noIrqs, x.Position);
 
@@ -138,8 +160,8 @@ namespace PX86.PS2Emulator.HWController
             for (int write = 0; write < 4; write++)
             {
                 x.Mov32(RAX, R14, writes + write * 4); EmitClamp16(x, RAX, R11);
-                x.Mov32(R8, R14, addresses + destinations[write] * 4); x.Shl32Imm(R8, 1);
-                x.MovReg64Reg64(R10, R13); x.Add64RegReg(R10, R8); x.MovMem16FromReg16(R10, 0, RAX);
+                x.Mov32(R8, R14, addresses + destinations[write] * 4);
+                x.MovMem16BaseIndexScale2Disp32(R13, R8, 0, RAX);
             }
             x.PatchRel32(noWrites, x.Position);
 
@@ -168,6 +190,13 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(done, x.Position);
             foreach (var reg in new[] { R15, R14, R13, R12, RDI, RSI, RBX, RBP }) x.Pop(reg);
             x.Ret();
+            for (int tap = 0; tap < 14; tap++)
+            {
+                x.PatchRel32(outside[tap], x.Position);
+                x.Add32RegReg(RAX, RDI);
+                x.Xor32RegReg(RDX, RDX); x.Div32Reg(RSI); x.MovReg32Reg32(RAX, RDX);
+                x.PatchRel32(x.JmpRel32Placeholder(), reduced[tap]);
+            }
         }
     }
 }

@@ -1721,6 +1721,30 @@ namespace PX86.PS2Emulator.EE
             return false;
         }
 
+        private static bool ClearsFpuFlagsOU(int opIndex) => opIndex is
+            R5900.OpIndexes.ASM_ABS_S or R5900.OpIndexes.ASM_NEG_S or R5900.OpIndexes.ASM_MAX_S or R5900.OpIndexes.ASM_MIN_S or
+            R5900.OpIndexes.ASM_ADD_S or R5900.OpIndexes.ASM_SUB_S or R5900.OpIndexes.ASM_MUL_S or
+            R5900.OpIndexes.ASM_ADDA_S or R5900.OpIndexes.ASM_SUBA_S or R5900.OpIndexes.ASM_MULA_S or
+            R5900.OpIndexes.ASM_MADD_S or R5900.OpIndexes.ASM_MSUB_S or R5900.OpIndexes.ASM_MADDA_S or R5900.OpIndexes.ASM_MSUBA_S;
+
+        // Does a later instruction clear O and U as the one at indices[pos] does, with only
+        // register instructions between that neither read FCR31 out nor can raise an exception?
+        private static bool FpuFlagsDeadAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
+            ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
+        {
+            if (!ClearsFpuFlagsOU(cache[indices[pos]].Index))
+                return false;
+            for (int j = pos + 1; Vu0RunContinues(cache, indices, j, jumpTargets, inlineFooterTargets, shape); j++)
+            {
+                int op = cache[indices[j]].Index;
+                if (ClearsFpuFlagsOU(op))
+                    return true;
+                if (op == -2 || IsTrappingAdd(op) || op == R5900.OpIndexes.ASM_CFC1 || op == R5900.OpIndexes.ASM_CTC1)
+                    return false;
+            }
+            return false;
+        }
+
         // Is indices[j] reached only straight from indices[j - 1], and one of the instructions a
         // liveness walk over VU0's macro state steps over: FMAC macros, flag-neutral macros,
         // register-only EE ops?
@@ -2699,6 +2723,8 @@ namespace PX86.PS2Emulator.EE
                     ? Vu0VfReadsAhead(cache, indices, i, jumpTargets, inlineFooterTargets, p.Vu0VfNextRead) : 0u;
                 p.Vu0AccStoreDead = p.CompileMode == X86CompileMode.Chain &&
                     Vu0AccDeadAhead(cache, indices, i, jumpTargets, inlineFooterTargets, shape);
+                p.FpuFlagsDead = p.CompileMode == X86CompileMode.Chain &&
+                    FpuFlagsDeadAhead(cache, indices, i, jumpTargets, inlineFooterTargets, shape);
                 // Sticky bits stay collected for the next macro only when that macro is the
                 // very next thing this loop emits (contiguous, no label, no special shape).
                 p.Vu0StickyMayCarry = cache[cacheIndex].Index == -2 && i + 1 < indices.Length &&
@@ -2715,6 +2741,7 @@ namespace PX86.PS2Emulator.EE
                 p.Vu0ClampSlotWant = 0;
                 p.Vu0StickyMayCarry = false;
                 p.Vu0AccStoreDead = false;
+                p.FpuFlagsDead = false;
                 if (!emittedPlain)
                 {
                     result.NativeComplete = false;

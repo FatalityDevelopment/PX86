@@ -3112,6 +3112,63 @@ namespace PX86.PS2Emulator.EE
             Code.AddI32(disp);
         }
 
+        // movsx r32, word ptr [base + index * 2 + disp32]
+        public void Movsx32FromMem16BaseIndexScale2Disp32(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            U8((byte)(0x40 | (High(dst) ? 4 : 0) | (High(index) ? 2 : 0) | (High(baseReg) ? 1 : 0)));
+            U8(0x0F);
+            U8(0xBF);
+            U8((byte)(0x84 | (Low3(dst) << 3)));
+            U8((byte)(0x40 | (Low3(index) << 3) | Low3(baseReg)));
+            Code.AddI32(disp);
+        }
+
+        // mov word ptr [base + index * 2 + disp32], r16
+        public void MovMem16BaseIndexScale2Disp32(X64Reg baseReg, X64Reg index, int disp, X64Reg src)
+        {
+            U8(0x66);
+            U8((byte)(0x40 | (High(src) ? 4 : 0) | (High(index) ? 2 : 0) | (High(baseReg) ? 1 : 0)));
+            U8(0x89);
+            U8((byte)(0x84 | (Low3(src) << 3)));
+            U8((byte)(0x40 | (Low3(index) << 3) | Low3(baseReg)));
+            Code.AddI32(disp);
+        }
+
+        // pextrw word ptr [base + index * 2 + disp32], xmm, lane (SSE4.1)
+        public void PextrwMemBaseIndexScale2Disp32(X64Reg baseReg, X64Reg index, int disp, byte srcXmm, byte lane)
+        {
+            U8(0x66);
+            U8((byte)(0x40 | ((srcXmm & 8) != 0 ? 4 : 0) | (High(index) ? 2 : 0) | (High(baseReg) ? 1 : 0)));
+            U8(0x0F); U8(0x3A); U8(0x15);
+            U8((byte)(0x84 | ((srcXmm & 7) << 3)));
+            U8((byte)(0x40 | (Low3(index) << 3) | Low3(baseReg)));
+            Code.AddI32(disp);
+            U8(lane);
+        }
+
+        public void MovdStore(X64Reg baseReg, int disp, byte srcXmm) => XmmMemOp(0x66, 0x7E, srcXmm, baseReg, disp);
+
+        // pinsrw xmm, word ptr [base + disp32], lane
+        public void PinsrwMem(byte dstXmm, X64Reg baseReg, int disp, byte lane)
+        {
+            U8(0x66);
+            byte rex = 0x40;
+            if ((dstXmm & 8) != 0) rex |= 0x04;
+            if (High(baseReg)) rex |= 0x01;
+            if (rex != 0x40) U8(rex);
+            U8(0x0F); U8(0xC4);
+            ModRmDisp32((byte)(dstXmm & 7), baseReg, disp);
+            U8(lane);
+        }
+
+        public void Rol32Imm(X64Reg r, byte imm)
+        {
+            Rex(false, (X64Reg)0, r);
+            U8(0xC1);
+            ModRmRegReg(0, r);
+            U8(imm);
+        }
+
         // movzx r32, byte ptr [base + index + disp]
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Movzx32FromMem8BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)

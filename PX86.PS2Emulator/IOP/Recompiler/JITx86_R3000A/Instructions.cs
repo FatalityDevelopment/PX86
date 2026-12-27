@@ -104,13 +104,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             0xFFFFFFFF, 0x00000300, 0xFFFFFFFF, 0x00000000
         };
 
+        // A guest register into T0, unless the instruction before left it there.
+        private static void LoadGprT0(X64Emitter x, X64RegPlan p, int reg)
+        {
+            if (p.HotIn == 0 || p.HotIn != (reg & 31))
+                x.Mov32(p.T0, p.GPrBase, Gpr(reg));
+        }
+
         private static bool Emit_ALU_RRR(X64Emitter x, X64RegPlan p, ref ICacheEntry op, byte mode)
         {
-            // The previous straight-line ALU may still have its write-through
-            // result in RAX. It is always mirrored to the guest backing, so all
-            // exits, exceptions and callbacks still see the exact GPR state.
-            int priorHot = p.AllowHotAluReuse ? p.HotAluGpr : 0;
-            p.HotAluGpr = 0;
             if (op.Rd == 0)
                 return true;
 
@@ -140,8 +142,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         x.MovMem32Imm32(p.GPrBase, Gpr(op.Rd), 0);
                     else if (op.Rd != src)
                     {
-                        x.Mov32(p.T0, p.GPrBase, Gpr(src));
+                        LoadGprT0(x, p, src);
                         x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                        p.HotAluGpr = op.Rd;
                     }
                     return true;
                 }
@@ -157,16 +160,18 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 {
                     if (op.Rd != op.Rs)
                     {
-                        x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                        LoadGprT0(x, p, op.Rs);
                         x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                        p.HotAluGpr = op.Rd;
                     }
                     return true;
                 }
                 if (op.Rs == 0)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+                    LoadGprT0(x, p, op.Rt);
                     x.Neg32(p.T0);
                     x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                    p.HotAluGpr = op.Rd;
                     return true;
                 }
             }
@@ -181,8 +186,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 {
                     if (op.Rd != op.Rs)
                     {
-                        x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                        LoadGprT0(x, p, op.Rs);
                         x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                        p.HotAluGpr = op.Rd;
                     }
                     return true;
                 }
@@ -196,8 +202,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         x.MovMem32Imm32(p.GPrBase, Gpr(op.Rd), 0);
                     else if (op.Rd != src)
                     {
-                        x.Mov32(p.T0, p.GPrBase, Gpr(src));
+                        LoadGprT0(x, p, src);
                         x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                        p.HotAluGpr = op.Rd;
                     }
                     return true;
                 }
@@ -214,8 +221,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     int src = op.Rs == 0 ? op.Rt : op.Rs;
                     if (op.Rd != src)
                     {
-                        x.Mov32(p.T0, p.GPrBase, Gpr(src));
+                        LoadGprT0(x, p, src);
                         x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                        p.HotAluGpr = op.Rd;
                     }
                     return true;
                 }
@@ -224,9 +232,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // When the destination is also a source, operate on the architectural
             // GPR backing directly. This removes the load/store pair around the ALU
             // operation without changing any guest-visible state or exception behavior.
-            if (op.Rd == op.Rs)
+            bool hotSource = p.HotIn != 0 && (op.Rs == p.HotIn || (op.Rt == p.HotIn && mode != 1));
+            if (op.Rd == op.Rs && !hotSource)
             {
-                x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+                LoadGprT0(x, p, op.Rt);
                 switch (mode)
                 {
                     case 0: x.AddMem32Reg(p.GPrBase, Gpr(op.Rd), p.T0); return true;
@@ -236,9 +245,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     case 4: x.XorMem32Reg(p.GPrBase, Gpr(op.Rd), p.T0); return true;
                 }
             }
-            if (mode != 1 && op.Rd == op.Rt)
+            if (mode != 1 && op.Rd == op.Rt && !hotSource)
             {
-                x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                LoadGprT0(x, p, op.Rs);
                 switch (mode)
                 {
                     case 0: x.AddMem32Reg(p.GPrBase, Gpr(op.Rd), p.T0); return true;
@@ -248,10 +257,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 }
             }
 
-            bool cachedRs = priorHot != 0 && op.Rs == priorHot;
-            bool cachedRt = priorHot != 0 && op.Rt == priorHot && mode != 1;
+            bool cachedRs = op.Rs == p.HotIn;
+            bool cachedRt = op.Rt == p.HotIn && mode != 1;
             if (!cachedRs && !cachedRt)
-                x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                LoadGprT0(x, p, op.Rs);
             // For commutative operators, when Rt is hot, reverse operand order.
             // SUBU always keeps the original Rs-Rt ordering.
             int other = !cachedRs && cachedRt ? op.Rs : op.Rt;
@@ -264,30 +273,31 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 case 4: x.Xor32(p.T0, p.GPrBase, Gpr(other)); break;
             }
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
-            if (p.AllowHotAluReuse)
-                p.HotAluGpr = op.Rd;
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
         private static bool Emit_ASM_ADD(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Add32(p.T0, p.GPrBase, Gpr(op.Rt));
             int success = x.JnoRel32Placeholder();
             X86BlockEmitter.EmitExceptionExitBlock(x, p, op.iIndex, EXC_Overflow);
             x.PatchRel32(success, x.Position);
             if (op.Rd != 0) x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
         private static bool Emit_ASM_ADDU(X64Emitter x, X64RegPlan p, ref ICacheEntry op) => Emit_ALU_RRR(x, p, ref op, 0);
         private static bool Emit_ASM_SUB(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Sub32(p.T0, p.GPrBase, Gpr(op.Rt));
             int success = x.JnoRel32Placeholder();
             X86BlockEmitter.EmitExceptionExitBlock(x, p, op.iIndex, EXC_Overflow);
             x.PatchRel32(success, x.Position);
             if (op.Rd != 0) x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
         private static bool Emit_ASM_SUBU(X64Emitter x, X64RegPlan p, ref ICacheEntry op) => Emit_ALU_RRR(x, p, ref op, 1);
@@ -319,26 +329,29 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     x.NotMem32(p.GPrBase, Gpr(op.Rd));
                     return true;
                 }
-                x.Mov32(p.T0, p.GPrBase, Gpr(src));
+                LoadGprT0(x, p, src);
                 x.Not32(p.T0);
                 x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                p.HotAluGpr = op.Rd;
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Or32(p.T0, p.GPrBase, Gpr(op.Rt));
             x.Not32(p.T0);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
         private static bool Emit_ASM_ADDI(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Add32Imm(p.T0, op.Imm);
             int success = x.JnoRel32Placeholder();
             X86BlockEmitter.EmitExceptionExitBlock(x, p, op.iIndex, EXC_Overflow);
             x.PatchRel32(success, x.Position);
             if (op.Rt != 0) x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
         private static bool Emit_ASM_ADDIU(X64Emitter x, X64RegPlan p, ref ICacheEntry op) => Emit_AddImm(x, p, ref op);
@@ -350,24 +363,30 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (p.TryGetConstGpr(op.Rs, out uint constBase))
             {
                 x.MovMem32Imm32(p.GPrBase, Gpr(op.Rt), unchecked((int)(constBase + (uint)op.Imm)));
+                p.KeepHot(op.Rt);
                 return true;
             }
 
-            if (op.Rt == op.Rs)
+            if (op.Rt == op.Rs && op.Imm == 0)
             {
-                if (op.Imm == 0)
-                    return true;
+                p.HotAluGpr = p.HotIn;
+                return true;
+            }
+            if (op.Rt == op.Rs && p.HotIn != op.Rs)
+            {
                 if (op.Imm >= sbyte.MinValue && op.Imm <= sbyte.MaxValue)
                     x.AddMem32Imm8(p.GPrBase, Gpr(op.Rt), unchecked((sbyte)op.Imm));
                 else
                     x.AddMem32Imm32(p.GPrBase, Gpr(op.Rt), op.Imm);
+                p.KeepHot(op.Rt);
                 return true;
             }
 
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             if (op.Imm != 0)
                 x.Add32Imm(p.T0, op.Imm);
             x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
 
@@ -385,14 +404,15 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovMem32Imm32(p.GPrBase, Gpr(op.Rt), 0);
                 return true;
             }
-            if (op.Rt == op.Rs)
+            if (op.Rt == op.Rs && p.HotIn != op.Rs)
             {
                 x.AndMem32Imm32(p.GPrBase, Gpr(op.Rt), op.uImm);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.And32Imm(p.T0, op.uImm);
             x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
 
@@ -409,19 +429,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (op.Rt != op.Rs)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                    LoadGprT0(x, p, op.Rs);
                     x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+                    p.HotAluGpr = op.Rt;
                 }
                 return true;
             }
-            if (op.Rt == op.Rs)
+            if (op.Rt == op.Rs && p.HotIn != op.Rs)
             {
                 x.OrMem32Imm32(p.GPrBase, Gpr(op.Rt), op.uImm);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Or32Imm(p.T0, op.uImm);
             x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
 
@@ -438,19 +460,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (op.Rt != op.Rs)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+                    LoadGprT0(x, p, op.Rs);
                     x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+                    p.HotAluGpr = op.Rt;
                 }
                 return true;
             }
-            if (op.Rt == op.Rs)
+            if (op.Rt == op.Rs && p.HotIn != op.Rs)
             {
                 x.XorMem32Imm32(p.GPrBase, Gpr(op.Rt), op.uImm);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Xor32Imm(p.T0, op.uImm);
             x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
 
@@ -459,6 +483,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (op.Rt == 0)
                 return true;
             x.MovMem32Imm32(p.GPrBase, Gpr(op.Rt), unchecked((int)(op.uImm << 16)));
+            p.KeepHot(op.Rt);
             return true;
         }
 
@@ -478,19 +503,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (op.Rd != op.Rt)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+                    LoadGprT0(x, p, op.Rt);
                     x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                    p.HotAluGpr = op.Rd;
                 }
                 return true;
             }
-            if (op.Rd == op.Rt)
+            if (op.Rd == op.Rt && p.HotIn != op.Rt)
             {
                 x.ShlMem32Imm(p.GPrBase, Gpr(op.Rd), op.Sa);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+            LoadGprT0(x, p, op.Rt);
             x.Shl32Imm(p.T0, op.Sa);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -507,19 +534,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (op.Rd != op.Rt)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+                    LoadGprT0(x, p, op.Rt);
                     x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                    p.HotAluGpr = op.Rd;
                 }
                 return true;
             }
-            if (op.Rd == op.Rt)
+            if (op.Rd == op.Rt && p.HotIn != op.Rt)
             {
                 x.ShrMem32Imm(p.GPrBase, Gpr(op.Rd), op.Sa);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+            LoadGprT0(x, p, op.Rt);
             x.Shr32Imm(p.T0, op.Sa);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -536,19 +565,21 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             {
                 if (op.Rd != op.Rt)
                 {
-                    x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+                    LoadGprT0(x, p, op.Rt);
                     x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+                    p.HotAluGpr = op.Rd;
                 }
                 return true;
             }
-            if (op.Rd == op.Rt)
+            if (op.Rd == op.Rt && p.HotIn != op.Rt)
             {
                 x.SarMem32Imm(p.GPrBase, Gpr(op.Rd), op.Sa);
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+            LoadGprT0(x, p, op.Rt);
             x.Sar32Imm(p.T0, op.Sa);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -577,11 +608,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 else x.SarMem32Cl(p.GPrBase, Gpr(op.Rd));
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rt));
+            LoadGprT0(x, p, op.Rt);
             if (mode == 0) x.Shl32Cl(p.T0);
             else if (mode == 1) x.Shr32Cl(p.T0);
             else x.Sar32Cl(p.T0);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -600,11 +632,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovMem32Imm32(p.GPrBase, Gpr(op.Rd), unchecked((int)value));
                 return true;
             }
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.Cmp32(p.T0, p.GPrBase, Gpr(op.Rt));
             x.SetccReg8(signedCompare ? (byte)0x9C : (byte)0x92, p.T0);
             x.Movzx32FromReg8(p.T0, p.T0);
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -622,10 +655,12 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovMem32Imm32(p.GPrBase, Gpr(op.Rt), unchecked((int)value));
                 return true;
             }
-            x.CmpMem32Imm(p.GPrBase, Gpr(op.Rs), op.Imm);
+            if (p.HotIn == op.Rs) x.Cmp32Imm(p.T0, op.Imm);
+            else x.CmpMem32Imm(p.GPrBase, Gpr(op.Rs), op.Imm);
             x.SetccReg8(signedCompare ? (byte)0x9C : (byte)0x92, p.T0);
             x.Movzx32FromReg8(p.T0, p.T0);
             x.MovMem32(p.GPrBase, Gpr(op.Rt), p.T0);
+            p.HotAluGpr = op.Rt;
             return true;
         }
 
@@ -635,6 +670,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 return true;
             x.Mov32(p.T0, p.HIloSABase, Hi());
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
@@ -644,19 +680,20 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 return true;
             x.Mov32(p.T0, p.HIloSABase, Lo());
             x.MovMem32(p.GPrBase, Gpr(op.Rd), p.T0);
+            p.HotAluGpr = op.Rd;
             return true;
         }
 
         private static bool Emit_ASM_MTHI(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.MovMem32(p.HIloSABase, Hi(), p.T0);
             return true;
         }
 
         private static bool Emit_ASM_MTLO(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
-            x.Mov32(p.T0, p.GPrBase, Gpr(op.Rs));
+            LoadGprT0(x, p, op.Rs);
             x.MovMem32(p.HIloSABase, Lo(), p.T0);
             return true;
         }
@@ -676,6 +713,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static bool Emit_ASM_MFC0(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
+            if ((op.Rd & 31) == 9)
+                X86BlockEmitter.EmitFlushCount(x, p);
             EmitCop0Usability(x, p, op.iIndex);
             if (op.Rt == 0)
                 return true;
@@ -691,6 +730,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
         private static bool Emit_ASM_MTC0(X64Emitter x, X64RegPlan p, ref ICacheEntry op)
         {
+            if ((op.Rd & 31) == 9)
+                X86BlockEmitter.EmitFlushCount(x, p);
             EmitCop0Usability(x, p, op.iIndex);
             uint mask = op.Rd < IopCop0WriteMask.Length ? IopCop0WriteMask[op.Rd] : 0u;
             if (mask == 0)
@@ -923,6 +964,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (d.Entry1 != 0)
                     x.PatchRel32(d.Entry1, x.Position);
                 p.EmittingDelaySlot = d.DelaySlot;
+                p.PendingCount = d.PendingCount;
                 if (d.Kind == 4)
                 {
                     x.MovMem32(p.CPrBase, Cpr(8), X64Reg.RAX);
@@ -952,13 +994,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     x.PatchRel32(romBack, d.Resume);
                     continue;
                 }
-                if (d.Kind == 1)
+                if (d.Kind == 2)
                 {
-                    EmitFullResolve(x, p, d.FaultIndex, d.Store);
-                    EmitSeedResolvedBase(x, d.Reg);
-                }
-                else if (d.Kind == 2)
-                {
+                    // R10D still has the page's offset in the map: its type and the offset in the backing.
+                    x.Add64RegReg(X64Reg.R10, p.TlbMapBase);
+                    x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
+                    x.Sub32(X64Reg.RCX, X64Reg.R10, TlbMapEntryVBaseOffset);
+                    x.Mov32(X64Reg.R8, X64Reg.R10, TlbMapEntryRamTypeOffset);
                     // A watched page's target re-translates: it gets the virtual address (still
                     // in EAX from the resolve) where the others get the offset in the backing.
                     x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
@@ -982,13 +1024,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     x.PatchRel32(fault, x.Position);
                     X86BlockEmitter.EmitExceptionEaxExitBlock(x, p, d.FaultIndex);
                     x.PatchRel32(specialOk, x.Position);
+                    if (d.Hot)
+                        x.Mov32(p.T0, p.GPrBase, Gpr(d.Reg));
                 }
                 else
                 {
-                    // Kind 5: the word index is R9 (dynamic) or a compile-time constant.
-                    if (d.Reg < 0)
-                        x.MovReg32Reg32(X64Reg.RCX, X64Reg.R9);
-                    else
+                    // Kind 5: the word index is ECX (dynamic) or a compile-time constant.
+                    if (d.Reg >= 0)
                         x.MovReg32Imm32(X64Reg.RCX, d.Reg);
                     X86BlockEmitter.EmitNativeInvalidationCall(x);
                 }
@@ -996,6 +1038,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.PatchRel32(back, d.Resume);
             }
             x.DeferredMemoryPathCount = 0;
+            p.PendingCount = 0;
             p.EmittingDelaySlot = savedDelaySlot;
         }
 
@@ -1097,105 +1140,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.ReleaseSpecialMemoryPatches();
         }
 
-        private static void EmitSeedResolvedBase(X64Emitter x, int baseReg)
-        {
-            // R10 is the authoritative MapEntry* left by EmitFullResolve.  Cache that
-            // one stable pointer instead of copying four fields into the chain frame.
-            X86BlockEmitter.StoreResolvedMapEntry(x, baseReg, X64Reg.R10);
-        }
-
-        private static void EmitResolveDynamicAddress(X64Emitter x, X64RegPlan p, int baseReg, int faultIndex, bool store)
-        {
-            uint bit = baseReg == 0 ? 0u : 1u << (baseReg & 31);
-            bool cacheBase = (p.MemoryResolveCacheMask & bit) != 0;
-
-            if (cacheBase)
-            {
-                if (p.NoteMemoryBaseCompileAccess(baseReg))
-                    MemoryBaseReuseCompileCount++;
-
-                X86BlockEmitter.LoadResolvedMapEntry(x, baseReg, X64Reg.R10);
-                x.Test64RegReg(X64Reg.R10, X64Reg.R10);
-                int fullResolveEmpty = x.JzRel32Placeholder();
-
-                // The cached object is the MapEntry itself.  Validate the current EA
-                // against its authoritative guest range, then materialize only the two
-                // fields the memory footer actually consumes: mem32 and ramType.
-                x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
-                x.Sub32(X64Reg.RCX, X64Reg.R10, TlbMapEntryVBaseOffset);
-                x.Cmp32(X64Reg.RCX, X64Reg.R10, TlbMapEntrySizeOffset);
-                int fullResolveRange = x.JaeRel32Placeholder();
-                x.Mov64(X64Reg.R9, X64Reg.R10, TlbMapEntryMem32Offset);
-                x.Mov32(X64Reg.R8, X64Reg.R10, TlbMapEntryRamTypeOffset);
-
-                // No slot yet, or the address left the cached mapping: resolve and seed
-                // at the end of the block, then come back with the same registers.
-                x.DeferredMemoryPlan = p;
-                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-                {
-                    Kind = 1, Entry = fullResolveEmpty, Entry1 = fullResolveRange, Resume = x.Position,
-                    Reg = baseReg, Store = store, FaultIndex = faultIndex, DelaySlot = p.EmittingDelaySlot
-                });
-                return;
-            }
-
-            EmitFullResolve(x, p, faultIndex, store);
-        }
-
-        private static void EmitFullResolve(X64Emitter x, X64RegPlan p, int faultIndex, bool store)
-        {
-            // RAX = effective address. MapEntry table is emulator infrastructure and is
-            // assumed initialized while native IOP execution is active.
-            x.MovReg32Reg32(X64Reg.R10, X64Reg.RAX);
-            x.Shr32Imm(X64Reg.R10, 12);
-            if (TlbMapEntrySize == 32)
-                x.Shl64Imm(X64Reg.R10, 5);
-            else if (TlbMapEntrySize == 20)
-            {
-                x.Lea64BaseIndexScale4(X64Reg.R10, X64Reg.R10, X64Reg.R10);
-                x.Shl64Imm(X64Reg.R10, 2);
-            }
-            else
-                x.Imul64RegImm32(X64Reg.R10, TlbMapEntrySize);
-            if (p.UseTlbMapBase)
-                x.Add64RegReg(X64Reg.R10, p.TlbMapBase);
-            else
-            {
-                x.MovReg64Imm64(X64Reg.R9, (long)_iop.tlbMapTablePtr);
-                x.Add64RegReg(X64Reg.R10, X64Reg.R9);
-            }
-
-            // mem32==null is the fast-map invalid-entry sentinel. No secondary size
-            // validation is emitted in the JIT.
-            x.Mov64(X64Reg.R9, X64Reg.R10, TlbMapEntryMem32Offset);
-            x.Test64RegReg(X64Reg.R9, X64Reg.R9);
-            x.DeferredMemoryPlan = p;
-            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
-            {
-                Kind = 6, Entry = x.JzRel32Placeholder(), FaultIndex = faultIndex,
-                ExceptionCode = EXC_BusError_Data, DelaySlot = p.EmittingDelaySlot
-            });
-
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
-            x.Sub32(X64Reg.RCX, X64Reg.R10, TlbMapEntryVBaseOffset);
-            x.Mov32(X64Reg.R8, X64Reg.R10, TlbMapEntryRamTypeOffset);
-        }
-
         private static bool EmitMemoryAccess(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool store, bool signExtend)
         {
-            int faultIndex = op.iIndex;
-            int slowBits = bits == 8 ? (store ? 8 : (signExtend ? 8 : 9))
-                         : bits == 16 ? (store ? 16 : (signExtend ? 16 : 17))
-                         : bits;
-
-            // Isolated cache mode is architectural CP0 SR bit 16. The CPr base is
-            // already live, so do not materialize a separate host pointer per access.
+            // Isolated cache mode is architectural CP0 SR bit 16: the access does nothing.
+            if (p.IsolatedCopy)
+                return true;
             int isolatedDone = -1;
             if (!p.OmitIsolatedModeGuard)
             {
                 x.TestMem32Imm(p.CPrBase, Cpr(12), 1 << 16);
                 isolatedDone = x.JnzRel32Placeholder();
             }
+
+            int faultIndex = op.iIndex;
+            int slowBits = bits == 8 ? (store ? 8 : (signExtend ? 8 : 9))
+                         : bits == 16 ? (store ? 16 : (signExtend ? 16 : 17))
+                         : bits;
 
             // Constant-address accesses do not need a runtime EA materialization at all.
             // With straight-line constant propagation enabled in the block builder this
@@ -1206,7 +1166,13 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     unchecked(constBase + (uint)(int)op.Imm), slowBits, isolatedDone))
                 return true;
 
-            x.Mov32(X64Reg.RAX, p.GPrBase, Gpr(op.Rs));
+            bool merge = bits == -32 || bits == -33;
+            x.DeferredMemoryPlan = p;
+            // A plain store's value goes to EDX: from EAX if the instruction before left it there.
+            bool valueReady = store && !merge && p.HotIn != 0 && p.HotIn == op.Rt && !p.TryGetConstGpr(op.Rt, out _);
+            if (valueReady)
+                x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
+            LoadGprT0(x, p, op.Rs);
             if (op.Imm != 0)
                 x.Add32Imm(X64Reg.RAX, op.Imm);
 
@@ -1214,28 +1180,43 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             if (bits == 16 || bits == 32)
             {
                 x.Test32Imm(X64Reg.RAX, bits == 16 ? 1 : 3);
-                x.DeferredMemoryPlan = p;
                 x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
                 {
                     Kind = 4, Entry = x.JnzRel32Placeholder(), FaultIndex = faultIndex,
                     ExceptionCode = store ? EXC_AddrError_Store : EXC_AddrError_LoadFetch,
-                    DelaySlot = p.EmittingDelaySlot
+                    DelaySlot = p.EmittingDelaySlot, PendingCount = p.PendingCount
                 });
             }
 
-            EmitResolveDynamicAddress(x, p, op.Rs, faultIndex, store);
-
-            x.Cmp32Imm(X64Reg.R8, 0);
-            int special = x.JgRel32Placeholder();
-
-            EmitMemoryAtEntry(x, p, ref op, bits, store, signExtend);
-
-            // The HW access runs at the end of the block and comes back here.
-            x.DeferredMemoryPlan = p;
+            // R10 = the page's offset in the map, R9 = its backing less its guest base.
+            x.MovReg32Reg32(X64Reg.R10, X64Reg.RAX);
+            x.Shr32Imm(X64Reg.R10, 12);
+            x.Shl32Imm(X64Reg.R10, 5);
+            x.Mov64BaseIndex(X64Reg.R9, p.TlbMapBase, X64Reg.R10, TlbMapEntryBiasOffset);
+            x.Test64RegReg(X64Reg.R9, X64Reg.R9);
             x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
             {
-                Kind = 2, Entry = special, Resume = x.Position, Reg = op.Rt, Bits = slowBits,
-                Store = store, FaultIndex = faultIndex, DelaySlot = p.EmittingDelaySlot
+                Kind = 6, Entry = x.JzRel32Placeholder(), FaultIndex = faultIndex,
+                ExceptionCode = EXC_BusError_Data, DelaySlot = p.EmittingDelaySlot, PendingCount = p.PendingCount
+            });
+            x.CmpMem32Imm8BaseIndex(p.TlbMapBase, X64Reg.R10, TlbMapEntryRamTypeOffset, 0);
+            int special = x.JgRel32Placeholder();
+
+            if (store)
+                EmitPlainStore(x, p, ref op, bits, valueReady);
+            else
+                EmitPlainLoad(x, p, ref op, bits, signExtend);
+
+            // The next instruction may take a loaded value from EAX (not past a skipped access).
+            bool hot = !store && !merge && op.Rt != 0 && isolatedDone < 0 && !p.EmittingDelaySlot;
+            if (hot)
+                p.HotAluGpr = op.Rt;
+
+            // The HW access runs at the end of the block and comes back here.
+            x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+            {
+                Kind = 2, Entry = special, Resume = x.Position, Reg = op.Rt, Bits = slowBits, Hot = hot,
+                Store = store, FaultIndex = faultIndex, DelaySlot = p.EmittingDelaySlot, PendingCount = p.PendingCount
             });
             if (isolatedDone >= 0) x.PatchRel32(isolatedDone, x.Position);
             return true;
@@ -1483,152 +1464,76 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             x.PatchRel32(ok, x.Position);
         }
 
-        // Fast access through a resolved real TLB.MapEntry.
-        // Entry: R10 = MapEntry*, RCX = byte offset (EA - vBase),
-        // R8D = ramType, R9 = validated mem32 alias, RAX = effective address.
-        // Fast access through resolved mapping state.
-        // Entry: RCX = byte offset (EA-vBase), R8D = ramType, R9 = mem32 backing.
-        private static void EmitMemoryAtEntry(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool store, bool signExtend)
+        // Ordinary memory. Entry: RAX = the address, R9 + RAX = its byte.
+        private static void EmitPlainLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool signExtend)
         {
-            bool merge = bits == -32 || bits == -33;
-
-            if (!store)
+            if (bits == -32 || bits == -33)
             {
-                if (merge)
-                {
-                    x.MovReg64Reg64(X64Reg.R10, X64Reg.R9);
-                    x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
-                    x.And32Imm(X64Reg.RDX, unchecked((int)~3u));
-                    x.Add64RegReg(X64Reg.R10, X64Reg.RDX);
-                    EmitNativeLoadMerge(x, p, ref op, bits);
-                    return;
-                }
-
-                // Plain widths read [mem32 + offset] directly.
-                if (bits == 8)
-                {
-                    if (signExtend) x.Movsx64FromMem8BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RCX);
-                    else x.Movzx32FromMem8BaseIndexSib(X64Reg.RAX, X64Reg.R9, X64Reg.RCX);
-                }
-                else if (bits == 16)
-                {
-                    if (signExtend) x.Movsx32FromMem16BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RCX);
-                    else x.Movzx32FromMem16BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RCX);
-                }
-                else
-                {
-                    x.Mov32BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RCX);
-                }
-                if (op.Rt != 0) x.MovMem32(p.GPrBase, Gpr(op.Rt), X64Reg.RAX);
+                x.MovReg32Reg32(X64Reg.R10, X64Reg.RAX);
+                x.And32Imm(X64Reg.R10, unchecked((int)~3u));
+                x.Add64RegReg(X64Reg.R10, X64Reg.R9);
+                EmitNativeLoadMerge(x, p, ref op, bits);
                 return;
             }
-
-            if (merge)
+            if (bits == 8)
             {
-                x.MovReg64Reg64(X64Reg.R11, X64Reg.R9);
-                x.MovReg32Reg32(X64Reg.R9, X64Reg.RCX);
-                x.Shr32Imm(X64Reg.R9, 2);
-                x.Push(X64Reg.R8);
-                x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
+                if (signExtend) x.Movsx64FromMem8BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RAX);
+                else x.Movzx32FromMem8BaseIndexSib(X64Reg.RAX, X64Reg.R9, X64Reg.RAX);
+            }
+            else if (bits == 16)
+            {
+                if (signExtend) x.Movsx32FromMem16BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RAX);
+                else x.Movzx32FromMem16BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RAX);
+            }
+            else
+                x.Mov32BaseIndex(X64Reg.RAX, X64Reg.R9, X64Reg.RAX);
+            if (op.Rt != 0) x.MovMem32(p.GPrBase, Gpr(op.Rt), X64Reg.RAX);
+        }
+
+        // Entry: as the load, R10 = the page's offset in the map, and the flags of its type
+        // compared with 0 (RAM_TYPE_CACHED): only those pages can hold compiled code.
+        private static void EmitPlainStore(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool valueReady)
+        {
+            X64Reg page = X64Reg.R10, address = X64Reg.RAX;
+            if (bits == -32 || bits == -33)
+            {
+                x.MovReg32Reg32(X64Reg.R11, X64Reg.RAX);
+                x.MovReg32Reg32(X64Reg.RDX, X64Reg.RAX);
                 x.And32Imm(X64Reg.RDX, unchecked((int)~3u));
-                x.MovReg64Reg64(X64Reg.R10, X64Reg.R11);
-                x.Add64RegReg(X64Reg.R10, X64Reg.RDX);
+                x.Add64RegReg(X64Reg.RDX, X64Reg.R9);
+                x.MovReg64Reg64(X64Reg.R9, X64Reg.R10);
+                x.MovReg64Reg64(X64Reg.R10, X64Reg.RDX);
                 EmitNativeStoreMerge(x, p, ref op, bits);
-                x.Pop(X64Reg.R8);
+                page = X64Reg.R9;
+                address = X64Reg.R11;
+                x.CmpMem32Imm8BaseIndex(p.TlbMapBase, page, TlbMapEntryRamTypeOffset, 0);
             }
             else
             {
-                // Plain widths write [mem32 + offset] directly. Neither the value load
-                // nor the store writes flags, so the ramType test before the HW exit
-                // still decides the uncached exit below.
                 if (p.TryGetConstGpr(op.Rt, out uint constStore))
                     x.MovReg32Imm32(X64Reg.RDX, unchecked((int)constStore));
-                else
+                else if (!valueReady)
                     x.Mov32(X64Reg.RDX, p.GPrBase, Gpr(op.Rt));
                 if (bits == 8)
-                    x.MovMem8FromReg8BaseIndex(X64Reg.R9, X64Reg.RCX, X64Reg.RDX);
+                    x.MovMem8FromReg8BaseIndex(X64Reg.R9, X64Reg.RAX, X64Reg.RDX);
                 else if (bits == 16)
-                    x.MovMem16FromReg16BaseIndex(X64Reg.R9, X64Reg.RCX, X64Reg.RDX);
+                    x.MovMem16FromReg16BaseIndex(X64Reg.R9, X64Reg.RAX, X64Reg.RDX);
                 else
-                    x.MovMem32BaseIndex(X64Reg.R9, X64Reg.RCX, X64Reg.RDX);
-                int uncachedPlain = x.JnzRel32Placeholder();
-                x.MovReg32Reg32(X64Reg.R9, X64Reg.RCX);
-                x.Shr32Imm(X64Reg.R9, 2);
-                EmitValidMapGatedInvalidate(x, p);
-                x.PatchRel32(uncachedPlain, x.Position);
-                return;
+                    x.MovMem32BaseIndex(X64Reg.R9, X64Reg.RAX, X64Reg.RDX);
             }
-
-            x.Cmp32Imm(X64Reg.R8, 0);
             int uncached = x.JnzRel32Placeholder();
-            EmitValidMapGatedInvalidate(x, p);
-            x.PatchRel32(uncached, x.Position);
-        }
-
-        // Cache coherency for a store whose word index is in R9: the pinned
-        // valid-map gates the managed invalidate call so clean words cost one
-        // byte test.
-        private static void EmitValidMapGatedInvalidate(X64Emitter x, X64RegPlan p)
-        {
-            // A word with live code jumps to the invalidation call at the end of the
-            // block, which comes back here; a store over clean words falls through.
-            x.MovReg64Imm64(X64Reg.R10, unchecked((long)_nativeIopRamCacheValid));
-            x.CmpMem8Imm8BaseIndex(X64Reg.R10, X64Reg.R9, 0);
-            x.DeferredMemoryPlan = p;
+            x.MovReg32Reg32(X64Reg.RCX, address);
+            x.Sub32BaseIndex(X64Reg.RCX, p.TlbMapBase, page, TlbMapEntryVBaseOffset);
+            x.Shr32Imm(X64Reg.RCX, 2);
+            // A word with live code goes to the invalidation call at the end of the block,
+            // which comes back here; a store over clean words falls through.
+            x.MovReg64Imm64(X64Reg.R9, unchecked((long)_nativeIopRamCacheValid));
+            x.CmpMem8Imm8BaseIndex(X64Reg.R9, X64Reg.RCX, 0);
             x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
             {
                 Kind = 5, Entry = x.JnzRel32Placeholder(), Resume = x.Position, Reg = -1
             });
-        }
-
-        private static void EmitMemoryAtBase(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool store, bool signExtend, ulong nativeBase, int offsetMask, bool invalidateStores)
-        {
-            x.MovReg64Imm64(X64Reg.R10, unchecked((long)nativeBase));
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RAX);
-            x.And32Imm(X64Reg.RCX, offsetMask);
-            bool trackWord = store && invalidateStores && _nativeIopRamCacheValid != 0;
-            if (bits == -32 || bits == -33)
-            {
-                x.MovReg32Reg32(X64Reg.RDX, X64Reg.RCX);
-                x.And32Imm(X64Reg.RDX, unchecked((int)~3u));
-                if (trackWord)
-                {
-                    x.MovReg32Reg32(X64Reg.R9, X64Reg.RDX);
-                    x.Shr32Imm(X64Reg.R9, 2);
-                }
-                x.Add64RegReg(X64Reg.R10, X64Reg.RDX);
-            }
-            else
-            {
-                if (trackWord)
-                {
-                    x.MovReg32Reg32(X64Reg.R9, X64Reg.RCX);
-                    x.Shr32Imm(X64Reg.R9, 2);
-                }
-                x.Add64RegReg(X64Reg.R10, X64Reg.RCX);
-            }
-
-            if (!store)
-            {
-                EmitNativeLoad(x, p, ref op, bits, signExtend);
-                return;
-            }
-
-            EmitNativeStore(x, p, ref op, bits);
-
-            if (!trackWord)
-                return;
-
-            // Cache coherency: an IOP RAM write over a word with a live decoded or
-            // compiled cache entry must invalidate the overlapping blocks.  The
-            // pinned valid-map gates the managed call so clean words cost one test.
-            x.MovReg64Imm64(X64Reg.R10, unchecked((long)_nativeIopRamCacheValid));
-            x.Movzx32FromMem8BaseIndex(X64Reg.RCX, X64Reg.R10, X64Reg.R9);
-            x.Test32RegReg(X64Reg.RCX, X64Reg.RCX);
-            int clean = x.JzRel32Placeholder();
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.R9);
-            X86BlockEmitter.EmitNativeInvalidationCall(x);
-            x.PatchRel32(clean, x.Position);
+            x.PatchRel32(uncached, x.Position);
         }
 
         private static void EmitNativeLoad(X64Emitter x, X64RegPlan p, ref ICacheEntry op, int bits, bool signExtend)

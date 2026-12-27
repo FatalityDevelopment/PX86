@@ -107,7 +107,7 @@ namespace PX86
                 format = (Settings.GetString("gameplay_capture_size") == "1080p" ? 1080 : 720,
                     Settings.GetString("gameplay_capture_fps") == "30" ? 30 : 60,
                     (ulong)(int.TryParse(Settings.GetString("gameplay_video_mbps"), out int value) ? Math.Clamp(value, 1, 50) : 6) * 1000000);
-            var pipeline = new CapturePipeline(this, source, format.Height, format.Fps, format.Bitrate, view == View.Screen ? new StreamScreen() : null);
+            var pipeline = new CapturePipeline(this, source, format.Height, format.Fps, format.Bitrate, view == View.Screen ? new StreamScreen() : null, view == View.Game);
             Volatile.Write(ref pipelines[(int)view], pipeline);
             pipeline.Completion = Task.Factory.StartNew(() =>
             {

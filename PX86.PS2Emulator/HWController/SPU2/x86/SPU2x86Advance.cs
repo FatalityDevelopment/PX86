@@ -195,11 +195,8 @@ namespace PX86.PS2Emulator.HWController
                 int irqa = core == 0 ? AdvCore0IrqAddr : AdvCore1IrqAddr;
                 int eventBit = core == 0 ? 1 : 2;
                 x.MovReg64Imm64(R10, regs);
-                x.Movzx32FromMem16(RAX, R10, attr);
-                x.Test32Imm(RAX, 0x40);
-                int enabled = x.JnzRel32Placeholder();
-                int next = x.JmpRel32Placeholder();
-                x.PatchRel32(enabled, x.Position);
+                x.TestMem8Imm8(R10, attr, 0x40);
+                int next = x.JzRel32Placeholder();
                 x.Movzx32FromMem16(RAX, R10, irqa);
                 x.Shl32Imm(RAX, 16);
                 x.Movzx32FromMem16(R11, R10, irqa + 2);

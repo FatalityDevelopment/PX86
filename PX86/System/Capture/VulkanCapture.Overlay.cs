@@ -39,8 +39,9 @@ public sealed unsafe partial class VulkanCapture
     // The adapter as Windows knows it, for the readings.
     internal ulong AdapterLuid { get; private set; }
     internal bool PresentedWithin(int milliseconds) => Environment.TickCount64 - Volatile.Read(ref lastPresent) < milliseconds;
-    // For a renderer that skips an unchanged picture: the overlay on it has changed.
-    public bool OverlayChanged => overlayVersion != MetricsOverlay.Version;
+    private bool OverlayChanged => overlayVersion != MetricsOverlay.Version;
+    // For a renderer that skips an unchanged picture: the overlay on it has changed, or a capture needs it.
+    public bool NeedsPicture => pipeline != null || OverlayChanged;
 
     private VkImageUsageFlags ConfigureOverlay(VkImageUsageFlags supported)
     {

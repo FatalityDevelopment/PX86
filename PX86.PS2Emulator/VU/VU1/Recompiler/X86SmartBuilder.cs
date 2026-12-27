@@ -258,6 +258,13 @@ namespace PX86.PS2Emulator.VU.VU1
         // flags itself (_smartPublishSettled), sees this pair's flags. The stop refills the
         // flag pipe from MAC and STATUS, so those two are all the pair has to store.
         private static bool _smartFlagsAtStopOnly;
+        // A conditional branch's own pair and its delay pair: which way out can still see their MAC
+        // and STATUS. The branch pair knows the way only after its lower half: until then the
+        // DEST mask of its result waits in _smartLateFlags (-1 none).
+        private static int _smartFlagWays;
+        private static bool _smartFlagsAfterLower;
+        private static int _smartLateFlags = -1;
+        private const int FlagWaysBoth = 0, FlagWaysTaken = 1, FlagWaysNotTaken = 2, FlagWaysNone = 3;
         private static bool _smartPublishSettled;
         // smartV2: this pair reads the MAC/STATUS (CLIP) pipe itself. Only then can all four
         // slots still be in flight, so only then does the slot its own upper half evicts matter.
@@ -3865,6 +3872,7 @@ namespace PX86.PS2Emulator.VU.VU1
             bool discardLower = lowerEmitter && !p.I_BIT &&
                 ((suppressLower && !LowerHasNonVectorSideEffect(p.LowerIndex)) ||
                  (upperEmitter && p.UpperIndex == U.ASM_UPPER_CLIP && LowerWritesClip(p.LowerIndex)));
+            _smartLateFlags = -1;
             bool lowerReadsFs = lowerEmitter && !p.I_BIT && !discardLower && LowerReadsFsSource(p.LowerIndex);
             bool lowerReadsFt = lowerEmitter && !p.I_BIT && !discardLower && LowerReadsFt(p.LowerIndex);
             bool snapshotFs = lowerReadsFs && upperWrite != 0 && upperWrite == p.L_FS;
@@ -4050,6 +4058,8 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
                         if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
                     }
+                    if (_smartLateFlags >= 0)
+                        EmitFlagsByWay(x, _smartLateFlags);
                 }
                 else if (lowerEmitter && !discardLower)
                 {
