@@ -10,6 +10,7 @@ namespace PX86.GCEmulator.HWController
             Array.Clear(RAM.HW_REGS, CONTROL, 4);
             RAM.HW_REGS[CONTROL] = 0x42; // Streaming 48 kHz, DSP DMA 32 kHz, stopped.
             SampleCycles = 0;
+            ResetMusic();
             PI.ClearInterrupt(PI.IRQ.AI);
         }
 
@@ -40,10 +41,10 @@ namespace PX86.GCEmulator.HWController
             return ((previous ^ control) & 0x40) != 0 ? DSPInterface.SynchronizeAudioOutput() : 0;
         }
 
-        public static void Advance(ulong cycles)
+        public static int Advance(ulong cycles)
         {
             uint control = RAM.HW_REGS[CONTROL];
-            if ((control & 1) == 0) return;
+            if ((control & 1) == 0) return 0;
 
             // The GameCube's audio divider is 1124, not the Wii's 1125.
             // 486 MHz / (9 * 1124) gives the actual nominal-48-kHz sample clock.
@@ -52,7 +53,7 @@ namespace PX86.GCEmulator.HWController
             SampleCycles += cycles % period;
             samples += SampleCycles / period;
             SampleCycles %= period;
-            if (samples == 0) return;
+            if (samples == 0) return 0;
 
             uint previous = RAM.HW_REGS[SAMPLE_COUNT];
             RAM.HW_REGS[SAMPLE_COUNT] = unchecked(previous + (uint)samples);
@@ -64,6 +65,7 @@ namespace PX86.GCEmulator.HWController
                 if ((control & 4) != 0)
                     PI.SetInterrupt(PI.IRQ.AI);
             }
+            return DI.Streaming ? PlayMusic(samples) : 0;
         }
     }
 }

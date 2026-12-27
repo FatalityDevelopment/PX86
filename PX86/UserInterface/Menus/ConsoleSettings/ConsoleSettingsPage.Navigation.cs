@@ -78,6 +78,10 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.Key:
                     parts.Add((0, new UIRect(InputX, y + 4, 112, 25)));
                     break;
+                case Kind.Turbo:
+                    parts.Add((SliderPart, TurboSliderBounds(y)));
+                    parts.Add((0, TurboKeyBounds(y)));
+                    break;
                 case Kind.PartialStick:
                     parts.Add((0, new UIRect(InputX, y + 4, 112, 25)));
                     parts.Add((SliderPart, new UIRect(279, y + 4, 133, 25)));
@@ -225,6 +229,13 @@ namespace PX86.Menus.ConsoleSettings
                 Kind.DualStickPartials => right ? row.RightAuxKey : row.AuxKey,
                 _ => row.Key
             };
+            if (row.Type == Kind.Turbo)
+            {
+                int speed = Turbo.Parse(Value(key)), stepped = NextTurbo(speed, command == NavigationCommand.Right);
+                if (stepped == speed) return false;
+                Set(key, stepped.ToString());
+                return true;
+            }
             int current = int.TryParse(Value(key), out int value) ? Math.Clamp(value, 0, row.Maximum) : row.DefaultNumber;
             int step = Math.Max(1, row.Maximum / 20);
             int next = Math.Clamp(current + (command == NavigationCommand.Left ? -step : step), 0, row.Maximum);

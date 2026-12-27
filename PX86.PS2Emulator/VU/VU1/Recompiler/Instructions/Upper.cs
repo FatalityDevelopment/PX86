@@ -105,7 +105,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 return;
             if (X64Emitter.UseAvx)
             {
-                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, Routine.ConstAlign, Routine.ConstAlign + 32,
+                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, Routine.ConstAlign, Routine.ConstAlign + (X64Emitter.UseAvx2 ? 16 : 32),
                     Routine.ConstAlign + 48, Routine.ConstAlign + 64);
                 return;
             }
@@ -274,13 +274,13 @@ namespace PX86.PS2Emulator.VU.VU1
         private static void AddAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
         {
             if (plain) x.Vaddps(target, a, b);
-            else x.AddAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearMinusOne, SmartV2NearShiftMax);
+            else x.AddAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearAlignShift, SmartV2NearShiftMax);
         }
 
         private static void SubAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
         {
             if (plain) x.Vsubps(target, a, b);
-            else x.SubAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearMinusOne, SmartV2NearShiftMax);
+            else x.SubAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2NearExponent, SmartV2NearAlignShift, SmartV2NearShiftMax);
         }
 
         private static void EmitArithmetic(X64Emitter x, in VU1.VU_ICacheEntry p, bool needsMacStatusFlags)
@@ -515,8 +515,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 // keep them exact: Z|S|O|O bytes, and the lane table zeroes the second O
                 // copy, which sits where U belongs.
                 x.Pshufd(2, result, 0x1B);
-                bool compact = X64Emitter.UseAvx && !VuFastMath;
-                if (compact)
+                if (SmartV2CompactMac)
                 {
                     // In-range operands under round-toward-zero never give more than +/-FLT_MAX
                     // (a masked overflow delivers it), so O is never set either: Z|S|0|0 bytes. The
@@ -524,6 +523,11 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.VcmpeqpsMem(4, 2, Reg.Routines, SmartV2ConstZero);
                     x.Packssdw(4, 2);
                     x.VpacksswbMem(4, 4, Reg.Routines, SmartV2ConstZero);
+                    // STATUS follows from the MAC word: whoever takes it reads the table.
+                    x.Pmovmskb(R8, 4);
+                    if (mask != 15)
+                        x.And32Imm(R8, mask * 0x11);
+                    return;
                 }
                 else
                 {
@@ -543,8 +547,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 // A latch-only producer (no ring, no sticky) never reads STATUS.
                 if (_smartStickyOnly || !_smartSkipFlagRing)
                 {
-                    if (compact) x.VpcmpeqdMem(5, 4, Reg.Routines, SmartV2ConstZero);
-                    else { x.PxorXmm(5, 5); x.Pcmpeqd(5, 4); }
+                    x.PxorXmm(5, 5); x.Pcmpeqd(5, 4);
                     x.Movmskps(RDX, 5); x.Xor32Imm(RDX, 0xF);
                 }
                 return;
@@ -587,8 +590,11 @@ namespace PX86.PS2Emulator.VU.VU1
         {
             if (_smartV2Emit)
             {
-                // smartV2: EmitMacBits left the STATUS nibble in RDX.
-                x.Shl32Imm(RDX, 6);
+                // smartV2: EmitMacBits left the STATUS nibble in RDX, or the MAC word in R8.
+                if (SmartV2CompactMac)
+                    x.Movzx32FromMem16BaseIndexScale2Disp32(RDX, Reg.Routines, R8, SmartV2ConstSticky);
+                else
+                    x.Shl32Imm(RDX, 6);
                 x.Or32MemReg(Reg.Vu, Vu.STATUS, RDX);
                 return;
             }
@@ -613,24 +619,43 @@ namespace PX86.PS2Emulator.VU.VU1
                 // its sticky copy in one instruction (the two never overlap). The new STATUS
                 // is built in RDX -- the pipe slot's value -- and stored once (two in-place
                 // read-modify-writes and a reload were a store-forwarding chain per producer).
-                x.Imul32RegRegImm32(RAX, RDX, 0x41);
+                if (SmartV2CompactMac)
+                    x.Movzx32FromMem16BaseIndexScale2Disp32(RAX, Reg.Routines, R8, SmartV2ConstStatus);
+                else
+                    x.Imul32RegRegImm32(RAX, RDX, 0x41);
                 x.Mov32(RDX, Reg.Vu, Vu.STATUS);
                 x.And32Imm(RDX, 0xFF0);
                 x.Or32RegReg(RDX, RAX);
                 x.MovMem32(Reg.Vu, Vu.STATUS, RDX);
+                if (_smartFlagsAtStopOnly)
+                    return;
                 // Every writer of NextFlagWrite stores it masked. The evicted slot was written
                 // at least four cycles ago (one write a cycle): it is ready, and the newest
                 // value the ring no longer holds, so it becomes the committed one untested.
+                // Three writes at most are in flight for a later pair, so only a read in this
+                // same pair can find every slot in flight and need it.
                 x.Mov32(R9, Reg.Vu, Vu.NextFlagWrite);
-                x.Mov64BaseIndexScale8Disp32(RAX, Reg.Vu, R9, Vu.FlagReady);
-                x.MovMem64(Reg.State, St.CommittedFlagReady, RAX);
-                x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.MacPipe);
-                x.MovMem32(Reg.State, St.CommittedMac, RCX);
-                x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.StatusPipe);
-                x.MovMem32(Reg.State, St.CommittedStatus, RCX);
+                if (_smartFoldFlags)
+                {
+                    x.Mov64BaseIndexScale8Disp32(RAX, Reg.Vu, R9, Vu.FlagReady);
+                    x.MovMem64(Reg.State, St.CommittedFlagReady, RAX);
+                    x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.MacPipe);
+                    x.MovMem32(Reg.State, St.CommittedMac, RCX);
+                    x.Mov32BaseIndexScale4Disp32(RCX, Reg.Vu, R9, Vu.StatusPipe);
+                    x.MovMem32(Reg.State, St.CommittedStatus, RCX);
+                }
                 x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.MacPipe, R8);
                 x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.StatusPipe, RDX);
-                x.Mov64(RAX, Reg.Vu, Vu.FlagCycle); x.Add64Imm(RAX, 4);
+                if (_smartFlagClockInline)
+                {
+                    x.Mov64(RAX, Reg.State, St.SmartFlagReadyBase);
+                    x.Sub64RegReg(RAX, R10);
+                    if (_smartFlagNow != 0) x.Add64Imm(RAX, _smartFlagNow);
+                }
+                else
+                {
+                    x.Mov64(RAX, Reg.Vu, Vu.FlagCycle); x.Add64Imm(RAX, 4);
+                }
                 x.MovMem64BaseIndexScale8Disp32(Reg.Vu, R9, Vu.FlagReady, RAX);
                 x.Add32Imm(R9, 1); x.And32Imm(R9, 3);
                 x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);
@@ -649,6 +674,24 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.MacPipe, R8);
             x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.StatusPipe, RDX);
             x.Mov64(RAX, Reg.Vu, Vu.FlagCycle); x.Add64Imm(RAX, 4);
+            x.MovMem64BaseIndexScale8Disp32(Reg.Vu, R9, Vu.FlagReady, RAX);
+            x.Add32Imm(R9, 1); x.And32Imm(R9, 3);
+            x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);
+        }
+
+        // smartV2: MAC and STATUS as the newest pipe entry, ready for the next pair. Emitted in
+        // the delay pair of a computed jump with no flag write still in flight.
+        private static void PublishSettledFlags(X64Emitter x, int nowOffset)
+        {
+            x.Mov32(R9, Reg.Vu, Vu.NextFlagWrite);
+            x.Mov32(RAX, Reg.Vu, Vu.MAC);
+            x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.MacPipe, RAX);
+            x.Mov32(RAX, Reg.Vu, Vu.STATUS);
+            x.MovMem32BaseIndexScale4Disp32(Reg.Vu, R9, Vu.StatusPipe, RAX);
+            x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+            x.Sub64RegReg(RAX, R10);
+            x.Add64(RAX, Reg.State, St.SmartFlagDelta);
+            x.Add64Imm(RAX, nowOffset + 1);
             x.MovMem64BaseIndexScale8Disp32(Reg.Vu, R9, Vu.FlagReady, RAX);
             x.Add32Imm(R9, 1); x.And32Imm(R9, 3);
             x.MovMem32(Reg.Vu, Vu.NextFlagWrite, R9);
@@ -867,6 +910,8 @@ namespace PX86.PS2Emulator.VU.VU1
 
         private static void FoldEvictedClipSlot(X64Emitter x, X64Reg slot)
         {
+            if (_smartV2Emit && !_smartFoldClip)
+                return;
             x.Mov64BaseIndexScale8Disp32(RAX, Reg.Vu, slot, Vu.ClipReady);
             if (_smartV2Emit)
             {

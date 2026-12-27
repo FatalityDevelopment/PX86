@@ -12,7 +12,7 @@ namespace PX86.Menus.ConsoleSettings
     // Shared, scrollable option controls. Console pages only declare their rows.
     public abstract partial class SettingsPage
     {
-        private enum Kind { Section, Spacer, Subsection, Heading, Note, LongText, Toggle, Choice, Path, HexOverride, Slider, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ButtonList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
+        private enum Kind { Section, Spacer, Subsection, Heading, Note, LongText, Toggle, Choice, Path, HexOverride, Slider, Turbo, Number, Bindings, PositionedBindings, PartialStick, DualStickLevels, DualStickPartials, Key, Button, Dropdown, NumberPair, NumberToggle, ActionToggle, IPv4Override, TextField, EntryList, CheckList, ButtonList, ActionButtons, ScreenLayout, ScreenPosition, ControllerPort }
 
         private sealed class Row
         {
@@ -587,7 +587,7 @@ namespace PX86.Menus.ConsoleSettings
             string[] options = DropOptions(row);
             if (row.Top < 0 || options.Length == 0) { openDropdown = null; return; }
             UIRect bounds = DropdownPopupBounds(row, options.Length);
-            canvas.Fill(bounds, Field, 5);
+            DrawPanel(canvas, bounds, 5);
             canvas.DrawLine(bounds.X, bounds.Y, bounds.X + bounds.Width, bounds.Y, Accent);
             canvas.DrawLine(bounds.X, bounds.Y + bounds.Height - 1, bounds.X + bounds.Width, bounds.Y + bounds.Height - 1, Divider);
             int clip = canvas.PushClip(bounds);
@@ -607,7 +607,7 @@ namespace PX86.Menus.ConsoleSettings
                 float track = bounds.Height - 8;
                 float thumb = Math.Max(15, track * 7 / options.Length);
                 float pos = dropdownFirst * (track - thumb) / (options.Length - 7);
-                canvas.Fill(new UIRect(bounds.X + bounds.Width - 13, bounds.Y + 2, 11, bounds.Height - 4), Divider, 2);
+                canvas.Fill(new UIRect(bounds.X + bounds.Width - 13, bounds.Y + 2, 11, bounds.Height - 4), Track(canvas), 2);
                 canvas.Fill(new UIRect(bounds.X + bounds.Width - 12, bounds.Y + 4 + pos, 9, thumb), Accent, 2);
             }
         }
@@ -710,6 +710,9 @@ namespace PX86.Menus.ConsoleSettings
                 case Kind.PositionedBindings:
                     DrawPositionedBindings(canvas, row, y, SecondaryText); // Also readable while it is only shown.
                     return;
+                case Kind.Turbo:
+                    DrawTurbo(canvas, row, y, enabled);
+                    return;
                 case Kind.PartialStick:
                     DrawPartialStick(canvas, row, y, enabled);
                     return;
@@ -807,7 +810,7 @@ namespace PX86.Menus.ConsoleSettings
         private static void DrawEntryList(UIRenderContext canvas, Row row, float y)
         {
             (string First, string Second)[] items = row.ListItems?.Invoke() ?? [];
-            canvas.Fill(new UIRect(51, y + 1, 412, row.Height - 4), Field, 3);
+            DrawPanel(canvas, new UIRect(51, y + 1, 412, row.Height - 4), 3);
             canvas.DrawText(row.Label, new UIRect(58, y + 5, 242, 19), 10, true, Accent, true);
             canvas.DrawText(row.Hint, new UIRect(301, y + 5, 155, 19), 10, true, Accent, true);
             canvas.DrawLine(55, y + 26, 458, y + 26, Divider);
@@ -842,7 +845,7 @@ namespace PX86.Menus.ConsoleSettings
             {
                 UIRect tile = ScreenLayoutBounds(y, i);
                 bool selected = Value(row.Key) == row.Options[i];
-                uint edge = selected && enabled ? Accent : Divider;
+                uint edge = selected && enabled ? Accent : Track(canvas);
                 canvas.Fill(tile, selected ? Selected : Field, 5);
                 canvas.DrawLine(tile.X + 2, tile.Y + 2, tile.X + tile.Width - 2, tile.Y + 2, edge, 2);
                 canvas.DrawLine(tile.X + 2, tile.Y + tile.Height - 2, tile.X + tile.Width - 2, tile.Y + tile.Height - 2, edge, 2);
@@ -891,7 +894,7 @@ namespace PX86.Menus.ConsoleSettings
             canvas.Fill(screen, ButtonEdge, 4);
             canvas.Fill(new UIRect(screen.X + 1.5f, screen.Y + 1.5f, screen.Width - 3, screen.Height - 3), Field, 3);
             for (int i = 0; i < row.Options.Length; i++)
-                canvas.Fill(ScreenPositionBounds(y, i), Value(row.AuxKey) != row.Options[i] ? Divider : enabled ? Accent : ButtonEdge, 2);
+                canvas.Fill(ScreenPositionBounds(y, i), Value(row.AuxKey) != row.Options[i] ? Track(canvas) : enabled ? Accent : ButtonEdge, 2);
         }
 
         private static void DrawActionButtons(UIRenderContext canvas, Row row, float y, bool enabled)
@@ -938,7 +941,7 @@ namespace PX86.Menus.ConsoleSettings
             canvas.DrawText("Partial Input (hold):", new UIRect(29, y + 6, 125, 23), 10, false, ink, true);
             DrawField(canvas, new UIRect(InputX, y + 4, 112, 25), CaptureCaption(row, row.Key), capturing == row, enabled, 10, centerText: true);
             int level = int.TryParse(Value(row.AuxKey), out int n) ? Math.Clamp(n, 0, 100) : 50;
-            canvas.Fill(new UIRect(288, y + 15, 118, 4), Divider, 2);
+            canvas.Fill(new UIRect(288, y + 15, 118, 4), Track(canvas), 2);
             canvas.Fill(new UIRect(288, y + 15, 118f * level / 100, 4), enabled ? Accent : MutedText, 2);
             canvas.Fill(new UIRect(283 + 118f * level / 100, y + 10, 12, 14), enabled ? Accent : MutedText, 5);
             canvas.DrawTextRight($"{level}%", new UIRect(414, y + 5, 48, 23), 10, false, ink);
@@ -988,28 +991,46 @@ namespace PX86.Menus.ConsoleSettings
             float trackLength = bounds.Width - 10;
             float progress = trackLength * value / 100;
             float y = bounds.Y + bounds.Height * 0.5f;
-            canvas.Fill(new UIRect(bounds.X + 5, y - 2, trackLength, 4), Divider, 2);
+            canvas.Fill(new UIRect(bounds.X + 5, y - 2, trackLength, 4), Track(canvas), 2);
             canvas.Fill(new UIRect(bounds.X + 5, y - 2, progress, 4), enabled ? Accent : MutedText, 2);
             canvas.Fill(new UIRect(bounds.X + progress, y - 7, 10, 14), enabled ? Accent : MutedText, 5);
         }
 
+        private static uint Track(UIRenderContext canvas) => canvas.NeutralColors ? UIRenderContext.OverlayTrack : Divider;
+
+        private static void DrawPanel(UIRenderContext canvas, UIRect bounds, int radius)
+        {
+            if (canvas.NeutralColors) canvas.DrawOverlayFrame(bounds, UIRenderContext.OverlayList);
+            else canvas.Fill(bounds, Field, radius);
+        }
+
         private static void DrawField(UIRenderContext canvas, UIRect bounds, string caption, bool focused, bool enabled, int fontSize = 11, bool centerText = false)
         {
-            canvas.Fill(bounds, focused ? Selected : Field, 5);
-            canvas.DrawLine(bounds.X + 3, bounds.Y + bounds.Height - 2, bounds.X + bounds.Width - 3, bounds.Y + bounds.Height - 2,
-                focused ? Accent : Divider);
+            if (canvas.NeutralColors)
+                canvas.DrawOverlayField(bounds, focused, enabled);
+            else
+            {
+                canvas.Fill(bounds, focused ? Selected : Field, 5);
+                canvas.DrawLine(bounds.X + 3, bounds.Y + bounds.Height - 2, bounds.X + bounds.Width - 3, bounds.Y + bounds.Height - 2,
+                    focused ? Accent : Divider);
+            }
             canvas.DrawText(caption, new UIRect(bounds.X + 6, bounds.Y + 2, bounds.Width - 12, bounds.Height - 4), fontSize, false,
                 enabled ? MainText : MutedText, !centerText);
         }
 
         private static void DrawSmallButton(UIRenderContext canvas, UIRect bounds, string caption, bool enabled)
         {
-            canvas.Fill(bounds, enabled ? ButtonFace : Field, 4);
-            uint edge = enabled ? ButtonEdge : Divider;
-            canvas.DrawLine(bounds.X + 1, bounds.Y + 1, bounds.X + bounds.Width - 2, bounds.Y + 1, edge);
-            canvas.DrawLine(bounds.X + 1, bounds.Y + 1, bounds.X + 1, bounds.Y + bounds.Height - 2, edge);
-            canvas.DrawLine(bounds.X + 1, bounds.Y + bounds.Height - 2, bounds.X + bounds.Width - 2, bounds.Y + bounds.Height - 2, Divider);
-            canvas.DrawLine(bounds.X + bounds.Width - 2, bounds.Y + 1, bounds.X + bounds.Width - 2, bounds.Y + bounds.Height - 2, Divider);
+            if (canvas.NeutralColors)
+                canvas.DrawOverlayButton(bounds, enabled);
+            else
+            {
+                canvas.Fill(bounds, enabled ? ButtonFace : Field, 4);
+                uint edge = enabled ? ButtonEdge : Divider;
+                canvas.DrawLine(bounds.X + 1, bounds.Y + 1, bounds.X + bounds.Width - 2, bounds.Y + 1, edge);
+                canvas.DrawLine(bounds.X + 1, bounds.Y + 1, bounds.X + 1, bounds.Y + bounds.Height - 2, edge);
+                canvas.DrawLine(bounds.X + 1, bounds.Y + bounds.Height - 2, bounds.X + bounds.Width - 2, bounds.Y + bounds.Height - 2, Divider);
+                canvas.DrawLine(bounds.X + bounds.Width - 2, bounds.Y + 1, bounds.X + bounds.Width - 2, bounds.Y + bounds.Height - 2, Divider);
+            }
             canvas.DrawText(caption, bounds, 11, false, enabled ? MainText : MutedText);
         }
 
@@ -1065,7 +1086,7 @@ namespace PX86.Menus.ConsoleSettings
         private void DrawSlider(UIRenderContext canvas, Row row, float y, bool enabled)
         {
             int val = int.TryParse(Value(row.Key), out int n) ? Math.Clamp(n, 0, row.Maximum) : row.DefaultNumber;
-            canvas.Fill(new UIRect(166, y + 15, 235, 4), Divider, 2);
+            canvas.Fill(new UIRect(166, y + 15, 235, 4), Track(canvas), 2);
             canvas.Fill(new UIRect(166, y + 15, 235f * val / row.Maximum, 4), enabled ? Accent : MutedText, 2);
             canvas.Fill(new UIRect(161 + 235f * val / row.Maximum, y + 10, 12, 14), enabled ? Accent : MutedText, 5);
             canvas.DrawTextRight($"{val}%", new UIRect(412, y + 5, 50, 23), 11, false, enabled ? MainText : MutedText);
@@ -1100,7 +1121,7 @@ namespace PX86.Menus.ConsoleSettings
             float height = ContentBounds.Height;
             float thumbHeight = ScrollThumbHeight();
             float thumbY = top + displayedScroll * (height - thumbHeight) / (contentHeight - height);
-            canvas.Fill(new UIRect(477, top, 3, height), Divider, 1);
+            canvas.Fill(new UIRect(477, top, 3, height), Track(canvas), 1);
             canvas.Fill(new UIRect(476, thumbY, 5, thumbHeight), Accent, 3);
         }
 
@@ -1235,6 +1256,14 @@ namespace PX86.Menus.ConsoleSettings
                         if (!string.IsNullOrWhiteSpace(path)) Set(row.Key, path);
                         // A modal picker outlives the mouse-down event; don't capture that stale press.
                         return false;
+                    case Kind.Turbo:
+                        if (Contains(TurboKeyBounds(rowY), px, py)) BeginCapture(row, row.AuxKey);
+                        else
+                        {
+                            dragging = row;
+                            SetSlider(row, px, false);
+                        }
+                        return true;
                     case Kind.Slider:
                         dragging = row;
                         SetSlider(row, px, false);
@@ -1437,6 +1466,7 @@ namespace PX86.Menus.ConsoleSettings
 
         private void SetSlider(Row row, float x, bool save)
         {
+            if (row.Type == Kind.Turbo) { SetTurbo(row, x, save); return; }
             bool partial = row.Type == Kind.PartialStick;
             float start = partial ? 288 : 166;
             float length = partial ? 118 : 235;
@@ -1534,7 +1564,7 @@ namespace PX86.Menus.ConsoleSettings
             if (capturing != row || captureKey != key) return KeyCaption(Value(key));
             long remaining = Math.Max(0, captureDeadline - Stopwatch.GetTimestamp());
             int seconds = Math.Max(1, (int)Math.Ceiling(remaining / (double)Stopwatch.Frequency));
-            if (row.Type == Kind.PositionedBindings || row.Type == Kind.DualStickPartials)
+            if (row.Type is Kind.PositionedBindings or Kind.DualStickPartials or Kind.Turbo)
                 return captureKeys.Count == 0 ? $"{seconds}s" : $"{seconds}s ({captureKeys.Count})";
             return captureKeys.Count == 0 ? $"Press keys ({seconds})" : $"{seconds}s: {string.Join("+", captureKeys.Select(KeyName))}";
         }

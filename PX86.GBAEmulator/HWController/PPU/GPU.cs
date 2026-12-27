@@ -10,7 +10,7 @@ namespace PX86.GBAEmulator.HWController
     // All PPU pixel processing runs in a Vulkan compute pipeline on the renderer thread.
     public sealed unsafe partial class PPUVulkan
     {
-        private const int GPUInputBytes = PPU.SnapshotStride * NativeHeight;
+        private const int GPUInputBytes = PPU.FrameStateBytes;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BlitRegion
@@ -24,6 +24,9 @@ namespace PX86.GBAEmulator.HWController
         }
 
         private byte[] gpuSnapshot = new byte[GPUInputBytes];
+        private byte[] gpuUpload = new byte[GPUInputBytes];
+        private int gpuSnapshotBytes = PPU.PagesOffset, gpuUploadBytes = PPU.PagesOffset;
+        private bool gpuSnapshotNew;
         private readonly object gpuSnapshotLock = new();
         private readonly VkBuffer[] gpuStateBuffers = new VkBuffer[FrameCount];
         private readonly VkDeviceMemory[] gpuStateMemory = new VkDeviceMemory[FrameCount];
@@ -324,21 +327,29 @@ namespace PX86.GBAEmulator.HWController
             return InitializeUpscaling();
         }
 
-        // Exchange the producer and completed buffers; the renderer owns the
-        // completed frame until its upload finishes. No frame-sized CPU copy.
+        // The console draws into one buffer, the newest complete frame waits in the second
+        // and the renderer uploads the third: neither side waits for the other's copy.
         private void SnapshotGPU()
         {
             lock (gpuSnapshotLock)
+            {
                 (ppu.FrameState, gpuSnapshot) = (gpuSnapshot, ppu.FrameState);
+                gpuSnapshotBytes = ppu.UsedFrameBytes;
+                gpuSnapshotNew = true;
+            }
         }
 
         private void UploadGPU(int slot)
         {
             lock (gpuSnapshotLock)
-            {
-                fixed (byte* input = gpuSnapshot)
-                    Buffer.MemoryCopy(input, gpuStateMapped[slot].ToPointer(), GPUInputBytes, GPUInputBytes);
-            }
+                if (gpuSnapshotNew)
+                {
+                    (gpuUpload, gpuSnapshot) = (gpuSnapshot, gpuUpload);
+                    gpuUploadBytes = gpuSnapshotBytes;
+                    gpuSnapshotNew = false;
+                }
+            fixed (byte* input = gpuUpload)
+                Buffer.MemoryCopy(input, gpuStateMapped[slot].ToPointer(), GPUInputBytes, gpuUploadBytes);
         }
 
         private void RecordGPU(VkCommandBuffer command, int slot, uint imageIndex)

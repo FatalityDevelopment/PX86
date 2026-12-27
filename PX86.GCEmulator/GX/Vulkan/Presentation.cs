@@ -64,8 +64,8 @@ namespace PX86.GCEmulator.GX
 
             if (extent.width == 0 || extent.height == 0)
             {
-                ErrorContext = "GameCube window has zero-sized Vulkan presentation surface.";
-                return -2;
+                minimized = true;
+                return 1;
             }
 
             instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, out uint modeCount);
@@ -130,6 +130,7 @@ namespace PX86.GCEmulator.GX
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -161,7 +162,7 @@ namespace PX86.GCEmulator.GX
 
         private int Present()
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
             {
                 ErrorContext = "GameCube Vulkan device or swapchain is unavailable during presentation.";
                 return -2;
@@ -169,6 +170,7 @@ namespace PX86.GCEmulator.GX
 
             if (dirty)
             {
+                dirty = false;
                 VkResult waitIdle = api.vkDeviceWaitIdle();
                 if (waitIdle != VkResult.Success)
                 {
@@ -176,10 +178,12 @@ namespace PX86.GCEmulator.GX
                     return -2;
                 }
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
+
+            if (minimized)
+                return 1;
 
             int slot = (int)(submittedFrames % FrameCount);
             if (submittedFrames >= FrameCount)
@@ -195,24 +199,13 @@ namespace PX86.GCEmulator.GX
                 }
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
-            if (acquired == VkResult.ErrorOutOfDateKHR)
-            {
-                dirty = true;
-                return 1;
-            }
-
-            if (acquired == VkResult.Timeout || acquired == VkResult.NotReady)
-                return 1;
-
-            if (acquired != VkResult.Success && acquired != VkResult.SuboptimalKHR)
-            {
-                ErrorContext = $"vkAcquireNextImageKHR for GameCube frame failed: {acquired}.";
+            if (!acquirePending && AcquireImage() < 0)
                 return -2;
-            }
-
-            if (acquired == VkResult.SuboptimalKHR)
-                dirty = true;
+            // The display has no room for this picture: the next one is only a field away.
+            if (!acquirePending || api.vkGetFenceStatus(acquireFence) != VkResult.Success)
+                return dirty ? 1 : 0;
+            acquirePending = false;
+            uint imageIndex = acquiredImage;
 
             VkResult resetPool = api.vkResetCommandPool(commandPools[slot], VkCommandPoolResetFlags.None);
             if (resetPool != VkResult.Success)
@@ -238,11 +231,6 @@ namespace PX86.GCEmulator.GX
             }
 
             ulong nextValue = submittedFrames + 1;
-            var acquireWait = new VkSemaphoreSubmitInfo
-            {
-                semaphore = acquireSemaphores[slot],
-                stageMask = VkPipelineStageFlags2.AllTransfer,
-            };
             var signals = stackalloc VkSemaphoreSubmitInfo[2];
             signals[0] = new VkSemaphoreSubmitInfo
             {
@@ -258,8 +246,6 @@ namespace PX86.GCEmulator.GX
             var commandInfo = new VkCommandBufferSubmitInfo { commandBuffer = command };
             var submit = new VkSubmitInfo2
             {
-                waitSemaphoreInfoCount = 1,
-                pWaitSemaphoreInfos = &acquireWait,
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &commandInfo,
                 signalSemaphoreInfoCount = 2,
@@ -281,14 +267,40 @@ namespace PX86.GCEmulator.GX
                 ErrorContext = $"vkQueuePresentKHR for GameCube frame failed: {result}.";
                 return -2;
             }
+            if (result == VkResult.Success && AcquireImage() < 0)
+                return -2;
 
             return 0;
+        }
+
+        // Asks for the next image. The display may still show it: it is drawn to once the
+        // fence says it is free, so neither the console nor the GPU waits for the display.
+        private int AcquireImage()
+        {
+            VkResult result = api.vkResetFences(acquireFence);
+            if (result == VkResult.Success)
+                result = api.vkAcquireNextImageKHR(swapchain, 0, VkSemaphore.Null, acquireFence, out acquiredImage);
+            if (result is VkResult.NotReady or VkResult.Timeout)
+                return 0;
+            if (result is VkResult.ErrorOutOfDateKHR or VkResult.SuboptimalKHR)
+                dirty = true;
+            acquirePending = result is VkResult.Success or VkResult.SuboptimalKHR;
+            if (acquirePending || result == VkResult.ErrorOutOfDateKHR)
+                return 0;
+            ErrorContext = $"vkAcquireNextImageKHR for GameCube frame failed: {result}.";
+            return -2;
         }
 
         private void DestroySwapchain()
         {
             if (device == VkDevice.Null)
                 return;
+
+            if (acquirePending)
+            {
+                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                acquirePending = false;
+            }
 
             foreach (VkSemaphore semaphore in presentSemaphores)
             {
@@ -330,9 +342,10 @@ namespace PX86.GCEmulator.GX
                 {
                     if (commandPools[i] != VkCommandPool.Null)
                         api.vkDestroyCommandPool(commandPools[i]);
-                    if (acquireSemaphores[i] != VkSemaphore.Null)
-                        api.vkDestroySemaphore(acquireSemaphores[i]);
                 }
+
+                if (acquireFence != VkFence.Null)
+                    api.vkDestroyFence(acquireFence);
 
                 if (timeline != VkSemaphore.Null)
                     api.vkDestroySemaphore(timeline);

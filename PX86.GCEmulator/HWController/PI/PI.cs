@@ -48,6 +48,7 @@ namespace PX86.GCEmulator.HWController
                 // The active-low DVD reset line resets the drive processor.
                 // The inserted disc and DI bus registers retain their state.
                 DI.DriveError = 0;
+                DI.ResetStream(false);
                 DI.DriveStatus = DI.Disc == null ? 1u : 5u; // Cover open / disc ID not read.
             }
         }

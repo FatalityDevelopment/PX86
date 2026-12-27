@@ -16,6 +16,7 @@ namespace PX86.XBOXEmulator
         internal Processor cpu = null!;
         internal HWController.HWController hw = null!;
         private XboxVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         private const int CpuSliceCycles = Processor.SliceCycles;
         private const long CpuClockNumerator = 2200000000;
         private const long CpuClockDenominator = 3;
@@ -471,6 +472,7 @@ namespace PX86.XBOXEmulator
             ulong throttleFrame = lastVblanks;
             ulong vblankSeen = lastVblanks;
             bool limited = limitFPS;
+            long second = Turbo.SecondTicks;
             bool measuring = false;
             while (true)
             {
@@ -498,9 +500,9 @@ namespace PX86.XBOXEmulator
                         string path = CrossThreadCMD.GameMSG;
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, path, true))
-                        { SidePanel.SaveStateComplete(); ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state saved: " + path); }
+                        { ConsoleOutput.PrintLine(ConsoleColor.Green, "Xbox state saved: " + path); }
                         else
-                        { SidePanel.SaveStateFailed(); ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state save failed: " + error); }
+                        { ConsoleOutput.PrintLine(ConsoleColor.Red, "Xbox state save failed: " + error); }
                         target = rateTime = Stopwatch.GetTimestamp(); remainder = throttleCycles = 0;
                         lastVblanks = throttleFrame = hw.gpu.VBlankStartCount; lastFrames = renderer.PresentedFrames;
                         lastFlips = hw.gpu.CompletedFlipCount; lastQueuedScanouts = renderer.QueuedScanouts;
@@ -719,9 +721,10 @@ namespace PX86.XBOXEmulator
                 // Follow PS1/PS2 field pacing. Account actual retired clock units;
                 // no limiter wait occurs inside RunX or on the Vulkan worker.
                 ulong field = hw.gpu.VBlankStartCount;
-                if (limited != limitFPS || field < throttleFrame)
+                if (limited != (limitFPS && second != 0) || Turbo.SecondTicks != second || field < throttleFrame)
                 {
-                    limited = limitFPS;
+                    second = Turbo.SecondTicks;
+                    limited = limitFPS && second != 0;
                     target = limited ? Stopwatch.GetTimestamp() : 0;
                     throttleFrame = field;
                     remainder = throttleCycles = 0;
@@ -736,7 +739,7 @@ namespace PX86.XBOXEmulator
                         throttleCycles >= CpuClockNumerator / (CpuClockDenominator * 30))
                     {
                         throttleFrame = field;
-                        long scaled = throttleCycles * Stopwatch.Frequency * CpuClockDenominator + remainder;
+                        long scaled = throttleCycles * second * CpuClockDenominator + remainder;
                         target += scaled / CpuClockNumerator;
                         remainder = scaled % CpuClockNumerator;
                         throttleCycles = 0;
@@ -750,8 +753,7 @@ namespace PX86.XBOXEmulator
                         else
                         {
                             long waitTarget = target - Stopwatch.Frequency / 4000;
-                            while (limitFPS && CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None &&
-                                Stopwatch.GetTimestamp() < waitTarget)
+                            while (limitFPS && Turbo.Holds(waitTarget, second))
                             {
                                 // Pacing waits are host time only. GPU barriers are
                                 // resolved inside the slice, so nothing is serviced here.

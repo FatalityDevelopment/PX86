@@ -158,6 +158,8 @@ namespace PX86.PS2Emulator.EE
             // Restore every logical RuntimeState field.
             // ICachePtr remains the live pointer created by Position above.
             ReadRuntimeState(stateData, ref offset);
+            // The region is the restored PC's.
+            SelectCaches(execRAM);
 
             // Restore architectural EE TLB.
             for (int i = 0; i < TLB.Length; i++)

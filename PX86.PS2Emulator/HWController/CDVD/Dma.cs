@@ -185,6 +185,14 @@ namespace PX86.PS2Emulator.HWController
                 return true;
             }
 
+            // A CD image has the bytes around the data as well.
+            if (blockSize != SECTOR_SIZE && rawSectorSize == 2352 && !mountedDriveMode)
+            {
+                int from = blockSize == 2340 ? 12 : 24;
+                driveStream.Seek(rawImageOffset + readLsn * 2352L + from, SeekOrigin.Begin);
+                return driveStream.ReadAtLeast(block.AsSpan(0, 2352 - from), 2352 - from, false) == 2352 - from;
+            }
+
             if (blockSize == 2328)
             {
                 NativeHelpers.CopyUnmanaged(sectorBuffer, 0u, block, 0u, SECTOR_SIZE);
@@ -193,6 +201,13 @@ namespace PX86.PS2Emulator.HWController
 
             if (blockSize == 2340)
             {
+                // An ISO lacks the sector's header: its position, mode 2, and a data subheader.
+                uint position = readLsn + 150u;
+                block[0] = Bcd((int)(position / 4500u));
+                block[1] = Bcd((int)(position / 75u % 60u));
+                block[2] = Bcd((int)(position % 75u));
+                block[3] = 2;
+                block[6] = block[10] = 8;
                 NativeHelpers.CopyUnmanaged(sectorBuffer, 0u, block, 12u, SECTOR_SIZE);
                 return true;
             }

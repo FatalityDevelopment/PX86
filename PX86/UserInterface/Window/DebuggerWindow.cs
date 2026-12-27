@@ -30,12 +30,13 @@ namespace PX86
         private const uint ColorBackground = 0x001A1918, ColorSurface = 0x00292725;
         private const uint ColorSelected = 0x00433427, ColorText = 0x00EFEDEA;
         private const uint ColorMuted = 0x00A6A19B, ColorAccent = 0x00D6AF6B;
-        private const uint ColorLine = 0x00383330, ColorChanged = 0x0066B8F0;
+        private const uint ColorLine = 0x00383330, ColorChanged = 0x0066B8F0, ColorOff = 0x00686360;
         private const uint ColorBreakpointPause = 0x004B4BDD, ColorBreakpointTrace = 0x00409C45;
         private static int classSerial;
         private readonly Action onHidden;
+        private readonly IntPtr owner;
         private readonly NativeProc proc;
-        private IntPtr hwnd, measure, uiFont, subTabFont, monoFont, glyphFont, smallGlyphFont, background, surface, selected, divider, accent, breakpointPause, breakpointTrace, changedBrush;
+        private IntPtr hwnd, measure, uiFont, subTabFont, monoFont, smallGlyphFont, background, surface, selected, divider, accent, breakpointPause, breakpointTrace, changedBrush, separator;
         private bool visible, settingsVisible;
         // 0 memory, 1 breakpoints, 2 processors, 3 search
         private int group, memoryRegion, processor, viewMode, refreshInterval = 250;
@@ -78,6 +79,7 @@ namespace PX86
         public DebuggerWindow(IntPtr owner, Action onHidden)
         {
             this.onHidden = onHidden;
+            this.owner = owner;
             proc = WndProc;
             WNDCLASS wc = new WNDCLASS
             {
@@ -98,7 +100,6 @@ namespace PX86
             uiFont = CreateFont(-17, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI");
             subTabFont = CreateFont(-13, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI");
             monoFont = CreateFont(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Consolas");
-            glyphFont = CreateFont(-23, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe MDL2 Assets");
             smallGlyphFont = CreateFont(-12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe MDL2 Assets");
             measure = CreateCompatibleDC(IntPtr.Zero);
             monoWidth = Math.Max(1, TextWidth("0", monoFont));
@@ -106,10 +107,12 @@ namespace PX86
             surface = CreateSolidBrush(ColorSurface);
             selected = CreateSolidBrush(ColorSelected);
             divider = CreateSolidBrush(ColorLine);
+            separator = CreateSolidBrush(ColorOff);
             accent = CreateSolidBrush(ColorAccent);
             breakpointPause = CreateSolidBrush(ColorBreakpointPause);
             breakpointTrace = CreateSolidBrush(ColorBreakpointTrace);
             changedBrush = CreateSolidBrush(ColorChanged);
+            LoadHotkeys();
             uint stored = Settings.GetU32("debugger_refresh_ms");
             if (stored >= 100 && stored <= 5000) refreshInterval = (int)stored;
         }
@@ -123,6 +126,8 @@ namespace PX86
             processor = viewMode = 0;
             hoverX = hoverY = -1; trackingMouse = false;
             settingsVisible = false;
+            popup = Popup.None;
+            hotkeyAsked = Icon.None;
             cursorSet = false;
             status = string.Empty;
             ResetView(group);
@@ -142,7 +147,7 @@ namespace PX86
             if (GetCapture() == hwnd) ReleaseCapture();
             ResetView(group);
             ClearRows();
-            menu.Clear(); controls.Clear(); points.Clear(); findRows.Clear(); undo.Clear(); registerStops.Clear();
+            menu.Clear(); controls.Clear(); points.Clear(); entries.Clear(); findRows.Clear(); undo.Clear(); registerStops.Clear();
             pause = null;
             regions = []; memoryTabRegions = []; processors = [];
             ShowWindow(hwnd, SW_HIDE);
@@ -198,7 +203,7 @@ namespace PX86
         private int RowAt(int y) => Math.Clamp((y - DataTop) / RowHeight, 0, AvailableRows - 1);
         private int TotalRows => group switch
         {
-            0 => (int)((RegionLength + (long)RowBytes - 1) / RowBytes), 1 => points.Count, 2 => registerTotalRows, _ => (int)Math.Min(findTotal, int.MaxValue)
+            0 => (int)((RegionLength + (long)RowBytes - 1) / RowBytes), 1 => entries.Count, 2 => registerTotalRows, _ => (int)Math.Min(findTotal, int.MaxValue)
         };
         private int AlignedStep => viewMode switch { 2 => 2, 3 => 4, 4 => 8, _ => 1 };
 
@@ -258,8 +263,9 @@ namespace PX86
             InvalidateRect(hwnd, IntPtr.Zero, false);
             IConsoleDebugger? debugger = GameConsole.ActiveConsole?.DebuggerWindow;
             UpdateState();
+            if (popup == Popup.States) ReadStates();
             ClearRows();
-            if (debugger == null) { regions = []; memoryTabRegions = []; processors = []; points.Clear(); Layout(); return; }
+            if (debugger == null) { regions = []; memoryTabRegions = []; processors = []; points.Clear(); entries.Clear(); Layout(); return; }
             regions = debugger.MemoryRegions();
             processors = debugger.Processors();
             try { places = Cdp.Places(); } catch (RpcError) { places = []; }
@@ -900,7 +906,8 @@ namespace PX86
         {
             Fill(dc, 0, 0, paintedWidth, paintedHeight, background);
             SetBkMode(dc, TRANSPARENT);
-            PaintControls(dc);
+            if (!settingsVisible) Fill(dc, 0, MainTabBottom - 1, paintedWidth, 1, separator);
+            PaintControls(dc, controls, popup == Popup.None);
             if (!settingsVisible)
             {
                 if (group == 2) PaintRegisters(dc);
@@ -908,6 +915,7 @@ namespace PX86
                 PaintScrollBar(dc);
             }
             PaintStatus(dc);
+            PaintPopup(dc);
             PaintEdit(dc);
             PaintTip(dc);
             PaintMenu(dc);
@@ -917,10 +925,10 @@ namespace PX86
         {
             Fill(dc, 12, DataTop - 4, paintedWidth - 42, 1, divider);
             string heading = group == 0 ? regions.Length == 0 ? "" : MemoryHeading() : lines.Count == 0 ? "" : group == 1 ? pointsHeading : findHeading;
-            int textX = group == 3 ? 17 : MemoryTextX;
+            int textX = group == 3 ? 17 : group == 1 ? PointTextX : MemoryTextX;
             DrawTextLine(dc, heading, textX, DataTop - 21, paintedWidth - textX - 25, 16, ColorMuted, monoFont);
-            if (group == 1 && points.Count == 0)
-                DrawTextLine(dc, "No breakpoints yet. A click beside an instruction adds one too.", 17, DataTop, paintedWidth - 40, 28, ColorMuted, uiFont);
+            if (group == 1 && entries.Count == 0)
+                DrawTextLine(dc, "No breakpoints. Add one here, or right-click an instruction or a byte.", 17, DataTop, paintedWidth - 40, 28, ColorMuted, uiFont);
             if (group == 3 && !findActive && !scanning)
                 DrawTextLine(dc, "Scan, let the value change in the game, then scan again.", 17, DataTop, paintedWidth - 40, 28, ColorMuted, uiFont);
             int first = group == 1 ? textOffset : 0;
@@ -930,12 +938,12 @@ namespace PX86
                 if ((i - first & 1) == 1) Fill(dc, 12, y, paintedWidth - 42, h - 1, surface);
                 Fill(dc, 12, y + h - 1, paintedWidth - 42, 1, divider);
                 if (group == 0) { PaintMemoryRow(dc, i, y, h); continue; }
-                if (group == 1 ? points[i].Point.Id == pointSelected : findSelected == (ulong)(i + textOffset)) Fill(dc, 12, y, paintedWidth - 42, h - 1, selected);
-                bool stopped = group == 1 && pause?.BreakpointId == points[i].Point.Id;
-                if (group == 1) PaintMarker(dc, 17, y, MarkerOf(points[i]));
-                DrawTextLine(dc, lines[i], textX, y, paintedWidth - textX - 31, h - 1, stopped ? ColorAccent : group == 1 && !points[i].Point.Enabled ? ColorMuted : ColorText, monoFont);
+                if (group == 1 ? entries[i].Has(pointSelected) : findSelected == (ulong)(i + textOffset)) Fill(dc, 12, y, paintedWidth - 42, h - 1, selected);
+                bool stopped = group == 1 && pause?.BreakpointId is ulong hit && entries[i].Has(hit);
+                if (group == 1) PaintChoice(dc, 18, y + (h - 17) / 2, false, entries[i].Point.Enabled, false);
+                DrawTextLine(dc, lines[i], textX, y, paintedWidth - textX - 31, h - 1, stopped ? ColorAccent : group == 1 && !entries[i].Point.Enabled ? ColorMuted : ColorText, monoFont);
             }
-            if (group < 2 && lines.Count != 0) Fill(dc, MemoryTextX - 4, DataTop, 1, RowTop(Math.Min(AvailableRows, lines.Count - first)) - DataTop, divider);
+            if (group == 0 && lines.Count != 0) Fill(dc, MemoryTextX - 4, DataTop, 1, RowTop(Math.Min(AvailableRows, lines.Count - first)) - DataTop, divider);
         }
 
         private void PaintStatus(IntPtr dc)
@@ -945,7 +953,8 @@ namespace PX86
             string state = StateText();
             int width = TextWidth(state, uiFont);
             DrawTextLine(dc, state, 14, y, paintedWidth - 20, StatusHeight - 2, pause != null ? ColorAccent : ColorMuted, uiFont);
-            if (status.Length != 0) DrawTextLine(dc, status, 14 + width + 28, y, paintedWidth - width - 48, StatusHeight - 2, ColorChanged, uiFont);
+            string said = popup != Popup.None ? "" : status.Length != 0 ? status : group == 0 && !settingsVisible ? cursorMeaning : "";
+            if (said.Length != 0) DrawTextLine(dc, said, 14 + width + 28, y, paintedWidth - width - 48, StatusHeight - 2, status.Length != 0 ? ColorChanged : ColorText, uiFont);
         }
 
         private void OnClick(int x, int y, bool twice)
@@ -966,6 +975,13 @@ namespace PX86
                 return;
             }
             Control? control = ControlAt(x, y);
+            if (hotkeyAsked != Icon.None) { hotkeyAsked = Icon.None; Refresh(true); }
+            if (popup != Popup.None)
+            {
+                if (control is { Box: not Box.None }) FocusBox(control.Box, x);
+                else control?.Act?.Invoke();
+                return;
+            }
             status = string.Empty;
             if (edit != Edit.None) { LeaveEdit(); Refresh(true); }
             if (control != null)
@@ -991,6 +1007,12 @@ namespace PX86
             {
                 if (row >= lineOffsets.Count) return;
                 if (margin && viewMode == 0) { SetCursor(lineOffsets[row], false); ToggleMemory(cursorOffset); return; }
+                if (twice && viewMode >= 2 && ValueColumn((x - MemoryTextX) / monoWidth) is { } shown)
+                {
+                    SetCursor(lineOffsets[row], false);
+                    BeginValue(shown.Type, shown.Column, shown.Width, x);
+                    return;
+                }
                 if (twice && viewMode == 0)
                 {
                     SetCursor(lineOffsets[row], false);
@@ -1011,9 +1033,9 @@ namespace PX86
             }
             else if (group == 1)
             {
-                if (row + textOffset >= points.Count) return;
-                pointSelected = points[row + textOffset].Point.Id;
-                if (margin) TogglePoint();
+                if (row + textOffset >= entries.Count) return;
+                pointSelected = entries[row + textOffset].Point.Id;
+                if (x < PointTextX - 4) TogglePoint();
                 else if (twice) ShowPoint();
                 else Refresh(true);
             }
@@ -1022,7 +1044,8 @@ namespace PX86
                 if (row >= findRows.Count) return;
                 findSelected = (ulong)(row + textOffset);
                 int column = (x - 17) / monoWidth;
-                if (twice && column >= findHeading.IndexOf("VALUE NOW", StringComparison.Ordinal)) EditResult();
+                int value = findHeading.IndexOf("VALUE NOW", StringComparison.Ordinal), hex = findHeading.IndexOf("HEX ", StringComparison.Ordinal);
+                if (twice && column >= value) EditResult(hex >= 0 && column >= hex && column < findHeading.IndexOf("AT THE", StringComparison.Ordinal));
                 else if (twice) ShowResult();
                 InvalidateRect(hwnd, IntPtr.Zero, false);
             }
@@ -1043,6 +1066,7 @@ namespace PX86
 
         private void OnRightClick(int x, int y)
         {
+            if (popup != Popup.None) return;
             menu = new();
             LeaveEdit();
             Refresh(true);
@@ -1057,8 +1081,8 @@ namespace PX86
                 var (name, value) = registers[cell.Index];
                 OpenMenu(
                 [
-                    ("Change", () => EditRegister(), false), ("Copy value", () => CopyText(value), false),
-                    ("Show what it points to", () => Attempt(() => { int cpu = CpuOf(processor); ShowSpace(cpu, ParseAddress(value.Length > 8 ? value[^8..] : value), false); }), false)
+                    ("Change Value", () => EditRegister(), false), ("Copy Value", () => CopyText(value), false), MenuDivider,
+                    ("Show in Memory", () => Attempt(() => { int cpu = CpuOf(processor); ShowSpace(cpu, ParseAddress(value.Length > 8 ? value[^8..] : value), false); }), false)
                 ], x, y);
             }
         }
@@ -1091,8 +1115,8 @@ namespace PX86
         private void CopySelection()
         {
             if (group == 0) CopyMemory();
-            else if (group == 1) { if (SelectedPoint is { } view) CopyText($"{Shown(view.Point.Address!):X8}"); }
-            else if (group == 3) { if (SelectedResult is { } row) CopyText(ShowValue(findType, row.Value)); }
+            else if (group == 1) { if (SelectedEntry is { } entry) CopyText($"{Shown(entry.Point.Address!):X8}"); }
+            else if (group == 3) { if (SelectedResult is { } row) CopyText(ShowValue(TypeOf(row), row.Value)); }
             else if ((uint)selectedRegister < (uint)registers.Count) CopyText(registers[selectedRegister].Name + "=" + registers[selectedRegister].Value);
             else if (codeHasSelection && processorAssemblyAddresses.IndexOf(codeSelected) is int at and >= 0) CopyText(processorAssemblyLines[at]);
         }
@@ -1105,14 +1129,15 @@ namespace PX86
                 if (key == 0x1B) { menu = new(); InvalidateRect(hwnd, IntPtr.Zero, false); }
                 return;
             }
+            if (hotkeyAsked != Icon.None) { AnswerHotkey(key, ctrl, shift); return; }
+            if (popup != Popup.None) { PopupKey(key, ctrl, shift); return; }
+            if (PressHotkey(key, ctrl, shift)) return;
             switch (key) // whatever has the cursor
             {
-                case 0x74: PauseOrResume(); return;
-                case 0x75: AdvanceFrame(); return;
-                case 0x79: StepProcessor(ConsoleDebug.V1.StepKind.Over); return;
-                case 0x7A: StepProcessor(shift ? ConsoleDebug.V1.StepKind.Out : ConsoleDebug.V1.StepKind.Into); return;
+                case 0x46 when ctrl: OpenFind(); return;
                 case 0x78: ToggleSelected(); return;
                 case 0x73: RunToSelected(); return;
+                case 0x72: LeaveEdit(); if (quickLast && group == 0) QuickFind(shift); else NextResult(shift ? -1 : 1); return;
             }
             if (edit != Edit.None) { EditKey(key, ctrl, shift); return; }
             if (key == 0x47 && (ctrl || !(group == 0 && cursorSet && cursorText))) { suppressChar = true; GoTo(); return; }
@@ -1133,6 +1158,7 @@ namespace PX86
                 if (key == 0x2E) RemovePoint();
                 else if (key == 0x20) { suppressChar = true; TogglePoint(); }
                 else if (key == 0x0D) ShowPoint();
+                else if (key == 0x71 && SelectedEntry is { } entry) EditEntry(entry);
             }
             else if (group == 3)
             {
@@ -1150,7 +1176,7 @@ namespace PX86
         private void OnChar(char c)
         {
             if (suppressChar) { suppressChar = false; return; }
-            if (menu.Count != 0 || c < 32 || c == 127) return;
+            if (menu.Count != 0 || popup != Popup.None && edit == Edit.None || c < 32 || c == 127) return;
             if (edit != Edit.None) EditInsert(c.ToString());
             else if (settingsVisible) return;
             else if (group == 0) MemoryChar(c);
@@ -1242,7 +1268,7 @@ namespace PX86
                     memorySelecting = scrollDragging = editMouseSelecting = false;
                     return IntPtr.Zero;
                 case WM_MOUSEWHEEL:
-                    if (visible && !settingsVisible && menu.Count == 0 && edit is Edit.None or Edit.Box)
+                    if (visible && !settingsVisible && popup == Popup.None && menu.Count == 0 && edit is Edit.None or Edit.Box)
                     {
                         int delta = (short)((wParam.ToInt64() >> 16) & 0xffff) / 120 * 3;
                         POINT point = new POINT { x = x, y = y };
@@ -1253,10 +1279,12 @@ namespace PX86
                     return IntPtr.Zero;
                 case WM_KEYDOWN:
                     suppressChar = false;
+                    keyRepeats = (lParam.ToInt64() >> 30 & 1) != 0;
                     if (visible) OnKey((int)wParam);
                     return IntPtr.Zero;
                 case WM_SYSKEYDOWN:
                     if (wParam != (IntPtr)0x79) break; // F10
+                    keyRepeats = (lParam.ToInt64() >> 30 & 1) != 0;
                     if (visible) OnKey(0x79);
                     return IntPtr.Zero;
                 case WM_CHAR:
@@ -1273,7 +1301,7 @@ namespace PX86
             if (uiFont != IntPtr.Zero) DeleteObject(uiFont);
             if (subTabFont != IntPtr.Zero) DeleteObject(subTabFont);
             if (monoFont != IntPtr.Zero) DeleteObject(monoFont);
-            if (glyphFont != IntPtr.Zero) DeleteObject(glyphFont);
+            ReleaseIcons();
             if (smallGlyphFont != IntPtr.Zero) DeleteObject(smallGlyphFont);
             if (measure != IntPtr.Zero) DeleteDC(measure);
             if (changedBrush != IntPtr.Zero) DeleteObject(changedBrush);
@@ -1281,6 +1309,7 @@ namespace PX86
             if (surface != IntPtr.Zero) DeleteObject(surface);
             if (selected != IntPtr.Zero) DeleteObject(selected);
             if (divider != IntPtr.Zero) DeleteObject(divider);
+            if (separator != IntPtr.Zero) DeleteObject(separator);
             if (accent != IntPtr.Zero) DeleteObject(accent);
             if (breakpointPause != IntPtr.Zero) DeleteObject(breakpointPause);
             if (breakpointTrace != IntPtr.Zero) DeleteObject(breakpointTrace);

@@ -175,6 +175,8 @@ namespace PX86.GBAEmulator.HWController
             }
         }
 
+        public int CyclesToSample => 512 - sampleClock;
+
         public void Advance(int cycles)
         {
             while (cycles > 0)

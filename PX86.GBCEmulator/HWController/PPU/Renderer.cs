@@ -18,6 +18,7 @@ namespace PX86.GBCEmulator.HWController
         private const int NativeHeight = 144;
         private readonly AutoResetEvent frameSignal = new(false);
         private readonly object renderSync = new();
+        private readonly object frameSync = new();
         private readonly ManualResetEventSlim readySignal = new(false);
         private Thread renderThread = null!;
         private volatile bool renderRunning;
@@ -49,6 +50,8 @@ namespace PX86.GBCEmulator.HWController
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         // Presentation size is independent of emulated video resolution.
         private int graphicsMode;
         private int outputHalfScale;
@@ -103,17 +106,24 @@ namespace PX86.GBCEmulator.HWController
         public void Reset()
         {
             stopped = false;
-            Interlocked.Exchange(ref frameQueued, 0);
+            lock (frameSync)
+            {
+                pendingCommandCount = 0;
+                Interlocked.Exchange(ref frameQueued, 0);
+            }
         }
         public void Stop()
         {
             lock (renderSync)
             {
                 stopped = true;
-                pendingCommandCount = 0;
-                Interlocked.Exchange(ref frameQueued, 0);
+                lock (frameSync)
+                {
+                    pendingCommandCount = 0;
+                    Interlocked.Exchange(ref frameQueued, 0);
+                }
 
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     api.vkDeviceWaitIdle();
                     DestroySwapchain();
@@ -141,6 +151,7 @@ namespace PX86.GBCEmulator.HWController
                 }
 
                 stopped = false;
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -207,8 +218,11 @@ namespace PX86.GBCEmulator.HWController
             if (stopped)
                 return;
 
-            lock (renderSync)
+            // Never waits for the presentation.
+            lock (frameSync)
             {
+                if (stopped)
+                    return;
                 // If presentation is delayed (for example by minimization), retain
                 // the latest pending memory writes without queuing obsolete draws.
                 // The current frame keeps its complete write/draw ordering.
@@ -550,8 +564,8 @@ namespace PX86.GBCEmulator.HWController
 
             if (extent.width == 0 || extent.height == 0)
             {
-                ErrorContext = "Game Boy window has zero-sized Vulkan presentation surface.";
-                return -2;
+                minimized = true;
+                return 1;
             }
 
             instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, out uint modeCount);
@@ -616,6 +630,7 @@ namespace PX86.GBCEmulator.HWController
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -647,7 +662,7 @@ namespace PX86.GBCEmulator.HWController
 
         private int Present()
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
             {
                 ErrorContext = "Game Boy Vulkan device or swapchain is unavailable during presentation.";
                 return -2;
@@ -655,6 +670,7 @@ namespace PX86.GBCEmulator.HWController
 
             if (dirty)
             {
+                dirty = false;
                 VkResult waitIdle = api.vkDeviceWaitIdle();
                 if (waitIdle != VkResult.Success)
                 {
@@ -662,10 +678,12 @@ namespace PX86.GBCEmulator.HWController
                     return -2;
                 }
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
+
+            if (minimized)
+                return 0;
 
             int slot = (int)(submittedFrames % FrameCount);
             if (submittedFrames >= FrameCount)
@@ -681,7 +699,7 @@ namespace PX86.GBCEmulator.HWController
                 }
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
+            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
                 dirty = true;
@@ -714,9 +732,12 @@ namespace PX86.GBCEmulator.HWController
                 return -2;
             }
 
-            activeCommandCount = pendingCommandCount;
-            pendingCommandCount = 0;
-            (activeCommands, pendingCommands) = (pendingCommands, activeCommands);
+            lock (frameSync)
+            {
+                activeCommandCount = pendingCommandCount;
+                pendingCommandCount = 0;
+                (activeCommands, pendingCommands) = (pendingCommands, activeCommands);
+            }
             RecordGPU(command, slot, imageIndex);
 
             VkResult endCommands = api.vkEndCommandBuffer(command);

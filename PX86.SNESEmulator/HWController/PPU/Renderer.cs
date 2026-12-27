@@ -38,6 +38,7 @@ namespace PX86.SNESEmulator.HWController
         private bool advancing;
         public ulong VBlankStartCount;
         private int renderError;
+        public int Result => Volatile.Read(ref renderError);
         private long videoCount;
         private long lineStart;
         private long nextLine;
@@ -79,6 +80,8 @@ namespace PX86.SNESEmulator.HWController
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         // Presentation size is independent of emulated video resolution.
         private int graphicsMode;
         private int outputHalfScale;
@@ -210,6 +213,7 @@ namespace PX86.SNESEmulator.HWController
                 }
 
                 stopped = false;
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -224,13 +228,19 @@ namespace PX86.SNESEmulator.HWController
                 stopped = true;
                 Interlocked.Exchange(ref frameQueued, 0);
                 lock (gpuSnapshotLock)
+                {
                     Array.Clear(gpuSnapshot);
+                    Array.Clear(gpuUpload);
+                    gpuSnapshotNew = false;
+                }
 
                 Array.Clear(lineColorState);
                 Array.Clear(lineBGState);
                 Array.Clear(lineWindowState);
                 Array.Clear(lineExtraState);
                 Array.Clear(lineMemoryState);
+                Array.Clear(lineVRAMState);
+                vramCopyCount = 0;
                 videoCount = 0;
                 lineStart = nextLine = 0;
                 nextHDMA = 0;
@@ -242,7 +252,7 @@ namespace PX86.SNESEmulator.HWController
                 field = false;
 
                 // Release the shared window before another console starts.
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     api.vkDeviceWaitIdle();
                     DestroySwapchain();
@@ -262,8 +272,14 @@ namespace PX86.SNESEmulator.HWController
                 Array.Clear(lineWindowState);
                 Array.Clear(lineExtraState);
                 Array.Clear(lineMemoryState);
+                Array.Clear(lineVRAMState);
+                vramCopyCount = 0;
                 lock (gpuSnapshotLock)
+                {
                     Array.Clear(gpuSnapshot);
+                    Array.Clear(gpuUpload);
+                    gpuSnapshotNew = false;
+                }
             }
 
             ErrorContext = string.Empty;
@@ -351,6 +367,24 @@ namespace PX86.SNESEmulator.HWController
             }
         }
 
+        private void StoreLineMemory(int line, ReadOnlySpan<byte> vram, ReadOnlySpan<byte> cgram, ReadOnlySpan<byte> oam)
+        {
+            int memory = line * LineMemoryStride;
+            cgram.CopyTo(lineMemoryState.AsSpan(memory));
+            oam.CopyTo(lineMemoryState.AsSpan(memory + 512));
+
+            if (line == 0)
+                vramCopyCount = 0;
+            else if (vram.SequenceEqual(vramCopies.AsSpan(lineVRAMState[line - 1] * VRAMBytes, VRAMBytes)))
+            {
+                lineVRAMState[line] = lineVRAMState[line - 1];
+                return;
+            }
+
+            vram.CopyTo(vramCopies.AsSpan(vramCopyCount * VRAMBytes));
+            lineVRAMState[line] = vramCopyCount++;
+        }
+
         private void RecordLineColor(int line)
         {
             if ((uint)line >= NativeHeight)
@@ -358,10 +392,7 @@ namespace PX86.SNESEmulator.HWController
 
             // Keep each row's memory with its registers. VBlank uploads and
             // raster palette changes must not rewrite already displayed rows.
-            int memory = line * LineMemoryStride;
-            new ReadOnlySpan<byte>(RAM.VRAM, 65536).CopyTo(lineMemoryState.AsSpan(memory));
-            new ReadOnlySpan<byte>(RAM.CGRAM, 512).CopyTo(lineMemoryState.AsSpan(memory + 65536));
-            new ReadOnlySpan<byte>(RAM.OAM, 544).CopyTo(lineMemoryState.AsSpan(memory + 66048));
+            StoreLineMemory(line, new ReadOnlySpan<byte>(RAM.VRAM, VRAMBytes), new ReadOnlySpan<byte>(RAM.CGRAM, 512), new ReadOnlySpan<byte>(RAM.OAM, 544));
 
             int offset = line * 4;
             lineColorState[offset] = ppu.Registers[0x30];
@@ -803,7 +834,23 @@ namespace PX86.SNESEmulator.HWController
                 extent.height = Math.Clamp(480u, caps.minImageExtent.height, caps.maxImageExtent.height);
             }
 
-            uint count = Math.Max(caps.minImageCount + 1, 2);
+            if (extent.width == 0 || extent.height == 0)
+            {
+                minimized = true;
+                return 1;
+            }
+
+            uint modeCount = 0;
+            if (instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &modeCount, null) != VkResult.Success)
+                return -2;
+            var modes = new VkPresentModeKHR[modeCount];
+            fixed (VkPresentModeKHR* list = modes)
+                if (instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &modeCount, list) < VkResult.Success)
+                    return -2;
+            VkPresentModeKHR presentMode = Array.IndexOf(modes, VkPresentModeKHR.Mailbox) >= 0
+                ? VkPresentModeKHR.Mailbox : VkPresentModeKHR.Fifo;
+
+            uint count = Math.Max(caps.minImageCount + 1, 3);
             if (caps.maxImageCount != 0)
                 count = Math.Min(count, caps.maxImageCount);
 
@@ -819,7 +866,7 @@ namespace PX86.SNESEmulator.HWController
                 imageSharingMode = VkSharingMode.Exclusive,
                 preTransform = caps.currentTransform,
                 compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
-                presentMode = VkPresentModeKHR.Fifo,
+                presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain,
             };
@@ -842,6 +889,7 @@ namespace PX86.SNESEmulator.HWController
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -873,18 +921,21 @@ namespace PX86.SNESEmulator.HWController
 
         private int Present()
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
                 return -2;
 
             if (dirty)
             {
+                dirty = false;
                 if (api.vkDeviceWaitIdle() != VkResult.Success)
                     return -2;
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
+
+            if (minimized)
+                return 0;
 
             int slot = (int)(submittedFrames % FrameCount);
             if (submittedFrames >= FrameCount)
@@ -896,7 +947,7 @@ namespace PX86.SNESEmulator.HWController
                     return -2;
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
+            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
                 dirty = true;

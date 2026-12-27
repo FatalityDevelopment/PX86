@@ -15,6 +15,7 @@ namespace PX86.PS2Emulator.GS
             SyncFront();
             downloadCounted = false;
             vkRenderer?.WaitForGpuJobsIdle();
+            vkRenderer?.WaitForDownload();
         }
 
         private unsafe byte[] DumpRuntimeState()

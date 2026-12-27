@@ -297,8 +297,7 @@ namespace PX86.GBAEmulator.CPU
                     }
                     else
                     {
-                        runState->Count++;
-                        bus.Advance(this);
+                        bus.AdvanceIdle(this, cycles - (runState->Count - start));
                     }
                     uint resumed = runState->Address;
                     runState->GlobalIndex = RAMIndex(resumed);
@@ -307,8 +306,7 @@ namespace PX86.GBAEmulator.CPU
 
                 if (runState->Halted)
                 {
-                    runState->Count++;
-                    bus.Advance(this);
+                    bus.AdvanceIdle(this, cycles - (runState->Count - start));
                     continue;
                 }
 

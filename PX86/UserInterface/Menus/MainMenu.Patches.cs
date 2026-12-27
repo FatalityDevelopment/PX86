@@ -309,7 +309,8 @@ namespace PX86.Menus
             int count = CountPatches(checkedPatches);
             canvas.DrawText($"{count} SELECTED", new UIRect(332, countY, 137, 24), 12, true, SecondaryText);
 
-            canvas.Tint(PatchListBounds, Panel, 115);
+            if (canvas.NeutralColors) canvas.DrawOverlayFrame(PatchListBounds, UIRenderContext.OverlayList);
+            else canvas.Tint(PatchListBounds, Panel, 115);
             canvas.DrawLine(480, 100, 480, 405, Divider);
             canvas.DrawLine(49, 126, 469, 126, Divider);
 
@@ -346,6 +347,7 @@ namespace PX86.Menus
         private void DrawPatchAction(UIRenderContext canvas, string caption, PatchAction action, bool enabled)
         {
             UIRect bounds = PatchActionBounds(action);
+            if (canvas.NeutralColors) canvas.DrawOverlayButton(bounds, enabled);
             if (patchHover == action && enabled) canvas.Tint(bounds, Accent, 55);
             canvas.DrawText(caption, new UIRect(bounds.X + 12, bounds.Y, bounds.Width - 24, bounds.Height), 14, false, enabled ? MainText : MutedText, true);
         }

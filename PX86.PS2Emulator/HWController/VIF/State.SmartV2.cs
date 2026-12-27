@@ -272,7 +272,7 @@ internal sealed unsafe partial class VifMicroProgramCache
             owner = newId[owner];
             if (owner < 0) throw new InvalidDataException("Invalid VU1 smartV2 saved entry ownership.");
             SmartV2Program p = smartV2Programs[owner];
-            int displacement = p.Compiled!.EntryOffset[i];
+            int displacement = p.Compiled.EntryOffset[i];
             if (!p.Published || displacement < 0) throw new InvalidDataException("Invalid VU1 smartV2 saved entry ownership.");
             rows[i].Entry = p.Compiled.Image + displacement;
             rows[i].Owner = owner;

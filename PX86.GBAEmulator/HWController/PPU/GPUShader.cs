@@ -233,7 +233,7 @@ layout(push_constant) uniform Dimensions {
 dimensions;
 int row;
 int b(int offset) {
-    int a=row*100480+offset;
+    int a=row*2176+offset;
     return int((state.words[a>>2]>>((a&3)*8))&255u);
 }
 int h(int a) {
@@ -248,7 +248,8 @@ int word(int a) {
 int vr(int a) {
     a&=131071;
     if(a>=98304)a-=32768;
-    return b(2176+a);
+    uint page=state.words[87040+row*24+(a>>12)];
+    return int((state.words[90880u+page*1024u+uint((a&4095)>>2)]>>((a&3)*8))&255u);
 }
 int vh(int a) {
     return vr(a)|(vr(a+1)<<8);

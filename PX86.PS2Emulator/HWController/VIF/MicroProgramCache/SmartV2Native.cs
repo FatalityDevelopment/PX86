@@ -10,35 +10,32 @@ namespace PX86.PS2Emulator.HWController;
 // ============================================================================
 //  The smartV2 catalog's live state, native: each cataloged program's record (its
 //  publication, placed image, entries, runs, words and pair bitmap), the published list,
-//  each pair's entering programs, each master's free copies, the upload regions and
-//  micro memory as last seen. The managed catalog (SmartV2.cs / SmartV2Vu0.cs) keeps
-//  the compile path -- discovery, compiles, copy placement -- and reads and writes this
+//  each pair's entering programs, the upload regions and micro memory as last seen. The managed catalog (SmartV2.cs / SmartV2Vu0.cs) keeps
+//  the compile path -- discovery, compiles, placement -- and reads and writes this
 //  state; everything an upload, a withdrawal, a republish by pointer and a launch's
 //  entry lookup do runs in the emitted routines here, one implementation for both:
 //
 //    void CompleteUpload(uint startWord, uint wordCount)
 //         the words that changed taken into Seen, the batch's region, every published
 //         program holding a changed pair withdrawn
-//    void Publish(int id)      rows of its entries, the published list; a dormant
-//                              copy's block taken back from its master's free copies
-//    void Unpublish(int id)    rows it owns cleared, the published list; a copy's block
-//                              back to its master's free copies (VU1), the resume point
-//                              dropped
+//    void Publish(int id)      rows of its entries, the published list
+//    void Unpublish(int id)    rows it owns cleared, the published list, the resume point
+//                              dropped (VU1: of a program placed away from its master's base)
 //    int EnsureFast(int pair)  1: the pair has an entry -- already, or by republishing
 //                              the newest unpublished entering program whose words are
-//                              in micro memory again; 0: the managed path (a copy to
-//                              place, the code range low (VU1), a compile)
+//                              in micro memory again; 0: the managed path (the code
+//                              range low (VU1), a compile)
 // ============================================================================
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct SmartV2Prog
 {
     public int Published;          // 0x00
     public int PublishedIndex;     // 0x04
-    public int Master;             // 0x08 its master's record (VU1)
+    public int Delta;              // 0x08 pairs past its master's base (VU1)
     public int EntryCount;         // 0x0C
-    public long Image;             // 0x10 the placed code, 0 = none (the compile path places it)
-    public long ImageBytes;        // 0x18
-    public long MasterImage;       // 0x20 the master's own image: any other image is a copy
+    public long Image;             // 0x10 the code its entries are in (VU1: its entry stubs)
+    public long MasterImage;       // 0x18 the compiled image the stubs lead to (VU1)
+    public long MasterBytes;       // 0x20
     public int* Entries;           // 0x28 entry pairs
     public int* EntryOffsets;      // 0x30 per entry, its offset in the image
     public int* Runs;              // 0x38 {start, length} in pairs
@@ -46,22 +43,6 @@ internal unsafe struct SmartV2Prog
     public ulong* PairBits;        // 0x48
     public int RunCount;           // 0x50
     public int Id;                 // 0x54
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct SmartV2FreeCopy
-{
-    public long Block;
-    public int Dormant;            // the withdrawn program the block still holds, -1 none
-    public int Pad;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal unsafe struct SmartV2MasterNative
-{
-    public SmartV2FreeCopy* Free;
-    public int Count;
-    public int Cap;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -78,7 +59,6 @@ internal unsafe struct SmartV2CatalogNative
     public SmartV2Prog** Chunks;          // ChunkSlots chunks of ChunkSize records
     public int* Published;
     public SmartV2IdList* ByEntry;        // per pair
-    public SmartV2MasterNative* Masters;
     public int* RegionOf;
     public uint* Seen;
     public uint* Code;
@@ -86,6 +66,7 @@ internal unsafe struct SmartV2CatalogNative
     public int* BatchRegion;
     public ulong* SmartResume;
     public ulong* SmartCarry;             // VU1 SmartCarryOn, VU0 SmartGateRow
+    public int* SmartImageDelta;          // VU1
     public long* ArenaUsed;
     public long ArenaSize;
     public long CompileReserve;
@@ -95,8 +76,6 @@ internal unsafe struct SmartV2CatalogNative
     public int NextRegion;
     public long Hits;
     public int ProgramCount;
-    public int MasterCount;
-    public int MasterCap;
     public int Pad;
 }
 
@@ -121,8 +100,6 @@ internal static unsafe class SmartV2Native
         c->ByEntry = (SmartV2IdList*)NativeMemory.AllocZeroed((nuint)pairCount, (nuint)sizeof(SmartV2IdList));
         c->PublishedCap = 64;
         c->Published = (int*)NativeMemory.Alloc((nuint)c->PublishedCap, sizeof(int));
-        c->MasterCap = 16;
-        c->Masters = (SmartV2MasterNative*)NativeMemory.AllocZeroed((nuint)c->MasterCap, (nuint)sizeof(SmartV2MasterNative));
         c->NextRegion = 1;
         c->BatchEnd = -1;
         return c;
@@ -133,7 +110,7 @@ internal static unsafe class SmartV2Native
 
     // A program's record: its static parts, unpublished, no image yet (the caller sets it).
     internal static SmartV2Prog* AddProgram(SmartV2CatalogNative* c, int id, int[] pairs, uint[] words, int[] entries,
-        int[] runs, ulong[] pairBits, int master, long masterImage)
+        int[] runs, ulong[] pairBits, int delta, long masterImage, long masterBytes)
     {
         if (id >= ChunkSlots * ChunkSize)
             throw new InvalidOperationException("smartV2 catalog full");
@@ -150,8 +127,9 @@ internal static unsafe class SmartV2Native
         p->Id = id;
         p->Published = 0;
         p->PublishedIndex = -1;
-        p->Master = master;
+        p->Delta = delta;
         p->MasterImage = masterImage;
+        p->MasterBytes = masterBytes;
         p->EntryCount = entries.Length;
         p->Entries = Copy(entries);
         p->EntryOffsets = (int*)NativeMemory.AllocZeroed((nuint)Math.Max(1, entries.Length), sizeof(int));
@@ -189,40 +167,12 @@ internal static unsafe class SmartV2Native
         return p;
     }
 
-    // The program's placed image (null: none), and each entry's offset in it.
-    internal static void SetImage(SmartV2Prog* p, IntPtr image, int imageBytes, int[]? entryOffset)
+    // The program's code, and each entry's offset in it.
+    internal static void SetImage(SmartV2Prog* p, IntPtr image, int[] entryOffset)
     {
         p->Image = image;
-        p->ImageBytes = imageBytes;
-        if (entryOffset != null)
-            for (int k = 0; k < p->EntryCount; k++)
-                p->EntryOffsets[k] = entryOffset[p->Entries[k]];
-    }
-
-    internal static int AddMaster(SmartV2CatalogNative* c)
-    {
-        if (c->MasterCount == c->MasterCap)
-        {
-            int cap = c->MasterCap * 2;
-            var grown = (SmartV2MasterNative*)NativeMemory.AllocZeroed((nuint)cap, (nuint)sizeof(SmartV2MasterNative));
-            Buffer.MemoryCopy(c->Masters, grown, (long)c->MasterCount * sizeof(SmartV2MasterNative), (long)c->MasterCount * sizeof(SmartV2MasterNative));
-            SmartV2MasterNative* old = c->Masters;
-            c->Masters = grown;
-            NativeMemory.Free(old);
-            c->MasterCap = cap;
-        }
-        return c->MasterCount++;
-    }
-
-    // Room for one more of the master's blocks in its free copies (a block is there at most once).
-    internal static void ReserveFreeCopy(SmartV2CatalogNative* c, int master, int blocks)
-    {
-        SmartV2MasterNative* m = c->Masters + master;
-        if (m->Cap >= blocks)
-            return;
-        int cap = Math.Max(blocks, Math.Max(4, m->Cap * 2));
-        m->Free = (SmartV2FreeCopy*)NativeMemory.Realloc(m->Free, (nuint)cap * (nuint)sizeof(SmartV2FreeCopy));
-        m->Cap = cap;
+        for (int k = 0; k < p->EntryCount; k++)
+            p->EntryOffsets[k] = entryOffset[p->Entries[k]];
     }
 
     internal static void ClearEntryLists(SmartV2CatalogNative* c, int pairCount)
@@ -241,8 +191,8 @@ internal static unsafe class SmartV2Native
     private static int C(string f) => (int)Marshal.OffsetOf<SmartV2CatalogNative>(f);
     private static int P(string f) => (int)Marshal.OffsetOf<SmartV2Prog>(f);
 
-    // vu1: VU1's catalog (32-byte rows with Resume/Carry/Flags, copies, the code range
-    // test before republishing); otherwise VU0's (16-byte rows, no copies).
+    // vu1: VU1's catalog (32-byte rows with Resume/Carry/Flags, programs placed at several
+    // addresses, the code range test before republishing); otherwise VU0's (16-byte rows).
     internal static Routines Build(SmartV2CatalogNative* cat, int pairCount, bool vu1, string name)
     {
         int wordCount = pairCount * 2;
@@ -250,7 +200,6 @@ internal static unsafe class SmartV2Native
         int rowStride = vu1 ? 32 : 16;
         int ownerOff = vu1 ? 28 : 8;
         int progSize = sizeof(SmartV2Prog);
-        int masterSize = sizeof(SmartV2MasterNative);
         var x = new X64Emitter();
         var labels = new List<(string, int)>();
 
@@ -315,14 +264,17 @@ internal static unsafe class SmartV2Native
             x.MovMem32Imm32(R10, P(nameof(SmartV2Prog.Published)), 0);
             if (vu1)
             {
-                // ReleaseCopy: a copy's block goes back to its master, still holding the code;
-                // a resume point inside it is dropped.
-                x.Mov64(RAX, R10, P(nameof(SmartV2Prog.Image)));
-                x.Test64RegReg(RAX, RAX);
+                // A run that left off in it, while placed away from its master's base, resumes
+                // through dispatch instead. The image is shared: it is this placement's run
+                // only when the distance it was entered with is this one's.
+                x.Mov32(RDX, R10, P(nameof(SmartV2Prog.Delta)));
+                x.Test64RegReg(RDX, RDX);
                 ret.Add(x.JzRel32Placeholder());
-                x.Cmp64(RAX, R10, P(nameof(SmartV2Prog.MasterImage)));
-                ret.Add(x.JeRel32Placeholder());
-                x.Mov64(RDX, R10, P(nameof(SmartV2Prog.ImageBytes)));
+                x.Mov64(RCX, RBX, C(nameof(SmartV2CatalogNative.SmartImageDelta)));
+                x.Cmp32(RDX, RCX, 0);
+                ret.Add(x.JnzRel32Placeholder());
+                x.Mov64(RAX, R10, P(nameof(SmartV2Prog.MasterImage)));
+                x.Mov64(RDX, R10, P(nameof(SmartV2Prog.MasterBytes)));
                 x.Mov64(RCX, RBX, C(nameof(SmartV2CatalogNative.SmartResume)));
                 x.Mov64(R8, RCX, 0);
                 x.Sub64RegReg(R8, RAX);
@@ -332,25 +284,12 @@ internal static unsafe class SmartV2Native
                 x.Mov64(R8, RCX, 0);
                 x.Sub64RegReg(R8, RAX);
                 x.Cmp64RegReg(R8, RDX);
-                int outside = x.JaeRel32Placeholder();
+                ret.Add(x.JaeRel32Placeholder());
                 x.PatchRel32(inside, x.Position);
                 x.Mov64(RCX, RBX, C(nameof(SmartV2CatalogNative.SmartResume)));
                 x.MovMem64Imm32(RCX, 0, 0);
                 x.Mov64(RCX, RBX, C(nameof(SmartV2CatalogNative.SmartCarry)));
                 x.MovMem64Imm32(RCX, 0, 0);
-                x.PatchRel32(outside, x.Position);
-                x.Mov32(RCX, R10, P(nameof(SmartV2Prog.Master)));
-                x.Imul64RegRegImm32(RCX, RCX, masterSize);
-                x.Add64(RCX, RBX, C(nameof(SmartV2CatalogNative.Masters)));
-                x.Mov32(RDX, RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Count)));
-                x.Mov64(R8, RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Free)));
-                x.MovReg32Reg32(R11, RDX);
-                x.Shl64Imm(R11, 4);
-                x.Add64RegReg(R8, R11);
-                x.MovMem64(R8, 0, RAX);
-                x.MovMem32(R8, 8, R9);
-                x.Add32Imm(RDX, 1);
-                x.MovMem32(RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Count)), RDX);
             }
             else
             {
@@ -365,7 +304,7 @@ internal static unsafe class SmartV2Native
         }
 
         // ================= Publish(ECX id), internal: RBX the catalog =================
-        // The image is placed. Clobbers RAX, RCX, RDX, R8-R11.
+        // Clobbers RAX, RCX, RDX, R8-R11.
         int publish = x.Position;
         labels.Add(("publish", publish));
         {
@@ -374,47 +313,6 @@ internal static unsafe class SmartV2Native
             Rec(R10, R9, RAX);
             x.CmpMem32Imm8(R10, P(nameof(SmartV2Prog.Published)), 0);
             ret.Add(x.JnzRel32Placeholder());
-            x.Mov64(RAX, R10, P(nameof(SmartV2Prog.Image)));
-            if (vu1)
-            {
-                // A dormant copy: its block back from the master's free copies (the newest
-                // holding it), the rest keeping their order.
-                x.Cmp64(RAX, R10, P(nameof(SmartV2Prog.MasterImage)));
-                int own = x.JeRel32Placeholder();
-                x.Mov32(RCX, R10, P(nameof(SmartV2Prog.Master)));
-                x.Imul64RegRegImm32(RCX, RCX, masterSize);
-                x.Add64(RCX, RBX, C(nameof(SmartV2CatalogNative.Masters)));
-                x.Mov32(RDX, RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Count)));
-                x.Mov64(R8, RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Free)));
-                x.MovReg32Reg32(R11, RDX);
-                int search = x.Position;
-                x.Sub32Imm(R11, 1);
-                int notFound = x.JlRel32Placeholder();
-                x.MovReg32Reg32(RAX, R11);
-                x.Shl64Imm(RAX, 4);
-                x.Add64RegReg(RAX, R8);
-                x.Mov64(RAX, RAX, 0);
-                x.Cmp64(RAX, R10, P(nameof(SmartV2Prog.Image)));
-                x.PatchRel32(x.JnzRel32Placeholder(), search);
-                // Entries past it move down one.
-                int shift = x.Position;
-                x.MovReg32Reg32(RAX, R11);
-                x.Add32Imm(RAX, 1);
-                x.Cmp32RegReg(RAX, RDX);
-                int shifted = x.JgeRel32Placeholder();
-                x.Shl64Imm(RAX, 4);
-                x.Add64RegReg(RAX, R8);
-                x.MovdquLoad(0, RAX, 0);
-                x.MovdquStore(RAX, -16, 0);
-                x.Add32Imm(R11, 1);
-                x.PatchRel32(x.JmpRel32Placeholder(), shift);
-                x.PatchRel32(shifted, x.Position);
-                x.Sub32Imm(RDX, 1);
-                x.MovMem32(RCX, (int)Marshal.OffsetOf<SmartV2MasterNative>(nameof(SmartV2MasterNative.Count)), RDX);
-                x.PatchRel32(notFound, x.Position);
-                x.PatchRel32(own, x.Position);
-                x.Mov64(RAX, R10, P(nameof(SmartV2Prog.Image)));
-            }
             // The rows of its entries no published program gives already.
             x.Mov32(R8, R10, P(nameof(SmartV2Prog.EntryCount)));
             x.Mov64(R11, R10, P(nameof(SmartV2Prog.Entries)));
@@ -791,10 +689,6 @@ internal static unsafe class SmartV2Native
             x.PatchRel32(differs, x.Position);
             x.PatchRel32(x.JmpRel32Placeholder(), next);
             x.PatchRel32(matched, x.Position);
-            Rec(R10, RDI, RAX);
-            // No placed code: the managed path places it.
-            x.CmpMem64Imm8(R10, P(nameof(SmartV2Prog.Image)), 0);
-            miss.Add(x.JeRel32Placeholder());
             x.MovReg32Reg32(RCX, RDI);
             x.PatchRel32(x.CallRel32Placeholder(), publish);
             x.CmpMem64Imm8(R13, 0, 0);

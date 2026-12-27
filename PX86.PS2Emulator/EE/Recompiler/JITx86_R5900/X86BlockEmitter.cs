@@ -27,6 +27,10 @@ namespace PX86.PS2Emulator.EE
         // runtime CFG path has resolved the base yet is the extent slot below: zero
         // until seeded, so the reuse path's one range check covers it.
         private const int LocalResolvedMem32BaseRsp = 240;
+        // Memory-run pointers (MemoryRuns), one per base for loads and one for stores. They use
+        // the slots of the base reuse, which ApplyMemoryBaseReusePolicy keeps off.
+        internal const int LocalLoadPointerRsp = 240;
+        internal const int LocalStorePointerRsp = 568;
         private const int LocalResolvedMem32Stride = 8;
         // vBase and ramType are cached beside the backing so hot reuse performs no
         // MapEntry dereferences at all.
@@ -770,26 +774,36 @@ namespace PX86.PS2Emulator.EE
                 // block, so its own jump predicts. Anything the link would do more than
                 // dispatch for -- a mature IRQ, the budget, a target to recompile or
                 // interpret -- goes to the link unchanged with R10 already set.
-                int irqMature = EmitMatureInterruptTest(x, near: true);
-
-                x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
-                int overBudget = x.JccRel8Placeholder(0x89);
-
-                if (chainLink != 0)
+                System.Span<int> gates = stackalloc int[4];
+                int gateCount;
+                if (chainLink != 0 && PendingAndPollingPacked)
                 {
-                    x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
-                    int skipPolling = x.JccRel8Placeholder(0x85);
-                    EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
-                    x.PatchRel8(skipPolling, x.Position);
+                    System.Span<int> jumps = stackalloc int[3];
+                    EmitPlainBoundary(x, jumps);
+                    gateCount = EmitDispatchGates(x, gates);
+                    x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
+                    for (int i = 0; i < 3; i++)
+                        x.PatchRel32(jumps[i], x.Position);
+                }
+                else
+                {
+                    int irqMature = EmitMatureInterruptTest(x, near: true);
+                    x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
+                    int overBudget = x.JccRel8Placeholder(0x89);
+                    if (chainLink != 0)
+                    {
+                        x.TestMem8Imm8(X64Reg.RSI, RunStateIsInterruptedOffset, 1);
+                        int skipPolling = x.JccRel8Placeholder(0x85);
+                        EmitPollingModeFromEntry(x, X64Reg.R10, X64Reg.RSI);
+                        x.PatchRel8(skipPolling, x.Position);
+                    }
+                    gateCount = EmitDispatchGates(x, gates);
+                    x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
+                    x.PatchRel8(irqMature, x.Position);
+                    x.PatchRel8(overBudget, x.Position);
                 }
 
-                System.Span<int> gates = stackalloc int[4];
-                int gateCount = EmitDispatchGates(x, gates);
-                x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
-
                 int toLink = x.Position;
-                x.PatchRel8(irqMature, toLink);
-                x.PatchRel8(overBudget, toLink);
                 for (int i = 0; i < gateCount; i++)
                     x.PatchRel8(gates[i], toLink);
             }
@@ -960,6 +974,74 @@ namespace PX86.PS2Emulator.EE
             return mature;
         }
 
+        // pendingInterrupt and PollingMode in one test.
+        private static readonly bool PendingAndPollingPacked =
+            RunStatePendingInterruptOffset + 2 == RunStatePollingModeOffset;
+
+        // The boundary tests of a link with a polling update, for the entry in R10, when nothing
+        // is out of the ordinary: no interrupt pending, the budget not reached, the polling mode
+        // off, and an entry that leaves it off (an entry that would clear it finds it clear, and
+        // inside a handler it is not written). Every other case takes one of the jumps returned
+        // and needs the link's own tests, in their order.
+        private static void EmitPlainBoundary(X64Emitter x, System.Span<int> jumps)
+        {
+            x.TestMem32Imm32(X64Reg.RSI, RunStatePendingInterruptOffset, 0x00FF00FF);
+            jumps[0] = x.JnzRel32Placeholder();
+            x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
+            jumps[1] = x.JnsRel32Placeholder();
+            x.TestMem8Imm8(X64Reg.R10, ICacheOwnersAndFlagsOffset, (byte)global::PX86.PS2Emulator.EE.EE.JitICacheEntry.FlagEnter);
+            jumps[2] = x.JnzRel32Placeholder();
+        }
+
+        // Known link 1 with the target's entry in R10 and GlobalIndex committed.
+        private static void EmitToKnownLink1(X64Emitter x, X64RegPlan p)
+        {
+            x.MovEaxImm32(0);
+            x.JmpAbsoluteRel32(p.ChainKnownLink1Ptr);
+        }
+
+        // A chain block's register jump inside main RAM can take the short exit below.
+        internal static bool ShortRegisterJump(X64RegPlan p) =>
+            p.CompileMode == X86CompileMode.Chain && p.ChainLink3Ptr != 0 && p.ChainKnownLink1Ptr != 0 &&
+            PendingAndPollingPacked && DispatchGatesPacked && ICacheEntrySize == 16 && TlbMapEntrySize == 32 &&
+            PX86.PS2Emulator.HWController.Vif.instance?.vu1ThreadMode != true &&
+            p.CurrentCacheBasePtr == (long)_ee.EE_RAM_JitCache;
+
+        // The whole exit of a register jump after its delay slot, which left the target's
+        // register alone: the target looked up and committed once. A target backed by main RAM is
+        // in this block's own code cache; anywhere else goes the long way (elsewhere).
+        internal static void EmitShortRegisterJump(X64Emitter x, X64RegPlan p, int targetGpr, Action<X64Emitter> elsewhere)
+        {
+            x.Mov32(X64Reg.RAX, p.GPrBase, targetGpr);
+            x.MovReg32Reg32(X64Reg.R11, X64Reg.RAX);
+            x.Shr32Imm(X64Reg.R11, 7);
+            x.And32Imm(X64Reg.R11, -TlbMapEntrySize);               // the page's MapEntry
+            long eeRam = (long)PX86.PS2Emulator.Memory.RAM.EE;
+            if (Instructions.Macros.RamPointerCellNear(eeRam, out int ramCell))
+                x.Mov64(X64Reg.RDX, X64Reg.RBP, ramCell);
+            else
+                x.MovReg64Imm64(X64Reg.RDX, eeRam);
+            x.Cmp64BaseIndexDisp(X64Reg.RDX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryMem32Offset);
+            x.AddColdPath(x.JnzRel32Placeholder(), elsewhere);
+            x.Mov32BaseIndexDisp(X64Reg.RCX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryVBaseOffset);
+            x.MovMem32(X64Reg.RSI, RunStateBaseAddressOffset, X64Reg.RCX);
+            x.Sub32RegReg(X64Reg.RAX, X64Reg.RCX);                  // word index * 4
+            x.MovReg64Imm64(X64Reg.R10, p.CurrentCacheBasePtr);
+            x.Lea64BaseIndexScale4(X64Reg.R10, X64Reg.R10, X64Reg.RAX);
+            x.Shr32Imm(X64Reg.RAX, 2);
+            x.MovMem32(X64Reg.RSI, RunStateGlobalIndexOffset, X64Reg.RAX);
+
+            System.Span<int> jumps = stackalloc int[3];
+            EmitPlainBoundary(x, jumps);
+            System.Span<int> gates = stackalloc int[4];
+            EmitDispatchGates(x, gates);
+            x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
+            x.PatchRel8(gates[0], x.Position);
+            for (int i = 0; i < 3; i++)
+                x.PatchRel32(jumps[i], x.Position);
+            EmitToKnownLink1(x, p);
+        }
+
         // Taken up-branch to a label inside this block (chain mode). It applies what the
         // known link would apply to the target -- the invocation budget, the target still
         // being valid code, the polling-mode update -- and then jumps straight to the label
@@ -969,6 +1051,27 @@ namespace PX86.PS2Emulator.EE
         // tests it). Returns the jump to patch to the target's label.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static int EmitUpBranchInBlock(X64Emitter x, X64RegPlan p, int targetIndex)
+        {
+            if (!PendingAndPollingPacked)
+                return EmitUpBranchTests(x, p, targetIndex);
+
+            x.MovReg64Imm64(X64Reg.R10, p.CurrentCacheBasePtr + ((long)targetIndex * ICacheEntrySize));
+            int[] jumps = new int[3];
+            EmitPlainBoundary(x, jumps);
+            x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
+            int invalidated = x.JzRel32Placeholder();
+            int loop = x.Position;
+            int toLoop = x.JmpRel32Placeholder();
+            x.AddColdPath(invalidated, c =>
+            {
+                for (int i = 0; i < 3; i++)
+                    c.PatchRel32(jumps[i], c.Position);
+                c.PatchRel32(EmitUpBranchTests(c, p, targetIndex), loop);
+            });
+            return toLoop;
+        }
+
+        private static int EmitUpBranchTests(X64Emitter x, X64RegPlan p, int targetIndex)
         {
             // The link's interrupt recognition, same tests in the same order: a mature
             // pending IRQ (not already inside a handler) leaves through the terminal exit,

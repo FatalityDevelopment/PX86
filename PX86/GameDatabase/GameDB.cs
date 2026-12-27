@@ -100,6 +100,7 @@ namespace PX86.GameDatabase
                 extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".img", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".gcm", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".rvz", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".xiso", StringComparison.OrdinalIgnoreCase))
             {
                 GameInfo? disc = IdentifyGameISO(path);

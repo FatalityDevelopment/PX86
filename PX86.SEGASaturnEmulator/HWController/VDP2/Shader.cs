@@ -79,6 +79,23 @@ vec4 patternPixel(uint data,uint secondWord,uint entry,uint pnc,uint cell,uint d
     uint tile=(x>>3u)+(y>>3u)*(cell>>3u);
     return characterCC(dotColor(character*32u+tile*bytesPerCell,(y&7u)*8u+(x&7u),depth,pal,bank,opaque),entry==4u?(data&0x1000u)!=0u:(pnc&0x100u)!=0u);
 }
+// Entries of the vertical cell scroll table read for each column: stride, then the last one
+// read for background n. Each access the bank's cycle pattern gives steps through the table.
+uvec2 cellScrollSteps(uint n,uint table,uint control){
+    uint ram=reg(0x0eu),bank=table>>17u;
+    if((ram&(bank<2u?0x100u:0x200u))==0u)bank&=2u;
+    uint pattern=(reg(0x10u+bank*4u)<<16u)|reg(0x12u+bank*4u);
+    uint count=0u,last=0u;
+    bool found=false;
+    for(uint slot=0u;slot<8u;slot++){
+        uint access=(pattern>>(28u-slot*4u))&15u;
+        if((access&14u)!=12u||(control&(1u<<((access&1u)*8u)))==0u)continue;
+        if((access&1u)==n){last=count;found=true;}
+        count++;
+    }
+    bool both=(control&0x101u)==0x101u;
+    return found?uvec2(count,last):both?uvec2(2u,n):uvec2(1u,0u);
+}
 vec4 normalBG(uint n,uvec2 p) {
     uint ctrl=n<2u?(reg(0x28u)>>(8u*n))&255u:(reg(0x2au)>>(4u*(n-2u)))&15u;
     uint depth=n<2u?(ctrl>>4)&(n==0u?7u:3u):(ctrl>>1)&1u;
@@ -120,8 +137,8 @@ vec4 normalBG(uint n,uvec2 p) {
         }
         if((sc&1u)!=0u){
             uint table=(((reg(0x9cu)&7u)<<16u)|(reg(0x9eu)&0xfffeu))*2u;
-            bool both=(scrollControl&0x101u)==0x101u;
-            uint at=table+(p.x/8u)*(both?8u:4u)+(both?n*4u:0u);
+            uvec2 steps=cellScrollSteps(n,table,scrollControl);
+            uint at=table+((p.x/8u)*steps.x+steps.y)*4u;
             oy+=float(vram16(at)&2047u)+float(vram16(at+2u)&0xff00u)/65536.0;
         }
         sx=uint(float(p.x)*zx+ox);

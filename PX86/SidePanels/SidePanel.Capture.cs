@@ -39,6 +39,14 @@ namespace PX86
             DeleteObject(pen);
         }
 
+        // System Settings > Gameplay > Screenshots; relative paths are under the application.
+        internal static string NewScreenshotPath(string console)
+        {
+            string folder = Settings.GetString("gameplay_screenshot_folder") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(folder)) folder = "Screenshots";
+            return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, folder, console + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png"));
+        }
+
         public bool CaptureScreenshot() => CaptureScreenshot(out _);
 
         internal bool CaptureScreenshot(out string savedPath)
@@ -93,12 +101,8 @@ namespace PX86
                 {
                     try
                     {
-                        // System Settings > Gameplay > Screenshots; relative paths are under the application.
-                        string folder = Settings.GetString("gameplay_screenshot_folder") ?? string.Empty;
-                        if (string.IsNullOrWhiteSpace(folder)) folder = "Screenshots";
-                        string directory = Path.GetFullPath(Path.IsPathRooted(folder) ? folder : Path.Combine(AppContext.BaseDirectory, folder));
-                        Directory.CreateDirectory(directory);
-                        string path = Path.Combine(directory, volumeConsole + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png");
+                        string path = NewScreenshotPath(volumeConsole);
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                         Guid encoder = new Guid("557CF406-1A04-11D3-9A73-0000F81EF32E");
                         saved = GdipSaveImageToFile(image, path, ref encoder, IntPtr.Zero) == 0;
                         if (saved) savedPath = path;

@@ -19,6 +19,7 @@ internal static partial class Cdp
         {
             if (!context.Target.SupportsGameplayControls) throw RpcError.Unsupported();
             context.Console.SetFpsLimit(request.Enabled);
+            context.Console.SidePanel?.ShowLimiter(request.Enabled);
             return new E.Empty();
         }));
         Handle<E.Empty, E.FrameRate>(Emulator + "Fps", Locked<E.Empty, E.FrameRate>((context, _, _) =>

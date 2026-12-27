@@ -65,20 +65,13 @@ namespace PX86.GCEmulator.HWController
                     break;
                 case 0xE3: // Stop the optical motor.
                     DriveStatus = 4;
+                    stream.Playing = stream.StopAtEnd = 0;
                     break;
+                case 0xE1: // Play music from the disc.
+                case 0xE2: // Music status.
                 case 0xE4: // Audio buffer configuration.
-                    if ((PendingCommand & 0x00FF0000) != 0)
-                    {
-                        LastError = "DI streaming audio is not implemented.";
-                        RAM.HW_REGS[CONTROL] &= ~1u;
-                        return Gekko.Gekko.HardwareUnavailable;
-                    }
+                    failure = StreamCommand();
                     break;
-                case 0xE1:
-                case 0xE2:
-                    LastError = "DI streaming audio is not implemented.";
-                    RAM.HW_REGS[CONTROL] &= ~1u;
-                    return Gekko.Gekko.HardwareUnavailable;
                 default:
                     failure = 0x052000;
                     break;

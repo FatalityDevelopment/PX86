@@ -192,11 +192,6 @@ namespace PX86.GCEmulator.Gekko
                         "ECIWX requires the external-control device bus.";
                     return Gekko.HardwareUnavailable;
                 }
-                case Assembly.OpIndexes.ASM_ICBI:
-                {
-                    uint address = (reg == 0 ? 0 : cpu.GPr[reg].u32) + cpu.GPr[operand].u32;
-                    return cpu.tlb.Translate(address, false, false, out _, out _);
-                }
                 case Assembly.OpIndexes.ASM_DCBZ:
                 case Assembly.OpIndexes.ASM_DCBZ_L:
                 {

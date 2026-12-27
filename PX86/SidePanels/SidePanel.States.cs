@@ -210,7 +210,7 @@ namespace PX86
 
             if (SaveStateRequested != null)
                 SaveStateRequested(path);
-            else if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.SaveState, path))
+            else if (!CrossThreadCMD.SendState(path, true, GameConsole.ActiveConsole?.DebuggerWindow?.Paused == true))
             {
                 lock (stateLock)
                 {
@@ -314,7 +314,18 @@ namespace PX86
             return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "SaveStates", hash);
         }
 
-        private static string[] ReadSlotNames(string directory)
+        // The slots were changed elsewhere.
+        internal void ReloadStates()
+        {
+            lock (stateLock)
+            {
+                stateConsoleToLoad = stateConsole;
+                statePopupDirty = true;
+            }
+            SignalHost();
+        }
+
+        internal static string[] ReadSlotNames(string directory)
         {
             string[] names = new string[StateCount];
             Array.Fill(names, string.Empty);
@@ -851,7 +862,7 @@ namespace PX86
                 return;
             }
 
-            if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.LoadState, slot.FilePath ?? string.Empty))
+            if (!CrossThreadCMD.SendState(slot.FilePath!, false, GameConsole.ActiveConsole?.DebuggerWindow?.Paused == true))
             {
                 ShowStateError("Another emulator command is pending. Try loading again.");
                 return;

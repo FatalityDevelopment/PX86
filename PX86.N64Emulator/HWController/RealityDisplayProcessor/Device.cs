@@ -180,9 +180,9 @@ namespace PX86.N64Emulator.HWController
                     result = api.vkAllocateCommandBuffer(commandPools[i], out commandBuffers[i]);
                 if (result == VkResult.Success)
                     result = api.vkCreateFence(&fenceInfo, out fences[i]);
-                if (result == VkResult.Success)
-                    result = api.vkCreateSemaphore(out acquireSemaphores[i]);
             }
+            if (result == VkResult.Success)
+                result = api.vkCreateFence(out acquireFence);
             if (result == VkResult.Success)
             {
                 SelectSlot(0);
@@ -305,6 +305,11 @@ namespace PX86.N64Emulator.HWController
 
         private void DestroySwapchain()
         {
+            if (acquirePending)
+            {
+                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                acquirePending = false;
+            }
             foreach (VkSemaphore semaphore in presentSemaphores)
                 if (semaphore != VkSemaphore.Null) api.vkDestroySemaphore(semaphore);
             presentSemaphores = [];

@@ -65,6 +65,7 @@ namespace PX86.SNESEmulator
         private MainCPU scpu = null!;
         private AudioCPU smp = null!;
         private PPUVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         public SidePanel SidePanel = null!;
         public string ErrorMessageString = string.Empty;
         internal string loadedGameFile = string.Empty;
@@ -361,6 +362,7 @@ namespace PX86.SNESEmulator
             long smpRan;
             int result;
             long throttleTarget = 0;
+            long second = Turbo.SecondTicks;
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
             ulong vblankSeen = renderer.VBlankStartCount;
@@ -410,7 +412,6 @@ namespace PX86.SNESEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "SNES state saved: " + commandFile);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "SNES state save failed: " + commandFile);
@@ -531,7 +532,12 @@ namespace PX86.SNESEmulator
 
                 // Match the PS2 VBlank-based limiter. SNES uses its actual
                 // master-clock / frame-cycle ratio instead of a rounded 60 Hz.
-                if (LimitFPS)
+                if (Turbo.SecondTicks != second)
+                {
+                    second = Turbo.SecondTicks;
+                    throttleTarget = 0;
+                }
+                if (LimitFPS && second != 0)
                 {
                     vblanks = renderer.VBlankStartCount;
 
@@ -546,7 +552,7 @@ namespace PX86.SNESEmulator
                         fields = vblanks - throttleVblanks;
                         throttleVblanks = vblanks;
 
-                        scaled = (long)fields * renderer.NominalFrameCycles * Stopwatch.Frequency + throttleRemainder;
+                        scaled = (long)fields * renderer.NominalFrameCycles * second + throttleRemainder;
                         throttleTarget += scaled / CPUClockFrequency;
                         throttleRemainder = scaled % CPUClockFrequency;
 
@@ -562,7 +568,7 @@ namespace PX86.SNESEmulator
                         else
                         {
                             waitTarget = throttleTarget - Stopwatch.Frequency / 4000;
-                            while (Stopwatch.GetTimestamp() < waitTarget)
+                            while (LimitFPS && Turbo.Holds(waitTarget, second))
                                 Thread.SpinWait(16);
                         }
                     }

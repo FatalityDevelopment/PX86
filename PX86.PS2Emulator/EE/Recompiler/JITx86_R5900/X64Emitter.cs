@@ -229,6 +229,8 @@ namespace PX86.PS2Emulator.EE
             // Kind 9 and its Kind 2: the direct load addresses the page as RCX + RDX (RDX the
             // virtual address); a rare path that resolved R11 + RCX moves it there first.
             public bool HostInRcx;
+            // The memory-run pointers standing at the op (AddDeferredMemoryPath sets it).
+            public ulong LivePointers;
         }
 
         public readonly DeferredMemoryPath[] DeferredMemoryPaths = new DeferredMemoryPath[8192];
@@ -238,9 +240,14 @@ namespace PX86.PS2Emulator.EE
         // the rel32 jump at Jump and emitted after the block body by EmitColdPaths, so the
         // instructions that do run sit densely in the instruction cache. The body jumps back
         // on its own (it knows its resume points by then).
-        private readonly System.Collections.Generic.List<(int Jump, Action<X64Emitter> Body)> _coldPaths = new System.Collections.Generic.List<(int, Action<X64Emitter>)>();
+        private readonly System.Collections.Generic.List<(int Jump, Action<X64Emitter> Body, ulong Live)> _coldPaths = new System.Collections.Generic.List<(int, Action<X64Emitter>, ulong)>();
 
-        public void AddColdPath(int jump, Action<X64Emitter> body) => _coldPaths.Add((jump, body));
+        // The memory-run pointers (MemoryRuns) standing at the instruction being emitted: a rare
+        // path recorded now zeroes them once a hardware access of its own has run.
+        public ulong LivePointers;
+
+        public void AddColdPath(int jump, Action<X64Emitter> body) => _coldPaths.Add((jump, body, LivePointers));
+        public void AddColdPath(int jump, Action<X64Emitter> body, ulong live) => _coldPaths.Add((jump, body, live));
 
         // Where the block's rarely-taken code begins (-1: not split). It is stored away from
         // the straight-line code (JITx86ExecutableMemory.PlaceEeBlock), so what runs every
@@ -281,6 +288,7 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < _coldPaths.Count; i++)
             {
                 PatchRel32(_coldPaths[i].Jump, Position);
+                LivePointers = _coldPaths[i].Live;
                 _coldPaths[i].Body(this);
             }
             _coldPaths.Clear();
@@ -291,7 +299,8 @@ namespace PX86.PS2Emulator.EE
         {
             if (DeferredMemoryPathCount == DeferredMemoryPaths.Length)
                 throw new InvalidOperationException("EE JIT fixed deferred-path workspace exhausted.");
-            DeferredMemoryPaths[DeferredMemoryPathCount++] = path;
+            DeferredMemoryPaths[DeferredMemoryPathCount] = path;
+            DeferredMemoryPaths[DeferredMemoryPathCount++].LivePointers = LivePointers;
         }
         // Every memory op of a block can leave through its exception exits (address error,
         // bus error, ...): a block at the 2048-instruction scan limit that is mostly loads and
@@ -358,6 +367,8 @@ namespace PX86.PS2Emulator.EE
             SlowCop1LoadCallPatches.Clear();
             SlowCop1StoreCallPatches.Clear();
             DeferredMemoryPathCount = 0;
+            LivePointers = 0;
+            PointerDisp = 0;
             _coldPaths.Clear();
             ColdStart = -1;
             _crossRel32Count = 0;
@@ -667,6 +678,13 @@ namespace PX86.PS2Emulator.EE
             Rex(false, (X64Reg)4, target);
             U8(0xFF);
             U8((byte)(0xE0 | Low3(target)));
+        }
+
+        public void CallMem(X64Reg baseReg, int disp)
+        {
+            if (High(baseReg)) U8(0x41);
+            U8(0xFF);
+            ModRmDisp32(2, baseReg, disp);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1707,7 +1725,7 @@ namespace PX86.PS2Emulator.EE
         public void Cmovb64RegReg(X64Reg dst, X64Reg src) => Cmovcc64RegReg(0x42, dst, src);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private void Cmovcc32RegReg(byte ccOpcode, X64Reg dst, X64Reg src)
+        public void Cmovcc32RegReg(byte ccOpcode, X64Reg dst, X64Reg src)
         {
             Rex(false, dst, src);
             U8(0x0F);
@@ -2124,6 +2142,14 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Neg64(X64Reg r)
+        {
+            U8((byte)(High(r) ? 0x49 : 0x48));
+            U8(0xF7);
+            U8((byte)(0xD8 | Low3(r)));
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Neg32(X64Reg r)
         {
             Rex(false, (X64Reg)3, r);
@@ -2322,6 +2348,8 @@ namespace PX86.PS2Emulator.EE
         // zeroes the upper YMM half, so it mixes with legacy SSE at no transition cost.
         // Used only when the CPU and OS support AVX (UseAvx); the SSE forms stay the fallback.
         internal static readonly bool UseAvx = System.Runtime.Intrinsics.X86.Avx.IsSupported;
+        // VPSLLVD, the only AVX2 form emitted: a shift count per lane.
+        internal static readonly bool UseAvx2 = System.Runtime.Intrinsics.X86.Avx2.IsSupported;
 
         // Clears the upper halves of the vector registers. .NET code can call emitted code with
         // them still in use, and until they are cleared every change between SSE and VEX
@@ -2362,6 +2390,18 @@ namespace PX86.PS2Emulator.EE
             ModRmDisp32((byte)(dst & 7), baseReg, disp);
         }
 
+        // VMOVDQU ymm, [base + index + disp] and its store (AVX). Followed by Vzeroupper once done.
+        public void Vmovdqu256LoadBaseIndexDisp(byte dst, X64Reg baseReg, X64Reg index, int disp) => Vmovdqu256BaseIndex(0x6F, dst, baseReg, index, disp);
+        public void Vmovdqu256StoreBaseIndexDisp(X64Reg baseReg, X64Reg index, int disp, byte src) => Vmovdqu256BaseIndex(0x7F, src, baseReg, index, disp);
+        private void Vmovdqu256BaseIndex(byte op, byte ymm, X64Reg baseReg, X64Reg index, int disp)
+        {
+            U8(0xC4);
+            U8((byte)(((ymm & 8) != 0 ? 0 : 0x80) | (High(index) ? 0 : 0x40) | (High(baseReg) ? 0 : 0x20) | 1));
+            U8(0x7E);                                            // W0, vvvv unused, L1, F3
+            U8(op);
+            ModRmBaseIndex((byte)(ymm & 7), baseReg, index, disp);
+        }
+
         public void Vpand(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xDB, dst, src1, src2);
         public void VpandMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 1, 0xDB, dst, src1, b, disp);
         public void Vpandn(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xDF, dst, src1, src2);
@@ -2373,6 +2413,17 @@ namespace PX86.PS2Emulator.EE
         public void Vcvttps2dq(byte dst, byte src) => VexRRR(1, 2, 0x5B, dst, 0, src);
         public void Vpor(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xEB, dst, src1, src2);
         public void Vpabsd(byte dst, byte src) => VexRRR(2, 1, 0x1E, dst, 0, src);
+        // VPSRLD dst, src, imm8 (VEX.128.66.0F 72 /2 ib: the destination is VEX.vvvv).
+        public void Vpsrld(byte dst, byte src, byte imm)
+        {
+            VexPrefix(1, 1, 2, dst, (src & 8) != 0);
+            U8(0x72);
+            U8((byte)(0xC0 | (2 << 3) | (src & 7)));
+            U8(imm);
+        }
+        // VPSLLVD dst, src, count (AVX2): a count of 32 or more gives zero.
+        public void Vpsllvd(byte dst, byte src, byte count) => VexRRR(2, 1, 0x47, dst, src, count);
+        public void VmovdquLoad(byte dst, X64Reg b, int disp) => VexRRM(1, 2, 0x6F, dst, 0, b, disp);
         // VPSRAD dst, src, imm8 (VEX.128.66.0F 72 /4 ib: the destination is VEX.vvvv).
         public void Vpsrad(byte dst, byte src, byte imm)
         {
@@ -2402,6 +2453,18 @@ namespace PX86.PS2Emulator.EE
             VexRRM(3, 1, 0x0C, dst, src1, b, disp);
             U8(imm);
         }
+        public void Vpminsd(byte dst, byte src1, byte src2) => VexRRR(2, 1, 0x39, dst, src1, src2);
+        // VBLENDPS dst, src1, src2, imm: src2's lane i where imm bit i is set.
+        public void Vblendps(byte dst, byte src1, byte src2, byte imm)
+        {
+            VexRRR(3, 1, 0x0C, dst, src1, src2);
+            U8(imm);
+        }
+        // The upper lanes of dst come from src1.
+        public void VsqrtssMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 2, 0x51, dst, src1, b, disp);
+        public void VdivssMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(1, 2, 0x5E, dst, src1, b, disp);
+        // VMOVD [b + disp], src.
+        public void VmovdStore(X64Reg b, int disp, byte src) => VexRRM(1, 1, 0x7E, src, 0, b, disp);
         // VCMPEQPS dst, src1, [b + disp].
         public void VcmpeqpsMem(byte dst, byte src1, X64Reg b, int disp)
         {
@@ -2421,17 +2484,31 @@ namespace PX86.PS2Emulator.EE
         // the addend with the smaller exponent shifts by d = |e_a - e_b| and keeps
         // ~(d > 23 << 23) & cvttps2dq(-2^d) (d is a multiple of 1 << 23; all ones for d = 0);
         // the other keeps everything. mask = that keep mask, sign = e_a - e_b (negative where
-        // a is the smaller). Constants at constBase: +eOff 0x7F800000, +negOff -1.0f,
+        // a is the smaller). With AVX2 the same mask is all ones shifted left by d, or zero from
+        // d = 24 up: a shift is one cycle, the conversion four, and adds chain through this.
+        // Constants at constBase: +eOff 0x7F800000, +shiftOff AlignShiftConstant,
         // +c23Off 23 << 23 (each four lanes).
+        internal static readonly int AlignShiftConstant = UseAvx2 ? 24 << 23 : unchecked((int)0xBF800000u);
+
+        // shiftXmm: a register holding the constant at shiftOff (AVX2; 0xFF none).
         private void AlignMaskAvx(byte a, byte b, byte t1, byte mask, byte sign, X64Reg constBase,
-            int eOff, int negOff, int c23Off)
+            int eOff, int shiftOff, int c23Off, byte shiftXmm = 0xFF)
         {
             VpandMem(t1, a, constBase, eOff);
             VpandMem(mask, b, constBase, eOff);
             Vpsubd(sign, t1, mask);
             Vpabsd(mask, sign);
+            if (UseAvx2)
+            {
+                if (shiftXmm == 0xFF)
+                    VmovdquLoad(t1, constBase, shiftOff);
+                Vpcmpgtd(t1, shiftXmm == 0xFF ? t1 : shiftXmm, mask);
+                Vpsrld(mask, mask, 23);
+                Vpsllvd(mask, t1, mask);
+                return;
+            }
             VpcmpgtdMem(t1, mask, constBase, c23Off);
-            VpadddMem(mask, mask, constBase, negOff);
+            VpadddMem(mask, mask, constBase, shiftOff);
             Vcvttps2dq(mask, mask);
             Vpandn(mask, t1, mask);
         }
@@ -2439,9 +2516,9 @@ namespace PX86.PS2Emulator.EE
         // dst = a + b through the aligned adder. Addition commutes, so the pair is sorted by
         // exponent and only the smaller addend masked. a and b are left alone (dst may be either, or t1).
         public void AddAlignedAvx(byte dst, byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
-            int eOff, int negOff, int c23Off)
+            int eOff, int shiftOff, int c23Off, byte shiftXmm = 0xFF)
         {
-            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, negOff, c23Off);
+            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, shiftOff, c23Off, shiftXmm);
             Vblendvps(t1, b, a, t3);     // the smaller
             Vandps(t1, t1, t2);
             Vblendvps(t2, a, b, t3);     // the larger
@@ -2450,9 +2527,9 @@ namespace PX86.PS2Emulator.EE
 
         // dst = a - b through the aligned adder; a and b are left alone (dst may be either, or t1).
         public void SubAlignedAvx(byte dst, byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
-            int eOff, int negOff, int c23Off)
+            int eOff, int shiftOff, int c23Off, byte shiftXmm = 0xFF)
         {
-            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, negOff, c23Off);
+            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, shiftOff, c23Off, shiftXmm);
             Vandps(t1, a, t2);
             Vblendvps(t1, a, t1, t3);
             Vandps(t2, b, t2);
@@ -2463,16 +2540,9 @@ namespace PX86.PS2Emulator.EE
         // The alignment alone, for callers that add afterwards: both addends in place, one
         // mask for both, no register copies.
         public void AlignAddendsAvx(byte a, byte b, byte t1, byte t2, byte t3, X64Reg constBase,
-            int eOff, int negOff, int zeroOff, int c23Off)
+            int eOff, int shiftOff, int zeroOff, int c23Off)
         {
-            VpandMem(t1, a, constBase, eOff);
-            VpandMem(t2, b, constBase, eOff);
-            Vpsubd(t3, t1, t2);                       // e_a - e_b
-            Vpabsd(t2, t3);                           // the smaller addend's shift
-            VpcmpgtdMem(t1, t2, constBase, c23Off);
-            VpadddMem(t2, t2, constBase, negOff);
-            Vcvttps2dq(t2, t2);
-            Vpandn(t2, t1, t2);                       // its keep mask
+            AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, shiftOff, c23Off);
             VpcmpgtdMem(t1, t3, constBase, zeroOff);  // e_a > e_b: a keeps everything
             Vpsrad(t3, t3, 31);                       // e_a < e_b: b keeps everything
             Vpor(t1, t1, t2);
@@ -2926,7 +2996,10 @@ namespace PX86.PS2Emulator.EE
         // ---- [base+index(+disp)] forms. A guest access addresses its backing as
         // mem32 + offset in the access itself, so the offset is never added into the base
         // first (one instruction less, and no flags written between the ramType test and
-        // the store's uncached exit). The index register is never RSP.
+        // the store's uncached exit). RSP as the index means none: [base + PointerDisp], an
+        // access through a memory run's pointer (MemoryRuns).
+        public int PointerDisp;
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private void RexBaseIndex(bool w, X64Reg reg, X64Reg index, X64Reg baseReg, bool byteReg)
         {
@@ -2943,6 +3016,8 @@ namespace PX86.PS2Emulator.EE
         {
             byte reg = (byte)((regField & 7) << 3);
             byte sib = (byte)((scale << 6) | (Low3(index) << 3) | Low3(baseReg));
+            if (index == X64Reg.RSP)
+                disp = PointerDisp;
             if (disp == 0 && Low3(baseReg) != 5)
             {
                 U8((byte)(0x04 | reg));
@@ -3002,6 +3077,17 @@ namespace PX86.PS2Emulator.EE
             U8(0x0F);
             U8(0xB6);
             ModRmBaseIndex(Low3(dst), baseReg, index, 0);
+        }
+
+        // movzx r32, word ptr [base + index * 2 + disp32]
+        public void Movzx32FromMem16BaseIndexScale2Disp32(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            U8((byte)(0x40 | (High(dst) ? 4 : 0) | (High(index) ? 2 : 0) | (High(baseReg) ? 1 : 0)));
+            U8(0x0F);
+            U8(0xB7);
+            U8((byte)(0x84 | (Low3(dst) << 3)));
+            U8((byte)(0x40 | (Low3(index) << 3) | Low3(baseReg)));
+            Code.AddI32(disp);
         }
 
         // movzx r32, byte ptr [base + index + disp]
@@ -3076,6 +3162,14 @@ namespace PX86.PS2Emulator.EE
             RexBaseIndex(true, dst, index, baseReg, false);
             U8(0x8B);
             ModRmBaseIndex(Low3(dst), baseReg, index, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Cmp64BaseIndexScaleDisp(X64Reg left, X64Reg baseReg, X64Reg index, byte scale, int disp)
+        {
+            RexBaseIndex(true, left, index, baseReg, false);
+            U8(0x3B);
+            ModRmBaseIndex(Low3(left), baseReg, index, disp, scale);
         }
 
         // scale: 0..3 for x1/x2/x4/x8.
@@ -3190,6 +3284,19 @@ namespace PX86.PS2Emulator.EE
             ModRmBaseIndex(0, baseReg, index, disp);
             U8(value);
         }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void TestMem32Imm32(X64Reg baseReg, int disp, int value)
+        {
+            if (High(baseReg)) U8(0x41);
+            U8(0xF7);
+            ModRmDisp32(0, baseReg, disp);
+            I32(value);
+        }
+
+        // left == [base + index + disp], 64 bits.
+        public void Cmp64BaseIndexDisp(X64Reg left, X64Reg baseReg, X64Reg index, int disp) =>
+            Cmp64BaseIndexScaleDisp(left, baseReg, index, 0, disp);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void TestMem8Imm8(X64Reg baseReg, int disp, byte value)

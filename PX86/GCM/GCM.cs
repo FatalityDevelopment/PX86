@@ -9,7 +9,8 @@ namespace PX86
     // This shared reader owns host I/O only; DI owns commands, DMA and interrupts.
     public sealed class GCM : IDisposable
     {
-        private readonly FileStream stream;
+        private readonly FileStream? stream;
+        private readonly RvzImage? rvz;
         public readonly string PathName;
         public readonly long Length;
         public readonly byte[] Header = new byte[0x440];
@@ -22,11 +23,12 @@ namespace PX86
         public GCM(string path)
         {
             PathName = Path.GetFullPath(path);
-            stream = new FileStream(PathName, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (Path.GetExtension(PathName).Equals(".rvz", StringComparison.OrdinalIgnoreCase)) rvz = new RvzImage(PathName);
+            else stream = new FileStream(PathName, FileMode.Open, FileAccess.Read, FileShare.Read);
             try
             {
-                Length = stream.Length;
-                stream.ReadExactly(Header);
+                Length = rvz?.Length ?? stream!.Length;
+                Read(0, Header);
                 if (BinaryPrimitives.ReadUInt32BigEndian(Header.AsSpan(0x1C)) != 0xC2339F3D)
                     throw new InvalidDataException("The image has no GameCube disc header.");
                 DOLOffset = BinaryPrimitives.ReadUInt32BigEndian(Header.AsSpan(0x420));
@@ -41,7 +43,7 @@ namespace PX86
             }
             catch
             {
-                stream.Dispose();
+                Dispose();
                 throw;
             }
         }
@@ -50,10 +52,15 @@ namespace PX86
         {
             if (offset < 0 || offset > Length || destination.Length > Length - offset)
                 throw new EndOfStreamException("GameCube disc read exceeds the image.");
+            if (rvz != null)
+            {
+                rvz.Read(offset, destination);
+                return;
+            }
             int done = 0;
             while (done < destination.Length)
             {
-                int read = RandomAccess.Read(stream.SafeFileHandle, destination[done..], offset + done);
+                int read = RandomAccess.Read(stream!.SafeFileHandle, destination[done..], offset + done);
                 if (read == 0)
                     throw new EndOfStreamException("GameCube disc image ended during a read.");
                 done += read;
@@ -62,7 +69,8 @@ namespace PX86
 
         public void Dispose()
         {
-            stream.Dispose();
+            stream?.Dispose();
+            rvz?.Dispose();
         }
     }
 }

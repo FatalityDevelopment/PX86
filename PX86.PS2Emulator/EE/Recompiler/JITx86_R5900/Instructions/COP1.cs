@@ -1079,13 +1079,11 @@ namespace PX86.PS2Emulator.EE
                 // Both operands are finite: never unordered, so the condition is the flag.
                 EmitLoadFpuCompareOperand(x, p, op.Fs, 0);
                 EmitLoadFpuCompareOperand(x, p, op.Ft, 1);
+                x.Mov32(p.T0, p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)));
+                x.And32Imm(p.T0, unchecked((int)~FpuFlagC));
+                x.Lea32(p.T1, p.T0, unchecked((int)FpuFlagC));
                 x.Ucomiss(0, 1);
-                x.SetccReg8(cmp == FpuCompareOp.Equal ? (byte)0x94 : cmp == FpuCompareOp.LessEqual ? (byte)0x96 : (byte)0x92, p.T0);
-                x.Movzx32FromReg8(p.T0, p.T0);
-                x.Shl32Imm(p.T0, 23);
-                x.Mov32(p.T1, p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)));
-                x.And32Imm(p.T1, unchecked((int)~FpuFlagC));
-                x.Or32RegReg(p.T0, p.T1);
+                x.Cmovcc32RegReg(cmp == FpuCompareOp.Equal ? (byte)0x44 : cmp == FpuCompareOp.LessEqual ? (byte)0x46 : (byte)0x42, p.T0, p.T1);
                 x.MovMem32(p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)), p.T0);
                 return;
             }

@@ -169,9 +169,10 @@ namespace PX86
         public void Draw(UIRenderContext canvas, bool focused)
         {
             Layout(canvas);
-            canvas.Tint(Bounds, Panel, focused ? (byte)150 : (byte)100);
             float bottom = Bounds.Y + Bounds.Height;
-            canvas.DrawLine(Bounds.X, bottom, Bounds.X + Bounds.Width, bottom, focused ? Accent : Divider);
+            if (canvas.NeutralColors) canvas.DrawOverlayField(Bounds, focused);
+            else canvas.Tint(Bounds, Panel, focused ? (byte)150 : (byte)100);
+            if (!canvas.NeutralColors) canvas.DrawLine(Bounds.X, bottom, Bounds.X + Bounds.Width, bottom, focused ? Accent : Divider);
 
             int clip = canvas.PushClip(new UIRect(Bounds.X + 2, Bounds.Y, Bounds.Width - 4 - (multiline ? BarWidth : 0), Bounds.Height));
             float textX = Bounds.X + Inset - left;

@@ -115,6 +115,9 @@ namespace PX86.Menus
         sidepanel_position = Left
         sidepanel_auto_hide = 1
         sidepanel_toggle_key = VK7B
+        gameplay_turbo_speed = 200
+        gameplay_turbo_key = VK73
+        gameplay_turbo_key_mode = Hold
         gameplay_screenshot_folder = Screenshots
         gameplay_screenshot_key = VK78
         gameplay_recording_folder = Recordings
@@ -234,6 +237,13 @@ namespace PX86.Menus
             VirtualKeyBindings(() => false, 125, ("Up", "key_menu_stick_up", 196, 2), ("Left", "key_menu_stick_left", 158, 41),
                 ("Right", "key_menu_stick_right", 234, 41), ("Down", "key_menu_stick_down", 196, 80));
             ControllerPortRows();
+
+            Section("Gameplay");
+            TurboSpeed(Turbo.SpeedKey, Turbo.HotkeyKey, Window.VK_F4);
+            Choice(Turbo.KeyModeKey, "Turbo Key", Turbo.KeyModes[0], Turbo.KeyModes);
+            Note("Hold: Turbo is on while the key is down.");
+            Note("Toggle: one press turns Turbo on, the next one off.");
+            Note("Turbo changes the speed of the FPS limiter, so the limiter has to be on.");
 
             Section("Library");
             Choice("game_library_view_mode", "View Mode", "List", LibraryViewModes);
@@ -428,6 +438,7 @@ namespace PX86.Menus
             StreamPlatform.ApplySaveLogin();
             GameConsole.Recorder.LoadOptions();
             MetricsOverlay.LoadOptions();
+            Turbo.LoadOptions();
             MenuFog.LoadOptions();
             applyDisplay(width, height, !Windowed);
             global::PX86.Grpc.GrpcServer.Configure();

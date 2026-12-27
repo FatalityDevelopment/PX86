@@ -1826,7 +1826,7 @@ namespace PX86.PS2Emulator.GS
 
         // The display registers a vblank presents: the EE's latest writes. On the worker
         // (a record, or the queue off) `state` is the stream-order copy.
-        private GSState PcrtcView => QueueFront ? pcrtc : state;
+        internal GSState PcrtcView => QueueFront ? pcrtc : state;
 
         private void ApplyPrivilegedWrite(uint off, ulong value)
         {
@@ -3413,6 +3413,7 @@ namespace PX86.PS2Emulator.GS
                 SyncFront();
                 downloadCounted = false;
             }
+            vkRenderer?.WaitForDownload();
             int wordsWanted = qwords << 2;
             if (trxDownloadStream != null)
             {

@@ -121,339 +121,312 @@ namespace PX86.PS2Emulator.HWController
 
         private const uint VpsIdle = 0, VpsWait = 1, VpsDecode = 2;
 
-        // RAX the command, RCX its CMD, R15D its slot, RDI its index, RBX the unit state.
-        // Exits (to the parser's exit, RDI unchanged) before writing anything when the
-        // command is not taken here.
-        private static void EmitVuSync(X64Emitter x, List<int> exits, nint stateAddress)
+        // One block per command. EAX the command (its CMD is `cmd`), R15D its slot, RDI its index,
+        // RBX the unit state. Exits (to the parser's exit, RDI unchanged) before writing anything
+        // when the command is not taken here. After a launch that leaves VU1 running, or a latch,
+        // the parser returns; with nothing left to wait for it goes on at `dispatch`, which is what
+        // every caller does with the words that are left (its tests are repeated here first).
+        private static void EmitVuSync(X64Emitter x, List<int> exits, int dispatch, int cmd)
         {
-            const int SpillCatchUp = SpillRun;
-            const int SpillGifWait = SpillVectors, SpillVuBlocked = SpillWordIndex,
-                SpillLaunchTop = SpillSourceBytes, SpillLaunchItop = SpillDone;
+            bool launch = cmd is 0x14 or 0x15 or 0x17;                       // MSCAL, MSCALF, MSCNT
+            bool gif = cmd is 0x11 or 0x13 or 0x15;                          // FLUSH, FLUSHA, MSCALF
+            int running = Vr(nameof(Vu1.RuntimeState.Running));
+            int vpu = Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.VPU_STAT));
+            int position = Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.position));
+            var cold = new List<Action>();
+            void Slot()
+            {
+                // ProcessWord's slot -- not for a held command retried (ProcessCommand alone).
+                x.CmpMem32Imm8(RBP, SpillRetryHeld, 0);
+                int held = x.JnzRel32Placeholder();
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.ActiveWordInQword)), R15);
+                x.Lea32(RCX, R15, 1);
+                x.And32Imm(RCX, 3);
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.StreamWordOffset)), RCX);
+                x.PatchRel32(held, x.Position);
+            }
 
-            x.MovMem32(RBP, SpillCommand, RAX);
             // smartV2, not on VU1's thread, no start queued.
             x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
             x.CmpMem32Imm8(R8, 8, 3); exits.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(R8, 12, 0); exits.Add(x.JnzRel32Placeholder());
             x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueuedVuCount)), 0); exits.Add(x.JnzRel32Placeholder());
+            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);                // RDX = VU1's run state
 
-            // gifSyncWait: FLUSHA IsAnyPathBusy, MSCALF IsPath1Or2BusySynchronous, FLUSH
+            // gifSyncWait in R10D: FLUSHA IsAnyPathBusy, MSCALF IsPath1Or2BusySynchronous, FLUSH
             // IsPath1Or2Busy -- with VU1 stopped its SyncVu1ToEe does nothing and the test is
             // MSCALF's.
-            x.Xor32RegReg(R10, R10);
-            x.MovReg64Imm64(R9, (long)VuSyncContext.Gif);
-            x.Cmp32Imm(RCX, 0x11);
-            int notFlush = x.JnzRel32Placeholder();
-            // IsPath1Or2Busy brings VU1 level first (SyncVu1ToEe: running and behind the EE).
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
-            x.CmpMem32Imm8(RDX, Vr(nameof(Vu1.RuntimeState.Running)), 0);
-            int levelled = x.JzRel32Placeholder();
-            x.MovReg64Imm64(RAX, (long)VuSyncContext.EeCount);
-            x.Mov32(RAX, RAX, 0);
-            x.Cmp32(RAX, RDX, Vr(nameof(Vu1.RuntimeState.Count)));
-            int levelled2 = x.JeRel32Placeholder();
-            x.MovReg64Imm64(RAX, (long)VuSyncContext.Vu1SmartV2SyncCell);
-            x.Mov64(RAX, RAX, 0);
-            x.Test64RegReg(RAX, RAX);
-            exits.Add(x.JzRel32Placeholder());
-            x.CallReg(RAX);
-            x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
-            x.MovReg64Imm64(R9, (long)VuSyncContext.Gif);
-            x.Xor32RegReg(R10, R10);
-            x.MovReg32Imm32(RCX, 0x11);
-            x.PatchRel32(levelled, x.Position);
-            x.PatchRel32(levelled2, x.Position);
-            EmitGifBusy(x, anyPath: false);
-            int flushGifDone = x.JmpRel32Placeholder();
-            x.PatchRel32(notFlush, x.Position);
-            x.Cmp32Imm(RCX, 0x13);
-            int notFlusha = x.JnzRel32Placeholder();
-            EmitGifBusy(x, anyPath: true);
-            int gifDone = x.JmpRel32Placeholder();
-            x.PatchRel32(notFlusha, x.Position);
-            x.Cmp32Imm(RCX, 0x15);
-            int notMscalf = x.JnzRel32Placeholder();
-            EmitGifBusy(x, anyPath: false);
-            x.PatchRel32(notMscalf, x.Position);
-            x.PatchRel32(gifDone, x.Position);
-            x.PatchRel32(flushGifDone, x.Position);
-
+            if (gif)
+            {
+                if (cmd == 0x11)
+                {
+                    // IsPath1Or2Busy brings VU1 level first (SyncVu1ToEe: running and behind the EE).
+                    x.CmpMem32Imm8(RDX, running, 0);
+                    int behind = x.JnzRel32Placeholder();
+                    int level = x.Position;
+                    cold.Add(() =>
+                    {
+                        x.PatchRel32(behind, x.Position);
+                        x.MovReg64Imm64(RCX, (long)VuSyncContext.EeCount);
+                        x.Mov32(RCX, RCX, 0);
+                        x.Cmp32(RCX, RDX, Vr(nameof(Vu1.RuntimeState.Count)));
+                        x.PatchRel32(x.JeRel32Placeholder(), level);
+                        x.MovMem32(RBP, SpillCommand, RAX);
+                        x.MovReg64Imm64(RAX, (long)VuSyncContext.Vu1SmartV2SyncCell);
+                        x.Mov64(RAX, RAX, 0);
+                        x.Test64RegReg(RAX, RAX);
+                        exits.Add(x.JzRel32Placeholder());
+                        x.CallReg(RAX);
+                        x.Mov32(RAX, RBP, SpillCommand);
+                        x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
+                        x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
+                        x.PatchRel32(x.JmpRel32Placeholder(), level);
+                    });
+                }
+                x.MovReg64Imm64(R9, (long)VuSyncContext.Gif);
+                x.Xor32RegReg(R10, R10);
+                EmitGifBusy(x, anyPath: cmd == 0x13);
+            }
             // vuBlocked: VU1's busy bit, or Running.
-            x.Xor32RegReg(R11, R11);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Regs);
-            x.Mov32(RAX, RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.VPU_STAT)));
-            x.Test32Imm(RAX, 0x100);
+            x.MovReg64Imm64(R9, (long)VuSyncContext.Vu1Regs);                // R9 = VU1's registers
+            x.Mov32(R11, R9, vpu);
+            x.And32Imm(R11, 0x100);
+            x.Or32(R11, RDX, running);
             int blocked = x.JnzRel32Placeholder();
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
-            x.CmpMem32Imm8(RDX, Vr(nameof(Vu1.RuntimeState.Running)), 0);
-            int notBlocked = x.JzRel32Placeholder();
-            x.PatchRel32(blocked, x.Position);
-            x.MovReg32Imm32(R11, 1);
-            x.PatchRel32(notBlocked, x.Position);
-            x.MovMem32(RBP, SpillGifWait, R10);
-            x.MovMem32(RBP, SpillVuBlocked, R11);
-            x.MovReg32Reg32(RAX, R10);
-            x.Or32RegReg(RAX, R11);
-            int toLatch = x.JnzRel32Placeholder();
+            int gifBlocked = -1;
+            if (gif)
+            {
+                x.Test32RegReg(R10, R10);
+                gifBlocked = x.JnzRel32Placeholder();
+            }
+            // Latched: waits for VU1 (deferredWaitForVu) and/or the GIF (gifWait).
+            cold.Add(() =>
+            {
+                x.PatchRel32(blocked, x.Position);
+                if (gif) x.PatchRel32(gifBlocked, x.Position);
+                x.Xor32RegReg(RDX, RDX);
+                x.Test32RegReg(R11, R11);
+                x.SetccReg8(0x95, RDX);                                      // setne
+                Slot();
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.WaitingExecCommand)), RAX);
+                x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.WaitingExecCommandValid)), 1);
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.Code)), RAX);
+                x.Shr32Imm(RAX, 16);
+                x.And32Imm(RAX, 0xFF);
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.Num)), RAX);
+                x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsWait);
+                x.MovMem32(RBX, Off(nameof(VifRuntimeState.DeferredWaitForVu)), RDX);
+                if (gif) x.MovMem32(RBX, Off(nameof(VifRuntimeState.GifWait)), R10);
+                else x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.GifWait)), 0);
+                x.MovMem32Imm32(RBX, St.CommitDirty, 1);
+                x.Add32Imm(RDI, 1);
+                exits.Add(x.JmpRel32Placeholder());
+            });
 
-            // ---- taken: the launch's preconditions (FLUSH / FLUSHA have none) ----
-            x.Mov32(RCX, RBP, SpillCommand);
-            x.Shr32Imm(RCX, 24);
-            x.And32Imm(RCX, 0x7F);
-            x.Cmp32Imm(RCX, 0x13);
-            int flushaTaken = x.JzRel32Placeholder();
-            x.Cmp32Imm(RCX, 0x11);
-            int flushTaken = x.JzRel32Placeholder();
-            x.Cmp32Imm(RCX, 0x10);
-            int flusheTaken = x.JzRel32Placeholder();
-            // No EE micro upload to complete (CompleteEeMicroUpload).
-            x.CmpMem32Imm8(R8, 16, 0); exits.Add(x.JgeRel32Placeholder());
-            // smartV2 has an entry at the launch pair (SmartV2EnsureEntry's first test).
-            x.Cmp32Imm(RCX, 0x17);
-            int pairOfMscnt = x.JzRel32Placeholder();
-            x.Mov32(RAX, RBP, SpillCommand);
-            x.And32Imm(RAX, 0x7FF);                                      // (imm << 3 & 0x3FFF) >> 3
-            int havePair = x.JmpRel32Placeholder();
-            x.PatchRel32(pairOfMscnt, x.Position);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Regs);
-            x.Mov32(RAX, RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.position)));
-            x.Shr32Imm(RAX, 1);
-            x.And32Imm(RAX, 0x7FF);
-            x.PatchRel32(havePair, x.Position);
-            x.MovReg32Reg32(R11, RAX);
-            x.Shl64Imm(RAX, 5);                                          // 32-byte rows
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Rows);
-            x.Add64RegReg(RDX, RAX);
-            x.CmpMem64Imm8(RDX, (int)Marshal.OffsetOf<Vu1.SmartV2_IndexEntry>(nameof(Vu1.SmartV2_IndexEntry.Entry)), 0);
-            int haveEntry = x.JnzRel32Placeholder();
-            // None: a cataloged program republished by pointer (SmartV2EnsureEntry's fast
-            // part, SmartV2Native's EnsureFast); anything more is the managed path's.
-            x.MovReg32Reg32(RCX, R11);
-            x.MovReg64Imm64(RAX, VuSyncContext.Vu1CatalogEnsure);
-            x.CallReg(RAX);
-            x.Test32RegReg(RAX, RAX);
-            exits.Add(x.JzRel32Placeholder());
-            // What the call took: R8 the scheduler cells, RCX the command's CMD.
-            x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
-            x.Mov32(RCX, RBP, SpillCommand);
-            x.Shr32Imm(RCX, 24);
-            x.And32Imm(RCX, 0x7F);
-            x.PatchRel32(haveEntry, x.Position);
-            // ExecuteQueuedVu's catch-up run: (queueProcessing || VIF1 DMA handler) &&
-            // InScheduler && StopCountValid. Run here only when the emitted walk called the
-            // parser (SchedulerNative[5]); its other callers forbid the managed code a VU1
-            // run reaches.
-            x.MovMem32Imm32(RBP, SpillCatchUp, 0);
-            x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueueProcessing)), 0);
-            int catchUpCaller = x.JnzRel32Placeholder();
-            x.MovReg64Imm64(RDX, (long)Dmac.Native);
-            x.Mov64(RDX, RDX, 8);                                        // Active[1]
-            x.Test64RegReg(RDX, RDX);
-            int noCatchUp = x.JzRel32Placeholder();
-            x.CmpMem32Imm8(RDX, (int)Marshal.OffsetOf<Dmac.DmaRequestNative>(nameof(Dmac.DmaRequestNative.HandlerExecuting)), 0);
-            int noCatchUp2 = x.JzRel32Placeholder();
-            x.PatchRel32(catchUpCaller, x.Position);
-            x.CmpMem32Imm8(R8, 0, 0);                                    // InScheduler
-            int noCatchUp3 = x.JzRel32Placeholder();
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
-            x.CmpMem32Imm8(RDX, Vr(nameof(Vu1.RuntimeState.StopCountValid)), 0);
-            int noCatchUp4 = x.JzRel32Placeholder();
-            x.CmpMem32Imm8(R8, 20, 0);
-            exits.Add(x.JzRel32Placeholder());
-            x.MovMem32Imm32(RBP, SpillCatchUp, 1);
-            x.PatchRel32(noCatchUp4, x.Position);
-            x.PatchRel32(noCatchUp, x.Position);
-            x.PatchRel32(noCatchUp2, x.Position);
-            x.PatchRel32(noCatchUp3, x.Position);
-            x.PatchRel32(flushaTaken, x.Position);
-            x.PatchRel32(flushTaken, x.Position);
-            x.PatchRel32(flusheTaken, x.Position);
+            if (launch)
+            {
+                // the launch's preconditions
+                // No EE micro upload to complete (CompleteEeMicroUpload).
+                x.CmpMem32Imm8(R8, 16, 0); exits.Add(x.JgeRel32Placeholder());
+                // smartV2 has an entry at the launch pair (SmartV2EnsureEntry's first test).
+                void Pair()                                                  // R11D = the pair
+                {
+                    if (cmd == 0x17) { x.Mov32(R11, R9, position); x.Shr32Imm(R11, 1); }
+                    else x.MovReg32Reg32(R11, RAX);                          // (imm << 3 & 0x3FFF) >> 3
+                    x.And32Imm(R11, 0x7FF);
+                }
+                Pair();
+                x.MovReg32Reg32(R10, R11);
+                x.Shl32Imm(R10, 5);                                          // 32-byte rows
+                x.MovReg64Imm64(RCX, (long)VuSyncContext.Rows);
+                x.Add64RegReg(RCX, R10);
+                x.CmpMem64Imm8(RCX, (int)Marshal.OffsetOf<Vu1.SmartV2_IndexEntry>(nameof(Vu1.SmartV2_IndexEntry.Entry)), 0);
+                int noEntry = x.JzRel32Placeholder();
+                int haveEntry = x.Position;
+                cold.Add(() =>
+                {
+                    // None: a cataloged program republished by pointer (SmartV2EnsureEntry's fast
+                    // part, SmartV2Native's EnsureFast); anything more is the managed path's.
+                    x.PatchRel32(noEntry, x.Position);
+                    x.MovMem32(RBP, SpillCommand, RAX);
+                    x.MovReg32Reg32(RCX, R11);
+                    x.MovReg64Imm64(RAX, VuSyncContext.Vu1CatalogEnsure);
+                    x.CallReg(RAX);
+                    x.Test32RegReg(RAX, RAX);
+                    exits.Add(x.JzRel32Placeholder());
+                    x.Mov32(RAX, RBP, SpillCommand);
+                    x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
+                    x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
+                    x.MovReg64Imm64(R9, (long)VuSyncContext.Vu1Regs);
+                    Pair();
+                    x.PatchRel32(x.JmpRel32Placeholder(), haveEntry);
+                });
+                // ExecuteQueuedVu's catch-up run (R10D): StopCountValid && InScheduler &&
+                // (queueProcessing || VIF1 DMA handler). Run here only when the emitted walk
+                // called the parser (SchedulerNative[5]); its other callers forbid the managed
+                // code a VU1 run reaches.
+                var noCatchUp = new List<int>();
+                x.Xor32RegReg(R10, R10);
+                x.CmpMem32Imm8(RDX, Vr(nameof(Vu1.RuntimeState.StopCountValid)), 0);
+                noCatchUp.Add(x.JzRel32Placeholder());
+                x.CmpMem32Imm8(R8, 0, 0);                                    // InScheduler
+                noCatchUp.Add(x.JzRel32Placeholder());
+                x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.QueueProcessing)), 0);
+                int catchUpCaller = x.JnzRel32Placeholder();
+                x.MovReg64Imm64(RCX, (long)Dmac.Native);
+                x.Mov64(RCX, RCX, 8);                                        // Active[1]
+                x.Test64RegReg(RCX, RCX);
+                noCatchUp.Add(x.JzRel32Placeholder());
+                x.CmpMem32Imm8(RCX, (int)Marshal.OffsetOf<Dmac.DmaRequestNative>(nameof(Dmac.DmaRequestNative.HandlerExecuting)), 0);
+                noCatchUp.Add(x.JzRel32Placeholder());
+                x.PatchRel32(catchUpCaller, x.Position);
+                x.CmpMem32Imm8(R8, 20, 0);
+                exits.Add(x.JzRel32Placeholder());
+                x.MovReg32Imm32(R10, 1);
+                foreach (int j in noCatchUp) x.PatchRel32(j, x.Position);
+            }
 
             // ---- ProcessWord / ProcessCommand ----
-            // ProcessWord's slot -- not for a held command retried (ProcessCommand alone).
-            x.CmpMem32Imm8(RBP, SpillRetryHeld, 0);
-            int heldSlot = x.JnzRel32Placeholder();
-            EmitWordSlot(x);
-            x.PatchRel32(heldSlot, x.Position);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.GifWait)), 0);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DirectGifWait)), 0);
-            x.Mov32(RAX, RBP, SpillCommand);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingCommand)), RAX);
-            x.MovReg32Reg32(RDX, RAX);
-            x.And32Imm(RDX, 0xFFFF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingImmediate)), RDX);
-            x.MovReg32Reg32(RDX, RAX);
-            x.Shr32Imm(RDX, 16);
-            x.And32Imm(RDX, 0xFF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingNum)), RDX);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Num)), RDX);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingCommandCode)), RCX);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Code)), RAX);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsDecode);
-            x.Cmp32Imm(RCX, 0x13);
-            int toTail = x.JzRel32Placeholder();                         // FLUSHA: ExecuteQueuedVu, queue empty
-            x.Cmp32Imm(RCX, 0x11);
-            int flushToTail = x.JzRel32Placeholder();                    // FLUSH: the same
-            x.Cmp32Imm(RCX, 0x10);
-            int flusheToTail = x.JzRel32Placeholder();                   // FLUSHE: the same
+            Slot();
+            x.MovMem64Imm32(RBX, St.GifWait, 0);                             // and DirectGifWait
+            x.MovReg32Imm32(RCX, cmd);
+            EmitCommandFields(x, R8);
+            x.MovReg32Reg32(RCX, RAX);
+            x.Shr32Imm(RCX, 16);
+            x.And32Imm(RCX, 0xFF);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Num)), RCX);
+            if (!launch)
+            {
+                // Nothing to wait for (ExecuteQueuedVu with an empty queue does nothing).
+                x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsIdle);
+                x.Add32Imm(RDI, 1);
+                GoOn(afterRun: false);
+                foreach (Action part in cold) part();
+                return;
+            }
 
             // ---- PrepareMicroStart ----
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.VuExecuting)), 1);
-            x.Mov32(RAX, RBX, Off(nameof(VifRuntimeState.Itops)));
-            x.And32Imm(RAX, 0x3FF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Itop)), RAX);
-            x.MovMem32(RBP, SpillLaunchItop, RAX);
-            x.Mov32(RAX, RBX, Off(nameof(VifRuntimeState.Tops)));
-            x.And32Imm(RAX, 0x3FF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Top)), RAX);
-            x.MovMem32(RBP, SpillLaunchTop, RAX);
-            x.Mov32(RAX, RBX, Off(nameof(VifRuntimeState.BaseReg)));
+            x.Mov32(RCX, RBX, Off(nameof(VifRuntimeState.Itops)));
+            x.And32Imm(RCX, 0x3FF);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Itop)), RCX);
+            x.MovMem16FromReg16(R9, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.ITOP)), RCX);
+            x.Mov32(RCX, RBX, Off(nameof(VifRuntimeState.Tops)));
+            x.And32Imm(RCX, 0x3FF);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Top)), RCX);
+            x.MovMem16FromReg16(R9, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.TOP)), RCX);
+            // TOPS = BASE, + OFST while DBF is clear; DBF flips.
+            x.Xor32RegReg(RCX, RCX);
+            x.Mov32(R8, RBX, Off(nameof(VifRuntimeState.Ofst)));
             x.CmpMem32Imm8(RBX, Off(nameof(VifRuntimeState.DoubleBufferFlag)), 0);
-            int dbfClear = x.JzRel32Placeholder();
-            x.And32Imm(RAX, 0x3FF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Tops)), RAX);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DoubleBufferFlag)), 0);
-            int dbfDone = x.JmpRel32Placeholder();
-            x.PatchRel32(dbfClear, x.Position);
-            x.Add32(RAX, RBX, Off(nameof(VifRuntimeState.Ofst)));
-            x.And32Imm(RAX, 0x3FF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Tops)), RAX);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DoubleBufferFlag)), 1);
-            x.PatchRel32(dbfDone, x.Position);
-            x.MovReg64Imm64(RAX, (long)unitCommit[1]);
-            x.CallReg(RAX);
+            x.Cmovcc32RegReg(0x45, R8, RCX);                                 // cmovne
+            x.SetccReg8(0x94, RCX);                                          // sete
+            x.Add32(R8, RBX, Off(nameof(VifRuntimeState.BaseReg)));
+            x.And32Imm(R8, 0x3FF);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Tops)), R8);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.DoubleBufferFlag)), RCX);
+            x.MovMem32Imm32(RBX, St.CommitDirty, 1);
 
             // ---- EnqueueVuStart + ExecuteQueuedVu: the start goes in and straight out; its
             // slot ends cleared as it began, head and tail each step one ----
             foreach (string cursor in new[] { nameof(VifRuntimeState.QueuedVuHead), nameof(VifRuntimeState.QueuedVuTail) })
             {
-                x.Mov32(RAX, RBX, Off(cursor));
-                x.Add32Imm(RAX, 1);
-                x.And32Imm(RAX, 63);
-                x.MovMem32(RBX, Off(cursor), RAX);
+                x.Mov32(RCX, RBX, Off(cursor));
+                x.Add32Imm(RCX, 1);
+                x.And32Imm(RCX, 63);
+                x.MovMem32(RBX, Off(cursor), RCX);
             }
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.QueuedVuUnpackCalls)), 0);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Regs);
-            x.Mov32(RAX, RBP, SpillLaunchTop);
-            x.MovMem16FromReg16(RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.TOP)), RAX);
-            x.Mov32(RAX, RBP, SpillLaunchItop);
-            x.MovMem16FromReg16(RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.ITOP)), RAX);
 
             // ---- StartMicro (MSCAL/MSCALF) / ResumeMicro (MSCNT) ----
-            x.MovReg64Imm64(R9, (long)VuSyncContext.Vu1Run);
-            x.Mov32(RCX, RBP, SpillCommand);
-            x.Shr32Imm(RCX, 24);
-            x.And32Imm(RCX, 0x7F);
-            x.Cmp32Imm(RCX, 0x17);
-            int resume = x.JzRel32Placeholder();
-            x.Mov32(RAX, RBP, SpillCommand);
-            x.And32Imm(RAX, 0xFFFF);
-            x.Shl32Imm(RAX, 3);                                          // byte address
-            x.MovReg32Reg32(RCX, RAX);
-            x.And32Imm(RCX, 0x3FFF);
-            x.Shr32Imm(RCX, 2);
-            x.MovMem32(RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.position)), RCX);
-            x.MovReg32Reg32(RCX, RAX);
-            x.Shr32Imm(RCX, 3);
-            x.And32Imm(RCX, 0x7FF);
-            x.MovMem32(RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.TPC)), RCX);
-            // A fresh start clears the FMAC pipe and every branch and stop latch.
-            int fmac = Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.FmacPipe));
-            int fmacBytes = Marshal.SizeOf<PX86.PS2Emulator.VU.VU1.VU1.FmacPipe>();
-            x.Xor32RegReg(RAX, RAX);
-            for (int b = 0; b + 8 <= fmacBytes; b += 8) x.MovMem64(RDX, fmac + b, RAX);
-            for (int b = fmacBytes & ~7; b < fmacBytes; b += 4) x.MovMem32(RDX, fmac + b, RAX);
-            foreach (string latch in new[] { nameof(Vu1.RuntimeState.BranchPending), nameof(Vu1.RuntimeState.DelayBranchPending),
-                         nameof(Vu1.RuntimeState.DelayBranchTarget), nameof(Vu1.RuntimeState.EndsAfterPair),
-                         nameof(Vu1.RuntimeState.TBitPending), nameof(Vu1.RuntimeState.DBitPending) })
-                x.MovMem32Imm32(R9, Vr(latch), 0);
-            int started = x.JmpRel32Placeholder();
-            x.PatchRel32(resume, x.Position);
-            x.Mov32(RAX, RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.position)));
-            x.Shr32Imm(RAX, 1);
-            x.And32Imm(RAX, 0x7FF);
-            x.MovMem32(RDX, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.TPC)), RAX);
-            x.PatchRel32(started, x.Position);
+            x.MovMem32(R9, Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.TPC)), R11);
+            if (cmd != 0x17)
+            {
+                x.Add32RegReg(R11, R11);
+                x.MovMem32(R9, position, R11);
+                // A fresh start clears the FMAC pipe and every branch and stop latch.
+                int fmac = Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.FmacPipe));
+                int fmacBytes = Marshal.SizeOf<PX86.PS2Emulator.VU.VU1.VU1.FmacPipe>();
+                for (int b = 0; b < fmacBytes; b += 8) x.MovMem64Imm32(R9, fmac + b, 0);
+                foreach (string latch in new[] { nameof(Vu1.RuntimeState.BranchPending), nameof(Vu1.RuntimeState.DelayBranchPending),
+                             nameof(Vu1.RuntimeState.DelayBranchTarget), nameof(Vu1.RuntimeState.EndsAfterPair),
+                             nameof(Vu1.RuntimeState.TBitPending), nameof(Vu1.RuntimeState.DBitPending) })
+                    x.MovMem32Imm32(RDX, Vr(latch), 0);
+            }
             // PrepareVu1Program, smartV2: the batch dropped, the entry resolved (tested above).
-            x.MovReg64Imm64(RAX, (long)VuSyncContext.BatchRegion);
-            x.MovMem32Imm32(RAX, 0, -1);
-            x.MovMem64Imm32(R9, Vr(nameof(Vu1.RuntimeState.SmartResume)), 0);
-            // The clock levelled with the EE; Running; the busy bit here and in VU0's VPU_STAT.
-            x.MovReg64Imm64(RAX, (long)VuSyncContext.EeCount);
-            x.Mov32(RAX, RAX, 0);
-            x.MovMem32(R9, Vr(nameof(Vu1.RuntimeState.Count)), RAX);
-            x.MovMem32Imm32(R9, Vr(nameof(Vu1.RuntimeState.Running)), 1);
-            x.MovMem32Imm32(R9, Vr(nameof(Vu1.RuntimeState.Stalled)), 0);
-            int vpu = Rg(nameof(PX86.PS2Emulator.VU.VU1.VectorUnit_Registers.VPU_STAT));
-            x.Mov32(RAX, RDX, vpu);
-            x.And32Imm(RAX, unchecked((int)~0xFF00u));
-            x.Or32Imm(RAX, 0x100);
-            x.MovMem32(RDX, vpu, RAX);
-            x.MovReg64Imm64(RAX, (long)VuSyncContext.Vu0VpuStat);
-            x.LockOrMem32Imm32(RAX, 0, 0x100);
-            // ExecuteQueuedVu's tail. The catch-up run: VU1 from its stop cycle (never before
-            // the slice began) up to the EE; a program that stops inside it needs no yield.
-            x.MovMem32Imm32(R9, Vr(nameof(Vu1.RuntimeState.StopCountValid)), 0);
-            x.CmpMem32Imm8(RBP, SpillCatchUp, 0);
+            x.MovReg64Imm64(RCX, (long)VuSyncContext.BatchRegion);
+            x.MovMem32Imm32(RCX, 0, -1);
+            x.MovMem64Imm32(RDX, Vr(nameof(Vu1.RuntimeState.SmartResume)), 0);
+            // Running; the busy bit here and in VU0's VPU_STAT.
+            x.MovMem32Imm32(RDX, running, 1);
+            x.MovMem32Imm32(RDX, Vr(nameof(Vu1.RuntimeState.Stalled)), 0);
+            x.Mov32(RCX, R9, vpu);
+            x.And32Imm(RCX, unchecked((int)~0xFF00u));
+            x.Or32Imm(RCX, 0x100);
+            x.MovMem32(R9, vpu, RCX);
+            x.MovReg64Imm64(RCX, (long)VuSyncContext.Vu0VpuStat);
+            x.OrMem32Imm32(RCX, 0, 0x100);                                   // this thread's alone: VU1 is not on its own
+            x.MovMem32Imm32(RDX, Vr(nameof(Vu1.RuntimeState.StopCountValid)), 0);
+            // ExecuteQueuedVu's tail, the clock levelled with the EE. The catch-up run: VU1 from
+            // its stop cycle (never before the slice began) up to the EE; a program that stops
+            // inside it needs no yield.
+            x.MovReg64Imm64(RCX, (long)VuSyncContext.EeCount);
+            x.Mov32(RCX, RCX, 0);                                            // ECX = the EE's cycle
+            x.Test32RegReg(R10, R10);
             int plainLaunch = x.JzRel32Placeholder();
-            x.Mov32(RAX, R9, Vr(nameof(Vu1.RuntimeState.StopCount)));
-            x.MovReg64Imm64(RDX, (long)Vif.SchedulerNative);
-            x.Mov32(RCX, RDX, 4);                                        // SchedulerSliceStart
+            x.Mov32(RAX, RDX, Vr(nameof(Vu1.RuntimeState.StopCount)));
+            x.MovReg64Imm64(R8, (long)Vif.SchedulerNative);
+            x.Mov32(R8, R8, 4);                                              // SchedulerSliceStart
             x.MovReg32Reg32(R10, RAX);
-            x.Sub32RegReg(R10, RCX);
-            int startInSlice = x.JnsRel32Placeholder();
-            x.MovReg32Reg32(RAX, RCX);
-            x.PatchRel32(startInSlice, x.Position);
-            x.MovReg64Imm64(RDX, (long)VuSyncContext.EeCount);
-            x.Mov32(RCX, RDX, 0);
-            x.Sub32RegReg(RCX, RAX);
-            x.Cmp32Imm(RCX, 0);
+            x.Sub32RegReg(R10, R8);
+            x.Cmovcc32RegReg(0x48, RAX, R8);                                 // cmovs
+            x.MovReg32Reg32(R10, RCX);
+            x.Sub32RegReg(R10, RAX);
+            x.Test32RegReg(R10, R10);
             int nothingOwed = x.JleRel32Placeholder();
-            x.MovMem32(R9, Vr(nameof(Vu1.RuntimeState.Count)), RAX);
+            x.MovMem32(RDX, Vr(nameof(Vu1.RuntimeState.Count)), RAX);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsDecode);
             x.MovReg64Imm64(RAX, (long)Vu1.SmartV2RunChainSlot);
-            x.Mov64(RAX, RAX, 0);
-            x.CallReg(RAX);
-            x.MovReg64Imm64(R9, (long)VuSyncContext.Vu1Run);
-            x.CmpMem32Imm8(R9, Vr(nameof(Vu1.RuntimeState.Running)), 0);
-            int stillRunning = x.JnzRel32Placeholder();
-            int finishedHere = x.JmpRel32Placeholder();
-            x.PatchRel32(stillRunning, x.Position);
-            x.PatchRel32(nothingOwed, x.Position);
-            x.PatchRel32(plainLaunch, x.Position);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.MicroLaunchJustStarted)), 1);
-            x.PatchRel32(finishedHere, x.Position);
-
-            // ---- ProcessCommand's tail: VPS idle; the parser returns past the command ----
-            x.PatchRel32(toTail, x.Position);
-            x.PatchRel32(flushToTail, x.Position);
-            x.PatchRel32(flusheToTail, x.Position);
+            x.CallMem(RAX, 0);
+            x.MovReg64Imm64(RDX, (long)VuSyncContext.Vu1Run);
+            // ProcessCommand's tail: VPS idle, past the command.
             x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsIdle);
             x.Add32Imm(RDI, 1);
-            exits.Add(x.JmpRel32Placeholder());
-
-            // ---- latched: waits for VU1 (deferredWaitForVu) and/or the GIF (gifWait) ----
-            x.PatchRel32(toLatch, x.Position);
-            // ProcessWord's slot -- not for a held command retried (ProcessCommand alone).
-            x.CmpMem32Imm8(RBP, SpillRetryHeld, 0);
-            int heldSlot2 = x.JnzRel32Placeholder();
-            EmitWordSlot(x);
-            x.PatchRel32(heldSlot2, x.Position);
-            x.Mov32(RAX, RBP, SpillCommand);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.WaitingExecCommand)), RAX);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.WaitingExecCommandValid)), 1);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Code)), RAX);
-            x.Shr32Imm(RAX, 16);
-            x.And32Imm(RAX, 0xFF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.Num)), RAX);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsWait);
-            x.Mov32(RAX, RBP, SpillVuBlocked);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.DeferredWaitForVu)), RAX);
-            x.Mov32(RAX, RBP, SpillGifWait);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.GifWait)), RAX);
-            x.MovReg64Imm64(RAX, (long)unitCommit[1]);
-            x.CallReg(RAX);
+            x.CmpMem32Imm8(RDX, running, 0);
+            int stillRunning = x.JnzRel32Placeholder();
+            GoOn(afterRun: true);
+            // Still running: the launch's one-boundary yield.
+            x.PatchRel32(plainLaunch, x.Position);
+            x.PatchRel32(nothingOwed, x.Position);
+            x.MovMem32(RDX, Vr(nameof(Vu1.RuntimeState.Count)), RCX);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.Vps)), (int)VpsIdle);
             x.Add32Imm(RDI, 1);
+            x.PatchRel32(stillRunning, x.Position);
+            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.MicroLaunchJustStarted)), 1);
             exits.Add(x.JmpRel32Placeholder());
+            foreach (Action part in cold) part();
+
+            // The next word, unless this call was for the one command (RetryHeld) or its I bit is
+            // still to be taken (the exit's), or VU1's run left the unit something to stop for.
+            void GoOn(bool afterRun)
+            {
+                x.CmpMem32Imm8(RBP, SpillRetryHeld, 0); exits.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(RBP, SpillIBit, -1); exits.Add(x.JnzRel32Placeholder());
+                if (afterRun)
+                {
+                    x.Mov32(RAX, RBX, St.StalledStop);
+                    x.Or32(RAX, RBX, St.StalledForceBreak);
+                    x.Or32(RAX, RBX, St.StalledInterrupt);
+                    x.Or32(RAX, RBX, St.PendingInterruptStall);
+                    x.Or32(RAX, RBX, St.PendingCommandWords);
+                    x.Or32(RAX, RBX, St.PendingDirect);
+                    x.Or32(RAX, RBX, St.WaitingExecCommandValid);
+                    x.Or32(RAX, RBX, St.MicroLaunchJustStarted);
+                    x.Or32(RAX, RBX, St.GifWait);
+                    exits.Add(x.JnzRel32Placeholder());
+                }
+                x.PatchRel32(x.JmpRel32Placeholder(), dispatch);
+            }
         }
 
         // ---- VIF0's VU-synchronised commands (VU0 on smartV2): MSCAL / MSCALF / MSCNT and
@@ -1217,8 +1190,8 @@ namespace PX86.PS2Emulator.HWController
                 x.CmpMem32Imm8(R9, Gr(nameof(GifRuntimeState.Path3Eop)), 0);
                 busy.Add(x.JzRel32Placeholder());
                 x.PatchRel32(inactive, x.Position);
-                x.Mov32(RAX, R9, Gr(nameof(GifRuntimeState.Mode)));
-                x.Test32Imm(RAX, 1);
+                x.Mov32(R11, R9, Gr(nameof(GifRuntimeState.Mode)));
+                x.Test32Imm(R11, 1);
                 idle.Add(x.JnzRel32Placeholder());
                 x.CmpMem32Imm8(R9, Gr(nameof(GifRuntimeState.Path3MaskedByVif)), 0);
                 idle.Add(x.JnzRel32Placeholder());

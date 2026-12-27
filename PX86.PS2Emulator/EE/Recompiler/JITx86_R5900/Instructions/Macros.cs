@@ -227,20 +227,20 @@ namespace PX86.PS2Emulator.EE
                     if (ft == 0)
                         return true;
 
-                    if (p.Vu0Xmm0In != fs)
+                    if (p.Vu0Xmm0In != fs || !p.Vu0Xmm0InWhole)
                         x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, 0));
                     if (rotate != 0)
                         x.Pshufd(0, 0, 0x39);
                     if ((dest & 0x0F) != 0)
                     {
                         bool whole = MacroArithmetic.StoreLanes(x, 0, dest & 0x0F, Vu0RegistersVFOffset + VfOff(ft, 0));
-                        MacroArithmetic.NoteMove(p, dest & 0x0F, ft, fs, whole);
+                        MacroArithmetic.NoteMove(p, dest & 0x0F, ft, fs, rotate != 0, whole);
                     }
                     return true;
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVFCompareRawScalar(X64Emitter x, int dest, int fd, int fs, ulong scalarPtr, bool isMax)
+                private static bool EmitVFCompareRawScalar(X64Emitter x, X64RegPlan p, int dest, int fd, int fs, ulong scalarPtr, bool isMax)
                 {
                     if (fd == 0 || (dest & 0x0F) == 0)
                         return true;
@@ -248,6 +248,11 @@ namespace PX86.PS2Emulator.EE
                     if (scalarPtr == 0)
                         return false;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.MaxMin(x, p, dest & 0x0F, fd, fs, 0, 0, true, isMax);
+                        return true;
+                    }
                     // Packed raw min/max against scalar I. RBP is the prologue-owned VU0 base.
                     x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, 0));
                     x.MovdXmmFromMem32(1, X64Reg.RBP, Vu0RegistersIRawOffset);
@@ -379,11 +384,16 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVFCompareRaw(X64Emitter x, int dest, int fd, int fs, int ft, int scalarLane, bool isMax)
+                private static bool EmitVFCompareRaw(X64Emitter x, X64RegPlan p, int dest, int fd, int fs, int ft, int scalarLane, bool isMax)
                 {
                     if (fd == 0 || (dest & 0x0F) == 0)
                         return true;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.MaxMin(x, p, dest & 0x0F, fd, fs, ft, scalarLane, false, isMax);
+                        return true;
+                    }
                     // Packed raw-bit min/max. This preserves the previous scalar ordering:
                     // normal/sign-mixed lanes use signed integer order; both-negative lanes
                     // invert the comparison. No helper calls and no per-lane branches.
@@ -781,8 +791,8 @@ namespace PX86.PS2Emulator.EE
                 {
                     if (X64Emitter.UseAvx)
                     {
-                        if (subtract) x.SubAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
-                        else x.AddAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
+                        if (subtract) x.SubAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearAlignShift, Vu0NearShiftMax);
+                        else x.AddAlignedAvx(a, a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearAlignShift, Vu0NearShiftMax);
                         return;
                     }
                     EmitVu0AlignAddends(x, a, b, t1, t2, t3);
@@ -795,7 +805,7 @@ namespace PX86.PS2Emulator.EE
                 {
                     if (X64Emitter.UseAvx)
                     {
-                        x.AlignAddendsAvx(a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearZero, Vu0NearShiftMax);
+                        x.AlignAddendsAvx(a, b, t1, t2, t3, X64Reg.RBP, Vu0NearExponent, Vu0NearAlignShift, Vu0NearZero, Vu0NearShiftMax);
                         return;
                     }
                     x.MovdquReg(t1, a);
@@ -1051,11 +1061,16 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVITOF(X64Emitter x, int dest, int ft, int fs, int shift)
+                private static bool EmitVITOF(X64Emitter x, X64RegPlan p, int dest, int ft, int fs, int shift)
                 {
                     if (ft == 0 || (dest & 0x0F) == 0)
                         return true;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.ToFloat(x, p, dest & 0x0F, ft, fs, shift);
+                        return true;
+                    }
                     // Packed signed-dword -> float conversion for VITOF0/4/12/15.
                     // Direct SSE only: one vector load, one CVTDQ2PS, optional packed scale,
                     // then full or masked store. The result is zero or at least 2^-15 in
@@ -1074,11 +1089,16 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVFTOI(X64Emitter x, int dest, int ft, int fs, int shift)
+                private static bool EmitVFTOI(X64Emitter x, X64RegPlan p, int dest, int ft, int fs, int shift)
                 {
                     if (ft == 0 || (dest & 0x0F) == 0)
                         return true;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.ToInteger(x, p, dest & 0x0F, ft, fs, shift);
+                        return true;
+                    }
                     // Packed VFTOI0/4/12/15: scale first, then use the scaled
                     // float bits for the same exponent/sign saturation decision
                     // as the scalar VU path.
@@ -1147,11 +1167,22 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVDIV(X64Emitter x, int fs, int ft, int fsLane, int ftLane)
+                private static bool EmitVDIV(X64Emitter x, X64RegPlan p, int fs, int ft, int fsLane, int ftLane)
                 {
                     if (NativeVu0QBusyCycles == 0)
                         return false;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.Divide(x, p, MacroArithmetic.Divider.Div, fs, ft, fsLane, ftLane,
+                            c => EmitVDIVWhole(c, fs, ft, fsLane, ftLane), c => EmitStoreVu0QBusy(c, 0));
+                        return true;
+                    }
+                    return EmitVDIVWhole(x, fs, ft, fsLane, ftLane);
+                }
+
+                private static bool EmitVDIVWhole(X64Emitter x, int fs, int ft, int fsLane, int ftLane)
+                {
                     // R11 is dispatcher-supplied VF base.
                     x.Mov32(X64Reg.R8, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, fsLane));
                     x.Mov32(X64Reg.R9, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, ftLane));
@@ -1199,11 +1230,22 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVSQRT(X64Emitter x, int ft, int ftLane)
+                private static bool EmitVSQRT(X64Emitter x, X64RegPlan p, int ft, int ftLane)
                 {
                     if (NativeVu0QBusyCycles == 0)
                         return false;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.Divide(x, p, MacroArithmetic.Divider.Sqrt, 0, ft, 0, ftLane,
+                            c => EmitVSQRTWhole(c, ft, ftLane), c => EmitStoreVu0QBusy(c, 0));
+                        return true;
+                    }
+                    return EmitVSQRTWhole(x, ft, ftLane);
+                }
+
+                private static bool EmitVSQRTWhole(X64Emitter x, int ft, int ftLane)
+                {
                     // R11 is dispatcher-supplied VF base.
                     x.Mov32(X64Reg.R8, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, ftLane));
 
@@ -1233,11 +1275,22 @@ namespace PX86.PS2Emulator.EE
                 }
 
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-                private static bool EmitVRSQRT(X64Emitter x, int fs, int ft, int fsLane, int ftLane)
+                private static bool EmitVRSQRT(X64Emitter x, X64RegPlan p, int fs, int ft, int fsLane, int ftLane)
                 {
                     if (NativeVu0QBusyCycles == 0)
                         return false;
 
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.Divide(x, p, MacroArithmetic.Divider.Rsqrt, fs, ft, fsLane, ftLane,
+                            c => EmitVRSQRTWhole(c, fs, ft, fsLane, ftLane), c => EmitStoreVu0QBusy(c, 0));
+                        return true;
+                    }
+                    return EmitVRSQRTWhole(x, fs, ft, fsLane, ftLane);
+                }
+
+                private static bool EmitVRSQRTWhole(X64Emitter x, int fs, int ft, int fsLane, int ftLane)
+                {
                     // R11 is dispatcher-supplied VF base.
                     x.Mov32(X64Reg.R8, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(fs, fsLane));
                     x.Mov32(X64Reg.R9, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(ft, ftLane));
@@ -1772,6 +1825,13 @@ namespace PX86.PS2Emulator.EE
                     if (p.CompileMode != X86CompileMode.Chain)
                         return false;
 
+                    if (MemoryRuns.Enter(x, p, op.Rs, op.MacroOffset16, 0))
+                    {
+                        x.MovdquLoadBaseIndex(0, p.MemoryHostBase, p.MemoryHostOffset);
+                        MemoryRuns.Leave(x, p);
+                        x.MovdquStore(X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0), 0);
+                        return true;
+                    }
                     int watchCheck = EmitCop2Address(x, p, ref op);
                     // Bit move: LQC2 loads RAW 128-bit data into VF (games memcpy
                     // arbitrary data through VF via LQC2/SQC2 -- clamping here turned
@@ -1790,9 +1850,10 @@ namespace PX86.PS2Emulator.EE
 
                     // One 16-byte move: the GPR is read back whole by the 128-bit ops, which a
                     // pair of 8-byte stores cannot forward to.
-                    if (p.Vu0Xmm0In != op.Rd)
+                    if (p.Vu0Xmm0In != op.Rd || !p.Vu0Xmm0InWhole)
                         x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + (op.Rd << 4));
                     x.MovdquStore(p.GPrBase, X64RegPlan.GprOffset(op.Rt), 0);
+                    MacroArithmetic.NoteXmm0(p, op.Rd);
                     return true;
                 }
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1817,8 +1878,15 @@ namespace PX86.PS2Emulator.EE
                     if (p.CompileMode != X86CompileMode.Chain)
                         return false;
 
+                    if (MemoryRuns.Enter(x, p, op.Rs, op.MacroOffset16, 0))
+                    {
+                        x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
+                        x.MovdquStoreBaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
+                        MemoryRuns.Leave(x, p);
+                        return true;
+                    }
                     int watchCheck = EmitCop2Address(x, p, ref op);
-                    if (p.Vu0Xmm0In != op.Ft)
+                    if (p.Vu0Xmm0In != op.Ft || !p.Vu0Xmm0InWhole)
                         x.MovdquLoad(0, X64Reg.RBP, Vu0RegistersVFOffset + VfOff(op.Ft, 0));
                     x.MovdquStoreBaseIndex(X64Reg.RCX, X64Reg.RDX, 0);
                     EE.AddCop2WatchPath(x, p, ref op, watchCheck, true);
@@ -1866,6 +1934,11 @@ namespace PX86.PS2Emulator.EE
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VCLIP(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
+                    if (X64Emitter.UseAvx && p.CompileMode == X86CompileMode.Chain)
+                    {
+                        MacroArithmetic.Clip(x, p, op.Fs, op.Ft);
+                        return true;
+                    }
                     // Clamp |ft.w| to the VCLIP compare threshold exactly as the scalar
                     // path did, then compare X/Y/Z in parallel.  PCMPGTD matches the old
                     // signed raw-bit JLE ordering; XORing the sign bit yields the negative
@@ -1901,11 +1974,11 @@ namespace PX86.PS2Emulator.EE
                     x.MovMem32(X64Reg.RBP, Vu0RegistersClipOffset, X64Reg.RAX);
                     return true;
                 }
-                public static bool Emitx86_VDIV(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVDIV(x, op.Fs, op.Ft, op.MacroFsf & 3, op.MacroFtf & 3);
-                public static bool Emitx86_VFTOI0(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, op.MacroDest, op.Ft, op.Fs, 0);
-                public static bool Emitx86_VFTOI12(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, op.MacroDest, op.Ft, op.Fs, 12);
-                public static bool Emitx86_VFTOI15(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, op.MacroDest, op.Ft, op.Fs, 15);
-                public static bool Emitx86_VFTOI4(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, op.MacroDest, op.Ft, op.Fs, 4);
+                public static bool Emitx86_VDIV(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVDIV(x, p, op.Fs, op.Ft, op.MacroFsf & 3, op.MacroFtf & 3);
+                public static bool Emitx86_VFTOI0(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, p, op.MacroDest, op.Ft, op.Fs, 0);
+                public static bool Emitx86_VFTOI12(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, p, op.MacroDest, op.Ft, op.Fs, 12);
+                public static bool Emitx86_VFTOI15(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, p, op.MacroDest, op.Ft, op.Fs, 15);
+                public static bool Emitx86_VFTOI4(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFTOI(x, p, op.MacroDest, op.Ft, op.Fs, 4);
                 public static bool Emitx86_VIADD(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVI3(x, ref op, 0);
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VIADDI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
@@ -2036,10 +2109,10 @@ namespace PX86.PS2Emulator.EE
                     x.PatchRel32(done, x.Position);
                     return true;
                 }
-                public static bool Emitx86_VITOF0(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, op.MacroDest, op.Ft, op.Fs, 0);
-                public static bool Emitx86_VITOF12(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, op.MacroDest, op.Ft, op.Fs, 12);
-                public static bool Emitx86_VITOF15(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, op.MacroDest, op.Ft, op.Fs, 15);
-                public static bool Emitx86_VITOF4(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, op.MacroDest, op.Ft, op.Fs, 4);
+                public static bool Emitx86_VITOF0(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, p, op.MacroDest, op.Ft, op.Fs, 0);
+                public static bool Emitx86_VITOF12(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, p, op.MacroDest, op.Ft, op.Fs, 12);
+                public static bool Emitx86_VITOF15(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, p, op.MacroDest, op.Ft, op.Fs, 15);
+                public static bool Emitx86_VITOF4(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVITOF(x, p, op.MacroDest, op.Ft, op.Fs, 4);
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VLQD(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
@@ -2068,12 +2141,12 @@ namespace PX86.PS2Emulator.EE
                 public static bool Emitx86_VMADDx(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorMadd(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 0, 0, false, false);
                 public static bool Emitx86_VMADDy(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorMadd(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 1, 0, false, false);
                 public static bool Emitx86_VMADDz(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorMadd(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 2, 0, false, false);
-                public static bool Emitx86_VMAX(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, true);
-                public static bool Emitx86_VMAXi(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRawScalar(x, op.MacroDest, op.Fd, op.Fs, NativeVu0IRaw, true);
-                public static bool Emitx86_VMAXw(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 3, true);
-                public static bool Emitx86_VMAXx(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 0, true);
-                public static bool Emitx86_VMAXy(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 1, true);
-                public static bool Emitx86_VMAXz(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 2, true);
+                public static bool Emitx86_VMAX(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, true);
+                public static bool Emitx86_VMAXi(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRawScalar(x, p, op.MacroDest, op.Fd, op.Fs, NativeVu0IRaw, true);
+                public static bool Emitx86_VMAXw(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 3, true);
+                public static bool Emitx86_VMAXx(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 0, true);
+                public static bool Emitx86_VMAXy(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 1, true);
+                public static bool Emitx86_VMAXz(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 2, true);
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VMFIR(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
@@ -2085,12 +2158,12 @@ namespace PX86.PS2Emulator.EE
                     EmitDestLaneStores(x, op.MacroDest, op.Ft, X64Reg.RAX);
                     return true;
                 }
-                public static bool Emitx86_VMINI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, false);
-                public static bool Emitx86_VMINIi(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRawScalar(x, op.MacroDest, op.Fd, op.Fs, NativeVu0IRaw, false);
-                public static bool Emitx86_VMINIw(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 3, false);
-                public static bool Emitx86_VMINIx(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 0, false);
-                public static bool Emitx86_VMINIy(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 1, false);
-                public static bool Emitx86_VMINIz(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, op.MacroDest, op.Fd, op.Fs, op.Ft, 2, false);
+                public static bool Emitx86_VMINI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, false);
+                public static bool Emitx86_VMINIi(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRawScalar(x, p, op.MacroDest, op.Fd, op.Fs, NativeVu0IRaw, false);
+                public static bool Emitx86_VMINIw(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 3, false);
+                public static bool Emitx86_VMINIx(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 0, false);
+                public static bool Emitx86_VMINIy(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 1, false);
+                public static bool Emitx86_VMINIz(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVFCompareRaw(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, 2, false);
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VMOVE(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
@@ -2197,7 +2270,7 @@ namespace PX86.PS2Emulator.EE
                     EmitDestLaneStores(x, op.MacroDest, op.Ft, X64Reg.RAX);
                     return true;
                 }
-                public static bool Emitx86_VRSQRT(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVRSQRT(x, op.Fs, op.Ft, op.MacroFsf & 3, op.MacroFtf & 3);
+                public static bool Emitx86_VRSQRT(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVRSQRT(x, p, op.Fs, op.Ft, op.MacroFsf & 3, op.MacroFtf & 3);
                 [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
                 public static bool Emitx86_VRXOR(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
                 {
@@ -2223,7 +2296,7 @@ namespace PX86.PS2Emulator.EE
                         return false;
                     return EmitVFDataStore(x, ref op, false, true);
                 }
-                public static bool Emitx86_VSQRT(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVSQRT(x, op.Ft, op.MacroFtf & 3);
+                public static bool Emitx86_VSQRT(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVSQRT(x, p, op.Ft, op.MacroFtf & 3);
                 public static bool Emitx86_VSUB(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorBinary(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, 0, 1, false);
                 public static bool Emitx86_VSUBA(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorBinary(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, 0, 1, true);
                 public static bool Emitx86_VSUBAi(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) => EmitVu0VectorBinary(x, p, op.MacroDest, op.Fd, op.Fs, op.Ft, -1, NativeVu0I, 1, true);

@@ -28,17 +28,27 @@ internal static partial class Cdp
         internal required int Width;
         internal required bool Aligned;
         internal readonly List<Scan> Scans = new(); // the last is the current one
+        internal V1.ScanValueType[]? Sizes;         // of a number of any size: every scan has these
+        internal bool Signed;
+        internal PatternRules? Pattern;             // of the scan being made
         internal uint Count;                        // scans done, those no longer kept included
     }
 
     private sealed record Scan(Found[] Parts)
     {
-        internal long Count => Parts.Sum(p => (long)p.Count);
-        internal long Bytes => Parts.Sum(p => (long)(p.Image?.Data.Length ?? 0) + (p.Bits?.Length ?? 0) * 4L + (p.At?.Length ?? 0) * 4L + (p.Values?.Length ?? 0));
+        internal Rows[]? Rows { get; init; } // of a number of any size
+        internal long Count => Rows?.Sum(r => (long)r.Count) ?? Parts.Sum(p => (long)p.Count);
+        internal long Bytes => Parts.Select(p => p.Image).Distinct().Sum(i => (long)(i?.Data.Length ?? 0)) + Parts.Sum(p => (p.Bits?.Length ?? 0) * 4L + (p.At?.Length ?? 0) * 4L + (p.Values?.Length ?? 0));
     }
 
     // One region's results: Image and Bits, or At and Values (in guest byte order, padded as an image is).
     private sealed record Found(int Count, MemoryImage? Image, uint[]? Bits, int[]? At, byte[]? Values);
+
+    // Mask: the bits of a pattern that count. Pairs: 16-bit characters, little-endian here.
+    internal sealed record PatternRules(byte[]? Mask, bool Pairs)
+    {
+        internal PatternRules For(bool bigEndian) => Pairs && bigEndian && Mask != null ? new(SwapPairs(Mask), Pairs) : this;
+    }
 
     private static MemorySearch? search;
     // Taken before the page lock, never under it.
@@ -126,7 +136,14 @@ internal static partial class Cdp
         return (valued ? Operand(type, width, value) : [], how == V1.ScanComparison.Between ? Operand(type, width, to) : []);
     }
 
-    private static V1.SearchStatus StartSearch(V1.StartSearchRequest request, CancellationToken cancel)
+    private static byte[] SwapPairs(byte[] pattern)
+    {
+        byte[] swapped = (byte[])pattern.Clone();
+        for (int i = 0; i + 1 < swapped.Length; i += 2) (swapped[i], swapped[i + 1]) = (swapped[i + 1], swapped[i]);
+        return swapped;
+    }
+
+    private static V1.SearchStatus StartSearch(V1.StartSearchRequest request, CancellationToken cancel, PatternRules? rules = null)
     {
         int width = WidthOf(request.Type);
         if (width == 0 && !IsPattern(request.Type)) throw RpcError.Invalid("Say what type of value to look for");
@@ -140,7 +157,7 @@ internal static partial class Cdp
                 var regions = Regions(context, request.Ranges, MostSearchBytes);
                 return new MemorySearch
                 {
-                    Owner = Owner.Of(context), Regions = regions, Type = request.Type, Width = width,
+                    Owner = Owner.Of(context), Regions = regions, Type = request.Type, Width = width, Pattern = rules,
                     // A pattern has no size to be aligned to.
                     Aligned = request.Aligned && !IsPattern(request.Type),
                     BigEndian = regions.Select(r => request.BigEndian ?? IsBigEndian(context.Target, r.Space)).ToArray()
@@ -153,7 +170,7 @@ internal static partial class Cdp
                 cancel.ThrowIfCancellationRequested();
                 uint[] bits = new uint[(image.Region.Length + 31) / 32];
                 Array.Fill(bits, ~0u);
-                return Narrow(next, i, image, image.Data, bits, request.Comparison, a, b);
+                return Narrow(next, next.Type, next.Width, i, image, image.Data, bits, request.Comparison, a, b);
             }).ToArray()));
             next.Count = 1;
             search = next;
@@ -162,12 +179,14 @@ internal static partial class Cdp
         }
     }
 
-    private static V1.SearchStatus NextSearch(V1.NextSearchRequest request, CancellationToken cancel)
+    private static V1.SearchStatus NextSearch(V1.NextSearchRequest request, CancellationToken cancel, PatternRules? rules = null)
     {
         lock (searchLock)
         {
             var now = CurrentSearch();
+            if (now.Sizes != null) throw RpcError.Unavailable("This search was started in the debugger window");
             var (a, b) = Operands(now.Type, now.Width, request.Comparison, request.Value, request.ValueTo, first: false);
+            now.Pattern = rules;
             Scan last = now.Scans[^1];
             var parts = new Found[last.Parts.Length];
             for (int i = 0; i < parts.Length; i++)
@@ -176,22 +195,30 @@ internal static partial class Cdp
                 Found before = last.Parts[i];
                 if (before.Count == 0) parts[i] = before;
                 else if (before.Image != null)
-                    parts[i] = Narrow(now, i, CopyMemory(now.Owner, [now.Regions[i]], cancel)[0], before.Image.Data, (uint[])before.Bits!.Clone(), request.Comparison, a, b);
-                else parts[i] = NarrowFew(now, i, before, request.Comparison, a, b, cancel);
+                    parts[i] = Narrow(now, now.Type, now.Width, i, CopyMemory(now.Owner, [now.Regions[i]], cancel)[0], before.Image.Data, (uint[])before.Bits!.Clone(), request.Comparison, a, b);
+                else parts[i] = NarrowFew(now, now.Type, now.Width, i, before, request.Comparison, a, b, cancel);
             }
             now.Scans.Add(new Scan(parts));
             now.Count++;
-            while (now.Scans.Count > 2 && now.Scans.Take(now.Scans.Count - 1).Sum(s => s.Bytes) > MostUndoBytes) now.Scans.RemoveAt(0);
+            DropOldScans(now);
             return StatusOf(now);
         }
     }
 
-    // A whole region: the bits set keep those whose value passes.
-    private static Found Narrow(MemorySearch search, int region, MemoryImage image, byte[] before, uint[] bits, V1.ScanComparison how, byte[] a, byte[] b)
+    private static void DropOldScans(MemorySearch now)
     {
-        int width = search.Width, length = image.Region.Length;
+        while (now.Scans.Count > 2 && now.Scans.Take(now.Scans.Count - 1).Sum(s => s.Bytes) > MostUndoBytes) now.Scans.RemoveAt(0);
+    }
+
+    // A whole region: the bits set keep those whose value passes.
+    private static Found Narrow(MemorySearch search, V1.ScanValueType type, int width, int region, MemoryImage image, byte[] before, uint[] bits,
+        V1.ScanComparison how, byte[] a, byte[] b)
+    {
+        int length = image.Region.Length;
         int first = search.Aligned ? (int)((0 - image.Region.Address) & (ulong)(width - 1)) : 0;
-        Match(search.Type, how, image.Data, before, bits, length, width, first, every: !search.Aligned, search.BigEndian[region], a, b);
+        PatternRules? rules = search.Pattern?.For(search.BigEndian[region]);
+        if (rules?.Pairs == true && search.BigEndian[region]) a = SwapPairs(a);
+        Match(type, how, image.Data, before, bits, length, width, first, every: !search.Aligned, search.BigEndian[region], a, b, rules?.Mask);
         foreach (var (start, end) in image.Holes) ClearBits(bits, start - width + 1, end);
         ClearBits(bits, length - width + 1, bits.Length * 32);
         long count = 0;
@@ -210,13 +237,15 @@ internal static partial class Cdp
     }
 
     // A few addresses: their values now, one after the other, compared as a region of aligned ones is.
-    private static Found NarrowFew(MemorySearch search, int region, Found before, V1.ScanComparison how, byte[] a, byte[] b, CancellationToken cancel)
+    private static Found NarrowFew(MemorySearch search, V1.ScanValueType type, int width, int region, Found before, V1.ScanComparison how, byte[] a, byte[] b,
+        CancellationToken cancel)
     {
-        int width = search.Width;
         var (values, readable) = ReadValues(search.Owner, search.Regions[region], before.At!, width, cancel);
         uint[] bits = new uint[(before.Count * width + 31) / 32];
         for (int i = 0, bit = 0; i < before.Count; i++, bit += width) if (readable[i]) bits[bit >> 5] |= 1u << bit;
-        Match(search.Type, how, values, before.Values!, bits, before.Count * width, width, 0, every: false, search.BigEndian[region], a, b);
+        PatternRules? rules = search.Pattern?.For(search.BigEndian[region]);
+        if (rules?.Pairs == true && search.BigEndian[region]) a = SwapPairs(a);
+        Match(type, how, values, before.Values!, bits, before.Count * width, width, 0, every: false, search.BigEndian[region], a, b, rules?.Mask);
         int count = 0;
         foreach (uint word in bits) count += BitOperations.PopCount(word);
         int[] at = new int[count];
@@ -270,7 +299,7 @@ internal static partial class Cdp
         for (; from < to; from++) bits[from >> 5] &= ~(1u << from);
     }
 
-    private static V1.SearchResultsReply SearchResults(V1.SearchResultsRequest request, CancellationToken cancel)
+    private static V1.SearchResultsReply SearchResults(V1.SearchResultsRequest request, CancellationToken cancel, List<V1.ScanValueType>? types = null)
     {
         lock (searchLock)
         {
@@ -279,6 +308,7 @@ internal static partial class Cdp
             var reply = new V1.SearchResultsReply { Total = (ulong)scan.Count };
             ulong skip = request.Offset;
             int left = (int)(request.Limit == 0 ? DefaultResults : Math.Min(request.Limit, MostResults));
+            if (now.Sizes != null) return AnySizeResults(now, skip, left, types);
             for (int i = 0; i < scan.Parts.Length && left > 0; i++)
             {
                 Found part = scan.Parts[i];
@@ -327,9 +357,14 @@ internal static partial class Cdp
 
     // Keeps the bits whose values pass: of values at every byte, or every `width` bytes from `first`.
     private static void Match(V1.ScanValueType type, V1.ScanComparison how, byte[] now, byte[] before, uint[] bits, int length, int width,
-        int first, bool every, bool swap, byte[] a, byte[] b)
+        int first, bool every, bool swap, byte[] a, byte[] b, byte[]? mask = null)
     {
-        if (IsPattern(type)) { MatchPattern(how, now, before, bits, length, a, width); return; }
+        if (IsPattern(type))
+        {
+            if (mask != null && how is (V1.ScanComparison.Equal or V1.ScanComparison.NotEqual)) MatchMasked(how == V1.ScanComparison.Equal, now, bits, length, a, mask);
+            else MatchPattern(how, now, before, bits, length, a, width);
+            return;
+        }
         // Whether a value is the same is a matter of its bits (a NaN is not equal to itself).
         if (how is V1.ScanComparison.Changed or V1.ScanComparison.Unchanged or V1.ScanComparison.Unknown)
             type = width switch { 1 => V1.ScanValueType.U8, 2 => V1.ScanValueType.U16, 4 => V1.ScanValueType.U32, _ => V1.ScanValueType.U64 };
@@ -445,6 +480,32 @@ internal static partial class Cdp
                 bool same = now.AsSpan(at, width).SequenceEqual(how == V1.ScanComparison.NotEqual ? pattern : before.AsSpan(at, width));
                 if (same != (how == V1.ScanComparison.Unchanged)) bits[i] &= ~(1u << at);
             }
+    }
+
+    // A pattern of which only some bits count. Its longest run of whole bytes says where to look.
+    private static void MatchMasked(bool equal, byte[] now, uint[] bits, int length, byte[] pattern, byte[] mask)
+    {
+        int run = 0, start = 0;
+        for (int i = 0, from = 0; i <= mask.Length; i++)
+        {
+            if (i < mask.Length && mask[i] == 0xFF) continue;
+            if (i - from > run) (run, start) = (i - from, from);
+            from = i + 1;
+        }
+        uint[] found = new uint[bits.Length];
+        ReadOnlySpan<byte> memory = now.AsSpan(0, length), whole = pattern.AsSpan(start, run);
+        for (int at = 0; at <= length - pattern.Length; at++)
+        {
+            if (run != 0)
+            {
+                int next = memory[(at + start)..].IndexOf(whole);
+                if (next < 0 || (at += next) > length - pattern.Length) break;
+            }
+            int i = 0;
+            while (i < pattern.Length && ((memory[at + i] ^ pattern[i]) & mask[i]) == 0) i++;
+            if (i == pattern.Length) found[at >> 5] |= 1u << at;
+        }
+        for (int i = 0; i < bits.Length; i++) bits[i] &= equal ? found[i] : ~found[i];
     }
 
     // Pointer chains, from the target back: every pointer in the ranges by where it points, then the

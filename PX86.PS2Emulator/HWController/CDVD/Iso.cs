@@ -248,7 +248,7 @@ namespace PX86.PS2Emulator.HWController
             if (driveStream == null)
                 return false;
 
-            long pos = ((long)lsn * rawSectorSize) + rawSectorDataOffset;
+            long pos = rawImageOffset + ((long)lsn * rawSectorSize) + rawSectorDataOffset;
             if (pos < 0 || (driveLength > 0 && pos >= driveLength))
                 return false;
 

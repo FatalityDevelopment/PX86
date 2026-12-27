@@ -114,6 +114,7 @@ namespace PX86.PS2Emulator.EE
         public bool TryEmit(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)
         {
             AddressAlignment.Enter(p);
+            x.LivePointers = p.LivePointers;
             bool emitted = TryEmitOp(x, p, ref op);
             if (emitted)
                 AddressAlignment.Advance(p, ref op);
@@ -155,10 +156,7 @@ namespace PX86.PS2Emulator.EE
                 // Clamp knowledge holds only straight from the previous instruction, and a
                 // gate may finish a running micro program that rewrites any VF.
                 if (gateRuns || p.Vu0ClampProducer < 0 || p.Vu0ClampProducer != p.CurrentInstructionIndex - 1)
-                {
-                    p.Vu0ClampedVf = 0;
-                    p.Vu0ClampedAcc = false;
-                }
+                    p.ForgetVu0Lanes();
                 p.Vu0ClampProducer = -1;
                 // Macros read GPRs from the bank (authoritative: the cache writes through) and
                 // never touch R12/RDI; the VU chains a gate calls preserve them. The cache
@@ -191,6 +189,8 @@ namespace PX86.PS2Emulator.EE
                 bool xmm0Stands = !gateRuns && p.CompileMode == X86CompileMode.Chain &&
                                   p.Vu0Xmm0Producer >= 0 && p.Vu0Xmm0Producer == p.CurrentInstructionIndex - 1;
                 p.Vu0Xmm0In = xmm0Stands ? p.Vu0Xmm0Reg : -1;
+                p.Vu0Xmm0InLanes = p.Vu0Xmm0Lanes;
+                p.Vu0Xmm0InWhole = p.Vu0Xmm0Whole;
                 p.Vu0Xmm0Reg = -1;
                 p.Vu0Xmm0Producer = -1;
                 bool smartNotesStand = !gateRuns && p.Vu0SmartNoteProducer >= 0 &&
@@ -265,7 +265,7 @@ namespace PX86.PS2Emulator.EE
                     // written raw bits there; what is known of the other registers stands.
                     if (p.Vu0ClampProducer < 0)
                     {
-                        p.Vu0ClampedVf &= ~writes;
+                        p.ForgetVu0Lanes(writes);
                         p.Vu0ClampProducer = p.CurrentInstructionIndex;
                     }
                     for (int sl = 0; sl < p.Vu0ClampSlotVf.Length; sl++)
@@ -713,6 +713,30 @@ namespace PX86.PS2Emulator.EE
                 p.CurrentInstructionIndex = savedInstructionIndex;
                 p.PendingCountCycles = savedPendingCount;
             });
+        }
+
+        // VU0's running flag off RBP (its register base), when a memory run may test it there.
+        internal bool Vu0GateNear(out int runningDisp)
+        {
+            long delta = (long)NativeVu0Running - (long)NativeVu0Registers;
+            runningDisp = (int)delta;
+            return NativeVu0Running != 0 && NativeVu0Registers != 0 && NativeVu0Count != 0 && InNearReach(delta);
+        }
+
+        // Tells VU0's smartV2 that these VFs may come to hold raw bits, for a run of LQC2 at once.
+        internal void EmitNoteVfWrites(X64Emitter x, X64RegPlan p, uint vfBits)
+        {
+            if (!Vu0RunsSmartV2)
+                return;
+            p.Vu0SmartNotedVf |= vfBits;
+            long rawDelta = (long)&_ee.VectorUnit0.runState->SmartVfMaybeRaw - (long)NativeVu0Registers;
+            if (InNearReach(rawDelta))
+                x.OrMem32Imm32(X64Reg.RBP, (int)rawDelta, unchecked((int)vfBits));
+            else
+            {
+                x.MovReg64Imm64(X64Reg.R11, (long)&_ee.VectorUnit0.runState->SmartVfMaybeRaw);
+                x.OrMem32Imm32(X64Reg.R11, 0, unchecked((int)vfBits));
+            }
         }
 
         // The gate with VU0 running (R11 = its run state when that is not off RBP).

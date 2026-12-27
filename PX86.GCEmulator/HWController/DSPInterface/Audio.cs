@@ -71,7 +71,9 @@ namespace PX86.GCEmulator.HWController
                         // endpoint consumes left, right in host numeric order.
                         uint stereo = RAM.MAIN_RAM[index + i];
                         if (measurePcm && stereo != 0) nonzero++;
-                        Output((short)stereo, (short)(stereo >> 16));
+                        short left = (short)stereo, right = (short)(stereo >> 16);
+                        AI.MixMusic(ref left, ref right);
+                        Output(left, right);
                     }
                     if (measurePcm)
                     {

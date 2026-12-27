@@ -93,6 +93,7 @@ namespace PX86.GCEmulator
             RAM.MAIN_RAM[0xFC / 4] = 486000000;
             if (disc != null)
             {
+                HWController.DI.ResetStream(disc.Header[8] != 0);
                 for (int i = 0; i < 8; i++)
                     RAM.MAIN_RAM[i] = BinaryPrimitives.ReadUInt32BigEndian(disc.Header.AsSpan(i * 4));
                 for (int i = 0; i < bi2.Length / 4; i++)

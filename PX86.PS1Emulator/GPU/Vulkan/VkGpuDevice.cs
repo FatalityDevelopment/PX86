@@ -256,6 +256,13 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             Queue = queue;
         }
 
+        // No swapchain can be made for a minimized window.
+        private bool SurfaceMinimized()
+        {
+            InstanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(PhysicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
+            return caps.maxImageExtent.width == 0 || caps.maxImageExtent.height == 0;
+        }
+
         private void CreateSwapchain(int width, int height)
         {
             InstanceApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(PhysicalDevice, surface, out VkSurfaceCapabilitiesKHR caps);
@@ -498,6 +505,8 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             if (swapchain == VkSwapchainKHR.Null || swapchainDirty ||
                 width != swapchainRequestedWidth || height != swapchainRequestedHeight)
             {
+                if (SurfaceMinimized())
+                    return false;
                 CheckResult(Api.vkDeviceWaitIdle(), "vkDeviceWaitIdle (swapchain)");
                 CreateSwapchain(width, height);
             }

@@ -29,6 +29,8 @@ namespace PX86.PS2Emulator.HWController
             mountedDriveMode = false;
             rawSectorSize = SECTOR_SIZE;
             rawSectorDataOffset = 0;
+            rawImageOffset = 0;
+            cue = null;
             ClearVirtualIso();
 
             if (string.IsNullOrWhiteSpace(drive))
@@ -112,18 +114,18 @@ namespace PX86.PS2Emulator.HWController
             }
             if (!eject && driveOpen && string.Equals(drive, path, StringComparison.OrdinalIgnoreCase)) return true;
             FileStream image = null;
+            CueSheet sheet = null;
             int size = SECTOR_SIZE, dataOffset = 0;
-            long length;
+            long length, start;
             try
             {
-                image = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                length = image.Length;
+                image = OpenImage(path, out sheet, out start, out length);
                 byte[] pvd = new byte[6];
                 bool valid = false;
                 foreach (int offset in new[] { 16 * SECTOR_SIZE, 16 * 2352 + 16, 16 * 2352 + 24 })
                 {
-                    if (length < offset + pvd.Length) continue;
-                    image.Position = offset;
+                    if (length < start + offset + pvd.Length) continue;
+                    image.Position = start + offset;
                     image.ReadExactly(pvd);
                     if (!pvd.AsSpan().SequenceEqual("\u0001CD001"u8)) continue;
                     size = offset == 16 * SECTOR_SIZE ? SECTOR_SIZE : 2352;
@@ -133,7 +135,7 @@ namespace PX86.PS2Emulator.HWController
                 }
                 if (!valid) { image.Dispose(); return false; }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or OverflowException)
             {
                 image?.Dispose();
                 return false;
@@ -146,6 +148,8 @@ namespace PX86.PS2Emulator.HWController
             string oldDrive = drive;
             long oldLength = driveLength;
             int oldSize = rawSectorSize, oldOffset = rawSectorDataOffset;
+            long oldStart = rawImageOffset;
+            CueSheet oldCue = cue;
             bool oldOpen = driveOpen, oldVirtual = mountedDriveMode, oldIdValid = mountedDnasIdValid;
             byte oldType = discType;
             uint oldLayer = dvdLayer1Start;
@@ -157,9 +161,11 @@ namespace PX86.PS2Emulator.HWController
             driveLength = length;
             rawSectorSize = size;
             rawSectorDataOffset = dataOffset;
+            rawImageOffset = start;
+            cue = sheet;
             driveOpen = true;
             mountedDriveMode = false;
-            discType = size == 2352 ? CDVD_DISC_PS2_CD : CDVD_DISC_PS2_DVD;
+            discType = ImageDiscType();
             try
             {
                 DetectDvdLayers();
@@ -174,6 +180,8 @@ namespace PX86.PS2Emulator.HWController
                 driveLength = oldLength;
                 rawSectorSize = oldSize;
                 rawSectorDataOffset = oldOffset;
+                rawImageOffset = oldStart;
+                cue = oldCue;
                 driveOpen = oldOpen;
                 mountedDriveMode = oldVirtual;
                 discType = oldType;
@@ -231,20 +239,45 @@ namespace PX86.PS2Emulator.HWController
             SetDisc(path);
         }
 
+        // A CUE names the image: its first track is the disc's data.
+        private static FileStream OpenImage(string path, out CueSheet sheet, out long start, out long length)
+        {
+            sheet = null;
+            start = 0;
+            if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase))
+            {
+                sheet = CueSheet.Open(path);
+                CueSheet.Track track = sheet.Tracks[0];
+                if (track.Audio) throw new InvalidDataException("CUE has no initial data track.");
+                start = (long)track.Index0 * 2352;
+                length = start + (long)(track.FileEnd - track.FileStart) * 2352;
+                return new FileStream(track.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            var image = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            length = image.Length;
+            return image;
+        }
+
+        // An ISO made from a CD still has the CD-ROM XA mark in its volume descriptor.
+        private byte ImageDiscType()
+        {
+            if (rawSectorSize == 2352) return CDVD_DISC_PS2_CD;
+            byte[] pvd = new byte[SECTOR_SIZE];
+            return TryReadSectorBytes(16, pvd) && pvd.AsSpan(1024, 8).SequenceEqual("CD-XA001"u8) ? CDVD_DISC_PS2_CD : CDVD_DISC_PS2_DVD;
+        }
+
         private void OpenRawImage(string path, string kind)
         {
             try
             {
-                driveStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                driveLength = 0;
-                try { driveLength = driveStream.Length; } catch { driveLength = 0; }
+                driveStream = OpenImage(path, out cue, out rawImageOffset, out driveLength);
 
                 DetectRawSectorLayout();
                 DetectDvdLayers();
                 BuildIsoFileExtentMap();
 
                 driveOpen = true;
-                discType = CDVD_DISC_PS2_DVD;
+                discType = ImageDiscType();
             }
             catch (Exception ex)
             {
@@ -293,10 +326,12 @@ namespace PX86.PS2Emulator.HWController
 
             // Raw BIN/CD images commonly store 2352-byte sectors with the ISO-9660 payload
             // beginning after the 16-byte sync/header area.
-            if (ProbeVolumeDescriptor((16L * 2352L) + 16L, probe))
+            // MODE2 sectors have eight bytes of subheader before it.
+            foreach (int offset in new[] { 16, 24 })
             {
+                if (!ProbeVolumeDescriptor((16L * 2352L) + offset, probe)) continue;
                 rawSectorSize = 2352;
-                rawSectorDataOffset = 16;
+                rawSectorDataOffset = offset;
                 return;
             }
         }
@@ -337,6 +372,7 @@ namespace PX86.PS2Emulator.HWController
             if (driveStream == null || probe == null || probe.Length < 6 || offset < 0)
                 return false;
 
+            offset += rawImageOffset;
             try
             {
                 if (driveLength > 0 && offset + 6 > driveLength)
@@ -537,6 +573,8 @@ namespace PX86.PS2Emulator.HWController
             mountedDriveMode = false;
             rawSectorSize = SECTOR_SIZE;
             rawSectorDataOffset = 0;
+            rawImageOffset = 0;
+            cue = null;
             driveOpen = false;
             driveLength = 0;
             discType = CDVD_DISC_NO_DISC;

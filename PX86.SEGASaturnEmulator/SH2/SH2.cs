@@ -33,6 +33,7 @@ namespace PX86.SEGASaturnEmulator.SH2
                 int region = entry.region;
                 GPr[PC].u32 = value;
                 heldLine = -1;
+                heldEnd = -2;
                 if ((value & 1u) != 0 || region == 0)
                 {
                     runState->BaseAddress = value;

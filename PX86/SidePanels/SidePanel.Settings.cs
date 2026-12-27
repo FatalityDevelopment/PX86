@@ -61,6 +61,12 @@ namespace PX86
         private static extern int GdipFillRectangleI(IntPtr graphics, IntPtr brush, int x, int y, int width, int height);
 
         [DllImport("gdiplus.dll")]
+        private static extern int GdipSetSmoothingMode(IntPtr graphics, int mode);
+
+        [DllImport("gdiplus.dll")]
+        private static extern int GdipDrawEllipseI(IntPtr graphics, IntPtr pen, int x, int y, int width, int height);
+
+        [DllImport("gdiplus.dll")]
         private static extern int GdipCreatePen1(uint color, float width, int unit, out IntPtr pen);
 
         [DllImport("gdiplus.dll")]
@@ -274,6 +280,14 @@ namespace PX86
                     GdipFillRectangleI(graphics, brush, (int)command.X, (int)command.Y,
                         Math.Max(1, (int)command.Width), Math.Max(1, (int)command.Height));
                     GdipDeleteBrush(brush);
+                }
+                else if (command.Shape == UIShape.Ring)
+                {
+                    if (GdipCreatePen1(argb, Math.Max(1, command.Radius), 2, out IntPtr pen) != 0) continue;
+                    GdipSetSmoothingMode(graphics, 4); // antialiased
+                    GdipDrawEllipseI(graphics, pen, (int)command.X, (int)command.Y, (int)command.Width - 1, (int)command.Height - 1);
+                    GdipSetSmoothingMode(graphics, 3);
+                    GdipDeletePen(pen);
                 }
                 else if (command.Shape == UIShape.Line)
                 {

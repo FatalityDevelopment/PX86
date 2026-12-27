@@ -142,9 +142,8 @@ namespace PX86.SEGASaturnEmulator.SH2
                     uint offset = unchecked(target - runState->BaseAddress);
                     if ((offset & 1u) == 0 && (offset >> 1) <= (uint)runState->GlobalMaxIndex)
                     {
-                        int line = (int)(offset >> 4);
-                        if (line != runState->GlobalIndex >> 3) heldLine = -1;
-                        else if (line != heldLine) HoldLine(line);
+                        int line = (int)(offset >> 4), from = runState->GlobalIndex >> 3;
+                        if (line < heldLine || line > heldEnd || from < heldLine || from > heldEnd) HoldLoop(from, line);
                         runState->GlobalIndex = (int)(offset >> 1);
                     }
                     else

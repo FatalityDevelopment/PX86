@@ -923,7 +923,8 @@ namespace PX86.Menus
                 canvas.DrawText("NO ARTWORK", new UIRect(39, 211, 134, 25), 11, false, MutedText);
 
             canvas.DrawTextRight("Game Title:", new UIRect(185, 155, 132, 31), 12, true, SecondaryText);
-            canvas.Tint(GameTitleBounds, Panel, editField == 1 ? (byte)122 : (byte)64);
+            if (canvas.NeutralColors) canvas.DrawOverlayField(GameTitleBounds, editField == 1);
+            else canvas.Tint(GameTitleBounds, Panel, editField == 1 ? (byte)122 : (byte)64);
             canvas.DrawText(editField == 1 ? editedGameTitle.Insert(Math.Clamp(editCaret, 0, editedGameTitle.Length), "│") : editedGameTitle, new UIRect(336, 159, 272, 24), 13, false, MainText, true);
             canvas.DrawLine(330, 186, 614, 186, editField == 1 ? Accent : Divider);
 

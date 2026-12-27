@@ -40,30 +40,66 @@ namespace PX86.PS2Emulator.HWController
         private static nint* parserStridedKernels;
         private static int* parserVectorBits;
 
+        // 16-byte constants: +0 the shuffle spreading a command over PendingCommand, its code
+        // byte, IMMEDIATE and NUM; from +16, per mask row, each lane's two bits, then the
+        // values they have for ROW and for COL.
+        private static byte* parserConstants;
+
         // Frame: eight pushes, then 32 bytes of shadow space, the fifth-argument slot at
         // +0x20, and the spills (RBP-based) above it.
         private const int FrameBytes = 328;
         // An UNPACK's shape: what its command (without the address), CYCLE, MODE and the start's
         // parity decide. One 48-byte block, remembered whole in the unit's shape table.
         private const int SpillShape = 256;
-        private const int SpillKernel = 256;      // kernel address (direct or strided)
-        private const int SpillVectors = 264;     // UNPACK vector count
-        private const int SpillSourceBytes = 268; // source bytes per vector
-        private const int SpillKind = 272;        // UnpackDirect / Mode / V3 / Strided
-        private const int SpillCl = 276;
-        private const int SpillWl = 280;
+        private const int SpillAfter = 256;       // widened: the code that writes the widened vectors
+        private const int SpillKernel = 264;      // kernel address (direct or strided)
+        private const int SpillVectors = 272;     // UNPACK vector count
+        private const int SpillSourceVectors = 276;
+        private const int SpillSourceBytes = 280; // source bytes per vector
         private const int SpillWords = 284;       // payload words
-        private const int SpillSourceVectors = 288;
-        private const int SpillMode = 292;
-        private const int SpillFormat = 296;      // CMD & 0x0F
-        private const int SpillSpan = 300;        // strided: destination vectors from the first to the last
+        private const int SpillCl = 288;
+        private const int SpillWl = 292;
+        private const int SpillMode = 296;
+        private const int SpillSpan = 300;        // strided: destination vectors from the first to the last, else 0
+        // A shape is read through this register: the table's entry, or the frame's copy (SpillShape)
+        // when it was decided in full. Offsets are the Spill constants' less SpillShape.
+        private const X64Reg Shape = X64Reg.R13;
         private const int SpillShapeEntry = 304;  // 8 bytes: where to remember the shape being decided, 0 nowhere
         private const int SpillShapeKey = 312;    // 8 bytes
-        // The table: 64-byte entries, the shape at +0 and its key at +48 (0: empty; no UNPACK has it).
-        private const int ShapeEntries = 256;
-        private const int ShapeKeyOffset = 48;
+        private const int SpillKind = 320;        // UnpackDirect / Mode / V3 / Strided, while it is being decided
+        // The table: 64-byte entries -- the code that writes the UNPACK at +0, the key at +8 (0:
+        // empty; no UNPACK has it), the shape at +16.
+        private const int ShapeEntries = 1024;
+        private const int ShapeProbes = 4;
+        private const int ShapeKeyOffset = 8;
+        private const int ShapeOffset = 16;
+
+        // The code an UNPACK's shape leads to, by index into the unit's handler table.
+        private const int HandlerKernel = 0;      // 1:1 direct kernel
+        private const int HandlerCopy = 1;        // V4-32 copy
+        private const int HandlerMode = 2;        // V4-32 under MODE 1/2
+        private const int HandlerV3 = 3;          // V3-32 unmasked, CL >= WL: MODE 0, then MODE 1
+        private const int HandlerStrided = 5;
+        private const int HandlerGeneric = 6;
+        private const int HandlerWiden = 7;       // V4-32 (as it is), V3-32, V3-16, V3-8, V4-5, by kernel
+        private const int HandlerFill = 13;       // after widening: CL < WL
+        private const int HandlerWrite = 14;      // after widening: masked, MODE 0-3; then the same five for CL > WL
+        private const int HandlerCount = 24;
+        private static System.Collections.Generic.List<(int Index, int Offset)> parserHandlers;
+        private static void Handler(X64Emitter x, int index) => parserHandlers.Add((index, x.Position));
 
         private const int SpillWordIndex = 52;    // destination word in VU data memory
+        // A word's qword slot: SpillSlotBase[index & SpillSlotMask] -- the caller's slot array, or
+        // the repeating pattern from the transfer's first slot.
+        private const int SpillSlotBase = 56;     // 8 bytes
+        private const int SpillSlotMask = 64;
+        // What the unit's decode state still has to be written from (EmitFlush): the last UNPACK
+        // (its command in SpillCommand, SpillWordIndex and Shape) and the last plain command.
+        private const int SpillPlainCommand = 84;
+        private const int SpillLastUnpack = 88;   // its word index, -1 none; the next one in the same 8 bytes
+        private const int SpillLastPlain = 92;
+        private const int SpillNewCommand = 96;   // an UNPACK being decided, across the flush before it
+        private const int SpillNewWordIndex = 100;
         private const int SpillDone = 72;         // vectors written so far
         private const int SpillRun = 76;          // vectors in the current call
         private const int SpillCommand = 80;      // the UNPACK command word
@@ -82,7 +118,6 @@ namespace PX86.PS2Emulator.HWController
         private const int SpillPayloadBytes = 184;
         private const int SpillCodes = 192;       // 16 bytes: per mask row, the four lane codes (a byte each)
         private const int SpillSaveR12 = 208;     // the generic loop borrows R12/R13/R15
-        private const int SpillSaveR13 = 212;
         private const int SpillSaveR15 = 216;
         private const int SpillOpenUnpack = 224;  // entered with the UNPACK already open (ParseOpenUnpack)
         private const int SpillRetryHeld = 228;   // entered with a held VU-synchronised command (RetryHeld)
@@ -98,10 +133,23 @@ namespace PX86.PS2Emulator.HWController
         private const int UnpackGeneric = 4;      // everything else of a decoded format
         private const int UnpackWidened = 5;      // CL == WL: widened to 32-bit lanes, then MODE or the mask
 
+        private const int SlotPattern = 16 + 4 * 48; // in parserConstants: 0 1 2 3 0 1 2 3
+
         private static void BuildParserTables()
         {
             if (parserKernels != null)
                 return;
+            parserConstants = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(16 + 4 * 48 + 8, 64);
+            byte[] spread = { 0, 1, 2, 3, 3, 0x80, 0x80, 0x80, 0, 1, 0x80, 0x80, 2, 0x80, 0x80, 0x80 };
+            for (int i = 0; i < 16; i++)
+                parserConstants[i] = spread[i];
+            for (int i = 0; i < 8; i++)
+                parserConstants[SlotPattern + i] = (byte)(i & 3);
+            for (int row = 0; row < 4; row++)
+                for (int lane = 0; lane < 4; lane++)
+                    for (int code = 0; code < 3; code++)
+                        ((uint*)(parserConstants + 16 + row * 48))[code * 4 + lane] =
+                            (code == 0 ? 3u : (uint)code) << (row * 8 + lane * 2);
             parserKernels = (nint*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(64, (nuint)sizeof(nint));
             parserStridedKernels = (nint*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(64, (nuint)sizeof(nint));
             parserVectorBits = (int*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(32, sizeof(int));
@@ -147,6 +195,7 @@ namespace PX86.PS2Emulator.HWController
         private static nint BuildParser(VifRuntimeState* state, int id, out nint openUnpack, out nint retryHeld)
         {
             parserLabels = new System.Collections.Generic.List<(string, int)>();
+            parserHandlers = new System.Collections.Generic.List<(int, int)>();
             BuildParserTables();
             uint[] data = id == 0 ? PX86.PS2Emulator.Memory.RAM.VU0_DATA : PX86.PS2Emulator.Memory.RAM.VU1_DATA;
             if (!vuDataPins[id].IsAllocated)
@@ -157,8 +206,10 @@ namespace PX86.PS2Emulator.HWController
             int dataQwordMask = (int)state->DataQwordMask;
 
             // Per unit, process lifetime: a shape is a pure function of its key.
-            byte* unpackShapes = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc(ShapeEntries * 64, 64);
-            System.Runtime.InteropServices.NativeMemory.Clear(unpackShapes, ShapeEntries * 64);
+            byte* unpackShapes = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((ShapeEntries + ShapeProbes - 1) * 64, 64);
+            System.Runtime.InteropServices.NativeMemory.Clear(unpackShapes, (ShapeEntries + ShapeProbes - 1) * 64);
+
+            long* handlers = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(HandlerCount, sizeof(long));
 
             X64Emitter x = new X64Emitter();
             x.Vzeroupper();
@@ -169,9 +220,9 @@ namespace PX86.PS2Emulator.HWController
             // Fifth argument: above the return address's shadow space, past the pushes.
             x.Mov64(RAX, RBP, FrameBytes + 8 * 8 + 0x28);
             x.MovMem64(RBP, SpillSlots, RAX);
+            EmitSlotSource(x);
 
             x.MovReg64Reg64(RSI, RCX);          // source
-            x.MovReg32Reg32(R13, RDX);          // startSlot
             x.MovReg32Reg32(R12, R8);           // totalWords
             x.MovReg32Reg32(RDI, R9);           // wordIndex
             x.MovReg64Imm64(RBX, (long)state);
@@ -179,8 +230,8 @@ namespace PX86.PS2Emulator.HWController
 
             var exits = new System.Collections.Generic.List<int>();
             var toLoop = new System.Collections.Generic.List<int>();
-            x.MovMem32Imm32(RBP, SpillOpenUnpack, 0);
-            x.MovMem32Imm32(RBP, SpillRetryHeld, 0);
+            x.MovMem64Imm32(RBP, SpillOpenUnpack, 0);                    // and SpillRetryHeld
+            x.MovMem64Imm32(RBP, SpillLastUnpack, -1);                   // and SpillLastPlain
             x.MovMem32Imm32(RBP, SpillIBit, -1);
 
             // Entry: nothing may be open or latched.
@@ -204,6 +255,7 @@ namespace PX86.PS2Emulator.HWController
             int loop = x.Position;
             x.CmpMem32Imm8(RBP, SpillIBit, -1);
             int noIBitTail = x.JeRel32Placeholder();
+            EmitFlush(x);
             x.Xor32RegReg(RDX, RDX);
             x.Cmp32RegReg(RDI, R12);
             int notAtEnd = x.JlRel32Placeholder();
@@ -214,24 +266,44 @@ namespace PX86.PS2Emulator.HWController
             exits.Add(x.JnzRel32Placeholder());                          // stalled: the rest waits
             x.PatchRel32(noIBitTail, x.Position);
             Label(x, "dispatch");
-            x.Cmp32RegReg(RDI, R12);
-            exits.Add(x.JgeRel32Placeholder());
-            x.Mov32BaseIndexScale4Disp32(RAX, RSI, RDI, 0);             // EAX = command
-            x.Test32Imm(RAX, unchecked((int)0x80000000u));
-            iBitSites.Add(x.JnzRel32Placeholder());                      // I bit: noted, then as without
-            int afterIBit = x.Position;
+            int dispatch = x.Position;
+            long* dispatchTable = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 8);
+            // The next command, straight from a 128-entry table: UNPACK and the plain register
+            // commands to code that leaves the unit's decode state to EmitFlush (each command
+            // overwrites what the one before it left there), the rest to `eager`.
+            int commandDecoded = -1;
+            void EmitDispatch()
+            {
+                x.Cmp32RegReg(RDI, R12);
+                exits.Add(x.JgeRel32Placeholder());
+                x.Mov32BaseIndexScale4Disp32(RAX, RSI, RDI, 0);          // EAX = command
+                x.Test32RegReg(RAX, RAX);
+                iBitSites.Add(x.JccRel32Placeholder(0x88));              // I bit: noted, then `eager`
+                x.MovReg32Reg32(RCX, RAX);
+                x.Shr32Imm(RCX, 24);                                     // ECX = CMD
+                if (commandDecoded < 0)
+                    commandDecoded = x.Position;
+                x.MovReg64Imm64(R11, (long)dispatchTable);
+                x.Mov64BaseIndexScale8(R11, R11, RCX);
+                x.JmpReg(R11);
+            }
+            EmitDispatch();
+
+            // a command that reads or writes the decode state itself (RDI its index): the
+            // state as the commands before it leave it, then its own handler from a second table.
+            // The compare chain below is never run: it stays only as the record of which handler
+            // each command goes to (its placeholders are patched as before), and its final exit
+            // jump is the table's default. ----
+            int eager = x.Position;
+            Label(x, "eager");
+            EmitFlush(x);
+            x.Mov32BaseIndexScale4Disp32(RAX, RSI, RDI, 0);
             x.MovReg32Reg32(RCX, RAX);
             x.Shr32Imm(RCX, 24);
-            x.And32Imm(RCX, 0x7F);                                       // ECX = CMD
+            x.And32Imm(RCX, 0x7F);
             EmitSlot(x, R15, RDI, 0, R10);                               // R15D = slot
-
-            // ---- one table jump on CMD (the parser's own dispatch table) ----
-            // Each command's handler straight from a 128-entry table, filled once the parser is
-            // placed. The compare chain below is never run: it stays only as the record of which
-            // handler each command goes to (its placeholders are patched as before), and its
-            // final exit jump is the table's default.
-            long* dispatchTable = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 8);
-            x.MovReg64Imm64(R11, (long)dispatchTable);
+            long* eagerTable = (long*)System.Runtime.InteropServices.NativeMemory.AllocZeroed(128 * 8);
+            x.MovReg64Imm64(R11, (long)eagerTable);
             x.Mov64BaseIndexScale8(R11, R11, RCX);
             x.JmpReg(R11);
             var dispatchCases = new System.Collections.Generic.List<(int Lo, int Hi, int Patch)>();
@@ -273,31 +345,30 @@ namespace PX86.PS2Emulator.HWController
                 toDirect = Case(0x50);
                 toDirectHl = Case(0x51);
             }
-            var toVuSync = new System.Collections.Generic.List<int>();
             bool vuSync = id == 1 && VuSyncContext.Available
                 || id == 0 && VuSyncContext.Vu0Available;
-            if (vuSync)
-            {
-                toVuSync.Add(Case(0x14));   // MSCAL
-                toVuSync.Add(Case(0x15));   // MSCALF
-                toVuSync.Add(Case(0x17));   // MSCNT
-                toVuSync.Add(Case(0x13));   // FLUSHA
-                toVuSync.Add(Case(0x11));   // FLUSH
-                toVuSync.Add(Case(0x10));   // FLUSHE
-            }
+            // MSCAL, MSCALF, MSCNT, FLUSHA, FLUSH, FLUSHE
+            int[] vuSyncCommands = vuSync ? new[] { 0x14, 0x15, 0x17, 0x13, 0x11, 0x10 } : System.Array.Empty<int>();
+            int[] toVuSync = System.Array.ConvertAll(vuSyncCommands, command => Case(command));
             int toMpg = vuSync ? Case(0x4A) : -1;
             int dispatchDefault = x.Position;
             exits.Add(x.JmpRel32Placeholder());
-            int vuSyncBlock = -1;
+            int[] vuSyncBlocks = new int[vuSyncCommands.Length];           // each command's code
             if (vuSync)
-            {
-                foreach (int j in toVuSync) x.PatchRel32(j, x.Position);
-                vuSyncBlock = x.Position;
                 Label(x, "vu sync");
-                if (id == 0)
-                    EmitVuSyncVu0(x, exits);
+            for (int i = 0; i < vuSyncBlocks.Length; i++)
+            {
+                if (id == 0 && i > 0)
+                    vuSyncBlocks[i] = vuSyncBlocks[0];                       // VIF0: one block for all
                 else
-                    EmitVuSync(x, exits, (nint)state);
+                {
+                    vuSyncBlocks[i] = x.Position;
+                    if (id == 0)
+                        EmitVuSyncVu0(x, exits);
+                    else
+                        EmitVuSync(x, exits, dispatch, vuSyncCommands[i]);
+                }
+                x.PatchRel32(toVuSync[i], vuSyncBlocks[i]);
             }
             if (toMpg >= 0)
             {
@@ -308,6 +379,67 @@ namespace PX86.PS2Emulator.HWController
                 else
                     EmitMpg(x, exits);
             }
+
+            // the plain register commands without the I bit: the register, and the command
+            // noted for EmitFlush ----
+            var plain = new System.Collections.Generic.Dictionary<int, int>();
+            void Plain(int cmd, System.Action body, int words = 1)
+            {
+                plain[cmd] = x.Position;
+                body();
+                x.MovMem32(RBP, SpillLastPlain, RDI);
+                x.MovMem32(RBP, SpillPlainCommand, RAX);
+                x.Add32Imm(RDI, words);
+                EmitDispatch();
+            }
+            Label(x, "plain");
+            Plain(0x00, () =>
+            {
+                // A queued VU start (NOP runs it) stays managed; of a run only the last counts.
+                x.CmpMem32Imm8(RBX, St.QueuedVuCount, 0);
+                exits.Add(x.JnzRel32Placeholder());
+                int run = x.Position;
+                x.Lea32(RDX, RDI, 1);
+                x.Cmp32RegReg(RDX, R12);
+                int last = x.JgeRel32Placeholder();
+                x.Mov32BaseIndexScale4Disp32(R8, RSI, RDX, 0);
+                x.Test32Imm(R8, unchecked((int)0xFF000000u));
+                int next = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(RAX, R8);
+                x.MovReg32Reg32(RDI, RDX);
+                x.PatchRel32(x.JmpRel32Placeholder(), run);
+                x.PatchRel32(last, x.Position);
+                x.PatchRel32(next, x.Position);
+            });
+            Plain(0x01, () => { x.Movzx32FromReg16(RDX, RAX); x.MovMem32(RBX, St.Cycle, RDX); });
+            Plain(0x05, () => { x.MovReg32Reg32(RDX, RAX); x.And32Imm(RDX, 3); x.MovMem32(RBX, St.Mode, RDX); });
+            Plain(0x04, () => { x.MovReg32Reg32(RDX, RAX); x.And32Imm(RDX, 0x3FF); x.MovMem32(RBX, St.Itops, RDX); });
+            Plain(0x03, () =>
+            {
+                if (id == 0) return;                                     // no such register: a no-op
+                x.MovReg32Reg32(RDX, RAX); x.And32Imm(RDX, 0x3FF);
+                x.MovMem32(RBX, St.BaseReg, RDX);
+            });
+            Plain(0x02, () =>
+            {
+                if (id == 0) return;
+                x.MovReg32Reg32(RDX, RAX); x.And32Imm(RDX, 0x3FF);
+                x.MovMem32(RBX, St.Ofst, RDX);
+                x.MovMem32Imm32(RBX, St.DoubleBufferFlag, 0);
+                x.Mov32(RDX, RBX, St.BaseReg); x.And32Imm(RDX, 0x3FF);
+                x.MovMem32(RBX, St.Tops, RDX);
+            });
+            Plain(0x20, () =>                                            // STMASK, its word here
+            {
+                x.Lea32(RDX, RDI, 2);
+                x.Cmp32RegReg(RDX, R12);
+                exits.Add(x.JgRel32Placeholder());
+                x.Mov32BaseIndexScale4Disp32(RDX, RSI, RDI, 4);
+                x.MovMem32(RBX, St.Mask, RDX);
+                x.MovMem32Imm32(RBX, St.PayloadIndex, 0);
+                x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.MpgWordsRemaining)), 0);
+                x.MovMem32Imm32(RBX, St.UnpackWordsRemaining, 0);
+            }, words: 2);
 
             // ---- STCYCL ----
             x.PatchRel32(toStcycl, x.Position);
@@ -504,71 +636,103 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(toUnpack, x.Position);
             int unpackDecide = x.Position;
             Label(x, "unpack decide");
-            x.MovMem32(RBP, SpillCommand, RAX);
+            EmitSlot(x, R15, RDI, 0, R10);                               // R15D = its slot
 
-            // Decided before: the shape comes from the table. Left are the destination, whether
-            // the payload is all here and whether a strided run stays inside the ring; failing
-            // either, the command is decided in full below. EAX and ECX survive to there.
-            x.Movzx32FromMem16(R11, RBX, St.Cycle);                      // CL, WL
-            x.Mov32(RDX, RBX, St.Mode);
-            x.Shl32Imm(RDX, 16);
-            x.Or32RegReg(R11, RDX);
-            x.MovReg32Reg32(RDX, R15);
-            x.Shl32Imm(RDX, 31);                                         // the start's parity
-            x.Or32RegReg(R11, RDX);
+            // Decided before: the shape and the code that writes it come from the table. Left are
+            // the destination and whether the payload is all here (else the UNPACK is opened); a
+            // strided run that would wrap the ring comes back from its code to be decided in full.
+            if ((dataWordMask >> 2) != dataQwordMask || (dataQwordMask & ~0x3FF) != 0)
+                throw new System.InvalidOperationException("VU data memory is not a power of two of at most 1024 qwords.");
+            // CL, WL and MODE: read as they are stored, two dwords (one read of both would wait
+            // for an STCYCL or STMOD just before it to leave the store buffer).
+            x.Mov32(R11, RBX, St.Mode);
+            x.Shl64Imm(R11, 32);
+            x.Mov32(R8, RBX, St.Cycle);
+            x.Or64RegReg(R11, R8);
             x.MovReg32Reg32(R8, RAX);
             x.And32Imm(R8, 0x7FFF4000);                                  // CMD, NUM, zero-extend
-            x.MovReg32Reg32(R9, R11);
-            x.Xor32RegReg(R9, R8);
-            x.Imul32RegRegImm32(R9, R9, unchecked((int)0x9E3779B1u));
-            x.Shr32Imm(R9, 24);
-            x.Shl32Imm(R9, 6);
+            x.Shl64Imm(R8, 32);
+            x.Or64RegReg(R11, R8);
+            x.MovReg32Reg32(R9, R15);
+            x.Shl64Imm(R9, 63);                                          // the start's parity
+            x.Or64RegReg(R11, R9);                                       // R11 = the key
+            x.MovReg64Imm64(R9, unchecked((long)0x9E3779B97F4A7C15UL));
+            x.Imul64RegReg(R9, R11);
+            x.Shr64Imm(R9, (byte)(64 - 6 - System.Numerics.BitOperations.Log2(ShapeEntries)));
+            x.And32Imm(R9, (ShapeEntries - 1) * 64);
             x.MovReg64Imm64(R10, (long)unpackShapes);
             x.Add64RegReg(R10, R9);                                      // R10 = the entry
-            x.Shl64Imm(R11, 32);
-            x.Or64RegReg(R11, R8);                                       // R11 = the key
             x.Cmp64(R11, R10, ShapeKeyOffset);
-            int shapeUnknown = x.JnzRel32Placeholder();
-            x.MovdquLoad(0, R10, 0);
-            x.MovdquLoad(1, R10, 16);
-            x.MovdquLoad(2, R10, 32);
-            x.MovdquStore(RBP, SpillShape, 0);
-            x.MovdquStore(RBP, SpillShape + 16, 1);
-            x.MovdquStore(RBP, SpillShape + 32, 2);
-            x.MovReg32Reg32(RDX, RAX);
-            x.And32Imm(RDX, 0x3FF);
+            int shapeElsewhere = x.JnzRel32Placeholder();
+            int shapeFound = x.Position;
             if (id == 1)
             {
-                x.Test32Imm(RAX, 0x8000);
-                int noTops = x.JeRel32Placeholder();
+                x.Xor32RegReg(R8, R8);
                 x.Mov32(R11, RBX, St.Tops);
-                x.Add32RegReg(RDX, R11);
-                x.PatchRel32(noTops, x.Position);
+                x.Test32Imm(RAX, 0x8000);
+                x.Cmove32RegReg(R11, R8);
+                x.Lea32BaseIndexDisp(RDX, RAX, R11, 0);
             }
+            else
+                x.MovReg32Reg32(RDX, RAX);
             x.And32Imm(RDX, dataQwordMask);
-            x.Shl32Imm(RDX, 2);
-            x.And32Imm(RDX, dataWordMask);
-            x.MovMem32(RBP, SpillWordIndex, RDX);
-            x.MovReg32Reg32(R8, RDI);
-            x.Add32Imm(R8, 1);
-            x.Add32(R8, R10, SpillWords - SpillShape);
+            x.Shl32Imm(RDX, 2);                                          // EDX = destination word
+            x.Lea32(R8, RDI, 1);
+            x.Add32(R8, R10, SpillWords - SpillShape + ShapeOffset);
             x.Cmp32RegReg(R8, R12);
             int shapePastEnd = x.JgRel32Placeholder();
-            x.CmpMem32Imm8(R10, SpillKind - SpillShape, UnpackStrided);
-            int shapeTaken = x.JnzRel32Placeholder();
-            x.Shr32Imm(RDX, 2);
-            x.Add32(RDX, R10, SpillSpan - SpillShape);
-            x.Cmp32Imm(RDX, dataWordCount >> 2);
-            int shapeStridedTaken = x.JleRel32Placeholder();
+            x.MovMem32(RBP, SpillWordIndex, RDX);
+            x.MovMem32(RBP, SpillCommand, RAX);
+            x.MovMem32(RBP, SpillLastUnpack, RDI);
+            x.Lea64(Shape, R10, ShapeOffset);
+            x.JmpMem(R10, 0);                                            // the code that writes it
+
+            // Its payload is not all here: the shape to the frame, and the UNPACK opened.
             x.PatchRel32(shapePastEnd, x.Position);
-            x.Xor32RegReg(R10, R10);                                     // known: nothing to remember
-            x.PatchRel32(shapeUnknown, x.Position);
+            x.MovMem32(RBP, SpillNewWordIndex, RDX);
+            x.MovMem32(RBP, SpillNewCommand, RAX);
+            x.MovMem64(RBP, SpillShapeEntry, R10);
+            EmitFlush(x);
+            x.Mov64(R10, RBP, SpillShapeEntry);
+            for (int i = 0; i < 3; i++)
+            {
+                x.MovdquLoad(0, R10, ShapeOffset + i * 16);
+                x.MovdquStore(RBP, SpillShape + i * 16, 0);
+            }
+            x.Mov32(RDX, RBP, SpillNewWordIndex);
+            x.MovMem32(RBP, SpillWordIndex, RDX);
+            x.Mov32(RAX, RBP, SpillNewCommand);
+            x.MovMem32(RBP, SpillCommand, RAX);
+            int openKnown = x.JmpRel32Placeholder();
+            // Two shapes in use may want one entry: the next ones are tried as well, up to an
+            // empty one or the last, which is where a new shape goes.
+            x.PatchRel32(shapeElsewhere, x.Position);
+            var shapeUnknown = new System.Collections.Generic.List<int>();
+            for (int probe = 1; probe < ShapeProbes; probe++)
+            {
+                x.CmpMem64Imm8(R10, ShapeKeyOffset, 0);
+                shapeUnknown.Add(x.JeRel32Placeholder());
+                x.Add64Imm(R10, 64);
+                x.Cmp64(R11, R10, ShapeKeyOffset);
+                x.PatchRel32(x.JeRel32Placeholder(), shapeFound);
+            }
+            foreach (int j in shapeUnknown)
+                x.PatchRel32(j, x.Position);
+            // In full, on the frame. R10 = where to remember it (0 nowhere), R11 the key.
+            int decideInFull = x.Position;
             x.MovMem64(RBP, SpillShapeEntry, R10);
             x.MovMem64(RBP, SpillShapeKey, R11);
+            x.MovMem32(RBP, SpillNewCommand, RAX);
+            EmitFlush(x);                                                // it reads the last shape
+            x.Mov32(RAX, RBP, SpillNewCommand);
+            x.MovMem32(RBP, SpillCommand, RAX);
+            x.MovReg32Reg32(RCX, RAX);
+            x.Shr32Imm(RCX, 24);
+            x.And32Imm(RCX, 0x7F);
+            x.MovMem32Imm32(RBP, SpillSpan, 0);
 
             x.MovReg32Reg32(R9, RCX);
             x.And32Imm(R9, 0x0F);                                        // R9D = format
-            x.MovMem32(RBP, SpillFormat, R9);
             x.MovReg64Imm64(R10, (long)parserVectorBits);
             x.Mov32BaseIndexScale4Disp32(R11, R10, R9, 0);               // R11D = bits/vector
             x.Cmp32Imm(R11, 0);
@@ -812,89 +976,147 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(g, x.Position);
             x.MovMem32Imm32(RBP, SpillKind, UnpackGeneric);
 
-            // ---- owned from here ----
+            // owned from here: the code that writes it, and what a widened one goes on to
             foreach (int o in owned)
                 x.PatchRel32(o, x.Position);
+            {
+                var chosen = new System.Collections.Generic.List<int>();
+                void Choose(int index) { x.MovReg32Imm32(R9, index); chosen.Add(x.JmpRel32Placeholder()); }
+                x.Mov32(RCX, RBP, SpillCommand);
+                x.Shr32Imm(RCX, 24);
+                x.And32Imm(RCX, 0x7F);
+                x.Mov32(R10, RBP, SpillKind);
+                x.MovReg32Imm32(R8, HandlerGeneric);                     // not widened: never taken
+                foreach ((int kind, int index) in new[] { (UnpackMode, HandlerMode), (UnpackV3, HandlerV3),
+                    (UnpackStrided, HandlerStrided), (UnpackGeneric, HandlerGeneric) })
+                {
+                    x.Cmp32Imm(R10, kind);
+                    int other = x.JnzRel32Placeholder();
+                    Choose(index);
+                    x.PatchRel32(other, x.Position);
+                }
+                x.Cmp32Imm(R10, UnpackDirect);
+                int isWidened = x.JnzRel32Placeholder();
+                x.Cmp32Imm(RCX, 0x6C);
+                int byKernel = x.JnzRel32Placeholder();
+                Choose(HandlerCopy);
+                x.PatchRel32(byKernel, x.Position);
+                Choose(HandlerKernel);
+
+                x.PatchRel32(isWidened, x.Position);
+                x.Mov32(RAX, RBP, SpillCl);
+                x.Mov32(RDX, RBP, SpillMode);
+                x.MovReg32Imm32(R8, HandlerFill);
+                x.Cmp32(RAX, RBP, SpillWl);
+                int isFill = x.JbRel32Placeholder();
+                x.MovReg32Imm32(R8, HandlerWrite);
+                int noSkip = x.JeRel32Placeholder();
+                x.MovReg32Imm32(R8, HandlerWrite + 5);
+                x.PatchRel32(noSkip, x.Position);
+                x.Test32Imm(RCX, 0x10);
+                int isMasked = x.JnzRel32Placeholder();
+                x.Add32RegReg(R8, RDX);
+                x.Add32Imm(R8, 1);
+                x.Cmp32Imm(RCX, 0x68);
+                int notV332 = x.JnzRel32Placeholder();
+                x.Cmp32Imm(RDX, 1);
+                int notPlain = x.JaRel32Placeholder();
+                x.Lea32(R9, RDX, HandlerV3);
+                chosen.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(isFill, x.Position);
+                x.PatchRel32(isMasked, x.Position);
+                x.PatchRel32(notV332, x.Position);
+                x.PatchRel32(notPlain, x.Position);
+                x.And32Imm(RCX, 0x6F);
+                int widen = HandlerWiden;
+                foreach (int format in new[] { 0x6C, 0x68, 0x69, 0x6A, 0x6F })
+                {
+                    x.Cmp32Imm(RCX, format);
+                    int other = x.JnzRel32Placeholder();
+                    Choose(widen++);
+                    x.PatchRel32(other, x.Position);
+                }
+                x.MovReg32Imm32(R9, widen);
+                foreach (int j in chosen)
+                    x.PatchRel32(j, x.Position);
+            }
+            x.MovReg64Imm64(R10, (long)handlers);
+            x.Mov64BaseIndexScale8(R8, R10, R8);
+            x.Mov64BaseIndexScale8(R9, R10, R9);
+            x.MovMem64(RBP, SpillAfter, R8);
             x.Mov64(R10, RBP, SpillShapeEntry);
             x.Test64RegReg(R10, R10);
             int notRemembered = x.JeRel32Placeholder();
-            x.MovdquLoad(0, RBP, SpillShape);
-            x.MovdquLoad(1, RBP, SpillShape + 16);
-            x.MovdquLoad(2, RBP, SpillShape + 32);
-            x.MovdquStore(R10, 0, 0);
-            x.MovdquStore(R10, 16, 1);
-            x.MovdquStore(R10, 32, 2);
+            for (int i = 0; i < 3; i++)
+                x.MovdquLoad((byte)i, RBP, SpillShape + i * 16);
+            for (int i = 0; i < 3; i++)
+                x.MovdquStore(R10, ShapeOffset + i * 16, (byte)i);
             x.Mov64(R11, RBP, SpillShapeKey);
+            x.MovMem64(R10, 0, R9);
             x.MovMem64(R10, ShapeKeyOffset, R11);
             x.PatchRel32(notRemembered, x.Position);
-            x.PatchRel32(shapeTaken, x.Position);
-            x.PatchRel32(shapeStridedTaken, x.Position);
-            Label(x, "unpack state");
             x.Mov32(RAX, RBP, SpillCommand);
-            x.MovReg32Reg32(RCX, RAX);
-            x.Shr32Imm(RCX, 24);
-            x.And32Imm(RCX, 0x7F);
-            EmitDecode(x);
-
-            // Taken with the command already open: what the managed in-place decode leaves
-            // of it -- no command words left, the UNPACK closed, VPS idle.
-            x.CmpMem32Imm8(RBP, SpillOpenUnpack, 0);
-            int notOpen = x.JzRel32Placeholder();
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.PendingUnpack)), 0);
-            x.MovMem32Imm32(RBX, St.PendingCommandWords, 0);
-            x.MovMem32Imm32(RBX, St.Vps, 0);
-            x.PatchRel32(notOpen, x.Position);
-
-            // The unit state the managed in-place UNPACK leaves behind.
             x.Mov32(RDX, RBP, SpillWordIndex);
-            x.Mov32(R8, RBP, SpillVectors);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackWordIndex)), RDX);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackVectorCount)), R8);
-            x.Mov32(R10, RBP, SpillSourceVectors);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackSourceVectorCount)), R10);
-            x.MovReg32Reg32(R10, RAX);
-            x.Shr32Imm(R10, 14);
-            x.And32Imm(R10, 1);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackZeroExtend)), R10);
-            x.Mov32(R10, RBP, SpillWords);
-            x.Shl32Imm(R10, 2);
-            x.MovMem32(RBX, St.UnpackPayloadBytes, R10);
-            x.MovMem32(RBX, St.UnpackPayloadOffset, R10);
-            x.MovReg32Reg32(R10, R15);
-            x.Add32Imm(R10, 1);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackStartAligned)), R10);
-            x.MovMem32Imm32(RBX, St.UnpackWordsRemaining, 0);
-            x.MovMem32Imm32(RBX, St.Num, 0);
-            x.MovMem32Imm32(RBX, St.PayloadIndex, 0);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.MpgWordsRemaining)), 0);
-            // Slot of the last payload word.
-            x.Mov32(R11, RBP, SpillWords);
-            x.Add32RegReg(R11, RDI);
-            EmitSlot(x, R10, R11, 0, R8);
-            x.MovMem32(RBX, St.ActiveWordInQword, R10);
-            x.Add32Imm(R10, 1);
-            x.And32Imm(R10, 3);
-            x.MovMem32(RBX, St.StreamWordOffset, R10);
+            x.Lea64(Shape, RBP, SpillShape);
+            x.MovMem32(RBP, SpillLastUnpack, RDI);
+            x.JmpReg(R9);
+
+            // The code that writes the vectors: EAX the command, EDX the destination word, R15D
+            // the command's slot, Shape its shape. The unit state is EmitFlush's.
+
+            // RCX = the payload.
+            void Payload()
+            {
+                x.Lea64BaseIndexScale4(RCX, RSI, RDI);
+                x.Add64Imm(RCX, 4);
+            }
 
             var written = new System.Collections.Generic.List<int>();
-            x.Mov32(R10, RBP, SpillKind);
-            x.Cmp32Imm(R10, UnpackMode);
-            int toModeKind = x.JeRel32Placeholder();
-            x.Cmp32Imm(R10, UnpackV3);
-            int toV3Kind = x.JeRel32Placeholder();
-            x.Cmp32Imm(R10, UnpackStrided);
-            int toStridedKind = x.JeRel32Placeholder();
-            x.Cmp32Imm(R10, UnpackGeneric);
-            int toGenericKind = x.JeRel32Placeholder();
-            x.Cmp32Imm(R10, UnpackWidened);
-            int toWidenedKind = x.JeRel32Placeholder();
-
-            // -- 1:1 direct kernel / V4-32 copy, split only where the VU data ring wraps --
-            Label(x, "direct/copy");
+            var writtenPlain = new System.Collections.Generic.List<int>(); // ROW never the last vector
+            // -- 1:1 direct kernel / V4-32 copy: one run, split only where the VU data ring wraps --
+            var split = new System.Collections.Generic.List<int>();
+            foreach (int handler in new[] { HandlerCopy, HandlerKernel })
+            {
+                Handler(x, handler);
+                Label(x, handler == HandlerCopy ? "copy" : "direct");
+                x.Mov32(R8, Shape, SpillVectors - SpillShape);
+                x.MovReg32Imm32(R9, dataWordCount);
+                x.Sub32RegReg(R9, RDX);
+                x.Shr32Imm(R9, 2);                                       // vectors to the ring's end
+                x.Cmp32RegReg(R8, R9);
+                split.Add(x.JaRel32Placeholder());
+                Payload();
+                x.Lea64BaseIndexScale4(RDX, R14, RDX);
+                if (handler == HandlerKernel)
+                {
+                    x.CallMem(Shape, SpillKernel - SpillShape);
+                    writtenPlain.Add(x.JmpRel32Placeholder());
+                    continue;
+                }
+                x.Sub32Imm(R8, 1);
+                int single = x.JzRel32Placeholder();
+                int pairs = x.Position;
+                x.MovdquLoad(0, RCX, 0);
+                x.MovdquLoad(1, RCX, 16);
+                x.Add64Imm(RCX, 32);
+                x.MovdquStore(RDX, 0, 0);
+                x.MovdquStore(RDX, 16, 1);
+                x.Add64Imm(RDX, 32);
+                x.Sub32Imm(R8, 2);
+                x.PatchRel32(x.JgRel32Placeholder(), pairs);
+                written.Add(x.JnzRel32Placeholder());                    // -1: none left
+                x.PatchRel32(single, x.Position);
+                x.MovdquLoad(0, RCX, 0);
+                x.MovdquStore(RDX, 0, 0);
+                written.Add(x.JmpRel32Placeholder());
+            }
+            foreach (int j in split)
+                x.PatchRel32(j, x.Position);
+            Label(x, "direct/copy split");
             x.MovMem32Imm32(RBP, SpillDone, 0);
             int chunkLoop = x.Position;
             x.Mov32(RCX, RBP, SpillDone);
-            x.Mov32(RDX, RBP, SpillVectors);
+            x.Mov32(RDX, Shape, SpillVectors - SpillShape);
             x.Cmp32RegReg(RCX, RDX);
             written.Add(x.JgeRel32Placeholder());
             x.MovReg32Reg32(RDX, RCX);
@@ -902,7 +1124,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(R8, RBP, SpillWordIndex);
             x.Add32RegReg(RDX, R8);
             x.And32Imm(RDX, dataWordMask);                               // EDX = destination word
-            x.Mov32(R8, RBP, SpillVectors);
+            x.Mov32(R8, Shape, SpillVectors - SpillShape);
             x.Sub32RegReg(R8, RCX);                                      // vectors left
             x.MovReg32Imm32(R9, dataWordCount);
             x.Sub32RegReg(R9, RDX);
@@ -911,7 +1133,7 @@ namespace PX86.PS2Emulator.HWController
             x.Cmovg32RegReg(R8, R9);
             x.MovMem32(RBP, SpillRun, R8);
             // RCX = source + (wordIndex + 1) * 4 + done * sourceBytes
-            x.Mov32(R9, RBP, SpillSourceBytes);
+            x.Mov32(R9, Shape, SpillSourceBytes - SpillShape);
             x.Imul32RegReg(R9, RCX);
             x.MovReg32Reg32(RCX, RDI);
             x.Shl64Imm(RCX, 2);
@@ -922,10 +1144,10 @@ namespace PX86.PS2Emulator.HWController
             x.Shl64Imm(RDX, 2);
             x.Add64RegReg(RDX, R14);
             // V4-32 (16 source bytes a vector) is a straight copy; the rest call their kernel.
-            x.Mov32(RAX, RBP, SpillSourceBytes);
+            x.Mov32(RAX, Shape, SpillSourceBytes - SpillShape);
             x.Cmp32Imm(RAX, 16);
             int copy = x.JeRel32Placeholder();
-            x.Mov64(RAX, RBP, SpillKernel);
+            x.Mov64(RAX, Shape, SpillKernel - SpillShape);
             x.CallReg(RAX);
             int afterCall = x.JmpRel32Placeholder();
             x.PatchRel32(copy, x.Position);
@@ -948,7 +1170,7 @@ namespace PX86.PS2Emulator.HWController
             // Per-vector loops below: RCX = source vector, R8D = vector index,
             // R9D = vectors, R10D = destination word base.
             // -- V4-32 under MODE 1 (dst = src + ROW) or MODE 2 (ROW += src, dst = ROW) --
-            x.PatchRel32(toModeKind, x.Position);
+            Handler(x, HandlerMode);
             Label(x, "V4-32 MODE");
             x.MovdquLoad(1, RBX, St.Row);
             x.MovReg32Reg32(RCX, RDI);
@@ -956,9 +1178,9 @@ namespace PX86.PS2Emulator.HWController
             x.Add64RegReg(RCX, RSI);
             x.Add64Imm(RCX, 4);
             x.Xor32RegReg(R8, R8);
-            x.Mov32(R9, RBP, SpillVectors);
+            x.Mov32(R9, Shape, SpillVectors - SpillShape);
             x.Mov32(R10, RBP, SpillWordIndex);
-            x.Mov32(R11, RBP, SpillMode);
+            x.Mov32(R11, Shape, SpillMode - SpillShape);
             int modeLoop = x.Position;
             x.MovReg32Reg32(RDX, R8);
             x.Shl32Imm(RDX, 2);
@@ -987,81 +1209,85 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(noRowBack, x.Position);
             written.Add(x.JmpRel32Placeholder());
 
-            // -- V3-32: XYZ from the payload; W is the next source word on vectors of the
-            //    start parity ((slot + 1) & 1), zero on the others and on the last vector --
-            x.PatchRel32(toV3Kind, x.Position);
-            Label(x, "V3-32");
-            x.MovReg32Reg32(RCX, RDI);
-            x.Shl64Imm(RCX, 2);
-            x.Add64RegReg(RCX, RSI);
-            x.Add64Imm(RCX, 4);
-            x.Xor32RegReg(R8, R8);
-            x.Mov32(R9, RBP, SpillVectors);
-            x.Mov32(R10, RBP, SpillWordIndex);
-            x.MovReg32Reg32(R11, R15);
-            x.Add32Imm(R11, 1);
-            x.And32Imm(R11, 1);                                          // R11D = W parity
-            int v3Loop = x.Position;
-            x.MovReg32Reg32(RDX, R8);
-            x.Shl32Imm(RDX, 2);
-            x.Add32RegReg(RDX, R10);
-            x.And32Imm(RDX, dataWordMask);
-            x.Shl64Imm(RDX, 2);
-            x.Add64RegReg(RDX, R14);
-            x.Mov32(RAX, RCX, 0); x.MovMem32(RDX, 0, RAX);
-            x.Mov32(RAX, RCX, 4); x.MovMem32(RDX, 4, RAX);
-            x.Mov32(RAX, RCX, 8); x.MovMem32(RDX, 8, RAX);
-            x.Xor32RegReg(RAX, RAX);
-            x.MovReg32Reg32(R9, R8);
-            x.Add32Imm(R9, 1);
-            x.Mov32(RBX, RBP, SpillVectors);                              // (RBX restored below)
-            x.Cmp32RegReg(R9, RBX);
-            int v3Last = x.JgeRel32Placeholder();                        // last vector: W = 0
-            x.MovReg32Reg32(R9, R8);
-            x.And32Imm(R9, 1);
-            x.Cmp32RegReg(R9, R11);
-            int v3ZeroW = x.JnzRel32Placeholder();
-            x.Mov32(RAX, RCX, 12);
-            x.PatchRel32(v3Last, x.Position);
-            x.PatchRel32(v3ZeroW, x.Position);
-            x.MovMem32(RDX, 12, RAX);
-            x.Add64Imm(RCX, 12);
-            x.Add32Imm(R8, 1);
-            x.Cmp32RegReg(R8, RBX);
-            int v3Again = x.JlRel32Placeholder();
-            x.PatchRel32(v3Again, v3Loop);
-            x.MovReg64Imm64(RBX, (long)state);
-            written.Add(x.JmpRel32Placeholder());
+            // -- V3-32 under MODE 0/1, CL >= WL: XYZ from the payload; W is the next source word on
+            //    vectors of the start parity ((slot + 1) & 1), zero on the others and on the last
+            //    vector. XMM2 keeps the lanes of this vector and turns into the next one's --
+            for (int mode = 0; mode < 2; mode++)
+            {
+                Handler(x, HandlerV3 + mode);
+                Label(x, "V3-32");
+                Payload();
+                x.Pcmpeqd(2, 2);
+                x.Pcmpeqd(3, 3);
+                x.Psrldq(2, 4);                                          // XYZ
+                x.PxorXmm(3, 2);                                         // W: what the two differ in
+                x.Test32Imm(R15, 1);
+                int wOnOdd = x.JeRel32Placeholder();
+                x.PxorXmm(2, 3);
+                x.PatchRel32(wOnOdd, x.Position);
+                if (mode == 1) x.MovdquLoad(1, RBX, St.Row);
+                x.Shl32Imm(RDX, 2);                                      // EDX = destination byte
+                x.Mov32(R9, Shape, SpillWl - SpillShape);
+                x.MovReg32Reg32(R11, R9);                                // left of the write cycle
+                x.Mov32(RAX, Shape, SpillCl - SpillShape);
+                x.Sub32RegReg(RAX, R9);
+                x.Shl32Imm(RAX, 4);                                      // bytes a cycle's end skips
+                x.Mov32(R8, Shape, SpillVectors - SpillShape);
+                x.Sub32Imm(R8, 1);
+                int last = x.JzRel32Placeholder();
+                int top = x.Position;
+                x.MovdquLoad(0, RCX, 0);
+                x.PandXmm(0, 2);
+                x.PxorXmm(2, 3);
+                if (mode == 1) x.Paddd(0, 1);
+                x.Add64Imm(RCX, 12);
+                x.MovdquStoreBaseIndex(R14, RDX, 0);
+                x.Add32Imm(RDX, 16);
+                x.Sub32Imm(R11, 1);
+                int inCycle = x.JnzRel32Placeholder();
+                x.MovReg32Reg32(R11, R9);
+                x.Add32RegReg(RDX, RAX);
+                x.PatchRel32(inCycle, x.Position);
+                x.And32Imm(RDX, dataWordMask * 4 + 3);
+                x.Sub32Imm(R8, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), top);
+                x.PatchRel32(last, x.Position);
+                x.MovqLoad(0, RCX, 0);
+                x.Mov32(RAX, RCX, 8);
+                x.Pinsrd(0, RAX, 2);
+                if (mode == 1) x.Paddd(0, 1);
+                x.MovdquStoreBaseIndex(R14, RDX, 0);
+                writtenPlain.Add(x.JmpRel32Placeholder());
+            }
 
             // -- skip mode: one strided call, WL vectors a group, CL - WL skipped --
-            x.PatchRel32(toStridedKind, x.Position);
+            Handler(x, HandlerStrided);
             Label(x, "strided");
-            x.MovReg32Reg32(RCX, RDI);
-            x.Shl64Imm(RCX, 2);
-            x.Add64RegReg(RCX, RSI);
-            x.Add64Imm(RCX, 4);
-            x.Mov32(RDX, RBP, SpillWordIndex);
-            x.Shl64Imm(RDX, 2);
-            x.Add64RegReg(RDX, R14);
-            x.Mov32(R8, RBP, SpillVectors);
-            x.Mov32(R9, RBP, SpillWl);
-            x.Mov32(RAX, RBP, SpillCl);
+            x.MovReg32Reg32(R8, RDX);
+            x.Shr32Imm(R8, 2);
+            x.Add32(R8, Shape, SpillSpan - SpillShape);
+            x.Xor32RegReg(R10, R10);                                     // known: nothing to remember
+            x.Cmp32Imm(R8, dataWordCount >> 2);
+            x.PatchRel32(x.JgRel32Placeholder(), decideInFull);          // would wrap the ring
+            Payload();
+            x.Lea64BaseIndexScale4(RDX, R14, RDX);
+            x.Mov32(R8, Shape, SpillVectors - SpillShape);
+            x.Mov32(R9, Shape, SpillWl - SpillShape);
+            x.Mov32(RAX, Shape, SpillCl - SpillShape);
             x.Sub32RegReg(RAX, R9);
             x.Shl32Imm(RAX, 4);
             x.MovMem64(RBP, 0x20, RAX);                                  // fifth argument: skip bytes
-            x.Mov64(RAX, RBP, SpillKernel);
-            x.CallReg(RAX);
-            written.Add(x.JmpRel32Placeholder());
+            x.CallMem(Shape, SpillKernel - SpillShape);
+            writtenPlain.Add(x.JmpRel32Placeholder());
 
             // -- widened (CL == WL): the payload as four 32-bit lanes a vector, then MODE or the
             //    mask -- the managed narrow-MODE and masked-blend paths, and the generic decoder's
             //    values (V3-16's W rule included) --
-            x.PatchRel32(toWidenedKind, x.Position);
             Label(x, "widened");
-            EmitWidenedUnpack(x, state, written, dataWordMask);
+            EmitWidenedUnpack(x, writtenPlain, dataWordMask);
 
             // -- the generic decoder --
-            x.PatchRel32(toGenericKind, x.Position);
+            Handler(x, HandlerGeneric);
             Label(x, "generic setup");
             EmitGenericUnpack(x, written, dataWordMask, dataQwordMask);
 
@@ -1069,17 +1295,17 @@ namespace PX86.PS2Emulator.HWController
                 x.PatchRel32(w, x.Position);
 
             // V4-32 under MODE 3 leaves ROW holding the last vector written.
-            x.Mov32(RAX, RBX, Off(nameof(VifRuntimeState.PendingCommandCode)));
-            x.Cmp32Imm(RAX, 0x6C);
+            x.CmpMem32Imm8(Shape, SpillMode - SpillShape, 3);
             int noRow = x.JnzRel32Placeholder();
-            x.Mov32(RAX, RBX, St.Mode);
-            x.Cmp32Imm(RAX, 3);
+            x.Mov32(RAX, RBP, SpillCommand);
+            x.And32Imm(RAX, 0x7F000000);
+            x.Cmp32Imm(RAX, 0x6C000000);
             int noRow2 = x.JnzRel32Placeholder();
-            x.Mov32(RAX, RBP, SpillCl);
-            x.Mov32(RDX, RBP, SpillWl);
+            x.Mov32(RAX, Shape, SpillCl - SpillShape);
+            x.Mov32(RDX, Shape, SpillWl - SpillShape);
             x.Cmp32RegReg(RAX, RDX);
             int noRow3 = x.JnzRel32Placeholder();
-            x.Mov32(RCX, RBP, SpillVectors);
+            x.Mov32(RCX, Shape, SpillVectors - SpillShape);
             x.Shl32Imm(RCX, 2);                                          // last vector at payload word (n-1)*4
             x.Add32RegReg(RCX, RDI);
             x.Add32Imm(RCX, -3);                                         // + 1 (command) - 4
@@ -1091,11 +1317,14 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(noRow, x.Position);
             x.PatchRel32(noRow2, x.Position);
             x.PatchRel32(noRow3, x.Position);
+            foreach (int w in writtenPlain)
+                x.PatchRel32(w, x.Position);
 
-            x.Mov32(RDX, RBP, SpillWords);
-            x.Add32RegReg(RDI, RDX);
-            x.Add32Imm(RDI, 1);
-            toLoop.Add(x.JmpRel32Placeholder());
+            x.Mov32(RDX, Shape, SpillWords - SpillShape);
+            x.Lea32BaseIndexDisp(RDI, RDI, RDX, 1);
+            x.CmpMem32Imm8(RBP, SpillIBit, -1);
+            toLoop.Add(x.JnzRel32Placeholder());                         // the I bit's tail first
+            EmitDispatch();
 
             foreach (int j in toLoop)
                 x.PatchRel32(j, loop);
@@ -1104,6 +1333,7 @@ namespace PX86.PS2Emulator.HWController
             // ProcessCommand open it, and the parser returns past its header (the payload is
             // the managed parser's, or a later transfer's). Not for the open-UNPACK entry. ----
             x.PatchRel32(payloadPastEnd, x.Position);
+            x.PatchRel32(openKnown, x.Position);
             Label(x, "unpack open");
             x.CmpMem32Imm8(RBP, SpillOpenUnpack, 0);
             exits.Add(x.JnzRel32Placeholder());
@@ -1141,6 +1371,7 @@ namespace PX86.PS2Emulator.HWController
             Label(x, "exit");
             foreach (int j in exits)
                 x.PatchRel32(j, exit);
+            EmitFlush(x);
             // A command with the I bit that this call took (the index is past it): its tail,
             // as at the transfer's end. One it did not take is the managed parser's, whole.
             {
@@ -1167,12 +1398,12 @@ namespace PX86.PS2Emulator.HWController
             foreach (int j in iBitSites) x.PatchRel32(j, x.Position);
             {
                 x.Mov32(RDX, RBX, Off(nameof(VifRuntimeState.Err)));
-                x.Test32Imm(RDX, 1);
-                x.PatchRel32(x.JnzRel32Placeholder(), afterIBit);
-                x.MovMem32(RBP, SpillIBit, RDI);
                 x.MovReg32Reg32(RCX, RAX);
                 x.Shr32Imm(RCX, 24);
                 x.And32Imm(RCX, 0x7F);
+                x.Test32Imm(RDX, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), commandDecoded);   // masked: as without it
+                x.MovMem32(RBP, SpillIBit, RDI);
                 x.MovReg32Imm32(RDX, 1);
                 var payload = new System.Collections.Generic.List<int>();
                 foreach (int c in new[] { 0x20, 0x30, 0x31, 0x4A, 0x50, 0x51 })
@@ -1185,7 +1416,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Xor32RegReg(RDX, RDX);
                 foreach (int j in payload) x.PatchRel32(j, x.Position);
                 x.MovMem32(RBP, SpillIBitPayload, RDX);
-                x.PatchRel32(x.JmpRel32Placeholder(), afterIBit);
+                x.PatchRel32(x.JmpRel32Placeholder(), eager);
             }
             int iBitTail = x.Position;
             Label(x, "i bit");
@@ -1210,8 +1441,8 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Reg64(RBP, X64Reg.RSP);
             x.Mov64(RAX, RBP, FrameBytes + 8 * 8 + 0x28);
             x.MovMem64(RBP, SpillSlots, RAX);
+            EmitSlotSource(x);
             x.MovReg64Reg64(RSI, RCX);
-            x.MovReg32Reg32(R13, RDX);
             x.MovReg32Reg32(R12, R8);
             x.MovReg32Reg32(RDI, R9);
             x.Sub32Imm(RDI, 1);                                           // the header's word
@@ -1219,6 +1450,7 @@ namespace PX86.PS2Emulator.HWController
             x.MovReg64Imm64(R14, dataBase);
             x.MovMem32Imm32(RBP, SpillOpenUnpack, 1);
             x.MovMem32Imm32(RBP, SpillRetryHeld, 0);
+            x.MovMem64Imm32(RBP, SpillLastUnpack, -1);
             x.MovMem32Imm32(RBP, SpillIBit, -1);
             x.CmpMem64Imm8(RBP, SpillSlots, 0);
             openExits.Add(x.JnzRel32Placeholder());
@@ -1250,7 +1482,6 @@ namespace PX86.PS2Emulator.HWController
             x.And32Imm(RCX, 0x7F);
             x.Cmp32Imm(RCX, 0x60);
             openExits.Add(x.JlRel32Placeholder());
-            EmitSlot(x, R15, RDI, 0, R10);
             x.PatchRel32(x.JmpRel32Placeholder(), unpackDecide);
             foreach (int j in openExits)
                 x.PatchRel32(j, exit);
@@ -1270,9 +1501,10 @@ namespace PX86.PS2Emulator.HWController
             x.Xor32RegReg(RDI, RDI);
             x.MovMem32Imm32(RBP, SpillOpenUnpack, 0);
             x.MovMem32Imm32(RBP, SpillRetryHeld, 1);
+            x.MovMem64Imm32(RBP, SpillLastUnpack, -1);
             x.MovMem32Imm32(RBP, SpillIBit, -1);
             x.MovReg32Reg32(RAX, RCX);
-            if (vuSyncBlock >= 0)
+            if (vuSync)
             {
                 x.Test32Imm(RAX, unchecked((int)0x80000000u));
                 int retryDeclined = x.JnzRel32Placeholder();
@@ -1280,14 +1512,14 @@ namespace PX86.PS2Emulator.HWController
                 x.Shr32Imm(RCX, 24);
                 x.And32Imm(RCX, 0x7F);
                 var retryOwned = new System.Collections.Generic.List<int>();
-                foreach (int cmd in new[] { 0x14, 0x15, 0x17, 0x13, 0x11, 0x10 })
+                foreach (int cmd in vuSyncCommands)
                 {
                     x.Cmp32Imm(RCX, cmd);
                     retryOwned.Add(x.JeRel32Placeholder());
                 }
                 x.PatchRel32(retryDeclined, x.Position);
                 x.PatchRel32(x.JmpRel32Placeholder(), exit);
-                foreach (int j in retryOwned) x.PatchRel32(j, vuSyncBlock);
+                for (int i = 0; i < retryOwned.Count; i++) x.PatchRel32(retryOwned[i], vuSyncBlocks[i]);
             }
             else
                 x.PatchRel32(x.JmpRel32Placeholder(), exit);
@@ -1298,7 +1530,7 @@ namespace PX86.PS2Emulator.HWController
                 // Each command's handler: where its compare's jump was patched to (the first
                 // compare that matches wins, as in the chain), the chain's exit otherwise.
                 for (int c = 0; c < 128; c++)
-                    dispatchTable[c] = (long)code + dispatchDefault;
+                    eagerTable[c] = (long)code + dispatchDefault;
                 var seen = new bool[128];
                 foreach (var (lo, hi, patch) in dispatchCases)
                 {
@@ -1307,10 +1539,16 @@ namespace PX86.PS2Emulator.HWController
                     {
                         if (seen[c]) continue;
                         seen[c] = true;
-                        dispatchTable[c] = target;
+                        eagerTable[c] = target;
                     }
                 }
+                for (int c = 0; c < 128; c++)
+                    dispatchTable[c] = plain.TryGetValue(c, out int at) ? (long)code + at
+                        : c >= 0x60 && IsValidVifCode(c) ? (long)code + unpackDecide : (long)code + eager;
             }
+            foreach ((int index, int offset) in parserHandlers)
+                handlers[index] = (long)code + offset;
+            parserHandlers = null;
             parserLabels.Sort((a, b) => a.Offset.CompareTo(b.Offset));
             JITx86ExecutableMemory.NameRegionLabels(code, $"VIF{id} parser",
                 parserLabels.ConvertAll(l => l.Name).ToArray(), parserLabels.ConvertAll(l => l.Offset).ToArray());
@@ -1326,7 +1564,7 @@ namespace PX86.PS2Emulator.HWController
         // then one pass writing VU memory: MODE 1 adds ROW, MODE 2 accumulates into ROW and
         // writes it, MODE 3 writes the value and leaves it in ROW; masked, each lane takes its
         // value (+ ROW under MODE 1), ROW, COL or nothing by the mask row of its write cycle
-        // (rows past three reuse row three). XMM0-XMM4 only.
+        // (rows past three reuse row three). XMM0-XMM5 only.
         // Fill (CL < WL) through the widened path: formats whose components are whole words
         // (S-32, V2-32, V3-32), so a fill slot past the payload reads a zero vector; V4-32 reads
         // its payload in place and is left to the generic decoder. ECX = the command.
@@ -1499,46 +1737,35 @@ namespace PX86.PS2Emulator.HWController
             toWidened.Add(x.JmpRel32Placeholder());
         }
 
-        private static void EmitWidenedUnpack(X64Emitter x, VifRuntimeState* state,
+        private static void EmitWidenedUnpack(X64Emitter x,
             System.Collections.Generic.List<int> written, int dataWordMask)
         {
             int widenOff = Off(nameof(VifRuntimeState.UnpackWiden));
             int rowsOff = Off(nameof(VifRuntimeState.NativeMaskRows));
             int keyOff = Off(nameof(VifRuntimeState.NativeMaskKey));
-            int alignedOff = Off(nameof(VifRuntimeState.UnpackStartAligned));
 
-            // RCX = the payload.
-            x.MovReg32Reg32(RCX, RDI);
-            x.Shl64Imm(RCX, 2);
-            x.Add64RegReg(RCX, RSI);
-            x.Add64Imm(RCX, 4);
-            x.Mov32(RAX, RBP, SpillCommand);
-            x.Shr32Imm(RAX, 24);
-            x.And32Imm(RAX, 0x6F);                                       // the format, mask bit off
-            x.Cmp32Imm(RAX, 0x6C);
-            int sourceReady = x.JeRel32Placeholder();
-            x.MovReg64Reg64(RDX, RBX);
-            x.Add64Imm(RDX, widenOff);
-            x.Cmp32Imm(RAX, 0x69);
-            int v316 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, 0x68);
-            int v332 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, 0x6A);
-            int v38 = x.JeRel32Placeholder();
-            x.Cmp32Imm(RAX, 0x6F);
-            int v45 = x.JeRel32Placeholder();
-            x.Mov32(R8, RBP, SpillSourceVectors);
-            x.Mov64(RAX, RBP, SpillKernel);
-            x.CallReg(RAX);
+            // RCX = the payload, RDX = where it is widened to.
+            void Start(int index)
+            {
+                Handler(x, HandlerWiden + index);
+                x.Lea64BaseIndexScale4(RCX, RSI, RDI);
+                x.Add64Imm(RCX, 4);
+                if (index != 0) x.Lea64(RDX, RBX, widenOff);
+            }
+            Start(0);                                                    // V4-32: read in place
+            x.JmpMem(Shape, SpillAfter - SpillShape);
+            Start(5);
+            x.Mov32(R8, Shape, SpillSourceVectors - SpillShape);
+            x.CallMem(Shape, SpillKernel - SpillShape);
             int widenedDone = x.JmpRel32Placeholder();
 
             // V3-32: X Y Z the vector's three payload words, W the next word (3n + 3) -- zero
             // when n's parity differs from the start alignment's (aligned clamped to 1..4,
             // else 4) or that word is past the payload: the generic decoder's ShouldZeroV3W
             // and PeekBits, and the unmasked fast path's rule (Unit/Commands/Unpack.cs).
-            x.PatchRel32(v332, x.Position);
-            x.Mov32(R9, RBP, SpillSourceVectors);
-            x.Mov32(R11, RBX, alignedOff);
+            Start(1);
+            x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
+            x.Lea32(R11, R15, 1);
             x.MovReg32Reg32(RAX, R11);
             x.Add32Imm(RAX, -1);
             x.Cmp32Imm(RAX, 3);
@@ -1591,9 +1818,9 @@ namespace PX86.PS2Emulator.HWController
             // the payload's fourth byte (always inside the word-rounded payload): the generic
             // decoder's ShouldZeroV3W (consumed + 1 == aligned & 1) and PeekBits. The last
             // vector's three bytes are read without the byte past them.
-            x.PatchRel32(v38, x.Position);
-            x.Mov32(R9, RBP, SpillSourceVectors);
-            x.Mov32(R10, RBP, SpillWords);
+            Start(3);
+            x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
+            x.Mov32(R10, Shape, SpillWords - SpillShape);
             x.Shl32Imm(R10, 2);                                          // payload bytes
             x.Xor32RegReg(R8, R8);
             x.Mov32(RAX, RBP, SpillCommand);
@@ -1630,7 +1857,7 @@ namespace PX86.PS2Emulator.HWController
             }
             foreach (int j in v38Done) x.PatchRel32(j, x.Position);
             // The first vector's W.
-            x.Mov32(RAX, RBX, alignedOff);
+            x.Lea32(RAX, R15, 1);
             x.Add32Imm(RAX, -1);
             x.Cmp32Imm(RAX, 3);
             int v38Even = x.JaRel32Placeholder();                        // out of range: 4
@@ -1651,8 +1878,8 @@ namespace PX86.PS2Emulator.HWController
             int v38Out = x.JmpRel32Placeholder();
 
             // V4-5: one halfword a vector, X Y Z the 5-bit fields << 3, W bit 15 >> 8.
-            x.PatchRel32(v45, x.Position);
-            x.Mov32(R9, RBP, SpillSourceVectors);
+            Start(4);
+            x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
             x.Xor32RegReg(R8, R8);
             int v45Top = x.Position;
             x.Movzx32FromMem16(RAX, RCX, 0);
@@ -1669,11 +1896,11 @@ namespace PX86.PS2Emulator.HWController
 
             // V3-16: X Y Z from the payload, W the next component on the vectors the rule keeps
             // (odd n = i + 1; even n unless ((n >> 2) + 5 - aligned) & 3 == 0), zero past the payload.
-            x.PatchRel32(v316, x.Position);
-            x.Mov32(R9, RBP, SpillSourceVectors);
-            x.Mov32(R10, RBP, SpillWords);
+            Start(2);
+            x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
+            x.Mov32(R10, Shape, SpillWords - SpillShape);
             x.Shl32Imm(R10, 2);
-            x.Mov32(R11, RBX, alignedOff);
+            x.Lea32(R11, R15, 1);
             x.Xor32RegReg(R8, R8);
             x.Mov32(RAX, RBP, SpillCommand);
             x.Test32Imm(RAX, 0x4000);
@@ -1695,7 +1922,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Shl64Imm(R9, 32);
                 x.Or64RegReg(RAX, R9);
                 x.MovqXmmFromReg64(0, RAX);
-                x.Mov32(R9, RBP, SpillSourceVectors);
+                x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
                 x.PatchRel32(loaded, x.Position);
                 if (zx == 1) x.Pmovzxwd(0, 0); else x.Pmovsxwd(0, 0);
                 x.MovReg32Reg32(RAX, R8);
@@ -1725,28 +1952,17 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(v38Out, x.Position);
             x.PatchRel32(v45Out, x.Position);
             x.PatchRel32(widenedDone, x.Position);
-            x.MovReg64Reg64(RCX, RBX);
-            x.Add64Imm(RCX, widenOff);
-            x.PatchRel32(sourceReady, x.Position);
-
-            // SpillSkip = CL - WL in skip mode, else 0.
-            x.Mov32(RAX, RBP, SpillCl);
-            x.Sub32(RAX, RBP, SpillWl);
-            int skipSet = x.JgRel32Placeholder();
-            x.Xor32RegReg(RAX, RAX);
-            x.PatchRel32(skipSet, x.Position);
-            x.MovMem32(RBP, SpillSkip, RAX);
+            x.Lea64(RCX, RBX, widenOff);
+            x.JmpMem(Shape, SpillAfter - SpillShape);
 
             // Fill (CL < WL): the widened source vectors in output order, in place from the
             // last output down (each reads a source index at or below its own). Output n of
             // group g = n / WL, phase p = n % WL takes source g * CL + min(p, CL): a fill slot
             // the NEXT unread vector, which past the payload is the zero vector (whole-word
             // formats only reach here). The 1:1 stores below then write them contiguously.
-            x.Mov32(RAX, RBP, SpillCl);
-            x.Cmp32(RAX, RBP, SpillWl);
-            int noFill = x.JaeRel32Placeholder();
-            x.Mov32(R9, RBP, SpillSourceVectors);
-            x.Cmp32(R9, RBP, SpillVectors);
+            Handler(x, HandlerFill);
+            x.Mov32(R9, Shape, SpillSourceVectors - SpillShape);
+            x.Cmp32(R9, Shape, SpillVectors - SpillShape);
             int noZeroVector = x.JaeRel32Placeholder();
             x.MovReg32Reg32(RAX, R9);
             x.Shl64Imm(RAX, 4);
@@ -1758,7 +1974,7 @@ namespace PX86.PS2Emulator.HWController
             // vector just placed there (XMM0). The rest of the outputs get it directly.
             x.Cmp32Imm(R9, 0);
             int someSource = x.JnzRel32Placeholder();
-            x.Mov32(R8, RBP, SpillVectors);
+            x.Mov32(R8, Shape, SpillVectors - SpillShape);
             x.MovReg64Reg64(RAX, RBX);
             int zeroTop = x.Position;
             x.Add32Imm(R8, -1);
@@ -1769,15 +1985,15 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(x.JmpRel32Placeholder(), zeroTop);
             x.PatchRel32(someSource, x.Position);
             // R8D output, R9D its group, R10D its phase, R11D CL.
-            x.Mov32(R8, RBP, SpillVectors);
+            x.Mov32(R8, Shape, SpillVectors - SpillShape);
             x.Add32Imm(R8, -1);
             x.MovReg32Reg32(RAX, R8);
             x.Xor32RegReg(RDX, RDX);
-            x.Mov32(RCX, RBP, SpillWl);
+            x.Mov32(RCX, Shape, SpillWl - SpillShape);
             x.Code.Add(0xF7); x.Code.Add(0xF1);                          // div ecx: EAX group, EDX phase
             x.MovReg32Reg32(R9, RAX);
             x.MovReg32Reg32(R10, RDX);
-            x.Mov32(R11, RBP, SpillCl);
+            x.Mov32(R11, Shape, SpillCl - SpillShape);
             int fillTop = x.Position;
             x.MovReg32Reg32(RAX, R10);
             x.Cmp32RegReg(RAX, R11);
@@ -1798,7 +2014,7 @@ namespace PX86.PS2Emulator.HWController
             x.Add32Imm(R10, -1);
             x.Cmp32Imm(R10, 0);
             x.PatchRel32(x.JgeRel32Placeholder(), fillTop);
-            x.Mov32(R10, RBP, SpillWl);
+            x.Mov32(R10, Shape, SpillWl - SpillShape);
             x.Add32Imm(R10, -1);
             x.Add32Imm(R9, -1);
             x.PatchRel32(x.JmpRel32Placeholder(), fillTop);
@@ -1806,218 +2022,170 @@ namespace PX86.PS2Emulator.HWController
             x.PatchRel32(zeroFilled, x.Position);
             x.MovReg64Reg64(RCX, RBX);
             x.Add64Imm(RCX, widenOff);
-            x.PatchRel32(noFill, x.Position);
-
-            // RCX = the widened vectors. R8D vector, R9D vectors, R10D destination word base.
-            // Skip mode (CL > WL): the destination vector steps by one a vector and by CL - WL
-            // more after every WL. R11D is the write cycle, and each wrap moves the word base
-            // R10D on by (CL - WL) * 4: the destination stays R8D * 4 + R10D, all in registers.
-            bool skip = false;
-            void SkipWrap()
+            // Contiguous now: written as a 1:1 UNPACK is.
+            x.Mov32(RAX, RBP, SpillCommand);
+            x.Test32Imm(RAX, 0x10000000);                                // CMD bit 4: masked
+            int fillMasked = x.JnzRel32Placeholder();
+            x.Mov32(RAX, Shape, SpillMode - SpillShape);
+            var fillModes = new int[4];
+            for (int mode = 0; mode < 4; mode++)
             {
-                x.Mov32(RAX, RBP, SpillSkip);
-                x.Shl32Imm(RAX, 2);
-                x.Add32RegReg(R10, RAX);
-            }
-            void Destination()
-            {
-                x.MovReg32Reg32(RDX, R8);
-                x.Shl32Imm(RDX, 2);
-                x.Add32RegReg(RDX, R10);
-                x.And32Imm(RDX, dataWordMask);
-                x.Shl64Imm(RDX, 2);
-                x.Add64RegReg(RDX, R14);
-            }
-            void StartSkip()
-            {
-                if (!skip)
-                    return;
-                x.Xor32RegReg(R11, R11);
-            }
-            // masked: the loop body keeps the write cycle itself (and wraps the base there).
-            void Next(int top, bool masked = false)
-            {
-                if (skip && !masked)
-                {
-                    x.Add32Imm(R11, 1);
-                    x.Cmp32(R11, RBP, SpillWl);
-                    int inCycle = x.JbRel32Placeholder();
-                    x.Xor32RegReg(R11, R11);
-                    SkipWrap();
-                    x.PatchRel32(inCycle, x.Position);
-                }
-                x.Add64Imm(RCX, 16);
-                x.Add32Imm(R8, 1);
-                x.Cmp32RegReg(R8, R9);
-                x.PatchRel32(x.JbRel32Placeholder(), top);
+                x.Cmp32Imm(RAX, mode);
+                fillModes[mode] = x.JeRel32Placeholder();
             }
 
-            x.CmpMem32Imm8(RBP, SpillSkip, 0);
-            int skipStores = x.JnzRel32Placeholder();
+            // RCX = the widened vectors. R8D vectors left, R10D the destination byte. In skip mode
+            // (CL > WL) R9D is WL, R11D what is left of the write cycle and EAX the bytes a
+            // cycle's end skips. MODE 2 and 3 leave ROW as their last vector left it.
             for (int pass = 0; pass < 2; pass++)
             {
-                skip = pass == 1;
-                if (skip)
-                    x.PatchRel32(skipStores, x.Position);
-                x.Mov32(RAX, RBP, SpillCommand);
-                x.Test32Imm(RAX, 0x10000000);                               // CMD bit 4: masked
-                int masked = x.JnzRel32Placeholder();
-
-                x.MovdquLoad(1, RBX, St.Row);
-                x.Xor32RegReg(R8, R8);
-                x.Mov32(R9, RBP, SpillVectors);
-                x.Mov32(R10, RBP, SpillWordIndex);
-                StartSkip();
-                x.Mov32(RAX, RBP, SpillMode);
-                var modeLoops = new int[4];
-                x.Cmp32Imm(RAX, 1); int m1 = x.JeRel32Placeholder();
-                x.Cmp32Imm(RAX, 2); int m2 = x.JeRel32Placeholder();
-                x.Cmp32Imm(RAX, 3); int m3 = x.JeRel32Placeholder();
+                bool skip = pass == 1;
                 for (int mode = 0; mode < 4; mode++)
                 {
-                    if (mode == 1) x.PatchRel32(m1, x.Position);
-                    if (mode == 2) x.PatchRel32(m2, x.Position);
-                    if (mode == 3) x.PatchRel32(m3, x.Position);
-                    if (mode < 2)
+                    Handler(x, HandlerWrite + pass * 5 + 1 + mode);
+                    if (!skip) x.PatchRel32(fillModes[mode], x.Position);
+                    if (mode != 0) x.MovdquLoad(1, RBX, St.Row);
+                    x.Mov32(R8, Shape, SpillVectors - SpillShape);
+                    x.Mov32(R10, RBP, SpillWordIndex);
+                    x.Shl32Imm(R10, 2);
+                    if (skip)
                     {
-                        // R8D vectors left, R10D the destination byte, R9D WL and R11D what is
-                        // left of the write cycle, EAX the bytes a cycle's end skips.
-                        x.MovReg32Reg32(R8, R9);
-                        x.Shl32Imm(R10, 2);
-                        if (skip)
-                        {
-                            x.Mov32(R9, RBP, SpillWl);
-                            x.MovReg32Reg32(R11, R9);
-                            x.Mov32(RAX, RBP, SpillSkip);
-                            x.Shl32Imm(RAX, 4);
-                        }
-                        int plainTop = x.Position;
-                        x.MovdquLoad(0, RCX, 0);
-                        x.Add64Imm(RCX, 16);
-                        if (mode == 1) x.Paddd(0, 1);
-                        x.MovdquStoreBaseIndex(R14, R10, 0);
-                        x.Add32Imm(R10, 16);
-                        if (skip)
-                        {
-                            x.Sub32Imm(R11, 1);
-                            int inCycle = x.JnzRel32Placeholder();
-                            x.MovReg32Reg32(R11, R9);
-                            x.Add32RegReg(R10, RAX);
-                            x.PatchRel32(inCycle, x.Position);
-                        }
-                        x.And32Imm(R10, dataWordMask * 4 + 3);
-                        x.Sub32Imm(R8, 1);
-                        x.PatchRel32(x.JnzRel32Placeholder(), plainTop);
-                        written.Add(x.JmpRel32Placeholder());
-                        continue;
+                        x.Mov32(R9, Shape, SpillWl - SpillShape);
+                        x.MovReg32Reg32(R11, R9);
+                        x.Mov32(RAX, Shape, SpillCl - SpillShape);
+                        x.Sub32RegReg(RAX, R9);
+                        x.Shl32Imm(RAX, 4);
                     }
                     int top = x.Position;
-                    Destination();
                     x.MovdquLoad(0, RCX, 0);
-                    if (mode == 2) { x.Paddd(1, 0); x.MovdquStore(RDX, 0, 1); }
-                    else { x.MovdquStore(RDX, 0, 0); x.MovdquReg(1, 0); }
-                    Next(top);
-                    x.MovdquStore(RBX, St.Row, 1);
+                    x.Add64Imm(RCX, 16);
+                    if (mode == 1) x.Paddd(0, 1);
+                    if (mode == 2) x.Paddd(1, 0);
+                    x.MovdquStoreBaseIndex(R14, R10, (byte)(mode == 2 ? 1 : 0));
+                    if (mode == 3) x.MovdquReg(1, 0);
+                    x.Add32Imm(R10, 16);
+                    if (skip)
+                    {
+                        x.Sub32Imm(R11, 1);
+                        int inCycle = x.JnzRel32Placeholder();
+                        x.MovReg32Reg32(R11, R9);
+                        x.Add32RegReg(R10, RAX);
+                        x.PatchRel32(inCycle, x.Position);
+                    }
+                    x.And32Imm(R10, dataWordMask * 4 + 3);
+                    x.Sub32Imm(R8, 1);
+                    x.PatchRel32(x.JnzRel32Placeholder(), top);
+                    if (mode >= 2) x.MovdquStore(RBX, St.Row, 1);
                     written.Add(x.JmpRel32Placeholder());
                 }
 
                 // Masked: the four mask rows' lane tables, then the blend. The tables are a
                 // function of MASK, ROW and COL alone: kept while those match the copy they
                 // were built from (NativeMaskKey), rebuilt otherwise.
-                x.PatchRel32(masked, x.Position);
-                var rebuild = new System.Collections.Generic.List<int>();
-                for (int k = 0; k < 4; k++)
-                {
-                    x.Mov32(RAX, RBX, St.Row + k * 4);
-                    x.Cmp32(RAX, RBX, keyOff + k * 4);
-                    rebuild.Add(x.JnzRel32Placeholder());
-                    x.Mov32(RAX, RBX, St.Col + k * 4);
-                    x.Cmp32(RAX, RBX, keyOff + 16 + k * 4);
-                    rebuild.Add(x.JnzRel32Placeholder());
-                }
-                x.Mov32(RAX, RBX, St.Mask);
-                x.Cmp32(RAX, RBX, keyOff + 32);
-                rebuild.Add(x.JnzRel32Placeholder());
+                Handler(x, HandlerWrite + pass * 5);
+                Label(x, skip ? "masked skip" : "masked");
+                if (!skip) x.PatchRel32(fillMasked, x.Position);
+                x.MovdquLoad(3, RBX, St.Row);
+                x.MovdquLoad(5, RBX, St.Col);
+                x.Mov32(R9, RBX, St.Mask);
+                x.MovdquLoad(0, RBX, keyOff);
+                x.MovdquLoad(1, RBX, keyOff + 16);
+                x.Pcmpeqd(0, 3);
+                x.Pcmpeqd(1, 5);
+                x.PandXmm(0, 1);
+                x.Pmovmskb(RAX, 0);
+                x.Xor32Imm(RAX, 0xFFFF);
+                x.MovReg32Reg32(RDX, R9);
+                x.Xor32(RDX, RBX, keyOff + 32);
+                x.Or32RegReg(RAX, RDX);
+                int otherKey = x.JnzRel32Placeholder();
                 x.CmpMem32Imm8(RBX, keyOff + 36, 0);
-                rebuild.Add(x.JeRel32Placeholder());
-                int tablesBuilt = x.JmpRel32Placeholder();
-                foreach (int r in rebuild) x.PatchRel32(r, x.Position);
+                int tablesBuilt = x.JnzRel32Placeholder();
+                x.PatchRel32(otherKey, x.Position);
+                x.MovdquStore(RBX, keyOff, 3);
+                x.MovdquStore(RBX, keyOff + 16, 5);
+                x.MovMem32(RBX, keyOff + 32, R9);
+                x.MovMem32Imm32(RBX, keyOff + 36, 1);
+                x.MovReg64Imm64(R11, (long)parserConstants + 16);
+                x.MovdXmmFromReg32(2, R9);
+                x.Pshufd(2, 2, 0);                                       // MASK in every lane
                 for (int row = 0; row < 4; row++)
                 {
-                    for (int lane = 0; lane < 4; lane++)
-                    {
-                        int t = rowsOff + row * 48 + lane * 4;
-                        x.Mov32(RAX, RBX, St.Mask);
-                        int shift = row * 8 + lane * 2;
-                        if (shift != 0) x.Shr32Imm(RAX, (byte)shift);
-                        x.And32Imm(RAX, 3);
-                        x.Xor32RegReg(RDX, RDX);
-                        x.Cmp32Imm(RAX, 0);
-                        x.SetccReg8(0x94, RDX);                              // value lane
-                        x.Neg32(RDX);
-                        x.MovMem32(RBX, t, RDX);
-                        x.Xor32RegReg(RDX, RDX);
-                        x.Mov32(R8, RBX, St.Row + lane * 4);
-                        x.Cmp32Imm(RAX, 1);
-                        x.Cmove32RegReg(RDX, R8);                            // ROW
-                        x.Mov32(R8, RBX, St.Col + row * 4);
-                        x.Cmp32Imm(RAX, 2);
-                        x.Cmove32RegReg(RDX, R8);                            // COL
-                        x.MovMem32(RBX, t + 16, RDX);
-                        x.Xor32RegReg(RDX, RDX);
-                        x.Cmp32Imm(RAX, 3);
-                        x.SetccReg8(0x95, RDX);                              // written
-                        x.Neg32(RDX);
-                        x.MovMem32(RBX, t + 32, RDX);
-                    }
+                    int table = rowsOff + row * 48, bits = row * 48;
+                    x.MovdquLoad(0, R11, bits);
+                    x.PandXmm(0, 2);                                     // the row's four codes, in place
+                    x.PxorXmm(1, 1);
+                    x.Pcmpeqd(1, 0);
+                    x.MovdquStore(RBX, table, 1);                        // code 0: value lane
+                    x.MovdquLoad(1, R11, bits + 16);
+                    x.Pcmpeqd(1, 0);
+                    x.PandXmm(1, 3);                                     // code 1: ROW
+                    x.MovdquLoad(4, R11, bits + 32);
+                    x.Pcmpeqd(4, 0);
+                    x.Pshufd(5, 5, 0x39);                                // COL turned: this row's in lane 3
+                    x.MovdquStore(RBX, table + 32, 5);
+                    x.Pshufd(5, 5, 0xFF);
+                    x.PandXmm(4, 5);                                     // code 2: COL
+                    x.PorXmm(1, 4);
+                    x.MovdquStore(RBX, table + 16, 1);
+                    x.MovdquLoad(5, RBX, table + 32);
+                    x.MovdquLoad(1, R11, bits);
+                    x.Pcmpeqd(1, 0);
+                    x.Pcmpeqd(4, 4);
+                    x.PxorXmm(1, 4);
+                    x.MovdquStore(RBX, table + 32, 1);                   // code 3: not written
                 }
-                x.MovdquLoad(0, RBX, St.Row);
-                x.MovdquStore(RBX, keyOff, 0);
-                x.MovdquLoad(0, RBX, St.Col);
-                x.MovdquStore(RBX, keyOff + 16, 0);
-                x.Mov32(RAX, RBX, St.Mask);
-                x.MovMem32(RBX, keyOff + 32, RAX);
-                x.MovMem32Imm32(RBX, keyOff + 36, 1);
                 x.PatchRel32(tablesBuilt, x.Position);
                 // XMM1 = what MODE adds to a value lane: ROW under MODE 1, else nothing.
                 x.PxorXmm(1, 1);
-                x.CmpMem32Imm8(RBP, SpillMode, 1);
+                x.CmpMem32Imm8(Shape, SpillMode - SpillShape, 1);
                 int noAdd = x.JnzRel32Placeholder();
                 x.MovdquLoad(1, RBX, St.Row);
                 x.PatchRel32(noAdd, x.Position);
-                x.Xor32RegReg(R8, R8);
-                x.Mov32(R9, RBP, SpillVectors);
+                x.Mov32(R8, Shape, SpillVectors - SpillShape);
+                x.Mov32(R9, Shape, SpillWl - SpillShape);
                 x.Mov32(R10, RBP, SpillWordIndex);
-                x.Xor32RegReg(R11, R11);                                     // write cycle
-                StartSkip();
+                x.Shl32Imm(R10, 2);
+                if (skip)
+                {
+                    x.Mov32(RDX, Shape, SpillCl - SpillShape);
+                    x.Sub32RegReg(RDX, R9);
+                    x.Shl32Imm(RDX, 4);                                  // EDX = bytes a cycle's end skips
+                }
+                // R11D the write cycle, RAX the unit plus its mask row's offset (rows past
+                // three reuse row three). A lane not written is zero in both row tables.
+                x.Xor32RegReg(R11, R11);
+                x.MovReg64Reg64(RAX, RBX);
                 int maskTop = x.Position;
-                Destination();
-                x.MovReg32Reg32(RAX, R11);
-                x.Cmp32Imm(RAX, 3);
-                int rowInRange = x.JbeRel32Placeholder();
-                x.MovReg32Imm32(RAX, 3);
-                x.PatchRel32(rowInRange, x.Position);
-                x.Imul32RegRegImm32(RAX, RAX, 48);
-                x.Add64RegReg(RAX, RBX);
                 x.MovdquLoad(0, RCX, 0);
-                x.Paddd(0, 1);
                 x.MovdquLoad(2, RAX, rowsOff);
+                x.Paddd(0, 1);
                 x.PandXmm(0, 2);
-                x.MovdquLoad(2, RAX, rowsOff + 16);
-                x.PorXmm(0, 2);
+                x.MovdquLoad(4, RAX, rowsOff + 16);
+                x.PorXmm(0, 4);
                 x.MovdquLoad(2, RAX, rowsOff + 32);
-                x.PandXmm(0, 2);
-                x.MovdquLoad(3, RDX, 0);
+                x.MovdquLoadBaseIndex(3, R14, R10);
                 x.PandnXmm(2, 3);
                 x.PorXmm(0, 2);
-                x.MovdquStore(RDX, 0, 0);
+                x.MovdquStoreBaseIndex(R14, R10, 0);
+                x.Add64Imm(RCX, 16);
+                x.Add32Imm(R10, 16);
                 x.Add32Imm(R11, 1);
-                x.Cmp32(R11, RBP, SpillWl);
+                x.Cmp32RegReg(R11, R9);
                 int cycleOn = x.JbRel32Placeholder();
                 x.Xor32RegReg(R11, R11);
-                if (skip) SkipWrap();
+                x.MovReg64Reg64(RAX, RBX);
+                if (skip) x.Add32RegReg(R10, RDX);
+                int cycleWrapped = x.JmpRel32Placeholder();
                 x.PatchRel32(cycleOn, x.Position);
-                Next(maskTop, true);
+                x.Cmp32Imm(R11, 3);
+                int lastRow = x.JaRel32Placeholder();
+                x.Add64Imm(RAX, 48);
+                x.PatchRel32(lastRow, x.Position);
+                x.PatchRel32(cycleWrapped, x.Position);
+                x.And32Imm(R10, dataWordMask * 4 + 3);
+                x.Sub32Imm(R8, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), maskTop);
                 written.Add(x.JmpRel32Placeholder());
             }
         }
@@ -2036,6 +2204,14 @@ namespace PX86.PS2Emulator.HWController
         private static void EmitGenericUnpack(X64Emitter x, System.Collections.Generic.List<int> written,
             int dataWordMask, int dataQwordMask)
         {
+            // The shape on the frame (R13 is borrowed); the start's alignment where the loops read it.
+            for (int i = 0; i < 3; i++)
+            {
+                x.MovdquLoad(0, Shape, i * 16);
+                x.MovdquStore(RBP, SpillShape + i * 16, 0);
+            }
+            x.Lea32(RAX, R15, 1);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackStartAligned)), RAX);
             // Per-command values.
             x.MovReg32Reg32(RAX, RDI);
             x.Add32Imm(RAX, 1);
@@ -2097,7 +2273,6 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(RBP, SpillPlain, RCX);
 
             x.MovMem32(RBP, SpillSaveR12, R12);
-            x.MovMem32(RBP, SpillSaveR13, R13);
             x.MovMem32(RBP, SpillSaveR15, R15);
             x.Xor32RegReg(R12, R12);
             x.Xor32RegReg(R13, R13);
@@ -2110,8 +2285,10 @@ namespace PX86.PS2Emulator.HWController
             int[] formats = { 0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9, 0xA, 0xC, 0xD, 0xE, 0xF };
             var bodies = new System.Collections.Generic.List<(int Format, bool Zx, int Jump)>();
             var done = new System.Collections.Generic.List<int>();
-            x.Mov32(RAX, RBP, SpillFormat);
             x.Mov32(RDX, RBP, SpillCommand);
+            x.MovReg32Reg32(RAX, RDX);
+            x.Shr32Imm(RAX, 24);
+            x.And32Imm(RAX, 0x0F);                                       // the format
             x.Shr32Imm(RDX, 14);
             x.And32Imm(RDX, 1);
             foreach (int f in formats)
@@ -2526,7 +2703,7 @@ namespace PX86.PS2Emulator.HWController
             foreach (int d in done)
                 x.PatchRel32(d, x.Position);
             x.Mov32(R12, RBP, SpillSaveR12);
-            x.Mov32(R13, RBP, SpillSaveR13);
+            x.Lea64(Shape, RBP, SpillShape);
             x.Mov32(R15, RBP, SpillSaveR15);
             written.Add(x.JmpRel32Placeholder());
         }
@@ -2535,25 +2712,30 @@ namespace PX86.PS2Emulator.HWController
         // EAX = command, ECX = CMD, R15D = its qword slot. Clobbers EDX.
         private static void EmitDecode(X64Emitter x)
         {
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingCommand)), RAX);
-            x.MovReg32Reg32(RDX, RAX);
-            x.And32Imm(RDX, 0xFFFF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingImmediate)), RDX);
+            EmitCommandFields(x, RDX);
             x.MovReg32Reg32(RDX, RAX);
             x.Shr32Imm(RDX, 16);
             x.And32Imm(RDX, 0xFF);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingNum)), RDX);
             x.MovMem32(RBX, St.Num, RDX);
-            x.MovMem32(RBX, Off(nameof(VifRuntimeState.PendingCommandCode)), RCX);
-            x.MovMem32(RBX, St.Code, RAX);
-            x.MovMem32Imm32(RBX, St.GifWait, 0);
-            x.MovMem32Imm32(RBX, Off(nameof(VifRuntimeState.DirectGifWait)), 0);
+            x.MovMem64Imm32(RBX, St.GifWait, 0);                         // and DirectGifWait
             x.MovMem32(RBX, St.ActiveWordInQword, R15);
             x.MovReg32Reg32(RDX, R15);
             x.Add32Imm(RDX, 1);
             x.And32Imm(RDX, 3);
             x.MovMem32(RBX, St.StreamWordOffset, RDX);
             x.MovMem32Imm32(RBX, St.Vps, 0);
+        }
+
+        // CODE, and PendingCommand, PendingCommandCode, PendingImmediate and PendingNum in one
+        // store. EAX the command, ECX its code; clobbers scratch and XMM0.
+        private static void EmitCommandFields(X64Emitter x, X64Reg scratch)
+        {
+            x.MovdXmmFromReg32(0, RAX);
+            x.MovReg64Imm64(scratch, (long)parserConstants);
+            x.PshufbMem(0, scratch, 0);
+            x.Pinsrd(0, RCX, 1);
+            x.MovMem32(RBX, St.Code, RAX);
+            x.MovdquStore(RBX, Off(nameof(VifRuntimeState.PendingCommand)), 0);
         }
 
         // What ProcessPayloadWord leaves after a command's last payload word.
@@ -2571,26 +2753,99 @@ namespace PX86.PS2Emulator.HWController
             x.MovMem32(RBX, St.StreamWordOffset, RDX);
         }
 
-        // dst = the qword slot of word (index + add): its own slot byte when the caller
-        // passed them, else the transfer's pattern from startSlot. Clobbers scratch.
+        // dst = the qword slot of word (index + add). Clobbers scratch.
         private static void EmitSlot(X64Emitter x, X64Reg dst, X64Reg index, int add, X64Reg scratch)
         {
-            x.Mov64(scratch, RBP, SpillSlots);
-            x.Test64RegReg(scratch, scratch);
-            int pattern = x.JeRel32Placeholder();
-            x.MovReg32Reg32(dst, index);
             if (add != 0)
-                x.Add32Imm(dst, add);
-            x.Add64RegReg(scratch, dst);
-            x.Movzx32FromMem8(dst, scratch, 0);
-            int done = x.JmpRel32Placeholder();
-            x.PatchRel32(pattern, x.Position);
-            x.MovReg32Reg32(dst, R13);
-            x.Add32RegReg(dst, index);
-            if (add != 0)
-                x.Add32Imm(dst, add);
-            x.PatchRel32(done, x.Position);
+                x.Lea32(dst, index, add);
+            else
+                x.MovReg32Reg32(dst, index);
+            x.And32(dst, RBP, SpillSlotMask);
+            x.Mov64(scratch, RBP, SpillSlotBase);
+            x.Movzx32FromMem8BaseIndex(dst, scratch, dst);
             x.And32Imm(dst, 3);
+        }
+
+        // SpillSlotBase and SpillSlotMask from RAX (the caller's slot array, or null) and EDX (the
+        // transfer's first slot). Clobbers RAX, RDX, R10.
+        private static void EmitSlotSource(X64Emitter x)
+        {
+            x.MovReg32Imm32(R10, -1);
+            x.Test64RegReg(RAX, RAX);
+            int own = x.JnzRel32Placeholder();
+            x.And32Imm(RDX, 3);
+            x.MovReg64Imm64(RAX, (long)(parserConstants + SlotPattern));
+            x.Add64RegReg(RAX, RDX);
+            x.MovReg32Imm32(R10, 3);
+            x.PatchRel32(own, x.Position);
+            x.MovMem64(RBP, SpillSlotBase, RAX);
+            x.MovMem32(RBP, SpillSlotMask, R10);
+        }
+
+        // The unit's decode state as ProcessWord, ProcessCommand and the in-place UNPACK leave it
+        // after the commands noted since the last flush: the last UNPACK's own fields, then what
+        // every command writes, from the later of it and the last plain command. Before anything
+        // that reads or writes it: another handler, a stall, the return. Clobbers RAX, RCX, RDX,
+        // R8-R11 and XMM0.
+        private static void EmitFlush(X64Emitter x)
+        {
+            x.Mov32(R8, RBP, SpillLastPlain);
+            x.Mov32(R9, RBP, SpillLastUnpack);
+            x.Cmp32RegReg(R8, R9);
+            int nothing = x.JeRel32Placeholder();                        // equal only when both are -1
+            x.MovMem64Imm32(RBP, SpillLastUnpack, -1);
+            x.Test32RegReg(R9, R9);
+            int noUnpack = x.JccRel32Placeholder(0x88);
+            x.Mov32(R11, Shape, SpillWords - SpillShape);
+            x.MovReg32Reg32(RDX, R11);
+            x.Shl32Imm(RDX, 2);
+            x.MovMem32(RBX, St.UnpackPayloadBytes, RDX);
+            x.MovMem32(RBX, St.UnpackPayloadOffset, RDX);
+            x.Mov32(RDX, RBP, SpillWordIndex);
+            x.MovMem64(RBX, Off(nameof(VifRuntimeState.UnpackWordIndex)), RDX);       // and UnpackWordsRemaining
+            x.Mov64(RDX, Shape, SpillVectors - SpillShape);              // with SpillSourceVectors
+            x.MovMem64(RBX, Off(nameof(VifRuntimeState.UnpackVectorCount)), RDX);
+            x.Mov32(RAX, RBP, SpillCommand);
+            x.MovReg32Reg32(RDX, RAX);
+            x.Shr32Imm(RDX, 14);
+            x.And32Imm(RDX, 1);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackZeroExtend)), RDX);
+            EmitSlot(x, RDX, R9, 0, R10);
+            x.Add32Imm(RDX, 1);
+            x.MovMem32(RBX, Off(nameof(VifRuntimeState.UnpackStartAligned)), RDX);
+            x.MovMem32Imm32(RBX, St.PayloadIndex, 0);
+            x.MovMem64Imm32(RBX, Off(nameof(VifRuntimeState.MpgWordsRemaining)), 0);  // and PendingUnpack
+            x.Add32RegReg(R11, R9);                                      // its last payload word
+            x.Xor32RegReg(R10, R10);                                     // NUM: all taken
+            x.Cmp32RegReg(R9, R8);
+            int unpackLast = x.JgRel32Placeholder();
+            x.PatchRel32(noUnpack, x.Position);
+            x.MovReg32Reg32(R11, R8);
+            x.Mov32(RAX, RBP, SpillPlainCommand);
+            x.MovReg32Reg32(R10, RAX);
+            x.Shr32Imm(R10, 16);
+            x.MovReg32Reg32(RCX, R10);
+            x.And32Imm(R10, 0xFF);
+            x.And32Imm(RCX, 0x7F00);
+            x.Cmp32Imm(RCX, 0x2000);
+            int noPayload = x.JnzRel32Placeholder();
+            x.Add32Imm(R11, 1);                                          // STMASK: past its word
+            x.Xor32RegReg(R10, R10);
+            x.PatchRel32(noPayload, x.Position);
+            x.PatchRel32(unpackLast, x.Position);
+            x.MovMem32(RBX, St.Num, R10);
+            x.MovReg32Reg32(RCX, RAX);
+            x.Shr32Imm(RCX, 24);
+            x.And32Imm(RCX, 0x7F);
+            EmitCommandFields(x, R10);
+            x.MovMem64Imm32(RBX, St.GifWait, 0);                         // and DirectGifWait
+            x.MovMem64Imm32(RBX, St.Vps, 0);                             // and PendingCommandWords
+            EmitSlot(x, RDX, R11, 0, R10);
+            x.MovMem32(RBX, St.ActiveWordInQword, RDX);
+            x.Add32Imm(RDX, 1);
+            x.And32Imm(RDX, 3);
+            x.MovMem32(RBX, St.StreamWordOffset, RDX);
+            x.PatchRel32(nothing, x.Position);
         }
 
         private static int Off(string field) =>

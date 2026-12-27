@@ -111,7 +111,7 @@ namespace PX86.GCEmulator.SaveStates
 
         // Gekko, DSP, all system controllers, GX registers, EFB, and the last
         // completed VI scanout are captured at a synchronous guest boundary.
-        private const int FormatVersion = 20; // 19: only hashes of the ROMs
+        private const int FormatVersion = 21; // 19: only hashes of the ROMs. 20: no music from the disc
 
         public static bool Save(string path, Processor gekko)
         {
@@ -183,13 +183,14 @@ namespace PX86.GCEmulator.SaveStates
                 ZipArchiveEntry? format = archive.GetEntry("format.sbin");
                 if (format == null || format.Length != sizeof(int) || HWController.HWController.gx == null)
                     return false;
-                bool romHashes;
+                bool romHashes, music;
                 using (BinaryReader version = new(format.Open()))
                 {
                     int number = version.ReadInt32();
-                    if (number is not (19 or FormatVersion))
+                    if (number is not (19 or 20 or FormatVersion))
                         return false;
                     romHashes = number == 19;
+                    music = number == FormatVersion;
                 }
                 if (archive.Entries.Count != 16)
                     return false;
@@ -202,7 +203,7 @@ namespace PX86.GCEmulator.SaveStates
                     ("dsp.sbin", DSP.DSP.SavedStateSize),
                     ("dsp-interface.sbin", HWController.DSPInterface.SavedStateSize),
                     ("dsp-rom.sbin", romHashes ? 64 : (int)(RAM.SIZE_DSP_IROM + RAM.SIZE_DSP_DROM)),
-                    ("di.sbin", HWController.DI.SavedStateSize),
+                    ("di.sbin", music ? HWController.DI.SavedStateSize : HWController.DI.OldStateSize),
                     ("exi.sbin", HWController.EXI.SavedStateSize),
                     ("vi.sbin", HWController.VI.SavedStateSize),
                     ("mi.sbin", HWController.MI.SavedStateSize),

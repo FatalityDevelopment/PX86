@@ -168,19 +168,21 @@ internal static partial class Cdp
 
     // The search there is, a remote client's too, with its results from `offset` on and their
     // values now. Null when there is none, or a scan still runs.
-    internal static (V1.SearchResultsReply Page, V1.ScanValueType Type, uint Scans, bool CanUndo)? SearchPage(ulong offset, uint limit)
+    // Types: of each result, where the search is of any size (Type unspecified).
+    internal static (V1.SearchResultsReply Page, V1.ScanValueType Type, List<V1.ScanValueType> Types, uint Scans, bool CanUndo)? SearchPage(ulong offset, uint limit)
     {
         if (!Monitor.TryEnter(searchLock)) return null;
         try
         {
             if (search?.Owner.Active != true) return null;
-            return (SearchResults(new() { Offset = offset, Limit = limit }, CancellationToken.None), search.Type, search.Count, search.Scans.Count > 1);
+            List<V1.ScanValueType> types = new();
+            return (SearchResults(new() { Offset = offset, Limit = limit }, CancellationToken.None, types), search.Type, types, search.Count, search.Scans.Count > 1);
         }
         finally { Monitor.Exit(searchLock); }
     }
 
-    internal static void BeginSearch(V1.StartSearchRequest request) => StartSearch(request, CancellationToken.None);
-    internal static void ContinueSearch(V1.NextSearchRequest request) => NextSearch(request, CancellationToken.None);
+    internal static void BeginSearch(V1.StartSearchRequest request, PatternRules? rules) => StartSearch(request, CancellationToken.None, rules);
+    internal static void ContinueSearch(V1.NextSearchRequest request, PatternRules? rules) => NextSearch(request, CancellationToken.None, rules);
     internal static void UndoScan()
     {
         lock (searchLock)
@@ -191,5 +193,50 @@ internal static partial class Cdp
             now.Count--;
         }
     }
+    internal static Task StopGame() => UnloadGame(CancellationToken.None);
+
+    // The game's slots. Saved: when, null while a slot is empty.
+    internal sealed record StateView(string Name, DateTime? Saved);
+    internal static List<StateView> States() => InProcess(context =>
+    {
+        if (!context.Target.SupportsGameplayControls) throw RpcError.Unsupported();
+        List<StateView> list = new();
+        string[]? names = null;
+        for (int i = 0; i < StateSlots; i++)
+        {
+            string path = context.Target.StatePath(i);
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) { list.Add(new("", null)); continue; }
+            names ??= SidePanel.ReadSlotNames(Path.GetDirectoryName(path) ?? "");
+            list.Add(new(names[i] == $"Slot {i}" ? "" : names[i], File.GetLastWriteTime(path)));
+        }
+        return list;
+    });
+    internal static Task TransferSlot(bool save, int slot) => save
+        ? SaveState(new() { Slot = (uint)slot }, CancellationToken.None) : LoadState(new() { Slot = (uint)slot }, CancellationToken.None);
+    internal static void DeleteSlot(int slot) => InProcess(context => DeleteState(context, new() { Slot = (uint)slot }, CancellationToken.None));
+
+    internal static async Task<byte[]> CapturePicture() => (await Screenshot(new() { Format = V1.ImageFormat.Png }, CancellationToken.None)).Data;
+
+    // Memories to search or save, as spaces: not a processor's addresses, and not one memory twice.
+    internal static List<(int Space, string Name, bool Writable)> Memories() => InProcess(context =>
+    {
+        List<(int, string, bool)> list = new();
+        MemorySpace[] spaces = context.Target.Spaces;
+        for (int i = 0; i < spaces.Length; i++) if (!spaces[i].Bus && !IsView(spaces, i)) list.Add((i, SpaceName(context, i), spaces[i].Writable));
+        return list;
+    }, game: false);
+
+    // Each writable memory in turn.
+    internal static void CopyMemories(Action<string, ReadOnlyMemory<byte>> take)
+    {
+        Owner owner = InProcess(Owner.Of);
+        foreach (var (space, name, writable) in Memories())
+        {
+            if (!writable) continue;
+            MemoryImage image = CopyMemory(owner, [new Region(space, 0, (int)owner.Target.Spaces[space].Size)], CancellationToken.None)[0];
+            if (image.Readable != 0) take(name, image.Data.AsMemory(0, image.Region.Length));
+        }
+    }
+
     internal static void EndSearch() { lock (searchLock) search = null; }
 }

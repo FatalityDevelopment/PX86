@@ -385,6 +385,8 @@ namespace PX86
             string patterns = console switch
             {
                 Consoles.PS1 => "*.cue;*.bin;*.iso;*.img;*.chd",
+                Consoles.PS2 => "*.cue;*.bin;*.iso;*.img",
+                Consoles.GameCube => "*.iso;*.gcm;*.rvz",
                 Consoles.Saturn => "*.cue;*.iso;*.chd",
                 Consoles.Dreamcast => "*.gdi;*.cue;*.iso;*.chd",
                 Consoles.Xbox => "*.iso;*.xiso",

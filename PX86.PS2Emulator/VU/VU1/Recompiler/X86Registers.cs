@@ -272,12 +272,14 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int SmartAgeCycle = Off(nameof(VU1.RuntimeState.SmartAgeCycle));
             internal static readonly int SmartFlagDelta = Off(nameof(VU1.RuntimeState.SmartFlagDelta));
             internal static readonly int SmartXgBase = Off(nameof(VU1.RuntimeState.SmartXgBase));
+            internal static readonly int SmartFlagReadyBase = Off(nameof(VU1.RuntimeState.SmartFlagReadyBase));
             internal static readonly int SmartTemp = Off(nameof(VU1.RuntimeState.SmartTemp));
             internal static readonly int SmartSavedXmm = Off(nameof(VU1.RuntimeState.SmartSavedXmm));
             internal static readonly int SmartViExpire = Off(nameof(VU1.RuntimeState.SmartViExpire));
             internal static readonly int FlagLatch = Off(nameof(VU1.RuntimeState.FlagLatch));
             internal static readonly int SmartCacheMap = Off(nameof(VU1.RuntimeState.SmartCacheMap));
             internal static readonly int SmartCarryOn = Off(nameof(VU1.RuntimeState.SmartCarryOn));
+            internal static readonly int SmartImageDelta = Off(nameof(VU1.RuntimeState.SmartImageDelta));
             internal static readonly int SmartRequestedStallLeft = Off(nameof(VU1.RuntimeState.SmartRequestedStallLeft));
             internal static readonly int XgkickMergeQwords = Off(nameof(VU1.RuntimeState.XgkickMergeQwords));
             internal static readonly int XgkickMergeEop = Off(nameof(VU1.RuntimeState.XgkickMergeEop));

@@ -374,6 +374,26 @@ uint LoadRawGsPixel(uint baseBytes, uint widthPixels, uint psm, uint x, uint y)
         // readonly there). atomicCompSwap keeps packed sub-word writes lossless when
         // several invocations own one 32-bit word.
         public const string VramWriteGlsl = @"
+// The width of one row of GS pages and the height of a page, in pixels. A pixel that far
+// to the right of another and one page up has the same address.
+void GsPageRow(uint widthPixels, uint psm, out uint pitch, out uint rows)
+{
+    uint bw = widthPixels >> 6;
+    bool indexed = psm == 0x13u || psm == 0x14u;
+    pitch = indexed ? max(1u, bw >> 1) * 128u : max(1u, bw) * 64u;
+    rows = psm == 0x14u ? 128u : psm == 0x13u || (psm & 0x0Fu) == 0x02u || (psm & 0x0Fu) == 0x0Au ? 64u : 32u;
+}
+
+// Whether pixel (px, py) of a rectangle wider than its buffer is written again by a later
+// pixel of the same rectangle (w wide, its writes ending before index end, row by row). The
+// GS writes them in order, so the later one stays; invocations have no order, so the
+// earlier one must not write at all.
+bool GsWrittenAgain(uint widthPixels, uint psm, uint px, uint py, uint w, uint end)
+{
+    uint pitch, rows;
+    GsPageRow(widthPixels, psm, pitch, rows);
+    return px >= pitch && (py + rows) * w + (px - pitch) < end;
+}
 void VramStore(uint wordAddr, uint value) { g_vram[wordAddr & 0x000FFFFFu] = value; }
 
 void VramStoreMasked(uint wordAddr, uint clearMask, uint valueBits)
@@ -1930,6 +1950,8 @@ void main()
         return;
     uint px = (p_pixelOffset + i) % p_width;
     uint py = (p_pixelOffset + i) / p_width;
+    if (GsWrittenAgain(p_dstWidthPixels, p_dstPsm, px, py, p_width, p_pixelOffset + p_pixelCount))
+        return;
     uint sourceBit = p_sourceBitOffset + i * p_bitsPerPixel;
     uint q = sourceBit >> 6;
     uint bit = sourceBit & 63u;
@@ -2005,6 +2027,8 @@ void main()
         return;
     uint px = (p_pixelOffset + i) % p_width;
     uint py = (p_pixelOffset + i) / p_width;
+    if (GsWrittenAgain(p_dstWidthPixels, p_dstPsm, px, py, p_width, p_pixelOffset + p_pixelCount))
+        return;
     uint sourceBit = p_sourceBitOffset + i * p_bitsPerPixel;
     uint q = sourceBit >> 6;
     uint bit = sourceBit & 63u;
@@ -2173,7 +2197,8 @@ layout(push_constant) uniform ResolvePush {
 void main()
 {
     uvec2 local = gl_GlobalInvocationID.xy;
-    if (local.x >= p_width || local.y >= p_height)
+    if (local.x >= p_width || local.y >= p_height ||
+        GsWrittenAgain(p_widthPixels, p_psm, local.x, local.y, p_width, p_width * p_height))
         return;
     uvec2 xy = uvec2(p_x, p_y) + local;
     vec4 c = texelFetch(u_source, GS_NATIVE_SAMPLE(xy), 0);
@@ -2248,7 +2273,8 @@ uint QuantizeGsDepth(float z, uint psm)
 void main()
 {
     uvec2 local = gl_GlobalInvocationID.xy;
-    if (local.x >= p_width || local.y >= p_height)
+    if (local.x >= p_width || local.y >= p_height ||
+        GsWrittenAgain(p_widthPixels, p_psm, local.x, local.y, p_width, p_width * p_height))
         return;
 
     uvec2 xy = uvec2(p_x, p_y) + local;
@@ -2585,7 +2611,15 @@ void main()
     if (p_pass == 0u)
         g_data[p_stagingBase + i] = LoadRawGsPixel(p_srcBaseBytes, p_srcWidthPixels, p_srcPsm, p_srcX + px, p_srcY + py);
     else
+    {
+        // Of two pixels of this copy with one address the later one stays (GsWrittenAgain):
+        // the rows run upwards when p_dirYReverse is set.
+        uint pitch, rows;
+        GsPageRow(p_dstWidthPixels, p_dstPsm, pitch, rows);
+        if (p_dirYReverse == 0u ? px >= pitch && py + rows < p_height : px + pitch < p_width && py >= rows)
+            return;
         StoreGsPixel(p_dstBaseBytes, p_dstWidthPixels, p_dstPsm, p_dstX + px, p_dstY + py, g_data[p_stagingBase + i]);
+    }
 }";
 
         // Copies a resident GS color page between views of the same physical GS memory.

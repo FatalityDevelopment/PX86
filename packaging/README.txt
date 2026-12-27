@@ -19,6 +19,7 @@ YOU NEED
 THE FOLDERS
   PX86.exe      starts PX86
   app           the program files; nothing in here needs to be opened
+  PatchNotes    what is new, changed and fixed in each version
   Devices       your settings, save states, memory cards and game lists
 
   PX86 saves beside PX86.exe. Keep it in a folder you can write to, not in "Program Files".

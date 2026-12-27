@@ -75,13 +75,33 @@ namespace PX86.PS2Emulator.EE
         // an inlined call is not reached from whatever the emitter compiled just before it.
         public bool Vu0KnownIdle;
         public int Vu0KnownIdleProducer = -1;
-        // Compile-time: VF registers (bit per register) and ACC whose stored bits are
-        // already clamped, as left by the arithmetic macro at Vu0ClampProducer. Reading
-        // one needs no operand clamp (the clamp is idempotent). Trusted only when that
-        // producer is the instruction immediately before on an unbroken path with no VU0
-        // gate in between; otherwise TryEmit discards it.
-        public uint Vu0ClampedVf;
-        public bool Vu0ClampedAcc;
+        // Compile-time: by VF register (32 = ACC), the lanes (bit 0 = x) whose stored bits are
+        // already clamped, and of those the ones with a clear sign bit, as left by the macro at
+        // Vu0ClampProducer. Reading a clamped lane needs no operand clamp (the clamp is
+        // idempotent). Trusted only when that producer is the instruction immediately before
+        // on an unbroken path with no VU0 gate in between; otherwise TryEmit discards it.
+        // VF00 is always both.
+        public readonly byte[] Vu0ClampedLanes = NewVu0Lanes(), Vu0PositiveLanes = NewVu0Lanes();
+        private static byte[] NewVu0Lanes()
+        {
+            byte[] lanes = new byte[33];
+            lanes[0] = 0xF;
+            return lanes;
+        }
+        internal void ForgetVu0Lanes()
+        {
+            System.Array.Clear(Vu0ClampedLanes, 1, 32);
+            System.Array.Clear(Vu0PositiveLanes, 1, 32);
+        }
+        internal void ForgetVu0Lanes(uint vfMask)
+        {
+            for (vfMask &= ~1u; vfMask != 0; vfMask &= vfMask - 1)
+            {
+                int vf = System.Numerics.BitOperations.TrailingZeroCount(vfMask);
+                Vu0ClampedLanes[vf] = 0;
+                Vu0PositiveLanes[vf] = 0;
+            }
+        }
         public int Vu0ClampProducer;
         // Compile-time: the smartV2 notes macros leave for VU0 (VF bits ORed into
         // SmartVfMaybeRaw, ParkRow cleared) already made by the macros of an unbroken run
@@ -98,24 +118,31 @@ namespace PX86.PS2Emulator.EE
         // needs no load. Vu0ClampSlotWant:
         // the VF registers macros ahead read (set by the builder; only those take a slot).
         public readonly int[] Vu0ClampSlotVf = { -1, -1, -1 };
+        // The lanes of each copy that are clamped; the others hold the register's stored bits.
+        public readonly byte[] Vu0ClampSlotLanes = new byte[3];
         public int Vu0ClampSlotProducer = -1;
         public uint Vu0ClampSlotWant;
         // For each VF in Vu0ClampSlotWant: how many instructions ahead its next read is.
         public readonly int[] Vu0VfNextRead = new int[32];
-        // Compile-time: XMM0 holds the clamped full result the macro at Vu0Xmm0Producer
-        // stored to Vu0Xmm0Reg (a VF, or 32 for ACC). Valid only for the macro right after
-        // it with no gate in between; TryEmit hands it to that macro as Vu0Xmm0In.
+        // Compile-time: XMM0 holds lanes of Vu0Xmm0Reg (a VF, or 32 for ACC) as the macro at
+        // Vu0Xmm0Producer left them: clamped in Vu0Xmm0Lanes, and Vu0Xmm0Whole when it is the
+        // stored register bit for bit. Valid only for the macro right after it with no gate in
+        // between; TryEmit hands it to that macro as Vu0Xmm0In*.
         public int Vu0Xmm0Reg = -1;
+        public int Vu0Xmm0Lanes;
+        public bool Vu0Xmm0Whole;
         public int Vu0Xmm0Producer = -1;
         public int Vu0Xmm0In = -1;
+        public int Vu0Xmm0InLanes;
+        public bool Vu0Xmm0InWhole;
         // Compile-time, chain blocks: the lanes (bit 0 = x) whose sticky conditions a run of
         // flag-dead macros has collected in XMM5/XMM7 and not yet added to STATUS (0 none), and
         // whether they may stay there past the current macro: the builder emits another macro
         // that leaves both alone right after it (MacroArithmetic.KeepsSticky).
         public int Vu0StickyLanes;
         public bool Vu0StickyMayCarry;
-        // This macro's whole ACC write is itself overwritten before anything reads it from
-        // memory: only the next macro reads it, and takes it from XMM0. It is not stored.
+        // Every lane of this macro's ACC write is itself overwritten before anything reads it
+        // from memory: only the next macro reads it, and takes it from XMM0. It is not stored.
         public bool Vu0AccStoreDead;
         // Write-through guest GPR cache (JITx86.GprCache): the guest GPR each cache host
         // register holds (-1 none), the instruction that left the mapping, the next victim,
@@ -130,6 +157,12 @@ namespace PX86.PS2Emulator.EE
         public System.UInt128 AlignSnapshotKnown;
         public System.UInt128 AlignSnapshotValue;
         public int AlignSnapshotIndex = -1;
+        // Memory runs (MemoryRuns): the pointers standing (bit = base, + 32 for stores) as of
+        // AlignProducer, what each covers, and the run being emitted.
+        public ulong LivePointers;
+        public ulong AlignSnapshotPointers;
+        public readonly int[] PointerLow = new int[64], PointerHigh = new int[64], PointerMask = new int[64], PointerValue = new int[64];
+        internal MemoryRuns.Run MemoryRun;
         // Where the direct load/store body finds its host address: the page's backing and the
         // offset added to it.
         public X64Reg MemoryHostBase = X64Reg.R11;
@@ -353,8 +386,7 @@ namespace PX86.PS2Emulator.EE
         {
             Vu0KnownIdle = false;
             Vu0KnownIdleProducer = -1;
-            Vu0ClampedVf = 0;
-            Vu0ClampedAcc = false;
+            ForgetVu0Lanes();
             Vu0ClampProducer = -1;
             Vu0SmartNoteProducer = -1;
             Vu0ClampSlotVf[0] = -1;
@@ -373,6 +405,8 @@ namespace PX86.PS2Emulator.EE
             GprCacheProducer = -1;
             AlignProducer = -1;
             AlignSnapshotIndex = -1;
+            LivePointers = 0;
+            MemoryRun = null;
             MemoryHostBase = X64Reg.R11;
             MemoryHostOffset = X64Reg.RCX;
             GprCacheVictim = 0;

@@ -28,6 +28,7 @@ namespace PX86.GCEmulator.HWController
             PendingCommand = PendingAddress = PendingLength = 0;
             PendingReadLength = 0;
             PendingOffset = 0;
+            ResetStream(false);
             LastError = string.Empty;
             PI.ClearInterrupt(PI.IRQ.DI);
         }
@@ -49,7 +50,9 @@ namespace PX86.GCEmulator.HWController
             Disc?.Dispose();
             Disc = next;
             LastError = string.Empty;
+            streamDataOffset = -1;
             if (hotSwap) return true;
+            ResetStream(false);
             RemainingCycles = 0;
             if ((RAM.HW_REGS[CONTROL] & 1) != 0)
             {

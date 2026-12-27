@@ -38,9 +38,9 @@ PX86 is a collection of console emulators for Windows, written from the ground u
 
 | System | Processor emulation | Render size | Firmware | Game files |
 | --- | --- | --- | --- | --- |
-| **PlayStation 2** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-ps2-bios) included | `.iso` `.bin` `.img` `.elf` |
+| **PlayStation 2** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-ps2-bios) included | `.iso` `.cue` `.bin` `.img` `.elf` |
 | **Xbox** | Recompiler | Up to 4K | [PX86 BIOS](#the-px86-xbox-bios) included | `.iso` `.xiso` `.xbe` |
-| **GameCube** | Recompiler | Up to 4K | Built in | `.iso` `.gcm` `.dol` |
+| **GameCube** | Recompiler | Up to 4K | Built in | `.iso` `.gcm` `.rvz` `.dol` |
 | **Dreamcast** | Recompiler | Up to 4K | Built in | `.gdi` `.cue` `.iso` `.chd` `.elf` |
 | **Nintendo 64** | Recompiler | Up to 4K | None needed | `.z64` `.n64` `.v64` |
 | **PlayStation** | Interpreter | Up to 4K | Built in | `.cue` `.iso` `.img` `.chd` `.exe` |

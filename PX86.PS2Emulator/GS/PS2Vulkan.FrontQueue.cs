@@ -41,8 +41,23 @@ namespace PX86.PS2Emulator.GS
         // positions ([0] tail, [8] head), and the worker's wake cells (see VkHardwareRenderer).
         // Allocated once, with the class.
         internal static readonly byte* FrontQueueData = (byte*)NativeMemory.AlignedAlloc(FrontQueueBytes, 64);
-        internal static readonly long* FrontQueuePositions = (long*)NativeMemory.AlignedAlloc(128, 64);
-        internal static readonly long* FrontWakeCells = (long*)NativeMemory.AlignedAlloc(64, 64);
+        // One block, a cache line per writer, which the emitted publish reaches from one address:
+        // [0] tail, [1] the head last read; [8] the worker's head; [16] FrontCellLimit: a record
+        // ending at or before this tail needs no look at the ring's end, the rewind or the
+        // worker's head (the emitted reserve sets it; tails only grow, so it stays true whoever
+        // queues), [17] the records' address, [18] the pending tag; [24] on, the wake cells.
+        internal const int FrontCellLimit = 16, FrontCellData = 17, FrontCellPendingTag = 18, FrontCellWake = 24;
+        internal static readonly long* FrontQueuePositions = AllocFrontCells();
+        internal static readonly long* FrontWakeCells = FrontQueuePositions + FrontCellWake;
+        private static long* AllocFrontCells()
+        {
+            long* cells = (long*)NativeMemory.AlignedAlloc(256, 64);
+            new Span<long>(cells, 32).Clear();
+            cells[FrontCellData] = (long)FrontQueueData;
+            // No worker yet: its parked flag is a cell that stays 0.
+            cells[FrontCellWake + 1] = (long)(cells + FrontCellWake + 7);
+            return cells;
+        }
         // A parked worker is woken for queued records once this many bytes have come in since
         // it parked ([4] = the tail it parked at), as GPU jobs wake it per GpuWakeBatch: a wake
         // per record made it park and wake for every short gap between the EE's packets, a
@@ -55,7 +70,7 @@ namespace PX86.PS2Emulator.GS
         // PRIM value; 0 none. The emitted publish sets it at the tag and carries it in the
         // header of the run that follows (FrontRecordHeader.D); anything else queued first
         // queues it as its own records before itself (FlushPendingTag).
-        internal static readonly long* FrontPendingTag = (long*)NativeMemory.AlignedAlloc(64, 64);
+        internal static readonly long* FrontPendingTag = FrontQueuePositions + FrontCellPendingTag;
 
         private enum FrontRecord : int
         {
@@ -115,6 +130,7 @@ namespace PX86.PS2Emulator.GS
             frontQueueIndex[0] = 0;
             frontQueueIndex[1] = 0;
             frontQueueIndex[8] = 0;
+            frontQueueIndex[FrontCellLimit] = 0;
             lastPresentTail = 0;
             *FrontPendingTag = 0;
             vkRenderer.FrontRunOne = FrontRunOne;
@@ -351,7 +367,8 @@ namespace PX86.PS2Emulator.GS
                         NotifyGifReset();
                         break;
                     case FrontRecord.Download:
-                        ReadImageDownloadQwords((uint*)h->C, 0, h->A);
+                        if (!TryPlanDownload((uint*)h->C, (uint)h->A * 4))
+                            ReadImageDownloadQwords((uint*)h->C, 0, h->A);
                         break;
                     case FrontRecord.ClearFrameDirty:
                         frameDirty = false;

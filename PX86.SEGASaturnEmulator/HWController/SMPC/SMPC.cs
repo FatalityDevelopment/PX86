@@ -250,7 +250,7 @@ namespace PX86.SEGASaturnEmulator.HWController
                 0x0D => 100000,
                 0x17 => 40,
                 0x16 => 70,
-                0x10 when (IREG[0] & 1) != 0 || (IREG[1] & 8) != 0 => 300,
+                0x10 => 300,
                 _ => 0
             };
             if (micros == 0)
@@ -429,6 +429,13 @@ namespace PX86.SEGASaturnEmulator.HWController
                 case 0x10:
                     if ((commandParameters[0] & 1) == 0)
                     {
+                        // Neither status nor peripheral data was asked for: there is no reply.
+                        if ((commandParameters[1] & 8) == 0)
+                        {
+                            SF = 0;
+                            commandsCompleted++;
+                            return 0;
+                        }
                         ReportPad();
                         break;
                     }

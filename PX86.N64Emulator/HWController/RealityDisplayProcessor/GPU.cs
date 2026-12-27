@@ -2411,7 +2411,6 @@ namespace PX86.N64Emulator.HWController
             var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
             var barrier = new VkImageMemoryBarrier2
             {
-                // After the stage the submission waits for the image's acquisition in.
                 srcStageMask = VkPipelineStageFlags2.AllTransfer,
                 dstStageMask = VkPipelineStageFlags2.AllTransfer, dstAccessMask = VkAccessFlags2.TransferWrite,
                 oldLayout = VkImageLayout.Undefined, newLayout = VkImageLayout.TransferDstOptimal,

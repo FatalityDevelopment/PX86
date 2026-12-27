@@ -22,6 +22,7 @@ namespace PX86.N64Emulator
         private Bus bus = null!;
         private CPU cpu = null!;
         private RDPVulkan renderer = null!;
+        public bool VideoLost => renderer?.ErrorContext.Length > 0;
         internal string loadedGameFile = string.Empty;
         internal volatile bool paused;
         // The last once-a-second rates (the caption's), for the remote debugger.
@@ -411,6 +412,7 @@ namespace PX86.N64Emulator
             ulong scanoutWrites = renderer.ScanoutWrites;
             uint scanoutOrigin = vi.Registers[VI.Origin] & 0x00fffff8u;
             long frameTime = Stopwatch.GetTimestamp();
+            long second = Turbo.SecondTicks;
             long rateTime = frameTime;
             rcpRemainder = 0;
             long videoRemainder = 0;
@@ -434,7 +436,6 @@ namespace PX86.N64Emulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, path, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "N64 state saved: " + path);
                         }
                         else
@@ -667,8 +668,9 @@ namespace PX86.N64Emulator
                     rateTime = rateNow;
                 }
 
-                if (!limitFPS)
+                if (!limitFPS || Turbo.SecondTicks != second || second == 0)
                 {
+                    second = Turbo.SecondTicks;
                     frameTime = rateNow;
                     continue;
                 }
@@ -677,7 +679,7 @@ namespace PX86.N64Emulator
                 // NTSC is approximately 60 Hz; PAL is approximately 50 Hz.
                 long hSync = (vi.Registers[VI.HSync] & 0xfff) + 1L;
                 long vSync = (vi.Registers[VI.VSync] & 0x3ff) + 1L;
-                long framePeriod = (long)Math.Round(Stopwatch.Frequency *
+                long framePeriod = (long)Math.Round(second *
                     (double)(hSync * vSync) / (2.0 * vi.VideoClock));
                 framePeriod = Math.Max(framePeriod, 1L);
                 long target = frameTime + framePeriod;
@@ -686,7 +688,7 @@ namespace PX86.N64Emulator
                 {
                     // Yield most of the remaining budget and spin only near the deadline.
                     // This avoids monopolizing a core while the renderer or audio needs it.
-                    while ((now = Stopwatch.GetTimestamp()) < target)
+                    while ((now = Stopwatch.GetTimestamp()) < target && limitFPS && Turbo.Holds(target, second))
                     {
                         if (target - now > Stopwatch.Frequency / 1000)
                             Thread.Sleep(0);

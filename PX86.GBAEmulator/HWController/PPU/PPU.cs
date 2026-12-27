@@ -13,9 +13,18 @@ namespace PX86.GBAEmulator.HWController
         public const int ScreenHeight = 160;
         public const int LineCycles = 1232;
         public const int FrameCycles = LineCycles * 228;
-        public const int SnapshotStride = 0x18880;
+        // A frame for the renderer: every line's registers, palette and OAM, then the VRAM
+        // pages each line shows. A page is stored again only when its bytes have changed.
+        public const int LineStride = 0x880;
+        private const int PageSize = 0x1000;
+        private const int LinePages = 0x18000 / PageSize;
+        private const int PageTableOffset = LineStride * ScreenHeight;
+        public const int PagesOffset = PageTableOffset + ScreenHeight * LinePages * 4;
+        public const int FrameStateBytes = PagesOffset + ScreenHeight * LinePages * PageSize;
 
-        public byte[] FrameState = new byte[SnapshotStride * ScreenHeight];
+        public byte[] FrameState = new byte[FrameStateBytes];
+        private int storedPages;
+        public int UsedFrameBytes => PagesOffset + storedPages * PageSize;
         public readonly int[] ReferenceX = new int[2];
         public readonly int[] ReferenceY = new int[2];
         public Action? FrameReady;
@@ -35,6 +44,7 @@ namespace PX86.GBAEmulator.HWController
             Array.Clear(ReferenceX);
             Array.Clear(ReferenceY);
             Array.Clear(FrameState);
+            storedPages = 0;
             bus.Registers[0] = 0x80;
             Compare();
         }
@@ -82,6 +92,31 @@ namespace PX86.GBAEmulator.HWController
                 bus.cpuio.Request(2);
         }
 
+        private void StoreMemory(byte* frame, int row, byte* palette, byte* oam, byte* vram)
+        {
+            byte* state = frame + row * LineStride;
+            Buffer.MemoryCopy(palette, state + 0x80, 0x400, 0x400);
+            Buffer.MemoryCopy(oam, state + 0x480, 0x400, 0x400);
+
+            if (row == 0)
+                storedPages = 0;
+            uint* pages = (uint*)(frame + PageTableOffset) + row * LinePages;
+            for (int page = 0; page < LinePages; page++, vram += PageSize)
+            {
+                if (row != 0)
+                {
+                    uint previous = pages[page - LinePages];
+                    if (new ReadOnlySpan<byte>(vram, PageSize).SequenceEqual(new ReadOnlySpan<byte>(frame + PagesOffset + previous * PageSize, PageSize)))
+                    {
+                        pages[page] = previous;
+                        continue;
+                    }
+                }
+                Buffer.MemoryCopy(vram, frame + PagesOffset + storedPages * PageSize, PageSize, PageSize);
+                pages[page] = (uint)storedPages++;
+            }
+        }
+
         public void Advance(MainCPU cpu, int cycles)
         {
             dot += cycles;
@@ -89,13 +124,12 @@ namespace PX86.GBAEmulator.HWController
             {
                 if (line < ScreenHeight)
                 {
-                    int offset = line * SnapshotStride;
+                    int offset = line * LineStride;
                     Buffer.BlockCopy(bus.Registers, 0, FrameState, offset, 0x60);
                     Buffer.BlockCopy(ReferenceX, 0, FrameState, offset + 0x60, 8);
                     Buffer.BlockCopy(ReferenceY, 0, FrameState, offset + 0x68, 8);
-                    new ReadOnlySpan<byte>(RAM.Palette, 0x400).CopyTo(FrameState.AsSpan(offset + 0x80));
-                    new ReadOnlySpan<byte>(RAM.OAM, 0x400).CopyTo(FrameState.AsSpan(offset + 0x480));
-                    new ReadOnlySpan<byte>(RAM.VRAM, 0x18000).CopyTo(FrameState.AsSpan(offset + 0x880));
+                    fixed (byte* frame = FrameState)
+                        StoreMemory(frame, line, RAM.Palette, RAM.OAM, RAM.VRAM);
 
                     for (int i = 0; i < 2; i++)
                     {

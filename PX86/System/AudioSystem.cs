@@ -208,6 +208,9 @@ namespace PX86
             private bool haveFrames;
             private double phase;
             private double rate = 1.0;
+            private double speed = 1.0;
+            private int speedPercent = 100;
+            private int speedPlayed, speedWritten;
             private float aLeft, aRight, bLeft, bRight;
 
             // Queue level over the current measurement window.
@@ -268,6 +271,32 @@ namespace PX86
             private int PrimeFrames() =>
                 Math.Clamp(swing + marginFrames, startupFrames, maximumQueuedFrames / 2);
 
+            // Under Turbo the console makes its sound faster or slower, and it is played at that pace.
+            // A console that does not reach the speed, or has no limit, is played at what it makes.
+            private void FollowTurbo(int write, int frames)
+            {
+                int percent = Turbo.Speed;
+                if (percent != speedPercent)
+                {
+                    speedPercent = percent;
+                    rate = speed = percent == Turbo.Unlimited ? 1.0 : percent / 100.0;
+                    speedPlayed = 0;
+                    speedWritten = write;
+                    ResetWindow();
+                    return;
+                }
+                if (percent is > 0 and <= 100) return;
+                speedPlayed += frames;
+                if (speedPlayed < windowFrames) return;
+                double made = (write - speedWritten) / (double)speedPlayed;
+                double wanted = percent == Turbo.Unlimited ? Turbo.FastestSpeed / 100.0 : percent / 100.0;
+                double next = made < wanted * 0.97 ? Math.Max(made, 0.1) : wanted;
+                speedPlayed = 0;
+                speedWritten = write;
+                if (Math.Abs(next - speed) <= speed * 0.02) return;
+                rate = speed = next;
+            }
+
             private bool NextFrame(ref int read, int write, out float left, out float right)
             {
                 if (!haveFrames)
@@ -322,7 +351,7 @@ namespace PX86
                     previousLeft = 0;
                     previousRight = 0;
                     haveFrames = false;
-                    rate = 1.0;
+                    rate = speed;
                     swing = 0;
                     ResetWindow();
                 }
@@ -330,6 +359,7 @@ namespace PX86
                 int read = owner.NativeState->ReadFrame;
                 int write = Volatile.Read(ref owner.NativeState->WriteFrame);
                 int available = write - read;
+                FollowTurbo(write, sampleCount / 2);
                 if (AudioTap.Reading && available > 0) AudioTap.Write(owner.samples, read, write, SampleRate);
                 if (GameConsole.Recorder.Active && available > 0)
                     GameConsole.Recorder.Audio(owner.samples, read, write, SampleRate, owner.captureBase,
@@ -429,7 +459,7 @@ namespace PX86
                         swing = Math.Max(0, windowHigh - windowLow);
                         // Remove the low point's distance from the margin over about two seconds.
                         double adjust = (windowLow - marginFrames) / (2.0 * SampleRate);
-                        rate = 1.0 + Math.Clamp(adjust, -MaximumRateAdjust, MaximumRateAdjust);
+                        rate = speed * (1.0 + Math.Clamp(adjust, -MaximumRateAdjust, MaximumRateAdjust));
                         ResetWindow();
                     }
                 }

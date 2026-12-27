@@ -1753,10 +1753,9 @@ namespace PX86.GCEmulator.Gekko
 
         public static int _ASM_ICBI(Gekko cpu, ref ICacheEntry op)
         {
-            uint address = (op.Ra == 0 ? 0 : cpu.GPr[op.Ra].u32) + cpu.GPr[op.Rb].u32;
             // Decode entries are validated against the raw instruction on every fetch.
-            // Keep the guest address translation and its exception behavior.
-            return cpu.tlb.Translate(address, false, false, out _, out _);
+            // The cache lines are chosen by the effective address: no translation, no exception.
+            return 0;
         }
 
         //=================================================================== Floating-point and paired-single instructions

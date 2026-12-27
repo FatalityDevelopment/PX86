@@ -52,6 +52,8 @@ namespace PX86
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         // Presentation size is independent of emulated video resolution.
         private int graphicsMode;
         private int outputHalfScale;
@@ -146,7 +148,7 @@ namespace PX86
             lock (renderSync)
             {
                 stopped = true;
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     VkResult idle = api.vkDeviceWaitIdle();
                     if (idle == VkResult.Success) DestroySwapchain();
@@ -170,7 +172,7 @@ namespace PX86
                     pendingFrame = false;
                 }
 
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     VkResult idle = api.vkDeviceWaitIdle();
                     if (idle == VkResult.Success)
@@ -216,6 +218,7 @@ namespace PX86
 
                 stopped = false;
                 frameSignal.Set();
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -579,8 +582,8 @@ namespace PX86
 
             if (extent.width == 0 || extent.height == 0)
             {
-                ErrorContext = "disc video window has zero-sized Vulkan presentation surface.";
-                return -2;
+                minimized = true;
+                return 1;
             }
 
             instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, out uint modeCount);
@@ -645,6 +648,7 @@ namespace PX86
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -676,7 +680,7 @@ namespace PX86
 
         private int Present()
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
             {
                 ErrorContext = "disc video Vulkan device or swapchain is unavailable during presentation.";
                 return -2;
@@ -684,6 +688,7 @@ namespace PX86
 
             if (dirty)
             {
+                dirty = false;
                 VkResult waitIdle = api.vkDeviceWaitIdle();
                 if (waitIdle != VkResult.Success)
                 {
@@ -691,10 +696,12 @@ namespace PX86
                     return -2;
                 }
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
+
+            if (minimized)
+                return 0;
 
             int mode = Volatile.Read(ref graphicsMode);
             if (mode >= 2 && upscaledPipeline == VkPipeline.Null)

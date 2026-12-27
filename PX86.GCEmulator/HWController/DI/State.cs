@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using PX86.GCEmulator.Memory;
@@ -7,8 +8,9 @@ namespace PX86.GCEmulator.HWController
 {
     public static partial class DI
     {
-        // Registers (40), command state (40), media length (8), header SHA256 (32).
-        public const int SavedStateSize = 120;
+        // Registers (40), command state (40), media length (8), header SHA256 (32), music.
+        public static readonly int SavedStateSize = OldStateSize + Unsafe.SizeOf<StreamState>();
+        public const int OldStateSize = 120;
 
         public static byte[] DumpState()
         {
@@ -25,12 +27,13 @@ namespace PX86.GCEmulator.HWController
             BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(80), Disc?.Length ?? 0);
             if (Disc != null)
                 SHA256.HashData(Disc.Header).CopyTo(data, 88);
+            MemoryMarshal.Write(data.AsSpan(OldStateSize), in stream);
             return data;
         }
 
         public static void LoadState(byte[] data)
         {
-            if (data.Length != SavedStateSize ||
+            if ((data.Length != SavedStateSize && data.Length != OldStateSize) ||
                 BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(44)) > 5 ||
                 (BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(60)) & ~0x03FFFFE0u) != 0 ||
                 (BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(64)) & ~0x03FFFFE0u) != 0 ||
@@ -42,6 +45,13 @@ namespace PX86.GCEmulator.HWController
             uint control = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(28));
             if ((remaining != 0) != ((control & 1) != 0) || remaining > 4860UL + 0x03FFFFE0UL * 162)
                 throw new InvalidDataException("Invalid DI command timing state.");
+            ResetStream(Disc != null && Disc.Header[8] != 0);
+            if (data.Length == SavedStateSize)
+            {
+                StreamState music = MemoryMarshal.Read<StreamState>(data.AsSpan(OldStateSize));
+                if (music.Sample > StreamBlockSamples) throw new InvalidDataException("Invalid DI music state.");
+                stream = music;
+            }
             data.AsSpan(0, 40).CopyTo(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(STATUS, 10)));
             DriveError = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(40));
             DriveStatus = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(44));

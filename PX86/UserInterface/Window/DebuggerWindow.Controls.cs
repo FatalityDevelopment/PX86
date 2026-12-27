@@ -9,14 +9,14 @@ namespace PX86
     // menu that a right click or a list button opens. Laid out by Layout, drawn by Paint.
     internal sealed partial class DebuggerWindow
     {
-        private enum Look { Text, Button, Glyph, MainTab, SubTab, Mode, List, Field }
-        private sealed record Control(Look Look, RECT At, string Text, bool On, Action? Act, string Tip = "", Box Box = Box.None);
+        private enum Look { Text, Button, Tool, Separator, MainTab, SubTab, List, Field, Option, Tick }
+        private sealed record Control(Look Look, RECT At, string Text, bool On, Action? Act, string Tip = "", Box Box = Box.None, Icon Icon = Icon.None, bool Off = false, string Hint = "");
 
         // The text fields that stay in a panel; what was typed stays in `boxes`.
-        private enum Box { None, PointAddress, PointLength, PointCondition, PointHits, FindValue, FindTo }
-        private readonly string[] boxes = ["", "", "4", "", "", "", ""];
+        private enum Box { None, PointAddress, PointLength, PointCondition, PointHits, FindValue, FindTo, FindFrom, FindEnd, Goto, Quick }
+        private readonly string[] boxes = ["", "", "4", "", "", "", "", "", "", "", ""];
 
-        private enum Edit { None, Goto, Register, Assemble, Raw, Result, Box }
+        private enum Edit { None, Register, Assemble, Raw, Result, Value, Box }
         private Edit edit;
         private Box editBox;
         private string editText = "", editOriginal = "";
@@ -27,7 +27,15 @@ namespace PX86
         private int flowX, flowY, panelBottom;
         private List<(string Text, Action Act, bool On)> menu = new();
         private int menuX, menuY, menuWidth;
-        private const int MenuRow = 27, FlowRow = 36;
+        private const int MenuRow = 27, FlowRow = 36, MainTabBottom = 90;
+        // Between the sections of a menu.
+        private static readonly (string, Action, bool) MenuDivider = ("", () => { }, false);
+        private int MenuTop(int index)
+        {
+            int y = menuY + 1;
+            for (int i = 0; i < index; i++) y += menu[i].Text.Length == 0 ? 9 : MenuRow;
+            return y;
+        }
 
         private static bool Inside(RECT at, int x, int y) => x >= at.left && x < at.right && y >= at.top && y < at.bottom;
         private static RECT Rect(int x, int y, int width, int height) => new() { left = x, top = y, right = x + width, bottom = y + height };
@@ -40,23 +48,14 @@ namespace PX86
 
         private void Layout()
         {
+            LayoutPage();
+            LayoutPopup();
+        }
+
+        private void LayoutPage()
+        {
             controls.Clear();
-            bool paused = GameConsole.ActiveConsole?.DebuggerWindow?.Paused == true;
-            (string Glyph, string Tip, Action Act, bool On)[] tools =
-            [
-                (paused ? "\uE768" : "\uE769", paused ? "Resume (F5)" : "Pause (F5)", PauseOrResume, false),
-                ("\uE74B", "Step into (F11)", () => StepProcessor(V1.StepKind.Into), false),
-                ("\uE7A6", "Step over (F10)", () => StepProcessor(V1.StepKind.Over), false),
-                ("\uE74A", "Step out (Shift+F11)", () => StepProcessor(V1.StepKind.Out), false),
-                ("\uE893", "Next frame (F6)", AdvanceFrame, false),
-                ("\uE72C", "Restart emulator", RestartConsole, false),
-                ("\uE74E", "Save states", () => GameConsole.ActiveConsole?.SidePanel.ShowStatePanel(), false),
-                ("\uE896", "Dump memory", DumpMemory, false),
-                ("\uE722", "Capture screenshot", () => GameConsole.ActiveConsole?.SidePanel.CaptureScreenshot(), false),
-                ("\uE713", "Debugger settings", () => { settingsVisible = !settingsVisible; Refresh(true); }, settingsVisible)
-            ];
-            for (int i = 0; i < tools.Length; i++)
-                controls.Add(new(Look.Glyph, Rect(12 + i * 44 + (i >= 5 ? 14 : 0), 8, 38, 36), tools[i].Glyph, tools[i].On, tools[i].Act, tools[i].Tip));
+            LayoutTools();
             panelBottom = SubTabTop;
             if (settingsVisible)
             {
@@ -64,11 +63,12 @@ namespace PX86
                 return;
             }
             (string Name, int Group)[] tabs = [("Memory", 0), ("Processors", 2), ("Breakpoints", 1), ("Search", 3)];
-            int available = Math.Max(1, paintedWidth - 24);
-            for (int i = 0; i < tabs.Length; i++)
+            int available = Math.Max(1, paintedWidth - 24), tabLeft = 12;
+            foreach (var (name, next) in tabs)
             {
-                int left = 12 + available * i / tabs.Length, right = 12 + available * (i + 1) / tabs.Length, next = tabs[i].Group;
-                controls.Add(new(Look.MainTab, Rect(left, 54, right - left, 36), tabs[i].Name, group == next, () => SetGroup(next)));
+                int width = TextWidth(name, uiFont) + 40;
+                controls.Add(new(Look.MainTab, Rect(tabLeft, 54, width, MainTabBottom - 54), name, group == next, () => SetGroup(next)));
+                tabLeft += width + 3;
             }
             string[] names = ActiveSubTabs();
             LayoutSubTabs(names);
@@ -84,7 +84,7 @@ namespace PX86
                 for (int i = 0; i < modes.Length; i++)
                 {
                     int mode = i;
-                    controls.Add(new(Look.Mode, Rect(12 + i * width, ModeTop, width - 4, 31), (viewMode == i ? "●  " : "○  ") + modes[i], viewMode == i, () => SetMode(mode)));
+                    controls.Add(new(Look.Option, Rect(16 + i * width, ModeTop, TextWidth(modes[i], uiFont) + 34, 31), modes[i], viewMode == i, () => SetMode(mode)));
                 }
             }
             flowX = 12;
@@ -92,6 +92,51 @@ namespace PX86
             if (group == 1) LayoutPoints();
             else if (group == 3) LayoutSearch();
             if (group is 1 or 3) panelBottom = flowY + FlowRow;
+        }
+
+        // Names stand beside the step icons where the window has the room.
+        private (Icon Icon, string Name, string Tip, Action Act, bool Can)[] Tools()
+        {
+            bool paused = pause != null;
+            return
+            [
+                (paused ? Icon.Play : Icon.Pause, paused ? "Resume" : "Pause", paused ? "Resume" : "Pause", PauseOrResume, loaded),
+                (Icon.Restart, "Restart", "Restart: starts the game from the beginning", RestartConsole, loaded),
+                (Icon.Stop, "Stop", "Stop: ends the game", () => Background(Grpc.Cdp.StopGame), loaded),
+                (Icon.None, "", "", () => { }, false),
+                (Icon.Step, "Step", "Step: runs one instruction", () => StepProcessor(V1.StepKind.Into), loaded),
+                (Icon.StepOver, "Step Over", "Step Over: runs one instruction, or a whole function if it calls one", () => StepProcessor(V1.StepKind.Over), loaded),
+                (Icon.StepOut, "Step Out", "Step Out: runs to the end of this function, back to its caller", () => StepProcessor(V1.StepKind.Out), loaded),
+                (Icon.NextFrame, "Next Frame", "Next Frame: runs until the next picture, then pauses", AdvanceFrame, loaded),
+                (Icon.None, "", "", () => { }, false),
+                (Icon.SaveStates, "Save States", "Save States: loads, saves or deletes a state of this game", () => OpenPopup(Popup.States), loaded),
+                (Icon.DumpMemory, "Dump Memory", "Dump Memory: saves the console's memories to files", DumpMemory, loaded),
+                (Icon.DumpSelection, "Dump Selection", "Dump Selection: saves the bytes selected under Memory to a file", DumpSelection, loaded && CanDumpSelection),
+                (Icon.None, "", "", () => { }, false),
+                (Icon.CaptureFrame, "Capture Frame", "Capture Frame: saves the picture on screen", CaptureFrame, loaded),
+                (Icon.RecordFrame, "Record Frame", "Record Frame: adds the picture on screen to a recording (not available yet)", RecordFrame, loaded),
+                (Icon.None, "", "", () => { }, false),
+                (Icon.Settings, "Settings", "Settings and hotkeys", () => { settingsVisible = !settingsVisible; Refresh(true); }, true)
+            ];
+        }
+
+        private void LayoutTools()
+        {
+            var tools = Tools();
+            int named = 0;
+            foreach (var tool in tools) if (HasName(tool.Icon)) named += TextWidth(tool.Name, uiFont) + 10;
+            bool names = 12 + (tools.Length - 4) * 42 + 4 * 15 + named <= paintedWidth - 8;
+            int x = 12;
+            foreach (var tool in tools)
+            {
+                if (tool.Icon == Icon.None) { controls.Add(new(Look.Separator, Rect(x + 5, 12, 1, 28), "", false, null)); x += 15; continue; }
+                int width = 38 + (names && HasName(tool.Icon) ? TextWidth(tool.Name, uiFont) + 10 : 0);
+                bool on = tool.Icon == Icon.Settings && settingsVisible;
+                controls.Add(new(Look.Tool, Rect(x, 8, width, 36), tool.Name, on, tool.Can ? tool.Act : null, TipOf(tool.Icon, tool.Tip), Icon: tool.Icon));
+                x += width + 4;
+            }
+
+            static bool HasName(Icon icon) => icon is Icon.Step or Icon.StepOver or Icon.StepOut;
         }
 
         private void LayoutSettings()
@@ -102,13 +147,18 @@ namespace PX86
             AddText("Refresh: " + refreshInterval + " ms");
             AddButton("−", () => SetRefresh(-50));
             AddButton("+", () => SetRefresh(50));
+            NextLine();
+            LayoutHotkeys();
             string[] help =
             [
                 "The window reads the console only while it is open.", "",
-                "F5  Pause or resume        F6  Next frame        F10  Step over        F11  Step into        Shift+F11  Step out",
-                "F9  Breakpoint at the selected instruction        F4  Run to the selected instruction        G  Go to an address",
+                "Ctrl+F  Find in memory        G  Go to an address        F9  Breakpoint at the selected instruction        F4  Run to the selected instruction",
                 "", "Memory: click a byte and type over it. Tab changes between bytes and text. Shift or a drag selects a range.",
                 "Ctrl+C copies, Ctrl+V pastes, Ctrl+Z takes the last edit back, Delete writes zeros, Esc leaves a value as it was.",
+                "Aligned views: double-click a decimal or float to type another; 0x in front takes hexadecimal. F2 changes the value at the cursor.",
+                "Search: tick the memories to look in. Unknown value finds everything, to narrow by what changes.",
+                "F3 and Shift+F3 go to the next and previous one found in memory, by Ctrl+F or by a search.",
+                "Search: double-click a result's value or hex to change it.",
                 "Assembly: double-click an instruction to assemble another one in its place. Click beside it for a breakpoint.",
                 "Right-click bytes, instructions, breakpoints and results for more."
             ];
@@ -159,61 +209,77 @@ namespace PX86
             controls.Add(new(Look.Button, Rect(Flow(width), flowY, width, 30), text, on, act));
         }
         // A button that opens a list under it.
-        private void AddList(string text, Func<List<(string, Action, bool)>>? items)
+        private void AddList(string text, Func<List<(string, Action, bool)>>? items, int least = 0)
         {
-            int width = TextWidth(text, uiFont) + 42, x = Flow(width), y = flowY;
+            int width = Math.Max(least, TextWidth(text, uiFont) + 42), x = Flow(width), y = flowY;
             controls.Add(new(Look.List, Rect(x, y, width, 30), text, false, items == null ? null : () => OpenMenu(items(), x, y + 31)));
         }
-        private void AddField(string caption, Box box, int width)
+        // One of several, and one that is on or off. No action: greyed out.
+        private void AddOption(string text, Action? act, bool on) => AddChoice(Look.Option, text, act, on);
+        private void AddTick(string text, Action? act, bool on) => AddChoice(Look.Tick, text, act, on);
+        private void AddChoice(Look look, string text, Action? act, bool on)
+        {
+            int width = TextWidth(text, uiFont) + 34;
+            controls.Add(new(look, Rect(Flow(width), flowY, width, 30), text, on, act));
+        }
+        private void AddField(string caption, Box box, int width, bool enabled = true)
         {
             int before = caption.Length == 0 ? 0 : TextWidth(caption, uiFont) + 8, x = Flow(before + width);
-            if (before != 0) controls.Add(new(Look.Text, Rect(x, flowY, before, 30), caption, false, null));
+            if (before != 0) controls.Add(new(Look.Text, Rect(x, flowY, before, 30), caption, false, null, Off: !enabled));
             RECT at = Rect(x + before, flowY, width, 30);
-            controls.Add(new(Look.Field, at, boxes[(int)box], false, null, Box: box));
-            if (edit == Edit.Box && editBox == box) (editX, editY, editW, editH) = (at.left, at.top, width, 30);
+            controls.Add(new(Look.Field, at, boxes[(int)box], false, null, Box: box, Off: !enabled));
+            if (edit != Edit.Box || editBox != box) return;
+            if (!enabled) edit = Edit.None;
+            else (editX, editY, editW, editH) = (at.left, at.top, width, 30);
         }
 
         private Control? ControlAt(int x, int y)
         {
-            foreach (var control in controls) if (control.Look != Look.Text && Inside(control.At, x, y)) return control;
+            foreach (var control in Active) if (control.Look is not (Look.Text or Look.Separator) && !control.Off && Inside(control.At, x, y)) return control;
             return null;
         }
 
-        private void PaintControls(IntPtr dc)
+        private void PaintControls(IntPtr dc, List<Control> list, bool active)
         {
-            foreach (var control in controls)
+            foreach (var control in list)
             {
                 RECT at = control.At;
                 int w = at.right - at.left, h = at.bottom - at.top;
-                bool hovered = menu.Count == 0 && control.Act != null && Inside(at, hoverX, hoverY), lit = control.On || hovered;
+                bool hovered = active && menu.Count == 0 && control.Act != null && Inside(at, hoverX, hoverY), lit = control.On || hovered;
                 switch (control.Look)
                 {
                     case Look.Text:
-                        DrawTextLine(dc, control.Text, at.left, at.top, w, h, control.On ? ColorAccent : ColorMuted, uiFont);
+                        DrawTextLine(dc, control.Text, at.left, at.top, w, h, control.On ? ColorAccent : control.Off ? ColorOff : ColorMuted, uiFont);
                         break;
-                    case Look.Glyph:
-                        Fill(dc, at.left, at.top, w, h, lit ? selected : surface);
-                        DrawTextLine(dc, control.Text, at.left + 1, at.top + 1, w - 2, h - 2, lit ? ColorText : ColorAccent, glyphFont, DT_CENTER);
+                    case Look.Tool:
+                        if (lit) Fill(dc, at.left, at.top, w, h, selected);
+                        PaintIcon(dc, control.Icon, at.left + 7, at.top + 6, 24, control.Act == null);
+                        if (w > 38) DrawTextLine(dc, control.Text, at.left + 37, at.top, w - 38, h - 1, control.Act == null ? ColorMuted : lit ? ColorAccent : ColorText, uiFont);
+                        break;
+                    case Look.Separator:
+                        Fill(dc, at.left, at.top, w, h, separator);
+                        break;
+                    case Look.Option or Look.Tick:
+                        PaintChoice(dc, at.left + 2, at.top + 7, control.Look == Look.Option, control.On, control.Act == null);
+                        DrawTextLine(dc, control.Text, at.left + 25, at.top, w - 25, h - 1, control.Act == null ? ColorOff : hovered ? ColorAccent : ColorText, uiFont);
                         break;
                     case Look.MainTab:
-                        Fill(dc, at.left, at.top + (control.On ? 0 : 3), w - 1, control.On ? 36 : 32, lit ? selected : surface);
-                        DrawTextLine(dc, control.Text, at.left + 4, at.top, w - 9, 33, lit ? ColorAccent : ColorText, uiFont, DT_CENTER);
-                        if (control.On) Fill(dc, at.left, at.top + 33, w - 1, 3, accent);
-                        else Fill(dc, at.right - 2, at.top + 7, 1, 19, divider);
+                        // The one on screen is open to the page below it, the others stand behind its edge.
+                        int top = at.top + (control.On ? 0 : 4);
+                        Fill(dc, at.left, top, w, at.bottom - top - (control.On ? 0 : 1), separator);
+                        Fill(dc, at.left + 1, top + 1, w - 2, at.bottom - top - (control.On ? 1 : 2), control.On ? background : hovered ? selected : surface);
+                        if (control.On) Fill(dc, at.left, top, w, 3, accent);
+                        DrawTextLine(dc, control.Text, at.left + 4, top, w - 8, at.bottom - top - 1, lit ? ColorAccent : ColorMuted, uiFont, DT_CENTER);
                         break;
                     case Look.SubTab:
-                        Fill(dc, at.left, at.top + (control.On ? 0 : 2), w - 1, control.On ? h : h - 2, lit ? selected : surface);
+                        if (hovered) Fill(dc, at.left, at.top, w - 1, h - 1, surface);
                         DrawTextLine(dc, control.Text, at.left + 2, at.top, Math.Max(1, w - 5), h - 2, lit ? ColorAccent : ColorText, subTabFont, DT_CENTER);
-                        if (control.On) Fill(dc, at.left, at.bottom - 3, w - 1, 3, accent);
-                        else Fill(dc, at.right - 2, at.top + 6, 1, h - 12, divider);
-                        break;
-                    case Look.Mode:
-                        if (hovered) Fill(dc, at.left, at.top, w, h, selected);
-                        DrawTextLine(dc, control.Text, at.left, at.top, w, h - 1, lit ? ColorAccent : ColorText, uiFont, DT_CENTER);
+                        Fill(dc, at.left, at.bottom - 1, w, 1, divider);
+                        if (control.On) Fill(dc, at.left + 4, at.bottom - 3, w - 9, 3, accent);
                         break;
                     case Look.Button or Look.List:
                         Fill(dc, at.left, at.top, w, h, lit ? selected : surface);
-                        uint ink = control.Act == null ? ColorMuted : lit ? ColorAccent : ColorText;
+                        uint ink = control.Act == null ? ColorOff : lit ? ColorAccent : ColorText;
                         if (control.Look == Look.List)
                         {
                             DrawTextLine(dc, control.Text, at.left + 9, at.top, w - 30, h - 1, ink, uiFont);
@@ -224,8 +290,8 @@ namespace PX86
                     case Look.Field:
                         if (edit == Edit.Box && editBox == control.Box) break; // PaintEdit draws it
                         Fill(dc, at.left, at.top, w, h, surface);
-                        Fill(dc, at.left, at.bottom - 1, w, 1, divider);
-                        DrawTextLine(dc, control.Text, at.left + 4, at.top, w - 8, h, ColorText, monoFont);
+                        Fill(dc, at.left, at.bottom - 1, w, 1, control.Off ? divider : separator);
+                        DrawTextLine(dc, control.Text.Length != 0 ? control.Text : control.Hint, at.left + 4, at.top, w - 8, h, control.Off || control.Text.Length == 0 ? ColorOff : ColorText, monoFont);
                         break;
                 }
             }
@@ -247,21 +313,27 @@ namespace PX86
             menuWidth = 0;
             foreach (var item in items) menuWidth = Math.Max(menuWidth, TextWidth(item.Text, uiFont) + 28);
             menuX = Math.Clamp(x, 2, Math.Max(2, paintedWidth - menuWidth - 2));
-            menuY = Math.Clamp(y, 2, Math.Max(2, paintedHeight - items.Count * MenuRow - 4));
+            menuY = Math.Clamp(y, 2, Math.Max(2, paintedHeight - (MenuTop(items.Count) - menuY) - 4));
             InvalidateRect(hwnd, IntPtr.Zero, false);
         }
 
-        private int MenuAt(int x, int y) => x >= menuX && x < menuX + menuWidth && y >= menuY + 1 && (y - menuY - 1) / MenuRow < menu.Count
-            ? (y - menuY - 1) / MenuRow : -1;
+        private int MenuAt(int x, int y)
+        {
+            if (x >= menuX && x < menuX + menuWidth)
+                for (int i = 0; i < menu.Count; i++) if (menu[i].Text.Length != 0 && y >= MenuTop(i) && y < MenuTop(i) + MenuRow) return i;
+            return -1;
+        }
 
         private void PaintMenu(IntPtr dc)
         {
             if (menu.Count == 0) return;
-            Fill(dc, menuX - 1, menuY - 1, menuWidth + 2, menu.Count * MenuRow + 4, accent);
-            Fill(dc, menuX, menuY, menuWidth, menu.Count * MenuRow + 2, surface);
+            int height = MenuTop(menu.Count) - menuY + 1;
+            Fill(dc, menuX - 1, menuY - 1, menuWidth + 2, height + 2, accent);
+            Fill(dc, menuX, menuY, menuWidth, height, surface);
             for (int i = 0; i < menu.Count; i++)
             {
-                int y = menuY + 1 + i * MenuRow;
+                int y = MenuTop(i);
+                if (menu[i].Text.Length == 0) { Fill(dc, menuX + 8, y + 4, menuWidth - 16, 1, separator); continue; }
                 if (MenuAt(hoverX, hoverY) == i) Fill(dc, menuX, y, menuWidth, MenuRow, selected);
                 DrawTextLine(dc, menu[i].Text, menuX + 12, y, menuWidth - 14, MenuRow - 1, menu[i].On ? ColorAccent : ColorText, uiFont);
             }
@@ -287,7 +359,7 @@ namespace PX86
         private void FocusBox(Box box, int clickX = -1)
         {
             LeaveEdit();
-            Control? field = controls.Find(c => c.Box == box && box != Box.None);
+            Control? field = Active.Find(c => c.Box == box && box != Box.None && !c.Off);
             if (field == null) return;
             RECT at = field.At;
             editBox = box;
@@ -300,21 +372,17 @@ namespace PX86
         {
             int shown = Math.Max(1, (editW - 9) / monoWidth);
             editScroll = Math.Clamp(editScroll, Math.Max(0, editCaret - shown), editCaret);
-            if (edit == Edit.Box) boxes[(int)editBox] = editText;
+            if (edit == Edit.Box)
+            {
+                boxes[(int)editBox] = editText;
+                if (group == 3 && popup == Popup.None) Layout(); // the hint beside the field
+            }
             InvalidateRect(hwnd, IntPtr.Zero, false);
         }
 
         private void PaintEdit(IntPtr dc)
         {
             if (edit == Edit.None) return;
-            if (edit == Edit.Goto)
-            {
-                (editX, editY) = (Math.Max(15, (paintedWidth - 365) / 2), 195);
-                Fill(dc, editX - 9, editY - 40, 382, 82, accent);
-                Fill(dc, editX - 8, editY - 39, 380, 80, surface);
-                DrawTextLine(dc, "Go to address", editX, editY - 35, 345, 30, ColorAccent, uiFont);
-                DrawTextLine(dc, "Enter goes there", editX + 186, editY, 170, 30, ColorMuted, uiFont);
-            }
             Fill(dc, editX, editY, editW, editH, background);
             Fill(dc, editX, editY + editH - 1, editW, 1, accent);
             int shown = Math.Max(1, (editW - 9) / monoWidth), textX = editX + 4;
@@ -387,7 +455,7 @@ namespace PX86
         // Clicking elsewhere keeps what was typed, as Enter does. Esc is what drops it.
         private void LeaveEdit()
         {
-            if (edit is Edit.None or Edit.Goto or Edit.Box || editText == editOriginal) { CancelEdit(); return; }
+            if (edit is Edit.None or Edit.Box || editText == editOriginal) { CancelEdit(); return; }
             ApplyEdit();
             edit = Edit.None;
         }
@@ -397,11 +465,11 @@ namespace PX86
         {
             switch (edit)
             {
-                case Edit.Box: if (editBox is Box.FindValue or Box.FindTo) Scan(); else SavePoint(); return;
-                case Edit.Goto: if (Attempt(() => GoToAddress(ParseAddress(editText)))) CancelEdit(); return;
+                case Edit.Box: Scan(); return;
                 case Edit.Register: if (editText != editOriginal && !Attempt(WriteRegister)) return; break;
                 case Edit.Assemble: if (editText != editOriginal && !Attempt(WriteInstruction)) return; break;
                 case Edit.Raw: if (editText != editOriginal && !Attempt(WriteRaw)) return; break;
+                case Edit.Value: if (editText != editOriginal && !Attempt(WriteValue)) return; break;
                 case Edit.Result: if (editText != editOriginal && !Attempt(WriteResult)) return; break;
             }
             edit = Edit.None;
@@ -432,7 +500,7 @@ namespace PX86
                 case 0x1B: status = ""; CancelEdit(); break;
                 case 0x0D: ApplyEdit(); break;
                 case 0x09 when edit == Edit.Box:
-                    List<Control> fields = controls.FindAll(c => c.Look == Look.Field);
+                    List<Control> fields = Active.FindAll(c => c.Look == Look.Field && !c.Off);
                     int at = fields.FindIndex(c => c.Box == editBox);
                     if (fields.Count != 0) FocusBox(fields[(at + (shift ? fields.Count - 1 : 1)) % fields.Count].Box);
                     break;

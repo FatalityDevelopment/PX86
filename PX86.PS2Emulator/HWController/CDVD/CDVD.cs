@@ -102,6 +102,8 @@ namespace PX86.PS2Emulator.HWController
         private bool mountedDriveMode;
         private int rawSectorSize;
         private int rawSectorDataOffset;
+        private long rawImageOffset;
+        private CueSheet cue;
         private bool virtualIsoReady;
         private VirtualIsoEntry virtualRoot;
         private readonly Dictionary<uint, byte[]> virtualIsoSectors = new Dictionary<uint, byte[]>();

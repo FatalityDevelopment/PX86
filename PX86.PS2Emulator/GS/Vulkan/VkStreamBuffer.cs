@@ -56,6 +56,18 @@ namespace PX86.PS2Emulator.GS.Vulkan
             shadowFlushed = regionOffset;
         }
 
+        // After a submission that left a batch pending: what was written from bufferOffset on is
+        // copied again with the next one, since the batch may still be changed before it is
+        // drawn (the wave packer rewrites its indices). No submission so far reads it.
+        public void KeepUnsubmitted(ulong bufferOffset)
+        {
+            if (shadow == null || currentSlot < 0)
+                return;
+            ulong start = bufferOffset - (ulong)currentSlot * regionSize;
+            if (start < shadowFlushed)
+                shadowFlushed = start;
+        }
+
         // With the device idle and nothing left to submit: the copy holds nothing needed.
         internal void ReleaseShadowPages()
         {

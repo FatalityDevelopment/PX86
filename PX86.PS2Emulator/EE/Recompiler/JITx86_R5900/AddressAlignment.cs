@@ -31,10 +31,16 @@ namespace PX86.PS2Emulator.EE
             {
                 if (p.AlignProducer < 0 || p.AlignProducer != p.CurrentInstructionIndex - 1)
                 {
-                    p.AlignKnown = ZeroRegister;
-                    p.AlignValue = 0;
+                    Forget(p);
+                    p.LivePointers = 0;
                 }
                 p.AlignProducer = -1;
+            }
+
+            internal static void Forget(X64RegPlan p)
+            {
+                p.AlignKnown = ZeroRegister;
+                p.AlignValue = 0;
             }
 
             // True when (guest + imm) & mask is proven zero.
@@ -110,6 +116,7 @@ namespace PX86.PS2Emulator.EE
                     if (dest > 0)
                         Set(p, dest, known, value);
                 }
+                p.LivePointers &= MemoryRuns.LeavesTablesAlone(ref op) ? ~MemoryRuns.SlotsOf(writes) : 0;
                 p.AlignProducer = p.CurrentInstructionIndex;
             }
 
@@ -122,7 +129,9 @@ namespace PX86.PS2Emulator.EE
                 p.AlignSnapshotIndex = -1;
                 if (p.AlignProducer < 0 || p.AlignProducer != index - 1)
                     return;
-                System.UInt128 lanes = Lanes(X86BlockBuilder.GetPotentialGprWriteMask(ref control) & ~1u);
+                uint writes = X86BlockBuilder.GetPotentialGprWriteMask(ref control);
+                System.UInt128 lanes = Lanes(writes & ~1u);
+                p.AlignSnapshotPointers = p.LivePointers & ~MemoryRuns.SlotsOf(writes);
                 p.AlignSnapshotKnown = p.AlignKnown & ~lanes;
                 p.AlignSnapshotValue = p.AlignValue & ~lanes;
                 p.AlignSnapshotIndex = index;
@@ -135,6 +144,7 @@ namespace PX86.PS2Emulator.EE
                     return;
                 p.AlignKnown = p.AlignSnapshotKnown;
                 p.AlignValue = p.AlignSnapshotValue;
+                p.LivePointers = p.AlignSnapshotPointers;
                 p.AlignProducer = index;
             }
 
@@ -145,7 +155,9 @@ namespace PX86.PS2Emulator.EE
                 p.AlignProducer = -1;
                 if (p.AlignSnapshotIndex != index)
                     return;
-                System.UInt128 lanes = Lanes(X86BlockBuilder.GetPotentialGprWriteMask(ref delay) & ~1u);
+                uint writes = X86BlockBuilder.GetPotentialGprWriteMask(ref delay);
+                System.UInt128 lanes = Lanes(writes & ~1u);
+                p.LivePointers = MemoryRuns.LeavesTablesAlone(ref delay) ? p.AlignSnapshotPointers & ~MemoryRuns.SlotsOf(writes) : 0;
                 p.AlignKnown = p.AlignSnapshotKnown & ~lanes;
                 p.AlignValue = p.AlignSnapshotValue & ~lanes;
                 p.AlignProducer = index + 1;

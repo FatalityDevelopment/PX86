@@ -44,7 +44,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
         private VkSemaphore[] presentSemaphores = Array.Empty<VkSemaphore>();
         private readonly VkCommandPool[] commandPools = new VkCommandPool[FrameCount];
         private readonly VkCommandBuffer[] commands = new VkCommandBuffer[FrameCount];
-        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FrameCount];
+        private VkFence acquireFence;
+        private bool acquirePending;
+        private uint acquiredImage;
         private VkSemaphore timeline;
         private ulong submittedCommands;
         private ulong presentedFrames;
@@ -52,6 +54,8 @@ namespace PX86.SEGADreamcastEmulator.PVR
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         // Presentation size is independent of emulated video resolution.
         private int graphicsMode;
         private string requestedRenderSize = "Native (No Scaling)";
@@ -161,7 +165,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
             lock (renderSync)
             {
                 stopped = true;
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     VkResult idle = api.vkDeviceWaitIdle();
                     if (idle == VkResult.Success) DestroySwapchain();
@@ -184,7 +188,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
                     DropQueuedBatches();
                 }
 
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     VkResult idle = api.vkDeviceWaitIdle();
                     if (idle == VkResult.Success)
@@ -230,6 +234,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
 
                 stopped = false;
                 frameSignal.Set();
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -502,13 +507,13 @@ namespace PX86.SEGADreamcastEmulator.PVR
                     ErrorContext = $"vkAllocateCommandBuffer failed for frame {i}: {allocateCommands}.";
                     return -2;
                 }
+            }
 
-                VkResult createSemaphore = api.vkCreateSemaphore(out acquireSemaphores[i]);
-                if (createSemaphore != VkResult.Success)
-                {
-                    ErrorContext = $"vkCreateSemaphore failed for frame {i}: {createSemaphore}.";
-                    return -2;
-                }
+            VkResult createFence = api.vkCreateFence(out acquireFence);
+            if (createFence != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateFence for presentation failed: {createFence}.";
+                return -2;
             }
 
             var semaphoreType = new VkSemaphoreTypeCreateInfo
@@ -586,8 +591,8 @@ namespace PX86.SEGADreamcastEmulator.PVR
 
             if (extent.width == 0 || extent.height == 0)
             {
-                ErrorContext = "Dreamcast video window has zero-sized Vulkan presentation surface.";
-                return -2;
+                minimized = true;
+                return 1;
             }
 
             instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, out uint modeCount);
@@ -652,6 +657,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -683,7 +689,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
 
         private int Present(VideoBatch batch)
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
             {
                 ErrorContext = "Dreamcast video Vulkan device or swapchain is unavailable during presentation.";
                 return -2;
@@ -691,6 +697,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
 
             if (dirty)
             {
+                dirty = false;
                 VkResult waitIdle = api.vkDeviceWaitIdle();
                 if (waitIdle != VkResult.Success)
                 {
@@ -698,9 +705,8 @@ namespace PX86.SEGADreamcastEmulator.PVR
                     return -2;
                 }
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
 
             int mode = Volatile.Read(ref graphicsMode);
@@ -715,25 +721,17 @@ namespace PX86.SEGADreamcastEmulator.PVR
             if (begun < 0) return begun;
             RecordMemory(command, batch);
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
-            if (acquired == VkResult.ErrorOutOfDateKHR)
-            {
-                dirty = true;
-                return SubmitCommands(slot, command, batch);
-            }
-
-            // Nothing to present to yet: the memory still goes out.
-            if (acquired == VkResult.Timeout || acquired == VkResult.NotReady)
+            // Nothing to present to: the memory still goes out.
+            if (minimized)
                 return SubmitCommands(slot, command, batch);
 
-            if (acquired != VkResult.Success && acquired != VkResult.SuboptimalKHR)
-            {
-                ErrorContext = $"vkAcquireNextImageKHR for Dreamcast video frame failed: {acquired}.";
+            if (!acquirePending && AcquireImage() < 0)
                 return -2;
-            }
-
-            if (acquired == VkResult.SuboptimalKHR)
-                dirty = true;
+            // Nothing to present to yet: the memory still goes out.
+            if (!acquirePending || api.vkGetFenceStatus(acquireFence) != VkResult.Success)
+                return SubmitCommands(slot, command, batch);
+            acquirePending = false;
+            uint imageIndex = acquiredImage;
 
             int previousFrameWidth = activeFrameWidth;
             int previousFrameHeight = activeFrameHeight;
@@ -751,11 +749,6 @@ namespace PX86.SEGADreamcastEmulator.PVR
             }
 
             ulong nextValue = submittedCommands + 1;
-            var acquireWait = new VkSemaphoreSubmitInfo
-            {
-                semaphore = acquireSemaphores[slot],
-                stageMask = VkPipelineStageFlags2.AllTransfer,
-            };
             var signals = stackalloc VkSemaphoreSubmitInfo[2];
             signals[0] = new VkSemaphoreSubmitInfo
             {
@@ -771,8 +764,6 @@ namespace PX86.SEGADreamcastEmulator.PVR
             var commandInfo = new VkCommandBufferSubmitInfo { commandBuffer = command };
             var submit = new VkSubmitInfo2
             {
-                waitSemaphoreInfoCount = 1,
-                pWaitSemaphoreInfos = &acquireWait,
                 commandBufferInfoCount = 1,
                 pCommandBufferInfos = &commandInfo,
                 signalSemaphoreInfoCount = 2,
@@ -795,6 +786,8 @@ namespace PX86.SEGADreamcastEmulator.PVR
                 ErrorContext = $"vkQueuePresentKHR for Dreamcast video frame failed: {result}.";
                 return -2;
             }
+            if (result == VkResult.Success && AcquireImage() < 0)
+                return -2;
 
             if (result is VkResult.Success or VkResult.SuboptimalKHR)
                 Volatile.Write(ref presentedFrames, presentedFrames + 1);
@@ -802,10 +795,34 @@ namespace PX86.SEGADreamcastEmulator.PVR
             return 0;
         }
 
+        // Asks for the next image. The display may still show it: it is drawn to once the
+        // fence says it is free, so neither the console nor the GPU waits for the display.
+        private int AcquireImage()
+        {
+            VkResult result = api.vkResetFences(acquireFence);
+            if (result == VkResult.Success)
+                result = api.vkAcquireNextImageKHR(swapchain, 0, VkSemaphore.Null, acquireFence, out acquiredImage);
+            if (result is VkResult.NotReady or VkResult.Timeout)
+                return 0;
+            if (result is VkResult.ErrorOutOfDateKHR or VkResult.SuboptimalKHR)
+                dirty = true;
+            acquirePending = result is VkResult.Success or VkResult.SuboptimalKHR;
+            if (acquirePending || result == VkResult.ErrorOutOfDateKHR)
+                return 0;
+            ErrorContext = $"vkAcquireNextImageKHR for Dreamcast video frame failed: {result}.";
+            return -2;
+        }
+
         private void DestroySwapchain()
         {
             if (device == VkDevice.Null)
                 return;
+
+            if (acquirePending)
+            {
+                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                acquirePending = false;
+            }
 
             foreach (VkSemaphore semaphore in presentSemaphores)
             {
@@ -847,9 +864,10 @@ namespace PX86.SEGADreamcastEmulator.PVR
                 {
                     if (commandPools[i] != VkCommandPool.Null)
                         api.vkDestroyCommandPool(commandPools[i]);
-                    if (acquireSemaphores[i] != VkSemaphore.Null)
-                        api.vkDestroySemaphore(acquireSemaphores[i]);
                 }
+
+                if (acquireFence != VkFence.Null)
+                    api.vkDestroyFence(acquireFence);
 
                 if (timeline != VkSemaphore.Null)
                     api.vkDestroySemaphore(timeline);

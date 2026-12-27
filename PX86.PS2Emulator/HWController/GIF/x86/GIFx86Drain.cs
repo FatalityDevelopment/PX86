@@ -145,6 +145,7 @@ namespace PX86.PS2Emulator.HWController
             var x = new X64Emitter();
             marks.Clear();
             pendingTagFlushCalls = new List<int>();
+            BeginFrontRoutines();
 
             var core = new Sub();
             var walk = new[] { null, new Sub(), new Sub(), new Sub() };
@@ -774,6 +775,7 @@ namespace PX86.PS2Emulator.HWController
             runFront.Place(x);
             Mark(x, "front records");
             EmitFrontAppendRoutines(x);
+            EmitFrontRoomRoutines(x);
 
             foreach (Sub s in new[] { core, tryFinish, adOne, dispatchPacked, sinkPacked, sinkAd, sinkImage, sinkReglist,
                 sinkReg128, sinkRegister, sinkImageQword, sinkFlushRows, simpleD, runFront, imageAppend })
@@ -1757,32 +1759,23 @@ namespace PX86.PS2Emulator.HWController
             // ---- a record with no payload: ECX kind, EDX A, R8 C, R9 D; a pending tag first ----
             simpleD.Place(x);
             {
-                x.SubRspImm32(104);
-                x.MovMem64(X64Reg.RSP, 40, RCX);
-                x.MovMem64(X64Reg.RSP, 48, RDX);
-                x.MovMem64(X64Reg.RSP, 56, R8);
-                x.MovMem64(X64Reg.RSP, 64, R9);
                 x.MovReg64Imm64(R10, (long)Gs.FrontPendingTag);
                 x.CmpMem64Imm8(R10, 0, 0);
                 int nonePending = x.JeRel32Placeholder();
+                x.SubRspImm32(72);
+                x.MovMem64(X64Reg.RSP, 32, RCX);
+                x.MovMem64(X64Reg.RSP, 40, RDX);
+                x.MovMem64(X64Reg.RSP, 48, R8);
+                x.MovMem64(X64Reg.RSP, 56, R9);
                 pendingTagFlushCalls.Add(x.CallRel32Placeholder());
+                x.Mov64(RCX, X64Reg.RSP, 32);
+                x.Mov64(RDX, X64Reg.RSP, 40);
+                x.Mov64(R8, X64Reg.RSP, 48);
+                x.Mov64(R9, X64Reg.RSP, 56);
+                x.AddRspImm32(72);
                 Here(x, nonePending);
-                x.MovReg32Imm32(RAX, 32);
-                x.MovMem32(X64Reg.RSP, 88, RAX);
-                EmitFrontReserve(x);
-                x.Mov32(RCX, X64Reg.RSP, 40);
-                x.MovMem32(R8, 0, RCX);
-                x.MovMem32Imm32(R8, 4, 32);
-                x.Mov32(RCX, X64Reg.RSP, 48);
-                x.MovMem32(R8, 8, RCX);
-                x.MovMem32Imm32(R8, 12, 0);
-                x.Mov64(RCX, X64Reg.RSP, 56);
-                x.MovMem64(R8, 16, RCX);
-                x.Mov64(RCX, X64Reg.RSP, 64);
-                x.MovMem64(R8, 24, RCX);
-                EmitFrontCommit(x);
-                x.AddRspImm32(104);
-                x.Ret();
+                x.MovReg64Reg64(R11, R9);
+                EmitFrontAppendBare(x);
             }
         }
 

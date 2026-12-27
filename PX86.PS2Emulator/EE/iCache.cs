@@ -176,7 +176,12 @@ namespace PX86.PS2Emulator.EE
             }
             else
                 return false;
-            if (runState != null) runState->ICachePtr = (IntPtr)JitICache;
+            if (runState != null)
+            {
+                runState->ICachePtr = (IntPtr)JitICache;
+                // The region compiled code runs in: a register jump out of it switches caches.
+                runState->OldRam = (byte)(ram == RAM.EE ? 1 : ram == RAM.ROM0 ? 0 : 2);
+            }
             return true;
         }
 

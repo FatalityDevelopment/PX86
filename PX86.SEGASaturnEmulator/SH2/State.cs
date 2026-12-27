@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace PX86.SEGASaturnEmulator.SH2
@@ -13,6 +14,7 @@ namespace PX86.SEGASaturnEmulator.SH2
             writer.Write(runState->isBranching);
             writer.Write(runState->Sleeping);
             writer.Write(heldLine);
+            writer.Write(heldEnd);
             foreach (ushort raw in held) writer.Write(raw);
         }
 
@@ -27,6 +29,14 @@ namespace PX86.SEGASaturnEmulator.SH2
             runState->Sleeping = reader.ReadBoolean();
             if (version < 10) return;
             heldLine = reader.ReadInt32();
+            if (version == 10)
+            {
+                // One line, in the host's byte order.
+                heldEnd = heldLine < 0 ? -2 : heldLine;
+                for (int i = 0; i < 8; i++) held[i] = BinaryPrimitives.ReverseEndianness(reader.ReadUInt16());
+                return;
+            }
+            heldEnd = reader.ReadInt32();
             for (int i = 0; i < held.Length; i++) held[i] = reader.ReadUInt16();
         }
     }

@@ -254,6 +254,22 @@ namespace PX86.PS2Emulator.VU.VU1
         // leave the run-time flag pipe (and its clock) alone.
         private static bool _smartSkipFlagRing;
         private static bool _smartSkipClipRing;
+        // smartV2: only the end of the program, or a computed jump whose delay pair queues the
+        // flags itself (_smartPublishSettled), sees this pair's flags. The stop refills the
+        // flag pipe from MAC and STATUS, so those two are all the pair has to store.
+        private static bool _smartFlagsAtStopOnly;
+        private static bool _smartPublishSettled;
+        // smartV2: this pair reads the MAC/STATUS (CLIP) pipe itself. Only then can all four
+        // slots still be in flight, so only then does the slot its own upper half evicts matter.
+        private static bool _smartFoldFlags = true;
+        private static bool _smartFoldClip = true;
+        // smartV2: nothing in this pair but its own publish needs the flag clock; the publish
+        // computes it (cycle offset _smartFlagNow) instead of going through FlagCycle.
+        private static bool _smartFlagClockInline;
+        // smartV2: every way into the pair being emitted is past the last divide's latency, so
+        // a result still parked is due.
+        private static bool _smartQDue;
+        private static int _smartFlagNow;
         // A sticky STATUS read makes every arithmetic producer relevant, but most of
         // those producers still do not need a MAC/STATUS pipe entry. For such a pair
         // smartVU emits only the cheap sticky accumulation and skips the four-deep
@@ -3718,7 +3734,12 @@ namespace PX86.PS2Emulator.VU.VU1
             // SmartFlagDelta/FlagCycle and has no dependency on Q or P, so do not pay
             // the QBusy/PBusy loads + branch on every flag-producing arithmetic pair.
             bool needsAge = lowerAges || upperReadsQ;
-            bool needsFlagClock = publishesFlags || (up == U.ASM_UPPER_CLIP && !_smartSkipClipRing) ||
+            bool flagPipeOp = !p.I_BIT && op >= L.ASM_LOWER_FCAND && op <= L.ASM_LOWER_FSSET;
+            _smartFoldFlags = flagPipeOp && op >= L.ASM_LOWER_FMAND || !_smartV2Emit;
+            _smartFoldClip = flagPipeOp && op < L.ASM_LOWER_FMAND || !_smartV2Emit;
+            _smartFlagClockInline = _smartV2Emit && publishesFlags && !flagPipeOp;
+            _smartFlagNow = nowOffset;
+            bool needsFlagClock = (publishesFlags && !_smartFlagClockInline && !_smartFlagsAtStopOnly) || (up == U.ASM_UPPER_CLIP && !_smartSkipClipRing) ||
                 (!p.I_BIT && op >= L.ASM_LOWER_FCAND && op <= L.ASM_LOWER_FSSET &&
                  (op == L.ASM_LOWER_FSSET ? true : op == L.ASM_LOWER_FCSET ? !_smartSkipClipRing : _smartFlagReadSlot < 0));
 
@@ -3734,6 +3755,16 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.MovReg64Imm64(RDX, -1);
                 EmitCallRoutine(x, qInterlock ? SmartWaitQSlot : SmartWaitPSlot);
                 x.Sub64RegReg(R10, RAX);
+            }
+            else if (!(qInterlock || pInterlock) && upperReadsQ && !lowerAges && _smartQDue)
+            {
+                // No clock to read: a parked result is due, and publishing it is all ageing would
+                // do that anything can see. P stays lazily aged from SmartAgeCycle.
+                x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+                int published = x.JzRel32Placeholder();
+                x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+                EmitInlineCommitQ(x, RAX, RDX);
+                x.PatchRel32(published, x.Position);
             }
             else if (!(qInterlock || pInterlock) && needsAge)
             {
@@ -3868,7 +3899,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (upperEmitter && _smartUpperLatch >= 0)
                 {
                     x.MovMem32(Reg.State, St.FlagLatch + _smartUpperLatch * 4, R8);
-                    RecordV2Reloc(x, 0);
                 }
             }
             else
@@ -3879,7 +3909,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (upperEmitter && _smartUpperLatch >= 0)
                 {
                     x.MovMem32(Reg.State, St.FlagLatch + _smartUpperLatch * 4, R8);
-                    RecordV2Reloc(x, 0);
                 }
 
                 if (p.I_BIT)
@@ -3990,8 +4019,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         // compiled landing path and the cold budget-exit path both know it.
                         // Parked branches are different because their outcome survives while
                         // the outer branch lands.
-                        x.MovMem32Imm32(X64Reg.RSP, targetSlot, ((index + 1 + p.L_IMM11) << 3) & 0x3FFF);
-                        RecordV2Reloc(x, 8);
+                        EmitStoreCodeAddress(x, X64Reg.RSP, targetSlot, ((index + 1 + p.L_IMM11) << 3) & 0x3FFF, 8);
                     }
 
                     if ((op is L.ASM_LOWER_BAL or L.ASM_LOWER_JALR) && p.L_IT != 0)
@@ -3999,8 +4027,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         // The link register holds the pair after the delay pair -- which,
                         // for a branch sitting in another branch's delay pair, is that
                         // branch's own target when it lands.
-                        x.MovReg32Imm32(RAX, (index + 2) & PairIndexMask);
-                        RecordV2Reloc(x, 1);
+                        EmitCodeAddress(x, RAX, (index + 2) & PairIndexMask, 1);
                         if (parkedBranch)
                         {
                             // Taken landing branch: its target + 1. A static landing branch
@@ -4010,8 +4037,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             int normalLink = x.JzRel32Placeholder();
                             if (_smartParkedOuterTarget >= 0)
                             {
-                                x.MovReg32Imm32(RAX, (_smartParkedOuterTarget + 1) & PairIndexMask);
-                                RecordV2Reloc(x, 1);
+                                EmitCodeAddress(x, RAX, (_smartParkedOuterTarget + 1) & PairIndexMask, 1);
                             }
                             else
                             {
@@ -4033,10 +4059,12 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (lowerEmitter && _smartLowerLatch >= 0)
                     {
                         x.MovMem32(Reg.State, St.FlagLatch + _smartLowerLatch * 4, R8);
-                        RecordV2Reloc(x, 0);
                     }
                 }
             }
+
+            if (_smartPublishSettled)
+                PublishSettledFlags(x, nowOffset);
 
             if (p.E_BIT)
                 x.MovMem32Imm32(Reg.State, St.EndsAfterPair, 1);

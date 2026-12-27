@@ -26,7 +26,7 @@ namespace PX86.Menus.ConsoleSettings
                     Kind.Toggle or Kind.ActionToggle or Kind.ScreenPosition => (SettingType.Toggle, Array.Empty<string>(), 0),
                     Kind.Choice or Kind.ScreenLayout or Kind.Dropdown when row.OptionsProvider == null =>
                         (SettingType.Choice, row.Options.Except(row.GroupHeaders).ToArray(), 0),
-                    Kind.Slider => (SettingType.Integer, Array.Empty<string>(), row.Maximum),
+                    Kind.Slider or Kind.Turbo => (SettingType.Integer, Array.Empty<string>(), row.Maximum),
                     Kind.Number => (SettingType.Integer, Array.Empty<string>(), -1),
                     _ => (SettingType.Text, Array.Empty<string>(), 0)
                 };

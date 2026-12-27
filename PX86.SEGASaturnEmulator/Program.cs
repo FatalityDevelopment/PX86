@@ -19,6 +19,7 @@ namespace PX86.SEGASaturnEmulator
         internal volatile bool running;
         private volatile bool limitFPS = true;
         internal SaturnVulkan? renderer;
+        public bool VideoLost => renderer?.Result < 0;
         internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
         private const int CpuSliceCycles = 256;
@@ -623,6 +624,7 @@ namespace PX86.SEGASaturnEmulator
             long slaveRateCount = sh2Slave.runState->Count;
             long soundRateCount = m68000.runState->Count;
             bool wasLimited = limitFPS;
+            long second = Turbo.SecondTicks;
             long lastClock = hw.vdp2.Clock;
             while (true)
             {
@@ -653,12 +655,10 @@ namespace PX86.SEGASaturnEmulator
                         case CrossThreadCMD.CMD.SaveState:
                             if (CrossThreadCMD.TransferState(this, message, true))
                             {
-                                SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "Saturn state saved: " + message);
                             }
                             else
                             {
-                                SidePanel.SaveStateFailed();
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Saturn state save failed: " + message + " " + ErrorMessageString);
                             }
                             throttleTarget = rateTime = Stopwatch.GetTimestamp();
@@ -768,7 +768,12 @@ namespace PX86.SEGASaturnEmulator
                 // time is recovered at native guest clocks, never discarded.
                 long now = Stopwatch.GetTimestamp();
                 // Firmware initialization before a fast-boot handoff runs unthrottled.
-                bool limited = limitFPS && !hw.smpc.FastBootPending;
+                if (Turbo.SecondTicks != second)
+                {
+                    second = Turbo.SecondTicks;
+                    wasLimited = false;
+                }
+                bool limited = limitFPS && second != 0 && !hw.smpc.FastBootPending;
                 long clock = hw.vdp2.Clock;
                 ulong field = hw.vdp2.Frames;
                 if (!limited || !wasLimited)
@@ -785,7 +790,7 @@ namespace PX86.SEGASaturnEmulator
                     elapsedCycles += CpuSliceCycles;
                     if (field != throttleField || clock != lastClock)
                     {
-                        long scaled = elapsedCycles * Stopwatch.Frequency + throttleRemainder;
+                        long scaled = elapsedCycles * second + throttleRemainder;
                         throttleTarget += scaled / lastClock;
                         throttleRemainder = scaled % lastClock;
                         if (clock != lastClock)
@@ -795,7 +800,7 @@ namespace PX86.SEGASaturnEmulator
                         if (field != throttleField)
                         {
                             throttleField = field;
-                            while (limitFPS && !hw.smpc.FastBootPending && Stopwatch.GetTimestamp() < throttleTarget)
+                            while (limitFPS && !hw.smpc.FastBootPending && Turbo.Holds(throttleTarget, second))
                                 Thread.SpinWait(16);
                         }
                     }

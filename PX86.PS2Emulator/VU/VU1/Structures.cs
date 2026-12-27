@@ -193,6 +193,9 @@ namespace PX86.PS2Emulator.VU.VU1
             [FieldOffset(0x120)] public long SmartFlagDelta;   // flagCycle - cycle, fixed for the run
             [FieldOffset(0x128)] public ulong SmartXgBase;      // cycle the XGKICK credit is current to
             [FieldOffset(0x130)] public long SmartTemp;
+            // SmartEventLimit + SmartFlagDelta + 4, set with every event limit: minus R10, the
+            // flag cycle a result written now becomes readable at.
+            [FieldOffset(0x138)] public long SmartFlagReadyBase;
 
             // The host's XMM9-XMM15 while a smart run holds VU registers in them. Seven
             // 16-byte slots from here to 0x1B0; the chain is not re-entrant, so one set.
@@ -258,6 +261,11 @@ namespace PX86.PS2Emulator.VU.VU1
             // the flag latches: latches 4-5 (0x1D0-0x1D7) once shared these two fields.
             [FieldOffset(0x230)] public uint StopCount;
             [FieldOffset(0x234)] public int StopCountValid;
+            // smartV2: how many pairs past the address its image was compiled at the program
+            // that was entered last sits. One image serves every address a program is loaded
+            // at; the entry stubs of a placement set this, and the image adds it to every VU1
+            // code address it hands out.
+            [FieldOffset(0x238)] public int SmartImageDelta;
 
         }
     }

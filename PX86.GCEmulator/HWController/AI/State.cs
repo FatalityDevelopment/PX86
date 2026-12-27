@@ -27,6 +27,7 @@ namespace PX86.GCEmulator.HWController
                 throw new InvalidDataException("Invalid AI clock or register state.");
             data.AsSpan(0, 16).CopyTo(MemoryMarshal.AsBytes(RAM.HW_REGS.AsSpan(CONTROL, 4)));
             SampleCycles = phase;
+            ResetMusic();
             if ((control & 0x0C) == 0x0C)
                 PI.SetInterrupt(PI.IRQ.AI);
             else

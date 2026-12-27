@@ -197,14 +197,17 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
             else
             {
                 var gs = renderer.state;
+                // PMODE, DISPFB, DISPLAY, EXT* and BGCOLOR: the latest writes, not the ones the
+                // graphics thread has reached.
+                var display = renderer.PcrtcView;
                 ulong value = index switch
                 {
-                    0 => gs.PMODE, 1 => gs.SMODE1, 2 => gs.SMODE2,
+                    0 => display.PMODE, 1 => gs.SMODE1, 2 => gs.SMODE2,
                     3 => gs.SRFSH, 4 => gs.SYNCH1, 5 => gs.SYNCH2, 6 => gs.SYNCV,
-                    7 => gs.Display[0].DISPFB, 8 => gs.Display[0].DISPLAY,
-                    9 => gs.Display[1].DISPFB, 10 => gs.Display[1].DISPLAY,
-                    11 => gs.EXTBUF, 12 => gs.EXTDATA, 13 => gs.EXTWRITE,
-                    14 => gs.BGCOLOR, 15 => renderer.CSR, 16 => gs.IMR,
+                    7 => display.Display[0].DISPFB, 8 => display.Display[0].DISPLAY,
+                    9 => display.Display[1].DISPFB, 10 => display.Display[1].DISPLAY,
+                    11 => display.EXTBUF, 12 => display.EXTDATA, 13 => display.EXTWRITE,
+                    14 => display.BGCOLOR, 15 => renderer.CSR, 16 => gs.IMR,
                     17 => gs.BUSDIR, _ => gs.SIGLBLID
                 };
                 BinaryPrimitives.WriteUInt64LittleEndian(bytes, value);

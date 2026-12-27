@@ -34,13 +34,17 @@ namespace PX86.GCEmulator.GX
         private VkSemaphore[] presentSemaphores = Array.Empty<VkSemaphore>();
         private readonly VkCommandPool[] commandPools = new VkCommandPool[FrameCount];
         private readonly VkCommandBuffer[] commands = new VkCommandBuffer[FrameCount];
-        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FrameCount];
+        private VkFence acquireFence;
+        private bool acquirePending;
+        private uint acquiredImage;
         private VkSemaphore timeline;
         private ulong submittedFrames;
         public ulong PresentedFrames => submittedFrames;
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         private bool assembledInterlaced;
         public GCVulkan(GraphicsSystem graphics)
         {
@@ -130,6 +134,7 @@ namespace PX86.GCEmulator.GX
                     if (present < 0) return present;
                     if (present > 0) frameQueued = true;
                 }
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -347,7 +352,8 @@ namespace PX86.GCEmulator.GX
             if (!frameQueued && !dirty) return 0;
             lock (renderSync)
             {
-                if (stopped || swapchain == VkSwapchainKHR.Null || (!frameQueued && !dirty))
+                if (stopped || (!frameQueued && !dirty) || (minimized && !dirty) ||
+                    (swapchain == VkSwapchainKHR.Null && !dirty))
                     return 0;
 
                 int result = Present();

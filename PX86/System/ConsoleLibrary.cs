@@ -435,8 +435,9 @@ namespace PX86
                 extensions = Encoding.UTF8.GetString(extensionBytes);
             }
             if (reader.BaseStream.Position != end) return false;
-            if (type == (byte)PX86.Consoles.PS1)
+            if (type == (byte)PX86.Consoles.PS1 || type == (byte)PX86.Consoles.PS2)
             {
+                if (string.IsNullOrWhiteSpace(extensions)) extensions = GetDefaultFileExtensions(type);
                 var filters = new List<string>(extensions.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
                 filters.RemoveAll(e => e.Equals(".bin", StringComparison.OrdinalIgnoreCase));
                 if (!filters.Exists(e => e.Equals(".cue", StringComparison.OrdinalIgnoreCase))) filters.Add(".cue");
@@ -449,6 +450,12 @@ namespace PX86
                 var filters = new List<string>(extensions.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
                 if (!filters.Exists(e => e.Equals(".chd", StringComparison.OrdinalIgnoreCase))) filters.Add(".chd");
                 extensions = string.Join(";", filters);
+            }
+
+            if (type == (byte)PX86.Consoles.GameCube)
+            {
+                if (string.IsNullOrWhiteSpace(extensions)) extensions = GetDefaultFileExtensions(type);
+                else if (!extensions.Split(';', StringSplitOptions.TrimEntries).Contains(".rvz", StringComparer.OrdinalIgnoreCase)) extensions += ";.rvz";
             }
 
             entry = new ConsoleEntry
@@ -489,9 +496,9 @@ namespace PX86
             return (PX86.Consoles)consoleType switch
             {
                 PX86.Consoles.PS1 => ".iso;.cue;.img;.exe;.chd",
-                PX86.Consoles.PS2 => ".iso;.bin;.img;.elf",
+                PX86.Consoles.PS2 => ".iso;.cue;.img;.elf",
                 PX86.Consoles.Xbox => ".iso;.xiso;.xbe",
-                PX86.Consoles.GameCube => ".iso;.gcm;.dol",
+                PX86.Consoles.GameCube => ".iso;.gcm;.rvz;.dol",
                 PX86.Consoles.GameBoy => ".gb;.sgb",
                 PX86.Consoles.GameBoyColor => ".gbc;.gb",
                 PX86.Consoles.GBA => ".gba;.agb;.mb",

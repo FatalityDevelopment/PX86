@@ -59,6 +59,7 @@ namespace PX86.GCEmulator.Memory
 
                 case 61:
                     value = ((value & 0xFF) << 8) | ((value >> 8) & 0xFF);
+                    if ((memAddr & 1) != 0) { bits = -16; goto case -16; }
                     if (ramType == RAM_TYPE_HW) return HW_Write_GEKKO(pAddr, 16, value);
                     memory.mem16[(pAddr ^ 2) >> 1] = (ushort)value;
                     break;
@@ -66,6 +67,7 @@ namespace PX86.GCEmulator.Memory
                 case 23:
                     value = (value >> 24) | ((value >> 8) & 0x0000FF00) |
                         ((value << 8) & 0x00FF0000) | (value << 24);
+                    if ((memAddr & 3) != 0) { bits = -32; goto case -32; }
                     if (ramType == RAM_TYPE_HW) return HW_Write_GEKKO(pAddr, 32, value);
                     memory.mem32[pAddr >> 2] = value;
                     break;

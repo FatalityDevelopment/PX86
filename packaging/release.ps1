@@ -115,6 +115,7 @@ function Fill([string]$From, [string]$To) {
     [IO.File]::WriteAllText($To, $filled)
 }
 Fill "$PSScriptRoot\README.txt" "$stage\PX86\README.txt"
+Fill "$PSScriptRoot\PatchNotes.txt" "$stage\PX86\PatchNotes.txt"
 Copy-Item "$root\LICENSE" "$stage\PX86\LICENSE.txt"
 Fill "$PSScriptRoot\THIRD-PARTY-NOTICES.txt" "$app\THIRD-PARTY-NOTICES.txt"
 Fill "$PSScriptRoot\release-page.txt" "$out\release-page.md"

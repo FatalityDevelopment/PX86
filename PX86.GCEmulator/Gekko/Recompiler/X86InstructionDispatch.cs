@@ -155,7 +155,6 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_DCBZ_L:
                 case Assembly.OpIndexes.ASM_ECIWX:
                 case Assembly.OpIndexes.ASM_ECOWX:
-                case Assembly.OpIndexes.ASM_ICBI:
                 case Assembly.OpIndexes.ASM_MFMSR:
                 case Assembly.OpIndexes.ASM_MFSR:
                 case Assembly.OpIndexes.ASM_MFSRIN:
@@ -349,6 +348,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_DCBT:
                 case Assembly.OpIndexes.ASM_DCBTST:
                 case Assembly.OpIndexes.ASM_EIEIO:
+                case Assembly.OpIndexes.ASM_ICBI:
                 case Assembly.OpIndexes.ASM_ISYNC:
                 case Assembly.OpIndexes.ASM_MFCR:
                 case Assembly.OpIndexes.ASM_MFSPR:
@@ -410,7 +410,6 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_TLBSYNC:
                     return EmitSpecial(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_DCBZ:
-                case Assembly.OpIndexes.ASM_ICBI:
                     return EmitCacheBlock(ref op, pc, retiredBefore);
                 case Assembly.OpIndexes.ASM_DCBZ_L:
                 case Assembly.OpIndexes.ASM_ECIWX:

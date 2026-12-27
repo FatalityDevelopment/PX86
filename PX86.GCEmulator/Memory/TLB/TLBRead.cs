@@ -85,6 +85,7 @@ namespace PX86.GCEmulator.Memory
                     break;
 
                 case 61:
+                    if ((memAddr & 1) != 0) goto case -16;
                     if (ramType == RAM_TYPE_HW)
                     {
                         result = HW_Read_GEKKO(pAddr, 16, out value);
@@ -95,6 +96,7 @@ namespace PX86.GCEmulator.Memory
                     break;
 
                 case 23:
+                    if ((memAddr & 3) != 0) goto case -32;
                     if (ramType == RAM_TYPE_HW)
                     {
                         result = HW_Read_GEKKO(pAddr, 32, out value);
@@ -132,7 +134,7 @@ namespace PX86.GCEmulator.Memory
                         }
                         value = ((memory.mem32[pAddr >> 2] & 0xFF) << 8) | (tail.mem32[tailOffset >> 2] >> 24);
                     }
-                    processor.GPr[regIndex].u32 = value;
+                    processor.GPr[regIndex].u32 = bits == 61 ? ((value & 0xFF) << 8) | (value >> 8) : value;
                     break;
                 }
 
@@ -158,8 +160,8 @@ namespace PX86.GCEmulator.Memory
                         }
                     }
                     int shift = (int)(pAddr & 3) * 8;
-                    processor.GPr[regIndex].u32 = (memory.mem32[pAddr >> 2] << shift) |
-                        (tail.mem32[tailOffset >> 2] >> (32 - shift));
+                    value = (memory.mem32[pAddr >> 2] << shift) | (tail.mem32[tailOffset >> 2] >> (32 - shift));
+                    processor.GPr[regIndex].u32 = bits == 23 ? System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(value) : value;
                     break;
                 }
 

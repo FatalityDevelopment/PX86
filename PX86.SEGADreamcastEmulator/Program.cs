@@ -22,6 +22,7 @@ namespace PX86.SEGADreamcastEmulator
         internal double RateFps, RateVbs;
         private SpeedMeter sh4Meter, armMeter;
         internal PVR.DreamcastVulkan? renderer;
+        public bool VideoLost => renderer?.Result < 0;
         internal string gameFile = string.Empty;
         private string pendingState = string.Empty;
         private volatile bool metricsVisible;
@@ -562,6 +563,7 @@ namespace PX86.SEGADreamcastEmulator
             // The sound CPU gets about 29 clocks a slice: a block stays near one.
             arm7.Setx86Limit(CpuSliceCycles / 8);
             long throttleTarget = 0;
+            long second = Turbo.SecondTicks;
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
             ulong throttleField = 0;
@@ -608,12 +610,10 @@ namespace PX86.SEGADreamcastEmulator
                         case CrossThreadCMD.CMD.SaveState:
                             if (CrossThreadCMD.TransferState(this, message, true))
                             {
-                                SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "Dreamcast state saved: " + message);
                             }
                             else
                             {
-                                SidePanel.SaveStateFailed();
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "Dreamcast state save failed: " + message + " " + ErrorMessageString);
                             }
                             // Pacing restarts from here: the VBlank count may be another one.
@@ -750,8 +750,9 @@ namespace PX86.SEGADreamcastEmulator
                 if (Debugger.MemoryWatches.TakeDeviceStop()) return Pause();
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter
                 ulong vblanks = hw.pvr.Frames;
-                if (!limitFPS || sh4.runState->FastBoot)
+                if (!limitFPS || second == 0 || Turbo.SecondTicks != second || sh4.runState->FastBoot)
                 {
+                    second = Turbo.SecondTicks;
                     throttleTarget = 0;
                     throttleRemainder = 0;
                     throttleVblanks = 0;
@@ -773,7 +774,7 @@ namespace PX86.SEGADreamcastEmulator
                         ulong fields = vblanks - throttleVblanks;
                         throttleVblanks = vblanks;
 
-                        long scaled = (long)(fields * field) * Stopwatch.Frequency + throttleRemainder;
+                        long scaled = (long)(fields * field) * second + throttleRemainder;
                         throttleTarget += scaled / SH4ClockRate;
                         throttleRemainder = scaled % SH4ClockRate;
 
@@ -786,7 +787,7 @@ namespace PX86.SEGADreamcastEmulator
                         else if (late < 0)
                         {
                             long waitTarget = throttleTarget - Stopwatch.Frequency / 4000;
-                            while (Stopwatch.GetTimestamp() < waitTarget)
+                            while (limitFPS && Turbo.Holds(waitTarget, second))
                                 Thread.SpinWait(16);
                         }
                     }

@@ -66,7 +66,8 @@ public static class CdpLaunch
     internal static Consoles? ConsoleForGameFile(string path)
     {
         string extension = Path.GetExtension(path).ToLowerInvariant();
-        if (extension.Length == 0) return null;
+        // A .bin is a cartridge or a CD of several consoles.
+        if (extension is "" or ".bin") return null;
         Consoles? found = null;
         foreach (Consoles candidate in Enum.GetValues<Consoles>())
         {

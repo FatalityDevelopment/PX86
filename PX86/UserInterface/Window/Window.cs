@@ -85,8 +85,8 @@ namespace PX86
         private int[] fullScreenKeys = [VK_F11];
         private int[] sidePanelKeys = [VK_F12];
         private int[] screenshotKeys = [VK_F9];
-        private int[] recordKeys = [VK_F10], streamKeys = [VK_F8];
-        private int consumedToggleKey;
+        private int[] recordKeys = [VK_F10], streamKeys = [VK_F8], turboKeys = [VK_F7];
+        private int consumedToggleKey, turboKey;
         private WndProcDelegate wndProcThunk;
         private IntPtr gameReticleCursor;
         private IntPtr stylusCursor;
@@ -150,6 +150,7 @@ namespace PX86
             screenshotKeys = LoadShortcut("gameplay_screenshot_key", VK_F9);
             recordKeys = LoadShortcut("gameplay_record_key", VK_F10);
             streamKeys = LoadShortcut("gameplay_stream_key", VK_F8);
+            turboKeys = LoadShortcut(Turbo.HotkeyKey, VK_F4);
         }
 
         private static int[] LoadShortcut(string setting, int fallback)
@@ -186,7 +187,7 @@ namespace PX86
         {
             if (hidden) return false;
             // Auto-repeat of a consumed shortcut key stays consumed.
-            if ((keyData.ToInt64() & (1L << 30)) != 0) return key == consumedToggleKey;
+            if ((keyData.ToInt64() & (1L << 30)) != 0) return key == consumedToggleKey || key == turboKey;
             if (ShortcutPressed(key, fullScreenKeys)) return ToggleFullScreen(key);
             if (ShortcutPressed(key, sidePanelKeys) && sidePanel?.ToggleFromShortcut() == true)
             {
@@ -200,6 +201,12 @@ namespace PX86
                 sidePanel.ToggleCapture(!ShortcutPressed(key, recordKeys));
                 return true;
             }
+            if (ShortcutPressed(key, turboKeys) && sidePanel != null && GameConsole.ActiveConsole?.SidePanel == sidePanel)
+            {
+                turboKey = key;
+                if (sidePanel.LimiterOn) Turbo.Press();
+                return true;
+            }
             if (ShortcutPressed(key, screenshotKeys) && sidePanel != null && GameConsole.ActiveConsole?.SidePanel == sidePanel)
             {
                 consumedToggleKey = key;
@@ -207,6 +214,13 @@ namespace PX86
                 return true;
             }
             return false;
+        }
+
+        private void LetGoOfTurbo()
+        {
+            if (turboKey == 0) return;
+            turboKey = 0;
+            Turbo.Release();
         }
 
         private bool ToggleFullScreen(int key)
@@ -388,6 +402,7 @@ namespace PX86
 
         public void ClearConsoleCallbacks()
         {
+            Turbo.Stop();
             OnFocusLost?.Invoke();
             onPhysicalShift = null;
             OnSurfaceResized = null;
@@ -485,6 +500,7 @@ namespace PX86
             GameConsole.Recorder.Changed = NotifySidePanel;
             GameConsole.Recorder.LoadOptions();
             MetricsOverlay.LoadOptions();
+            Turbo.LoadOptions();
             PX86.Menus.MenuFog.LoadOptions();
             lock (uiLock)
             {
@@ -822,6 +838,11 @@ namespace PX86
 
                 case WM_KEYUP:
                 case WM_SYSKEYUP:
+                    if ((int)wParam == turboKey)
+                    {
+                        LetGoOfTurbo();
+                        return IntPtr.Zero;
+                    }
                     if ((int)wParam == consumedToggleKey)
                     {
                         consumedToggleKey = 0;
@@ -833,6 +854,7 @@ namespace PX86
 
                 case 0x0008: // WM_KILLFOCUS
                     consumedToggleKey = 0;
+                    LetGoOfTurbo();
                     OnFocusLost?.Invoke();
                     return IntPtr.Zero;
 
@@ -1043,10 +1065,10 @@ namespace PX86
         private const int VK_RCONTROL = 0xA3;
         private const int VK_F1 = 0x70;
         private const int VK_F2 = 0x71;
-        private const int VK_F4 = 0x73;
+        internal const int VK_F4 = 0x73;
         private const int VK_F5 = 0x74;
         private const int VK_F6 = 0x75;
-        private const int VK_F7 = 0x76;
+        internal const int VK_F7 = 0x76;
         internal const int VK_F8 = 0x77;
         internal const int VK_F9 = 0x78;
         internal const int VK_F10 = 0x79;

@@ -30,17 +30,17 @@ namespace PX86.PS2Emulator.EE
 
             // ---- operands ----
 
-            // dst = the register's stored bits, clamped unless known to be stored so. A chain
-            // block reads a denormal as the zero of its sign, so the clamp is exponent 255 to the
-            // largest finite value: signed minimum for the positive patterns, unsigned for the
-            // negative ones.
-            private static void LoadClamped(X64Emitter x, X64RegPlan p, byte dst, int reg)
+            // dst = the register's stored bits, clamped where the lanes needed are not all known to
+            // be stored so. Returns the lanes of dst that are clamped. A chain block reads a
+            // denormal as the zero of its sign, so the clamp is exponent 255 to the largest finite
+            // value: signed minimum for the positive patterns, unsigned for the negative ones.
+            private static int LoadClamped(X64Emitter x, X64RegPlan p, byte dst, int reg, int need)
             {
-                bool clamped = reg == 0 || (reg == AccRegister ? p.Vu0ClampedAcc : ((p.Vu0ClampedVf >> reg) & 1u) != 0);
-                if (clamped)
+                int known = p.Vu0ClampedLanes[reg];
+                if ((need & ~known) == 0)
                 {
                     x.MovdquLoad(dst, X64Reg.RBP, RegisterOffset(reg));
-                    return;
+                    return known;
                 }
                 if (X64Emitter.UseAvx)
                     x.VpminsdMem(dst, 14, X64Reg.RBP, RegisterOffset(reg));
@@ -50,23 +50,44 @@ namespace PX86.PS2Emulator.EE
                     x.Pminsd(dst, 14);
                 }
                 x.Pminud(dst, 10);
+                return 0xF;
             }
 
-            // The register that holds the clamped bits of VF vf, broadcast from lane when
-            // lane >= 0: XMM0 when the previous macro left them there, a slot when a macro of
-            // this run clamped them, else scratch or a slot when a macro ahead reads them again.
-            // Only scratch may be written by the caller. keepSlot: a slot register the caller
-            // still holds (0 none).
-            private static byte Operand(X64Emitter x, X64RegPlan p, byte scratch, int vf, int lane, byte keepSlot)
+            // The register that holds the clamped bits of VF vf in the lanes needed, broadcast
+            // from lane when lane >= 0: XMM0 when the previous macro left them there, a slot when
+            // a macro of this run loaded them, else scratch or a slot when a macro ahead reads
+            // them again. Only scratch may be written by the caller. keepSlot: a slot register the
+            // caller still holds (0 none).
+            private static byte Operand(X64Emitter x, X64RegPlan p, byte scratch, int vf, int lane, int need, byte keepSlot)
             {
-                if (vf == 0 && lane is >= 0 and < 3)
-                    return Zero;
+                if (vf == 0 && lane >= 0)
+                {
+                    if (lane < 3)
+                        return Zero;
+                    x.MovdquLoad(scratch, X64Reg.RBP, Vu0NearOne);
+                    return scratch;
+                }
+                if (lane >= 0)
+                    need = 1 << lane;
                 byte source;
                 int slot = System.Array.IndexOf(p.Vu0ClampSlotVf, vf);
-                if (p.Vu0Xmm0In == vf)
+                if (p.Vu0Xmm0In == vf && (need & ~p.Vu0Xmm0InLanes) == 0)
                     source = 0;
                 else if (slot >= 0)
+                {
                     source = SlotXmm[slot];
+                    if ((need & ~p.Vu0ClampSlotLanes[slot]) != 0)
+                    {
+                        x.Pminsd(source, 14);
+                        x.Pminud(source, 10);
+                        p.Vu0ClampSlotLanes[slot] = 0xF;
+                    }
+                }
+                else if (lane >= 0 && X64Emitter.UseAvx && (need & ~p.Vu0ClampedLanes[vf]) == 0)
+                {
+                    x.VbroadcastssMem(scratch, X64Reg.RBP, RegisterOffset(vf) + lane * 4);
+                    return scratch;
+                }
                 else
                 {
                     source = scratch;
@@ -76,13 +97,26 @@ namespace PX86.PS2Emulator.EE
                         if (slot >= 0)
                             source = SlotXmm[slot];
                     }
-                    LoadClamped(x, p, source, vf);
+                    int lanes = LoadClamped(x, p, source, vf, need);
+                    if (slot >= 0)
+                        p.Vu0ClampSlotLanes[slot] = (byte)lanes;
                 }
                 if (lane < 0)
                     return source;
                 x.Pshufd(scratch, source, Broadcast(lane));
                 return scratch;
             }
+
+            // The result lanes in which an operand has a clear sign bit.
+            private static int Positive(X64RegPlan p, int vf, int lane)
+            {
+                int lanes = p.Vu0PositiveLanes[vf];
+                return lane < 0 ? lanes : (lanes >> lane & 1) != 0 ? 0xF : 0;
+            }
+
+            // The same for the product of fs and (ft | ft.lane): both clear, or a lane's square.
+            private static int PositiveProduct(X64RegPlan p, int fs, int ft, int lane) =>
+                (Positive(p, fs, -1) & Positive(p, ft, lane)) | (fs != ft ? 0 : lane < 0 ? 0xF : 1 << lane);
 
             private static int AllocateSlot(X64RegPlan p, int vf, byte keepSlot)
             {
@@ -123,17 +157,17 @@ namespace PX86.PS2Emulator.EE
 
             // The two operands of fs OP (ft | ft.lane | scalar). ft first: it is the one
             // typically reread soonest, so its slot is decided first.
-            private static void Operands(X64Emitter x, X64RegPlan p, int fs, int ft, int lane, ulong scalarPtr,
+            private static void Operands(X64Emitter x, X64RegPlan p, int fs, int ft, int lane, int need, ulong scalarPtr,
                 out byte a, out byte b)
             {
                 if (scalarPtr != 0)
                 {
-                    a = Operand(x, p, 1, fs, -1, 0);
+                    a = Operand(x, p, 1, fs, -1, need, 0);
                     b = ScalarOperand(x, 2, scalarPtr);
                 }
                 else if (fs == ft)
                 {
-                    a = Operand(x, p, 1, fs, -1, 0);
+                    a = Operand(x, p, 1, fs, -1, lane < 0 ? need : need | 1 << lane, 0);
                     b = a;
                     if (lane >= 0)
                     {
@@ -143,8 +177,8 @@ namespace PX86.PS2Emulator.EE
                 }
                 else
                 {
-                    b = Operand(x, p, 2, ft, lane, 0);
-                    a = Operand(x, p, 1, fs, -1, b);
+                    b = Operand(x, p, 2, ft, lane, need, 0);
+                    a = Operand(x, p, 1, fs, -1, need, b);
                 }
             }
 
@@ -188,8 +222,8 @@ namespace PX86.PS2Emulator.EE
                     byte free = 0;
                     while (free == a || free == b)
                         free++;
-                    if (subtract) x.SubAlignedAvx(0, a, b, free, 3, 4, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
-                    else x.AddAlignedAvx(0, a, b, free, 3, 4, X64Reg.RBP, Vu0NearExponent, Vu0NearMinusOne, Vu0NearShiftMax);
+                    if (subtract) x.SubAlignedAvx(0, a, b, free, 3, 4, X64Reg.RBP, Vu0NearExponent, Vu0NearAlignShift, Vu0NearShiftMax, 12);
+                    else x.AddAlignedAvx(0, a, b, free, 3, 4, X64Reg.RBP, Vu0NearExponent, Vu0NearAlignShift, Vu0NearShiftMax, 12);
                     return;
                 }
                 // In place: a in XMM0, b in XMM1.
@@ -209,6 +243,11 @@ namespace PX86.PS2Emulator.EE
                 else x.Addps(0, 1);
             }
 
+            // Two addends without a sign bit add to the same bits aligned or not: the larger is a
+            // multiple of its own LSB, so cutting the smaller there and cutting the sum there (round
+            // toward zero) agree.
+            private static bool AddsPlainly(int positive, int need) => (need & ~positive) == 0;
+
             internal static void Binary(X64Emitter x, X64RegPlan p, Kind kind, int dest, int fd, int fs, int ft,
                 int lane, ulong scalarPtr, bool writeAcc)
             {
@@ -219,11 +258,15 @@ namespace PX86.PS2Emulator.EE
                     p.Vu0ClampProducer = p.CurrentInstructionIndex;
                     return;
                 }
+                int need = LaneMask(dest);
                 bool ftVector = scalarPtr == 0 && lane < 0;
+                int positive = scalarPtr != 0 || kind == Kind.Sub ? 0
+                    : kind == Kind.Mul ? PositiveProduct(p, fs, ft, lane)
+                    : Positive(p, fs, -1) & Positive(p, ft, lane);
                 if (kind == Kind.Mul && scalarPtr == 0 && ft == 0 && lane == 3 && fs != 0)
                 {
                     // Times VF00.w: 1.0 (the multiply still makes a denormal the zero of its sign).
-                    byte value = Operand(x, p, 1, fs, -1, 0);
+                    byte value = Operand(x, p, 1, fs, -1, need, 0);
                     if (X64Emitter.UseAvx)
                         x.VmulpsMem(0, value, X64Reg.RBP, Vu0NearOne);
                     else
@@ -232,22 +275,22 @@ namespace PX86.PS2Emulator.EE
                         x.MulpsMem(0, X64Reg.RBP, Vu0NearOne);
                     }
                 }
-                else if (kind != Kind.Mul && fs != ft && scalarPtr == 0 &&
+                else if (kind != Kind.Mul && scalarPtr == 0 &&
                     ((ft == 0 && (lane is >= 0 and < 3 || (ftVector && (dest & 1) == 0))) ||
                      (fs == 0 && (dest & 1) == 0)))
                 {
                     // One addend is zero in every written lane: aligning changes neither.
-                    byte a = fs == 0 ? Zero : Operand(x, p, 1, fs, -1, 0);
-                    byte b = ft == 0 ? Zero : Operand(x, p, 2, ft, lane, 0);
+                    byte a = fs == 0 && (dest & 1) == 0 ? Zero : Operand(x, p, 1, fs, -1, need, 0);
+                    byte b = ftVector && ft == 0 && (dest & 1) == 0 ? Zero : Operand(x, p, 2, ft, lane, need, a);
                     Arithmetic(x, kind, 0, a, b);
                 }
                 else
                 {
-                    Operands(x, p, fs, ft, lane, scalarPtr, out byte a, out byte b);
-                    if (kind == Kind.Mul) Arithmetic(x, kind, 0, a, b);
+                    Operands(x, p, fs, ft, lane, need, scalarPtr, out byte a, out byte b);
+                    if (kind == Kind.Mul || AddsPlainly(positive, need)) Arithmetic(x, kind, 0, a, b);
                     else AlignedAdd(x, kind == Kind.Sub, a, b);
                 }
-                Finish(x, p, dest, writeAcc ? AccRegister : fd);
+                Finish(x, p, dest, writeAcc ? AccRegister : fd, positive);
             }
 
             // ACC +/- fs * (ft | ft.lane | scalar).
@@ -261,69 +304,256 @@ namespace PX86.PS2Emulator.EE
                     return;
                 }
                 byte product;
+                int need = LaneMask(dest);
+                int positive = scalarPtr != 0 ? 0 : PositiveProduct(p, fs, ft, lane);
                 if (scalarPtr == 0 && ft == 0 && lane == 3 && fs != 0)
                     // Times VF00.w: 1.0. The adder reads a denormal as zero either way.
-                    product = Operand(x, p, 1, fs, -1, 0);
+                    product = Operand(x, p, 1, fs, -1, need, 0);
                 else
                 {
-                    Operands(x, p, fs, ft, lane, scalarPtr, out byte a, out byte b);
+                    Operands(x, p, fs, ft, lane, need, scalarPtr, out byte a, out byte b);
                     Arithmetic(x, Kind.Mul, 1, a, b);
                     product = 1;
                 }
-                AlignedAdd(x, subtract, Accumulator(x, p, product), product);
-                Finish(x, p, dest, writeAcc ? AccRegister : fd);
+                positive = subtract ? 0 : positive & p.Vu0PositiveLanes[AccRegister];
+                byte acc = Accumulator(x, p, product, need);
+                if (AddsPlainly(positive, need)) Arithmetic(x, Kind.Add, 0, acc, product);
+                else AlignedAdd(x, subtract, acc, product);
+                Finish(x, p, dest, writeAcc ? AccRegister : fd, positive);
             }
 
             // The register holding ACC, clamped: XMM0 straight from the macro that wrote it.
-            private static byte Accumulator(X64Emitter x, X64RegPlan p, byte inUse)
+            private static byte Accumulator(X64Emitter x, X64RegPlan p, byte inUse, int need)
             {
-                if (p.Vu0Xmm0In == AccRegister)
+                if (p.Vu0Xmm0In == AccRegister && (need & ~p.Vu0Xmm0InLanes) == 0)
                     return 0;
                 byte acc = inUse == 0 ? (byte)2 : (byte)0;
-                LoadClamped(x, p, acc, AccRegister);
+                LoadClamped(x, p, acc, AccRegister, need);
                 return acc;
             }
 
             // VOPMULA / VOPMSUB: x = y * z', y = z * x', z = x * y'; w is not written.
             internal static void OuterProduct(X64Emitter x, X64RegPlan p, bool subtractFromAcc, int fd, int fs, int ft)
             {
-                byte b = Operand(x, p, 2, ft, -1, 0);
-                byte a = fs == ft ? b : Operand(x, p, 1, fs, -1, b);
+                byte b = Operand(x, p, 2, ft, -1, 7, 0);
+                byte a = fs == ft ? b : Operand(x, p, 1, fs, -1, 7, b);
                 // a may be XMM2 (fs == ft): shuffled out before b's shuffle overwrites it.
                 x.Pshufd(1, a, 0xC9);
                 x.Pshufd(2, b, 0xD2);
                 if (subtractFromAcc)
                 {
                     Arithmetic(x, Kind.Mul, 1, 1, 2);
-                    AlignedAdd(x, true, Accumulator(x, p, 1), 1);
+                    AlignedAdd(x, true, Accumulator(x, p, 1, 7), 1);
                 }
                 else
                     Arithmetic(x, Kind.Mul, 0, 1, 2);
-                Finish(x, p, 0xE, subtractFromAcc ? fd : AccRegister);
+                Finish(x, p, 0xE, subtractFromAcc ? fd : AccRegister, 0);
+            }
+
+            // VMAX / VMINI by the raw bits: the signed integer order, reversed where both are
+            // negative. scalarI: against I in every lane instead of ft.
+            internal static void MaxMin(X64Emitter x, X64RegPlan p, int dest, int fd, int fs, int ft, int lane,
+                bool scalarI, bool max)
+            {
+                int lanes = LaneMask(dest), clamped, positive;
+                byte result = 0;
+                if (max && !scalarI && fs == 0 && ft == 0 && lane == 3)
+                {
+                    x.MovdquLoad(0, X64Reg.RBP, Vu0NearOne);
+                    clamped = positive = 0xF;
+                }
+                else
+                {
+                    byte a = 1, b = 2;
+                    int aPositive = Positive(p, fs, -1), bPositive = scalarI ? 0 : Positive(p, ft, lane);
+                    if (p.Vu0Xmm0In == fs && p.Vu0Xmm0InWhole) a = 0;
+                    else x.MovdquLoad(a, X64Reg.RBP, RegisterOffset(fs));
+                    if (scalarI) x.VbroadcastssMem(b, X64Reg.RBP, Vu0RegistersIRawOffset);
+                    else if (lane < 0)
+                    {
+                        if (p.Vu0Xmm0In == ft && p.Vu0Xmm0InWhole) b = 0;
+                        else x.MovdquLoad(b, X64Reg.RBP, RegisterOffset(ft));
+                    }
+                    else if (ft == 0 && lane < 3) b = Zero;
+                    else x.VbroadcastssMem(b, X64Reg.RBP, RegisterOffset(ft) + lane * 4);
+                    // Never both negative where one of them is known not to be.
+                    bool plain = (lanes & ~(aPositive | bPositive)) == 0;
+                    byte first = plain ? (byte)0 : (byte)3;
+                    if (max) x.Vpmaxsd(first, a, b); else x.Vpminsd(first, a, b);
+                    if (!plain)
+                    {
+                        if (max) x.Vpminsd(4, a, b); else x.Vpmaxsd(4, a, b);
+                        x.Vpand(1, a, b);
+                        x.Vblendvps(0, 3, 4, 1);
+                    }
+                    clamped = scalarI ? 0 : p.Vu0ClampedLanes[fs] &
+                        (lane < 0 ? p.Vu0ClampedLanes[ft] : (p.Vu0ClampedLanes[ft] >> lane & 1) != 0 ? 0xF : 0);
+                    positive = max ? aPositive | bPositive : aPositive & bPositive;
+                }
+                bool whole = StoreLanes(x, result, dest, RegisterOffset(fd));
+                Note(p, fd, lanes, clamped, positive, whole);
+            }
+
+            // divider, conversions, clip (chain blocks with AVX)
+
+            private static readonly ulong Constants = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(new uint[]
+            {
+                0x007FFFFF, 0x007FFFFF, 0x007FFFFF, 0x007FFFFF,     // VCLIP's least threshold
+                0x4EFFFFFF, 0x4EFFFFFF, 0x4EFFFFFF, 0x4EFFFFFF,     // the largest float below 2^31
+                0x3F800000, 0x41800000, 0x45800000, 0x47000000,     // 1, 2^4, 2^12, 2^15
+                0x3F800000, 0x3D800000, 0x39800000, 0x38000000,     // their inverses
+            });
+            private static readonly ulong ClipBits = PX86.PS2Emulator.Memory.Vu0NearMemory.Copy(BuildClipBits());
+
+            // By the lanes above +|w| in bits 0-3 and those below -|w| in bits 4-7: +x -x +y -y +z -z.
+            private static byte[] BuildClipBits()
+            {
+                byte[] table = new byte[256];
+                for (int i = 0; i < 256; i++)
+                    for (int lane = 0; lane < 3; lane++)
+                        table[i] |= (byte)((i >> lane & 1) << (lane * 2) | (i >> (lane + 4) & 1) << (lane * 2 + 1));
+                return table;
+            }
+
+            private static int Near(ulong address) => (int)(address - NativeVu0Registers);
+            private static int Scale(int shift, bool inverse) =>
+                Near(Constants) + (inverse ? 48 : 32) + (shift == 0 ? 0 : shift == 4 ? 4 : shift == 12 ? 8 : 12);
+
+            internal enum Divider { Div, Sqrt, Rsqrt }
+
+            // Q = fs.fsLane / ft.ftLane, sqrt(ft.ftLane) or fs.fsLane / sqrt(ft.ftLane) for a
+            // divisor (radicand) that is an ordinary number (and positive): D and I are clear and the
+            // quotient is in range as it stands (round toward zero, FTZ). Every other goes the
+            // whole way out of line. busy: the store that ends the instruction.
+            internal static void Divide(X64Emitter x, X64RegPlan p, Divider kind, int fs, int ft, int fsLane, int ftLane,
+                System.Action<X64Emitter> whole, System.Action<X64Emitter> busy)
+            {
+                int divisor = RegisterOffset(ft) + ftLane * 4;
+                x.Mov32(X64Reg.RAX, X64Reg.RBP, divisor);
+                if (kind == Divider.Div)
+                    x.Add32RegReg(X64Reg.RAX, X64Reg.RAX);      // either sign
+                x.Sub32Imm(X64Reg.RAX, kind == Divider.Div ? 0x01000000 : 0x00800000);
+                x.Cmp32Imm(X64Reg.RAX, kind == Divider.Div ? unchecked((int)0xFE000000) : 0x7F000000);
+                int rare = x.JaeRel32Placeholder();
+                x.AndMem32Imm32(X64Reg.RBP, Vu0RegistersStatusOffset, 0xFCF);
+                if (kind != Divider.Div)
+                    x.VsqrtssMem(1, Zero, X64Reg.RBP, divisor);
+                if (kind != Divider.Sqrt)
+                {
+                    x.MovdXmmFromMem32(0, X64Reg.RBP, RegisterOffset(fs) + fsLane * 4);
+                    if ((p.Vu0ClampedLanes[fs] >> fsLane & 1) == 0)
+                    {
+                        x.Pminsd(0, 14);
+                        x.Pminud(0, 10);
+                    }
+                    if (kind == Divider.Div) x.VdivssMem(0, 0, X64Reg.RBP, divisor);
+                    else x.Divss(0, 1);
+                }
+                x.VmovdStore(X64Reg.RBP, Vu0RegistersQOffset, kind == Divider.Sqrt ? (byte)1 : (byte)0);
+                busy(x);
+                int after = x.Position;
+                x.AddColdPath(rare, c =>
+                {
+                    whole(c);
+                    c.PatchRel32(c.JmpRel32Placeholder(), after);
+                });
+            }
+
+            // XMM0 when it holds the stored bits of vf, else scratch loaded with them.
+            private static byte Stored(X64Emitter x, X64RegPlan p, byte scratch, int vf)
+            {
+                if (p.Vu0Xmm0In == vf && p.Vu0Xmm0InWhole)
+                    return 0;
+                x.MovdquLoad(scratch, X64Reg.RBP, RegisterOffset(vf));
+                return scratch;
+            }
+
+            // VFTOI: toward zero, 0x7FFFFFFF from 2^31 up (CVTTPS2DQ's 0x80000000 turned over) and
+            // 0x80000000 below -2^31.
+            internal static void ToInteger(X64Emitter x, X64RegPlan p, int dest, int ft, int fs, int shift)
+            {
+                byte value = Stored(x, p, 1, fs);
+                if (shift != 0)
+                {
+                    x.VbroadcastssMem(2, X64Reg.RBP, Scale(shift, false));
+                    x.Vmulps(1, value, 2);
+                    value = 1;
+                }
+                x.VpcmpgtdMem(2, value, X64Reg.RBP, Near(Constants) + 16);
+                x.Vcvttps2dq(0, value);
+                x.Vpxor(0, 0, 2);
+                bool whole = StoreLanes(x, 0, dest, RegisterOffset(ft));
+                Note(p, ft, LaneMask(dest), 0, 0, whole);
+            }
+
+            // VITOF: zero, or 2^-15 to 2^31 in magnitude: in range without a clamp.
+            internal static void ToFloat(X64Emitter x, X64RegPlan p, int dest, int ft, int fs, int shift)
+            {
+                x.Cvtdq2ps(0, Stored(x, p, 0, fs));
+                if (shift != 0)
+                {
+                    x.VbroadcastssMem(1, X64Reg.RBP, Scale(shift, true));
+                    x.Mulps(0, 1);
+                }
+                bool whole = StoreLanes(x, 0, dest, RegisterOffset(ft));
+                Note(p, ft, LaneMask(dest), 0xF, 0, whole);
+            }
+
+            // VCLIP: x, y, z of fs against +|ft.w| and -|ft.w| by the raw bits, a zero or denormal w
+            // as the largest denormal.
+            internal static void Clip(X64Emitter x, X64RegPlan p, int fs, int ft)
+            {
+                byte value = Stored(x, p, 1, fs);
+                x.VbroadcastssMem(2, X64Reg.RBP, RegisterOffset(ft) + 12);
+                x.Vpandn(2, 13, 2);
+                x.VpmaxsdMem(2, 2, X64Reg.RBP, Near(Constants));
+                x.Vpcmpgtd(3, value, 2);
+                x.Vpxor(4, value, 13);
+                x.Vpcmpgtd(4, 4, 2);
+                ConditionIndex(x, 3, 4);
+                x.Movzx32FromMem8BaseIndexDisp(X64Reg.RDX, X64Reg.RBP, X64Reg.RAX, Near(ClipBits));
+                x.Mov32(X64Reg.RAX, X64Reg.RBP, Vu0RegistersClipOffset);
+                x.Shl32Imm(X64Reg.RAX, 6);
+                x.Or32RegReg(X64Reg.RAX, X64Reg.RDX);
+                x.And32Imm(X64Reg.RAX, 0x00FFFFFF);
+                x.MovMem32(X64Reg.RBP, Vu0RegistersClipOffset, X64Reg.RAX);
+                p.Vu0ClampProducer = p.CurrentInstructionIndex;
             }
 
             // ---- result ----
 
             // Stores the written lanes of XMM0 to reg (a VF or ACC; VF00 keeps its value), then
-            // the flags of the result.
-            private static void Finish(X64Emitter x, X64RegPlan p, int dest, int reg)
+            // the flags of the result. positive: the lanes known to have a clear sign bit.
+            private static void Finish(X64Emitter x, X64RegPlan p, int dest, int reg, int positive)
             {
                 bool whole = dest == 0xF;
                 if (reg != 0 && !(p.Vu0AccStoreDead && reg == AccRegister))
                     whole |= StoreLanes(x, 0, dest, RegisterOffset(reg));
                 Flags(x, p, LaneMask(dest));
-                // XMM0 is the register's value where all of it is known clamped: a whole write,
-                // or lanes merged into a register that was.
-                bool clamped = dest == 0xF ||
-                    (reg == AccRegister ? p.Vu0ClampedAcc : ((p.Vu0ClampedVf >> reg) & 1u) != 0);
-                if (reg != 0 && clamped)
-                {
-                    if (reg == AccRegister) p.Vu0ClampedAcc = true;
-                    else p.Vu0ClampedVf |= 1u << reg;
-                    if (whole)
-                        p.Vu0Xmm0Reg = reg;
-                }
+                Note(p, reg, LaneMask(dest), 0xF, positive, whole);
+            }
+
+            // The current macro wrote these lanes of reg from XMM0, which holds the whole register
+            // when whole; clamped and positive: what is known of the lanes written.
+            private static void Note(X64RegPlan p, int reg, int lanes, int clamped, int positive, bool whole)
+            {
                 p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                if (reg == 0)
+                    return;
+                int now = p.Vu0ClampedLanes[reg] & ~lanes | clamped & lanes;
+                p.Vu0ClampedLanes[reg] = (byte)now;
+                p.Vu0PositiveLanes[reg] = (byte)(p.Vu0PositiveLanes[reg] & ~lanes | positive & lanes);
+                p.Vu0Xmm0Reg = reg;
+                p.Vu0Xmm0Lanes = whole ? now : clamped & lanes;
+                p.Vu0Xmm0Whole = whole;
+            }
+
+            // XMM0 holds the stored bits of VF vf.
+            internal static void NoteXmm0(X64RegPlan p, int vf)
+            {
+                p.Vu0Xmm0Reg = vf;
+                p.Vu0Xmm0Lanes = p.Vu0ClampedLanes[vf];
+                p.Vu0Xmm0Whole = true;
             }
 
             // The dest lanes of xmm to [RBP + offset]. True when xmm holds the whole stored value
@@ -346,15 +576,16 @@ namespace PX86.PS2Emulator.EE
                 return true;
             }
 
-            // VMOVE / VMR32: XMM0 holds what the written lanes got (all of ft when whole).
-            internal static void NoteMove(X64RegPlan p, int dest, int ft, int fs, bool whole)
+            // VMOVE / VMR32 (rotated): XMM0 holds what the written lanes got (all of ft when whole).
+            internal static void NoteMove(X64RegPlan p, int dest, int ft, int fs, bool rotated, bool whole)
             {
-                bool clamped = (fs == 0 || ((p.Vu0ClampedVf >> fs) & 1u) != 0) &&
-                    (dest == 0xF || ((p.Vu0ClampedVf >> ft) & 1u) != 0);
-                p.Vu0ClampedVf = p.Vu0ClampedVf & ~(1u << ft) | (clamped ? 1u << ft : 0u);
-                if (clamped && whole)
-                    p.Vu0Xmm0Reg = ft;
-                p.Vu0ClampProducer = p.CurrentInstructionIndex;
+                int clamped = p.Vu0ClampedLanes[fs], positive = p.Vu0PositiveLanes[fs];
+                if (rotated)
+                {
+                    clamped = clamped >> 1 | (clamped & 1) << 3;
+                    positive = positive >> 1 | (positive & 1) << 3;
+                }
+                Note(p, ft, LaneMask(dest), clamped, positive, whole);
             }
 
             // ---- flags ----
@@ -377,13 +608,13 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            // EAX = the zero lanes in bits 0-3 and the sign lanes in bits 4-7. ECX is scratch.
+            // EAX = the zero lanes in bits 0-3 and the sign lanes in bits 4-7. Both saturating
+            // packs keep every lane's sign bit. The zero lanes' register is lost.
             private static void ConditionIndex(X64Emitter x, byte zero, byte sign)
             {
-                x.Movmskps(X64Reg.RAX, zero);
-                x.Movmskps(X64Reg.RCX, sign);
-                x.Shl32Imm(X64Reg.RCX, 4);
-                x.Or32RegReg(X64Reg.RAX, X64Reg.RCX);
+                x.Packssdw(zero, sign);
+                x.Packsswb(zero, Zero);
+                x.Pmovmskb(X64Reg.RAX, zero);
             }
 
             private static void Flags(X64Emitter x, X64RegPlan p, int laneMask)
@@ -401,6 +632,9 @@ namespace PX86.PS2Emulator.EE
                         ZeroLanes(x, 5);
                         x.MovdquReg(7, 0);
                         p.Vu0StickyLanes = laneMask;
+                    }
+                    else if (p.Vu0StickyLanes != 0 && X64Emitter.UseAvx && MergeSticky(x, p, laneMask))
+                    {
                     }
                     else
                     {
@@ -431,6 +665,39 @@ namespace PX86.PS2Emulator.EE
                 x.MovMem64(X64Reg.RBP, Vu0RegistersStatusOffset, X64Reg.RAX);
             }
 
+            // Adds the conditions of XMM0's lanes to a collection of other lanes, whose own other
+            // lanes hold leftovers. False, with nothing emitted, where storing them is as short.
+            private static bool MergeSticky(X64Emitter x, X64RegPlan p, int laneMask)
+            {
+                int held = p.Vu0StickyLanes;
+                if ((held & laneMask) == 0)
+                {
+                    ZeroLanes(x, 2);
+                    x.Vblendps(5, 5, 2, (byte)laneMask);
+                    x.Vblendps(7, 7, 0, (byte)laneMask);
+                }
+                else if ((laneMask & ~held) == 0)
+                {
+                    // 1.0 where nothing was written: neither zero nor negative.
+                    x.VblendpsMem(2, 0, X64Reg.RBP, Vu0NearOne, (byte)(laneMask ^ 0xF));
+                    x.Orps(7, 2);
+                    x.VcmpeqpsMem(2, 2, X64Reg.RBP, Vu0NearZero);
+                    x.Orps(5, 2);
+                }
+                else if ((held & ~laneMask) == 0)
+                {
+                    x.Vblendps(5, 5, Zero, (byte)(laneMask ^ held));
+                    x.Vblendps(7, 7, Zero, (byte)(laneMask ^ held));
+                    ZeroLanes(x, 2);
+                    x.Orps(5, 2);
+                    x.Orps(7, 0);
+                }
+                else
+                    return false;
+                p.Vu0StickyLanes = held | laneMask;
+                return true;
+            }
+
             // dst = the sticky STATUS bits of the condition index in EAX.
             private static void StickyBits(X64Emitter x, X64Reg dst, int laneMask) =>
                 x.Movzx32FromMem8BaseIndexDisp(dst, X64Reg.RBP, X64Reg.RAX,
@@ -442,7 +709,7 @@ namespace PX86.PS2Emulator.EE
                 x.Or32MemReg(X64Reg.RBP, Vu0RegistersStatusOffset, X64Reg.RAX);
             }
 
-            // What the run collected, to STATUS. EAX and ECX are scratch.
+            // What the run collected, to STATUS. EAX is scratch.
             internal static void FlushSticky(X64Emitter x, X64RegPlan p)
             {
                 if (p.Vu0StickyLanes == 0)
@@ -469,7 +736,21 @@ namespace PX86.PS2Emulator.EE
                 macroIndex is global::PX86.OpIndexes.ASM_MACRO_VMOVE or global::PX86.OpIndexes.ASM_MACRO_VMR32 or
                     global::PX86.OpIndexes.ASM_MACRO_VNOP or global::PX86.OpIndexes.ASM_MACRO_QMTC2 or
                     global::PX86.OpIndexes.ASM_MACRO_QMFC2 or global::PX86.OpIndexes.ASM_MACRO_VMTIR or
-                    global::PX86.OpIndexes.ASM_MACRO_VMFIR or global::PX86.OpIndexes.ASM_MACRO_VABS;
+                    global::PX86.OpIndexes.ASM_MACRO_VMFIR or global::PX86.OpIndexes.ASM_MACRO_VABS or
+                    global::PX86.OpIndexes.ASM_MACRO_VMAX or global::PX86.OpIndexes.ASM_MACRO_VMAXi or
+                    global::PX86.OpIndexes.ASM_MACRO_VMAXx or global::PX86.OpIndexes.ASM_MACRO_VMAXy or
+                    global::PX86.OpIndexes.ASM_MACRO_VMAXz or global::PX86.OpIndexes.ASM_MACRO_VMAXw or
+                    global::PX86.OpIndexes.ASM_MACRO_VMINI or global::PX86.OpIndexes.ASM_MACRO_VMINIi or
+                    global::PX86.OpIndexes.ASM_MACRO_VMINIx or global::PX86.OpIndexes.ASM_MACRO_VMINIy or
+                    global::PX86.OpIndexes.ASM_MACRO_VMINIz or global::PX86.OpIndexes.ASM_MACRO_VMINIw or
+                    global::PX86.OpIndexes.ASM_MACRO_VDIV or global::PX86.OpIndexes.ASM_MACRO_VSQRT or
+                    global::PX86.OpIndexes.ASM_MACRO_VRSQRT or global::PX86.OpIndexes.ASM_MACRO_VWAITQ or
+                    global::PX86.OpIndexes.ASM_MACRO_VCLIP or
+                    global::PX86.OpIndexes.ASM_MACRO_VITOF0 or global::PX86.OpIndexes.ASM_MACRO_VITOF4 or
+                    global::PX86.OpIndexes.ASM_MACRO_VITOF12 or global::PX86.OpIndexes.ASM_MACRO_VITOF15 ||
+                (X64Emitter.UseAvx && macroIndex is      // the form without AVX takes XMM5
+                    global::PX86.OpIndexes.ASM_MACRO_VFTOI0 or global::PX86.OpIndexes.ASM_MACRO_VFTOI4 or
+                    global::PX86.OpIndexes.ASM_MACRO_VFTOI12 or global::PX86.OpIndexes.ASM_MACRO_VFTOI15);
         }
 
         // By lane mask (bit 0 = x), then by ZeroLanes | SignLanes << 4: the STATUS conditions with

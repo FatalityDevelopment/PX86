@@ -50,7 +50,7 @@ namespace PX86.Setup
     {
         private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PX86";
         private const string Root = "PX86/"; // the top folder of the ZIP file
-        private static readonly string[] TopFiles = { "PX86.exe", "README.txt", "LICENSE.txt" };
+        private static readonly string[] TopFiles = { "PX86.exe", "README.txt", "PatchNotes.txt", "LICENSE.txt" };
 
         public static string Version { get { return Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion; } }
         public static Stream Payload { get { return Assembly.GetExecutingAssembly().GetManifestResourceStream("PX86.zip"); } }

@@ -19,6 +19,7 @@ namespace PX86.GBAEmulator
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         internal volatile bool paused;
         internal volatile bool running;
         private volatile bool limit;
@@ -336,6 +337,7 @@ namespace PX86.GBAEmulator
         {
             ApplyPatches();
             bool wasLimited = limit;
+            long second = Turbo.SecondTicks;
             long origin = Stopwatch.GetTimestamp();
             long startCycles = cpu.runState->Count;
             ulong frames = bus.ppu.Frames;
@@ -380,7 +382,6 @@ namespace PX86.GBAEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GBA state saved: " + commandFile);
                         }
                         else ConsoleOutput.PrintLine(ConsoleColor.Red, "GBA state save failed: " + commandFile);
@@ -461,7 +462,12 @@ namespace PX86.GBAEmulator
 
                 frames = bus.ppu.Frames;
                 CheatEngine.ExecEngine();
-                if (!limit)
+                if (Turbo.SecondTicks != second)
+                {
+                    second = Turbo.SecondTicks;
+                    wasLimited = false;
+                }
+                if (!limit || second == 0)
                 {
                     wasLimited = false;
                     continue;
@@ -473,8 +479,8 @@ namespace PX86.GBAEmulator
                     wasLimited = true;
                 }
 
-                target = origin + (cpu.runState->Count - startCycles) * Stopwatch.Frequency / 16777216;
-                while (Stopwatch.GetTimestamp() < target)
+                target = origin + (cpu.runState->Count - startCycles) * second / 16777216;
+                while (limit && Turbo.Holds(target, second))
                     Thread.SpinWait(16);
 
                 if (Stopwatch.GetTimestamp() - target > Stopwatch.Frequency / 10)

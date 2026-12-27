@@ -16,6 +16,7 @@ namespace PX86.GCEmulator
         internal Processor gekko = null!;
         internal DSP.DSP dsp = null!;
         private GX.GCVulkan renderer = null!;
+        public bool VideoLost => renderer?.renderError < 0;
         internal DOL? executable;
         private bool fastBoot;
         private bool gekkoRecompiler;
@@ -547,6 +548,7 @@ namespace PX86.GCEmulator
             long dspRemainder = (long)(originCycles % 6);
             ulong nextLimiterCheck = originCycles + LimiterCheckCycles;
             int seenLimiterRevision = Volatile.Read(ref limiterRevision);
+            long second = Turbo.SecondTicks;
             long rateTime = origin;
             ulong rateFields = HWController.VI.Fields;
             ulong vblankSeen = HWController.VI.Fields;
@@ -589,12 +591,10 @@ namespace PX86.GCEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, path, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "GameCube state saved: " + path);
                         }
                         else
                         {
-                            SidePanel.SaveStateFailed();
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "GameCube state save failed: " + path);
                         }
                         origin = Stopwatch.GetTimestamp();
@@ -778,8 +778,9 @@ namespace PX86.GCEmulator
                 nextLimiterCheck = gekko.runState->Cycles + LimiterCheckCycles;
                 long now = Stopwatch.GetTimestamp();
                 int requestedLimiterRevision = Volatile.Read(ref limiterRevision);
-                if (requestedLimiterRevision != seenLimiterRevision)
+                if (requestedLimiterRevision != seenLimiterRevision || Turbo.SecondTicks != second)
                 {
+                    second = Turbo.SecondTicks;
                     // A live toggle starts a new host/guest pacing origin. It
                     // must not resume a previous unlimited execution timeline.
                     seenLimiterRevision = requestedLimiterRevision;
@@ -807,15 +808,15 @@ namespace PX86.GCEmulator
                     rateFrames = frames;
                     rateDraws = draws;
                 }
-                if (!limitFPS)
+                if (!limitFPS || second == 0)
                 {
                     origin = now;
                     originCycles = gekko.runState->Cycles;
                     continue;
                 }
                 ulong elapsed = gekko.runState->Cycles - originCycles;
-                long target = origin + (long)(elapsed / GekkoClockHz) * Stopwatch.Frequency +
-                    (long)(elapsed % GekkoClockHz * (ulong)Stopwatch.Frequency / GekkoClockHz);
+                long target = origin + (long)(elapsed / GekkoClockHz) * second +
+                    (long)(elapsed % GekkoClockHz * (ulong)second / GekkoClockHz);
                 // Same policy as the PS2 limiter: a lag of up to two fields is
                 // caught up by running unpaced; only a longer host stall starts
                 // a new pacing origin (it is not repaid).
@@ -831,7 +832,7 @@ namespace PX86.GCEmulator
                     // timer period (~15.6 ms), and that lost time was never
                     // caught up: ~40-48 VBS limited vs 60+ unlimited.
                     long waitTarget = target - Stopwatch.Frequency / 4000;
-                    while (Stopwatch.GetTimestamp() < waitTarget && limitFPS)
+                    while (limitFPS && Turbo.Holds(waitTarget, second))
                         Thread.SpinWait(16);
                 }
             }

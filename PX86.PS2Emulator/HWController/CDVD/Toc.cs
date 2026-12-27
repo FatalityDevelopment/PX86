@@ -103,8 +103,44 @@ namespace PX86.PS2Emulator.HWController
             Dmac_IOP.CompleteDMA(3);
         }
 
+        private static byte Bcd(int value) => (byte)((value / 10 << 4) | value % 10);
+
+        private static void TocEntry(Span<byte> entry, bool audio, byte point, byte minute, byte second, byte frame)
+        {
+            entry[0] = audio ? (byte)0x01 : (byte)0x41;
+            entry[2] = point;
+            entry[7] = minute;
+            entry[8] = second;
+            entry[9] = frame;
+        }
+
+        private static void TocEntry(Span<byte> entry, bool audio, byte point, int lba)
+        {
+            lba += 150;
+            TocEntry(entry, audio, point, Bcd(lba / 4500), Bcd(lba / 75 % 60), Bcd(lba % 75));
+        }
+
+        // The lead-in entries of a CD: first track, last track, lead-out, then each track's start.
+        private byte[] BuildCdToc()
+        {
+            byte[] toc = new byte[1024];
+            int count = cue?.Tracks.Count ?? 1;
+            TocEntry(toc, false, 0xA0, 0x01, 0x20, 0);
+            TocEntry(toc.AsSpan(10), false, 0xA1, Bcd(count), 0, 0);
+            TocEntry(toc.AsSpan(20), false, 0xA2, cue?.Sectors ?? (int)GetLastDiscSector() + 1);
+            for (int i = 0; i < count; i++)
+                TocEntry(toc.AsSpan(30 + i * 10), cue?.Tracks[i].Audio == true, Bcd(i + 1), cue?.Tracks[i].Start ?? 0);
+            return toc;
+        }
+
         private void BuildTocResult()
         {
+            if (discType == CDVD_DISC_PS2_CD)
+            {
+                WriteToc(BuildCdToc());
+                return;
+            }
+
             byte[] toc = new byte[2048];
             bool dualLayer = dvdLayer1Start != 0;
 
@@ -134,7 +170,11 @@ namespace PX86.PS2Emulator.HWController
             toc[21] = (byte)((maxLsn >> 16) & 0xFF);
             toc[22] = (byte)((maxLsn >> 8) & 0xFF);
             toc[23] = (byte)(maxLsn & 0xFF);
+            WriteToc(toc);
+        }
 
+        private void WriteToc(byte[] toc)
+        {
             const uint dma3Base = 0x0B0u;
             uint madr = RAM.IOP_HW_REGS[(dma3Base + 0x0u) >> 2] & 0x001FFFFFu;
             for (int i = 0; i < toc.Length; i++)

@@ -318,8 +318,8 @@ internal sealed unsafe partial class VifMicroProgramCache
     private void SmartV2Vu0Register(SmartV2Vu0Program program)
     {
         program.N = SmartV2Native.AddProgram(smartV2Vu0Cat, program.Id, program.Pairs, program.Words, program.Entries,
-            program.Runs, program.PairBits, -1, program.Compiled.Image);
-        SmartV2Native.SetImage(program.N, program.Compiled.Image, program.Compiled.ImageBytes, program.Compiled.EntryOffset);
+            program.Runs, program.PairBits, 0, program.Compiled.Image, program.Compiled.ImageBytes);
+        SmartV2Native.SetImage(program.N, program.Compiled.Image, program.Compiled.EntryOffset);
         smartV2Vu0Programs.Add(program);
         if (program.Full)
             for (int k = 0; k < program.Pairs.Length; k++)

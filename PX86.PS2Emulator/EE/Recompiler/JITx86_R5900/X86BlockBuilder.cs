@@ -792,6 +792,10 @@ namespace PX86.PS2Emulator.EE
         // fallback remains Rs|Rt for instructions with more complicated input rules.
         // This is allocation-only analysis: an extra read bit can waste a cache slot,
         // but no bit here can change an architectural value.
+        // A conditional branch forward whose not-taken side the instructions after it continue.
+        internal static bool IsForwardConditional(ref R5900.ICacheEntry op, int index) =>
+            IsConditionalBranch(ref op) && !IsAlwaysTakenConditionalBranch(ref op) && op.bTarget > index;
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static uint GprCacheReadMask(ref R5900.ICacheEntry op)
         {
@@ -1266,23 +1270,22 @@ namespace PX86.PS2Emulator.EE
         { constKnown = op.Rs == 0; constTaken = constKnown; if (constKnown) return -1; GprCache.CmpZero64(x, p, op.Rs); return x.JleRel32Placeholder(); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int EmitBranchBc0f(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, out bool constKnown, out bool constTaken)
-        { constKnown = false; constTaken = false; x.Mov32(p.T0, p.CPrBase, p.CprOffsetFromBase(CprOff(13))); x.Test32Imm(p.T0, 1 << 23); return x.JzRel32Placeholder(); }
+        { constKnown = false; constTaken = false; x.TestMem8Imm8(p.CPrBase, p.CprOffsetFromBase(CprOff(13)) + 2, 0x80); return x.JzRel32Placeholder(); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int EmitBranchBc0t(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, out bool constKnown, out bool constTaken)
-        { constKnown = false; constTaken = false; x.Mov32(p.T0, p.CPrBase, p.CprOffsetFromBase(CprOff(13))); x.Test32Imm(p.T0, 1 << 23); return x.JnzRel32Placeholder(); }
+        { constKnown = false; constTaken = false; x.TestMem8Imm8(p.CPrBase, p.CprOffsetFromBase(CprOff(13)) + 2, 0x80); return x.JnzRel32Placeholder(); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int EmitBranchBc1f(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, out bool constKnown, out bool constTaken)
-        { constKnown = false; constTaken = false; x.Mov32(p.T0, p.FCrBase, p.FcrOffsetFromBase(FcrOff(31))); x.Test32Imm(p.T0, unchecked((int)FpuFlagC)); return x.JzRel32Placeholder(); }
+        { constKnown = false; constTaken = false; x.TestMem8Imm8(p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)) + 2, (byte)(FpuFlagC >> 16)); return x.JzRel32Placeholder(); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int EmitBranchBc1t(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, out bool constKnown, out bool constTaken)
-        { constKnown = false; constTaken = false; x.Mov32(p.T0, p.FCrBase, p.FcrOffsetFromBase(FcrOff(31))); x.Test32Imm(p.T0, unchecked((int)FpuFlagC)); return x.JnzRel32Placeholder(); }
+        { constKnown = false; constTaken = false; x.TestMem8Imm8(p.FCrBase, p.FcrOffsetFromBase(FcrOff(31)) + 2, (byte)(FpuFlagC >> 16)); return x.JnzRel32Placeholder(); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int EmitBranchBc2f(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, out bool constKnown, out bool constTaken)
         {
             constKnown = false; constTaken = false;
             // Bit clear (VU1 not busy) -> TEST result 0 -> ZF=1 -> Jz taken.
-            x.Mov32(p.T0, X64Reg.RBP, Vu0RegistersVpuStatOffset);
-            x.Test32Imm(p.T0, 0x100);
+            x.TestMem8Imm8(X64Reg.RBP, Vu0RegistersVpuStatOffset + 1, 1);
             return x.JzRel32Placeholder();
         }
 
@@ -1291,8 +1294,7 @@ namespace PX86.PS2Emulator.EE
         {
             constKnown = false; constTaken = false;
             // Bit set (VU1 busy) -> TEST result nonzero -> ZF=0 -> Jnz taken.
-            x.Mov32(p.T0, X64Reg.RBP, Vu0RegistersVpuStatOffset);
-            x.Test32Imm(p.T0, 0x100);
+            x.TestMem8Imm8(X64Reg.RBP, Vu0RegistersVpuStatOffset + 1, 1);
             return x.JnzRel32Placeholder();
         }
 
@@ -1703,29 +1705,33 @@ namespace PX86.PS2Emulator.EE
                 : IsVu0NeutralOp(op.Index);
         }
 
-        // Is the whole ACC write of the macro at indices[pos] overwritten before anything reads
-        // ACC from memory? The macro right after it may read it (it takes it from XMM0); past
-        // that, only another whole write ends the walk well.
+        // Is every lane the macro at indices[pos] writes to ACC overwritten before anything reads
+        // it from memory? The macro right after it may read them (it takes them from XMM0) but
+        // no other lane; past that, no read of a lane still standing.
         private static bool Vu0AccDeadAhead(DecodedOps cache, ReadOnlySpan<int> indices, int pos,
             ArrayIndexSet jumpTargets, ArrayIndexSet inlineFooterTargets, X86BlockShape shape)
         {
-            static bool WritesAcc(ref R5900.ICacheEntry op, out bool whole)
+            static bool WritesAcc(ref R5900.ICacheEntry op, out int lanes)
             {
                 int flags = (uint)op.MacroIndex < (uint)MacroCompileFlags.Length ? MacroCompileFlags[op.MacroIndex] : 0;
-                whole = (op.MacroDest & 0xF) == 0xF && (flags & MacroFlagMaskedXYZ) == 0;
+                lanes = (flags & MacroFlagMaskedXYZ) != 0 ? 0xE : op.MacroDest & 0xF;
                 return (flags & MacroFlagWritesAcc) != 0;
             }
-            if (cache[indices[pos]].Index != -2 || !WritesAcc(ref cache[indices[pos]], out bool all) || !all)
+            if (cache[indices[pos]].Index != -2 || !WritesAcc(ref cache[indices[pos]], out int written) || written == 0)
                 return false;
+            int standing = written;
             for (int j = pos + 1; Vu0RunContinues(cache, indices, j, jumpTargets, inlineFooterTargets, shape); j++)
             {
                 ref R5900.ICacheEntry op = ref cache[indices[j]];
                 if (op.Index != -2)
                     continue;
-                if (Vu0ArithmeticReadsAcc(op.MacroIndex) && j != pos + 1)
+                // A macro computes on the lanes it writes: those are the lanes of ACC it reads.
+                bool writes = WritesAcc(ref op, out int lanes);
+                if (Vu0ArithmeticReadsAcc(op.MacroIndex) &&
+                    (j == pos + 1 ? (lanes & ~written) != 0 : (lanes & standing) != 0))
                     return false;
-                if (WritesAcc(ref op, out bool whole))
-                    return whole;
+                if (writes && (standing &= ~lanes) == 0)
+                    return true;
             }
             return false;
         }
@@ -2173,7 +2179,7 @@ namespace PX86.PS2Emulator.EE
                    (OpcodeMetadata[opIndex] & OpcodeFlagGprLoad) != 0;
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool IsTlbMemoryOp(int opIndex)
+        internal static bool IsTlbMemoryOp(int opIndex)
         {
             return (uint)opIndex < (uint)OpcodeMetadata.Length &&
                    (OpcodeMetadata[opIndex] & OpcodeFlagTlbMemory) != 0;
@@ -2433,6 +2439,18 @@ namespace PX86.PS2Emulator.EE
             int pendingNopCycles = 0;
             bool previousPlain = false;
             bool alignCarried = false;
+            // For memory runs (MemoryRuns.Begin), about the instruction k on from the one at runAt.
+            int runAt = 0;
+            int[] order = indices.ToArray();
+            bool FollowsRun(int k)
+            {
+                int at = runAt + k - order[runAt];
+                return at < order.Length && order[at] == k && !jumpTargets.Contains(k) && !inlineFooterTargets.Contains(k);
+            }
+            Func<int, bool> runInterrupted = k => !FollowsRun(k) ||
+                (shape != null && (shape.IsInlineReturnDelay(k) || shape.IsElidedAlwaysTakenBranch(k) || shape.IsInlineBranch(k) ||
+                                   (shape.IsVerticalBranchBlock && k == shape.VerticalBranchIndex)));
+            Func<int, bool> runJoined = k => !FollowsRun(k);
             for (int i = 0; i < indices.Length; i++)
             {
                 int cacheIndex = indices[i];
@@ -2442,7 +2460,8 @@ namespace PX86.PS2Emulator.EE
                 bool countDeferrable = (uint)cacheIndex < (uint)cache.Count &&
                     (IsCountDeferrable(cache[cacheIndex].Index) ||
                      (previousPlain && !jumpTargets.Contains(cacheIndex) && !inlineFooterTargets.Contains(cacheIndex) &&
-                      set.MacroCountFree(p, ref cache[cacheIndex], cacheIndex)));
+                      set.MacroCountFree(p, ref cache[cacheIndex], cacheIndex)) ||
+                     MemoryRuns.Contains(p, cacheIndex));
                 if (!countDeferrable || jumpTargets.Contains(cacheIndex) ||
                     (shape != null && shape.IsInlineReturnDelay(cacheIndex)))
                     FlushNopCycles(x, p, ref pendingNopCycles);
@@ -2612,6 +2631,12 @@ namespace PX86.PS2Emulator.EE
                     continue;
                 }
 
+                if (p.MemoryRun == null)
+                {
+                    runAt = i;
+                    MemoryRuns.Begin(x, p, set, cache, cacheIndex, pendingNopCycles, runInterrupted, runJoined);
+                    countDeferrable |= p.MemoryRun != null;
+                }
                 EmitChainInstructionBases(x, p, ref cache[cacheIndex]);
                 p.CurrentInstructionIndex = cacheIndex;
                 p.GprCacheWantMask = GprCacheWantAfter(cache, cacheIndex, p);
@@ -2650,6 +2675,7 @@ namespace PX86.PS2Emulator.EE
                 InvalidateResolvedMemoryBasesAfterWrite(x, p, ref cache[cacheIndex]);
                 AdvanceDirectMemoryReuseState(ref cache[cacheIndex], p);
                 AdvanceKnownGprConstantState(ref cache[cacheIndex], p);
+                MemoryRuns.End(x, p, cacheIndex);
                 if (countDeferrable)
                     pendingNopCycles++;
                 else
@@ -3436,6 +3462,38 @@ namespace PX86.PS2Emulator.EE
             ref R5900.ICacheEntry op = ref cache[jumpIndex];
             ref R5900.ICacheEntry delay = ref cache[delayIndex];
 
+            // The delay slot first, where the target's register is the same after it and it
+            // cannot change the page map: the target is then looked up and committed in one go.
+            int link = op.Index == R5900.OpIndexes.ASM_JALR ? (int)(op.Rd & 31u) : 0;
+            uint targetBit = 1u << (op.Rs & 31);
+            if (X86BlockEmitter.ShortRegisterJump(p) && (op.Rs & 31) != 0 && link != (op.Rs & 31) &&
+                (delay.Index == -2 || (uint)delay.Index < (uint)DelayTerminalKinds.Length && DelayTerminalKinds[delay.Index] == DelayTerminalNone) &&
+                MemoryRuns.LeavesTablesAlone(ref delay) && (GetPotentialGprWriteMask(ref delay) & targetBit) == 0)
+            {
+                x.TestMem8Imm8(p.GPrBase, GprOff(op.Rs & 31), 3);
+                x.AddDeferredMemoryPath(new X64Emitter.DeferredMemoryPath
+                {
+                    Kind = 8, Entry = x.JnzRel32Placeholder(), OpIndex = jumpIndex
+                });
+                if (op.Index == R5900.OpIndexes.ASM_JALR)
+                {
+                    EmitLinkRegister(x, p, link, op.ReturnAddress);
+                    InvalidateResolvedMemoryLinkRegister(x, p, link);
+                }
+                X86BlockEmitter.EmitRetireCount(x, p, 1);
+                if (!EmitDelaySlotInstruction(x, p, set, ref delay, delayIndex, out bool ended))
+                    return false;
+                if (ended)
+                    return true;
+                X86BlockEmitter.EmitShortRegisterJump(x, p, GprOff(op.Rs & 31), c =>
+                {
+                    EmitResolveRegisterJump(c, p, jumpIndex);
+                    c.MovEaxImm32(0);
+                    X86BlockEmitter.EmitReturnEaxBlock(c, p, 3);
+                });
+                return true;
+            }
+
             x.Mov32(p.T0, p.GPrBase, GprOff(op.Rs & 31));
             // A misaligned target raises its address error from the end of the block.
             x.Test32Imm(p.T0, 3);
@@ -3444,6 +3502,28 @@ namespace PX86.PS2Emulator.EE
                 Kind = 8, Entry = x.JnzRel32Placeholder(), OpIndex = jumpIndex
             });
 
+            EmitResolveRegisterJump(x, p, jumpIndex);
+
+            if (op.Index == R5900.OpIndexes.ASM_JALR)
+            {
+                int linkReg = (int)(op.Rd & 31u);
+                EmitLinkRegister(x, p, linkReg, op.ReturnAddress);
+                InvalidateResolvedMemoryLinkRegister(x, p, linkReg);
+            }
+
+            X86BlockEmitter.EmitRetireCount(x, p, 1);
+            if (!EmitDelaySlotInstruction(x, p, set, ref delay, delayIndex, out bool delayTerminated))
+                return false;
+            if (delayTerminated)
+                return true;
+
+            X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
+            return true;
+        }
+
+        // T0 = a register jump's target, word aligned: published in RuntimeState as the next one.
+        private static void EmitResolveRegisterJump(X64Emitter x, X64RegPlan p, int jumpIndex)
+        {
             // The target resolves exactly as the interpreter's Position does: through the
             // TLB table to its page's vBase, the index from it, and the code cache of the
             // backing it maps (RAM, ROM0, expansion RAM). A page always lies inside its
@@ -3486,22 +3566,6 @@ namespace PX86.PS2Emulator.EE
             {
                 Kind = 7, Entry = notRam, Resume = x.Position, OpIndex = jumpIndex
             });
-
-            if (op.Index == R5900.OpIndexes.ASM_JALR)
-            {
-                int linkReg = (int)(op.Rd & 31u);
-                EmitLinkRegister(x, p, linkReg, op.ReturnAddress);
-                InvalidateResolvedMemoryLinkRegister(x, p, linkReg);
-            }
-
-            X86BlockEmitter.EmitRetireCount(x, p, 1);
-            if (!EmitDelaySlotInstruction(x, p, set, ref delay, delayIndex, out bool delayTerminated))
-                return false;
-            if (delayTerminated)
-                return true;
-
-            X86BlockEmitter.EmitRegisterJumpExitBlock(x, p);
-            return true;
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -3583,8 +3647,7 @@ namespace PX86.PS2Emulator.EE
             if (linkRegister == 0)
                 return;
 
-            x.MovReg64Imm32(p.T0, returnAddress);
-            x.MovMem64(p.GPrBase, GprOff(linkRegister), p.T0);
+            x.MovMem64Imm32(p.GPrBase, GprOff(linkRegister), returnAddress);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]

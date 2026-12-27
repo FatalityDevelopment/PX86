@@ -286,7 +286,7 @@ namespace PX86
                 else
                 {
                     presentationReady = uiVulkan.ResumePresentation(surfaceWidth, surfaceHeight);
-                    if (!presentationReady)
+                    if (!presentationReady && !IsIconic(owner))
                         ConsoleOutput.PrintLine(ConsoleColor.Red, "UI swapchain resume pending: " + uiVulkan.FailureReason);
                 }
                 if (presentationReady) PublishOverlay();

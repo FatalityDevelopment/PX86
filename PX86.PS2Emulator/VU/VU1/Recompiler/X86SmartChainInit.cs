@@ -61,6 +61,14 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RAX, Reg.State, St.SmartLimit);
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
             int noTransfer = x.JzRel32Placeholder();
+            EmitSmartTransferEvent(x);
+            x.PatchRel32(noTransfer, x.Position);
+            EmitSmartStoreEvent(x);
+        }
+
+        // RAX (a limit) or the cycle the transfer in flight has its next batch due, the earlier.
+        private static void EmitSmartTransferEvent(X64Emitter x)
+        {
             x.MovReg32Imm32(RCX, VU1.XgkickDrainCreditThreshold);
             x.Sub32(RCX, Reg.State, St.XgkickCycleCredit);
             x.Cmp32Imm(RCX, 1);
@@ -73,10 +81,17 @@ namespace PX86.PS2Emulator.VU.VU1
             int budgetFirst = x.JaeRel32Placeholder();
             x.MovReg64Reg64(RAX, RDX);
             x.PatchRel32(budgetFirst, x.Position);
-            x.PatchRel32(noTransfer, x.Position);
+        }
+
+        // The event limit is RAX: R10 and the flag-ready base follow.
+        private static void EmitSmartStoreEvent(X64Emitter x)
+        {
             x.MovMem64(Reg.State, St.SmartEventLimit, RAX);
             x.MovReg64Reg64(R10, RAX);
             x.Sub64RegReg(R10, Reg.Cycles);
+            x.Add64(RAX, Reg.State, St.SmartFlagDelta);
+            x.Add64Imm(RAX, 4);
+            x.MovMem64(Reg.State, St.SmartFlagReadyBase, RAX);
         }
 
         // R13 <- now.

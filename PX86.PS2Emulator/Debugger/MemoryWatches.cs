@@ -344,12 +344,13 @@ namespace PX86.PS2Emulator.Debugger
         // exists it costs a flag load and a branch; every register is kept, the flags are not.
         // `load` emits the host address into RCX and the byte count into RDX: it runs with all
         // registers still as the routine left them (RCX is written last when RDX needs it).
-        internal static void EmitDmaCheck(JITx86.X64Emitter x, Action load, bool write)
+        // raxFree: the caller keeps nothing in RAX.
+        internal static void EmitDmaCheck(JITx86.X64Emitter x, Action load, bool write, bool raxFree = false)
         {
-            x.Push(X64Reg.RAX);
+            if (!raxFree) x.Push(X64Reg.RAX);
             x.MovReg64Imm64(X64Reg.RAX, (long)DmaActive);
             x.CmpMem8Imm8(X64Reg.RAX, 0, 0);
-            x.Pop(X64Reg.RAX);
+            if (!raxFree) x.Pop(X64Reg.RAX);
             int idle = x.JzRel32Placeholder();
             x.Push(X64Reg.RAX); x.Push(X64Reg.RCX); x.Push(X64Reg.RDX); x.Push(X64Reg.R8);
             load();

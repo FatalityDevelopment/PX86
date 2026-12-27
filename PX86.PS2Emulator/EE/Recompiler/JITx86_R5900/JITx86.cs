@@ -470,7 +470,7 @@ namespace PX86.PS2Emulator.EE
         internal static ulong NativeVu0PackedClampConstants;
         // The FMAC macros' constants just below the register file (Vu0NearMemory keeps
         // that space free): a one-byte displacement off RBP in every macro add.
-        internal const int Vu0NearExponent = -0x40, Vu0NearMinusOne = -0x30, Vu0NearShiftMax = -0x20, Vu0NearZero = -0x10,
+        internal const int Vu0NearExponent = -0x40, Vu0NearAlignShift = -0x30, Vu0NearShiftMax = -0x20, Vu0NearZero = -0x10,
             Vu0NearOne = -0x50;
 
 
@@ -514,7 +514,7 @@ namespace PX86.PS2Emulator.EE
             for (int lane = 0; lane < 4; lane++)
             {
                 ((uint*)((byte*)registers + Vu0NearExponent))[lane] = 0x7F800000;
-                ((float*)((byte*)registers + Vu0NearMinusOne))[lane] = -1.0f;
+                ((int*)((byte*)registers + Vu0NearAlignShift))[lane] = X64Emitter.AlignShiftConstant;
                 ((uint*)((byte*)registers + Vu0NearShiftMax))[lane] = 23u << 23;
                 ((uint*)((byte*)registers + Vu0NearZero))[lane] = 0;
                 ((float*)((byte*)registers + Vu0NearOne))[lane] = 1.0f;

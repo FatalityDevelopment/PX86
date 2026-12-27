@@ -11,8 +11,8 @@ namespace PX86.SEGASaturnEmulator.SaveStates
         // Version 6: SCSP slot engine state (earlier SCSP state is not convertible).
         // Version 7: CD block play start and repeat state.
         // Version 9: the BIOS itself. Version 8 has only its hash.
-        // Version 10: the cache line an SH-2 loops in.
-        private const int FormatVersion = 10;
+        // Version 10: the cache line an SH-2 loops in. Version 11: all the lines of the loop.
+        private const int FormatVersion = 11;
 
         // What a state holds of the memories, before the devices.
         private const int MemorySize = 2 * 0x5C + 0x50 + 2 * RAM.SIZE_SH2_DATA_RAM + RAM.SIZE_LOW_RAM + RAM.SIZE_HIGH_RAM +
@@ -121,7 +121,7 @@ namespace PX86.SEGASaturnEmulator.SaveStates
                 using MemoryStream payload = new(bytes, false);
                 using BinaryReader reader = new(payload);
                 int version = reader.ReadInt32();
-                if (version is not (8 or 9 or FormatVersion) ||
+                if (version is not (8 or 9 or 10 or FormatVersion) ||
                     !reader.ReadString().Equals(Path.GetFileName(gameFile), StringComparison.OrdinalIgnoreCase) ||
                     reader.ReadInt64() != new FileInfo(gameFile).Length) return false;
                 bool replacementBios;

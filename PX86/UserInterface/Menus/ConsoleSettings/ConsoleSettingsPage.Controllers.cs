@@ -371,7 +371,7 @@ namespace PX86.Menus.ConsoleSettings
         private void DrawPicker(UIRenderContext canvas)
         {
             UIRect bounds = PickerBounds();
-            canvas.Fill(bounds, Field, 5);
+            DrawPanel(canvas, bounds, 5);
             canvas.DrawLine(bounds.X, bounds.Y, bounds.X + bounds.Width, bounds.Y, Accent);
             canvas.DrawLine(bounds.X, bounds.Y + bounds.Height - 1, bounds.X + bounds.Width, bounds.Y + bounds.Height - 1, Divider);
             if (pickerDevices.Count == 0)

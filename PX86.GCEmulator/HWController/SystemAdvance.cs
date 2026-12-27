@@ -30,7 +30,8 @@ namespace PX86.GCEmulator.HWController
                 return result;
             }
             if (metrics) phase = SystemMetrics.Mark(ref SystemMetrics.Io, -1, phase);
-            AI.Advance(cycles);
+            result = AI.Advance(cycles);
+            if (result < 0) return result;
             SI.Advance(cycles);
             if (metrics) SystemMetrics.Mark(ref SystemMetrics.AiSi, -1, phase);
             return 0;

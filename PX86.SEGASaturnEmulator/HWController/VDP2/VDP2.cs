@@ -41,8 +41,14 @@ namespace PX86.SEGASaturnEmulator.HWController
 
         internal bool Clock352;
         public uint Clock => (uint)(Pal ? (Clock352 ? 28437500 : 26687700) : (Clock352 ? 28636360 : 26874100));
-        private int ProgrammedVisibleLines => ((registers[1] >> 4) & 3) switch { 1 => 240, 2 => 256, _ => 224 };
+        // Horizontal modes 4-7 are for a 31 kHz or Hi-Vision monitor: 480 lines at 60 Hz, no interlace.
+        internal const int MonitorLines = 480;
+        private bool Monitor => fieldVisibleLines == MonitorLines;
+        private int ProgrammedVisibleLines => (registers[1] & 4) != 0 ? MonitorLines :
+            ((registers[1] >> 4) & 3) switch { 1 => 240, 2 => 256, _ => 224 };
         private int VisibleLines => fieldVisibleLines;
+        private int TotalLines => Monitor ? (registers[1] & 1) != 0 ? 562 : 525 : Pal ? 313 : 263;
+        private int LineRate => TotalLines * (Pal && !Monitor ? 50 : 60);
         // Remaining guest clocks until the current active-display period ends.
         // The calculation uses the same raster phase as Advance.
         internal int CyclesUntilVBlankIn
@@ -50,7 +56,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             get
             {
                 if (line >= VisibleLines) return 0;
-                int rate = (Pal ? 313 : 263) * (Pal ? 50 : 60);
+                int rate = LineRate;
                 return (int)(((long)(VisibleLines - line) * Clock - linePhase + rate - 1) / rate);
             }
         }
@@ -58,8 +64,8 @@ namespace PX86.SEGASaturnEmulator.HWController
         public int Advance(long cycles)
         {
             // One raster pass is one field, in both progressive and interlaced modes.
-            int total = Pal ? 313 : 263;
-            int rate = total * (Pal ? 50 : 60);
+            int total = TotalLines;
+            int rate = LineRate;
             long blankStart = Clock * 4L / 5;
             while (cycles > 0)
             {
@@ -89,20 +95,14 @@ namespace PX86.SEGASaturnEmulator.HWController
                 {
                     scu.RaiseInterrupt(0);
                     smpc.VBlankIn();
-                    int mode = registers[1] & 7;
-                    int width = mode switch { 0 => 320, 1 => 352, 2 => 640, 3 => 704, _ => 0 };
-                    if (width == 0)
-                    {
-                        Error = "VDP2 exclusive-monitor timing is not implemented yet.";
-                        return -2;
-                    }
+                    int width = (registers[1] & 3) switch { 0 => 320, 1 => 352, 2 => 640, _ => 704 };
                     int result = vdp1.VBlankIn();
                     if (result < 0) { Error = vdp1.Error; return result; }
                     writes.Write(VDP1.DisplayBase, (uint)vdp1.DisplayAddress, 4, false);
                     writes.Write(VDP1.DisplayBase + 4, (uint)vdp1.FrameWidth, 4, false);
                     writes.Write(VDP1.DisplayBase + 8, (uint)vdp1.FrameHeight, 4, false);
                     writes.Write(VDP1.DisplayBase + 12, (uint)vdp1.PixelBytes, 4, false);
-                    int interlace = (TVMD >> 6) & 3;
+                    int interlace = Monitor ? 0 : (TVMD >> 6) & 3;
                     bool doubleDensity = interlace == 3 || (interlace == 2 && (vdp1.FrameControl & 8) != 0);
                     // Capture the field and mode with the same ordered GPU writes as the framebuffer descriptor.
                     // Odd field uses the odd logical scanlines in double-density mode.
@@ -121,6 +121,8 @@ namespace PX86.SEGASaturnEmulator.HWController
                 {
                     line = 0;
                     fieldVisibleLines = ProgrammedVisibleLines;
+                    total = TotalLines;
+                    rate = LineRate;
                     oddField = !oddField;
                     int result = vdp1.EndVBlank();
                     if (result < 0) { Error = vdp1.Error; return result; }

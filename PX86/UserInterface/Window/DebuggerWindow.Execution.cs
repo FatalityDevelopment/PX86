@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using PX86.Grpc;
 using V1 = ConsoleDebug.V1;
 
@@ -34,7 +33,7 @@ namespace PX86
             if (now == null || Target is not { } target) return;
             pauses++;
             if (now.Reason is not (V1.PauseReason.Breakpoint or V1.PauseReason.Watchpoint or V1.PauseReason.Step or V1.PauseReason.RunTo) ||
-                edit != Edit.None || menu.Count != 0 || settingsVisible) return;
+                edit != Edit.None || popup != Popup.None || menu.Count != 0 || settingsVisible) return;
             int cpu = Array.FindIndex(target.Processors, p => p.Id == now.Cpu);
             if (cpu < 0) return;
             if (group != 2 || processor != target.Processors[cpu].DebugIndex) { ResetView(2); processor = target.Processors[cpu].DebugIndex; }
@@ -70,15 +69,6 @@ namespace PX86
         {
             if (GameConsole.ActiveConsole?.DebuggerWindow?.Paused == true) CrossThreadCMD.SendUI("restart");
             else CrossThreadCMD.SendGame(CrossThreadCMD.CMD.Restart);
-        }
-
-        private static void DumpMemory()
-        {
-            string console = ConsoleLibrary.GetRegisteredName(GameConsole.ActiveType);
-            if (console.Length == 0) return;
-            string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "MemoryDumps");
-            Directory.CreateDirectory(directory);
-            CrossThreadCMD.SendGame(CrossThreadCMD.CMD.MemoryDump, Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".bin"));
         }
 
         // The processor on screen, or the one that stopped last.
@@ -356,17 +346,20 @@ namespace PX86
             List<(string, Action, bool)> items = new();
             if (cpu >= 0)
             {
-                items.Add((processorMarkers[row] is 0 or 3 ? "Set breakpoint" : "Remove breakpoint", ToggleSelected, false));
-                items.Add(("Run to here", RunToSelected, false));
-                items.Add(("Continue from here", () => { if (Attempt(() => Cdp.WritePc(cpu, address))) { processorAssemblyFollowPC = true; Refresh(true); } }, false));
+                AddPointItems(items, EntryAtCode(cpu, address), () => NewPointAtCode(cpu, address));
+                items.Add(("Run to Here", RunToSelected, false));
+                items.Add(("Continue from Here", () => { if (Attempt(() => Cdp.WritePc(cpu, address))) { processorAssemblyFollowPC = true; Refresh(true); } }, false));
+                items.Add(MenuDivider);
                 items.Add(("Assemble", BeginAssemble, false));
-                items.Add(("Replace with nop", EraseInstruction, false));
-                items.Add(("Show in memory", () => Attempt(() => ShowSpace(cpu, address, true)), false));
+                items.Add(("Replace with NOP", EraseInstruction, false));
+                items.Add(MenuDivider);
             }
-            items.Add(("Copy instruction", () => CopyText(processorAssemblyLines[row]), false));
-            items.Add(("Copy address", () => CopyText($"{(uint)address:X8}"), false));
+            items.Add(("Copy Instruction", () => CopyText(processorAssemblyLines[row]), false));
+            items.Add(("Copy Address", () => CopyText($"{(uint)address:X8}"), false));
+            items.Add(MenuDivider);
+            if (cpu >= 0) items.Add(("Show in Memory", () => Attempt(() => ShowSpace(cpu, address, true)), false));
             items.Add(("Go to PC", () => { codeHasSelection = false; processorAssemblyFollowPC = true; Refresh(true); }, false));
-            items.Add(("Go to address", GoTo, false));
+            items.Add(("Go to Address", GoTo, false));
             OpenMenu(items, x, y);
         }
     }

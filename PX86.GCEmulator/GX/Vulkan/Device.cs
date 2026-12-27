@@ -199,13 +199,13 @@ namespace PX86.GCEmulator.GX
                     ErrorContext = $"vkAllocateCommandBuffer failed for frame {i}: {allocateCommands}.";
                     return -2;
                 }
+            }
 
-                VkResult createSemaphore = api.vkCreateSemaphore(out acquireSemaphores[i]);
-                if (createSemaphore != VkResult.Success)
-                {
-                    ErrorContext = $"vkCreateSemaphore failed for frame {i}: {createSemaphore}.";
-                    return -2;
-                }
+            VkResult createFence = api.vkCreateFence(out acquireFence);
+            if (createFence != VkResult.Success)
+            {
+                ErrorContext = $"vkCreateFence for presentation failed: {createFence}.";
+                return -2;
             }
 
             var semaphoreType = new VkSemaphoreTypeCreateInfo

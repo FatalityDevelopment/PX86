@@ -6,20 +6,40 @@ using V1 = ConsoleDebug.V1;
 
 namespace PX86
 {
-    // Breakpoints and memory watches: the margin beside code and memory, the list with its counts,
-    // and the form above it that adds and changes them.
+    // Breakpoints on execution, reads and writes: the margin beside code and memory, their page, and
+    // the popup that sets and edits them.
     internal sealed partial class DebuggerWindow
     {
+        // What stops at one address: an execution breakpoint, a watch on its bytes, or both.
+        private sealed record Entry(Cdp.PointView? Code, Cdp.PointView? Watch)
+        {
+            public Cdp.PointView Main => (Code ?? Watch)!;
+            public V1.Breakpoint Point => Main.Point;
+            public bool Has(ulong id) => Code?.Point.Id == id || Watch?.Point.Id == id;
+            public bool Reads => Watch?.Point.Kind is V1.BreakpointKind.Read or V1.BreakpointKind.Access;
+            public bool Writes => Watch?.Point.Kind is V1.BreakpointKind.Write or V1.BreakpointKind.Access;
+        }
+
         private List<Cdp.PointView> points = new();
-        private ulong pointSelected, pointEdited;
-        private V1.BreakpointKind pointKind = V1.BreakpointKind.Execute;
-        private bool pointCounts;
-        private string pointCpu = "", pointSpace = "";
+        private readonly List<Entry> entries = new();
+        private ulong pointSelected;
 
         private void UpdatePoints()
         {
             try { points = Cdp.Points(); }
             catch (RpcError) { points = new(); }
+            entries.Clear();
+            foreach (var view in points) if (view.Cpu >= 0) entries.Add(new(view, null));
+            foreach (var view in points)
+            {
+                if (view.Cpu >= 0) continue;
+                int at = entries.FindIndex(e => e.Watch == null && view.Physical != 0 && e.Main.Physical == view.Physical && SameOptions(e.Point, view.Point));
+                if (at < 0) entries.Add(new(null, view));
+                else entries[at] = entries[at] with { Watch = view };
+            }
+
+            static bool SameOptions(V1.Breakpoint a, V1.Breakpoint b) => a.Enabled == b.Enabled && a.Condition == b.Condition &&
+                a.HitTarget == b.HitTarget && a.Action == b.Action && a.Label == b.Label && a.Temporary == b.Temporary;
         }
 
         // 0 none, 1 pauses, 2 only counts or logs, 3 a watch, 4 off.
@@ -31,7 +51,23 @@ namespace PX86
             ulong physical = target.PhysicalKey(cpu, (uint)code);
             return points.Find(p => p.Cpu >= 0 && (p.Cpu == cpu && p.Key == code || physical != 0 && p.Physical == physical));
         }
-        private int CodeMarker(int cpu, ulong address) => PointAtCode(cpu, address) is { } point ? MarkerOf(point) : 0;
+        private int CodeMarker(int cpu, ulong address) => PointAtCode(cpu, address) is { } point ? MarkerOf(point) : EntryAtCode(cpu, address) is { } entry ? MarkerOf(entry.Main) : 0;
+
+        private Entry? EntryOf(Cdp.PointView? view) => view == null ? null : entries.Find(e => e.Has(view.Point.Id));
+        private Entry? EntryAtCode(int cpu, ulong address)
+        {
+            if (entries.Count == 0 || cpu < 0 || Target is not { } target) return null;
+            if (EntryOf(PointAtCode(cpu, address)) is { } entry) return entry;
+            ulong physical = target.PhysicalKey(cpu, (uint)address);
+            return physical == 0 ? null : entries.Find(e => e.Main.Physical == physical);
+        }
+        // Beside an instruction only what starts there; a range of bytes shows on all of them.
+        private Entry? EntryInMemory(uint offset, uint length, bool code)
+        {
+            if (code && EntryOf(PointInMemory(offset, 1, true)) is { } at) return at;
+            return EntryOf(PointInMemory(offset, (int)length, false)) is { } watch && (!code || regionPlace is { } place &&
+                watch.Main.Physical == ((ulong)(place.Space + 1) << 32 | place.Offset + offset)) ? watch : null;
+        }
 
         private Cdp.PointView? PointInMemory(uint offset, int width, bool code)
         {
@@ -67,7 +103,7 @@ namespace PX86
             Attempt(() =>
             {
                 if (cpu < 0) throw RpcError.Unavailable("This processor has no breakpoints.");
-                if (PointAtCode(cpu, address) is { } there) Cdp.RemovePoint(there.Point.Id);
+                if (EntryOf(PointAtCode(cpu, address)) is { } there) RemoveEntry(there);
                 else Cdp.SetPoint(NewPoint(V1.BreakpointKind.Execute, Target!.Processors[cpu].Id, "", address));
             });
             Refresh(true);
@@ -77,27 +113,22 @@ namespace PX86
         {
             Attempt(() =>
             {
-                if (PointInMemory(offset, 1, true) is { } there) { Cdp.RemovePoint(there.Point.Id); return; }
+                if (EntryOf(PointInMemory(offset, 1, true)) is { } there) { RemoveEntry(there); return; }
                 GrpcAdapter target = Target ?? throw RpcError.Unavailable();
                 var place = regionPlace ?? throw RpcError.Unavailable("Set this one under Processors: no processor runs this memory by itself.");
-                int own = CpuOf(regions[memoryRegion].Processor);
-                if (own < 0 || !target.CanBreak(own) || !target.ExecutesFrom(own, place.Space))
-                    own = Enumerable.Range(0, target.Processors.Length).Where(i => target.CanBreak(i) && target.ExecutesFrom(i, place.Space)).DefaultIfEmpty(-1).First();
+                int own = RunsFrom(target, place.Space, CpuOf(regions[memoryRegion].Processor));
                 if (own < 0) throw RpcError.Unavailable("No processor runs code from this memory.");
                 Cdp.SetPoint(NewPoint(V1.BreakpointKind.Execute, target.Processors[own].Id, target.Spaces[place.Space].Id, place.Offset + offset));
             });
             Refresh(true);
         }
 
-        private void WatchRange(uint offset, uint length, bool read, bool write)
+        // The processor that runs code from a memory: the one it belongs to, where it can.
+        private static int RunsFrom(GrpcAdapter target, int space, int own)
         {
-            Attempt(() =>
-            {
-                GrpcAdapter target = Target ?? throw RpcError.Unavailable();
-                var place = regionPlace ?? throw RpcError.Unavailable("Accesses to this memory are not watched.");
-                Cdp.SetPoint(NewPoint(read && write ? V1.BreakpointKind.Access : write ? V1.BreakpointKind.Write : V1.BreakpointKind.Read, "", target.Spaces[place.Space].Id, place.Offset + offset, length));
-            });
-            Refresh(true);
+            if (own >= 0 && target.CanBreak(own) && target.ExecutesFrom(own, space)) return own;
+            for (int i = 0; i < target.Processors.Length; i++) if (target.CanBreak(i) && target.ExecutesFrom(i, space)) return i;
+            return -1;
         }
 
         private static V1.Breakpoint NewPoint(V1.BreakpointKind kind, string cpu, string space, ulong address, ulong length = 0) => new()
@@ -105,67 +136,172 @@ namespace PX86
             Kind = kind, Cpu = cpu, Address = new() { Space = space, Address_ = address }, Length = length, Enabled = true, Action = V1.BreakpointAction.Pause
         };
 
-        // Where a breakpoint can be: a processor's own addresses, or a memory it runs from. A watch: any memory.
-        private List<(string Name, string Cpu, string Space)> PointPlaces()
+        // Where a breakpoint can be: at a processor's own addresses, or in a memory. Cpu: what executes there.
+        private List<(string Name, int Cpu, int Space)> PointPlaces()
         {
             if (Target is not { } target) return new();
-            bool watch = pointKind != V1.BreakpointKind.Execute;
             try
             {
                 return Cdp.InProcess(context =>
                 {
-                    List<(string, string, string)> places = new();
-                    if (!watch)
-                        for (int i = 0; i < target.Processors.Length; i++)
-                            if (target.CanBreak(i)) places.Add((target.Processors[i].Name + " address", target.Processors[i].Id, ""));
+                    List<(string, int, int)> list = new();
+                    for (int i = 0; i < target.Processors.Length; i++)
+                        if (target.CanBreak(i) || target.SupportsWatches && target.BusSpace(i) >= 0) list.Add((target.Processors[i].Name + " address", i, -1));
                     for (int i = 0; i < target.Spaces.Length; i++)
-                    {
-                        if (watch) places.Add((Cdp.SpaceName(context, i), "", target.Spaces[i].Id));
-                        else if (!target.Spaces[i].Bus)
-                            for (int cpu = 0; cpu < target.Processors.Length; cpu++)
-                                if (target.CanBreak(cpu) && target.ExecutesFrom(cpu, i)) { places.Add((Cdp.SpaceName(context, i), target.Processors[cpu].Id, target.Spaces[i].Id)); break; }
-                    }
-                    return places;
+                        if (!target.Spaces[i].Bus && RunsFrom(target, i, target.Spaces[i].Cpu) is int cpu && (cpu >= 0 || target.SupportsWatches))
+                            list.Add((Cdp.SpaceName(context, i), cpu, i));
+                    return list;
                 }, game: false);
             }
             catch (RpcError) { return new(); }
         }
 
-        private void LayoutPoints()
+        // The popup. Space -1: the processor's own addresses.
+        private int pointCpu, pointSpace = -1;
+        private bool pointOn, pointReads, pointWrites, pointRuns, pointPauses;
+        private ulong editedCode, editedWatch;
+        private V1.Breakpoint? editedPoint;
+
+        private bool CanRun => Target is { } target && pointCpu >= 0 && target.CanBreak(pointCpu);
+        private int WatchSpace => Target is not { SupportsWatches: true } target ? -1 : pointSpace >= 0 ? pointSpace : pointCpu >= 0 ? target.BusSpace(pointCpu) : -1;
+
+        private void OpenNewPoint(int cpu, int space, ulong? address, ulong length, bool runs)
         {
-            (string, V1.BreakpointKind)[] kinds = [("Execute", V1.BreakpointKind.Execute), ("Read", V1.BreakpointKind.Read), ("Write", V1.BreakpointKind.Write), ("Read or write", V1.BreakpointKind.Access)];
-            bool watches = Target?.SupportsWatches == true;
-            foreach (var (name, kind) in kinds)
-                if (watches || kind == V1.BreakpointKind.Execute) AddButton(name, () => { pointKind = kind; Refresh(true); }, pointKind == kind);
-            var places = PointPlaces();
-            int at = places.FindIndex(p => p.Cpu == pointCpu && p.Space == pointSpace);
-            if (at < 0 && places.Count != 0) { at = 0; (_, pointCpu, pointSpace) = places[0]; }
-            AddList(at < 0 ? "Address" : places[at].Name, places.Count == 0 ? null : () =>
-                places.ConvertAll(p => (p.Name, (Action)(() => { (_, pointCpu, pointSpace) = p; Refresh(true); }), p.Cpu == pointCpu && p.Space == pointSpace)));
-            AddField("", Box.PointAddress, 11 * monoWidth);
-            if (pointKind != V1.BreakpointKind.Execute) AddField("Bytes", Box.PointLength, 7 * monoWidth);
-            NextLine();
-            AddField("Only if", Box.PointCondition, 30 * monoWidth);
-            AddField("Only on hit", Box.PointHits, 8 * monoWidth);
-            AddButton("Pause", () => { pointCounts = false; Refresh(true); }, !pointCounts);
-            AddButton("Only count", () => { pointCounts = true; Refresh(true); }, pointCounts);
-            NextLine();
-            AddButton(pointEdited != 0 ? "Save" : "Add", SavePoint);
-            if (pointEdited != 0) AddButton("Cancel", () => { ClearForm(); Refresh(true); });
-            flowX += 18;
-            bool any = points.Exists(p => p.Point.Id == pointSelected);
-            AddButton("Show", any ? ShowPoint : null);
-            AddButton("Change", any ? EditPoint : null);
-            AddButton("On / off", any ? TogglePoint : null);
-            AddButton("Remove", any ? RemovePoint : null);
-            AddButton("Remove all", points.Count == 0 ? null : () => { Attempt(() => { foreach (var view in points) Cdp.RemovePoint(view.Point.Id); }); ClearForm(); Refresh(true); });
+            (pointCpu, pointSpace) = (cpu, space);
+            (pointOn, pointReads, pointPauses, pointRuns, pointWrites) = (true, false, true, runs && CanRun, !runs || !CanRun);
+            (editedCode, editedWatch, editedPoint) = (0, 0, null);
+            boxes[(int)Box.PointAddress] = address is ulong at ? ShownIn(space, at).ToString("X8") : "";
+            boxes[(int)Box.PointLength] = length.ToString();
+            boxes[(int)Box.PointCondition] = boxes[(int)Box.PointHits] = "";
+            OpenPopup(Popup.Breakpoint, address == null ? Box.PointAddress : Box.None);
         }
 
-        private void ClearForm()
+        private ulong ShownIn(int space, ulong address) => space < 0 ? address : Shown(new V1.Address { Space = Target!.Spaces[space].Id, Address_ = address });
+
+        private void NewPointAtCode(int cpu, ulong address) => OpenNewPoint(cpu, -1, Cdp.CodeAddress(Target!, cpu, address) ?? address, (ulong)CodeBytes(cpu), true);
+
+        private void NewPointInMemory(uint offset, uint length, bool code) => Attempt(() =>
         {
-            pointEdited = 0;
-            if (edit == Edit.Box) edit = Edit.None;
-            boxes[(int)Box.PointAddress] = boxes[(int)Box.PointCondition] = boxes[(int)Box.PointHits] = "";
+            GrpcAdapter target = Target ?? throw RpcError.Unavailable();
+            var place = regionPlace ?? throw RpcError.Unavailable("Breakpoints cannot be set in this memory.");
+            int cpu = RunsFrom(target, place.Space, CpuOf(regions[memoryRegion].Processor));
+            OpenNewPoint(cpu, place.Space, place.Offset + offset, code ? (ulong)CodeBytes(cpu) : length, code);
+        });
+
+        private static int CodeBytes(int cpu) => cpu >= 0 && Target is { } target && Grpc.CodeFlow.FixedWidth(target.Isa(cpu)) ? Math.Max(1, target.Processors[cpu].InstructionBytes) : 1;
+
+        private void NewPointOnPage()
+        {
+            var places = PointPlaces();
+            if (places.Count == 0) { status = "This console has no breakpoints."; Refresh(true); return; }
+            var place = places.Find(p => p.Cpu == pointCpu && p.Space == pointSpace);
+            if (place.Name == null) place = places[0];
+            OpenNewPoint(place.Cpu, place.Space, null, 4, true);
+        }
+
+        private void EditEntry(Entry entry)
+        {
+            if (Target is not { } target) return;
+            var point = editedPoint = entry.Point;
+            (editedCode, editedWatch) = (entry.Code?.Point.Id ?? 0, entry.Watch?.Point.Id ?? 0);
+            int space = Array.FindIndex(target.Spaces, s => s.Id == point.Address!.Space);
+            pointSpace = space < 0 || target.Spaces[space].Bus ? -1 : space;
+            pointCpu = entry.Code?.Cpu ?? (pointSpace >= 0 ? RunsFrom(target, space, target.Spaces[space].Cpu) : Math.Max(0, target.Spaces[space].Cpu));
+            (pointOn, pointReads, pointWrites, pointRuns, pointPauses) = (point.Enabled, entry.Reads, entry.Writes, entry.Code != null, point.Action != V1.BreakpointAction.Log);
+            boxes[(int)Box.PointAddress] = Shown(point.Address!).ToString("X8");
+            boxes[(int)Box.PointLength] = (entry.Watch != null ? Math.Max(1, entry.Watch.Point.Length) : (ulong)CodeBytes(pointCpu)).ToString();
+            boxes[(int)Box.PointCondition] = point.Condition;
+            boxes[(int)Box.PointHits] = point.HitTarget == 0 ? "" : point.HitTarget.ToString();
+            OpenPopup(Popup.Breakpoint);
+        }
+
+        private void LayoutPoint()
+        {
+            const int Width = 440, Left = 116;
+            PlacePopup(Width, 412, Math.Clamp((paintedHeight - 412) / 3, 8, 90), editedPoint == null ? "Set Breakpoint" : "Edit Breakpoint");
+            var places = PointPlaces();
+            int at = places.FindIndex(p => p.Space == pointSpace && (pointSpace >= 0 || p.Cpu == pointCpu));
+            RECT list = Rect(popupAt.left + Left, popupAt.top + 42, Width - Left - 14, 30);
+            PopupLabel(42, "Memory");
+            popupControls.Add(new(Look.List, list, at < 0 ? "" : places[at].Name, false, places.Count < 2 ? null : () => OpenMenu(places.ConvertAll(p =>
+                (p.Name, (Action)(() => { (_, pointCpu, pointSpace) = p; Refresh(true); }), places.IndexOf(p) == at)), list.left, list.bottom + 1)));
+            bool runs = CanRun, watches = WatchSpace >= 0, data = watches && (pointReads || pointWrites);
+            PopupLabel(78, "Address");
+            PopupField(Box.PointAddress, Left, 78, 11 * monoWidth);
+            PopupLabel(78, "Size in bytes", Left + 11 * monoWidth + 20, !data);
+            PopupField(Box.PointLength, Width - 14 - 8 * monoWidth, 78, 8 * monoWidth, !data);
+            PopupChoice(Look.Tick, 12, 122, "Enabled", pointOn, () => { pointOn = !pointOn; Refresh(true); });
+            PopupChoice(Look.Tick, 12, 164, "Read", pointReads && watches, !watches ? null : () => { pointReads = !pointReads; Refresh(true); });
+            PopupChoice(Look.Tick, 12, 192, "Write", pointWrites && watches, !watches ? null : () => { pointWrites = !pointWrites; Refresh(true); });
+            PopupChoice(Look.Tick, 12, 220, "Execute", pointRuns && runs, !runs ? null : () => { pointRuns = !pointRuns; Refresh(true); });
+            // Without the pause it still counts its hits.
+            PopupChoice(Look.Tick, 12, 264, "Pause on hit", pointPauses, () => { pointPauses = !pointPauses; Refresh(true); });
+            int number = Width - 14 - 8 * monoWidth;
+            PopupLabel(264, "Hit number", number - TextWidth("Hit number", uiFont) - 16, !pointPauses);
+            PopupField(Box.PointHits, number, 264, 8 * monoWidth, !pointPauses, "every");
+            PopupLabel(300, "Only when");
+            var registers = Target is { } console && pointCpu < console.Processors.Length ? console.Processors[Math.Max(0, pointCpu)].Registers : [];
+            PopupField(Box.PointCondition, Left, 300, Width - Left - 14, false, registers.Length == 0 ? "" : $"example: {registers[Math.Min(2, registers.Length - 1)].Id} == 5");
+            PopupButton(Width - 184, 348, 80, "Apply", ApplyPoint);
+            PopupButton(Width - 94, 348, 80, "Cancel", ClosePopup);
+            popupLines.AddRange([116, 158, 256, 340]);
+        }
+
+        private void ApplyPoint()
+        {
+            bool applied = Attempt(() =>
+            {
+                GrpcAdapter target = Target ?? throw RpcError.Unavailable();
+                int watchSpace = WatchSpace;
+                bool runs = pointRuns && CanRun, reads = pointReads && watchSpace >= 0, writes = pointWrites && watchSpace >= 0;
+                if (!runs && !reads && !writes) throw new FormatException("Tick Read, Write or Execute.");
+                string space = pointSpace < 0 ? "" : target.Spaces[pointSpace].Id;
+                ulong address = FromShown(space, ParseAddress(boxes[(int)Box.PointAddress]));
+                if (pointSpace < 0) address = Cdp.CodeAddress(target, pointCpu, address) ?? throw new FormatException("This processor has no such address.");
+                ulong length = reads || writes ? ParseCount(boxes[(int)Box.PointLength], "Size") : 0;
+                ulong hits = !pointPauses || boxes[(int)Box.PointHits].Trim().Length == 0 ? 0 : ParseCount(boxes[(int)Box.PointHits], "Hit number");
+                bool newWatch = editedWatch == 0;
+                if (reads || writes)
+                    editedWatch = Cdp.SetPoint(With(NewPoint(reads && writes ? V1.BreakpointKind.Access : writes ? V1.BreakpointKind.Write : V1.BreakpointKind.Read,
+                        "", target.Spaces[watchSpace].Id, address, length)), editedWatch).Id;
+                try
+                {
+                    if (runs) editedCode = Cdp.SetPoint(With(NewPoint(V1.BreakpointKind.Execute, target.Processors[pointCpu].Id, space, address)), editedCode).Id;
+                }
+                catch (RpcError)
+                {
+                    if (newWatch && editedWatch != 0) { Cdp.RemovePoint(editedWatch); editedWatch = 0; }
+                    throw;
+                }
+                if (!runs && editedCode != 0) { Cdp.RemovePoint(editedCode); editedCode = 0; }
+                if (!reads && !writes && editedWatch != 0) { Cdp.RemovePoint(editedWatch); editedWatch = 0; }
+                pointSelected = editedCode != 0 ? editedCode : editedWatch;
+
+                V1.Breakpoint With(V1.Breakpoint point)
+                {
+                    (point.Enabled, point.Condition, point.HitTarget) = (pointOn, boxes[(int)Box.PointCondition], hits);
+                    if (!pointPauses) point.Action = V1.BreakpointAction.Log;
+                    if (editedPoint is { } old) (point.Label, point.LogFormat, point.Temporary) = (old.Label, old.LogFormat, old.Temporary);
+                    return point;
+                }
+            });
+            if (applied) ClosePopup();
+            else Refresh(true);
+        }
+
+        private void LayoutPoints()
+        {
+            var entry = SelectedEntry;
+            AddButton("Add Breakpoint", loaded ? NewPointOnPage : null);
+            flowX += 14;
+            AddButton("Edit", entry == null ? null : () => EditEntry(entry));
+            AddButton(entry?.Point.Enabled == false ? "Enable" : "Disable", entry == null ? null : TogglePoint);
+            AddButton("Go To", entry == null ? null : ShowPoint);
+            AddButton("Remove", entry == null ? null : RemovePoint);
+            flowX += 14;
+            bool any = entries.Exists(e => e.Point.Enabled);
+            AddButton(any || entries.Count == 0 ? "Disable All" : "Enable All", entries.Count == 0 ? null : () => { Attempt(() => { foreach (var each in entries) EnableEntry(each, !any); }); Refresh(true); });
+            AddButton("Remove All", entries.Count == 0 ? null : () => { Attempt(() => { foreach (var each in entries) RemoveEntry(each); }); Refresh(true); });
         }
 
         private static ulong ParseCount(string text, string what)
@@ -175,64 +311,41 @@ namespace PX86
             return ulong.TryParse(text, out ulong value) && value != 0 ? value : throw new FormatException($"{what} is a number from 1.");
         }
 
-        private void SavePoint()
+        private Entry? SelectedEntry => entries.Find(e => e.Has(pointSelected));
+
+        private static void EnableEntry(Entry entry, bool on)
         {
-            bool saved = Attempt(() =>
-            {
-                ulong address = FromShown(pointSpace, ParseAddress(boxes[(int)Box.PointAddress]));
-                var point = NewPoint(pointKind, pointCpu, pointSpace, address, pointKind == V1.BreakpointKind.Execute ? 0 : ParseCount(boxes[(int)Box.PointLength], "Bytes"));
-                point.Condition = boxes[(int)Box.PointCondition];
-                if (boxes[(int)Box.PointHits].Trim().Length != 0) point.HitTarget = ParseCount(boxes[(int)Box.PointHits], "The hit");
-                if (pointCounts) point.Action = V1.BreakpointAction.Log;
-                if (points.Find(p => p.Point.Id == pointEdited)?.Point is { } old) (point.Enabled, point.Label, point.LogFormat, point.Temporary) = (old.Enabled, old.Label, old.LogFormat, old.Temporary);
-                pointSelected = Cdp.SetPoint(point, pointEdited).Id;
-            });
-            if (saved) ClearForm();
-            Refresh(true);
+            if (entry.Code != null) Cdp.EnablePoint(entry.Code.Point.Id, on);
+            if (entry.Watch != null) Cdp.EnablePoint(entry.Watch.Point.Id, on);
         }
 
-        private Cdp.PointView? SelectedPoint => points.Find(p => p.Point.Id == pointSelected);
-
-        private void EditPoint()
+        private static void RemoveEntry(Entry entry)
         {
-            if (SelectedPoint is not { } view) return;
-            var point = view.Point;
-            pointEdited = point.Id;
-            pointKind = point.Kind;
-            pointCpu = point.Cpu;
-            // A processor's own addresses are the choice with no memory named.
-            pointSpace = view.Cpu >= 0 && view.Key >> 32 == 0 ? "" : point.Address!.Space;
-            pointCounts = point.Action == V1.BreakpointAction.Log;
-            boxes[(int)Box.PointAddress] = Shown(point.Address!).ToString("X8");
-            boxes[(int)Box.PointLength] = Math.Max(1, point.Length).ToString();
-            boxes[(int)Box.PointCondition] = point.Condition;
-            boxes[(int)Box.PointHits] = point.HitTarget == 0 ? "" : point.HitTarget.ToString();
-            Refresh(true);
-            FocusBox(Box.PointAddress);
+            if (entry.Code != null) Cdp.RemovePoint(entry.Code.Point.Id);
+            if (entry.Watch != null) Cdp.RemovePoint(entry.Watch.Point.Id);
         }
 
         private void TogglePoint()
         {
-            if (SelectedPoint is { } view) Attempt(() => Cdp.EnablePoint(view.Point.Id, !view.Point.Enabled));
+            if (SelectedEntry is { } entry) Attempt(() => EnableEntry(entry, !entry.Point.Enabled));
             Refresh(true);
         }
 
         private void RemovePoint()
         {
-            if (SelectedPoint is not { } view) return;
-            int at = points.IndexOf(view);
-            if (Attempt(() => Cdp.RemovePoint(view.Point.Id)))
+            if (SelectedEntry is not { } entry) return;
+            int at = entries.IndexOf(entry);
+            if (Attempt(() => RemoveEntry(entry)))
             {
-                points.RemoveAt(at);
-                pointSelected = points.Count == 0 ? 0 : points[Math.Min(at, points.Count - 1)].Point.Id;
-                if (pointEdited == view.Point.Id) ClearForm();
+                entries.RemoveAt(at);
+                pointSelected = entries.Count == 0 ? 0 : entries[Math.Min(at, entries.Count - 1)].Point.Id;
             }
             Refresh(true);
         }
 
         private void ShowPoint()
         {
-            if (SelectedPoint is not { } view) return;
+            if (SelectedEntry?.Main is not { } view) return;
             if (view.Cpu >= 0 && view.Key >> 32 == 0) { ShowCode(view.Cpu, view.Key); return; }
             Attempt(() =>
             {
@@ -243,44 +356,68 @@ namespace PX86
 
         private void RefreshPoints()
         {
-            int place = 12;
-            foreach (var view in points) place = Math.Max(place, view.Place.Length);
-            pointsHeading = $"{"WHERE".PadRight(place)}  ADDRESS   PAUSES ON       HITS      DETAILS";
-            foreach (var view in points)
+            // Only the columns that something has a value for.
+            (string Heading, Func<Entry, string> Value, bool Always)[] columns =
+            [
+                ("ADDRESS", e => $"{Shown(e.Point.Address!):X8}", true),
+                ("MEMORY", e => e.Main.Place.EndsWith(" address") ? e.Main.Place[..^8] : e.Main.Place, true),
+                ("TYPE", e => string.Join(", ", new[] { e.Reads ? "Read" : "", e.Writes ? "Write" : "", e.Code != null ? "Execute" : "" }.Where(t => t.Length != 0)), true),
+                ("SIZE", e => e.Watch == null ? "" : Math.Max(1, e.Watch.Point.Length).ToString(), false),
+                ("HITS", e => ((e.Code?.Point.Hits ?? 0) + (e.Watch?.Point.Hits ?? 0)).ToString(), true),
+                ("PAUSES", e => e.Point.Action == V1.BreakpointAction.Log ? "Never" : e.Point.HitTarget != 0 ? "On hit " + e.Point.HitTarget : "", false),
+                ("ONLY WHEN", e => e.Point.Condition, false),
+                ("NAME", e => e.Point.Label, false),
+                ("INSTRUCTION", e => e.Code?.Code ?? "", false)
+            ];
+            string[] rows = new string[entries.Count];
+            pointsHeading = "";
+            foreach (var (heading, value, always) in columns)
             {
-                var point = view.Point;
-                string kind = point.Kind switch
-                {
-                    V1.BreakpointKind.Read => "read", V1.BreakpointKind.Write => "write", V1.BreakpointKind.Access => "read or write", _ => "execute"
-                };
-                List<string> details = new();
-                if (view.Code.Length != 0) details.Add(view.Code);
-                if (point.Kind != V1.BreakpointKind.Execute) details.Add(point.Length == 1 ? "1 byte" : point.Length + " bytes");
-                if (point.Condition.Length != 0) details.Add("if " + point.Condition);
-                if (point.HitTarget != 0) details.Add("on hit " + point.HitTarget);
-                if (point.Action == V1.BreakpointAction.Log) details.Add("only counts");
-                if (!point.Enabled) details.Add("off");
-                if (point.Label.Length != 0) details.Add(point.Label);
-                lines.Add($"{view.Place.PadRight(place)}  {Shown(point.Address!):X8}  {kind,-14}  {point.Hits,-8}  {string.Join(", ", details)}");
+                string[] values = entries.ConvertAll(e => value(e)).ToArray();
+                if (!always && Array.TrueForAll(values, v => v.Length == 0)) continue;
+                int width = heading.Length;
+                foreach (string v in values) width = Math.Max(width, v.Length);
+                pointsHeading += heading.PadRight(width + 3);
+                for (int i = 0; i < rows.Length; i++) rows[i] += values[i].PadRight(width + 3);
             }
+            foreach (string row in rows) lines.Add(row.TrimEnd());
         }
         private string pointsHeading = "";
+        private const int PointTextX = 43;
+
+        // The menu lines of a breakpoint, or the one that sets it.
+        private void AddPointItems(List<(string, Action, bool)> items, Entry? entry, Action set)
+        {
+            if (entry == null) items.Add(("Set Breakpoint", set, false));
+            else
+            {
+                items.Add(("Remove Breakpoint", () => { Attempt(() => RemoveEntry(entry)); Refresh(true); }, false));
+                items.Add(("Edit Breakpoint", () => EditEntry(entry), false));
+                items.Add((entry.Point.Enabled ? "Disable Breakpoint" : "Enable Breakpoint", () => { Attempt(() => EnableEntry(entry, !entry.Point.Enabled)); Refresh(true); }, false));
+            }
+            items.Add(MenuDivider);
+        }
 
         private void PointMenu(int x, int y)
         {
             int row = RowAt(y) + textOffset;
-            if (row >= points.Count) return;
-            pointSelected = points[row].Point.Id;
+            if (row >= entries.Count) { OpenMenu([("Add Breakpoint", NewPointOnPage, false)], x, y); return; }
+            var entry = entries[row];
+            pointSelected = entry.Point.Id;
             Refresh(true);
-            OpenMenu([("Show", ShowPoint, false), ("Change", EditPoint, false), (points[row].Point.Enabled ? "Turn off" : "Turn on", TogglePoint, false), ("Remove", RemovePoint, false)], x, y);
+            List<(string, Action, bool)> items = new();
+            AddPointItems(items, entry, NewPointOnPage);
+            items.Add(("Go To", ShowPoint, false));
+            items.Add(("Copy Address", () => CopyText($"{Shown(entry.Point.Address!):X8}"), false));
+            OpenMenu(items, x, y);
         }
 
         private void MovePoint(int rows)
         {
-            if (points.Count == 0) return;
-            int at = points.FindIndex(p => p.Point.Id == pointSelected);
-            at = Math.Clamp(at < 0 ? 0 : at + rows, 0, points.Count - 1);
-            pointSelected = points[at].Point.Id;
+            if (entries.Count == 0) return;
+            int at = entries.FindIndex(e => e.Has(pointSelected));
+            at = Math.Clamp(at < 0 ? 0 : at + rows, 0, entries.Count - 1);
+            pointSelected = entries[at].Point.Id;
             textOffset = Math.Clamp(textOffset, Math.Max(0, at - AvailableRows + 1), at);
             Refresh(true);
         }

@@ -336,13 +336,6 @@ namespace PX86.GCEmulator.GX
                             .SequenceEqual(texture.PaletteSource);
                         if (current) texture.TmemRevision = HWController.PE.TextureSourceRevision;
                     }
-                    if (current && RAM.GpuPendingCopies != 0)
-                    {
-                        // Partial coverage still requires the normal resolve.
-                        sources[0] = start;
-                        sizes[0] = bytes;
-                        current = CoveringPendingCopy(sources[..1], sizes[..1]) != -2;
-                    }
                     if (current)
                     {
                         textureDependencies[textureDependencyCount++] = (first, count);
@@ -413,14 +406,19 @@ namespace PX86.GCEmulator.GX
                 // Source bytes a pending EFB copy will write come from its
                 // readback slot on the GPU, without waiting for that copy.
                 int slotCopy = -1;
+                bool composed = false;
                 if (!manual && unit >= 0 && RAM.GpuPendingCopies != 0)
                 {
                     slotCopy = CoveringPendingCopy(sources[..levels], sizes[..levels]);
                     if (slotCopy == -2)
                     {
-                        int resolved = ResolvePendingCopy();
-                        if (resolved < 0) return resolved;
                         slotCopy = -1;
+                        composed = ComposePendingCopies(sources[..levels], sizes[..levels], starts[..levels]);
+                        if (!composed)
+                        {
+                            int resolved = ResolvePendingCopy();
+                            if (resolved < 0) return resolved;
+                        }
                     }
                 }
                 if (!manual && unit >= 0)
@@ -439,7 +437,7 @@ namespace PX86.GCEmulator.GX
                      new Span<uint>(RAM.GX_TMEM + paletteAddress / 4, paletteBytes / 4).SequenceEqual(texture.PaletteSource)));
                 if (tmemMatches) texture!.TmemRevision = tmemRevision;
                 bool matches = tmemMatches && texture!.MainRamStamp == sourceStamp;
-                if (!matches && texture != null && !manual && unit >= 0 && slotCopy < 0 &&
+                if (!matches && texture != null && !manual && unit >= 0 && slotCopy < 0 && !composed &&
                     tmemMatches && texture.Source.Length == rawBytes / 4)
                 {
                     matches = true;
@@ -494,6 +492,7 @@ namespace PX86.GCEmulator.GX
                     textureBytes += sourceBytes - texture.Source.Length * 4L;
                     if (texture.Source.Length != sourceBytes / 4)
                         texture.Source = sourceBytes == 0 ? [] : new uint[sourceBytes / 4];
+                    else CancelPendingFills(texture.Source);
                     texture.Bytes = decodedBytes + sourceBytes;
                     if (sourceBytes != 0)
                         for (int level = 0; level < levels; level++)
@@ -504,6 +503,8 @@ namespace PX86.GCEmulator.GX
                                 new Span<uint>(RAM.MAIN_RAM + sources[level] / 4, sizes[level] / 4).CopyTo(
                                     texture.Source.AsSpan(starts[level] / 4));
                         }
+                    if (composed)
+                        foreach (var (copy, from, to, bytes) in composeRuns) pendingFills[copy].Add((texture.Source, to, from, bytes));
                     int paletteSnapshot = !manual && unit >= 0 ? paletteBytes : 0;
                     textureBytes += paletteSnapshot - texture.PaletteSource.Length * 4L;
                     if (texture.PaletteSource.Length != paletteSnapshot / 4)
@@ -628,6 +629,12 @@ namespace PX86.GCEmulator.GX
                         for (int level = 0; level < levels; level++)
                             RecordPendingCopyRead(decodeCommand, slotCopy, (uint)sources[level], sizes[level],
                                 texture.Upload, (ulong)starts[level]);
+                        RecordDecodeSourceBarrier();
+                    }
+                    else if (composed)
+                    {
+                        RecordPendingCopyBarrier(decodeCommand);
+                        RecordComposedRead(decodeCommand, texture.Upload);
                         RecordDecodeSourceBarrier();
                     }
                     int decoded = DecodeTexture(decodeCommand, texture, rawBytes, paletteBytes, format,

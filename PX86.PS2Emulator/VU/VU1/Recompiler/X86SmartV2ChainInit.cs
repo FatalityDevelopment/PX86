@@ -32,7 +32,7 @@ namespace PX86.PS2Emulator.VU.VU1
         internal const int SmartV2NearStatusKeep = -112; // 0xFCF: STATUS without its divide bits
         internal const int SmartV2NearMaxDenormal = -96; // 0x007FFFFF
         internal const int SmartV2NearExponent = -80;   // 0x7F800000 (Routine.ConstAlign)
-        internal const int SmartV2NearMinusOne = -64;   // -1.0f (Routine.ConstAlign + 32)
+        internal const int SmartV2NearAlignShift = -64; // X64Emitter.AlignShiftConstant
         internal const int SmartV2NearShiftMax = -48;   // 23 << 23 (Routine.ConstAlign + 64)
         internal const int SmartV2NearMaxFloat = -32;   // 0x7F7FFFFF (Routine.ConstMaxFloat)
         internal const int SmartV2NearMinFloat = -16;   // 0xFF7FFFFF (Routine.ConstMinFloat)
@@ -41,6 +41,12 @@ namespace PX86.PS2Emulator.VU.VU1
         internal const int SmartV2ConstMacLanes = Routine.ConstBlock + 352;
         // VF00 as a vector, (0, 0, 0, 1).
         internal const int SmartV2ConstVf0 = Routine.ConstBlock + 608;
+        // 256 words by MAC word (S and Z nibbles, all a result under FTZ and round-toward-zero
+        // can set): the STATUS nibble and its sticky copy in bits 6..9. Then the sticky copy alone.
+        internal const int SmartV2ConstStatus = Routine.ConstAlign + 80;
+        internal const int SmartV2ConstSticky = SmartV2ConstStatus + 512;
+        // The MAC word is Z and S only, and STATUS is read from those tables.
+        internal static bool SmartV2CompactMac => X64Emitter.UseAvx && !VuFastMath;
 
         // VU1.SmartV2_IndexEntry[2048], allocated once at initialize, never moved.
         private static VU1.SmartV2_IndexEntry* _smartV2Rows;
@@ -73,9 +79,19 @@ namespace PX86.PS2Emulator.VU.VU1
         // one per microprogram, and VU1 only stops being native here for what is not VU1.
         // Left to the managed stop, before anything is written: VU1 on its own thread, VIF1
         // in reverse FIFO mode (its commit is managed), and a transfer the GIF will not take.
-        private static void EmitSmartV2Stop(X64Emitter x)
+        // XGKICK credit += R13 - SmartXgBase, a transfer known to be in flight.
+        private static void EmitSmartCreditToNow(X64Emitter x)
+        {
+            x.MovReg64Reg64(RAX, Reg.Cycles);
+            x.Sub64(RAX, Reg.State, St.SmartXgBase);
+            x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
+            x.MovMem64(Reg.State, St.SmartXgBase, Reg.Cycles);
+        }
+
+        private static void EmitSmartV2Stop(X64Emitter x, out int toRestore)
         {
             List<int> managed = new List<int>(5);
+            var managedSynced = new List<int>(1);
             long context = (long)StopContext;
             x.MovReg64Imm64(R11, context);
             x.CmpMem64Imm8(R11, 4 * 8, 0);
@@ -95,6 +111,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // count goes back. What the GIF will not take now is the managed forced drain's.
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
             int noTransfer = x.JzRel32Placeholder();
+            EmitSmartCreditToNow(x);
             x.Mov32(RAX, Reg.State, St.XgkickCycleCredit);
             x.Push(RAX);
             x.MovMem32Imm32(Reg.State, St.XgkickCycleCredit, 0x40000000);
@@ -102,11 +119,10 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Pop(RCX);
             x.MovMem32(Reg.State, St.XgkickCycleCredit, RCX);
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
-            managed.Add(x.JnzRel32Placeholder());
+            managedSynced.Add(x.JnzRel32Placeholder());
             x.PatchRel32(noTransfer, x.Position);
 
-            x.MovMem32Imm32(Reg.State, St.EndsAfterPair, 0);
-            x.MovMem32Imm32(Reg.State, St.TBitPending, 0);
+            x.MovMem64Imm32(Reg.State, St.EndsAfterPair, 0);         // and TBitPending
             x.MovMem32Imm32(Reg.State, St.DBitPending, 0);
             // The cycle the program stopped at, on VU1's own clock, then the clock levelled.
             x.Mov32(RAX, Reg.State, St.Count);
@@ -119,24 +135,28 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32(Reg.State, St.Count, RAX);
             x.MovMem32Imm32(Reg.State, St.XgkickDrainDue, 0);
 
-            // FlushMicroPipelines.
+            // FlushMicroPipelines. A Q result still waiting is published whatever is left of its
+            // countdown, so the pipes are not aged to now first; its STATUS bits go to STATUS
+            // alone, as the whole STATUS pipe is filled from it just below.
             x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
             int noQ = x.JzRel32Placeholder();
-            x.SubRspImm32(8);
-            EmitCallRoutine(x, Routine.CommitQ);
-            x.AddRspImm32(8);
+            x.Mov32(RAX, Reg.State, St.PendingQ);
+            x.MovMem32(Reg.Vu, Vu.Q, RAX);
+            x.Mov32(RCX, Reg.State, St.PendingQStatus);
+            x.And32Imm(RCX, 0xC30);
+            x.Mov32(RAX, Reg.Vu, Vu.STATUS);
+            x.And32Imm(RAX, 0xFCF);
+            x.Or32RegReg(RAX, RCX);
+            x.MovMem32(Reg.Vu, Vu.STATUS, RAX);
+            x.MovMem32Imm32(Reg.State, St.PendingQValid, 0);
             x.PatchRel32(noQ, x.Position);
-            x.MovMem32Imm32(Reg.State, St.QBusy, 0);
-            x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+            x.PxorXmm(0, 0);
+            x.MovdquStore(Reg.State, St.WaitForQ, 0);                // WaitForQ, WaitForP, QBusy, PBusy
+            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
             x.Mov32(RAX, Reg.Vu, Vu.P);
             x.MovMem32(Reg.State, St.PreviousP, RAX);
-            x.MovMem32Imm32(Reg.State, St.WaitForQ, 0);
-            x.MovMem32Imm32(Reg.State, St.WaitForP, 0);
             x.MovMem32Imm32(Reg.State, St.VIBackupCycles, 0);
-            x.MovMem32Imm32(Reg.State, St.VIRegNumber, 0);
-            x.MovMem32Imm32(Reg.State, St.VIOldValue, 0);
-            x.PxorXmm(0, 0);
-            x.MovdquStore(Reg.Vu, Vu.FmacPipe, 0);
+            x.MovMem64Imm32(Reg.State, St.VIRegNumber, 0);           // and VIOldValue
             // FillFlagPipe(MAC, STATUS).
             x.Mov32(RAX, Reg.Vu, Vu.MAC);
             x.MovMem32(Reg.State, St.CommittedMac, RAX);
@@ -170,7 +190,9 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RAX, R11, 3 * 8);
             x.Test64RegReg(RAX, RAX);
             int noVu0 = x.JzRel32Placeholder();
-            x.LockAndMem32Imm32(RAX, 0, unchecked((int)~0x0100u));
+            // Not locked: with VU1 on its own thread the managed stop was taken above, so only
+            // this thread writes the word (the launch in VIFx86VuSync likewise).
+            x.AndMem32Imm32(RAX, 0, unchecked((int)~0x0100u));
             x.PatchRel32(noVu0, x.Position);
 
             // VIF's gate opens; queue parsing stays CheckQueue's.
@@ -183,9 +205,23 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RAX, R11, 0);
             x.CallReg(RAX);
             x.PatchRel32(noCommit, x.Position);
-            int done = x.JmpRel32Placeholder();
+
+            // The exit block for a program that stopped: not running, no drain due, the cycles
+            // it ran already published. Only a store's mark still waiting takes the whole one.
+            x.CmpMem64Imm8(Reg.State, St.XgkickMarkTime, 0);
+            int done = x.JnzRel32Placeholder();
+            x.MovMem32(Reg.State, St.Count, Reg.Limit);
+            x.Mov32(RAX, Reg.Vu, Vu.Position);
+            x.Shr32Imm(RAX, 1);
+            x.And32Imm(RAX, PairIndexMask);
+            x.MovMem32(Reg.Vu, Vu.TPC, RAX);
+            x.MovMem32Imm32(Reg.State, St.InRun, 0);
+            x.Mov32(RAX, Reg.State, St.CyclesRan);
+            toRestore = x.JmpRel32Placeholder();
 
             foreach (int j in managed) x.PatchRel32(j, x.Position);
+            EmitSmartCreditSync(x);
+            foreach (int j in managedSynced) x.PatchRel32(j, x.Position);
             EmitCallRoutine(x, Routine.ManagedFinish);
             x.PatchRel32(done, x.Position);
         }
@@ -218,8 +254,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
             x.MovReg64Imm64(R11, (long)_vu.runState);
-            x.Mov32(RDX, R11, St.Count);
-            x.Sub32RegReg(RCX, RDX);
+            x.Sub32(RCX, R11, St.Count);
             // Clamp signed modular debt, not the unsigned clock values themselves.
             x.MovReg32Imm32(RDX, 0);
             x.Cmp32Imm(RCX, 0);
@@ -244,32 +279,17 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32(X64Reg.RSP, Reg.WorkerContinuation, R8);
 
             // The EE thread's MXCSR is known (JITx86.EeThreadMxcsr, kept by every chain that
-
             // changes it): STMXCSR stalls ~15 cycles and its result was read back at once.
-
             // The thread-mode worker runs on its own thread with its own word: it reads it.
-
-            x.CmpMem32Imm8(X64Reg.RSP, Reg.WorkerContinuation, 0);
-
+            x.Test32RegReg(R8, R8);
             int mxcsrWorker = x.JnzRel32Placeholder();
-
             x.MovReg64Imm64(RAX, PX86.PS2Emulator.EE.JITx86.EeThreadMxcsrAddress);
-
             x.Mov32(RAX, RAX, 0);
-
             x.MovMem32(X64Reg.RSP, MxcsrSaved, RAX);
-
-            int mxcsrKnown = x.JmpRel32Placeholder();
-
-            x.PatchRel32(mxcsrWorker, x.Position);
-
-            EmitMxcsr(x, false, MxcsrSaved);
-
-            x.PatchRel32(mxcsrKnown, x.Position);
+            int mxcsrRead = x.Position;
             // Only the control bits decide: the saved word also carries the sticky
             // exception-status flags (precision is set by nearly every float op), which made
             // this test fail on every entry and every exit paid two serializing LDMXCSRs.
-            x.Mov32(RAX, X64Reg.RSP, MxcsrSaved);
             x.And32Imm(RAX, 0xFFC0);
             x.Cmp32Imm(RAX, 0xFFC0);
             int mxcsrAlreadySet = x.JzRel32Placeholder();
@@ -287,9 +307,8 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovReg64Imm64(Reg.State, (long)_vu.runState);
             // The drain's remembered GIF admission starts unknown; the worker never keeps one.
             x.MovMem32Imm32(Reg.State, St.XgkickAdmissionOpen, 0);
-            x.MovReg32Imm32(RAX, 1);
-            x.Sub32(RAX, X64Reg.RSP, Reg.WorkerContinuation);
-            x.MovMem32(Reg.State, St.XgkickAdmissionAllowed, RAX);
+            x.Xor32Imm(R8, 1);
+            x.MovMem32(Reg.State, St.XgkickAdmissionAllowed, R8);
 
             x.MovdquStore(X64Reg.RSP, Reg.SavedAccXmm, Reg.AccXmm);
             x.MovdquStore(X64Reg.RSP, Reg.SavedQXmm, Reg.QXmm);
@@ -392,16 +411,17 @@ namespace PX86.PS2Emulator.VU.VU1
             int noBudget = x.JaeRel32Placeholder();
             x.CmpMem32Imm8(Reg.State, St.Running, 0);
             int notRunning = x.JzRel32Placeholder();
-            x.CmpMem32Imm8(Reg.State, St.Stalled, 0);
-            int stalled = x.JnzRel32Placeholder();
 
             x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
 
+            // The credit is current to now, and the event (EmitSmartSetEvent) follows from it:
+            // RAX still holds the limit.
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
-            int noCreditBase = x.JzRel32Placeholder();
+            int noTransfer = x.JzRel32Placeholder();
             x.MovMem64(Reg.State, St.SmartXgBase, Reg.Cycles);
-            x.PatchRel32(noCreditBase, x.Position);
-            EmitSmartSetEvent(x);
+            EmitSmartTransferEvent(x);
+            x.PatchRel32(noTransfer, x.Position);
+            EmitSmartStoreEvent(x);
 
             // Where the last run left off, exactly.
             x.Mov64(RAX, Reg.State, St.SmartResume);
@@ -448,7 +468,14 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Sub32RegReg(RAX, Reg.Limit);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
-            EmitSmartV2Stop(x);
+            // What anything outside reads: the flag clock and ACC. The pipes and the VI backup
+            // end with the program.
+            x.Mov64(RAX, Reg.State, St.SmartFlagDelta);
+            x.Add64RegReg(RAX, Reg.Cycles);
+            x.MovMem64(Reg.Vu, Vu.FlagCycle, RAX);
+            x.MovMem64Imm32(Reg.State, St.SmartCacheMap, 0);
+            x.MovdquStore(Reg.Vu, Vu.ACC, Reg.AccXmm);
+            EmitSmartV2Stop(x, out int stopToRestore);
             int stopToExit = x.JmpRel32Placeholder();
 
             int xgkickBlock = x.Position;
@@ -478,7 +505,6 @@ namespace PX86.PS2Emulator.VU.VU1
             // ===================== exit =====================
             int exitBlock = x.Position;
             x.PatchRel32(noBudget, exitBlock);
-            x.PatchRel32(stalled, exitBlock);
             x.PatchRel32(stopToExit, exitBlock);
             x.PatchRel32(xgkickToExit, exitBlock);
             x.PatchRel32(interruptToExit, exitBlock);
@@ -568,6 +594,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
 
+            x.PatchRel32(stopToRestore, x.Position);
             for (int k = 0; k < SmartCacheXmmCount; k++)
             {
                 int xmm = SmartCacheFirstXmm + k;
@@ -605,6 +632,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(syncBusy, syncIdleReturn);
             x.Xor32RegReg(RAX, RAX);
             x.Ret();
+
+            x.PatchRel32(mxcsrWorker, x.Position);
+            EmitMxcsr(x, false, MxcsrSaved);
+            x.Mov32(RAX, X64Reg.RSP, MxcsrSaved);
+            x.PatchRel32(x.JmpRel32Placeholder(), mxcsrRead);
 
             // ===================== smartVU routines =====================
 
@@ -956,7 +988,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0xFCF);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x007FFFFF);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x7F800000);
-            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
+            for (int lane = 0; lane < 4; lane++) x.Code.AddI32(X64Emitter.AlignShiftConstant);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x7F7FFFFF);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xFF7FFFFFu));
@@ -1009,6 +1041,14 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(unchecked((int)0xBF800000u));
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0);
             for (int lane = 0; lane < 4; lane++) x.Code.AddI32(0x0B800000);   // +64: 23 << 23 (AlignAddendsAvx)
+            // SmartV2ConstStatus, SmartV2ConstSticky.
+            foreach (int copies in new[] { 0x41, 0x40 })
+                for (int mac = 0; mac < 256; mac++)
+                {
+                    int status = ((mac & 0x0F) != 0 ? 1 : 0) | ((mac & 0xF0) != 0 ? 2 : 0);
+                    x.Code.Add((byte)(status * copies));
+                    x.Code.Add((byte)((status * copies) >> 8));
+                }
 
             // The constants away from the page offsets of the registers the programs store.
             IntPtr baseAddress = JITx86ExecutableMemory.AllocateAtPageOffset(x, x.Position, table,

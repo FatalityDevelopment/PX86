@@ -214,7 +214,9 @@ namespace PX86.GameDatabase
             try
             {
                 using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (stream.Length < header.Length) return null;
+                // An RVZ image has the start of the disc in its own header.
+                if (Path.GetExtension(path).Equals(".rvz", StringComparison.OrdinalIgnoreCase)) stream.Position = RvzImage.DiscHeaderOffset;
+                if (stream.Length < stream.Position + header.Length) return null;
                 stream.ReadExactly(header);
             }
             catch (IOException) { return null; }

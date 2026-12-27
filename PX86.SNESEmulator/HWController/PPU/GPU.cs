@@ -12,12 +12,21 @@ namespace PX86.SNESEmulator.HWController
         // Native SNES pixels are rendered into gpuOutput. Presentation scaling is separate.
         // Four bytes of color, twenty bytes of BG and sixteen bytes of
         // display/window state for each scanline.
-        private const int LineMemoryOffset = 66684 + NativeHeight * 64;
-        private const int LineMemoryStride = 65536 + 512 + 544;
-        private const int GPUFieldBytes = LineMemoryOffset + NativeHeight * LineMemoryStride;
+        private const int LineStateOffset = 84;
+        // Every line's palette and OAM, then the number of the VRAM copy it shows. VRAM is
+        // copied again only when its bytes have changed since the line before.
+        private const int LineMemoryOffset = LineStateOffset + NativeHeight * 64;
+        private const int LineMemoryStride = 512 + 544;
+        private const int VRAMBytes = 65536;
+        private const int LineVRAMOffset = LineMemoryOffset + NativeHeight * LineMemoryStride;
+        private const int VRAMCopiesOffset = LineVRAMOffset + NativeHeight * 4;
+        private const int GPUFieldBytes = VRAMCopiesOffset + NativeHeight * VRAMBytes;
         private const int GPUInputBytes = GPUFieldBytes * 2 + 4;
         private const int OutputHeight = NativeHeight * 2;
         private readonly byte[] lineMemoryState = new byte[NativeHeight * LineMemoryStride];
+        private readonly int[] lineVRAMState = new int[NativeHeight];
+        private readonly byte[] vramCopies = new byte[NativeHeight * VRAMBytes];
+        private int vramCopyCount;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BlitRegion
@@ -30,7 +39,11 @@ namespace PX86.SNESEmulator.HWController
             public VkOffset3D DestinationEnd;
         }
 
-        private readonly byte[] gpuSnapshot = new byte[GPUInputBytes];
+        private byte[] gpuSnapshot = new byte[GPUInputBytes];
+        private byte[] gpuUpload = new byte[GPUInputBytes];
+        private int[] snapshotFieldBytes = [VRAMCopiesOffset, VRAMCopiesOffset];
+        private int[] uploadFieldBytes = [VRAMCopiesOffset, VRAMCopiesOffset];
+        private bool gpuSnapshotNew;
         private readonly object gpuSnapshotLock = new();
         private readonly VkBuffer[] gpuStateBuffers = new VkBuffer[FrameCount];
         private readonly VkDeviceMemory[] gpuStateMemory = new VkDeviceMemory[FrameCount];
@@ -286,16 +299,22 @@ namespace PX86.SNESEmulator.HWController
         {
             lock (gpuSnapshotLock)
             {
-                int fieldBase = frameInterlace && field ? GPUFieldBytes : 0;
+                int shownField = frameInterlace && field ? 1 : 0;
+                int fieldBase = shownField * GPUFieldBytes;
+                // The other field of an interlaced picture is in the buffer the renderer took.
+                if (frameInterlace && !gpuSnapshotNew)
+                {
+                    int otherField = shownField ^ 1;
+                    snapshotFieldBytes[otherField] = uploadFieldBytes[otherField];
+                    Buffer.BlockCopy(gpuUpload, otherField * GPUFieldBytes, gpuSnapshot, otherField * GPUFieldBytes, uploadFieldBytes[otherField]);
+                }
+                gpuSnapshotNew = true;
                 gpuSnapshot[GPUFieldBytes * 2] = (byte)((frameInterlace ? 1 : 0) | (field ? 2 : 0));
-                new ReadOnlySpan<byte>(RAM.VRAM, 65536).CopyTo(gpuSnapshot.AsSpan(fieldBase));
-                new ReadOnlySpan<byte>(RAM.CGRAM, 512).CopyTo(gpuSnapshot.AsSpan(fieldBase + 65536));
-                new ReadOnlySpan<byte>(RAM.OAM, 544).CopyTo(gpuSnapshot.AsSpan(fieldBase + 66048));
-                Buffer.BlockCopy(ppu.Registers, 0, gpuSnapshot, fieldBase + 66592, 52);
+                Buffer.BlockCopy(ppu.Registers, 0, gpuSnapshot, fieldBase, 52);
 
                 for (int layer = 0; layer < 4; layer++)
                 {
-                    int offset = fieldBase + 66644 + layer * 4;
+                    int offset = fieldBase + 52 + layer * 4;
                     gpuSnapshot[offset] = (byte)ppu.BGScrollX[layer];
                     gpuSnapshot[offset + 1] = (byte)(ppu.BGScrollX[layer] >> 8);
                     gpuSnapshot[offset + 2] = (byte)ppu.BGScrollY[layer];
@@ -304,28 +323,42 @@ namespace PX86.SNESEmulator.HWController
 
                 for (int component = 0; component < 6; component++)
                 {
-                    int offset = fieldBase + 66660 + component * 2;
+                    int offset = fieldBase + 68 + component * 2;
                     gpuSnapshot[offset] = (byte)ppu.Mode7Matrix[component];
                     gpuSnapshot[offset + 1] = (byte)(ppu.Mode7Matrix[component] >> 8);
                 }
 
-                gpuSnapshot[fieldBase + 66672] = (byte)ppu.FixedColor;
-                gpuSnapshot[fieldBase + 66673] = (byte)(ppu.FixedColor >> 8);
+                gpuSnapshot[fieldBase + 80] = (byte)ppu.FixedColor;
+                gpuSnapshot[fieldBase + 81] = (byte)(ppu.FixedColor >> 8);
 
-                Buffer.BlockCopy(lineColorState, 0, gpuSnapshot, fieldBase + 66684, lineColorState.Length);
-                Buffer.BlockCopy(lineBGState, 0, gpuSnapshot, fieldBase + 66684 + NativeHeight * 4, lineBGState.Length);
-                Buffer.BlockCopy(lineWindowState, 0, gpuSnapshot, fieldBase + 66684 + NativeHeight * 24, lineWindowState.Length);
-                Buffer.BlockCopy(lineExtraState, 0, gpuSnapshot, fieldBase + 66684 + NativeHeight * 40, lineExtraState.Length);
+                Buffer.BlockCopy(lineColorState, 0, gpuSnapshot, fieldBase + LineStateOffset, lineColorState.Length);
+                Buffer.BlockCopy(lineBGState, 0, gpuSnapshot, fieldBase + LineStateOffset + NativeHeight * 4, lineBGState.Length);
+                Buffer.BlockCopy(lineWindowState, 0, gpuSnapshot, fieldBase + LineStateOffset + NativeHeight * 24, lineWindowState.Length);
+                Buffer.BlockCopy(lineExtraState, 0, gpuSnapshot, fieldBase + LineStateOffset + NativeHeight * 40, lineExtraState.Length);
                 Buffer.BlockCopy(lineMemoryState, 0, gpuSnapshot, fieldBase + LineMemoryOffset, lineMemoryState.Length);
+                Buffer.BlockCopy(lineVRAMState, 0, gpuSnapshot, fieldBase + LineVRAMOffset, NativeHeight * 4);
+                Buffer.BlockCopy(vramCopies, 0, gpuSnapshot, fieldBase + VRAMCopiesOffset, vramCopyCount * VRAMBytes);
+                snapshotFieldBytes[shownField] = VRAMCopiesOffset + vramCopyCount * VRAMBytes;
             }
         }
 
         private void UploadGPU(int slot)
         {
             lock (gpuSnapshotLock)
+                if (gpuSnapshotNew)
+                {
+                    (gpuUpload, gpuSnapshot) = (gpuSnapshot, gpuUpload);
+                    (uploadFieldBytes, snapshotFieldBytes) = (snapshotFieldBytes, uploadFieldBytes);
+                    gpuSnapshotNew = false;
+                }
+            byte* target = (byte*)gpuStateMapped[slot];
+            fixed (byte* input = gpuUpload)
             {
-                fixed (byte* input = gpuSnapshot)
-                    Buffer.MemoryCopy(input, gpuStateMapped[slot].ToPointer(), GPUInputBytes, GPUInputBytes);
+                int flags = GPUFieldBytes * 2;
+                *(uint*)(target + flags) = *(uint*)(input + flags);
+                int fields = (input[flags] & 1) + 1;
+                for (int shown = 0; shown < fields; shown++)
+                    Buffer.MemoryCopy(input + shown * GPUFieldBytes, target + shown * GPUFieldBytes, GPUFieldBytes, uploadFieldBytes[shown]);
             }
         }
 

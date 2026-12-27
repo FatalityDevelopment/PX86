@@ -29,7 +29,6 @@ namespace PX86.N64Emulator.HWController
         private readonly VkFence[] fences = new VkFence[CommandSlots];
         // Only a slot with a submitted command buffer needs a reuse fence wait.
         private readonly bool[] submittedSlots = new bool[CommandSlots];
-        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[CommandSlots];
         private int slot;
         // The fence of the newest submission; it also covers every earlier one.
         private VkFence lastFence;
@@ -37,7 +36,9 @@ namespace PX86.N64Emulator.HWController
         private VkCommandPool commandPool;
         private VkCommandBuffer command;
         private VkFence frameFence;
-        private VkSemaphore acquireSemaphore;
+        private VkFence acquireFence;
+        private bool acquirePending;
+        private uint acquiredImage;
         // GPU timestamps measure actual RDP execution, separately from CPU fence waits.
         // Each existing fenced slot owns four ordered GPU timestamps; no new waits or polling.
         // Query 0 = batch start; 1 = uploads complete; 2 = draw/load passes complete;
@@ -333,7 +334,7 @@ namespace PX86.N64Emulator.HWController
                 if (BeginCommands() < 0)
                     return -2;
                 RecordRDP();
-                if (SubmitCommands(null, null) < 0)
+                if (SubmitCommands(null) < 0)
                     return -2;
             }
             if (lastFence == VkFence.Null)
@@ -454,7 +455,6 @@ namespace PX86.N64Emulator.HWController
             commandPool = commandPools[index];
             command = commandBuffers[index];
             frameFence = fences[index];
-            acquireSemaphore = acquireSemaphores[index];
         }
 
         private int BeginCommands()
@@ -470,7 +470,7 @@ namespace PX86.N64Emulator.HWController
 
         // Submits the current slot and moves to the next, waiting for that
         // slot's previous submission before DPC decodes into its staging.
-        private int SubmitCommands(VkSemaphoreSubmitInfo* wait, VkSemaphoreSubmitInfo* signal)
+        private int SubmitCommands(VkSemaphoreSubmitInfo* signal)
         {
             bool measureSubmit = SystemMetrics.Enabled;
             long submitStart = measureSubmit ? FastClock.Now() : 0;
@@ -480,19 +480,20 @@ namespace PX86.N64Emulator.HWController
             if (result == VkResult.Success)
             {
                 var commands = new VkCommandBufferSubmitInfo { commandBuffer = command };
-                var waits = stackalloc VkSemaphoreSubmitInfo[2];
+                VkSemaphoreSubmitInfo wait = default;
                 uint waitCount = 0;
-                if (wait != null)
-                    waits[waitCount++] = *wait;
                 if (bindPending)
-                    waits[waitCount++] = new VkSemaphoreSubmitInfo
+                {
+                    waitCount = 1;
+                    wait = new VkSemaphoreSubmitInfo
                     {
                         semaphore = bindSemaphores[slot], stageMask = VkPipelineStageFlags2.AllCommands
                     };
+                }
                 bindPending = false;
                 var submit = new VkSubmitInfo2
                 {
-                    waitSemaphoreInfoCount = waitCount, pWaitSemaphoreInfos = waits,
+                    waitSemaphoreInfoCount = waitCount, pWaitSemaphoreInfos = &wait,
                     commandBufferInfoCount = 1, pCommandBufferInfos = &commands,
                     signalSemaphoreInfoCount = signal == null ? 0u : 1u, pSignalSemaphoreInfos = signal
                 };
@@ -530,6 +531,24 @@ namespace PX86.N64Emulator.HWController
             return 0;
         }
 
+        // Asks for the next image. The display may still show it: it is drawn to once the
+        // fence says it is free, so neither the console nor the GPU waits for the display.
+        private int AcquireImage()
+        {
+            VkResult result = api.vkResetFences(acquireFence);
+            if (result == VkResult.Success)
+                result = api.vkAcquireNextImageKHR(swapchain, 0, VkSemaphore.Null, acquireFence, out acquiredImage);
+            if (result is VkResult.NotReady or VkResult.Timeout)
+                return 0;
+            if (result is VkResult.ErrorOutOfDateKHR or VkResult.SuboptimalKHR)
+                Interlocked.Increment(ref surfaceRevision);
+            acquirePending = result is VkResult.Success or VkResult.SuboptimalKHR;
+            if (acquirePending || result == VkResult.ErrorOutOfDateKHR)
+                return 0;
+            ErrorContext = $"N64 Vulkan image acquisition failed: {result}.";
+            return -2;
+        }
+
         // A missing swapchain image can skip host output, but must still flush
         // this retrace's draws with the same guest inputs and writeback rules.
         private int FlushWithoutPresent()
@@ -562,21 +581,12 @@ namespace PX86.N64Emulator.HWController
                     return resized < 0 ? -2 : FlushWithoutPresent();
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphore, VkFence.Null, out uint imageIndex);
-            if (acquired == VkResult.ErrorOutOfDateKHR)
-            {
-                Interlocked.Increment(ref surfaceRevision);
-                return FlushWithoutPresent();
-            }
-            if (acquired is VkResult.NotReady or VkResult.Timeout)
-                return FlushWithoutPresent();
-            if (acquired is not (VkResult.Success or VkResult.SuboptimalKHR))
-            {
-                ErrorContext = $"N64 Vulkan image acquisition failed: {acquired}.";
+            if (!acquirePending && AcquireImage() < 0)
                 return -2;
-            }
-            if (acquired == VkResult.SuboptimalKHR)
-                Interlocked.Increment(ref surfaceRevision);
+            if (!acquirePending || api.vkGetFenceStatus(acquireFence) != VkResult.Success)
+                return FlushWithoutPresent();
+            acquirePending = false;
+            uint imageIndex = acquiredImage;
 
             if (BeginCommands() < 0)
                 return -2;
@@ -594,17 +604,12 @@ namespace PX86.N64Emulator.HWController
             if (previous)
                 RecordVI();
 
-            var wait = new VkSemaphoreSubmitInfo
-            {
-                semaphore = acquireSemaphore,
-                stageMask = VkPipelineStageFlags2.AllTransfer
-            };
             var signal = new VkSemaphoreSubmitInfo
             {
                 semaphore = presentSemaphores[imageIndex],
                 stageMask = VkPipelineStageFlags2.AllCommands
             };
-            if (SubmitCommands(&wait, &signal) < 0)
+            if (SubmitCommands(&signal) < 0)
                 return -2;
 
             VkResult result = api.vkQueuePresentKHR(queue, presentSemaphores[imageIndex], swapchain, imageIndex);
@@ -617,6 +622,8 @@ namespace PX86.N64Emulator.HWController
             }
             if (result is VkResult.Success or VkResult.SuboptimalKHR)
                 PresentedFrames++;
+            if (result == VkResult.Success && AcquireImage() < 0)
+                return -2;
             // A synchronous batch's RDRAM writeback must complete before the next
             // CPU/RSP slice can write memory. An asynchronous batch froze its inputs
             // and writes back only the words it drew (CPU writes made meanwhile
@@ -673,9 +680,9 @@ namespace PX86.N64Emulator.HWController
                 for (int i = 0; i < CommandSlots; i++)
                 {
                     if (fences[i] != VkFence.Null) api.vkDestroyFence(fences[i]);
-                    if (acquireSemaphores[i] != VkSemaphore.Null) api.vkDestroySemaphore(acquireSemaphores[i]);
                     if (commandPools[i] != VkCommandPool.Null) api.vkDestroyCommandPool(commandPools[i]);
                 }
+                if (acquireFence != VkFence.Null) api.vkDestroyFence(acquireFence);
                 gameplayCapture.Dispose();
                 api.vkDestroyDevice();
                 device = VkDevice.Null;

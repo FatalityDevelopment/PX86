@@ -46,29 +46,39 @@ namespace PX86.SEGASaturnEmulator.SH2
             RegionXCaches = [null, SH2_BIOS_XCache, SH2_LOW_RAM_XCache, SH2_HIGH_RAM_XCache, SH2_SCSP_RAM_XCache, SH2_DATA_RAM_XCache, SH2_VDP1_VRAM_XCache];
         }
 
-        // The 16 bytes a loop runs in, a cache line. A program loads over a processor that waits
-        // in one: the loop goes on from the line, not from memory, until it leaves it.
-        private int heldLine = -1;
-        private readonly ushort[] held = new ushort[8];
+        // The lines of 16 bytes a loop runs in. A program loads over a processor that waits in one:
+        // the loop goes on from the lines, not from memory, until it leaves them.
+        private const int HeldLines = 8;
+        private int heldLine = -1, heldEnd = -2;
+        private readonly ushort[] held = new ushort[HeldLines * 8];
 
-        private void HoldLine(int line)
+        // A taken branch left the lines held, or there are none.
+        private void HoldLoop(int from, int to)
         {
-            for (int i = 0; i < held.Length; i++)
-                held[i] = BinaryPrimitives.ReverseEndianness(execRAM[line * 8 + i]);
-            heldLine = line;
+            if (to > from || from - to >= HeldLines)
+            {
+                heldLine = -1;
+                heldEnd = -2;
+                return;
+            }
+            heldLine = to;
+            heldEnd = from;
+            new ReadOnlySpan<ushort>(execRAM + to * 8, (from - to + 1) * 8).CopyTo(held);
         }
 
         // Memory no longer has the instruction decoded here.
         private bool FromHeldLine(ref ushort raw)
         {
-            if (runState->GlobalIndex >> 3 != heldLine || (tlb.onChip.CacheControl & 1) == 0 || Position >= 0x20000000u) return false;
-            raw = held[runState->GlobalIndex & 7];
+            int line = runState->GlobalIndex >> 3;
+            if (line < heldLine || line > heldEnd || (tlb.onChip.CacheControl & 1) == 0 || Position >= 0x20000000u) return false;
+            raw = BinaryPrimitives.ReverseEndianness(held[runState->GlobalIndex - heldLine * 8]);
             return true;
         }
 
         public void ClearICache()
         {
             heldLine = -1;
+            heldEnd = -2;
             new Span<ICacheEntry>(SH2_BIOS_Cache, MemoryLayout.SH2_ICACHE_ENTRIES).Clear();
             new Span<XCacheEntry>(SH2_BIOS_XCache, MemoryLayout.SH2_ICACHE_ENTRIES).Clear();
             DecodeCount = 0;

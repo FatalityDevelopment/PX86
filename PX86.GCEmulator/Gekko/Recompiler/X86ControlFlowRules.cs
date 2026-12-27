@@ -19,8 +19,7 @@ namespace PX86.GCEmulator.Gekko
             Assembly.OpIndexes.ASM_MTSR or Assembly.OpIndexes.ASM_MTSRIN or
             Assembly.OpIndexes.ASM_MTSPR or Assembly.OpIndexes.ASM_ISYNC or
             Assembly.OpIndexes.ASM_DCBZ or Assembly.OpIndexes.ASM_DCBZ_L or
-            Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_TLBIE or
-            Assembly.OpIndexes.ASM_TLBSYNC;
+            Assembly.OpIndexes.ASM_TLBIE or Assembly.OpIndexes.ASM_TLBSYNC;
 
         // Most SPR writes are ordinary architectural register moves. Only
         // writes that can change time-base, decrementer, MMU translation,
@@ -38,7 +37,7 @@ namespace PX86.GCEmulator.Gekko
         {
             if (op.Index is Assembly.OpIndexes.ASM_BC or Assembly.OpIndexes.ASM_ISYNC or
                 Assembly.OpIndexes.ASM_TW or Assembly.OpIndexes.ASM_TWI or
-                Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_DCBZ) return false;
+                Assembly.OpIndexes.ASM_DCBZ) return false;
             if (op.Index == Assembly.OpIndexes.ASM_MTSPR && IsNativeSprWrite(op.SPR)) return false;
             if (op.Index == Assembly.OpIndexes.ASM_B &&
                 DirectTarget(pc, in op) == unchecked(pc + 4)) return false;

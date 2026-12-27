@@ -73,7 +73,7 @@ namespace PX86.GCEmulator.GX
         // copyOutput holds CopySlots results (one EFB plane each); copies use
         // the slots in turn, so a copy waits only when it needs the slot of
         // the oldest still-pending copy. Pending copies resolve in order.
-        private const int CopySlots = 16;
+        private const int CopySlots = 32;
         // Per slot and EFB plane: a copy reads one plane, the other stays an attachment.
         private readonly VkDescriptorSet[,] copySets = new VkDescriptorSet[CopySlots, 2];
         private nint copyMappedBase;
@@ -133,6 +133,68 @@ namespace PX86.GCEmulator.GX
             return -1;
         }
 
+        // A texture made of several pending copies, or of one and of RAM. Every 32 bytes
+        // belong to the newest copy that writes them; no two regions overlap.
+        private readonly byte[] composeOwned = new byte[1 << 18];
+        private readonly System.Collections.Generic.List<VkBufferCopy> composeRegions = new();
+        private readonly System.Collections.Generic.List<(int Copy, int Source, int Target, int Bytes)> composeRuns = new();
+        private bool ComposePendingCopies(ReadOnlySpan<int> addresses, ReadOnlySpan<int> sizes, ReadOnlySpan<int> targets)
+        {
+            composeRegions.Clear();
+            composeRuns.Clear();
+            int blocks = (targets[^1] + sizes[^1]) >> 5;
+            if (blocks > composeOwned.Length) return false;
+            composeOwned.AsSpan(0, blocks).Clear();
+            for (int n = pendingCount - 1; n >= 0; n--)
+            {
+                int index = (pendingHead + n) % CopySlots;
+                ref PendingCopy copy = ref pendingCopies[index];
+                bool whole = copy.Stride == (uint)copy.RowBytes && copy.SourceStride == (uint)copy.RowBytes;
+                int rows = whole ? 1 : copy.Rows;
+                long rowBytes = whole ? (long)copy.RowBytes * copy.Rows : copy.RowBytes;
+                long end = copy.Destination + (long)copy.Stride * (rows - 1) + rowBytes;
+                for (int level = 0; level < addresses.Length; level++)
+                {
+                    long first = (uint)addresses[level], last = first + (uint)sizes[level];
+                    if (last <= copy.Destination || first >= end) continue;
+                    if (((copy.Destination | copy.Stride | (uint)copy.RowBytes) & 31) != 0) return false;
+                    // Later rows replace earlier ones where the pitch is below the width.
+                    for (int row = rows - 1; row >= 0; row--)
+                    {
+                        long start = copy.Destination + (long)copy.Stride * row;
+                        long from = Math.Max(start, first), to = Math.Min(start + rowBytes, last);
+                        if (from >= to) continue;
+                        int block = (int)(from - first + targets[level]) >> 5, stop = (int)(to - first + targets[level]) >> 5;
+                        int source = (int)(row * copy.SourceStride + (from - start)) - (block << 5);
+                        while (block < stop)
+                        {
+                            Span<byte> rest = composeOwned.AsSpan(block, stop - block);
+                            int free = rest.IndexOf((byte)0);
+                            if (free < 0) break;
+                            int count = rest[free..].IndexOf((byte)1);
+                            if (count < 0) count = rest.Length - free;
+                            rest.Slice(free, count).Fill(1);
+                            block += free;
+                            composeRuns.Add((index, source + (block << 5), block << 5, count << 5));
+                            composeRegions.Add(new VkBufferCopy
+                            {
+                                srcOffset = (ulong)RAM.SIZE_EFB_PLANE * (uint)copy.Slot + copy.SourceOffset + (ulong)(source + (block << 5)),
+                                dstOffset = (ulong)block << 5, size = (ulong)count << 5
+                            });
+                            block += count;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        private void RecordComposedRead(VkCommandBuffer command, VkBuffer target)
+        {
+            fixed (VkBufferCopy* regions = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(composeRegions))
+                api.vkCmdCopyBuffer(command, copyOutput, target, (uint)composeRegions.Count, regions);
+        }
+
         private ulong copySequence;
         // The pending copy with this sequence number, if it has not resolved.
         private bool PendingCopyAlive(ulong sequence, out int index)
@@ -148,7 +210,10 @@ namespace PX86.GCEmulator.GX
         // Drops queued fills into a snapshot that is being rebuilt.
         private void CancelPendingFills(uint[] target)
         {
-            for (int i = 0; i < CopySlots; i++) pendingFills[i].RemoveAll(fill => ReferenceEquals(fill.Target, target));
+            if (pendingCount == 0) return;
+            foreach (var fills in pendingFills)
+                for (int i = fills.Count - 1; i >= 0; i--)
+                    if (ReferenceEquals(fills[i].Target, target)) fills.RemoveAt(i);
         }
         private ulong PendingCopySlotOffset(int index, uint address) =>
             (ulong)RAM.SIZE_EFB_PLANE * (uint)pendingCopies[index].Slot + pendingCopies[index].SourceOffset +

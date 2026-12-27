@@ -1009,6 +1009,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_DCBST:
                 case Assembly.OpIndexes.ASM_DCBT:
                 case Assembly.OpIndexes.ASM_DCBTST:
+                case Assembly.OpIndexes.ASM_ICBI: // code changes are followed by the stores
                     return true; // all hardware and CPU ordering is synchronous
             }
             return false;
@@ -1682,30 +1683,24 @@ namespace PX86.GCEmulator.Gekko
             return true;
         }
 
-        // ICBI / DCBZ on an ordinary mapped page. ICBI's only architectural
-        // effect here is its data translation check (code invalidation is
-        // driven by stores); DCBZ zeroes one 32-byte line of plain RAM (the
+        // DCBZ on an ordinary mapped page zeroes one 32-byte line of plain RAM (the
         // exact write tag excludes device, code, GX-pending and reserved-store
         // pages). Everything else takes the hardware operation out of line.
         private bool EmitCacheBlock(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
-            bool zero = op.Index == Assembly.OpIndexes.ASM_DCBZ;
             if (op.Ra == 0) LoadEdx(op.Rb);
             else { LoadEdx(op.Ra); Byte(0x03); GprSource(2, op.Rb); }      // add edx,[RB]
-            if (zero) Bytes(0x83, 0xe2, 0xe0);                              // and edx,~31
-            byte mapSib = zero ? (byte)0x0e : (byte)0x0d;
+            Bytes(0x83, 0xe2, 0xe0);                                        // and edx,~31
+            const byte mapSib = 0x0e;
             PageIndexR9();
-            if (zero) Bytes(0x4f, 0x8b, 0x54, mapSib, 0x0c);                // r10 = backing
+            Bytes(0x4f, 0x8b, 0x54, mapSib, 0x0c);                // r10 = backing
             Bytes(0x47, 0x39, 0x7c, mapSib, 24);                            // cmp [map+r9+flags],r15d
             int slow = Near(0x85);
-            if (zero)
-            {
-                Bytes(0x43, 0x2b, 0x54, mapSib, 0x00);                      // sub edx,[map+r9+vBase]
-                Bytes(0x66, 0x0f, 0xef, 0xc0);                              // pxor xmm0,xmm0
-                Bytes(0xf3, 0x41, 0x0f, 0x7f, 0x04, 0x12);                  // movdqu [r10+rdx],xmm0
-                Bytes(0xf3, 0x41, 0x0f, 0x7f, 0x44, 0x12, 0x10);            // movdqu [r10+rdx+16],xmm0
-                EmitGxStamp();
-            }
+            Bytes(0x43, 0x2b, 0x54, mapSib, 0x00);                          // sub edx,[map+r9+vBase]
+            Bytes(0x66, 0x0f, 0xef, 0xc0);                                  // pxor xmm0,xmm0
+            Bytes(0xf3, 0x41, 0x0f, 0x7f, 0x04, 0x12);                      // movdqu [r10+rdx],xmm0
+            Bytes(0xf3, 0x41, 0x0f, 0x7f, 0x44, 0x12, 0x10);                // movdqu [r10+rdx+16],xmm0
+            EmitGxStamp();
             Assembly.ICacheEntry hardware = op;
             DeferStub(slow, () => EmitHardware(ref hardware, pc, retiredBefore));
             return true;
@@ -1724,7 +1719,7 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.OpIndexes.ASM_MTSR or Assembly.OpIndexes.ASM_MFSR => op.Ra,
                 Assembly.OpIndexes.ASM_MTSRIN or Assembly.OpIndexes.ASM_MFSRIN or
                 Assembly.OpIndexes.ASM_TLBIE => op.Rb,
-                Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_DCBZ or
+                Assembly.OpIndexes.ASM_DCBZ or
                 Assembly.OpIndexes.ASM_DCBZ_L or Assembly.OpIndexes.ASM_ECIWX or
                 Assembly.OpIndexes.ASM_ECOWX => op.Rb,
                 _ => 0
@@ -1735,13 +1730,13 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.OpIndexes.ASM_MTSR or Assembly.OpIndexes.ASM_MTSRIN or
                 Assembly.OpIndexes.ASM_RFI or Assembly.OpIndexes.ASM_TLBIE or
                 Assembly.OpIndexes.ASM_TLBSYNC or Assembly.OpIndexes.ASM_DCBI or
-                Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_DCBZ or
+                Assembly.OpIndexes.ASM_DCBZ or
                 Assembly.OpIndexes.ASM_DCBZ_L or Assembly.OpIndexes.ASM_ECIWX or
                 Assembly.OpIndexes.ASM_ECOWX)) return false;
 
             Bytes(0xc7, 0x83); Dword(JITx86_Gekko.PCOffset); Dword(unchecked((int)pc));
             Bytes(0xb9); Dword(op.Index);              // RCX = instruction index
-            Bytes(0xba); Dword(op.Index is Assembly.OpIndexes.ASM_ICBI or Assembly.OpIndexes.ASM_DCBZ or
+            Bytes(0xba); Dword(op.Index is Assembly.OpIndexes.ASM_DCBZ or
                 Assembly.OpIndexes.ASM_DCBZ_L or Assembly.OpIndexes.ASM_ECIWX or
                 Assembly.OpIndexes.ASM_ECOWX ? op.Ra : op.Rd);
             Bytes(0x41, 0xb8); Dword(operand);         // R8D = decoded register/SPR

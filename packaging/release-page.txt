@@ -6,7 +6,17 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
-- The first public release of PX86
+- Turbo Mode: hold F4 to run a game faster or slower, from 1% to 400% or with no limit
+- Games run at their own speed on every monitor, whatever its refresh rate
+- GameCube: RVZ disc images, sound streamed from the disc, and fixes for games that stopped while starting
+- PlayStation 2: faster in demanding scenes, CUE files for CD games, and a fix for CD games that stayed black
+- Saturn: fixes for games that stopped after their opening screens and for corrupted video
+- Game Boy Advance and Super Nintendo: much faster picture processing
+- Fixed: minimizing the window during a game could cause graphics errors
+- Fixed: save states now save and load at once while a game is paused
+- Debugger: better memory search, a new Breakpoints page, save states and hotkeys
+
+The full list is in `PatchNotes.txt`, which comes with PX86.
 
 ## Which file do I need?
 

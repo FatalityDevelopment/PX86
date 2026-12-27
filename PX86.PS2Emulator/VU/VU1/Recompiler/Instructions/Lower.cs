@@ -848,7 +848,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (_smartEmit && _smartFlagReadSlot >= 0)
                 {
                     x.Mov32(RAX, Reg.State, St.FlagLatch + _smartFlagReadSlot * 4);
-                    RecordV2Reloc(x, 0);
                 }
                 else
                     ReadVisibleFlag(x, Vu.ClipPipe, Vu.ClipReady, St.CommittedClip, St.CommittedClipReady);
@@ -878,7 +877,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (_smartEmit && _smartFlagReadSlot >= 0)
                 {
                     x.Mov32(RAX, Reg.State, St.FlagLatch + _smartFlagReadSlot * 4);
-                    RecordV2Reloc(x, 0);
                 }
                 else
                     ReadVisibleFlag(x, Vu.MacPipe, Vu.FlagReady, St.CommittedMac, St.CommittedFlagReady);
@@ -1186,8 +1184,7 @@ namespace PX86.PS2Emulator.VU.VU1
             }
             else
             {
-                x.MovReg32Imm32(R8, ((index + 1 + p.L_IMM11) << 3) & 0x3FFF);
-                RecordV2Reloc(x, 8);
+                EmitCodeAddress(x, R8, ((index + 1 + p.L_IMM11) << 3) & 0x3FFF, 8);
             }
 
             if ((p.LowerIndex is L.ASM_LOWER_BAL or L.ASM_LOWER_JALR) && p.L_IT != 0)
@@ -1195,8 +1192,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 // The link register holds the pair after the delay pair -- which, when
                 // this branch sits in another branch's delay slot, is that branch's own
                 // target rather than the next address in memory.
-                x.MovReg32Imm32(RAX, index + 2);
-                RecordV2Reloc(x, 1);
+                EmitCodeAddress(x, RAX, index + 2, 1);
                 x.CmpMem32Imm8(X64Reg.RSP, Reg.ScratchBranch, 0);
                 int normalLink = x.JzRel32Placeholder();
                 x.Mov32(RAX, X64Reg.RSP, Reg.ScratchTarget);

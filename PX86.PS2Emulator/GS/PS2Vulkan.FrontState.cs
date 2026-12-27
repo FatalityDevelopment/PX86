@@ -17,6 +17,16 @@ namespace PX86.PS2Emulator.GS
             public int PendCapacity;               // vkPendBatch.Items.Length
             public uint LastPopulatedFrameBase;    // lastPopulatedFrameBase
             public int FrameDirty;                 // frameDirty
+            // The primitive batch pool by index (InitializeVkPrimitiveBatchPool): free-running
+            // rent/return counters, the free stack (top index, -1 empty, and each free batch's
+            // next in BatchFreeRing), every batch's items, and the pending batch's index.
+            public int BatchRent;                  // the renting (GS front) thread only
+            public int BatchReturn;                // the returning (GS worker) thread only
+            public int BatchIndex;                 // vkPendBatch.Index
+            public int BatchFreeTop;
+            // The worker writes all of the above for every primitive or batch, and the emulation
+            // thread tests what follows for every packet: a cache line apart.
+            public fixed byte WorkerLine[16];
             public int NoRender;                   // noRender
             public int VkEnabled;                  // renderMode == GsRenderMode.Vulkan
             public int HasRenderer;                // vkRenderer != null
@@ -38,19 +48,18 @@ namespace PX86.PS2Emulator.GS
             public PrimitiveStream* Ps;            // primitiveStreamPtr
             public void* PackedKernel;             // PackedKernel (emitted)
             public void* AdKernel;                 // AdKernel (emitted)
-            // The primitive batch pool by index (InitializeVkPrimitiveBatchPool): free-running
-            // rent/return counters, the free stack (top index, -1 empty, and each free batch's
-            // next in BatchFreeRing), every batch's items, and the pending batch's index.
-            public int BatchRent;                  // the renting (GS front) thread only
-            public int BatchReturn;                // the returning (GS worker) thread only
-            public int BatchIndex;                 // vkPendBatch.Index
-            public int BatchFreeTop;
             public int* BatchFreeRing;
             public VkPendingPrim** BatchItems;
         }
 
         // Process-lifetime: the GIF's emitted publish may hold it, so it is never freed.
-        internal readonly GsFrontState* front = (GsFrontState*)NativeMemory.AllocZeroed((nuint)sizeof(GsFrontState));
+        internal readonly GsFrontState* front = AllocFrontState();
+        private static GsFrontState* AllocFrontState()
+        {
+            GsFrontState* f = (GsFrontState*)NativeMemory.AlignedAlloc((nuint)((sizeof(GsFrontState) + 63) & ~63), 64);
+            *f = default;
+            return f;
+        }
 
         // The rest of what the emitted draw-state apply reads and writes (offsets by pointer
         // arithmetic: it holds bools). Every field is the one copy behind the PS2Vulkan field

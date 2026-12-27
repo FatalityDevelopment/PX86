@@ -85,12 +85,12 @@ namespace PX86.PS2Emulator.GS
             public uint CSA;
             public uint CLD;
 
-            public uint Width => 1u << (int)Math.Min(TW, 10u);
-            public uint Height => 1u << (int)Math.Min(TH, 10u);
+            public readonly uint Width => 1u << (int)Math.Min(TW, 10u);
+            public readonly uint Height => 1u << (int)Math.Min(TH, 10u);
             // TBW 0 is a legal buffer width, not "no texture": the GS addresses page
             // (y / pageH) * TBW + x / pageW, so a texture inside one page row samples
             // exactly as with TBW 1 (e.g. a 32x32 CT32 texture uploaded with TBW 0).
-            public bool Enabled => Width != 0 && Height != 0;
+            public readonly bool Enabled => Width != 0 && Height != 0;
         }
 
         public ulong PMODE;

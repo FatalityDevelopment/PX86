@@ -32,7 +32,7 @@ namespace PX86.SEGASaturnEmulator.HWController
             linePhase = reader.ReadInt64();
             line = reader.ReadInt32();
             fieldVisibleLines = reader.ReadInt32();
-            if (fieldVisibleLines is not (224 or 240 or 256)) throw new InvalidDataException("Invalid Saturn field height.");
+            if (fieldVisibleLines is not (224 or 240 or 256 or MonitorLines)) throw new InvalidDataException("Invalid Saturn field height.");
             reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(registers.AsSpan()));
             writes.Reset();
             reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(writes.Words.AsSpan()));

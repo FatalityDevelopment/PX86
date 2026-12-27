@@ -49,6 +49,23 @@ namespace PX86
             uint grey = (77 * red + 150 * green + 29 * blue) >> 8;
             return (grey << 16) | (grey << 8) | grey;
         }
+
+        // The launcher's field and button colors come out as the grey of the in-game panel itself.
+        internal const uint OverlayList = 0x00303030, OverlayTrack = 0x00606060;
+        private const uint OverlayField = 0x003C3C3C, OverlayEdge = 0x00787878;
+
+        internal void DrawOverlayFrame(UIRect bounds, uint face, uint edge = OverlayEdge)
+        {
+            Fill(bounds, edge);
+            Fill(new UIRect(bounds.X + 1, bounds.Y + 1, bounds.Width - 2, bounds.Height - 2), face);
+        }
+
+        internal void DrawOverlayField(UIRect bounds, bool focused, bool enabled = true) =>
+            DrawOverlayFrame(bounds, focused ? 0x00525252u : enabled ? OverlayField : OverlayList, focused ? 0x00F2F2F2u : enabled ? OverlayEdge : OverlayField);
+
+        internal void DrawOverlayButton(UIRect bounds, bool enabled) =>
+            DrawOverlayFrame(bounds, enabled ? 0x004C4C4Cu : OverlayList, enabled ? OverlayEdge : OverlayField);
+
         internal int PixelWidth => Math.Max(1, (int)Math.Round(scaleX * LayoutWidth));
         internal int PixelHeight => Math.Max(1, (int)Math.Round(scaleY * LayoutHeight));
         public UIRenderContext Offset(float x, float y) => new(gpu, scaleX, scaleY, offsetX + x * scaleX, offsetY + y * scaleY);
@@ -234,6 +251,7 @@ namespace PX86
         public void DrawMenuButton(string caption, UIRect bounds, bool hovered, bool enabled, bool compact = false, bool bar = true)
         {
             uint ink = !enabled ? 0x00746C66u : hovered ? 0x00F8D5AEu : 0x00E8DED2u;
+            if (NeutralColors) DrawOverlayButton(bounds, enabled);
             if (hovered && enabled)
             {
                 Tint(new UIRect(bounds.X + 2, bounds.Y + 2, bounds.Width - 4, bounds.Height - 4), 0x00C97D40u, 42);

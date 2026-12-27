@@ -15,6 +15,7 @@ namespace PX86.PS1Emulator
         public static Program? instance;
         private readonly GraphicsSystem gs;
         internal PS1Vulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         public Processor cpu = null!;
         public GeometryProcessor gte = null!;
         public HWController.HWController hw = null!;
@@ -481,6 +482,7 @@ namespace PX86.PS1Emulator
             ulong rateDraws = renderer.DrawCount;
 
             bool wasLimited = limitFPS;
+            long second = Turbo.SecondTicks;
             bool measuring = false;
 
             while (true)
@@ -535,12 +537,10 @@ namespace PX86.PS1Emulator
                         case CrossThreadCMD.CMD.SaveState:
                             if (CrossThreadCMD.TransferState(this, message, true))
                             {
-                                SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "PS1 state saved: " + message);
                             }
                             else
                             {
-                                SidePanel.SaveStateFailed();
                                 ConsoleOutput.PrintLine(ConsoleColor.Red, "PS1 state save failed: " + message + " " + ErrorMessageString);
                             }
                             break;
@@ -675,8 +675,9 @@ namespace PX86.PS1Emulator
                 }
 
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter
-                if (!limitFPS)
+                if (!limitFPS || Turbo.SecondTicks != second || second == 0)
                 {
+                    second = Turbo.SecondTicks;
                     wasLimited = false;
                     elapsedCycles = 0;
                     continue;
@@ -699,7 +700,7 @@ namespace PX86.PS1Emulator
                 if (frame == throttleFrame)
                     continue;
                 throttleFrame = frame;
-                long scaled = elapsedCycles * Stopwatch.Frequency + throttleRemainder;
+                long scaled = elapsedCycles * second + throttleRemainder;
                 throttleTarget += scaled / HWController.HWController.Clock;
                 throttleRemainder = scaled % HWController.HWController.Clock;
                 elapsedCycles = 0;
@@ -724,7 +725,7 @@ namespace PX86.PS1Emulator
                             ErrorMessageString = renderer.ErrorContext;
                             return result;
                         }
-                        while (limitFPS && Stopwatch.GetTimestamp() < waitTarget)
+                        while (limitFPS && Turbo.Holds(waitTarget, second))
                             Thread.SpinWait(16);
                     }
                 }

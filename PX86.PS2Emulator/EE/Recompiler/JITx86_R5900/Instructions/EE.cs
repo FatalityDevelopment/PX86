@@ -194,6 +194,13 @@ namespace PX86.PS2Emulator.EE
         {
             if (!store && op.Rt == 0)
                 return;
+            if (bits > 0 && MemoryRuns.Enter(x, p, op.Rs, op.Imm, bits == 128 ? 0 : MemoryAlignMask(bits)))
+            {
+                if (store) EmitFastStore(x, p, op.Rt, bits);
+                else EmitFastLoad(x, p, op.Rt, bits);
+                MemoryRuns.Leave(x, p);
+                return;
+            }
             if (store && bits > 0 && EmitTableStore(x, p, ref op, bits, cop1: false))
                 return;
 
@@ -378,6 +385,13 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         internal static void EmitCop1MemoryCall(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op, bool store)
         {
+            if (MemoryRuns.Enter(x, p, op.Rs, op.Imm, 3))
+            {
+                if (store) EmitFastStoreCop1(x, p, op.Ft);
+                else EmitFastLoadCop1(x, p, op.Ft);
+                MemoryRuns.Leave(x, p);
+                return;
+            }
             if (store && EmitTableStore(x, p, ref op, 32, cop1: true))
                 return;
             if (op.Rs == 0)
@@ -695,6 +709,15 @@ namespace PX86.PS2Emulator.EE
             storeCodePageCleared[codePage] = true;
             for (int i = storePagesByCodePageStart[codePage], end = storePagesByCodePageStart[codePage + 1]; i < end; i++)
                 FastStoreTable[storePagesByCodePage[i]] = 0;
+        }
+
+        // Both tables off a chain block's RBP: what a memory run needs.
+        internal static bool PointerTablesNear(out int loadDisp, out int storeDisp)
+        {
+            if (CodeCachedRamCount == 0)
+                BindCodeCachedRams(_ee);
+            storeDisp = 0;
+            return FastLoadTableNear(out loadDisp) && FastStoreTableNear(out storeDisp);
         }
 
         private static bool FastStoreTableNear(out int disp)
@@ -1171,6 +1194,7 @@ namespace PX86.PS2Emulator.EE
                         EmitEeHwStorageShortcut(x, d.FastAt, d.Store, d.HostInRcx);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
                     EmitSlowMemoryCallShared(x, p, d.Reg, d.Bits, d.Store, d.OpIndex, d);
+                    MemoryRuns.EmitDropPointers(x, d.LivePointers);
                     X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
                     // The handler wrote Rt to the bank only; the host register the fast
                     // path filled for it is brought level before rejoining.
@@ -1185,6 +1209,7 @@ namespace PX86.PS2Emulator.EE
                     EmitWatchedAddressForFooter(x, X64Reg.R9);
                     X86BlockEmitter.EmitRetireCount(x, p, d.PendingCount);
                     EmitSlowCop1MemoryCallShared(x, p, d.Reg, d.Store, d.OpIndex, d);
+                    MemoryRuns.EmitDropPointers(x, d.LivePointers);
                     X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
                 }
                 else
@@ -1946,6 +1971,7 @@ namespace PX86.PS2Emulator.EE
             x.Test32Imm(X64Reg.RAX, -1);
             int failed = x.JlRel32Placeholder();
             X86BlockEmitter.EmitRetireCount(x, p, -d.PendingCount);
+            MemoryRuns.EmitDropPointers(x, d.LivePointers);
             if (!d.Store)
                 x.MovdquLoad(0, X64Reg.RBP, scratch);
             x.PatchRel32(x.JmpRel32Placeholder(), d.Resume);

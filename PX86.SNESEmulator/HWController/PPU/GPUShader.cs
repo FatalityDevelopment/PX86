@@ -132,16 +132,17 @@ layout(std430, set=0, binding=0) readonly buffer Memory { uint words[]; } memory
 layout(set=0, binding=1, rgba8) uniform writeonly image2D frame;
 layout(push_constant) uniform Size { int width; int height; } outputSize;
 
-const uint VRAM=0u, CGRAM=65536u, OAM=66048u, REGS=66592u, SCROLL=66644u, MODE7=66660u, FIXED=66672u, LINECOLOR=66684u, LINEBG=67640u, LINEWINDOW=72420u, LINEEXTRA=76244u;
+const uint REGS=0u, LINECOLOR=84u, LINEBG=1040u, LINEWINDOW=5820u, LINEEXTRA=9644u, LINEMEMORY=15380u, LINEVRAM=267764u, VRAMCOPIES=268720u;
 uint stateBase=0u;
 int displayField;
 uint rd(uint a) { a+=stateBase; return (memory.words[a>>2u] >> ((a&3u)*8u)) & 255u; }
 uint word(uint a) { return rd(a) | (rd(a+1u)<<8u); }
 uint memoryRow;
-uint lineMemory() { return 81980u+memoryRow*66592u; }
-uint vr(int a) { return rd(lineMemory()+uint(a&65535)); }
-uint cg(int a) { return rd(lineMemory()+65536u+uint(a&511)); }
-uint obj(int a) { return rd(lineMemory()+66048u+uint(a)); }
+uint vramBase;
+uint lineMemory() { return LINEMEMORY+memoryRow*1056u; }
+uint vr(int a) { return rd(vramBase+uint(a&65535)); }
+uint cg(int a) { return rd(lineMemory()+uint(a&511)); }
+uint obj(int a) { return rd(lineMemory()+512u+uint(a)); }
 uint reg(int a) { return rd(REGS+uint(a)); }
 int scanlineReg(int y,int offset) { return int(rd(LINEBG+uint(y*20+offset))); }
 int scroll(int layer,int axis,int y) { return int(word(LINEBG+uint(y*20+4+layer*4+axis*2))); }
@@ -480,12 +481,13 @@ void main() {
     ivec2 pt=ivec2(gl_GlobalInvocationID.xy);
     if(pt.x>=outputSize.width || pt.y>=outputSize.height) return;
 
-    uint fields=memory.words[7998734u];
+    uint fields=memory.words[7965912u];
     displayField=(fields&1u)!=0u ? pt.y&1 : int((fields>>1u)&1u);
-    stateBase=(fields&1u)!=0u ? uint(displayField)*15997468u : 0u;
+    stateBase=(fields&1u)!=0u ? uint(displayField)*15931824u : 0u;
     bool overscan=(reg(51)&4u)!=0u;
     int contentY=(pt.y>>1)-(overscan?0:7);
     memoryRow=uint(clamp(contentY,0,238));
+    vramBase=VRAMCOPIES+memory.words[((stateBase+LINEVRAM)>>2u)+memoryRow]*65536u;
     bool outside=contentY<0 || contentY>=(overscan?239:224);
     int display=outside?0:lineWindow(contentY,0);
     int brightness=display&15;

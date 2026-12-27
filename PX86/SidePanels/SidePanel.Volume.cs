@@ -57,9 +57,12 @@ namespace PX86
             // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
             // FPS Limit, Memory Dump, Debugger, Settings.
             AddStateButton("FpsLimit", [
-                new ButtonState("\uEC4A", "FPS Limit: Off", () => SetFpsLimit(true)),
-                new ButtonState("\uE916", "FPS Limit: On", () => SetFpsLimit(false))
-            ], Settings.GetString("fps_limiter_enabled", console) != "0" ? 1 : 0, 1, Alignment.Bottom);
+                new ButtonState("Resources/SidePanel/LimiterOff.png", "FPS Limit: Off", () => SetFpsLimit(true)),
+                new ButtonState("Resources/SidePanel/LimiterOn.png", "FPS Limit: On", () => SetFpsLimit(false)),
+                new ButtonState("Resources/SidePanel/Turbo.png", "Turbo"),
+                new ButtonState("Resources/SidePanel/Turtle.png", "Turtle")
+            ], 1, 1, Alignment.Bottom);
+            ShowLimiter(Settings.GetString("fps_limiter_enabled", console) != "0");
             AddButton("MemoryDump", "\uE950", "Memory Dump", 2, Alignment.Bottom, () =>
             {
                 try
@@ -93,7 +96,31 @@ namespace PX86
         private void SetFpsLimit(bool enabled)
         {
             GameConsole.ActiveConsole?.SetFpsLimit(enabled);
-            SetButtonState("FpsLimit", enabled ? 1 : 0);
+            ShowLimiter(enabled);
+        }
+
+        private volatile bool limiterOn = true;
+        internal bool LimiterOn => limiterOn;
+
+        internal void ShowLimiter(bool enabled)
+        {
+            limiterOn = enabled;
+            if (!enabled) Turbo.Stop();
+            ShowLimiter();
+        }
+
+        // The button only shows the speed while Turbo has the limiter.
+        internal void ShowLimiter()
+        {
+            int speed = Turbo.Speed;
+            bool turtle = speed is > 0 and < 100;
+            if (!limiterOn || !Turbo.On)
+            {
+                SetButtonState("FpsLimit", limiterOn ? 1 : 0);
+                return;
+            }
+            SetButtonState("FpsLimit", turtle ? 3 : 2,
+                (turtle ? "Turtle: " : "Turbo: ") + (speed == Turbo.Unlimited ? "Unlimited" : speed + "%"));
         }
 
         private void ToggleVolumeMute()

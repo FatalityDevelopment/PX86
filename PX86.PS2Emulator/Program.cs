@@ -38,6 +38,7 @@ namespace PX86.PS2Emulator
         private VU1 vu1 = null!;
         private HWController.HWController hw = null!;
         private PS2Vulkan renderer = null!;
+        public bool VideoLost => renderer?.vkRenderer?.WorkerFailed == true;
         private readonly Dictionary<string, string> appliedSettings = new(StringComparer.OrdinalIgnoreCase);
 
         private bool fastBootEnabled = false;
@@ -1066,6 +1067,7 @@ namespace PX86.PS2Emulator
             uint cdvdRtcCycles = IOPCycleLimit;
             uint cdvdRtcSlice = 0;
             long throttleTarget = 0;
+            long second = Turbo.SecondTicks;
             long throttleRemainder = 0;
             ulong throttleVblanks = 0;
             ulong throttleRate = 0;
@@ -1123,7 +1125,6 @@ namespace PX86.PS2Emulator
                         case CrossThreadCMD.CMD.SaveState:
                             if (CrossThreadCMD.TransferState(this, message, true))
                             {
-                                SidePanel.SaveStateComplete();
                                 ConsoleOutput.PrintLine(ConsoleColor.Green, "PS2 state saved: " + message);
                             }
                             else
@@ -1355,7 +1356,12 @@ namespace PX86.PS2Emulator
                 cdvdRtcCycles = (++cdvdRtcSlice & 63) == 0 ? CycleClock.ElapsedCycles(CycleProcessor.CDVD) : 0;
 
                 //---------------------------------------------------------------------------------------------------------------- FPS Limiter
-                if (HLE_Ram.Registers->LimitFPS)
+                if (Turbo.SecondTicks != second)
+                {
+                    second = Turbo.SecondTicks;
+                    throttleTarget = 0;
+                }
+                if (HLE_Ram.Registers->LimitFPS && second != 0)
                 {
                     ulong vblanks = renderer.VBlankStartCount;
                     ulong rate = renderer.IsPalVideoMode ? 50UL : 60UL;
@@ -1373,7 +1379,7 @@ namespace PX86.PS2Emulator
                         ulong fields = vblanks - throttleVblanks;
                         throttleVblanks = vblanks;
 
-                        long scaled = (long)fields * Stopwatch.Frequency + throttleRemainder;
+                        long scaled = (long)fields * second + throttleRemainder;
                         throttleTarget += scaled / (long)rate;
                         throttleRemainder = scaled % (long)rate;
 
@@ -1389,7 +1395,7 @@ namespace PX86.PS2Emulator
                         else
                         {
                             long waitTarget = throttleTarget - Stopwatch.Frequency / 4000;
-                            while (Stopwatch.GetTimestamp() < waitTarget)
+                            while (HLE_Ram.Registers->LimitFPS && Turbo.Holds(waitTarget, second))
                                 Thread.SpinWait(16);
                         }
                     }

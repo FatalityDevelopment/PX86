@@ -4,14 +4,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
 {
     internal struct VkDrawConfig
     {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static uint ConvertFramebufferMask16(uint mask) =>
             ((mask >> 3) & 0x1Fu) | ((mask >> 6) & 0x3E0u) |
             ((mask >> 9) & 0x7C00u) | ((mask >> 16) & 0x8000u);
 
         // Depth-layout FRAME formats keep their swizzle, but use the same color lanes.
-        internal uint FrameColorFormat => FramePsm & 0xFu;
+        // readonly: a getter called through an `in` reference otherwise copies the whole struct first.
+        internal readonly uint FrameColorFormat => FramePsm & 0xFu;
 
-        internal uint EffectiveFbMask => FrameColorFormat switch
+        internal readonly uint EffectiveFbMask => FrameColorFormat switch
         {
             GSPsm.PSMCT24 => FbMask & 0x00FFFFFFu,
             GSPsm.PSMCT16 or GSPsm.PSMCT16S => ConvertFramebufferMask16(FbMask),
@@ -78,7 +80,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public ulong TexClut;
         public uint TexBaseBytes;       // GSVram.TextureBaseBytes(TBP0) — render-target lookup key
 
-        public bool SameAs(in VkDrawConfig o)
+        public readonly bool SameAs(in VkDrawConfig o)
         {
             // Compare effective draw state, not dormant register payloads. GS registers
             // may legally change while the feature that consumes them is disabled; those

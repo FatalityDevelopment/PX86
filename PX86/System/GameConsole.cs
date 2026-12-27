@@ -155,7 +155,7 @@ namespace PX86
             int next = Array.FindIndex(backends, x => x.Type == type);
             int previous = launched;
             launched = next;
-            if (previous < 0 || previous == next || !backends[previous].Ready) return false;
+            if (previous < 0 || !backends[previous].Ready || previous == next && !backends[previous].Backend.VideoLost) return false;
             ShutDown(previous);
             return true;
         }
@@ -256,6 +256,8 @@ namespace PX86
         // The side panel's FPS Limit toggle: this session only, nothing saved or reloaded.
         void SetFpsLimit(bool enabled) { }
         string ReadError();
+        // Its renderer stopped for good: the next launch makes the console anew.
+        bool VideoLost => false;
         // The game closed and the menu is back: what only a running game needs goes. The console
         // stays initialized and makes it again at the next launch.
         void ReleaseMemory() { }

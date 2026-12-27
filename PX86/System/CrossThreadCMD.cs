@@ -58,11 +58,29 @@ namespace PX86
         {
             var request = new StateRequest(owner, path, save);
             if (Interlocked.CompareExchange(ref pendingState, request, null) != null) return null;
-            bool queued = paused ? SendUI(save ? "save_paused" : "load_paused", path)
-                : SendGame(save ? CMD.SaveState : CMD.LoadState, path);
-            if (queued) return request.Result.Task;
+            if (SendState(path, save, paused)) return request.Result.Task;
             Interlocked.CompareExchange(ref pendingState, null, request);
             return null;
+        }
+
+        // A paused console reads no GameCMD: its thread waits in the host core, which does the transfer at once.
+        internal static bool SendState(string path, bool save, bool paused) => paused
+            ? SendUI(save ? "save_paused" : "load_paused", path) : SendGame(save ? CMD.SaveState : CMD.LoadState, path);
+
+        // One sent just as the console paused.
+        internal static void FinishState(IConsoleBackend console)
+        {
+            if (GameCMD is not ((int)CMD.SaveState or (int)CMD.LoadState)) return;
+            bool save = GameCMD == (int)CMD.SaveState;
+            string path = GameMSG;
+            GameCMD = (int)CMD.None;
+            TransferPaused(console, path, save);
+        }
+
+        internal static void TransferPaused(IConsoleBackend console, string path, bool save)
+        {
+            bool done = TransferState(console, path, save);
+            ConsoleOutput.PrintLine(done ? ConsoleColor.Green : ConsoleColor.Red, $"State {(save ? "save" : "load")} {(done ? "completed" : "failed")}: {path}");
         }
 
         internal static void CancelState(Task<bool> task)
@@ -85,6 +103,11 @@ namespace PX86
             }
             finally
             {
+                if (save)
+                {
+                    if (success) owner.SidePanel.SaveStateComplete();
+                    else owner.SidePanel.SaveStateFailed();
+                }
                 if (reply)
                 {
                     Interlocked.CompareExchange(ref pendingState, null, request);

@@ -22,6 +22,7 @@ namespace PX86.NESEmulator
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         internal volatile bool paused;
         internal volatile bool running;
         // Frames (vertical blanks) per second, measured once a second.
@@ -292,6 +293,7 @@ namespace PX86.NESEmulator
         {
             ApplyPatches();
             bool wasLimited = limit;
+            long second = Turbo.SecondTicks;
             long origin = Stopwatch.GetTimestamp();
             long startCycles = bus.Cycles;
             ulong frames = bus.ppu.Frames;
@@ -336,7 +338,6 @@ namespace PX86.NESEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, commandFile, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NES state saved: " + commandFile);
                         }
                         else
@@ -419,23 +420,27 @@ namespace PX86.NESEmulator
                     rateTime = now;
                     rateFrames = frames;
                 }
-                if (!limit) { wasLimited = false; continue; }
+                if (Turbo.SecondTicks != second)
+                {
+                    second = Turbo.SecondTicks;
+                    wasLimited = false;
+                }
+                if (!limit || second == 0) { wasLimited = false; continue; }
                 if (!wasLimited)
                 {
                     origin = Stopwatch.GetTimestamp();
                     startCycles = bus.Cycles;
                     wasLimited = true;
                 }
-                target = origin + (bus.Cycles - startCycles) * Stopwatch.Frequency / CPUFrequency;
+                target = origin + (bus.Cycles - startCycles) * second / CPUFrequency;
                 now = Stopwatch.GetTimestamp();
                 // A stale limiter target must never trap the emulation thread in an unbounded spin.
-                if (target > now && target - now <= Stopwatch.Frequency / 30)
+                if (target > now && target - now <= second / 30)
                 {
-                    while (CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None &&
-                        (now = Stopwatch.GetTimestamp()) < target)
+                    while (limit && Turbo.Holds(target, second))
                         Thread.SpinWait(16);
                 }
-                else if (target - now > Stopwatch.Frequency / 30 || now - target > Stopwatch.Frequency / 10)
+                else if (target - now > second / 30 || now - target > Stopwatch.Frequency / 10)
                 {
                     origin = now;
                     startCycles = bus.Cycles;

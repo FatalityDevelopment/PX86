@@ -17,6 +17,7 @@ namespace PX86.SEGAGenesisEmulator
         public Z80Processor z80 = null!;
         internal Hardware hw = null!;
         private VDPVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         private volatile bool limit = true;
         internal volatile bool paused;
         internal volatile bool running;
@@ -313,6 +314,7 @@ namespace PX86.SEGAGenesisEmulator
             ulong rateVBlanks = hw.vdp.Frames;
             ulong vblankSeen = hw.vdp.Frames;
             bool previousLimit = limit;
+            long second = Turbo.SecondTicks;
             long rateM68000 = m68000.runState->Count;
             long rateZ80 = z80.runState->Count;
             SystemMetrics.Reset();
@@ -340,12 +342,10 @@ namespace PX86.SEGAGenesisEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, path, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "Genesis state saved: " + path);
                         }
                         else
                         {
-                            SidePanel.SaveStateFailed();
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "Genesis state save failed: " + path);
                         }
                         origin = rateTimestamp = Stopwatch.GetTimestamp();
@@ -493,21 +493,22 @@ namespace PX86.SEGAGenesisEmulator
                     rateFrames = renderer.PresentedFrames;
                     rateVBlanks = hw.vdp.Frames;
                 }
-                if (previousLimit != limit)
+                if (previousLimit != limit || Turbo.SecondTicks != second)
                 {
+                    second = Turbo.SecondTicks;
                     previousLimit = limit;
                     origin = now;
                     scheduledCycles = 0;
                     nextLimiterCheck = hw.cpuio.MasterClock / 7 / 200;
                 }
-                if (!limit) continue;
-                long target = origin + (long)(scheduledCycles * ((double)Stopwatch.Frequency * 7 / hw.cpuio.MasterClock));
+                if (!limit || second == 0) continue;
+                long target = origin + (long)(scheduledCycles * ((double)second * 7 / hw.cpuio.MasterClock));
                 if (now - target > Stopwatch.Frequency / 250)
                 {
                     origin += now - target;
                     continue;
                 }
-                while (limit && Stopwatch.GetTimestamp() < target && CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None)
+                while (limit && Turbo.Holds(target, second))
                     Thread.SpinWait(8);
             }
         }

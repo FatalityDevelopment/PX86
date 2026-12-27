@@ -15,6 +15,8 @@ namespace PX86.XBOXEmulator.GPU
         private Thread worker = null!;
         private volatile bool running;
         private volatile bool dirty;
+        // The window has no surface to present to. Fields go undrawn until it is resized.
+        private bool minimized;
         private bool presentationActive; // worker-owned presentation state
         private int result, command;
         private readonly int[] queued = new int[FrameCount];
@@ -157,7 +159,9 @@ namespace PX86.XBOXEmulator.GPU
         private VkSemaphore[] presentSemaphores = [];
         private readonly VkCommandPool[] commandPools = new VkCommandPool[FrameCount];
         private readonly VkCommandBuffer[] commands = new VkCommandBuffer[FrameCount];
-        private readonly VkSemaphore[] acquireSemaphores = new VkSemaphore[FrameCount];
+        private VkFence acquireFence;
+        private bool acquirePending;
+        private uint acquiredImage;
         private VkSemaphore timeline;
         private ulong submittedFrames;
         private readonly ulong[] slotTimeline = new ulong[FrameCount];
@@ -180,6 +184,7 @@ namespace PX86.XBOXEmulator.GPU
             return Volatile.Read(ref result);
         }
         public void Resize() => dirty = true;
+        public int Result => Volatile.Read(ref result);
         public int StartPresentation() => Synchronize(3);
 
         public int Reset(bool keepPresentation = false)
@@ -398,7 +403,9 @@ namespace PX86.XBOXEmulator.GPU
                                 VkResult wait = api.vkDeviceWaitIdle();
                                 if (wait != VkResult.Success) { ErrorContext = $"Xbox NV2A presentation start: {wait}."; status = -2; }
                             }
-                            if (status == 0) status = CreateSwapchain();
+                            if (status == 0) status = Math.Min(CreateSwapchain(), 0);
+                            // It may come back before the console hears of resizes.
+                            if (minimized) dirty = true;
                         }
                         presentationActive = status == 0;
                         Volatile.Write(ref result, status);
@@ -510,7 +517,7 @@ namespace PX86.XBOXEmulator.GPU
                 if (waited != VkResult.Success) { ErrorContext = $"Xbox NV2A scanout retirement: {waited}."; status = -2; }
                 else CompletePresentedSlot(slot);
             }
-            if (status == 0 && swapchain == VkSwapchainKHR.Null)
+            if (status == 0 && swapchain == VkSwapchainKHR.Null && !dirty && !minimized)
             {
                 ErrorContext = "Xbox NV2A presentation was not initialized before emulation.";
                 status = -2;

@@ -244,6 +244,7 @@ internal static class Program
                         gs.ClearConsoleCallbacks();
                         gs.LinkResize(null);
                         GameConsole.ReleaseMemory(shutDown: true);
+                        console = GameConsole.ActiveConsole;
                     }
                     UnifiedMemory.Commit();
                     bool initialized = GameConsole.IsInitialized(GameConsole.ActiveType);
@@ -436,7 +437,7 @@ internal static class Program
 
                     case "save_paused":
                     case "load_paused":
-                        CrossThreadCMD.TransferState(console, file, command == "save_paused");
+                        CrossThreadCMD.TransferPaused(console, file, command == "save_paused");
                         break;
                     case "resume":
                         // Resume uses the running session; it never changes menu visibility or binding.
@@ -508,7 +509,8 @@ internal static class Program
                 }
                 if (command == "insert_game" || command == "eject_game")
                     CrossThreadCMD.Ack(succeeded);
-                if (console.DebuggerWindow?.Paused != true) Settings.SetForGame(null, null); // its game has ended
+                if (console.DebuggerWindow?.Paused == true) CrossThreadCMD.FinishState(console);
+                else Settings.SetForGame(null, null); // its game has ended
                 CrossThreadCMD.UIHandling = false;
                 Interlocked.Increment(ref CrossThreadCMD.UICompletions);
                 if (exitWithGame && !succeeded)

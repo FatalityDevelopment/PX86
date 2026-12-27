@@ -84,6 +84,19 @@ namespace PX86.GBAEmulator.HWController
             return next;
         }
 
+        public int CyclesToOverflow()
+        {
+            int next = int.MaxValue;
+            for (uint pending = activeMask; pending != 0; pending &= pending - 1)
+            {
+                int channel = BitOperations.TrailingZeroCount(pending);
+                int divisor = Divisors[bus.Registers[0x102 + channel * 4] & 3];
+                next = Math.Min(next, (0x10000 - Counter[channel]) * divisor - phase[channel]);
+            }
+
+            return next;
+        }
+
         public void Advance(int cycles)
         {
             uint pending = activeMask;

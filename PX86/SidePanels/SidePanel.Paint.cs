@@ -111,7 +111,7 @@ namespace PX86
                         continue;
                     }
 
-                    if (highlightIndex == -2 || i == highlightIndex)
+                    if ((highlightIndex == -2 || i == highlightIndex) && !button.Disabled)
                     {
                         FillRect(dc, ref cell, hoverBrush);
                     }
@@ -126,7 +126,7 @@ namespace PX86
                     {
                         RECT captionBounds = new RECT { left = cell.left + IconSize + ButtonTextGap, top = cell.top, right = expandedWidth - CaptionRightPadding, bottom = cell.bottom };
                         SelectObject(dc, captionFont);
-                        SetTextColor(dc, ColorForeground);
+                        SetTextColor(dc, button.Disabled ? 0x008A8A8Au : ColorForeground);
                         HostText.Draw(dc, button.Caption, captionBounds.left, captionBounds.top, captionBounds.right, captionBounds.bottom, HostText.Align.Left);
                     }
                 }

@@ -5,6 +5,9 @@ namespace PX86.SNESEmulator.HWController
 {
     public sealed unsafe partial class PPUVulkan
     {
+        // The lines of the current frame already recorded: only they are shown.
+        private int RecordedLines => Math.Min(NativeHeight, scanline + (nextHDMA == long.MaxValue ? 1 : 0));
+
         public byte[] DumpState()
         {
             using var stream = new MemoryStream();
@@ -27,7 +30,17 @@ namespace PX86.SNESEmulator.HWController
             writer.Write(lineBGState);
             writer.Write(lineWindowState);
             writer.Write(lineExtraState);
-            writer.Write(lineMemoryState);
+            byte[] unrecorded = new byte[VRAMBytes + LineMemoryStride];
+            for (int line = 0; line < NativeHeight; line++)
+            {
+                if (line < RecordedLines)
+                {
+                    writer.Write(vramCopies, lineVRAMState[line] * VRAMBytes, VRAMBytes);
+                    writer.Write(lineMemoryState, line * LineMemoryStride, LineMemoryStride);
+                }
+                else
+                    writer.Write(unrecorded);
+            }
             return stream.ToArray();
         }
 
@@ -53,7 +66,14 @@ namespace PX86.SNESEmulator.HWController
             reader.BaseStream.ReadExactly(lineBGState);
             reader.BaseStream.ReadExactly(lineWindowState);
             reader.BaseStream.ReadExactly(lineExtraState);
-            reader.BaseStream.ReadExactly(lineMemoryState);
+            vramCopyCount = 0;
+            byte[] saved = new byte[VRAMBytes + LineMemoryStride];
+            for (int line = 0; line < NativeHeight; line++)
+            {
+                reader.BaseStream.ReadExactly(saved);
+                if (line < RecordedLines)
+                    StoreLineMemory(line, saved.AsSpan(0, VRAMBytes), saved.AsSpan(VRAMBytes, 512), saved.AsSpan(VRAMBytes + 512, 544));
+            }
         }
     }
 }

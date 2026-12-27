@@ -405,6 +405,15 @@ namespace PX86.GBAEmulator.Memory
             return 0;
         }
 
+        // The halted CPU only wakes on a device event: go straight to the next one.
+        public void AdvanceIdle(MainCPU cpu, long limit)
+        {
+            int next = Math.Min(Math.Min(ppu.CyclesToEvent, timers.CyclesToOverflow()), Math.Min(apu.CyclesToSample, CyclesToSerialEvent()));
+            long idle = clock + next - cpu.runState->Count;
+            cpu.runState->Count += Math.Max(1, Math.Min(idle, limit));
+            Advance(cpu);
+        }
+
         public void Advance(MainCPU cpu)
         {
             if (advancing)

@@ -58,6 +58,8 @@ namespace PX86.NDSEmulator.HWController
         private int width;
         private int height;
         private volatile bool dirty;
+        // The window has no surface to present to. Frames go undrawn until it is resized.
+        private bool minimized;
         // Read on the Vulkan thread; updated by the UI only when settings are applied.
         private int graphicsMode;
         private int requestedRenderLines = 192;
@@ -153,7 +155,7 @@ namespace PX86.NDSEmulator.HWController
                 lock (gpuSnapshotLock) Array.Clear(gpuSnapshot);
                 Interlocked.Exchange(ref frameQueued, 0);
 
-                if (device != VkDevice.Null && swapchain != VkSwapchainKHR.Null)
+                if (device != VkDevice.Null)
                 {
                     VkResult idle = api.vkDeviceWaitIdle();
                     if (idle == VkResult.Success)
@@ -201,6 +203,7 @@ namespace PX86.NDSEmulator.HWController
                 }
 
                 stopped = false;
+                if (minimized) dirty = true;
                 return 0;
             }
         }
@@ -545,8 +548,8 @@ namespace PX86.NDSEmulator.HWController
 
             if (extent.width == 0 || extent.height == 0)
             {
-                ErrorContext = "NDS window has zero-sized Vulkan presentation surface.";
-                return -2;
+                minimized = true;
+                return 1;
             }
 
             instanceApi.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, out uint modeCount);
@@ -611,6 +614,7 @@ namespace PX86.NDSEmulator.HWController
             width = (int)extent.width;
             height = (int)extent.height;
             dirty = false;
+            minimized = false;
             return 0;
         }
 
@@ -642,7 +646,7 @@ namespace PX86.NDSEmulator.HWController
 
         private int Present()
         {
-            if (device == VkDevice.Null || swapchain == VkSwapchainKHR.Null)
+            if (device == VkDevice.Null || (swapchain == VkSwapchainKHR.Null && !dirty && !minimized))
             {
                 ErrorContext = "NDS Vulkan device or swapchain is unavailable during presentation.";
                 return -2;
@@ -650,6 +654,7 @@ namespace PX86.NDSEmulator.HWController
 
             if (dirty)
             {
+                dirty = false;
                 VkResult waitIdle = api.vkDeviceWaitIdle();
                 if (waitIdle != VkResult.Success)
                 {
@@ -657,10 +662,12 @@ namespace PX86.NDSEmulator.HWController
                     return -2;
                 }
 
-                if (CreateSwapchain() != 0)
+                if (CreateSwapchain() < 0)
                     return -2;
-
             }
+
+            if (minimized)
+                return 0;
 
             int selectedScale = Volatile.Read(ref requestedRenderLines);
             int selectedMode = Volatile.Read(ref graphicsMode);
@@ -699,7 +706,7 @@ namespace PX86.NDSEmulator.HWController
                 }
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
+            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 0, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
                 dirty = true;

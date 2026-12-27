@@ -46,6 +46,7 @@ namespace PX86
             public IntPtr NativeStream;
             public IntPtr NativeIcon;
             public RECT Bounds;
+            public bool Disabled => States != null && Callback == null;
 
             public PanelButton Clone()
             {
@@ -94,18 +95,19 @@ namespace PX86
             return true;
         }
 
-        public bool SetButtonState(string name, int stateIndex)
+        public bool SetButtonState(string name, int stateIndex, string? caption = null)
         {
             lock (stateLock)
             {
                 PanelButton? button = buttons.Find(item => string.Equals(item.Name, name, StringComparison.Ordinal));
                 if (disposed || button == null || button.States == null || stateIndex < 0 || stateIndex >= button.States.Length) return false;
-                if (button.StateIndex == stateIndex) return true;
-
                 ButtonState state = button.States[stateIndex];
+                caption ??= state.Caption ?? string.Empty;
+                if (button.StateIndex == stateIndex && button.Caption == caption) return true;
+
                 button.StateIndex = stateIndex;
                 button.Icon = state.Icon;
-                button.Caption = state.Caption ?? string.Empty;
+                button.Caption = caption;
                 button.Callback = state.Callback;
             }
 

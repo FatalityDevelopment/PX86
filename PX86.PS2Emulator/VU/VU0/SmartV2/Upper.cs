@@ -106,7 +106,7 @@ namespace PX86.PS2Emulator.VU.VU0
                 return;
             if (X64Emitter.UseAvx)
             {
-                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + 32,
+                x.AlignAddendsAvx(a, b, t1, t2, t3, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + (X64Emitter.UseAvx2 ? 16 : 32),
                     SmartV2ConstAlign + 48, SmartV2ConstAlign + 64);
                 return;
             }
@@ -253,13 +253,13 @@ namespace PX86.PS2Emulator.VU.VU0
         private static void AddAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
         {
             if (plain) x.Vaddps(target, a, b);
-            else x.AddAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + 32, SmartV2ConstAlign + 64);
+            else x.AddAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + (X64Emitter.UseAvx2 ? 16 : 32), SmartV2ConstAlign + 64);
         }
 
         private static void SubAligned(X64Emitter x, byte target, byte a, byte b, bool plain)
         {
             if (plain) x.Vsubps(target, a, b);
-            else x.SubAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + 32, SmartV2ConstAlign + 64);
+            else x.SubAlignedAvx(target, a, b, 2, 3, 4, Reg.Routines, SmartV2ConstAlign, SmartV2ConstAlign + (X64Emitter.UseAvx2 ? 16 : 32), SmartV2ConstAlign + 64);
         }
 
         private static void EmitArithmetic(X64Emitter x, in VU0.VU_ICacheEntry p, bool needsMacStatusFlags)

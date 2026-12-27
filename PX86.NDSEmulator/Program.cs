@@ -31,6 +31,7 @@ namespace PX86.NDSEmulator
         public bool LiveControlsPaused => paused;
         internal Hardware hw = null!;
         private PPUVulkan renderer = null!;
+        public bool VideoLost => renderer?.Result < 0;
         internal string loadedGameFile = string.Empty;
         internal double RateFps, RateVbs;
         private string pendingState = string.Empty;
@@ -507,6 +508,7 @@ namespace PX86.NDSEmulator
             long scheduledCycles = 0;
             long nextLimiterCheck = ARM9Clock / 200;
             bool previousLimit = limit;
+            long second = Turbo.SecondTicks;
             long rateTimestamp = origin;
             ulong rateVBlanks = hw.ppu.Frames, rateFrames = renderer.PresentedFrames;
             long rateARM9 = arm9.runState->Count, rateARM7 = arm7.runState->Count;
@@ -539,12 +541,10 @@ namespace PX86.NDSEmulator
                         CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.None;
                         if (CrossThreadCMD.TransferState(this, path, true))
                         {
-                            SidePanel.SaveStateComplete();
                             ConsoleOutput.PrintLine(ConsoleColor.Green, "NDS state saved: " + path);
                         }
                         else
                         {
-                            SidePanel.SaveStateFailed();
                             ConsoleOutput.PrintLine(ConsoleColor.Red, "NDS state save failed: " + path);
                         }
                         origin = rateTimestamp = Stopwatch.GetTimestamp();
@@ -697,21 +697,22 @@ namespace PX86.NDSEmulator
                     rateCaptureWait = renderer.CaptureWaitTicks; rateCaptureUpload = renderer.CaptureUploadBytes;
                     ratePresentTicks = Interlocked.Read(ref renderer.PresentationTicks);
                 }
-                if (previousLimit != limit)
+                if (previousLimit != limit || Turbo.SecondTicks != second)
                 {
+                    second = Turbo.SecondTicks;
                     previousLimit = limit;
                     origin = now;
                     scheduledCycles = 0;
                     nextLimiterCheck = ARM9Clock / 200;
                 }
-                if (!limit) continue;
-                long target = origin + (long)(scheduledCycles * ((double)Stopwatch.Frequency / ARM9Clock));
+                if (!limit || second == 0) continue;
+                long target = origin + (long)(scheduledCycles * ((double)second / ARM9Clock));
                 if (now - target > Stopwatch.Frequency / 250)
                 {
                     origin += now - target;
                     continue;
                 }
-                while (limit && Stopwatch.GetTimestamp() < target && CrossThreadCMD.GameCMD == (int)CrossThreadCMD.CMD.None)
+                while (limit && Turbo.Holds(target, second))
                     Thread.SpinWait(8);
             }
         }

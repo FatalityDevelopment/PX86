@@ -521,6 +521,9 @@ namespace PX86.PS2Emulator.EE
                 x.MovdquLoad(11, X64Reg.RDX, 48);
                 x.MovdquLoad(6, X64Reg.RDX, 64);
                 x.PxorXmm(15, 15);
+                // The aligned adder's shift bound; without AVX2 it needs the exponent mask there.
+                if (X64Emitter.UseAvx2)
+                    x.MovdquLoad(12, X64Reg.RBP, Vu0NearAlignShift);
                 // XMM10 = XMM14 | XMM13 = 0xFF7FFFFF, the clamp's PMINUD bound (negative max).
                 x.MovdquReg(10, 14);
                 x.PorXmm(10, 13);

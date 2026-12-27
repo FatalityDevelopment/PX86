@@ -114,7 +114,7 @@ namespace PX86
             if (overlayConsolePage != null)
             {
                 GameConsole.ActiveConsole.ApplyLiveSettings(overlayConsolePage.FpsLimiterEnabled);
-                panel.SetButtonState("FpsLimit", overlayConsolePage.FpsLimiterEnabled ? 1 : 0);
+                panel.ShowLimiter(overlayConsolePage.FpsLimiterEnabled);
             }
             panel.ApplySystemSettings();
             mainMenu.ResetOverlayGameSettings();

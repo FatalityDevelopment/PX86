@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using PX86.Grpc;
+using V1 = ConsoleDebug.V1;
 
 namespace PX86
 {
@@ -95,6 +96,7 @@ namespace PX86
             if (memoryTabRegions.Length == 0) return;
             var region = regions[memoryRegion];
             regionBigEndian = false;
+            cursorMeaning = "";
             regionPlace = null;
             try
             {
@@ -103,6 +105,7 @@ namespace PX86
                 regionBigEndian = Target is { } target && (cpu >= 0 ? target.Processors[cpu].BigEndian : regionPlace is { } place && Cdp.SpaceBigEndian(target, place.Space));
             }
             catch (RpcError) { }
+            if (cursorSet && viewMode == 1) cursorMeaning = MeaningAtCursor();
             int usable = Math.Max(90, paintedWidth - MemoryTextX - 30 - ScrollWidth);
             // Each byte occupies three hexadecimal characters and one ASCII character.
             // 8, 16, 32: the rows start at round addresses.
@@ -178,6 +181,74 @@ namespace PX86
                 _ => ""
             };
             return value.ToString().PadRight(digits) + " " + signed.ToString().PadRight(digits) + " " + number + " |" + Printable(raw) + "|";
+        }
+
+        private string cursorMeaning = "";
+        private uint valueOffset;
+        private V1.ScanValueType valueType;
+
+        // The value at an offset, as a number of a type.
+        private ulong? ValueAt(uint offset, V1.ScanValueType type)
+        {
+            byte[] raw = ReadRegion(offset, WidthOf(type));
+            if (raw.Length != WidthOf(type)) return null;
+            if (regionBigEndian) Array.Reverse(raw);
+            Array.Resize(ref raw, 8);
+            return BinaryPrimitives.ReadUInt64LittleEndian(raw);
+        }
+
+        // What starts at the cursor, in each size.
+        private string MeaningAtCursor()
+        {
+            StringBuilder text = new();
+            Add("1 byte", V1.ScanValueType.U8, V1.ScanValueType.I8);
+            Add("2 bytes", V1.ScanValueType.U16, V1.ScanValueType.I16);
+            Add("4 bytes", V1.ScanValueType.U32, V1.ScanValueType.I32);
+            Add("Float", V1.ScanValueType.F32, V1.ScanValueType.F32);
+            return text.ToString();
+
+            void Add(string name, V1.ScanValueType type, V1.ScanValueType signed)
+            {
+                if (ValueAt(cursorOffset, type) is not { } raw) return;
+                string value = ShowNumber(type, raw), other = ShowNumber(signed, raw);
+                text.Append(text.Length == 0 ? "" : "      ").Append(name).Append(": ").Append(value);
+                if (other != value) text.Append(" or ").Append(other);
+            }
+        }
+
+        // The decimal and float columns of the aligned views.
+        private (V1.ScanValueType Type, int Column, int Width)? ValueColumn(int column)
+        {
+            int bytes = CellBytes, digits = bytes switch { 2 => 6, 4 => 11, _ => 21 }, first = 12 + bytes * 2, second = first + digits + 1, third = second + digits + 1;
+            int wide = bytes switch { 4 => 15, 8 => 17, _ => 0 };
+            if (column >= first && column < second) return (bytes switch { 2 => V1.ScanValueType.U16, 4 => V1.ScanValueType.U32, _ => V1.ScanValueType.U64 }, first, digits);
+            if (column >= second && column < third) return (bytes switch { 2 => V1.ScanValueType.I16, 4 => V1.ScanValueType.I32, _ => V1.ScanValueType.I64 }, second, digits);
+            if (column >= third && column < third + wide) return (bytes == 4 ? V1.ScanValueType.F32 : V1.ScanValueType.F64, third, wide);
+            return null;
+        }
+
+        private void BeginValue(V1.ScanValueType type, int column, int width, int clickX = -1)
+        {
+            CommitPending();
+            int row = RowOf(cursorOffset);
+            if (row < 0 || ValueAt(cursorOffset, type) is not { } now) return;
+            (valueOffset, valueType) = (cursorOffset, type);
+            int left = MemoryTextX + column * monoWidth - 4;
+            BeginEdit(Edit.Value, ShowNumber(type, now), left, RowTop(row), Math.Max(width, 20) * monoWidth, RowHeight - 1, false, 64, clickX < 0 ? -1 : (clickX - left) / monoWidth);
+        }
+
+        private void BeginValue(V1.ScanValueType type = default)
+        {
+            if (!cursorSet || viewMode == 0) return;
+            if (viewMode >= 2) { var (shown, at, width) = ValueColumn(12 + CellBytes * 2)!.Value; BeginValue(shown, at, width); return; }
+            BeginValue(type == default ? V1.ScanValueType.U8 : type, 10 + (int)((cursorOffset - lineOffsets[Math.Max(0, RowOf(cursorOffset))]) * 3), 20);
+        }
+
+        private void WriteValue()
+        {
+            byte[] bytes = ParseValue(valueType, editText, false);
+            if (regionBigEndian) Array.Reverse(bytes);
+            WriteRegion(valueOffset, bytes);
         }
 
         private string MemoryHeading()
@@ -347,6 +418,7 @@ namespace PX86
                     Refresh(true);
                     return true;
                 case 0x2E: if (viewMode == 0) EraseInstruction(); else FillZero(); return true;
+                case 0x71 when viewMode != 0: BeginValue(); return true;
                 case 0x56 when ctrl: PasteBytes(); return true;
             }
             return false;
@@ -478,22 +550,30 @@ namespace PX86
             if (offset < from || offset > to) { cursorText = text; SetCursor(offset, false); (from, to) = SelectedRange(); }
             List<(string, Action, bool)> items = new();
             uint length = to - from + 1;
+            AddPointItems(items, EntryInMemory(from, length, viewMode == 0), () => NewPointInMemory(from, length, viewMode == 0));
             if (viewMode == 0)
             {
-                int row = lineOffsets.IndexOf(cursorOffset);
-                items.Add((row >= 0 && lineMarkers[row] is 1 or 2 or 4 ? "Remove breakpoint" : "Set breakpoint", ToggleSelected, false));
                 items.Add(("Assemble", BeginAssemble, false));
-                items.Add(("Replace with nop", EraseInstruction, false));
+                items.Add(("Replace with NOP", EraseInstruction, false));
+                items.Add(MenuDivider);
             }
-            string bytes = length == 1 ? "this byte" : $"these {length} bytes";
-            items.Add(($"Pause when {bytes} {(length == 1 ? "is" : "are")} written", () => WatchRange(from, length, false, true), false));
-            items.Add(($"Pause when {bytes} {(length == 1 ? "is" : "are")} read", () => WatchRange(from, length, true, false), false));
             items.Add(("Copy", CopyMemory, false));
-            items.Add(("Copy address", () => CopyText(unchecked(regions[memoryRegion].Start + from).ToString("X8")), false));
+            items.Add(("Copy Address", () => CopyText(unchecked(regions[memoryRegion].Start + from).ToString("X8")), false));
             items.Add(("Paste", PasteBytes, false));
-            if (viewMode != 0) items.Add(("Fill with zeros", FillZero, false));
-            if (undo.Count != 0) items.Add(("Undo the last edit", Undo, false));
-            items.Add(("Go to address", GoTo, false));
+            items.Add(MenuDivider);
+            if (viewMode >= 2) items.Add(("Change Value", () => BeginValue(), false));
+            else if (viewMode == 1)
+            {
+                items.Add(("Change 1 Byte as a Number", () => BeginValue(V1.ScanValueType.U8), false));
+                items.Add(("Change 2 Bytes as a Number", () => BeginValue(V1.ScanValueType.U16), false));
+                items.Add(("Change 4 Bytes as a Number", () => BeginValue(V1.ScanValueType.U32), false));
+                items.Add(("Change 4 Bytes as a Float", () => BeginValue(V1.ScanValueType.F32), false));
+            }
+            if (viewMode != 0) items.Add(("Fill with Zeros", FillZero, false));
+            if (undo.Count != 0) items.Add(("Undo", Undo, false));
+            if (viewMode != 0 || undo.Count != 0) items.Add(MenuDivider);
+            items.Add(("Find", OpenFind, false));
+            items.Add(("Go to Address", GoTo, false));
             OpenMenu(items, x, y);
         }
 
@@ -503,7 +583,8 @@ namespace PX86
             settingsVisible = false;
             if (group is 1 or 3) SetGroup(0);
             string now = group == 2 ? $"{(uint)processorAssemblyAddress:X8}" : regions.Length == 0 ? "00000000" : unchecked(regions[memoryRegion].Start + (cursorSet ? cursorOffset : memoryOffset)).ToString("X8");
-            BeginEdit(Edit.Goto, now, 0, 195, 173, 30, true, 16);
+            boxes[(int)Box.Goto] = now;
+            OpenPopup(Popup.Goto, Box.Goto);
         }
 
         // An address of the memory on screen, of its processor, or of another memory.

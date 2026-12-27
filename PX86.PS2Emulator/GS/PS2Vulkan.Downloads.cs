@@ -13,15 +13,19 @@ namespace PX86.PS2Emulator.GS
     //  Local->host transfers (TRXDIR = 1, drained by the VIF1 DMA) through the front queue.
     //
     //  The TRXDIR write and the drain are ordinary records: the worker reads the picture back
-    //  at their place in the stream, into a staging buffer of ours. The emulation thread goes
-    //  on; it keeps the count of quadwords the transfer still holds, which is all the EE can
+    //  at their place in the stream. It does not wait for the GPU: the drain's record leaves a
+    //  plan of the copy out of the readback buffer (DownloadPlan). The emulation thread goes
+    //  on too; it keeps the count of quadwords the transfer still holds, which is all the EE can
     //  see of it (VIF1 STAT.FQC), and guards the destination: its pages take the EE's rare
     //  memory path (RAM_TYPE_DOWNLOAD) and every device transfer tests the range
     //  (MemoryWatches.DmaActive). The first access to it, whoever makes it, waits for the
-    //  record and puts the bytes in RAM before it goes on, so no access sees anything other
+    //  record and the GPU and puts the bytes in RAM before it goes on, so no access sees anything other
     //  than what the transfer leaves there. Guest timing does not depend on any of it.
     //
-    //  Everything here but the staging copy runs on the emulation thread.
+    //  A drain that is no plain copy of rows, or one still unread when the readback buffer is
+    //  wanted for the next transfer, goes through a staging buffer of ours instead.
+    //
+    //  Everything here but the plans and the staging copy runs on the emulation thread.
     // ==================================================================================
     internal unsafe partial class PS2Vulkan
     {
@@ -43,6 +47,20 @@ namespace PX86.PS2Emulator.GS
         private static readonly byte* downloadStaging =
             (byte*)NativeMemory.AlignedAlloc(DownloadSlots * DownloadSlotBytes, 64);
         private static PS2Vulkan downloadOwner;
+
+        // The copy that puts a drain's bytes in place: rows of the readback buffer, then zeros.
+        // The worker makes it. Whoever takes it (PlanReady -> PlanTaken) carries it out: the
+        // emulation thread into RAM, or the worker into staging before it reuses the buffer.
+        private struct DownloadPlan
+        {
+            public uint* Source;
+            public uint RowWords, PitchWords, Rows, ZeroWords;
+            public int State;
+        }
+
+        private const int PlanNone = 0, PlanReady = 1, PlanTaken = 2;       // None: the bytes are in staging
+        private static readonly DownloadPlan* downloadPlans =
+            (DownloadPlan*)NativeMemory.AllocZeroed(DownloadSlots, (nuint)sizeof(DownloadPlan));
 
         // The EE runs compiled code: its accesses all pass the page tables (Program.LoadSettings).
         internal static bool DownloadsMayWait = true;
@@ -195,6 +213,102 @@ namespace PX86.PS2Emulator.GS
             return true;
         }
 
+        // the drain, on the worker
+
+        // The whole transfer in one drain, its rows whole words of the readback: a plan, and
+        // the transfer is over. False when the drain has to be read out here.
+        private bool TryPlanDownload(uint* dest, uint words)
+        {
+            DownloadPlan* plan = downloadPlans + ((byte*)dest - downloadStaging) / DownloadSlotBytes;
+            if (trxDownloadStream != null)
+            {
+                uint take = Math.Min(words, trxDownloadWords - trxDownloadPos);
+                plan->Source = trxDownloadStream + trxDownloadPos;
+                plan->RowWords = plan->PitchWords = take;
+                plan->Rows = 1;
+                plan->ZeroWords = words - take;
+                trxDownloadPos += take;
+                if (trxDownloadPos >= trxDownloadWords)
+                {
+                    trxDownloadStream = null;
+                    trxReadActive = false;
+                    trxReadBitCount = 0;
+                    trxdir = 3;
+                }
+            }
+            else
+            {
+                uint bits = TransferBitsPerPixel(trxSrcPsm);
+                uint firstBit = trxSrcX * bits, rowBits = trxWidth * bits, pitchBits = trxDownloadImageWidth * bits;
+                if (trxDownloadImage == null || !trxReadActive || trxReadBitCount != 0 ||
+                    trxReadX != trxSrcX || trxReadY != trxSrcY || bits == 24 ||
+                    ((firstBit | rowBits | pitchBits) & 31) != 0 ||
+                    trxSrcX + trxWidth > 2048 || trxSrcY + trxHeight > 2048 ||
+                    (ulong)(rowBits >> 5) * trxHeight != words ||
+                    (ulong)(trxSrcY + trxHeight - 1) * (pitchBits >> 5) + ((firstBit + rowBits) >> 5) > trxDownloadWords)
+                    return false;
+                plan->Source = trxDownloadImage + trxSrcY * (pitchBits >> 5) + (firstBit >> 5);
+                plan->RowWords = rowBits >> 5;
+                plan->PitchWords = pitchBits >> 5;
+                plan->Rows = trxHeight;
+                plan->ZeroWords = 0;
+                trxReadY = trxSrcY + trxHeight;
+                trxReadActive = false;
+                trxDownloadImage = null;
+                trxdir = 3;
+            }
+            Volatile.Write(ref plan->State, PlanReady);
+            return true;
+        }
+
+        private static void CopyPlanned(Vulkan.VkHardwareRenderer renderer, DownloadPlan* plan, byte* dest)
+        {
+            renderer.WaitForDownload();
+            uint rowBytes = plan->RowWords * 4;
+            uint* source = plan->Source;
+            for (uint row = 0; row < plan->Rows; row++)
+            {
+                Buffer.MemoryCopy(source, dest, rowBytes, rowBytes);
+                source += plan->PitchWords;
+                dest += rowBytes;
+            }
+            NativeMemory.Clear(dest, plan->ZeroWords * 4);
+        }
+
+        // On the worker, before it writes the readback buffer again: the drains still to be
+        // copied out of it go to staging.
+        internal static void StageDownloads(Vulkan.VkHardwareRenderer renderer)
+        {
+            for (int slot = 0; slot < DownloadSlots; slot++)
+            {
+                DownloadPlan* plan = downloadPlans + slot;
+                if (Interlocked.CompareExchange(ref plan->State, PlanTaken, PlanReady) == PlanReady)
+                {
+                    CopyPlanned(renderer, plan, downloadStaging + slot * DownloadSlotBytes);
+                    Volatile.Write(ref plan->State, PlanNone);
+                }
+                else
+                    while (Volatile.Read(ref plan->State) == PlanTaken)
+                        Thread.SpinWait(10);            // the emulation thread is copying it out
+            }
+        }
+
+        // A drain whose record has run: its bytes into RAM.
+        private static void TakeDownload(PS2Vulkan owner, QueuedDownload* d)
+        {
+            DownloadPlan* plan = downloadPlans + d->Slot;
+            byte* dest = (byte*)RAM.EE + d->Offset;
+            if (Interlocked.CompareExchange(ref plan->State, PlanTaken, PlanReady) == PlanReady)
+            {
+                CopyPlanned(owner.vkRenderer, plan, dest);
+                Volatile.Write(ref plan->State, PlanNone);
+                return;
+            }
+            while (Volatile.Read(ref plan->State) == PlanTaken)
+                Thread.SpinWait(10);                    // the worker is staging it
+            Buffer.MemoryCopy(downloadStaging + d->Slot * DownloadSlotBytes, dest, d->Bytes, d->Bytes);
+        }
+
         // The quadwords left, while they are known here: until another TRXDIR is written over a
         // transfer still holding some, or the queue that would show it has gone round.
         private bool DownloadQwordsKnown(out uint qwords)
@@ -270,7 +384,7 @@ namespace PX86.PS2Emulator.GS
             for (int i = 0; i < count; i++)
             {
                 QueuedDownload* d = queuedDownloads + i;
-                Buffer.MemoryCopy(downloadStaging + d->Slot * DownloadSlotBytes, (byte*)RAM.EE + d->Offset, d->Bytes, d->Bytes);
+                TakeDownload(owner, d);
                 for (uint page = d->Offset >> 12; page <= (d->Offset + d->Bytes - 1) >> 12; page++)
                     foreach (uint mirror in EeRamMirrors)
                     {

@@ -1,0 +1,107 @@
+PX86 Emulator - Patch Notes
+https://px86.net/
+
+
+================================================================================
+ VERSION 1.0.1a
+================================================================================
+
+ADDED
+
+  General
+    - Turbo Mode: run any console from 1% to 400% of its normal speed, or with
+      no limit at all. The default speed is 200%. Speeds below 100% are shown
+      as Turtle Mode.
+    - A Turbo key, F4 by default. It works while held down, or as an on/off
+      switch. The speed, the key and its behavior are under System > Gameplay.
+    - These patch notes are now part of every PX86 package.
+
+  PlayStation 2
+    - CD games can be opened from CUE files.
+
+  GameCube
+    - RVZ disc images are supported.
+    - Music and sound that are streamed from the disc now play.
+
+  Debugger
+    - Memory search accepts decimal and hexadecimal numbers of any width.
+      The size of the value no longer has to be known in advance.
+    - Memory search can look in any selection of the console's memories.
+    - Save states can be loaded, saved and deleted inside the debugger window.
+    - The bytes selected in memory can be saved to a file.
+    - The game can be stopped from the debugger.
+    - Byte patterns can leave out the digits that are not known.
+    - Quick search in the memory view with Ctrl+F: text, decimal or hexadecimal,
+      with optional matching of upper and lower case, forward and backward.
+    - One breakpoint can pause on any mix of read, write and execute.
+    - Breakpoints can be edited, and turned on and off, from the right-click
+      menus of the memory and processor views.
+    - Hotkeys for the toolbar can be set on the debugger's settings page. None
+      are set at first.
+    - The memory view shows the value under the cursor in each size, and values
+      can be changed as decimal numbers.
+
+
+CHANGED
+
+  General
+    - No console is tied to the refresh rate of the monitor any more. Games run
+      at their own speed on every display, and much faster with the FPS limiter
+      off.
+    - The FPS limiter button has new icons that clearly show on and off. While
+      Turbo is in use, the button shows the Turbo or Turtle icon instead.
+    - The in-game settings are easier to read: fields, lists, buttons, sliders
+      and options now stand out from the background.
+
+  PlayStation 2
+    - Faster emulation of the vector units, the main processor and graphics
+      transfers. Demanding scenes gain the most.
+
+  GameCube
+    - Faster in scenes that use the picture on screen for effects.
+
+  Debugger
+    - The toolbar has new icons, in groups, and each button says what it does.
+    - The search page is easier to use: choices are options and check boxes, and
+      what a search does not need is greyed out.
+    - "Step Into" is now called "Step".
+    - The Breakpoints page is redesigned: a clear list with a check box for each
+      breakpoint, and one popup to add and edit them.
+    - The pages are shown as tabs, and right-click menus are divided into
+      sections.
+    - "Go to address" and the save states are proper popups, with buttons to
+      confirm and to close them.
+    - A memory dump saves every memory to its own file, on every console.
+    - A captured frame is the picture of the game alone, without other windows.
+
+  Game Boy Advance and Super Nintendo
+    - Picture processing is considerably faster.
+
+
+FIXED
+
+  General
+    - Minimizing the PX86 window during a game could cause graphics errors that
+      required a restart.
+    - Saving or loading a state while the game was paused waited until the game
+      was resumed. It is now done at once.
+
+  PlayStation 2
+    - Some games on CD loaded to a black screen.
+
+  GameCube
+    - Some games stopped responding while starting.
+
+  Saturn
+    - Some games stopped shortly after their opening screens.
+    - Corrupted pictures in some video sequences.
+
+  Debugger
+    - Display registers of the PlayStation 2 could show outdated values.
+
+
+================================================================================
+ VERSION 1.0a
+================================================================================
+
+  The first public release of PX86.

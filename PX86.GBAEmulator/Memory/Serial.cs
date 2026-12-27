@@ -78,6 +78,13 @@ namespace PX86.GBAEmulator.Memory
                 sioRequestId = Link.SendGBA(sioLocal, (uint)mode | ((uint)(SioControl & 3) << 8));
         }
 
+        private int CyclesToSerialEvent()
+        {
+            if (sioAwaitPeer || Link.Mode == GameLink.LinkMode.GameLink && Link.Connected)
+                return 1;
+            return sioBusy ? sioCycles : int.MaxValue;
+        }
+
         private void AdvanceSerial(int elapsed)
         {
             bool linked = Link.Mode == GameLink.LinkMode.GameLink && Link.Connected;
