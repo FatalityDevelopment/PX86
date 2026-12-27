@@ -165,6 +165,7 @@ namespace PX86.Menus
         // First Boot replaces the library page, so it is not offered over a running game.
         internal Action? FirstBootRequested, PipelinesRequested;
         internal bool InGame;
+        protected override float SectionsBottom => InGame ? base.SectionsBottom : 341;
         private readonly Action showDns;
         private readonly Action<int, int, bool> applyDisplay;
         private bool ipExpanded;

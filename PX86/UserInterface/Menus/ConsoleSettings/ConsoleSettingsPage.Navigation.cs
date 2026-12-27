@@ -12,7 +12,69 @@ namespace PX86.Menus.ConsoleSettings
         private readonly List<(int Part, UIRect Bounds)> rowParts = new();
         private (object Owner, int Part)? focusRequest;
 
-        private static UIRect SectionBounds(int index) => new(493, 52 + index * 29, 122, 26);
+        private const float SectionPitch = 29, SmallestSectionPitch = 23;
+        private float sectionScroll, sectionBarGrab;
+        private bool sectionBarDragging;
+        private int chosenSection = -1, chosenScroll, shownSection = -1;
+
+        // Where the list of sections ends: above the buttons of the menu.
+        protected virtual float SectionsBottom => 361;
+        private UIRect SectionsBounds => new(493, 52, 122, SectionsBottom - 52);
+        // The list gets a little smaller when it is full, and scrolls when that is not enough.
+        private float SectionStep => Math.Clamp((SectionsBounds.Height + 3) / Math.Max(1, SectionCount), SmallestSectionPitch, SectionPitch);
+        private float SectionScrollRange => Math.Max(0, SectionCount * SectionStep - 3 - SectionsBounds.Height);
+        private bool SectionsScroll => SectionScrollRange > 0.5f;
+        private UIRect SectionBounds(int index) => new(493, 52 + index * SectionStep - sectionScroll, 122, SectionStep - 3);
+        private UIRect SectionBarBounds => new(615, 52, 11, SectionsBounds.Height);
+        private float SectionThumbHeight => Math.Max(20, SectionsBounds.Height * SectionsBounds.Height / (SectionsBounds.Height + SectionScrollRange));
+
+        private int SectionAt(float x, float y)
+        {
+            if (!Contains(SectionsBounds, x, y)) return -1;
+            for (int i = 0; i < SectionCount; i++)
+                if (Contains(SectionBounds(i), x, y)) return i;
+            return -1;
+        }
+
+        private void ScrollSectionsTo(float value) => sectionScroll = Math.Clamp(value, 0, SectionScrollRange);
+
+        private void ShowSection(int index)
+        {
+            if (index < 0) return;
+            float top = index * SectionStep;
+            if (sectionScroll > top) ScrollSectionsTo(top);
+            else if (sectionScroll < top + SectionStep - 3 - SectionsBounds.Height) ScrollSectionsTo(top + SectionStep - 3 - SectionsBounds.Height);
+        }
+
+        private void ScrollSectionsToPointer(float y) =>
+            ScrollSectionsTo((y - SectionsBounds.Y - sectionBarGrab) * SectionScrollRange / (SectionsBounds.Height - SectionThumbHeight));
+
+        private float SectionThumbY => SectionsBounds.Y + sectionScroll * (SectionsBounds.Height - SectionThumbHeight) / SectionScrollRange;
+
+        private void BeginSectionBarDrag(float y)
+        {
+            sectionBarDragging = true;
+            sectionBarGrab = y >= SectionThumbY && y < SectionThumbY + SectionThumbHeight ? y - SectionThumbY : SectionThumbHeight * 0.5f;
+            ScrollSectionsToPointer(y);
+        }
+
+        // The section that is read. The last ones cannot reach the top of the page,
+        // so the line that decides moves down to its end with the last part of the way.
+        private int ActiveSection()
+        {
+            if (sectionTabs) return selectedSection;
+            if (chosenSection >= 0 && chosenSection < SectionCount && scroll == chosenScroll) return chosenSection;
+            float height = ContentBounds.Height, maximum = contentHeight - height, line = displayedScroll + 30;
+            if (maximum > 0)
+            {
+                float last = Math.Min(maximum, height / 2);
+                line += (height - 30) * Math.Clamp((displayedScroll - maximum + last) / last, 0, 1);
+            }
+            int active = -1;
+            for (int i = 0; i < SectionCount; i++)
+                if (sections[i].Top >= 0 && sections[i].Top <= line) active = i;
+            return active;
+        }
         private UIRect ScrollBarBounds => new(472, ContentBounds.Y, 12, ContentBounds.Height);
 
         private List<(int Part, UIRect Bounds)> PartsOf(Row row, float y)
@@ -178,7 +240,8 @@ namespace PX86.Menus.ConsoleSettings
                     targets.Add(new UITarget(row, part, bounds, clip: ContentBounds, column: ContentBounds));
             }
             for (int i = 0; i < SectionCount; i++)
-                targets.Add(new UITarget(sections[i], -1, SectionBounds(i)));
+                targets.Add(new UITarget(sections[i], -1, SectionBounds(i), clip: SectionsBounds));
+            if (SectionsScroll) targets.Add(new UITarget(ScrollBarOwner, 1, SectionBarBounds, UITargetUse.Pointer));
             if (contentHeight > ContentBounds.Height)
                 targets.Add(new UITarget(ScrollBarOwner, 0, ScrollBarBounds, UITargetUse.Pointer));
         }
@@ -195,7 +258,8 @@ namespace PX86.Menus.ConsoleSettings
                 dropdownFirst = Math.Clamp(dropdownFirst, 0, Math.Max(0, DropOptions(openDropdown).Length - 7));
                 return;
             }
-            if (owner is not Row row || row.Type == Kind.Section || row.Top < 0) return;
+            if (owner is Row { Type: Kind.Section } section) { ShowSection(sections.IndexOf(section)); return; }
+            if (owner is not Row row || row.Top < 0) return;
             foreach (var (index, bounds) in PartsOf(row, row.Top))
             {
                 if (index != part) continue;
@@ -253,7 +317,11 @@ namespace PX86.Menus.ConsoleSettings
                 displayedScroll = 0;
                 Layout();
             }
-            else scroll = Math.Clamp(sections[index].Top, 0, Math.Max(0, contentHeight - (int)ContentBounds.Height));
+            else
+            {
+                scroll = Math.Clamp(sections[index].Top, 0, Math.Max(0, contentHeight - (int)ContentBounds.Height));
+                (chosenSection, chosenScroll) = (index, scroll);
+            }
         }
 
         private void FocusFirstPart(Row section)

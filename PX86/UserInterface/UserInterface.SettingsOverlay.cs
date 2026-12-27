@@ -247,15 +247,15 @@ namespace PX86
                 overlayDnsOpen ? appSettings.DnsPage : appSettings.Page)?.OnSettingsPointerUp(canvas, x, y);
         }
 
-        internal void InGameSettingsWheel(int tab, int steps)
+        internal void InGameSettingsWheel(UIRenderContext canvas, int tab, int x, int y, int steps)
         {
             if (tab == SettingsTabGame)
             {
                 if (gameEditorOpen) mainMenu.OverlayWheel(steps);
             }
-            else if (tab == SettingsTabConsole) overlayConsolePage?.OnSettingsWheel(steps);
+            else if (tab == SettingsTabConsole) overlayConsolePage?.OnSettingsWheel(canvas, x, y, steps);
             else if (tab == SettingsTabSystem)
-                (overlayDnsOpen ? (SettingsPage)appSettings.DnsPage : appSettings.Page).OnSettingsWheel(steps);
+                (overlayDnsOpen ? (SettingsPage)appSettings.DnsPage : appSettings.Page).OnSettingsWheel(canvas, x, y, steps);
         }
 
         internal void InGameSettingsKeyDown(int tab, int key, bool control)

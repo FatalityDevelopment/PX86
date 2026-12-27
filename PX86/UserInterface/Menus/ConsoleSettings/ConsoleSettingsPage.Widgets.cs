@@ -431,6 +431,8 @@ namespace PX86.Menus.ConsoleSettings
             scroll = 0;
             displayedScroll = 0;
             selectedSection = 0;
+            chosenSection = shownSection = -1;
+            sectionScroll = 0;
             editing = capturing = dragging = null;
             captureKeys.Clear();
             scrollbarDragging = false;
@@ -1129,16 +1131,24 @@ namespace PX86.Menus.ConsoleSettings
 
         private void DrawSections(UIRenderContext canvas)
         {
+            int shown = ActiveSection();
+            if (shown != shownSection) ShowSection(shownSection = shown);
+            ScrollSectionsTo(sectionScroll);
+            int font = (int)Math.Round(11 * SectionStep / SectionPitch);
+            int clip = canvas.PushClip(SectionsBounds);
             for (int i = 0; i < SectionCount; i++)
             {
-                Row section = sections[i];
-                float top = 52 + i * 29;
-                bool active = sectionTabs ? i == selectedSection :
-                    section.Top >= 0 && section.Top <= displayedScroll + 30 && (i + 1 == sections.Count || sections[i + 1].Top > displayedScroll + 30);
-                if (active) canvas.Tint(new UIRect(493, top, 122, 26), Accent, 43);
-                string sidebarLabel = section.Label;
-                canvas.DrawText(sidebarLabel, new UIRect(500, top + 2, 112, 22), sidebarLabel.Length > 18 ? 9 : 11, active, active ? MainText : SecondaryText, true);
+                UIRect bounds = SectionBounds(i);
+                if (bounds.Y + bounds.Height < SectionsBounds.Y || bounds.Y > SectionsBottom) continue;
+                bool active = i == shown;
+                if (active) canvas.Tint(bounds, Accent, 43);
+                string sidebarLabel = sections[i].Label;
+                canvas.DrawText(sidebarLabel, new UIRect(500, bounds.Y + 1, 112, bounds.Height - 2), sidebarLabel.Length > 18 ? Math.Min(9, font) : font, active, active ? MainText : SecondaryText, true);
             }
+            canvas.PopClip(clip);
+            if (!SectionsScroll) return;
+            canvas.Fill(new UIRect(619, SectionsBounds.Y, 3, SectionsBounds.Height), Track(canvas), 1);
+            canvas.Fill(new UIRect(618, SectionThumbY, 5, SectionThumbHeight), Accent, 3);
         }
 
         public virtual bool OnSettingsPointerDown(UIRenderContext canvas, int x, int y)
@@ -1179,10 +1189,14 @@ namespace PX86.Menus.ConsoleSettings
             capturing = null;
             captureKeys.Clear();
             Layout();
-            for (int i = 0; i < SectionCount; i++)
+            if (SectionAt(canvas.ToVirtualX(x), canvas.ToVirtualY(y)) is >= 0 and int section)
             {
-                if (!canvas.HitTest(SectionBounds(i), x, y)) continue;
-                SelectSection(i);
+                SelectSection(section);
+                return true;
+            }
+            if (SectionsScroll && canvas.HitTest(SectionBarBounds, x, y))
+            {
+                BeginSectionBarDrag(canvas.ToVirtualY(y));
                 return true;
             }
             if (canvas.HitTest(ScrollBarBounds, x, y) && contentHeight > ContentBounds.Height)
@@ -1404,6 +1418,7 @@ namespace PX86.Menus.ConsoleSettings
             int maximum = Math.Max(0, contentHeight - (int)ContentBounds.Height);
             if (maximum == 0) { scroll = 0; displayedScroll = 0; return; }
             float travel = ContentBounds.Height - ScrollThumbHeight();
+            chosenSection = -1;
             scroll = Math.Clamp((int)Math.Round((y - ContentBounds.Y - scrollbarGrabOffset) * maximum / travel), 0, maximum);
             displayedScroll = scroll;
         }
@@ -1426,6 +1441,7 @@ namespace PX86.Menus.ConsoleSettings
                 return true;
             }
             if (scrollbarDragging) { ScrollToPointer(canvas.ToVirtualY(y)); return true; }
+            if (sectionBarDragging) { ScrollSectionsToPointer(canvas.ToVirtualY(y)); return true; }
             if (dragging == null) return false;
             if (dragging.Type == Kind.DualStickLevels || dragging.Type == Kind.DualStickPartials)
                 SetCompactStickSlider(dragging, draggingSide, canvas.ToVirtualX(x), false);
@@ -1437,6 +1453,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             if (dropdownScrollbarDragging) { dropdownScrollbarDragging = false; return true; }
             if (scrollbarDragging) { scrollbarDragging = false; return true; }
+            if (sectionBarDragging) { sectionBarDragging = false; return true; }
             if (dragging == null) return false;
             if (dragging.Type == Kind.DualStickLevels || dragging.Type == Kind.DualStickPartials)
                 SetCompactStickSlider(dragging, draggingSide, canvas.ToVirtualX(x), true);
@@ -1447,6 +1464,7 @@ namespace PX86.Menus.ConsoleSettings
 
         public virtual void OnSettingsPointerCancel()
         {
+            sectionBarDragging = false;
             if (dragging != null)
             {
                 string key = dragging.Type switch
@@ -1483,6 +1501,16 @@ namespace PX86.Menus.ConsoleSettings
             Set(key, value.ToString(), save);
         }
 
+        // Over the list of sections the wheel moves the list, when it has more than fits.
+        internal bool OnSettingsWheel(UIRenderContext canvas, int x, int y, int steps)
+        {
+            if (openDropdown != null || pickerPort >= 0 || !SectionsScroll ||
+                !canvas.HitTest(SectionsBounds, x, y) && !canvas.HitTest(SectionBarBounds, x, y)) return OnSettingsWheel(steps);
+            float previous = sectionScroll;
+            ScrollSectionsTo(sectionScroll - steps * SectionStep * 2);
+            return previous != sectionScroll;
+        }
+
         public virtual bool OnSettingsWheel(int steps)
         {
             if (pickerPort >= 0) return true;
@@ -1499,6 +1527,7 @@ namespace PX86.Menus.ConsoleSettings
             Layout();
             int previous = scroll;
             scroll = Math.Clamp(scroll - steps * 53, 0, Math.Max(0, contentHeight - (int)ContentBounds.Height));
+            if (previous != scroll) chosenSection = -1;
             return previous != scroll;
         }
 
@@ -1506,8 +1535,7 @@ namespace PX86.Menus.ConsoleSettings
         {
             if (openDropdown != null || pickerPort >= 0) return true;
             Layout();
-            for (int i = 0; i < SectionCount; i++)
-                if (canvas.HitTest(SectionBounds(i), x, y)) return true;
+            if (SectionAt(canvas.ToVirtualX(x), canvas.ToVirtualY(y)) >= 0 || SectionsScroll && canvas.HitTest(SectionBarBounds, x, y)) return true;
             if (canvas.HitTest(ScrollBarBounds, x, y)
                 && contentHeight > ContentBounds.Height) return true;
             if (!canvas.HitTest(ContentBounds, x, y)) return false;

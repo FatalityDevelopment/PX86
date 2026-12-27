@@ -48,7 +48,7 @@ namespace PX86.Menus
         public override bool OnPointerMove(UIRenderContext canvas, int x, int y) => selectedPage?.OnSettingsPointerMove(canvas, x, y) ?? false;
         public override bool OnPointerUp(UIRenderContext canvas, int x, int y) => selectedPage?.OnSettingsPointerUp(canvas, x, y) ?? false;
         public override void OnPointerCancel() => selectedPage?.OnSettingsPointerCancel();
-        public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps) => selectedPage?.OnSettingsWheel(steps) ?? false;
+        public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps) => selectedPage?.OnSettingsWheel(canvas, x, y, steps) ?? false;
         public override bool IsInteractiveAt(UIRenderContext canvas, int x, int y) => selectedPage?.IsSettingsInteractiveAt(canvas, x, y) ?? false;
         public override bool CapturesHostKeyboard() => selectedPage?.CapturesSettingsKeyboard() ?? false;
         public override bool OnHostKeyDown(int key, bool controlDown) => selectedPage?.OnSettingsKeyDown(key, controlDown) ?? false;

@@ -449,11 +449,17 @@ namespace PX86
                     return IntPtr.Zero;
                 }
                 case WM_MOUSEWHEEL_SETTINGS:
-                    settingsUI?.InGameSettingsWheel(settingsTab, (short)((wParam.ToInt64() >> 16) & 0xFFFF) / 120);
+                {
+                    POINT corner = default;
+                    ClientToScreen(settingsWindow, ref corner);
+                    settingsUI?.InGameSettingsWheel(new UIRenderContext(IntPtr.Zero, settingsWidth, settingsHeight), settingsTab,
+                        (short)(lParam.ToInt64() & 0xFFFF) - corner.x, (short)((lParam.ToInt64() >> 16) & 0xFFFF) - corner.y,
+                        (short)((wParam.ToInt64() >> 16) & 0xFFFF) / 120);
                     // The content moved under the pointer; the next mouse move finds its region.
                     settingsUI?.InGameSettingsHover(new UIRenderContext(IntPtr.Zero, settingsWidth, settingsHeight), settingsTab, -1, -1);
                     InvalidateRect(settingsWindow, IntPtr.Zero, false);
                     return IntPtr.Zero;
+                }
                 case WM_KEYDOWN_SETTINGS:
                     if (wParam.ToInt32() == 0x1B)
                     {
