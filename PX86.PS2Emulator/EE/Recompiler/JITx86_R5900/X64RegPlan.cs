@@ -149,6 +149,9 @@ namespace PX86.PS2Emulator.EE
         // and the guests written through the cache by the instruction being emitted.
         public readonly int[] GprCacheGuest = { -1, -1 };
         public int GprCacheProducer = -1;
+        // The cache as a conditional branch's not-taken side leaves it to the instruction at
+        // GprCarryIndex (-1 none).
+        public int GprCarryIndex = -1, GprCarry0, GprCarry1;
         // Proven low address bits per guest GPR (AddressAlignment): four bits each, which of
         // them are known and their value, and the copy a control instruction's delay slot uses.
         public System.UInt128 AlignKnown;
@@ -403,6 +406,7 @@ namespace PX86.PS2Emulator.EE
             GprCacheGuest[0] = -1;
             GprCacheGuest[1] = -1;
             GprCacheProducer = -1;
+            GprCarryIndex = -1;
             AlignProducer = -1;
             AlignSnapshotIndex = -1;
             LivePointers = 0;

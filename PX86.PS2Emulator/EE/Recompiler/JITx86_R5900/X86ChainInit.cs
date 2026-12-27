@@ -78,7 +78,7 @@ namespace PX86.PS2Emulator.EE
         private static readonly int ChainIsBlockJitOffset = OffsetOfIsBlockJit();
         private static readonly int ChainDelegatePtrOffset = OffsetOfDelegatePtr();
 
-        private static int OffsetOfCantJit() { JitICacheEntry v = default; return (int)((byte*)&v.cantJIT - (byte*)&v); }
+        private static int OffsetOfCantJit() { JitICacheEntry v = default; return (int)((byte*)&v.EntryState - (byte*)&v); }
         private static int OffsetOfIsBlockJit() { JitICacheEntry v = default; return (int)((byte*)&v.isBlockJit - (byte*)&v); }
         private static int OffsetOfDelegatePtr() { JitICacheEntry v = default; return (int)((byte*)&v.x86DelegatePtr - (byte*)&v); }
 
@@ -332,6 +332,7 @@ namespace PX86.PS2Emulator.EE
             _chainEeRegisters = (nint)cpuEE.x86CtxPtr->GPrPtr;
             _chainVu0Registers = (nint)cpuEE.x86CtxPtr->Vu0RegistersPtr;
             _chainTlbMap = (nint)cpuEE.tlbMapTablePtr;
+            X86BlockEmitter.ChainTlbMapBias = (12 - (int)_chainTlbMap) & 31;
             _chainRamICache = (nint)cpuEE.EE_RAM_JitCache;
             _chainRomICache = (nint)cpuEE.EE_ROM0_JitCache;
             _chainRecompileEntry ??= RecompileChain;
@@ -532,7 +533,7 @@ namespace PX86.PS2Emulator.EE
                 x.Pshufd(9, 9, 0x00);
             }
 
-            x.MovReg64Imm64(X86BlockEmitter.ChainTlbMapReg, (long)_chainTlbMap);
+            x.MovReg64Imm64(X86BlockEmitter.ChainTlbMapReg, (long)_chainTlbMap + X86BlockEmitter.ChainTlbMapBias);
             x.MovReg64Reg64(X64Reg.RAX, X64Reg.RSI);
             x.MovMem32Imm32(X64Reg.RAX, RunStateCyclesRanOffset, 0);
             // RDI is the permanent active ICache pointer for the native chain ABI.

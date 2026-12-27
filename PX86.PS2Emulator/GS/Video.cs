@@ -104,6 +104,11 @@ namespace PX86.PS2Emulator.GS
             
 
             long totalCycles = (long)cycleInScanline + cycles;
+            if (totalCycles < cyclesPerScanline)
+            {
+                cycleInScanline = (int)totalCycles;
+                return;
+            }
             int crossedScanlines = (int)(totalCycles / cyclesPerScanline);
             cycleInScanline = (int)(totalCycles % cyclesPerScanline);
 

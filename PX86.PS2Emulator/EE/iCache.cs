@@ -33,7 +33,10 @@ namespace PX86.PS2Emulator.EE
             // Compiled code may be anywhere in the address space: the full pointer.
             [FieldOffset(0)] public IntPtr x86DelegatePtr;
             [FieldOffset(8)] public bool cacheValid;
-            [FieldOffset(9)] public bool cantJIT; // zero, as the launch clear leaves it: may be compiled
+            // Bit 0: cantJIT. EnterBits: what entering the word does to the EE's polling mode:
+            // EnterPolling sets it, EnterKeep leaves it as it is, neither clears it. Zero, as the
+            // launch clear leaves it: may be compiled, and is no polling loop.
+            [FieldOffset(9)] public byte EntryState;
             [FieldOffset(10)] public bool isBlockHead;
             [FieldOffset(11)] public bool isBlockJit;
             // The word's owner list as an offset into the owner pool, with the flags below in
@@ -53,16 +56,20 @@ namespace PX86.PS2Emulator.EE
                 set { int* list = blockOwners; if (list != null) list[-1] = value; }
             }
 
-            // The flags. FlagEnter is what entering the word does to the EE's polling mode, kept
-            // from the two after it: 1 sets it, 0 clears it, 2 leaves it as it is.
-            internal const uint FlagEnter = 3, FlagPageMayHoldCode = 4, FlagCallee = 8;
-            private const uint EnterPolling = 1, EnterKeep = 2;
+            internal const uint FlagPageMayHoldCode = 4, FlagCallee = 8;
+            internal const int EnterShift = 1, EnterBits = 3 << EnterShift;
+            private const int EnterPolling = 1 << EnterShift, EnterKeep = 2 << EnterShift;
 
+            public bool cantJIT
+            {
+                readonly get => (EntryState & 1) != 0;
+                set => EntryState = (byte)((EntryState & ~1) | (value ? 1 : 0));
+            }
             public bool isPolling
             {
-                readonly get => (OwnersAndFlags & FlagEnter) == EnterPolling;
-                set => OwnersAndFlags = (OwnersAndFlags & ~FlagEnter) |
-                    (value ? EnterPolling : (OwnersAndFlags & FlagCallee) != 0 ? EnterKeep : 0);
+                readonly get => (EntryState & EnterBits) == EnterPolling;
+                set => EntryState = (byte)((EntryState & ~EnterBits) |
+                    (value ? EnterPolling : (OwnersAndFlags & FlagCallee) != 0 ? EnterKeep : 0));
             }
             // A routine a through-call polling loop calls (EE X86BlockScanner). Entering it
             // leaves the EE's polling mode as it is -- on from the loop, off from anywhere else
@@ -71,7 +78,7 @@ namespace PX86.PS2Emulator.EE
             public void MarkPollCallee()
             {
                 OwnersAndFlags |= FlagCallee;
-                if (!isPolling) OwnersAndFlags |= EnterKeep;
+                if (!isPolling) EntryState |= EnterKeep;
             }
             // On the first entry of each 1024-entry (4 KB) page only: set once any entry of
             // the page has been cacheValid. Never cleared but by clearing the whole cache, so

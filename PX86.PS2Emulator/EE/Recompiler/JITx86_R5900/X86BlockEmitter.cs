@@ -55,7 +55,26 @@ namespace PX86.PS2Emulator.EE
         // Permanent chain-only architectural registers. These are established once by
         // RunX86Chain and are nonvolatile across every emitted block/helper call.
         internal const X64Reg ChainCountReg = X64Reg.R15;      // authoritative CP0 COUNT
-        internal const X64Reg ChainTlbMapReg = X64Reg.R13;     // TLB MapEntry table base
+        // TLB MapEntry table base + ChainTlbMapBias, whose low five bits are 12: the register is
+        // also the shift count that turns an address into its page (EmitPageIndex).
+        internal const X64Reg ChainTlbMapReg = X64Reg.R13;
+        internal static int ChainTlbMapBias;
+
+        internal static void EmitPageIndex(X64Emitter x, X64RegPlan p, X64Reg dst, X64Reg src)
+        {
+            if (p.CompileMode == X86CompileMode.Chain && X64Emitter.UseBmi2)
+            {
+                x.Shrx32(dst, src, ChainTlbMapReg);
+                return;
+            }
+            if (dst != src)
+                x.MovReg32Reg32(dst, src);
+            x.Shr32Imm(dst, 12);
+        }
+
+        // entry = the MapEntry at its byte offset in the table (chain blocks only).
+        internal static void EmitAddTlbMapBase(X64Emitter x, X64Reg entry) =>
+            x.Lea64BaseIndexDisp(entry, ChainTlbMapReg, entry, -ChainTlbMapBias);
         internal const X64Reg ChainDeadlineReg = X64Reg.R12;   // absolute COUNT deadline for this invocation
         // Per-block VU debt baselines occupy 560-567. Resolved memory-base vBase/ramType
         // caches occupy 568-823, cached extents 824-951, resolved ICache bases 1288-1543.
@@ -321,7 +340,7 @@ namespace PX86.PS2Emulator.EE
         public static void LoadTlbMapTablePtr(X64Emitter x, X64RegPlan p, X64Reg dst)
         {
             if (p.CompileMode == X86CompileMode.Chain)
-                x.MovReg64Reg64(dst, ChainTlbMapReg);
+                x.Lea64(dst, ChainTlbMapReg, -ChainTlbMapBias);
             else if (p.UseTlbMapBase)
                 x.MovReg64Reg64(dst, X64Reg.RBP);
             else
@@ -699,11 +718,11 @@ namespace PX86.PS2Emulator.EE
 
         // The EE's polling mode on entering the ICache entry at `entry`: its isPolling, but
         // left as it is when the entry is a polling loop's callee and not a polling loop itself
-        // (JitICacheEntry.FlagEnter). Clobbers RDX.
+        // (JitICacheEntry.EnterBits). Clobbers RDX.
         internal static void EmitPollingModeFromEntry(X64Emitter x, X64Reg entry, X64Reg runState)
         {
-            x.Movzx32FromMem8(X64Reg.RDX, entry, ICacheOwnersAndFlagsOffset);
-            x.And32Imm(X64Reg.RDX, (int)global::PX86.PS2Emulator.EE.EE.JitICacheEntry.FlagEnter);
+            x.Movzx32FromMem8(X64Reg.RDX, entry, ChainCantJitOffset);
+            x.Shr32Imm(X64Reg.RDX, global::PX86.PS2Emulator.EE.EE.JitICacheEntry.EnterShift);
             x.Cmp32Imm(X64Reg.RDX, 2);
             int keep = x.JccRel8Placeholder(0x84);
             x.MovMem8FromReg8(runState, RunStatePollingModeOffset, X64Reg.RDX);
@@ -726,7 +745,8 @@ namespace PX86.PS2Emulator.EE
             ICacheCacheValidOffset != ChainCantJitOffset && ICacheCacheValidOffset != ChainIsBlockJitOffset &&
             ICacheCacheValidOffset != ICacheIsBlockHeadOffset && ChainCantJitOffset != ChainIsBlockJitOffset &&
             ChainCantJitOffset != ICacheIsBlockHeadOffset && ChainIsBlockJitOffset != ICacheIsBlockHeadOffset;
-        // A block may be entered: every gate set but cantJIT, which is clear.
+        // A block may be entered and leaves the polling mode off: every gate set but cantJIT's
+        // byte, which is clear. A polling loop fails it and goes through the individual tests.
         internal static readonly int DispatchGatesOpen = 0x01010101 & ~(0xFF << (8 * (ChainCantJitOffset - DispatchGatesOffset)));
 
         // The gates of the target entry in R10, each a short jump out: returns how many.
@@ -734,7 +754,7 @@ namespace PX86.PS2Emulator.EE
         {
             if (DispatchGatesPacked)
             {
-                // cacheValid/cantJIT/isBlockHead/isBlockJit are four adjacent bools:
+                // cacheValid/EntryState/isBlockHead/isBlockJit are four adjacent bytes:
                 // enterable is exactly DispatchGatesOpen in the dword they share.
                 x.CmpMem32Imm32(X64Reg.R10, DispatchGatesOffset, DispatchGatesOpen);
                 gates[0] = x.JccRel8Placeholder(0x85);
@@ -776,13 +796,13 @@ namespace PX86.PS2Emulator.EE
                 // interpret -- goes to the link unchanged with R10 already set.
                 System.Span<int> gates = stackalloc int[4];
                 int gateCount;
-                if (chainLink != 0 && PendingAndPollingPacked)
+                if (chainLink != 0 && PendingAndPollingPacked && DispatchGatesPacked)
                 {
-                    System.Span<int> jumps = stackalloc int[3];
+                    System.Span<int> jumps = stackalloc int[2];
                     EmitPlainBoundary(x, jumps);
                     gateCount = EmitDispatchGates(x, gates);
                     x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
-                    for (int i = 0; i < 3; i++)
+                    for (int i = 0; i < 2; i++)
                         x.PatchRel32(jumps[i], x.Position);
                 }
                 else
@@ -989,8 +1009,6 @@ namespace PX86.PS2Emulator.EE
             jumps[0] = x.JnzRel32Placeholder();
             x.Cmp32(ChainCountReg, FrameBase, ChainCycleLimitRsp);
             jumps[1] = x.JnsRel32Placeholder();
-            x.TestMem8Imm8(X64Reg.R10, ICacheOwnersAndFlagsOffset, (byte)global::PX86.PS2Emulator.EE.EE.JitICacheEntry.FlagEnter);
-            jumps[2] = x.JnzRel32Placeholder();
         }
 
         // Known link 1 with the target's entry in R10 and GlobalIndex committed.
@@ -1013,17 +1031,26 @@ namespace PX86.PS2Emulator.EE
         internal static void EmitShortRegisterJump(X64Emitter x, X64RegPlan p, int targetGpr, Action<X64Emitter> elsewhere)
         {
             x.Mov32(X64Reg.RAX, p.GPrBase, targetGpr);
-            x.MovReg32Reg32(X64Reg.R11, X64Reg.RAX);
-            x.Shr32Imm(X64Reg.R11, 7);
-            x.And32Imm(X64Reg.R11, -TlbMapEntrySize);               // the page's MapEntry
+            // The page's MapEntry (32 bytes each).
+            if (X64Emitter.UseBmi2)
+            {
+                EmitPageIndex(x, p, X64Reg.R11, X64Reg.RAX);
+                x.Shl32Imm(X64Reg.R11, 5);
+            }
+            else
+            {
+                x.MovReg32Reg32(X64Reg.R11, X64Reg.RAX);
+                x.Shr32Imm(X64Reg.R11, 7);
+                x.And32Imm(X64Reg.R11, -TlbMapEntrySize);
+            }
             long eeRam = (long)PX86.PS2Emulator.Memory.RAM.EE;
             if (Instructions.Macros.RamPointerCellNear(eeRam, out int ramCell))
                 x.Mov64(X64Reg.RDX, X64Reg.RBP, ramCell);
             else
                 x.MovReg64Imm64(X64Reg.RDX, eeRam);
-            x.Cmp64BaseIndexDisp(X64Reg.RDX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryMem32Offset);
+            x.Cmp64BaseIndexDisp(X64Reg.RDX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryMem32Offset - ChainTlbMapBias);
             x.AddColdPath(x.JnzRel32Placeholder(), elsewhere);
-            x.Mov32BaseIndexDisp(X64Reg.RCX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryVBaseOffset);
+            x.Mov32BaseIndexDisp(X64Reg.RCX, ChainTlbMapReg, X64Reg.R11, TlbMapEntryVBaseOffset - ChainTlbMapBias);
             x.MovMem32(X64Reg.RSI, RunStateBaseAddressOffset, X64Reg.RCX);
             x.Sub32RegReg(X64Reg.RAX, X64Reg.RCX);                  // word index * 4
             x.MovReg64Imm64(X64Reg.R10, p.CurrentCacheBasePtr);
@@ -1031,13 +1058,13 @@ namespace PX86.PS2Emulator.EE
             x.Shr32Imm(X64Reg.RAX, 2);
             x.MovMem32(X64Reg.RSI, RunStateGlobalIndexOffset, X64Reg.RAX);
 
-            System.Span<int> jumps = stackalloc int[3];
+            System.Span<int> jumps = stackalloc int[2];
             EmitPlainBoundary(x, jumps);
             System.Span<int> gates = stackalloc int[4];
             EmitDispatchGates(x, gates);
             x.JmpMem(X64Reg.R10, ChainDelegatePtrOffset);
             x.PatchRel8(gates[0], x.Position);
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 2; i++)
                 x.PatchRel32(jumps[i], x.Position);
             EmitToKnownLink1(x, p);
         }
@@ -1052,19 +1079,19 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static int EmitUpBranchInBlock(X64Emitter x, X64RegPlan p, int targetIndex)
         {
-            if (!PendingAndPollingPacked)
+            if (!PendingAndPollingPacked || !DispatchGatesPacked || ChainCantJitOffset != ICacheCacheValidOffset + 1)
                 return EmitUpBranchTests(x, p, targetIndex);
 
             x.MovReg64Imm64(X64Reg.R10, p.CurrentCacheBasePtr + ((long)targetIndex * ICacheEntrySize));
-            int[] jumps = new int[3];
+            int[] jumps = new int[2];
             EmitPlainBoundary(x, jumps);
-            x.TestMem8Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);
-            int invalidated = x.JzRel32Placeholder();
+            x.CmpMem16Imm8(X64Reg.R10, ICacheCacheValidOffset, 1);        // valid, EntryState clear
+            int invalidated = x.JnzRel32Placeholder();
             int loop = x.Position;
             int toLoop = x.JmpRel32Placeholder();
             x.AddColdPath(invalidated, c =>
             {
-                for (int i = 0; i < 3; i++)
+                for (int i = 0; i < 2; i++)
                     c.PatchRel32(jumps[i], c.Position);
                 c.PatchRel32(EmitUpBranchTests(c, p, targetIndex), loop);
             });

@@ -1805,8 +1805,7 @@ namespace PX86.PS2Emulator.EE
                     // cache survives macros; the bank is authoritative either way).
                     GprCache.ReadAddress32(x, p, X64Reg.RDX, op.Rs, op.MacroOffset16);
                     x.And32Imm(X64Reg.RDX, ~15);
-                    x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
-                    x.Shr32Imm(X64Reg.RCX, 12);
+                    X86BlockEmitter.EmitPageIndex(x, p, X64Reg.RCX, X64Reg.RDX);
                     EE.FastLoadTableNear(out int fastLoadDisp);
                     x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RCX, fastLoadDisp);
                     x.Test64RegReg(X64Reg.RCX, X64Reg.RCX);

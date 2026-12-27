@@ -218,8 +218,8 @@ namespace PX86.PS2Emulator.EE
                     if (p.GprCacheProducer < 0 || p.GprCacheProducer != first - 1)
                         GprCache.Clear(p);
                     GprCache.Read32(x, p, X64Reg.RDX, head.Base);
-                    EmitPage(x, X64Reg.RCX, group.Low);
-                    EmitPage(x, X64Reg.RAX, group.High - 1);
+                    EmitPage(x, p, X64Reg.RCX, group.Low);
+                    EmitPage(x, p, X64Reg.RAX, group.High - 1);
                     x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RCX, tableDisp);
                     x.Cmp64BaseIndexScaleDisp(X64Reg.RCX, X64Reg.RBP, X64Reg.RAX, 3, tableDisp);
                     bad0 = x.JnzRel32Placeholder();
@@ -380,13 +380,11 @@ namespace PX86.PS2Emulator.EE
                     x.MovMem64Imm32(X86BlockEmitter.FrameBase, SlotDisp(System.Numerics.BitOperations.TrailingZeroCount(live)), 0);
             }
 
-            private static void EmitPage(X64Emitter x, X64Reg dst, int offset)
+            private static void EmitPage(X64Emitter x, X64RegPlan p, X64Reg dst, int offset)
             {
-                if (offset == 0)
-                    x.MovReg32Reg32(dst, X64Reg.RDX);
-                else
+                if (offset != 0)
                     x.Lea32(dst, X64Reg.RDX, offset);
-                x.Shr32Imm(dst, 12);
+                X86BlockEmitter.EmitPageIndex(x, p, dst, offset != 0 ? dst : X64Reg.RDX);
             }
 
             // The instructions later accesses through the pointer save, widening the group to

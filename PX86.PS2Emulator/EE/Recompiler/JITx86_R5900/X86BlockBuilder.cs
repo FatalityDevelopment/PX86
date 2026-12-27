@@ -838,9 +838,47 @@ namespace PX86.PS2Emulator.EE
                 case R5900.OpIndexes.ASM_DSRL32:
                 case R5900.OpIndexes.ASM_DSRA32:
                     return 1u << (op.Rt & 31);
+                case R5900.OpIndexes.ASM_LB:
+                case R5900.OpIndexes.ASM_LBU:
+                case R5900.OpIndexes.ASM_LH:
+                case R5900.OpIndexes.ASM_LHU:
+                case R5900.OpIndexes.ASM_LW:
+                case R5900.OpIndexes.ASM_LWU:
+                case R5900.OpIndexes.ASM_LD:
+                case R5900.OpIndexes.ASM_LQ:
+                case R5900.OpIndexes.ASM_JR:
+                case R5900.OpIndexes.ASM_JALR:
+                case R5900.OpIndexes.ASM_BLEZ:
+                case R5900.OpIndexes.ASM_BLEZL:
+                case R5900.OpIndexes.ASM_BGTZ:
+                case R5900.OpIndexes.ASM_BGTZL:
+                case R5900.OpIndexes.ASM_BLTZ:
+                case R5900.OpIndexes.ASM_BLTZL:
+                case R5900.OpIndexes.ASM_BGEZ:
+                case R5900.OpIndexes.ASM_BGEZL:
+                    return 1u << (op.Rs & 31);
+                case R5900.OpIndexes.ASM_J:
+                case R5900.OpIndexes.ASM_JAL:
+                    return 0;
+                case -2:
+                    // Macros read the bank, but for the address of a memory transfer.
+                    return op.MacroIndex == MacroOpIndexes.ASM_MACRO_LQC2 || op.MacroIndex == MacroOpIndexes.ASM_MACRO_SQC2
+                        ? 1u << (op.Rs & 31) : 0;
                 default:
                     return (1u << (op.Rs & 31)) | (1u << (op.Rt & 31));
             }
+        }
+
+        // A conditional branch whose not-taken side goes on with the register cache: the one
+        // form EmitNativeBranch emits with the slot ahead of the compare, or (branch-likely)
+        // on the taken side alone.
+        private static bool KeepsGprCachePast(DecodedOps cache, int index)
+        {
+            ref R5900.ICacheEntry op = ref cache[index];
+            if (!IsConditionalBranch(ref op) || IsAlwaysTakenConditionalBranch(ref op) || IsLinkBranch(ref op) ||
+                index + 1 >= cache.Count || !cache.IsCached(index + 1))
+                return false;
+            return IsLikely(ref op) || DelaySlotLeavesCondition(ref op, ref cache[index + 1]);
         }
 
         // Compiler-only reuse planning. Look across up to 32 contiguous cache-aware
@@ -851,7 +889,7 @@ namespace PX86.PS2Emulator.EE
         // make its OLD value worth retaining; conditional writes conservatively end
         // that value's lifetime too. All runtime writes remain write-through.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static uint GprCacheWantAfter(DecodedOps cache, int index, X64RegPlan p)
+        private static uint GprCacheWantAfter(DecodedOps cache, int index, X64RegPlan p, ArrayIndexSet joins = null)
         {
             uint want = 0;
             uint near = 0;
@@ -859,7 +897,7 @@ namespace PX86.PS2Emulator.EE
             int end = Math.Min(cache.Count - 1, index + 32);
             for (int k = index + 1; k <= end; k++)
             {
-                if (!cache.IsCached(k))
+                if (!cache.IsCached(k) || (joins != null && joins.Contains(k)))
                     break;
                 ref R5900.ICacheEntry n = ref cache[k];
                 uint reads = GprCacheReadMask(ref n) & ~overwritten;
@@ -867,7 +905,8 @@ namespace PX86.PS2Emulator.EE
                 if (k <= index + 4)
                     near |= reads;
                 overwritten |= GetPotentialGprWriteMask(ref n);
-                if (!IsGprCachePreserving(ref n))
+                if (n.Index == -2 ? IsNativeBranch(ref n) : !IsGprCachePreserving(ref n) &&
+                    (joins == null || !KeepsGprCachePast(cache, k)))
                     break;
             }
             p.GprCacheNearMask = near;
@@ -1243,7 +1282,7 @@ namespace PX86.PS2Emulator.EE
             if (op.Rs == op.Rt) { constKnown = true; constTaken = true; return -1; }
             if (op.Rs == 0) { GprCache.CmpZero64(x, p, op.Rt); return x.JzRel32Placeholder(); }
             if (op.Rt == 0) { GprCache.CmpZero64(x, p, op.Rs); return x.JzRel32Placeholder(); }
-            GprCache.Read64(x, p, p.T0, op.Rs); GprCache.Cmp64(x, p, p.T0, op.Rt); return x.JeRel32Placeholder();
+            GprCache.CmpEqual64(x, p, p.T0, op.Rs, op.Rt); return x.JeRel32Placeholder();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1253,7 +1292,7 @@ namespace PX86.PS2Emulator.EE
             if (op.Rs == op.Rt) { constKnown = true; constTaken = false; return -1; }
             if (op.Rs == 0) { GprCache.CmpZero64(x, p, op.Rt); return x.JnzRel32Placeholder(); }
             if (op.Rt == 0) { GprCache.CmpZero64(x, p, op.Rs); return x.JnzRel32Placeholder(); }
-            GprCache.Read64(x, p, p.T0, op.Rs); GprCache.Cmp64(x, p, p.T0, op.Rt); return x.JnzRel32Placeholder();
+            GprCache.CmpEqual64(x, p, p.T0, op.Rs, op.Rt); return x.JnzRel32Placeholder();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2439,6 +2478,7 @@ namespace PX86.PS2Emulator.EE
             int pendingNopCycles = 0;
             bool previousPlain = false;
             bool alignCarried = false;
+            bool branchPassed = false;
             // For memory runs (MemoryRuns.Begin), about the instruction k on from the one at runAt.
             int runAt = 0;
             int[] order = indices.ToArray();
@@ -2499,7 +2539,16 @@ namespace PX86.PS2Emulator.EE
                     p.GprCacheProducer = -1;
                     p.FpuNormalizedProducer = -1;
                     p.FpuOperandCacheProducer = -1;
+                    // Past a branch only its own not-taken side leads here.
+                    if (p.GprCarryIndex == cacheIndex && branchPassed && !joinTargets.Contains(cacheIndex))
+                    {
+                        p.GprCacheGuest[0] = p.GprCarry0;
+                        p.GprCacheGuest[1] = p.GprCarry1;
+                        p.GprCacheProducer = cacheIndex - 1;
+                    }
                 }
+                p.GprCarryIndex = -1;
+                branchPassed = false;
                 if ((!previousPlain && !alignCarried) || joinTargets.Contains(cacheIndex))
                     p.AlignProducer = -1;
                 alignCarried = false;
@@ -2577,6 +2626,7 @@ namespace PX86.PS2Emulator.EE
                         AddressAlignment.LeaveBranch(p, ref cache[cacheIndex + 1], cacheIndex);
                         alignCarried = true;
                     }
+                    branchPassed = true;
                     result.NativeOpCount += 2; // branch + owned delay slot
                     i++; // delay slot was emitted by EmitNativeBranch
                     continue;
@@ -2639,7 +2689,7 @@ namespace PX86.PS2Emulator.EE
                 }
                 EmitChainInstructionBases(x, p, ref cache[cacheIndex]);
                 p.CurrentInstructionIndex = cacheIndex;
-                p.GprCacheWantMask = GprCacheWantAfter(cache, cacheIndex, p);
+                p.GprCacheWantMask = GprCacheWantAfter(cache, cacheIndex, p, joinTargets);
                 p.FpuOperandCacheWantMask = FpuOperandWantAfter(cache, cacheIndex, p);
                 p.PendingCountCycles = pendingNopCycles;
                 p.Vu0FlagsDead = cache[cacheIndex].Index == -2 &&
@@ -2970,6 +3020,13 @@ namespace PX86.PS2Emulator.EE
                 EmitChainInstructionBases(x, p, ref op);
                 p.CurrentInstructionIndex = branchIndex;
                 int toTaken = EmitBranchConditionToTaken(x, p, ref op, out constKnown, out constTaken);
+                cacheStands = true;
+                if (!terminalFallthrough)
+                {
+                    p.GprCarryIndex = fallthroughIndex;
+                    p.GprCarry0 = p.GprCacheGuest[0];
+                    p.GprCarry1 = p.GprCacheGuest[1];
+                }
 
                 bool EmitTakenSide()
                 {
@@ -3531,11 +3588,10 @@ namespace PX86.PS2Emulator.EE
             // straight through; ROM0, expansion RAM, and an unmapped or non-code target
             // (address error, as before) are settled at the end of the block.
             // T0 = target, T2 = RuntimeState, R8D = index, R11 = backing (mem32).
-            x.MovReg32Reg32(X64Reg.R10, p.T0);
-            x.Shr32Imm(X64Reg.R10, 12);
+            X86BlockEmitter.EmitPageIndex(x, p, X64Reg.R10, p.T0);
             EmitScaleTlbMapIndex(x, X64Reg.R10);
             if (p.CompileMode == X86CompileMode.Chain)
-                x.Add64RegReg(X64Reg.R10, X86BlockEmitter.ChainTlbMapReg);
+                X86BlockEmitter.EmitAddTlbMapBase(x, X64Reg.R10);
             else
             {
                 X86BlockEmitter.LoadTlbMapTablePtr(x, p, X64Reg.R11);

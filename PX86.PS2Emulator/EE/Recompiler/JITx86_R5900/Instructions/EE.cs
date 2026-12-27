@@ -743,8 +743,7 @@ namespace PX86.PS2Emulator.EE
             bool hostInRcx = bits > 0;
             X64Reg host = hostInRcx ? X64Reg.RCX : X64Reg.R11;
             X64Reg page = hostInRcx ? X64Reg.RCX : X64Reg.R10;
-            x.MovReg32Reg32(page, X64Reg.RDX);
-            x.Shr32Imm(page, 12);
+            X86BlockEmitter.EmitPageIndex(x, p, page, X64Reg.RDX);
             if (p.CompileMode == X86CompileMode.Chain && FastLoadTableNear(out int fastLoadDisp))
                 x.Mov64BaseIndexScale8Disp32(host, X64Reg.RBP, page, fastLoadDisp);
             else
@@ -838,8 +837,10 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
-            x.MovReg32Reg32(X64Reg.RCX, X64Reg.RDX);
-            x.Shr32Imm(X64Reg.RCX, 12);
+            // Ahead of the first path that leaves: they come back past the store.
+            if (!cop1 && bits > 0 && bits <= 64)
+                GprCache.KeepRead(x, p, op.Rt);
+            X86BlockEmitter.EmitPageIndex(x, p, X64Reg.RCX, X64Reg.RDX);
             if (p.CompileMode == X86CompileMode.Chain && FastStoreTableNear(out int fastStoreDisp))
                 x.Mov64BaseIndexScale8Disp32(X64Reg.RCX, X64Reg.RBP, X64Reg.RCX, fastStoreDisp);
             else
@@ -1021,14 +1022,13 @@ namespace PX86.PS2Emulator.EE
             // Only the exceptional branches leave the hot path and use the one shared
             // block-local exception footer.  This removes CALL/RET + success-status
             // materialization/testing from every normal TLB-backed access.
-            x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
-            x.Shr32Imm(X64Reg.R10, 12);
+            X86BlockEmitter.EmitPageIndex(x, p, X64Reg.R10, X64Reg.RDX);
             EmitScaleTlbMapIndex(x, X64Reg.R10);
             // Host TLB table storage is a mandatory JIT invariant. Native EE code is
             // emitted only for a fully initialized machine, so never null-test the table
             // base in the guest hot path. Chain mode already pins it permanently in R13.
             if (p.CompileMode == X86CompileMode.Chain)
-                x.Add64RegReg(X64Reg.R10, X86BlockEmitter.ChainTlbMapReg);
+                X86BlockEmitter.EmitAddTlbMapBase(x, X64Reg.R10);
             else
             {
                 X86BlockEmitter.LoadTlbMapTablePtr(x, p, X64Reg.R11);
@@ -1320,13 +1320,12 @@ namespace PX86.PS2Emulator.EE
             //   R10 = MapEntry*
             //   R11 = mem32
             //   RCX = pAddr
-            x.MovReg32Reg32(X64Reg.R10, X64Reg.RDX);
-            x.Shr32Imm(X64Reg.R10, 12);
+            X86BlockEmitter.EmitPageIndex(x, p, X64Reg.R10, X64Reg.RDX);
             EmitScaleTlbMapIndex(x, X64Reg.R10);
             // Same mandatory host-table invariant as the inline resolver: only the
             // resolved guest MapEntry can represent an unmapped access.
             if (p.CompileMode == X86CompileMode.Chain)
-                x.Add64RegReg(X64Reg.R10, X86BlockEmitter.ChainTlbMapReg);
+                X86BlockEmitter.EmitAddTlbMapBase(x, X64Reg.R10);
             else
             {
                 X86BlockEmitter.LoadTlbMapTablePtrFromFooter(x, p, X64Reg.R11);
@@ -2284,8 +2283,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 x.MovMem8Imm8BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, 0);
             else
             {
-                GprCache.Read32(x, p, X64Reg.RAX, rt);
-                x.MovMem8FromReg8BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, X64Reg.RAX);
+                x.MovMem8FromReg8BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, GprCache.Source64(x, p, rt, wide: false));
             }
             return;
         }
@@ -2294,11 +2292,12 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
         private static void EmitFastStore_16(X64Emitter x, X64RegPlan p, int rt)
         {
             // mov, not xor: the store path's flags must survive to its uncached exit.
+            X64Reg source = X64Reg.RAX;
             if (rt == 0)
                 x.MovReg32Imm32(X64Reg.RAX, 0);
             else
-                GprCache.Read32(x, p, X64Reg.RAX, rt);
-            x.MovMem16FromReg16BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, X64Reg.RAX);
+                source = GprCache.Source64(x, p, rt, wide: false);
+            x.MovMem16FromReg16BaseIndex(p.MemoryHostBase, p.MemoryHostOffset, source);
             return;
         }
 
@@ -2464,8 +2463,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
             int noCodeInPage = 0, noCodeInLine = 0;
             if (pageMarksFirst)
             {
-                x.MovReg32Reg32(X64Reg.R11, X64Reg.RCX);
-                x.Shr32Imm(X64Reg.R11, 12);
+                X86BlockEmitter.EmitPageIndex(x, p, X64Reg.R11, X64Reg.RCX);
                 x.TestMem8Imm8BaseIndex(X64Reg.RBP, X64Reg.R11, codePageDisp, 1);
                 noCodeInPage = x.JzRel32Placeholder();
                 // The written line (64 bytes: every width here stays inside one) never held
@@ -2960,8 +2958,7 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 return;
             }
             x.Xor32RegReg(p.T0, p.T0);
-            GprCache.Read64(x, p, p.T1, op.Rs);
-            GprCache.Cmp64(x, p, p.T1, op.Rt);
+            GprCache.Cmp64(x, p, GprCache.Operand64(x, p, p.T1, op.Rs), op.Rt);
             x.SetccReg8(0x9C, p.T0);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
@@ -2980,15 +2977,14 @@ private static void EmitFastLoad(X64Emitter x, X64RegPlan p, int rt, int bits)
                 return;
             }
             x.Xor32RegReg(p.T0, p.T0);
-            GprCache.Read64(x, p, p.T1, op.Rs);
-            GprCache.Cmp64(x, p, p.T1, op.Rt);
+            GprCache.Cmp64(x, p, GprCache.Operand64(x, p, p.T1, op.Rs), op.Rt);
             x.SetccReg8(0x92, p.T0);
             GprCache.Write64(x, p, op.Rd, p.T0);
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static void Emitx86_SLTI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm > 0 ? 1 : 0); return; } x.Xor32RegReg(p.T0, p.T0); if (op.Imm == 0) GprCache.CmpZero64(x, p, op.Rs); else { GprCache.Read64(x, p, p.T1, op.Rs); x.Cmp64Imm(p.T1, op.Imm); } x.SetccReg8(0x9C, p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
+        public static void Emitx86_SLTI(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, op.Imm > 0 ? 1 : 0); return; } x.Xor32RegReg(p.T0, p.T0); if (op.Imm == 0) GprCache.CmpZero64(x, p, op.Rs); else { x.Cmp64Imm(GprCache.Operand64(x, p, p.T1, op.Rs), op.Imm); } x.SetccReg8(0x9C, p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public static void Emitx86_SLTIU(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Imm == 0) { GprCache.WriteImm(x, p, op.Rt, 0); return; } if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, 1); return; } x.Xor32RegReg(p.T0, p.T0); GprCache.Read64(x, p, p.T1, op.Rs); x.Cmp64Imm(p.T1, op.Imm); x.SetccReg8(0x92, p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
+        public static void Emitx86_SLTIU(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op) { if (op.Rt == 0) return; if (op.Imm == 0) { GprCache.WriteImm(x, p, op.Rt, 0); return; } if (op.Rs == 0) { GprCache.WriteImm(x, p, op.Rt, 1); return; } x.Xor32RegReg(p.T0, p.T0); x.Cmp64Imm(GprCache.Operand64(x, p, p.T1, op.Rs), op.Imm); x.SetccReg8(0x92, p.T0); GprCache.Write64(x, p, op.Rt, p.T0); }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public static void Emitx86_SLL(X64Emitter x, X64RegPlan p, ref R5900.ICacheEntry op)

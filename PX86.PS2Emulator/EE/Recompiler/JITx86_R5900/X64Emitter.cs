@@ -772,6 +772,14 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Lea64BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
+        {
+            RexBaseIndex(true, dst, index, baseReg, false);
+            U8(0x8D);
+            ModRmBaseIndex(Low3(dst), baseReg, index, disp, 0);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Lea32BaseIndexDisp(X64Reg dst, X64Reg baseReg, X64Reg index, int disp)
         {
             RexBaseIndex(false, dst, index, baseReg, false);
@@ -1643,6 +1651,14 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void CmpMem64Reg(X64Reg baseReg, int disp, X64Reg right)
+        {
+            Rex(true, right, baseReg);
+            U8(0x39); // cmp r/m64, r64
+            ModRmDisp32(Low3(right), baseReg, disp);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Cmp64Imm(X64Reg left, int imm)
         {
             if (imm == 0)
@@ -2350,6 +2366,12 @@ namespace PX86.PS2Emulator.EE
         internal static readonly bool UseAvx = System.Runtime.Intrinsics.X86.Avx.IsSupported;
         // VPSLLVD, the only AVX2 form emitted: a shift count per lane.
         internal static readonly bool UseAvx2 = System.Runtime.Intrinsics.X86.Avx2.IsSupported;
+
+        internal static readonly bool UseBmi2 = System.Runtime.Intrinsics.X86.Bmi2.IsSupported;
+
+        // SHRX dst32, src32, count32 (VEX.LZ.F2.0F38.W0 F7 /r): the count is the low five bits
+        // of its register, and no flag changes.
+        public void Shrx32(X64Reg dst, X64Reg src, X64Reg count) => VexRRR(2, 3, 0xF7, (byte)dst, (byte)count, (byte)src);
 
         // Clears the upper halves of the vector registers. .NET code can call emitted code with
         // them still in use, and until they are cleared every change between SSE and VEX

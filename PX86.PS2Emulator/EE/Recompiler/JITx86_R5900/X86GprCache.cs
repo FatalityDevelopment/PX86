@@ -162,6 +162,8 @@ namespace PX86.PS2Emulator.EE
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             internal static void ReadAddress32(X64Emitter x, X64RegPlan p, X64Reg dst, int guest, int imm)
             {
+                if (imm != 0)
+                    KeepRead(x, p, guest);
                 int s = Find(p, guest);
                 if (s >= 0 && imm != 0)
                 {
@@ -171,6 +173,49 @@ namespace PX86.PS2Emulator.EE
                 Read32(x, p, dst, guest);
                 if (imm != 0)
                     x.Add32Imm(dst, imm);
+            }
+
+            // Loads a guest that is read again into a host register nothing ahead wants, in
+            // place of a load into a scratch register. Emit it only where every path that
+            // comes back to the instruction's end has passed it.
+            internal static void KeepRead(X64Emitter x, X64RegPlan p, int guest)
+            {
+                if (guest == 0 || p.CompileMode != X86CompileMode.Chain ||
+                    (p.GprCacheWantMask & (1u << guest)) == 0 || Find(p, guest) >= 0)
+                    return;
+                int[] g = p.GprCacheGuest;
+                int slot = -1;
+                for (int i = 0; i < g.Length && slot < 0; i++)
+                    if (g[i] < 0)
+                        slot = i;
+                for (int i = 0; i < g.Length && slot < 0; i++)
+                    if ((p.GprCacheWantMask & (1u << g[i])) == 0)
+                        slot = i;
+                if (slot < 0)
+                    return;
+                g[slot] = guest;
+                x.Mov64(Hosts[slot], p.GPrBase, X64RegPlan.GprOffset(guest));
+            }
+
+            // The guest's host register, or scratch after loading it from the bank.
+            internal static X64Reg Operand64(X64Emitter x, X64RegPlan p, X64Reg scratch, int guest)
+            {
+                KeepRead(x, p, guest);
+                int s = Find(p, guest);
+                if (s >= 0)
+                    return Hosts[s];
+                x.Mov64(scratch, p.GPrBase, X64RegPlan.GprOffset(guest));
+                return scratch;
+            }
+
+            // ZF = both guests' 64-bit values are equal.
+            internal static void CmpEqual64(X64Emitter x, X64RegPlan p, X64Reg scratch, int a, int b)
+            {
+                int held = Find(p, b);
+                if (held >= 0 && Find(p, a) < 0)
+                    x.CmpMem64Reg(p.GPrBase, X64RegPlan.GprOffset(a), Hosts[held]);
+                else
+                    Cmp64(x, p, Operand64(x, p, scratch, a), b);
             }
 
             // The host register holding the guest, or RAX after loading it from the bank
