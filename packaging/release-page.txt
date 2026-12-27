@@ -16,7 +16,7 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 - Fixed: save states now save and load at once while a game is paused
 - Debugger: better memory search, a new Breakpoints page, save states and hotkeys
 
-The full list is in `PatchNotes.txt`, which comes with PX86, and with every version's notes on [px86.net](https://px86.net/patch-notes.html).
+The full list is in `ChangeLog.txt`, which comes with PX86, and with every version on [px86.net](https://px86.net/changelog.html).
 
 ## Which file do I need?
 

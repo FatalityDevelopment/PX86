@@ -1,4 +1,4 @@
-PX86 Emulator - Patch Notes
+PX86 Emulator - Changelog
 https://px86.net/
 
 
@@ -14,7 +14,7 @@ ADDED
       as Turtle Mode.
     - A Turbo key, F4 by default. It works while held down, or as an on/off
       switch. The speed, the key and its behavior are under System > Gameplay.
-    - These patch notes are now part of every PX86 package.
+    - This changelog is now part of every PX86 package.
 
   PlayStation 2
     - CD games can be opened from CUE files.

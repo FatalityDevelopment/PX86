@@ -50,7 +50,8 @@ namespace PX86.Setup
     {
         private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PX86";
         private const string Root = "PX86/"; // the top folder of the ZIP file
-        private static readonly string[] TopFiles = { "PX86.exe", "README.txt", "PatchNotes.txt", "LICENSE.txt" };
+        private static readonly string[] TopFiles = { "PX86.exe", "README.txt", "ChangeLog.txt", "LICENSE.txt", OldChangeLog };
+        private const string OldChangeLog = "PatchNotes.txt"; // its name in 1.0.1a
 
         public static string Version { get { return Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion; } }
         public static Stream Payload { get { return Assembly.GetExecutingAssembly().GetManifestResourceStream("PX86.zip"); } }
@@ -164,6 +165,7 @@ namespace PX86.Setup
                 File.Copy(file.Key, file.Value, true);
                 TryDelete(file.Key);
             }
+            TryDelete(Path.Combine(folder, OldChangeLog));
             // Shaders that are compiled already
             string cache = Path.Combine(old, "vk_shader_cache");
             if (Directory.Exists(cache)) Directory.Move(cache, Path.Combine(app, "vk_shader_cache"));
