@@ -91,13 +91,13 @@ namespace PX86.XBOXEmulator.CPU
 
         private static uint LiveAt(uint pc)
         {
-            int index = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+            int index = IndexOf(pc);
             return index >= 0 && sectionStarts[index] ? flagsLiveIn[index] : AllFlags;
         }
 
         private static uint SectionLiveOut(int last)
         {
-            Assembly.ICacheEntry op = decoded[last].Instruction;
+            ref readonly Assembly.ICacheEntry op = ref decoded[last].Instruction;
             uint next = cpu.NextPC(instructionPC[last], op.Length);
             if (!X64Emitter.Terminal(op)) return LiveAt(next);
             if (ConditionalBranch(op)) return LiveAt(cpu.BranchPC(instructionPC[last], op)) | LiveAt(next);
@@ -125,7 +125,7 @@ namespace PX86.XBOXEmulator.CPU
                     uint live = tail ? AllFlags : SectionLiveOut(stop - 1);
                     for (int i = stop - 1; i >= start; i--)
                     {
-                        Assembly.ICacheEntry op = decoded[i].Instruction;
+                        ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
                         // A conditional branch inside a section also leaves it.
                         if (i != stop - 1 && ConditionalBranch(op))
                             live |= tail ? AllFlags : LiveAt(cpu.BranchPC(instructionPC[i], op));

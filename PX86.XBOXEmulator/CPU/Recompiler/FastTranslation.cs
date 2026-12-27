@@ -21,7 +21,7 @@ namespace PX86.XBOXEmulator.CPU
         // Every filled page is in the log, so clearing the logged pages clears
         // both tables completely.
         // Predicted returns assume the caller's translation; any translation
-        // change, code reset or CPU reset empties the prediction ring.
+        // change, code reset or CPU reset empties the predictions.
         internal static void ClearReturnStack(CPU.RuntimeState* s)
         {
             byte* null_ = (byte*)s + CPU.NullReturnOffset;
@@ -29,8 +29,7 @@ namespace PX86.XBOXEmulator.CPU
             *(int*)(null_ + 8) = 0;
             *(ulong*)(null_ + 16) = (ulong)(nint)s + CPU.NullHeadOffset;
             *(ulong*)(null_ + 24) = 1;
-            for (int i = 0; i <= CPU.ReturnMask; i++) s->ReturnStack[i] = (ulong)(nint)null_;
-            s->ReturnIndex = 0;
+            new Span<ulong>((byte*)s + CPU.ReturnStackOffset, CPU.ReturnEntries).Fill((ulong)(nint)null_);
         }
 
         // Code reset or CPU reset only: cached heads would be freed. An empty

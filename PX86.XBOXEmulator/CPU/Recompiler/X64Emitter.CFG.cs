@@ -52,7 +52,7 @@ namespace PX86.XBOXEmulator.CPU
         private int CFGTarget(uint target)
         {
             if (cfgCount == 0) return -1;
-            int index = Array.BinarySearch(cfgAddresses, 0, cfgCount, target);
+            int index = JITx86_x86ia32.IndexOf(target);
             return index >= 0 && cfgStarts[index] ? index : -1;
         }
 

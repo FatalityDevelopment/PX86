@@ -14,8 +14,11 @@ layout(set=0,binding=1,std430) writeonly buffer Scratch { uint words[]; } scratc
 void main() {
     uvec3 p=gl_GlobalInvocationID;
     if(p.x>=pc.width||p.y>=pc.height) return;
-    TextureLevelState t=prepareTextureLevel(284u+(pc.value&255u)*16u,pc.operation,p.z);
-    vec4 c=texelPrepared(t,ivec3(p.xy,0));
+    uint entry=284u+(pc.value&255u)*16u;
+    bool volume=d(entry+10u)!=1u; // its slices are the layers
+    TextureLevelState t=prepareTextureLevel(entry,pc.operation,volume?0u:p.z);
+    if(volume&&p.z>=t.physicalSize.z) return;
+    vec4 c=texelPrepared(t,ivec3(p.xy,volume?p.z:0u));
     uint index=(p.z*pc.height+p.y)*pc.width+p.x;
     if((pc.value&256u)!=0u) { scratch.words[pc.alpha+index]=floatBitsToUint(c.r); return; }
     scratch.words[pc.alpha+index*2u]=packUnorm2x16(c.rg);

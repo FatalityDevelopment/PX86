@@ -19,6 +19,7 @@ internal sealed partial class X64DSPEmitter
     private static ReadOnlySpan<byte> SRDisplacement => [0x24, 0xE4, 0x00, 0x00, 0x00];
     internal int CCRRead, CCRKill, DeadCCR;
     internal bool DeadFlagsUsed;
+    internal bool CCRConditional; // what follows may not run: nothing it writes is certain
     private static readonly Dictionary<string, int> CCRWriters = new()
     {
         ["Flags00"] = 0x3C, ["Flags01"] = 0x3E, ["Flags10"] = 0x3D, ["Flags11"] = 0x3F,
@@ -28,7 +29,7 @@ internal sealed partial class X64DSPEmitter
         ["CarryBit"] = 0x01, ["CompareMaximum"] = 0x01,
     };
     private static readonly HashSet<string> ModeOnly = ["ReadAccWord", "ReadAccLong", "Round", "Guard", "RetireLinked",
-        "Tail", "LoopBoundary", "CheckLoop", "Dispatch", "RetireRepeat", "FlagsDead"];
+        "Tail", "LoopBoundary", "CheckLoop", "Dispatch", "RetireRepeat", "FlagsDead", "CondBit", "CondNV", "CondNNZ", "CondNR"];
     internal void Bytes(ReadOnlySpan<byte> bytes, [System.Runtime.CompilerServices.CallerMemberName] string tag = "")
     {
         if (bytes.IndexOf(SRDisplacement) >= 0)

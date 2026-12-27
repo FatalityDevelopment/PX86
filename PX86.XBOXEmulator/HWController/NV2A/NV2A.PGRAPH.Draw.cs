@@ -13,6 +13,9 @@ namespace PX86.XBOXEmulator.HWController
         internal const int DrawTextures = 284;
         private int drawConstantsOffset = -1, drawProgramOffset = -1;
         internal const int DrawDataWords = 4 * 1024 * 1024;
+        // Behind the draws: the combiner programs the renderer adds to a batch.
+        internal const int CombinerProgramWords = 8 * 4;
+        internal const int DrawDataLimit = DrawDataWords - SurfaceTransferCapacity * CombinerProgramWords;
         private uint[] kelvinDrawData = NewDrawData();
         private readonly uint[] kelvinPendingVertices = new uint[1024 * 1024];
         private int kelvinDrawWords, kelvinPendingWords;
@@ -143,7 +146,7 @@ namespace PX86.XBOXEmulator.HWController
 
         private int QueueKelvinDraw()
         {
-            if (surfaceTransferCount == surfaceTransfers.Length || kelvinDrawWords + DrawHeaderWords + kelvinPendingWords + graphConstants.Length + graphProgram.Length > kelvinDrawData.Length)
+            if (surfaceTransferCount == surfaceTransfers.Length || kelvinDrawWords + DrawHeaderWords + kelvinPendingWords + graphConstants.Length + graphProgram.Length > DrawDataLimit)
                 return surfaceTransferCount != 0 ? 1 : KelvinDrawFailure("draw packet exceeds storage capacity");
             uint format = kelvinSurface.Format, colorFormat = format & 15, depthFormat = (format >> 4) & 15;
             uint layout = (format >> 8) & 15, aa = (format >> 12) & 15;
@@ -328,8 +331,27 @@ namespace PX86.XBOXEmulator.HWController
         // host GPU executed it. A stream is copied only if it is small and no
         // GPU result is pending on it (render-to-vertex data stays in UMA and
         // is guarded as a GPU source). The address keeps the draw-buffer tag
-        // (bit 31) used for staged DMA ranges.
-        private const uint VertexSnapshotBytes = 16384;
+        // (bit 31) used for staged DMA ranges. A larger stream is copied once the
+        // guest has refilled its memory while a batch still had to read it.
+        private const uint VertexSnapshotBytes = 16384, RefilledSnapshotBytes = 1024 * 1024;
+        private readonly byte[] refilledSourcePages = new byte[PX86.XBOXEmulator.Memory.RAM.SIZE_RAM >> 12];
+        internal void SourceRefilled(uint address) =>
+            refilledSourcePages[(address & PX86.XBOXEmulator.Memory.RAM.RAM_MASK) >> 12] = 1;
+        private bool RefilledSource(uint first, uint end) =>
+            refilledSourcePages.AsSpan((int)(first >> 12), (int)(((end - 1) >> 12) - (first >> 12) + 1)).Contains((byte)1);
+        // Large copies of the open batch: draws often share one stream.
+        private readonly (uint First, uint End, int Offset, ulong Sequence)[] largeSnapshots = new (uint, uint, int, ulong)[8];
+        private int nextLargeSnapshot;
+        private int FindLargeSnapshot(byte* memory, uint first, uint end)
+        {
+            foreach (ref readonly var copy in largeSnapshots.AsSpan())
+            {
+                if (copy.Sequence != HandoffSequence + 1 || first < copy.First || end > copy.End) continue;
+                int offset = copy.Offset + (int)((first - copy.First) / 4), words = (int)((end - first) / 4);
+                if (offset + words <= kelvinDrawWords && new ReadOnlySpan<uint>(memory + first, words).SequenceEqual(kelvinDrawData.AsSpan(offset, words))) return offset;
+            }
+            return -1;
+        }
         private void SnapshotVertexStreams(int start)
         {
             uint[] words = kelvinDrawData;
@@ -351,7 +373,9 @@ namespace PX86.XBOXEmulator.HWController
                     uint first = streams[i].First, end = streams[i++].End;
                     while (i < count && streams[i].First <= end) end = Math.Max(end, streams[i++].End);
                     uint size = end - first;
-                    if (size > VertexSnapshotBytes || kelvinDrawWords + (int)(size / 4) > words.Length) continue;
+                    bool large = size > VertexSnapshotBytes;
+                    if (large && (size > RefilledSnapshotBytes || !RefilledSource(first, end))) continue;
+                    if (kelvinDrawWords + (int)(size / 4) > DrawDataLimit) continue;
                     bool pending = false;
                     for (uint page = first >> 12; page <= (end - 1) >> 12 && !pending; page++)
                     {
@@ -362,10 +386,15 @@ namespace PX86.XBOXEmulator.HWController
                         pending = PX86.XBOXEmulator.CPU.JITx86_x86ia32.GpuLinesMarked(false, from, (int)(to - from));
                     }
                     if (pending) continue;
-                    int offset = kelvinDrawWords;
                     if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(first, (int)size, false);
-                    new ReadOnlySpan<uint>(memory + first, (int)(size / 4)).CopyTo(words.AsSpan(offset));
-                    kelvinDrawWords += (int)(size / 4);
+                    int offset = large ? FindLargeSnapshot(memory, first, end) : -1;
+                    if (offset < 0)
+                    {
+                        offset = kelvinDrawWords;
+                        new ReadOnlySpan<uint>(memory + first, (int)(size / 4)).CopyTo(words.AsSpan(offset));
+                        kelvinDrawWords += (int)(size / 4);
+                        if (large) largeSnapshots[nextLargeSnapshot++ & 7] = (first, end, offset, HandoffSequence + 1);
+                    }
                     for (int attribute = 0; attribute < 16; attribute++)
                     {
                         int entry = start + 16 + attribute * 4;

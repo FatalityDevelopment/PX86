@@ -134,12 +134,8 @@ namespace PX86.XBOXEmulator.CPU
             // Always zero: the "head" of an unresolved block-link cell reads
             // its native entry here, so the cell never matches until filled.
             [FieldOffset(14808)] public ulong LinkNull;
-            // Return-address prediction: a ring of pointers to call-site
-            // descriptors {return PC, continuation rel32, caller head, caller
-            // entry}. Empty slots point at NullReturn, which never matches.
-            [FieldOffset(14816)] public uint ReturnIndex;
+            // Never matches: what empty return predictions point at.
             [FieldOffset(14824)] public fixed byte NullReturn[32];
-            [FieldOffset(14856)] public fixed ulong ReturnStack[32];
             // Call-poll iteration mark (X64Emitter.CallIdleSkip): the loop head
             // of the iteration in progress and the quota there; 0 = none.
             [FieldOffset(15112)] public uint CallIdleHead;
@@ -158,7 +154,7 @@ namespace PX86.XBOXEmulator.CPU
         // cache entries: its x86DelegatePtr field lands on LinkNull (always zero).
         internal const int LinkNullOffset = 14808, NullHeadOffset = LinkNullOffset - JitHead.DelegateOffset;
         internal const int JitHeadsOffset = 15120, JitOwnersOffset = 15128;
-        internal const int ReturnIndexOffset = 14816, NullReturnOffset = 14824, ReturnStackOffset = 14856, ReturnMask = 31;
+        internal const int NullReturnOffset = 14824;
         internal const int CallIdleOffset = 15112;
         internal const int FastReadOffset = 0x4000;
         internal const int FastWriteOffset = FastReadOffset + (1 << 23);
@@ -192,13 +188,17 @@ namespace PX86.XBOXEmulator.CPU
         internal const int LinkGenerationOffset = TLBChunksOffset + 128;
         // A checked copy being emitted on first use (CPU.SlowEmit): its
         // descriptor and whether guest FP was resident.
-        internal const int SlowDescriptorOffset = LinkGenerationOffset + 16, SlowFPOffset = LinkGenerationOffset + 24;
+        internal const int SlowDescriptorOffset = LinkGenerationOffset + 16, SlowFPOffset = LinkGenerationOffset + 24, SlowGroupOffset = LinkGenerationOffset + 32;
         // Memory watches (Debugger.MemoryWatches): per physical RAM page the offset of its watch
         // slot in the pool (0: not watched), the pool's address, and the pass armed for the
         // instruction a watch stopped (its PC | 1 << 32 while it runs once).
         internal const int WatchDirectoryOffset = LinkGenerationOffset + 64;
         internal const int WatchPoolOffset = WatchDirectoryOffset + (RAM.SIZE_RAM >> 12) * 4, WatchPassOffset = WatchPoolOffset + 8;
-        internal const int StateAllocation = WatchPassOffset + 64;
+        // Return-address prediction: per stack slot (its address modulo the
+        // table) the call site descriptor {return PC, generation, continuation,
+        // caller head, caller entry} of the CALL that wrote it.
+        internal const int ReturnStackOffset = WatchPassOffset + 64, ReturnEntries = 1024, ReturnMask = (ReturnEntries - 1) * 4;
+        internal const int StateAllocation = ReturnStackOffset + ReturnEntries * 8;
         internal const uint ArithmeticFlags = 0x8D5;
         internal const int BudgetEnd = 0, CompileMiss = 1, InvalidatePage = 2, CodeWrite = 3, TraceBoundary = 4, BusRead = 5, TailComplete = 6, PageMiss = 7, BusWrite = 8, DivideFault = 9, SplitAccess = 10, SplitWrite = 11, MSRFault = 12, CPUIDFault = 13, ModeChanged = 14, TranslationChanged = 15, ControlFault = 16, DebugFault = 17, PortRead = 18, PortWrite = 19, DescriptorWrite = 20, DescriptorFault = 21, HaltFault = 22, FlagsFault = 23, PortWriteResume = 24, StackWrite = 25, SoftwareInterrupt = 26, Halted = 27, InterruptBoundary = 28, GuestFault = 29, FPControlUnavailable = 30, NativeDataRefill = 31, PageFaultFallback = 32, NativeCodeCheck = 33, NativeSplitFault = 34, NativeMemoryUnavailable = 35, FastFillRead = 36, FastFillWrite = 37, ChainResolve = 38, GpuResultSync = 39, PCHook = 40, FastMissRead = 41, FastMissWrite = 42, FastMissGroup = 43, SlowEmit = 44, MemoryWatch = 45, ServiceCount = 46;
         public const int UnknownInstruction = -1, HardwareUnavailable = -2;

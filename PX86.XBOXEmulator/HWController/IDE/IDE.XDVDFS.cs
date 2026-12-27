@@ -10,6 +10,45 @@ namespace PX86.XBOXEmulator.HWController
         // compatibility, which must never apply to arbitrary DVD data.
         private static bool HasBootXbe(FileStream image, long partition) => FindBootXbe(image, partition, out _, out _);
 
+        // Every file of the disc: its position in the image, and its size. Damaged entries are left out.
+        private static List<(long Start, long Size)> DiscFiles(FileStream image, long partition)
+        {
+            const int sector = 2048;
+            var files = new List<(long, long)>();
+            var folders = new Stack<(long Start, uint Size)>();
+            var known = new HashSet<long>();
+            long position = image.Position, volumeSize = image.Length - partition;
+            Span<byte> root = stackalloc byte[8];
+            image.Position = partition + 32L * sector + 20;
+            image.ReadExactly(root);
+            folders.Push((BinaryPrimitives.ReadUInt32LittleEndian(root) * (long)sector, BinaryPrimitives.ReadUInt32LittleEndian(root[4..])));
+            while (folders.TryPop(out var folder))
+            {
+                if (folder.Size is < 14 or > 0x40000 || folder.Start > volumeSize - folder.Size || !known.Add(folder.Start)) continue;
+                byte[] table = new byte[folder.Size];
+                image.Position = partition + folder.Start;
+                image.ReadExactly(table);
+                var pending = new Stack<int>();
+                var visited = new HashSet<int>();
+                pending.Push(0);
+                while (pending.TryPop(out int index))
+                {
+                    if (index * 4 > table.Length - 14 || !visited.Add(index)) continue;
+                    ReadOnlySpan<byte> entry = table.AsSpan(index * 4, 14);
+                    int left = BinaryPrimitives.ReadUInt16LittleEndian(entry), right = BinaryPrimitives.ReadUInt16LittleEndian(entry[2..]);
+                    if (left == 0xFFFF) continue;
+                    long start = BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]) * (long)sector;
+                    uint size = BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
+                    if ((entry[12] & 0x10) != 0) folders.Push((start, size));
+                    else if (size != 0 && start <= volumeSize - size) files.Add((partition + start, size));
+                    if (left != 0) pending.Push(left);
+                    if (right != 0) pending.Push(right);
+                }
+            }
+            image.Position = position;
+            return files;
+        }
+
         private static bool FindBootXbe(FileStream image, long partition, out long executable, out long executableSize)
         {
             executable = executableSize = 0;

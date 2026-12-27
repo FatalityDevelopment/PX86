@@ -19,6 +19,10 @@ namespace PX86.XBOXEmulator.CPU
             StateMem(0x89, 15, 32);
             StateMem(0x89, 11, 36);
             StateMem(0x89, 14, 40);
+            // Compiled code keeps retired + remaining quota in [R12+96]; everything
+            // outside it sees the retired count. R13 is reloaded with the registers.
+            Emit(0x4D, 0x63, 0xEE); // MOVSXD R13,R14D
+            StateMem(0x29, 13, 96, true);
         }
 
         private void LoadRegisters()
@@ -28,6 +32,8 @@ namespace PX86.XBOXEmulator.CPU
             StateMem(0x8B, 15, 32);
             StateMem(0x8B, 11, 36);
             StateMem(0x8B, 14, 40);
+            Emit(0x4D, 0x63, 0xEE); // MOVSXD R13,R14D
+            StateMem(0x01, 13, 96, true);
             StateMem(0x8B, 13, 48, true);
         }
 
@@ -37,8 +43,24 @@ namespace PX86.XBOXEmulator.CPU
             StateMem(0x8B, 10, 10112, true);
             Emit(0x41, 0x0F, 0xAE, 0x02); // FXSAVE guest
             StateMem(0x8B, 10, 10104, true);
-            Emit(0x49, 0x0F, 0xAE, 0x0A); // FXRSTOR64 host
+            Emit(0xDB, 0xE3); // FNINIT: the host's x87 stack is empty
+            Emit(0x41, 0xD9, 0x2A); // FLDCW [R10]
+            Emit(0x41, 0x0F, 0xAE, 0x52, 24); // LDMXCSR [R10+24]
+            for (int i = 6; i <= 8; i++) { Rex(false, i, 0, 10); Emit(0x0F, 0x10, (byte)(0x82 | ((i & 7) << 3))); U32((uint)(160 + i * 16)); } // MOVUPS XMMi,[R10+n]
             StateI(14792, 0); Patch(inactive, Position);
+        }
+
+        // .NET code may return with the upper vector halves in use; SSE after that is slow on some processors.
+        private void LoadGuestFP()
+        {
+            if (System.Runtime.Intrinsics.X86.Avx.IsSupported) Emit(0xC5, 0xF8, 0x77); // VZEROUPPER
+            // Compiled code uses XMM0-8; of those the host only needs XMM6-8 back.
+            StateMem(0x8B, 10, 10104, true);
+            Emit(0x41, 0xD9, 0x3A); // FNSTCW [R10]
+            Emit(0x41, 0x0F, 0xAE, 0x5A, 24); // STMXCSR [R10+24]
+            for (int i = 6; i <= 8; i++) { Rex(false, i, 0, 10); Emit(0x0F, 0x11, (byte)(0x82 | ((i & 7) << 3))); U32((uint)(160 + i * 16)); } // MOVUPS [R10+n],XMMi
+            StateMem(0x8B, 10, 10112, true);
+            Emit(0x41, 0x0F, 0xAE, 0x0A); // FXRSTOR guest
         }
 
         // Emitted only at the first FP operation in a native section. Integer
@@ -47,13 +69,10 @@ namespace PX86.XBOXEmulator.CPU
         {
             if (fpActivationEmitted) return;
             fpActivationEmitted = true;
-            bool packed = flagsInR11;
+            bool packed = flagsInR11 || !FlagsLiveIn;
             if (!packed) SaveFlags();
             TestState(14792, 1); int active = Jcc(5);
-            StateMem(0x8B, 10, 10104, true);
-            Emit(0x49, 0x0F, 0xAE, 0x02); // FXSAVE64 host
-            StateMem(0x8B, 10, 10112, true);
-            Emit(0x41, 0x0F, 0xAE, 0x0A); // FXRSTOR guest
+            LoadGuestFP();
             StateI(14792, 1); Patch(active, Position);
             if (!packed) RestoreFlags();
         }
@@ -125,6 +144,10 @@ namespace PX86.XBOXEmulator.CPU
             int trace = Jcc(5);
             TestState(696, uint.MaxValue);
             int halted = Jcc(5);
+            // A slice mostly starts at a target entered before.
+            List<int> unknown = new();
+            TargetLookup(unknown);
+            foreach (int branch in unknown) Patch(branch, Position);
 
             // Translate the linear target through the hardware TLB, then use
             // the byte offset in the existing contiguous RAM/ROM ICache bank.
@@ -191,7 +214,7 @@ namespace PX86.XBOXEmulator.CPU
             // and scheduler cycles are exactly those actually executed.
             Patch(prefixEntry, Position);
             StateMem(0x8B, 13, 48, true);
-            RR(0x01, 9, 14); StateMem(0x29, 9, 96, true);
+            RR(0x01, 9, 14);
             RestoreFlags(); // interior instruction requires live guest flags
             Emit(0x41, 0xFF, 0xE2);
 
@@ -266,6 +289,7 @@ namespace PX86.XBOXEmulator.CPU
             TestState(408, 0x200); int haltMasked = Jcc(4);
             TestState(12724, uint.MaxValue); Patch(Jcc(5), eventGate);
             Patch(haltMasked, Position); Patch(eventHalted, Position);
+            Emit(0x4D, 0x63, 0xEE); StateMem(0x29, 13, 96, true); // the rest of the slice retires nothing
             MovI(14, 0); exits.Add(Jump());
 
             // Cold data translation: R10 addresses {retryRel32, PC, retired,
@@ -287,7 +311,6 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x45, 0x8B, 0x7A, 0x04); // guest PC
             Emit(0x45, 0x8B, 0x4A, 0x08); // retired prefix
             RR(0x29, 9, 14); // SUB R14D,R9D
-            Emit(0x4D, 0x01, 0x4C, 0x24, 0x60); // ADD QWORD PTR [R12+96],R9
             int refillFault = Jump();
 
             EmitFastFill(labels, CPU.FastFillRead);
@@ -467,7 +490,6 @@ namespace PX86.XBOXEmulator.CPU
             labels[CPU.NativeSplitFault] = Position;
             StateMem(0x89, 9, 72);
             RR(0x29, 10, 14);
-            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             Jump(labels[CPU.SplitAccess]);
             // A guest access reached a page whose GPU result is pending. The
             // instruction has not executed; publish the retired prefix, leave
@@ -475,7 +497,6 @@ namespace PX86.XBOXEmulator.CPU
             labels[CPU.GpuResultSync] = Position;
             StateMem(0x89, 9, 92); // BusAddress: the physical RAM offset
             RR(0x29, 10, 14);
-            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             StateI(12816, (uint)CPU.GpuResultSync);
             exits.Add(Jump());
             // A guest access reached a watched byte (Debugger.MemoryWatches): the
@@ -484,7 +505,6 @@ namespace PX86.XBOXEmulator.CPU
             labels[CPU.MemoryWatch] = Position;
             StateMem(0x89, 9, 92); // BusAddress: the physical RAM offset
             RR(0x29, 10, 14);
-            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             StateI(12816, (uint)CPU.MemoryWatch);
             exits.Add(Jump());
             // An armed execution hook: the instruction at R15 has not run.
@@ -492,14 +512,12 @@ namespace PX86.XBOXEmulator.CPU
             // the chain resumes at whatever PC the service leaves.
             labels[CPU.PCHook] = Position;
             RR(0x29, 10, 14);
-            Emit(0x4D, 0x01, 0x54, 0x24, 0x60); // ADD [R12+96],R10
             StateI(12816, (uint)CPU.PCHook);
             exits.Add(Jump());
             labels[CPU.NativeMemoryUnavailable] = Position;
             StateMem(0x89, 9, 72);
             StateI(12820, CPU.NativeMemoryUnavailable);
             RR(0x29, 10, 14);
-            Emit(0x4D, 0x01, 0x54, 0x24, 0x60);
             StateI(44, unchecked((uint)CPU.HardwareUnavailable));
             labels[0] = Position;
             Patch(budget, Position);
@@ -592,6 +610,7 @@ namespace PX86.XBOXEmulator.CPU
             bool miss = service is CPU.FastMissRead or CPU.FastMissWrite or CPU.FastMissGroup;
             labels[service] = Position;
             Emit(0x4C, 0x89, 0x54, 0x24, 0x20); // MOV [RSP+20h],R10
+            if (miss) StateMem(0x89, 13, CPU.SlowGroupOffset, true); // a memory group's address
             int lookup = Position;
             TestState(412, 0x80000000); int done0 = Jcc(4); // paging only
             Mov(15, 9); ShiftI(15, 5, 12); // R15D = linear page
@@ -668,7 +687,7 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4C, 0x8B, 0x54, 0x24, 0x20); // MOV R10,[RSP+20h]
             Emit(0x41, 0xFF, 0x22); // JMP [R10+Slow]
             Patch(filled, Position);
-            StateMem(0x8B, 13, 48, true);
+            StateMem(0x8B, 13, CPU.SlowGroupOffset, true);
             StateI(CPU.CallIdleOffset, 0); // this iteration was not all plain fast accesses: no call-poll skip
             Emit(0x4C, 0x8B, 0x54, 0x24, 0x20); // MOV R10,[RSP+20h]
             Emit(0x4D, 0x63, 0x4A, 0x08); // MOVSXD R9,DWORD [R10+Start]
@@ -701,11 +720,8 @@ namespace PX86.XBOXEmulator.CPU
             StateMem(0x8B, 10, 12728, true);
             RR(0x85, 10, 10, 64); int reset = Jcc(4);
             TestState(CPU.SlowFPOffset, 1); int integer = Jcc(4);
-            StateMem(0x8B, 10, 10104, true);
-            Emit(0x49, 0x0F, 0xAE, 0x02); // FXSAVE64 host
-            StateMem(0x8B, 10, 10112, true);
-            Emit(0x41, 0x0F, 0xAE, 0x0A); // FXRSTOR guest
-            StateI(14792, 1);
+            LoadGuestFP();
+            StateMem(0x8B, 10, CPU.SlowFPOffset); StateMem(0x89, 10, 14792);
             StateMem(0x8B, 10, 12728, true);
             Patch(integer, Position);
             Emit(0x41, 0xFF, 0xE2); // JMP R10
@@ -715,7 +731,6 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x45, 0x8B, 0x7A, 0x10); // MOV R15D,[R10+PC]
             Emit(0x45, 0x8B, 0x4A, 0x14); // MOV R9D,[R10+Retired]
             RR(0x29, 9, 14);
-            Emit(0x4D, 0x01, 0x4C, 0x24, 0x60); // ADD [R12+96],R9
             Jump(link);
         }
 

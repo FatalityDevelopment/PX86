@@ -248,6 +248,7 @@ internal sealed partial class FatxFolderDisk : IDisposable
         foreach (var v in volumes) v.Dispose();
         configFile?.Dispose();
         foreach (CacheStore store in cacheStores) store.Dispose();
+        foreach (DiscSource disc in discs) disc.Dispose();
         folderLock.Dispose();
     }
     // The open store of a title's state folder. Each stays open: the mounted partitions may
@@ -259,6 +260,17 @@ internal sealed partial class FatxFolderDisk : IDisposable
             if (string.Equals(store.Folder, folder, StringComparison.OrdinalIgnoreCase)) return store;
         var next = new CacheStore(folder);
         cacheStores.Add(next);
+        return next;
+    }
+
+    // Discs that stores read clusters from. They stay open for as long as the stores.
+    private readonly List<DiscSource> discs = new();
+    internal DiscSource Disc(string path, UInt128 identity, Func<List<(long, long)>> files)
+    {
+        foreach (DiscSource disc in discs)
+            if (disc.Identity == identity && string.Equals(disc.Path, path, StringComparison.OrdinalIgnoreCase)) return disc;
+        var next = new DiscSource(path, identity, files());
+        discs.Add(next);
         return next;
     }
 

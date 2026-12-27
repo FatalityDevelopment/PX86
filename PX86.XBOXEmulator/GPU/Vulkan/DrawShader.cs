@@ -25,7 +25,10 @@ namespace PX86.XBOXEmulator.GPU
                 LoadKelvinShader("Kelvin.frag.spv", out kelvinFragmentShaders[0]) < 0 ||
                 LoadKelvinShader("KelvinSampled.frag.spv", out kelvinFragmentShaders[1]) < 0 ||
                 LoadKelvinShader("KelvinSampledNoDepth.frag.spv", out kelvinFragmentShaders[2]) < 0 ||
-                LoadKelvinShader("KelvinSampledUnchanged.frag.spv", out kelvinFragmentShaders[3]) < 0) return -2;
+                LoadKelvinShader("KelvinSampledUnchanged.frag.spv", out kelvinFragmentShaders[3]) < 0 ||
+                LoadKelvinShader("KelvinPlain.frag.spv", out kelvinFragmentShaders[4]) < 0 ||
+                LoadKelvinShader("KelvinPlainUnchanged.frag.spv", out kelvinFragmentShaders[5]) < 0 ||
+                LoadKelvinShader("KelvinPlainDepth.frag.spv", out kelvinFragmentShaders[6]) < 0) return -2;
             var info = new VkQueryPoolCreateInfo { queryType = VkQueryType.Occlusion, queryCount = (uint)kelvinQueryResults.Length };
             foreach (SurfaceSlot slot in surfaceSlots)
             {

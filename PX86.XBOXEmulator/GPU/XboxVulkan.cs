@@ -243,6 +243,7 @@ namespace PX86.XBOXEmulator.GPU
             // close a fence segment of the open batch instead (same completion
             // model, no batch boundary); see NV2A.CloseReleaseSegment.
             if (status >= 0 && (gpu.ReleasesPending || gpu.GraphNotifySubmissionPending) && !gpu.CloseReleaseSegment()) status = HandOff();
+            if (status >= 0 && gpu.CutOpenBatch()) signal.Set();
             if (start != 0) Interlocked.Add(ref fifoTicks, Stopwatch.GetTimestamp() - start);
             if (status < 0 && gpu.FIFOError.Length != 0) ErrorContext = gpu.FIFOError;
             return status < 0 ? status : 0;
@@ -382,7 +383,7 @@ namespace PX86.XBOXEmulator.GPU
                     // Idle retirement polling only while GPU work is outstanding.
                     // Batch, field and synchronization requests wake us immediately.
                     if (Volatile.Read(ref command) == 0 &&
-                        (!presentationActive || (Volatile.Read(ref queued[consumer]) == 0 && NextBatch == null &&
+                        (!presentationActive || (Volatile.Read(ref queued[consumer]) == 0 && NextBatch == null && !PartReady &&
                         Volatile.Read(ref syncRequest) == 0)))
                     {
                         if (SurfaceGPUPending || slotTimeline[0] != 0 || slotTimeline[1] != 0) signal.WaitOne(1);
@@ -436,6 +437,7 @@ namespace PX86.XBOXEmulator.GPU
                             else if (request is 2 or 5) DestroySwapchain();
                         }
                         if (request == 5) gpu.DiscardPendingSurfaceTransfers();
+                        ClearPartResults();
                         DiscardAttachmentCache();
                         Array.Clear(queued);
                         Array.Clear(queuedSequence);
@@ -459,14 +461,17 @@ namespace PX86.XBOXEmulator.GPU
                     while (status >= 0 && Volatile.Read(ref command) == 0 && running)
                     {
                         NV2A.DecodedBatch? batch = NextBatch;
+                        // A field captured before the open batch began goes first: read after the part.
+                        bool part = batch == null && PartReady;
                         bool field = Volatile.Read(ref queued[consumer]) != 0;
+                        if (field && batch == null) batch = NextBatch; // handed off together with the field
                         if (field && (batch == null || queuedSequence[consumer] < batch.Sequence))
                         {
                             status = PresentQueuedField();
                             continue;
                         }
-                        if (batch == null) break;
-                        status = ExecuteBatch(batch);
+                        if (batch == null && !part) break;
+                        status = batch != null ? ExecuteBatch(batch) : ExecutePart();
                     }
                     if (status >= 0) status = CollectSurfaceSlots();
                     if (status >= 0) status = CollectPresentedSlots();
@@ -477,7 +482,9 @@ namespace PX86.XBOXEmulator.GPU
                     if (status >= 0 && Volatile.Read(ref syncRequest) != 0 && NextBatch == null && Volatile.Read(ref command) == 0)
                     {
                         Volatile.Write(ref syncRequest, 0);
-                        if (SurfaceGPUPending) status = SpinSurfaceGPU(surfaceSlots[surfaceRetire].Timeline);
+                        int oldest = surfaceRetire;
+                        while (surfaceSlots[oldest].State == 1 && surfaceSlots[oldest].Part) oldest = (oldest + 1) % NV2A.SurfaceSlots;
+                        if (surfaceSlots[oldest].State == 1) status = SpinSurfaceGPU(surfaceSlots[oldest].Timeline);
                         batchRetired.Set();
                     }
                     if (Volatile.Read(ref command) != 0 || Volatile.Read(ref queued[consumer]) != 0 || NextBatch != null) signal.Set();

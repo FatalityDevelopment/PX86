@@ -21,8 +21,9 @@ namespace PX86.XBOXEmulator.GPU
     // the batch writes (render to texture, shadow maps) is decoded in command
     // order (above native size only) at the draw that uses it, after the resolves the software sampler
     // would have observed, and again only after a later GPU write that
-    // overlaps its memory. Volume and 16-bit luminance textures keep the
-    // software sampler.
+    // overlaps its memory. A volume texture keeps its slices as layers and the
+    // shader filters them (ExactVolumeType); 16-bit luminance textures and other
+    // volumes keep the software sampler.
     public sealed unsafe partial class XboxVulkan
     {
         // Texture/sampler pairs one batch can bind (KelvinFragment.glsl declares
@@ -71,7 +72,7 @@ namespace PX86.XBOXEmulator.GPU
         private ulong textureCacheBytes;
         private const ulong TextureCacheBudget = 512ul << 20;
         private readonly record struct TextureKey(uint Address, uint Length, uint Type, uint Width, uint Height,
-            uint Pitch, uint Levels, uint FaceStride, uint Palette, uint PaletteEntries);
+            uint Depth, uint Pitch, uint Levels, uint FaceStride, uint Palette, uint PaletteEntries);
         private struct BatchDecode
         {
             internal DecodedImage Image;
@@ -300,6 +301,10 @@ namespace PX86.XBOXEmulator.GPU
             return ((((linearMin ? 1 : 0) * 2 + (linearMag ? 1 : 0)) * 2 + (linearMip ? 1 : 0)) * 3 + Address(u)) * 3 + Address(v);
         }
 
+        // Formats whose channels RGBA16 holds exactly (1, 4 and 8 bits).
+        private const uint MaximumSlices = 256;
+        private static bool ExactVolumeType(uint type) => type is 0x00 or 0x01 or 0x04 or 0x06 or 0x07 or 0x0B or 0x19 or 0x1A or 0x3A or 0x3B or 0x3C;
+
         // Worker, before recording: choose the decoded textures of this batch.
         private void PrepareDecodedTextures(ReadOnlySpan<NV2A.SurfaceTransfer> transfers, SurfaceSlot slot)
         {
@@ -334,10 +339,12 @@ namespace PX86.XBOXEmulator.GPU
                     if (mode is 0 or 4 or 5 or 10 or 17 || (words[registers + 0x19CC / 4 + stage] & 0x40000000) == 0) continue;
                     int e = start + NV2A.DrawTextures + stage * 16;
                     uint type = words[e + 4], length = words[e + 5], width = words[e + 1], height = words[e + 2], pitch = words[e + 3];
-                    if (length == 0 || type is >= 0x32 and <= 0x36 || words[e + 15] != 0 || words[e + 10] != 1 ||
+                    if (length == 0 || type is >= 0x32 and <= 0x36 || words[e + 15] != 0 ||
                         width == 0 || height == 0 || width > 4096 || height > 4096) continue;
                     bool depth = type is >= 0x2A and <= 0x31;
                     bool cube = words[e + 11] != 0;
+                    uint slices = words[e + 10];
+                    if (slices != 1 && (slices is 0 or > MaximumSlices || cube || pitch != 0 || !ExactVolumeType(type))) continue;
                     uint address = words[registers + 0x19BC / 4 + stage], u = cube ? 3 : address & 7, v = cube ? 3 : (address >> 8) & 7;
                     bool ordered = OverlapsBatchWrites(words[e], length) || OverlapsBatchWrites(words[e + 8], words[e + 9] * 4);
                     // A texture the batch writes is decoded at its use only above
@@ -356,9 +363,10 @@ namespace PX86.XBOXEmulator.GPU
                     // software sampler's taps (the shader's decodedBorder).
                     if (depth && !depthDecodeLinear && (linearMin || linearMag || (mipmapped && minFilter is 5 or 6))) continue;
                     int sampler = DecodedSamplerIndex(linearMin, linearMag, mipmapped && minFilter is 5 or 6, u, v);
+                    if (slices != 1 && storedLevels > (uint)BitOperations.Log2(Math.Max(width, height)) + 1) continue;
                     uint levels = pitch != 0 ? 1 : Math.Min(storedLevels, (uint)BitOperations.Log2(Math.Max(width, height)) + 1);
-                    uint layers = cube ? 6u : 1u;
-                    var key = new TextureKey(words[e], length, type, width, height, pitch, levels, words[e + 11], words[e + 8], words[e + 9]);
+                    uint layers = cube ? 6u : slices;
+                    var key = new TextureKey(words[e], length, type, width, height, slices, pitch, levels, words[e + 11], words[e + 8], words[e + 9]);
                     if (!batchDecodeIndex.TryGetValue(key, out int texture))
                     {
                         // No descriptor entry left for a new texture: the draw uses the software sampler.

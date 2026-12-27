@@ -11,15 +11,68 @@ namespace PX86.XBOXEmulator.CPU
             internal uint Physical;
         }
 
-        private static readonly ScannedInstruction[] decoded = new ScannedInstruction[DefaultLinearScanLimit];
-        private static readonly uint[] instructionPC = new uint[DefaultLinearScanLimit];
+        private static ScannedInstruction[] decoded = new ScannedInstruction[DefaultLinearScanLimit], scanDecoded = new ScannedInstruction[DefaultLinearScanLimit];
+        private static uint[] instructionPC = new uint[DefaultLinearScanLimit], scanPC = new uint[DefaultLinearScanLimit];
         private static readonly uint[] sourceBytes = new uint[DefaultLinearScanLimit * Assembly.MaximumLength];
         private static readonly uint[] pendingTargets = new uint[DefaultLinearScanLimit * 2 + 1];
         private static readonly bool[] sectionStarts = new bool[DefaultLinearScanLimit];
         private static int pendingCount, retainedCount, byteCount;
         // Compiler-only sets, reused for each scan. No generated-code lookup.
-        private static readonly HashSet<uint> scannedPCs = new(DefaultLinearScanLimit);
-        private static readonly HashSet<uint> queuedPCs = new(DefaultLinearScanLimit * 2 + 1);
+        private static readonly AddressSet scannedPCs = new(), queuedPCs = new();
+
+        // Addresses of the head's page as bits by page offset, the rest in a set.
+        private sealed class AddressSet
+        {
+            internal readonly ulong[] Bits = new ulong[64];
+            private readonly HashSet<uint> others = new();
+            private uint page;
+            internal void Clear(uint pc) { page = pc >> 12; Array.Clear(Bits); if (others.Count != 0) others.Clear(); }
+            internal bool Contains(uint pc) => pc >> 12 == page
+                ? (Bits[(pc & 4095) >> 6] >> (int)(pc & 63) & 1) != 0 : others.Contains(pc);
+            internal bool Add(uint pc)
+            {
+                if (pc >> 12 != page) return others.Add(pc);
+                ref ulong word = ref Bits[(pc & 4095) >> 6];
+                ulong bit = 1ul << (int)(pc & 63);
+                if ((word & bit) != 0) return false;
+                word |= bit;
+                return true;
+            }
+        }
+
+        // Index of a scanned instruction by its page offset. A paged graph lies
+        // in one page; another may hold several instructions with one offset.
+        private static readonly ushort[] pageIndex = new ushort[4096];
+        private static bool onePage;
+        internal static int IndexOf(uint pc)
+        {
+            int index = pageIndex[pc & 4095];
+            if (index < retainedCount && instructionPC[index] == pc) return index;
+            return onePage ? -1 : Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+        }
+
+        private static void SortScan()
+        {
+            if (!onePage)
+            {
+                Array.Sort(instructionPC, decoded, 0, retainedCount);
+                for (int i = 0; i < retainedCount; i++) pageIndex[instructionPC[i] & 4095] = (ushort)i;
+                return;
+            }
+            uint[] fromPC = instructionPC; ScannedInstruction[] from = decoded;
+            uint[] toPC = scanPC; ScannedInstruction[] to = scanDecoded;
+            for (int i = 0; i < retainedCount; i++) pageIndex[fromPC[i] & 4095] = (ushort)i;
+            int n = 0;
+            for (int word = 0; word < 64; word++)
+                for (ulong left = scannedPCs.Bits[word]; left != 0; left &= left - 1)
+                {
+                    int offset = (word << 6) + System.Numerics.BitOperations.TrailingZeroCount(left);
+                    int source = pageIndex[offset];
+                    toPC[n] = fromPC[source]; to[n] = from[source];
+                    pageIndex[offset] = (ushort)n++;
+                }
+            instructionPC = toPC; decoded = to; scanPC = fromPC; scanDecoded = from;
+        }
 
         private static void QueueTarget(uint target)
         {
@@ -33,7 +86,8 @@ namespace PX86.XBOXEmulator.CPU
         {
             retainedCount = byteCount = pendingCount = 0;
             hookHead = false;
-            scannedPCs.Clear(); queuedPCs.Clear();
+            scannedPCs.Clear(pc); queuedPCs.Clear(pc);
+            onePage = cpu.Paging;
             uint headBase = 0;
             bool headROM = false;
             QueueTarget(pc);
@@ -148,14 +202,14 @@ namespace PX86.XBOXEmulator.CPU
             state->PageFaultCode = -1;
             if (retainedCount == 0)
                 return Error($"Xbox instruction fetch unavailable at {pc:X8}.");
-            Array.Sort(instructionPC, decoded, 0, retainedCount);
+            SortScan();
             Array.Clear(sectionStarts, 0, retainedCount);
             sectionStarts[0] = true;
-            int head = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+            int head = IndexOf(pc);
             sectionStarts[head] = true;
             for (int i = 0; i < retainedCount; i++)
             {
-                Assembly.ICacheEntry op = decoded[i].Instruction;
+                ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
                 uint next = cpu.NextPC(instructionPC[i], op.Length);
                 // REP and port I/O can resume at the same instruction. Give
                 // those edges a native entry even if reached by fallthrough.
@@ -168,12 +222,12 @@ namespace PX86.XBOXEmulator.CPU
                     sectionStarts[i + 1] = true;
                 if (!tail && (DirectBranch(op) || DirectCall(op)))
                 {
-                    int target = Array.BinarySearch(instructionPC, 0, retainedCount, cpu.BranchPC(instructionPC[i], op));
+                    int target = IndexOf(cpu.BranchPC(instructionPC[i], op));
                     if (target >= 0)
                         sectionStarts[target] = true;
                     if (DirectCall(op))
                     {
-                        target = Array.BinarySearch(instructionPC, 0, retainedCount, next);
+                        target = IndexOf(next);
                         if (target >= 0)
                             sectionStarts[target] = true;
                     }

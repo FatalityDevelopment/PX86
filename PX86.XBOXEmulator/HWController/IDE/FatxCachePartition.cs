@@ -176,15 +176,56 @@ internal sealed partial class FatxFolderDisk
             var clusters = new List<int>();
             for (int n = 1; n <= clusterCount; n++)
                 if (written[n] || overlay.ContainsKey(n) || stored.ContainsKey(n) || based && Fat(n) != 0) clusters.Add(n);
+            Collect(clusters, store);
             w.Write(clusters.Count);
             foreach (int n in clusters)
             {
-                if (!stored.TryGetValue(n, out CacheStore.Chunk? chunk) || chunk.Store != store)
+                UInt128 hash = stored[n].Hash;
+                w.Write(n); w.Write((ulong)hash); w.Write((ulong)(hash >> 64));
+            }
+        }
+        // Every cluster ends up in the store. Whole chains, in file order: a file copied from the
+        // disc is found by its first cluster, and the others follow it there.
+        private void Collect(List<int> clusters, CacheStore store)
+        {
+            var left = new BitArray(clusterCount + 1);
+            var continued = new BitArray(clusterCount + 1);
+            foreach (int n in clusters) left[n] = true;
+            foreach (int n in clusters)
+                if (Fat(n) is uint next && next > 0 && next <= clusterCount) continued[(int)next] = true;
+            foreach (int n in clusters) if (!continued[n]) CollectChain(n, left, store);
+            foreach (int n in clusters) if (left[n]) CollectChain(n, left, store);
+        }
+        private void CollectChain(int cluster, BitArray left, CacheStore store)
+        {
+            long file = -1; // where the disc file starts that this one follows
+            int misses = 0;
+            for (long offset = 0; left[cluster]; offset += ClusterSize)
+            {
+                left[cluster] = false;
+                uint next = Fat(cluster);
+                bool last = next == 0 || next > clusterCount || !left[(int)next];
+                bool known = stored.TryGetValue(cluster, out CacheStore.Chunk? chunk) && chunk.Store == store;
+                if (known && chunk!.OnDisc) { file = chunk.Position - offset; misses = 0; }
+                else if (!known || !chunk!.Sought && store.Disc != null)
                 {
-                    ReadCluster(n, 0, clusterBuffer);
-                    stored[n] = chunk = store.Add(clusterBuffer);
+                    ReadCluster(cluster, 0, clusterBuffer);
+                    long position = -1;
+                    if (store.Disc is DiscSource disc && clusterBuffer.AsSpan().ContainsAnyExcept((byte)0))
+                    {
+                        if (file >= 0 && disc.Holds(file + offset, clusterBuffer)) position = file + offset;
+                        // Searched ever more rarely where a file is not a copy; the end of a copy differs by itself.
+                        else if ((misses & misses - 1) == 0 && (offset == 0 || !last) && disc.FindFile(clusterBuffer, offset) is long start && start >= 0)
+                        {
+                            file = start; position = start + offset;
+                        }
+                        misses = position < 0 ? misses + 1 : 0;
+                    }
+                    if (known) store.Settle(chunk!, position);
+                    else stored[cluster] = store.Add(clusterBuffer, position);
                 }
-                w.Write(n); w.Write((ulong)chunk.Hash); w.Write((ulong)(chunk.Hash >> 64));
+                if (last) return;
+                cluster = (int)next;
             }
         }
         // A title that had not touched the partition finds it as it is.

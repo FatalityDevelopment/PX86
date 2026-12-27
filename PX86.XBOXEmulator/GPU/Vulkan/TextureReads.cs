@@ -38,7 +38,7 @@ namespace PX86.XBOXEmulator.GPU
             }
             if (lo < surfaceWriteRanges.Count && surfaceWriteRanges[lo].Start < end) return address;
             uint size = end - first;
-            if (textureCopyCount == textureCopies.Length || (ulong)textureReadTail + size > NV2A.DrawDataWords * 4ul) return address;
+            if (textureCopyCount == textureCopies.Length || (ulong)textureReadTail + size > NV2A.DrawDataLimit * 4ul) return address;
             cached = textureReadTail;
             textureCopies[textureCopyCount++] = new VkBufferCopy { srcOffset = first, dstOffset = cached, size = size };
             textureReadOffsets.Add(key, cached);

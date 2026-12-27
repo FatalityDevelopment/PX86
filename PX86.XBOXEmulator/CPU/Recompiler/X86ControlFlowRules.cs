@@ -121,15 +121,31 @@ namespace PX86.XBOXEmulator.CPU
             Dictionary<uint, IdleLoop>? loops = null;
             for (int back = 0; back < retainedCount; back++)
             {
-                Assembly.ICacheEntry op = decoded[back].Instruction;
+                ref readonly Assembly.ICacheEntry op = ref decoded[back].Instruction;
                 if (!(op.Index == Op.ASM_JCC || op.Index == Op.ASM_JMP && op.HasModRM == 0)) continue;
-                int head = Array.BinarySearch(instructionPC, 0, retainedCount, cpu.BranchPC(instructionPC[back], op));
-                if (head < 0 || IdleLoopPath(head, back, out List<bool> stayTaken) is not List<int> path) continue;
+                int head = IndexOf(cpu.BranchPC(instructionPC[back], op));
+                if (head < 0 || !IdleLoopPossible(head, back) || IdleLoopPath(head, back, out List<bool> stayTaken) is not List<int> path) continue;
                 IdleLoop? loop = AnalyzeIdleLoop(path, stayTaken);
                 if (loop == null) continue;
                 (loops ??= new())[instructionPC[back]] = loop;
             }
             return loops;
+        }
+
+        // Every path starts with the instructions up to the first branch, so
+        // one that AnalyzeIdleLoop never accepts there settles it.
+        private static bool IdleLoopPossible(int head, int back)
+        {
+            for (int i = head; ; i++)
+            {
+                ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
+                if (op.Lock != 0 || op.Segment != 0 || op.AddressSize != 32) return false;
+                if (op.Index is Op.ASM_JMP or Op.ASM_JCC) return true;
+                if (op.Index is not (Op.ASM_CMP or Op.ASM_TEST) && (op.WritesMemory != 0 ||
+                    op.Index is not (Op.ASM_MOV or Op.ASM_MOVZX or Op.ASM_NOP or Op.ASM_STI or Op.ASM_CLI))) return false;
+                if (i == back) return true;
+                if (i + 1 >= retainedCount || instructionPC[i + 1] != cpu.NextPC(instructionPC[i], op.Length)) return false;
+            }
         }
 
         // The path from head to back: direct jumps are followed, each
@@ -156,13 +172,13 @@ namespace PX86.XBOXEmulator.CPU
             if (path.Count >= 24 || path.Contains(i)) return false;
             path.Add(i); stayTaken.Add(false);
             if (i == back) return true;
-            Assembly.ICacheEntry op = decoded[i].Instruction;
+            ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
             uint next = cpu.NextPC(instructionPC[i], op.Length);
             int fall = i + 1 < retainedCount && instructionPC[i + 1] == next ? i + 1 : -1;
             if (op.Index is Op.ASM_JMP or Op.ASM_JCC)
             {
                 if (op.HasModRM != 0) { path.RemoveAt(path.Count - 1); stayTaken.RemoveAt(stayTaken.Count - 1); return false; }
-                int taken = Array.BinarySearch(instructionPC, 0, retainedCount, cpu.BranchPC(instructionPC[i], op));
+                int taken = IndexOf(cpu.BranchPC(instructionPC[i], op));
                 if (taken >= 0)
                 {
                     stayTaken[^1] = true;

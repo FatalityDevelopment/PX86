@@ -26,8 +26,45 @@ namespace PX86.XBOXEmulator.CPU
         // newest few, so the compiler-miss lookup stays bounded.
         private const int SectionVersions = 8;
         private readonly record struct SectionKey(uint PC, uint Physical, uint Mode, uint FP);
-        private readonly record struct SharedSection(SharedCFG Graph, nint Entry, Assembly.ICacheEntry Instruction, int Prefix);
-        private static readonly Dictionary<SectionKey, List<SharedSection>> sharedSections = new();
+        // The versions of a key are linked, newest first; 0 ends the chain.
+        private struct SharedSection { internal SharedCFG Graph; internal nint Entry; internal int Prefix, Next; }
+        private static readonly Dictionary<SectionKey, int> sharedSections = new(1 << 17);
+        private static SharedSection[] sectionPool = new SharedSection[1 << 17];
+        private static int sectionsUsed = 1, freeSection;
+        private static void ForgetSections()
+        {
+            sharedSections.Clear();
+            Array.Clear(sectionPool, 0, sectionsUsed);
+            sectionsUsed = 1; freeSection = 0;
+        }
+        private static int AllocateSection()
+        {
+            int index = freeSection;
+            if (index != 0) { freeSection = sectionPool[index].Next; return index; }
+            if (sectionsUsed == sectionPool.Length) Array.Resize(ref sectionPool, sectionPool.Length * 2);
+            return sectionsUsed++;
+        }
+        private static void AddSection(in SectionKey key, SharedCFG graph, nint entry, int prefix)
+        {
+            ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(sharedSections, key, out _);
+            int kept = 0, previous = 0;
+            for (int i = head; i != 0;)
+            {
+                SharedCFG other = sectionPool[i].Graph;
+                int next = sectionPool[i].Next;
+                if (other == graph || other.SameContent(graph) || kept == SectionVersions - 1)
+                {
+                    if (previous == 0) head = next; else sectionPool[previous].Next = next;
+                    sectionPool[i] = new SharedSection { Graph = null!, Next = freeSection };
+                    freeSection = i;
+                }
+                else { kept++; previous = i; }
+                i = next;
+            }
+            int added = AllocateSection();
+            sectionPool[added] = new SharedSection { Graph = graph, Entry = entry, Prefix = prefix, Next = head };
+            head = added;
+        }
 
         // Compiler-only retained entries. Unpublishing an instruction head is
         // necessary when its assumptions change; it does not erase the code
@@ -49,12 +86,12 @@ namespace PX86.XBOXEmulator.CPU
             bool found = false;
             for (int pass = 0; pass < 2 && !found; pass++)
             {
-                if (!sharedSections.TryGetValue(new(pc, physical, mode, pass == 0 ? fp : uint.MaxValue), out var versions))
+                if (!sharedSections.TryGetValue(new(pc, physical, mode, pass == 0 ? fp : uint.MaxValue), out int version))
                     continue;
                 if (!captured) { CaptureTailContext(context); captured = true; }
-                for (int i = versions.Count - 1; i >= 0; i--)
+                for (; version != 0; version = sectionPool[version].Next)
                 {
-                    SharedSection candidate = versions[i];
+                    ref readonly SharedSection candidate = ref sectionPool[version];
                     SharedCFG cached = candidate.Graph;
                     if (context[2] != cached.Context[2]) continue;
                     bool matches = true;
@@ -194,12 +231,7 @@ namespace PX86.XBOXEmulator.CPU
                 {
                     SectionKey key = new(instructionPC[i], decoded[i].Physical, cpu.CR0 & 0x80000001u,
                         dep.FP ? (cpu.CR0 & 14) | (cpu.CR4 & 0x200) : uint.MaxValue);
-                    if (!sharedSections.TryGetValue(key, out var versions))
-                        sharedSections.Add(key, versions = new());
-                    for (int v = versions.Count - 1; v >= 0; v--)
-                        if (versions[v].Graph == graph || versions[v].Graph.SameContent(graph)) versions.RemoveAt(v);
-                    if (versions.Count >= SectionVersions) versions.RemoveAt(0);
-                    versions.Add(new(graph, arena + emitter.CFGSectionAddress(i), decoded[i].Instruction, emitter.CFGPrefix(i)));
+                    AddSection(key, graph, arena + emitter.CFGSectionAddress(i), emitter.CFGPrefix(i));
                 }
         }
 
@@ -396,7 +428,7 @@ namespace PX86.XBOXEmulator.CPU
                 emitter.HeadSlot = (nint)AllocateHead(sourceBytes[0]);
                 emitter.BlockEntry = arena + offset;
             }
-            int head = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+            int head = IndexOf(pc);
             // Emit the actual head first, then the other CFG sections. No
             // trampoline at the native entry and no runtime CFG dispatcher.
             EmitSections(emitter, head, retainedCount, tail, split);
@@ -404,49 +436,11 @@ namespace PX86.XBOXEmulator.CPU
             emitter.EndSection(); // cold exits follow all hot CFG sections
             emitter.PatchCFG();
             emitter.CompactBranches();
+            emitter.FinishReturnSites();
             return emitter;
         }
 
-        private static readonly int[] groupRole = new int[DefaultLinearScanLimit], groupMin = new int[DefaultLinearScanLimit], groupMax = new int[DefaultLinearScanLimit];
-        private static readonly bool[] groupWrite = new bool[DefaultLinearScanLimit];
-        // Memory groups of one section (X64Emitter.GroupRole): runs of
-        // candidates on the same base register, ended by an instruction that
-        // writes it, spanning at most 1 KiB of displacements.
-        private static void PlanMemoryGroups(X64Emitter emitter, int start, int stop)
-        {
-            Array.Clear(groupRole, start, stop - start);
-            for (int i = start; i < stop;)
-            {
-                if (!emitter.GroupCandidate(decoded[i].Instruction, out int baseRegister, out int displacement, out int size, out int written))
-                { i++; continue; }
-                int last = i, low = displacement, high = displacement + size;
-                bool write = decoded[i].Instruction.WritesMemory != 0;
-                while (written != baseRegister)
-                {
-                    // Register-only instructions that keep the base may lie between members.
-                    int next = last + 1;
-                    while (next < stop && X64Emitter.GroupTransparent(decoded[next].Instruction, out int between) && between != baseRegister) next++;
-                    if (next >= stop ||
-                        !emitter.GroupCandidate(decoded[next].Instruction, out int nextBase, out int nextDisplacement, out int nextSize, out int nextWritten) ||
-                        nextBase != baseRegister ||
-                        Math.Max(high, nextDisplacement + nextSize) - Math.Min(low, nextDisplacement) > 1024) break;
-                    for (int k = last + 1; k < next; k++) groupRole[k] = 3;
-                    last = next;
-                    groupRole[last] = 2;
-                    low = Math.Min(low, nextDisplacement); high = Math.Max(high, nextDisplacement + nextSize);
-                    write |= decoded[last].Instruction.WritesMemory != 0;
-                    written = nextWritten;
-                }
-                if (last > i)
-                {
-                    groupRole[i] = 1;
-                    for (int k = i; k <= last; k++) groupWrite[k] = write;
-                    groupMin[i] = low - displacement; groupMax[i] = high - displacement;
-                }
-                i = last + 1;
-            }
-        }
-
+        private static readonly bool[] trackLater = new bool[DefaultLinearScanLimit];
         private static void EmitSections(X64Emitter emitter, int start, int end, bool tail, bool split)
         {
             while (start < end)
@@ -476,20 +470,39 @@ namespace PX86.XBOXEmulator.CPU
                     continue;
                 }
                 if (!tail && !split) PlanMemoryGroups(emitter, start, stop);
-                else Array.Clear(groupRole, start, stop - start);
+                else { Array.Fill(groupEnd, -1, start, stop - start); Array.Clear(groupNoEntry, start, stop - start); }
+                bool later = false;
+                for (int i = stop - 1; i >= start; i--)
+                {
+                    ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
+                    trackLater[i] = later;
+                    later = !tail && !split && emitter.PassesFPTrack(op) && (later || X64Emitter.TracksFP(op));
+                }
+                int groupOpen = -1, tailFrom = 0;
                 for (int i = start; i < stop; i++)
                 {
-                    // A group member reuses state from the previous instruction:
-                    // never an interior entry.
-                    if (i != start && groupRole[i] is not (2 or 3)) emitter.MarkCFGInstruction(i, i - start);
-                    emitter.GroupRole = groupRole[i] is 1 or 2 ? groupRole[i] : 0; emitter.GroupWrite = groupWrite[i];
-                    if (groupRole[i] == 1) { emitter.GroupRelMin = groupMin[i]; emitter.GroupRelMax = groupMax[i]; }
+                    // Inside a group R13 is in use: never an interior entry.
+                    if (i != start && i > groupOpen && !groupNoEntry[i]) emitter.MarkCFGInstruction(i, i - start);
+                    if (groupEnd[i] >= 0)
+                    {
+                        if (i > groupOpen)
+                        {
+                            groupOpen = groupEnd[i];
+                            tailFrom = emitter.GroupTail.Count;
+                            RecordGroupTail(emitter, i, groupOpen, stop);
+                            emitter.BeginGroup();
+                        }
+                        else tailFrom += 1 + decoded[i].Instruction.Length;
+                        emitter.Slots = groupSlots[i];
+                        emitter.GroupTailOffset = tailFrom; emitter.GroupTailCount = groupOpen - i;
+                    }
+                    emitter.TrackLater = trackLater[i];
                     emitter.FlagsLiveIn = flagsLiveIn[i] != 0;
                     emitter.HasSectionSuccessor = i + 1 < stop;
                     emitter.InlineConditionalFallthrough = i + 1 < stop && ConditionalBranch(decoded[i].Instruction);
                     // Retirement prefixes belong to this native entry, never to the sorted CFG.
                     emitter.Instruction(decoded[i].Instruction, instructionPC[i], i - start);
-                    emitter.GroupRole = 0;
+                    if (i == groupOpen) { emitter.EndGroup(); emitter.Slots = default; emitter.GroupTailCount = 0; }
                 }
                 Assembly.ICacheEntry last = decoded[stop - 1].Instruction;
                 if (!X64Emitter.Terminal(last))

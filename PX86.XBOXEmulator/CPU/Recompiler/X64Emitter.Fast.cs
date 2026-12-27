@@ -28,7 +28,9 @@ namespace PX86.XBOXEmulator.CPU
         // hold the same guest flags there. Address arithmetic (LEA/MOV) keeps
         // it; any other code or a label (a jump target) ends it.
         private int r11SyncedAt = -1;
-        private void PackFlags() { if (!flagsInR11) SaveFlags(); }
+        private void PackFlags(bool free = false) { if (!flagsInR11) SaveFlags(free); }
+        // The current instruction keeps a value in R10 across an operand lookup.
+        private bool keepR10;
         // R11 = OF in bit 0, LAHF image in bits 8-15 (CF 8, PF 10, ZF 14, SF 15).
         // Conditions on one flag (or CF|ZF) test those bits; the signed
         // comparisons (SF != OF) return 0 and go through host RFLAGS.
@@ -45,13 +47,7 @@ namespace PX86.XBOXEmulator.CPU
             return Jcc((condition & 1) != 0 ? 4 : 5); // TEST leaves R11 the only guest flag copy
         }
         internal int GuestJcc(int condition) => flagsInR11 && R11ConditionMask(condition) != 0 ? R11Jcc(condition) : Jcc(condition);
-        private static bool FlagTransparent(int index) =>
-            Emitters[index] == (NativeEmitter)Emitx86_Encoding || Emitters[index] == (NativeEmitter)Emitx86_PUSH ||
-            Emitters[index] == (NativeEmitter)Emitx86_POP || Emitters[index] == (NativeEmitter)Emitx86_LEA ||
-            Emitters[index] == (NativeEmitter)Emitx86_NOP || Emitters[index] == (NativeEmitter)Emitx86_BSWAP ||
-            Emitters[index] == (NativeEmitter)Emitx86_CALL || Emitters[index] == (NativeEmitter)Emitx86_RET ||
-            Emitters[index] == (NativeEmitter)Emitx86_JMP || Emitters[index] == (NativeEmitter)Emitx86_LEAVE ||
-            (FloatingPointOperation(index) && index is not (Op.ASM_FXSAVE or Op.ASM_FXRSTOR));
+        private static bool FlagTransparent(int index) => (EmitterKinds[index] & KindTransparent) != 0;
 
         // Instruction boundary bookkeeping for the R11 state.
         private void FlagsBefore(in Assembly.ICacheEntry op)
@@ -91,14 +87,14 @@ namespace PX86.XBOXEmulator.CPU
         // the instruction at Start; only an operand that cannot be fast-mapped
         // (device, page crossing, code, watched or GPU page, fault) needs the
         // complete checked copy, which is emitted on its first use.
-        private readonly record struct FastOperand((int Miss, int Misalign, bool Write)[] Lookups, int Start, int Resume, bool Live, bool Resave,
-            Assembly.ICacheEntry Op, uint PC, int Retired, EmitterContext Context, int Role);
+        private readonly record struct FastOperand(int FirstLookup, int Lookups, int Start, int Resume, bool Live, bool Resave,
+            Assembly.ICacheEntry Op, uint PC, int Retired, EmitterContext Context, int Tail, int TailCount, uint TrackPC, uint Track);
         // Position of the current instruction's first native byte.
         private int instructionStart;
         // Per fast instruction, in the block's cold data (rel32 fields are
         // relative to their own end). Slow holds CPU.SlowEmit until the checked
         // copy exists.
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 72)]
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 88)]
         internal struct SlowDescriptor
         {
             [System.Runtime.InteropServices.FieldOffset(0)] internal nint Slow;
@@ -109,11 +105,18 @@ namespace PX86.XBOXEmulator.CPU
             [System.Runtime.InteropServices.FieldOffset(24)] internal uint Flags;
             [System.Runtime.InteropServices.FieldOffset(28)] internal int FPChecked;
             [System.Runtime.InteropServices.FieldOffset(32)] internal fixed byte Op[40];
+            // The rest of a memory group: per instruction its length and flags, then its bytes.
+            [System.Runtime.InteropServices.FieldOffset(72)] internal int Tail;
+            [System.Runtime.InteropServices.FieldOffset(76)] internal int TailCount;
+            [System.Runtime.InteropServices.FieldOffset(80)] internal uint TrackPC;
+            [System.Runtime.InteropServices.FieldOffset(84)] internal uint Track;
         }
-        private const uint SlowLive = 1, SlowResave = 2, SlowClearsBase = 4, SlowSuccessor = 8, SlowInlineFallthrough = 16,
+        private const uint SlowLive = 1, SlowResave = 2, SlowSuccessor = 8, SlowInlineFallthrough = 16,
             SlowFPActive = 32, SlowFlagsLive = 64;
-        private readonly List<FastOperand> coldFast = new();
-        private readonly List<(int Miss, int Misalign, bool Write)> fastLookups = new();
+        // Both grow until the block is done: descriptors refer to them by index.
+        private readonly List<FastOperand> coldFast;
+        private readonly List<(int Miss, int Misalign, bool WriteTable, bool Write)> fastLookups;
+        private int coldFastDone, firstLookup;
         private bool fastLive;
 
         private bool FastEnabled(int width) =>
@@ -126,7 +129,14 @@ namespace PX86.XBOXEmulator.CPU
             if (!FastEnabled(width)) return false;
             if (!cpu!.FirmwareMode) return true;
             int segment = CPU.SegmentIndex(op);
-            if (segment >= 4 || !cpu.SegmentUsable(op) || cpu.SegmentLimit(op) != uint.MaxValue || cpu.SegmentBase(op) != 0)
+            if (segment >= 4)
+            {
+                // FS/GS with a constant offset inside the limit: FastAddress adds the segment's current base.
+                if (!cpu.SegmentUsable(op) || !ConstantOffset(op, out uint offset) || (ulong)offset + (uint)width - 1 > cpu.SegmentLimit(op)) return false;
+                SegmentDependencies |= 1 << segment;
+                return true;
+            }
+            if (!cpu.SegmentUsable(op) || cpu.SegmentLimit(op) != uint.MaxValue || cpu.SegmentBase(op) != 0)
                 return false;
             SegmentDependencies |= 1 << segment;
             return true;
@@ -141,121 +151,46 @@ namespace PX86.XBOXEmulator.CPU
             return FastData(destination, width) && (op.Index != Assembly.OpIndexes.ASM_MOVS || FastData(op, width));
         }
 
+        // Absolute operand (no base or index register, flat 32-bit addressing).
+        private static bool ConstantOffset(in Assembly.ICacheEntry op, out uint offset)
+        {
+            offset = unchecked((uint)op.Displacement);
+            return op.Memory != 0 && op.AddressSize == 32 && op.Index is not (Op.ASM_MOVS or Op.ASM_STOS or Op.ASM_LODS or Op.ASM_CMPS or Op.ASM_SCAS or Op.ASM_INS or Op.ASM_OUTS or Op.ASM_XLAT or Op.ASM_MASKMOVQ) &&
+                (op.HasModRM == 0 || op.HasSIB == 0 && op.Mod == 0 && op.Rm == 5);
+        }
+        private static bool ConstantAddress(in Assembly.ICacheEntry op, out uint address) =>
+            ConstantOffset(op, out address) && CPU.SegmentIndex(op) < 4;
+        // The linear address of an operand FastData accepted. MOV and LEA only.
+        private void FastAddress(in Assembly.ICacheEntry op)
+        {
+            int segment = cpu!.FirmwareMode ? CPU.SegmentIndex(op) : 0;
+            if (segment < 4) { EffectiveAddress(op); return; }
+            bool synced = Position == r11SyncedAt;
+            StateMem(0x8B, 9, 464 + segment * 16 + 4);
+            if (op.Displacement != 0) { Emit(0x45, 0x8D, 0x89); U32(unchecked((uint)op.Displacement)); } // LEA R9D,[R9+offset]
+            if (synced) r11SyncedAt = Position;
+        }
+
+        private void OperandLookup(int slot, int width, bool write, int alignMask = -1, int crossScratch = -1, uint? constant = null)
+        {
+            if (GroupRole(slot) == 1) GroupHeadLookup(write);
+            else FastLookup(width, write, alignMask, crossScratch, constant);
+        }
+        private void StackLookup(int slot, int push, int width, bool write)
+        {
+            SegmentDependencies |= 1 << 2;
+            if (GroupMember(slot)) return;
+            StackAddress(push);
+            OperandLookup(slot, width, write);
+        }
+
         // R9D = linear operand. On return the operand is [R15+R9]. A
         // misaligned operand (alignMask) or one crossing its page (checked in
         // crossScratch when given, else by natural alignment) takes the slow path.
-        // Absolute operand (no base or index register, flat 32-bit addressing).
-        private static bool ConstantAddress(in Assembly.ICacheEntry op, out uint address)
-        {
-            address = unchecked((uint)op.Displacement);
-            return op.Memory != 0 && op.AddressSize == 32 &&
-                (op.HasModRM == 0 || op.HasSIB == 0 && op.Mod == 0 && op.Rm == 5);
-        }
-
-        // Memory group (set by the compiler per instruction): consecutive plain
-        // integer operands with one base register and no index in a section.
-        // 1 = head: proves the group's whole displacement span lies in the
-        // page of its own operand, then looks the page up once (write table
-        // if any member stores). 2 = member: reuses that host bias in R15.
-        // Every slow path of a group instruction leaves R15 = 0, so later
-        // members take their own complete checked path. Members are never
-        // interior CFG entries (the compiler records no label for them).
-        internal int GroupRole;
-        internal int GroupRelMin, GroupRelMax;
-        internal bool GroupWrite;
-
-        // A memory-group candidate: Emitx86_Encoding's fast path on a plain
-        // [base+disp] operand (no index, flat segment), simple integer op.
-        // writtenRegister: the guest register the instruction writes, or -1.
-        internal bool GroupCandidate(in Assembly.ICacheEntry op, out int baseRegister, out int displacement, out int size, out int writtenRegister)
-        {
-            baseRegister = -1; displacement = 0; size = 0; writtenRegister = -1;
-            if (op.Memory == 0 || op.HasModRM == 0 || op.AddressSize != 32 || op.Lock != 0 || op.Repeat != 0) return false;
-            if (op.Index is not (Op.ASM_MOV or Op.ASM_MOVZX or Op.ASM_MOVSX or Op.ASM_ADD or Op.ASM_OR or Op.ASM_ADC or Op.ASM_SBB or
-                Op.ASM_AND or Op.ASM_SUB or Op.ASM_XOR or Op.ASM_CMP or Op.ASM_TEST or Op.ASM_INC or Op.ASM_DEC)) return false;
-            if (Emitters[op.Index] != (NativeEmitter)Emitx86_Encoding) return false;
-            size = MemoryWidth(op);
-            if (size is not (1 or 2 or 4)) return false;
-            if (op.HasSIB != 0)
-            {
-                if (op.SIBIndex != 4 || op.Mod == 0 && op.SIBBase == 5) return false;
-                baseRegister = op.SIBBase;
-            }
-            else
-            {
-                if (op.Mod == 0 && op.Rm == 5) return false;
-                baseRegister = op.Rm;
-            }
-            if (!FastEnabled(size) || !FastData(op, size)) return false;
-            displacement = op.Displacement;
-            byte code = op.Opcode;
-            bool toRegister = op.Index is Op.ASM_MOVZX or Op.ASM_MOVSX ||
-                op.Extended == 0 && (code is 0x8A or 0x8B || code < 0x40 && (code & 7) is 2 or 3 && (code & 0x38) != 0x38);
-            if (toRegister) writtenRegister = op.Width == 8 ? op.Reg & 3 : op.Reg;
-            return true;
-        }
-
-        // A register-only instruction that may sit between group members: its
-        // emission never touches R15 (plain ALU/MOV/LEA encodings). written:
-        // the guest register it writes, or -1.
-        internal static bool GroupTransparent(in Assembly.ICacheEntry op, out int written)
-        {
-            written = -1;
-            if (op.Memory != 0 || op.Lock != 0 || op.Repeat != 0) return false;
-            if (op.Index == Op.ASM_NOP) return Emitters[op.Index] == (NativeEmitter)Emitx86_NOP;
-            if (op.Index == Op.ASM_LEA) { written = op.Reg; return Emitters[op.Index] == (NativeEmitter)Emitx86_LEA; }
-            if (op.Index is not (Op.ASM_MOV or Op.ASM_MOVZX or Op.ASM_MOVSX or Op.ASM_ADD or Op.ASM_OR or Op.ASM_ADC or Op.ASM_SBB or
-                Op.ASM_AND or Op.ASM_SUB or Op.ASM_XOR or Op.ASM_CMP or Op.ASM_TEST or Op.ASM_INC or Op.ASM_DEC)) return false;
-            if (Emitters[op.Index] != (NativeEmitter)Emitx86_Encoding) return false;
-            if (op.Index is Op.ASM_CMP or Op.ASM_TEST) return true;
-            if (op.Index is Op.ASM_MOVZX or Op.ASM_MOVSX) { written = op.Reg; return true; }
-            byte code = op.Opcode;
-            if (op.HasModRM != 0)
-            {
-                if (op.Extended != 0) return false;
-                if (code < 0x40) written = (code & 2) != 0 ? op.Reg : op.Rm;
-                else if (code is 0x88 or 0x89 or (>= 0x80 and <= 0x83) or 0xC6 or 0xC7 or 0xFE or 0xFF) written = op.Rm;
-                else if (code is 0x8A or 0x8B) written = op.Reg;
-                else return false;
-                if (op.Width == 8) written &= 3;
-                return true;
-            }
-            if (code is >= 0x40 and <= 0x4F or >= 0xB8 and <= 0xBF) { written = code & 7; return true; }
-            if (code is >= 0xB0 and <= 0xB7) { written = code & 3; return true; }
-            if (code is 0x04 or 0x05 or 0x0C or 0x0D or 0x14 or 0x15 or 0x1C or 0x1D or 0x24 or 0x25 or 0x2C or 0x2D or 0x34 or 0x35)
-            { written = 0; return true; }
-            return false;
-        }
-
-        private void GroupHeadLookup()
-        {
-            if (FlagsLiveIn && !flagsInR11) { SaveFlags(); flagsInR11 = true; }
-            if (fastLookups.Count == 0) fastLive = flagsInR11;
-            // R10 = page offset + lowest member displacement: the span fits if
-            // (unsigned) R10 <= 4096 - span; a member before the page start
-            // wraps R10 and fails the same test.
-            Mov(10, 9); GroupI(4, 10, 0xFFF);
-            if (GroupRelMin != 0) GroupI(0, 10, unchecked((uint)GroupRelMin));
-            GroupI(7, 10, (uint)(4096 - (GroupRelMax - GroupRelMin))); int cross = Jcc(7); // JA
-            Mov(15, 9); ShiftI(15, 5, 12);
-            Emit(0x4F, 0x8B, 0xBC, 0xFC); U32((uint)(GroupWrite ? CPU.FastWriteOffset : CPU.FastReadOffset)); // MOV R15,[R12+R15*8+table]
-            RR(0x85, 15, 15, 64); int miss = Jcc(4);
-            memBase = 15;
-            fastLookups.Add((miss, cross, GroupWrite));
-        }
-        private void GroupMemberLookup()
-        {
-            if (FlagsLiveIn && !flagsInR11) { SaveFlags(); flagsInR11 = true; }
-            if (fastLookups.Count == 0) fastLive = flagsInR11;
-            RR(0x85, 15, 15, 64); int miss = Jcc(4); // R15 = 0: an earlier group instruction left its fast path
-            memBase = 15;
-            fastLookups.Add((miss, -1, GroupWrite));
-        }
-
         private void FastLookup(int width, bool write, int alignMask = -1, int crossScratch = -1, uint? constant = null)
         {
-            if (FlagsLiveIn && !flagsInR11) { SaveFlags(); flagsInR11 = true; }
-            if (fastLookups.Count == 0) fastLive = flagsInR11;
+            if (FlagsLiveIn && !flagsInR11) { SaveFlags(!keepR10); flagsInR11 = true; }
+            if (fastLookups.Count == firstLookup) fastLive = flagsInR11;
             if (constant is uint address && (address & 0xFFF) <= 4096u - (uint)width &&
                 (alignMask <= 0 || (address & (uint)alignMask) == 0))
             {
@@ -263,7 +198,7 @@ namespace PX86.XBOXEmulator.CPU
                 Emit(0x4D, 0x8B, 0xBC, 0x24); U32((uint)((write ? CPU.FastWriteOffset : CPU.FastReadOffset) + (address >> 12) * 8)); // MOV R15,[R12+entry]
                 RR(0x85, 15, 15, 64);
                 memBase = 15;
-                fastLookups.Add((Jcc(4), -1, write));
+                fastLookups.Add((Jcc(4), -1, write, write));
                 return;
             }
             Mov(15, 9); ShiftI(15, 5, 12);
@@ -278,20 +213,22 @@ namespace PX86.XBOXEmulator.CPU
             }
             else if (width > 1) { Emit(0x41, 0xF6, 0xC1, (byte)(width - 1)); misalign = Jcc(5); } // TEST R9B,width-1
             memBase = 15;
-            fastLookups.Add((miss, misalign, write));
+            fastLookups.Add((miss, misalign, write, write));
         }
 
         // Ends the fast operand: the hot path continues here, and the full
         // original instruction is emitted out of line for every other case.
         private void FastJoin(in Assembly.ICacheEntry op, uint pc, int retired)
         {
-            r11SyncedAt = -1; // the out-of-line copy resumes here
             memBase = 13;
+            pinned = false;
+            if (fastLookups.Count == firstLookup) return; // members only: no way out of line
+            r11SyncedAt = -1; // the out-of-line copy resumes here
             // After the operation the hot path keeps flags in R11 unless the
             // operation itself rewrote them.
             JITx86_x86ia32.FlagEffect(op, out _, out uint written);
-            coldFast.Add(new(fastLookups.ToArray(), instructionStart, Position, fastLive, fastLive && written == 0, op, pc, retired, CaptureContext(), GroupRole));
-            fastLookups.Clear();
+            coldFast.Add(new(firstLookup, fastLookups.Count - firstLookup, instructionStart, Position, fastLive, fastLive && written == 0, op, pc, retired, CaptureContext(), GroupTailOffset, GroupTailCount, trackedPC, tracked));
+            firstLookup = fastLookups.Count;
         }
 
         // REP MOVS/STOS section entry (ECX != 0, flat 32-bit, forward): of
@@ -365,6 +302,7 @@ namespace PX86.XBOXEmulator.CPU
                 if (movs) Emit(0x42, 0x8D, 0x34, (byte)((shift << 6) | (5 << 3) | 6)); // LEA ESI,[RSI+R13*size]
             }
             RR(0x29, 13, 14); // one clock each, nothing retired
+            StateMem(0x29, 13, 96, true);
             StateMem(0x8B, 13, 48, true);
             // A page without a fast entry (first use, or after a TLB flush
             // cleared the tables) is filled once from its TLB entry, exactly
@@ -389,25 +327,26 @@ namespace PX86.XBOXEmulator.CPU
             Jump(retry);
         }
 
-        private readonly List<(int At, FastOperand Operand)> slowReferences = new();
+        private readonly List<(int At, int Operand)> slowReferences;
         // The miss edges of one fast instruction: R10 = its descriptor, then
         // the chain's refill (or straight to the checked copy).
-        private void EmitColdFast(in FastOperand operand)
+        private void EmitColdFast(int index)
         {
-            int read = -1, write = -1, slow = -1;
-            foreach (var (miss, misalign, writes) in operand.Lookups)
+            ref readonly FastOperand operand = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(coldFast)[index];
+            int read = -1, write = -1, shared = -1, slow = -1;
+            for (int i = operand.FirstLookup; i < operand.FirstLookup + operand.Lookups; i++)
             {
-                if (misalign >= 0) SlowEdge(misalign, ref slow, operand, -1);
-                // A group member's miss is not a page miss: an earlier
-                // instruction of the group left its fast path.
-                if (operand.Role == 2) SlowEdge(miss, ref slow, operand, -1);
-                else if (!writes) SlowEdge(miss, ref read, operand, CPU.FastMissRead);
+                var (miss, misalign, table, writes) = fastLookups[i];
+                if (misalign >= 0) SlowEdge(misalign, ref slow, index, -1);
+                if (miss < 0) continue;
+                if (!table) SlowEdge(miss, ref read, index, CPU.FastMissRead);
                 // A group head that only reads looks up the write table for the
                 // stores after it; its own access must not walk as a write.
-                else SlowEdge(miss, ref write, operand, operand.Role == 1 && operand.Op.WritesMemory == 0 ? CPU.FastMissGroup : CPU.FastMissWrite);
+                else if (!writes) SlowEdge(miss, ref shared, index, CPU.FastMissGroup);
+                else SlowEdge(miss, ref write, index, CPU.FastMissWrite);
             }
         }
-        private void SlowEdge(int branch, ref int stub, in FastOperand operand, int refill)
+        private void SlowEdge(int branch, ref int stub, int operand, int refill)
         {
             if (stub < 0)
             {
@@ -420,12 +359,17 @@ namespace PX86.XBOXEmulator.CPU
         // Data after the block's cold code.
         private void EmitSlowDescriptors()
         {
-            int descriptor = 0, resume = -1;
-            foreach (var (at, operand) in slowReferences)
+            if (slowReferences.Count == 0) { GroupTail.Clear(); return; }
+            int tail = Position;
+            if (GroupTail.Count != 0) { Emit(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(GroupTail)); GroupTail.Clear(); }
+            int descriptor = 0, described = -1;
+            var operands = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(coldFast);
+            foreach (var (at, index) in slowReferences)
             {
-                if (operand.Resume != resume) // the edges of one instruction are consecutive
+                ref readonly FastOperand operand = ref operands[index];
+                if (index != described) // the edges of one instruction are consecutive
                 {
-                    resume = operand.Resume;
+                    described = index;
                     while ((Position & 7) != 0) Emit(0xCC);
                     descriptor = Position;
                     ulong emit = (ulong)JITx86_x86ia32.NativeAddress(service![CPU.SlowEmit]);
@@ -434,12 +378,15 @@ namespace PX86.XBOXEmulator.CPU
                     int join = Position; U32(0); Patch(join, operand.Resume, relax: false);
                     U32(operand.PC); U32((uint)operand.Retired);
                     EmitterContext context = operand.Context;
-                    U32((operand.Live ? SlowLive : 0) | (operand.Resave ? SlowResave : 0) | (operand.Role != 0 ? SlowClearsBase : 0) |
+                    U32((operand.Live ? SlowLive : 0) | (operand.Resave ? SlowResave : 0) |
                         (context.HasSuccessor ? SlowSuccessor : 0) | (context.InlineFallthrough ? SlowInlineFallthrough : 0) |
                         (context.FPActivation ? SlowFPActive : 0) | (context.FlagsLive ? SlowFlagsLive : 0));
                     U32((uint)context.FPChecked);
                     Assembly.ICacheEntry op = operand.Op;
                     Emit(new ReadOnlySpan<byte>(&op, 40));
+                    int rest = Position; U32(0); Patch(rest, tail + operand.Tail, relax: false);
+                    U32((uint)operand.TailCount);
+                    U32(operand.TrackPC); U32(operand.Track);
                 }
                 Patch(at, descriptor, relax: false);
             }
@@ -459,11 +406,26 @@ namespace PX86.XBOXEmulator.CPU
             if ((flags & SlowLive) != 0) RestoreFlags();
             RestoreContext(new((flags & SlowSuccessor) != 0, (flags & SlowInlineFallthrough) != 0, descriptor->FPChecked,
                 (flags & SlowFPActive) != 0, (flags & SlowFlagsLive) != 0));
+            StoreTrack(descriptor->TrackPC, descriptor->Track);
             emittingSlow = true;
             Instruction(op, descriptor->PC, descriptor->Retired);
             emittingSlow = false;
-            if ((flags & SlowResave) != 0) SaveFlags();
-            if ((flags & SlowClearsBase) != 0) { Emit(0x41, 0xBF); U32(0); } // MOV R15D,0 (flags unchanged): later members take their checked path
+            // The rest of the group, each with lookups of its own.
+            uint pc = descriptor->PC;
+            int retired = descriptor->Retired;
+            byte* rest = (byte*)&descriptor->TailCount + descriptor->Tail;
+            for (int left = descriptor->TailCount; left > 0; left--)
+            {
+                int header = *rest++, length = header & 15;
+                pc = cpu!.NextPC(pc, op.Length); retired++;
+                int status = Assembly.Fetch(rest, length, cpu.Code32, cpu.Code32, ref op);
+                Assembly.FetchRegs(rest, length, status, ref op);
+                op.Cycles = 1;
+                rest += length;
+                FlagsLiveIn = (header & 0x10) != 0; HasSectionSuccessor = (header & 0x20) != 0; InlineConditionalFallthrough = (header & 0x40) != 0;
+                Instruction(op, pc, retired);
+            }
+            if ((flags & SlowResave) != 0) PackFlags(); else FlagsToHost();
             if (!Terminal(op)) Jump(position + 16 + descriptor->Resume);
             EndSection();
             CompactBranches();

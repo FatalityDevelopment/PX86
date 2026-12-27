@@ -13,7 +13,38 @@ namespace PX86.XBOXEmulator.CPU
         // keeps the grown buffer of the previous block (ReturnBuffer), so a burst
         // of new code neither regrows nor allocates it per block.
         private static byte[]? blockBuffer;
-        internal void ReturnBuffer() => blockBuffer = Code;
+        internal void ReturnBuffer() { blockBuffer = Code; spareLists = lists; }
+        // The lists of a block are kept for the next one in the same way.
+        private sealed class Lists
+        {
+            internal readonly List<(int At, int Target, bool Relax)> Relocations = new(1024);
+            internal readonly List<MemoryFault> Faults = new();
+            internal readonly List<GuardLines> GuardLines = new();
+            internal readonly List<DataRefill> Refills = new();
+            internal readonly List<BusOperand> Bus = new();
+            internal readonly List<StringReadOperand> StringReads = new();
+            internal readonly List<(int Branch, uint PC)> Budget = new(64);
+            internal readonly Dictionary<uint, int> BudgetExits = new();
+            internal readonly Dictionary<(uint, int, int), int> FaultExits = new();
+            internal readonly List<FastOperand> Fast = new(256);
+            internal readonly List<(int Miss, int Misalign, bool WriteTable, bool Write)> Lookups = new(256);
+            internal readonly List<FPActivation> Activations = new();
+            internal readonly List<byte> GroupTail = new(256);
+            internal readonly List<(int At, int Operand)> SlowReferences = new(256);
+            internal readonly List<uint> LinkCells = new(64);
+            internal readonly List<(int At, int Cell, int Offset)> CellReferences = new(256);
+            internal readonly List<(int Branch, uint PC, int Cell, int Revalidate)> Links = new(64);
+            internal readonly List<(uint ReturnPC, int Section)> ReturnSites = new(32);
+            internal readonly List<(int At, int Site)> ReturnReferences = new(32);
+            internal void Clear()
+            {
+                Relocations.Clear(); Faults.Clear(); GuardLines.Clear(); Refills.Clear(); Bus.Clear(); StringReads.Clear();
+                Budget.Clear(); BudgetExits.Clear(); FaultExits.Clear(); Fast.Clear(); Lookups.Clear(); SlowReferences.Clear();
+                LinkCells.Clear(); CellReferences.Clear(); Links.Clear(); ReturnSites.Clear(); ReturnReferences.Clear(); GroupTail.Clear(); Activations.Clear();
+            }
+        }
+        private static Lists? spareLists;
+        private readonly Lists lists;
         internal int Length;
         private readonly int origin, dispatcher;
         private readonly int[]? service;
@@ -24,6 +55,14 @@ namespace PX86.XBOXEmulator.CPU
             byte[]? kept = cpu != null ? blockBuffer : null;
             if (kept != null) blockBuffer = null; // a second live emitter gets its own
             Code = kept ?? new byte[cpu != null ? 65536 : 4096];
+            lists = spareLists ?? new();
+            spareLists = null;
+            lists.Clear();
+            relocations = lists.Relocations; coldFaults = lists.Faults; coldGuardLines = lists.GuardLines; coldRefills = lists.Refills;
+            coldBus = lists.Bus; coldStringReads = lists.StringReads; coldBudget = lists.Budget; budgetExits = lists.BudgetExits;
+            faultExits = lists.FaultExits; coldFast = lists.Fast; fastLookups = lists.Lookups; slowReferences = lists.SlowReferences;
+            linkCells = lists.LinkCells; cellReferences = lists.CellReferences; coldLinks = lists.Links;
+            returnSites = lists.ReturnSites; returnReferences = lists.ReturnReferences; GroupTail = lists.GroupTail; coldActivations = lists.Activations;
         }
         internal int Position => origin + Length;
         internal void Emit(params ReadOnlySpan<byte> bytes)
@@ -33,16 +72,25 @@ namespace PX86.XBOXEmulator.CPU
             bytes.CopyTo(Code.AsSpan(Length));
             Length += bytes.Length;
         }
-        private void Byte(byte value)
+        // Short sequences are one store; the bytes after them are written over next.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private void Store(ulong bytes, int count)
         {
-            if (Length == Code.Length) Array.Resize(ref Code, Code.Length * 2);
-            Code[Length++] = value;
+            int at = Length;
+            if ((uint)(at + 8) > (uint)Code.Length) Array.Resize(ref Code, Code.Length * 2);
+            System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref System.Runtime.CompilerServices.Unsafe.Add(
+                ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(Code), at), bytes);
+            Length = at + count;
         }
+        internal void Emit(byte a) => Store(a, 1);
+        internal void Emit(byte a, byte b) => Store(a | (uint)b << 8, 2);
+        internal void Emit(byte a, byte b, byte c) => Store(a | (uint)b << 8 | (uint)c << 16, 3);
+        internal void Emit(byte a, byte b, byte c, byte d) => Store(a | (uint)b << 8 | (uint)c << 16 | (uint)d << 24, 4);
+        internal void Emit(byte a, byte b, byte c, byte d, byte e) => Store(a | (uint)b << 8 | (uint)c << 16 | (uint)d << 24 | (ulong)e << 32, 5);
+        private void Byte(byte value) => Store(value, 1);
         private void U32(uint v)
         {
-            if (Length + 4 > Code.Length) Array.Resize(ref Code, Code.Length * 2);
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Code.AsSpan(Length, 4), v);
-            Length += 4;
+            Store(v, 4);
         }
         private void Imm(uint v, int bytes) { for (int i = 0; i < bytes; i++) Byte((byte)(v >> (8 * i))); }
         private void Rex(bool w, int r, int x, int b)
@@ -93,10 +141,12 @@ namespace PX86.XBOXEmulator.CPU
         // Both leave host RFLAGS and R11 equal (the restore re-derives AL with
         // SETO). Straight after either, with no code and no label between,
         // another save or restore would recompute the same state: skip it.
-        private void SaveFlags()
+        // free: R10 holds nothing (register moves are cheaper than exchanges).
+        private void SaveFlags(bool free = false)
         {
             if (Position == r11SyncedAt) return;
-            Emit(0x41, 0x93, 0x9F, 0x0F, 0x90, 0xC0, 0x0F, 0xB7, 0xC0, 0x41, 0x93);
+            if (free) Emit(0x41, 0x89, 0xC2, 0x9F, 0x0F, 0x90, 0xC0, 0x44, 0x0F, 0xB7, 0xD8, 0x44, 0x89, 0xD0);
+            else Emit(0x41, 0x93, 0x9F, 0x0F, 0x90, 0xC0, 0x0F, 0xB7, 0xC0, 0x41, 0x93);
             r11SyncedAt = Position;
         }
         private void RestoreFlags()
@@ -129,13 +179,9 @@ namespace PX86.XBOXEmulator.CPU
         private void Charge(int count, bool repeat = false)
         {
             if (count == 0) return;
-            int retired = count - (repeat ? 1 : 0);
-            if (retired != 0)
-            {
-                // ADD QWORD PTR [R12+96], imm32. Flags were saved before charging.
-                if (retired <= 127) Emit(0x49, 0x83, 0x44, 0x24, 96, (byte)retired);
-                else { Emit(0x49, 0x81, 0x44, 0x24, 96); U32((uint)retired); }
-            }
+            // [R12+96] holds retired + remaining quota while compiled code runs
+            // (SaveRegisters/LoadRegisters): only a clock that retires nothing changes it.
+            if (repeat) Emit(0x49, 0x83, 0x6C, 0x24, 96, 1); // SUB QWORD [R12+96],1
             // Last, so the host flags describe the remaining quota.
             GroupI(5, 14, (uint)count);
         }
@@ -171,7 +217,7 @@ namespace PX86.XBOXEmulator.CPU
             int index = tailBlock ? -1 : CFGTarget(next);
             if (index >= 0)
             {
-                if (CFGFlagsLive(index) || pushReturn != null) PackFlags();
+                if (CFGFlagsLive(index) || pushReturn != null) PackFlags(true);
                 if (pushReturn is uint call) PushReturn(call);
                 Charge(count, repeat);
                 if (count == 0 && !fallthrough) GroupI(7, 14, 0);
@@ -196,7 +242,7 @@ namespace PX86.XBOXEmulator.CPU
             }
             if (!tailBlock)
             {
-                PackFlags();
+                PackFlags(true);
                 if (pushReturn is uint call) PushReturn(call);
                 Charge(count, repeat);
                 if (!fallthrough && !repeat && pushReturn == null && next == PollTarget && count == PollCount && count is >= 2 and <= 4096)
@@ -209,7 +255,7 @@ namespace PX86.XBOXEmulator.CPU
                 LinkedJump(next);
                 return;
             }
-            MovI(15, next); PackFlags();
+            MovI(15, next); PackFlags(true);
             if (pushReturn is uint tailCall) PushReturn(tailCall);
             Charge(count, repeat);
             if (tailBlock) Exit(CPU.TailComplete); else Jump(dispatcher);
@@ -242,7 +288,6 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x4D, 0x0F, 0xAF, 0xD1); // IMUL R10,R9
             Emit(0x49, 0xC1, 0xEA, 0x20); // SHR R10,32: iterations
             Emit(0x45, 0x69, 0xD2); U32((uint)count); // IMUL R10D,R10D,count
-            Emit(0x4D, 0x01, 0x54, 0x24, 96); // ADD [R12+96],R10 (retired)
             RR(0x29, 10, 14); // SUB R14D,R10D
             coldBudget.Add((Jcc(0xE), next));
             foreach (int branch in hot) Patch(branch, Position);
@@ -250,22 +295,22 @@ namespace PX86.XBOXEmulator.CPU
         private void FinishDynamic(int count, uint? pushReturn = null, bool targetInR10 = false)
         {
             if (targetInR10) Mov(15, 10); else StateMem(0x8B, 15, 76);
-            PackFlags();
+            PackFlags(true);
             if (pushReturn is uint call) PushReturn(call);
             Charge(count);
             if (tailBlock) Exit(CPU.TailComplete);
             else { Patch(Jcc(0xE), service![CPU.BudgetEnd]); TargetLookup(); }
         }
-        // The popped return address is in R10.
-        private void FinishReturn(int count)
+        // The popped return address is in R15.
+        private void FinishReturn(int count, int popped)
         {
-            Mov(15, 10); PackFlags(); Charge(count);
-            if (tailBlock) Exit(CPU.TailComplete); else PredictedReturn();
+            PackFlags(true); Charge(count);
+            if (tailBlock) Exit(CPU.TailComplete); else PredictedReturn(popped);
         }
 
         internal void BeginBlock(bool tail, bool split = false, bool flagsLive = true)
         {
-            tailBlock = tail; splitBlock = split; fpChecked = 0; fpActivationEmitted = false;
+            tailBlock = tail; splitBlock = split; fpChecked = 0; fpActivationEmitted = false; TrackLater = false;
             // The chain and inline CFG edges own the execution budget.
             // Never regenerate a block because the current slice is ending.
             // Every section entry holds the packed guest flags in R11. Live
@@ -514,7 +559,6 @@ namespace PX86.XBOXEmulator.CPU
                         if (retired != 0)
                         {
                             GroupI(0, 14, (uint)retired);
-                            Emit(0x49, 0x81, 0x6C, 0x24, 96); U32((uint)retired);
                         }
                         RestoreFlags(); mmioContinuation = Jump();
                         Patch(trace, Position); Patch(trap, Position);
@@ -608,14 +652,17 @@ namespace PX86.XBOXEmulator.CPU
             if (highByte)
             {
                 Mov(10, 7, 64);
-                if (memBase == 15) Emit(0x4B, 0x8D, 0x3C, 0x0F); // LEA RDI,[R15+R9]
+                if (pinned) { Emit(0x49, 0x8D); PinnedOperand(7); } // LEA RDI,[R13+n]
+                else if (memBase == 15) Emit(0x4B, 0x8D, 0x3C, 0x0F); // LEA RDI,[R15+R9]
                 else Emit(0x4B, 0x8D, 0x7C, 0x0D, 0x00); // LEA RDI,[R13+R9]
                 if (locked) Emit(0xF0);
                 Opcode(opcode, extended); Emit((byte)(((reg & 7) << 3) | 7)); Mov(7, 10, 64);
                 return;
             }
             if (locked) Emit(0xF0);
-            Prefix(width); Rex(false, reg, 9, memBase); Opcode(opcode, extended);
+            Prefix(width);
+            if (pinned) { Rex(false, reg, 0, 13); Opcode(opcode, extended); PinnedOperand(reg); return; }
+            Rex(false, reg, 9, memBase); Opcode(opcode, extended);
             if (memBase == 15) Emit((byte)(0x04 | ((reg & 7) << 3)), 0x0F);
             else Emit((byte)(0x44 | ((reg & 7) << 3)), 0x0D, 0x00);
         }

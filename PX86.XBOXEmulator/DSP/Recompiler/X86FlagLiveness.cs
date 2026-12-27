@@ -21,11 +21,13 @@ public sealed unsafe partial class DSP
         // Whole-program condition-code liveness over the static control flow
         // of P memory. Each instruction's reads and writes come from its own
         // emission (X64DSPEmitter.CCRRead/CCRKill: any SR use other than a
-        // known writer reads every code; a reading instruction kills nothing,
+        // known writer or a condition reads every code; a reading instruction kills nothing,
         // its writes may be conditional). Successors: fallthrough, direct
         // branch and call targets, the DO back edge (LA to the loop start) and
-        // skip (to LA + 1), the REP self edge. Returns, register-indirect
-        // jumps, BRK, STOP and WAIT continue anywhere: every code is live.
+        // skip (to LA + 1), the REP self edge. RTS continues at any PC the
+        // stack can hold: after a call, at a DO loop's start, or what is on it
+        // now. RTI, register-indirect jumps, BRK, STOP and WAIT continue
+        // anywhere: every code is live.
         // A program that writes LA, SP or the stack directly can form loops
         // the static flow does not show: every code is live everywhere.
         // Blocks that use the result check the program version at entry.
@@ -50,7 +52,7 @@ public sealed unsafe partial class DSP
                 if (!emit.Emit()) { reads[pc] = AllCCR; any[pc] = true; continue; }
                 hazard |= emit.Hazard;
                 reads[pc] = (byte)e.CCRRead;
-                kills[pc] = e.CCRRead != 0 ? (byte)0 : (byte)e.CCRKill;
+                kills[pc] = e.CCRRead != 0 || e.CCRConditional ? (byte)0 : (byte)e.CCRKill;
                 int fall = (int)(pc + (uint)op.Width);
                 void To(long target) { if (target is >= 0 and < Size) next.Add((int)target); else any[pc] = true; }
                 switch (op.Index)
@@ -71,25 +73,40 @@ public sealed unsafe partial class DSP
                         To(fall);
                         To((op.Index == O.ASM_DOR ? (pc + op.Reg1) & 0xffffff : op.Reg1) + 1);
                         break;
-                    case O.ASM_RTS: case O.ASM_RTI: case O.ASM_BRKCC: case O.ASM_STOP: case O.ASM_WAIT:
+                    case O.ASM_RTS: break; // below
+                    case O.ASM_RTI: case O.ASM_BRKCC: case O.ASM_STOP: case O.ASM_WAIT:
                         any[pc] = true; break;
                     default:
                         To(fall); break;
                 }
             }
             // DO back edges and REP self edges.
+            var returnTo = new HashSet<int>();
+            var returning = new List<uint>();
             for (uint pc = 0; pc < Size; pc++)
             {
                 ICacheEntry op = default;
                 if (Decode(dsp.pp[pc], pc + 1 < Size ? dsp.pp[pc + 1] : 0, ref op) < 0 || op.Width < 1) continue;
                 uint fall = pc + (uint)op.Width;
+                if (op.Index == O.ASM_RTS) returning.Add(pc);
+                if (fall < Size && op.Index is (O.ASM_DO or O.ASM_DOR or O.ASM_JSR or O.ASM_BSR or O.ASM_JSCC or O.ASM_BSCC or
+                    O.ASM_JSCLR or O.ASM_JSSET or O.ASM_BSCLR or O.ASM_BSSET)) returnTo.Add((int)fall);
                 if (op.Index is O.ASM_DO or O.ASM_DOR)
                 {
                     uint end = op.Index == O.ASM_DOR ? (pc + op.Reg1) & 0xffffff : op.Reg1;
-                    if (end < Size && fall < Size) successors[end].Add((int)fall);
+                    if (end < Size && fall < Size)
+                    {
+                        successors[end].Add((int)fall);
+                        // LA is the second word when the loop ends with a two-word instruction.
+                        if (end > 0) successors[end - 1].Add((int)fall);
+                    }
                 }
                 else if (op.Index == O.ASM_REP && fall < Size) successors[fall].Add((int)fall);
             }
+            foreach (uint value in dsp.stackPC) returnTo.Add((int)(value & 0xffffff));
+            returnTo.RemoveWhere(value => value >= Size);
+            var returns = new bool[Size];
+            foreach (uint pc in returning) returns[pc] = true;
             var liveIn = new byte[Size];
             var liveOut = new byte[Size];
             if (hazard) Array.Fill(liveOut, (byte)AllCCR);
@@ -98,10 +115,13 @@ public sealed unsafe partial class DSP
                 for (bool changed = true; changed;)
                 {
                     changed = false;
+                    int returned = 0;
+                    foreach (int target in returnTo) returned |= liveIn[target];
                     for (int pc = Size - 1; pc >= 0; pc--)
                     {
                         int outSet = any[pc] ? AllCCR : 0;
                         foreach (int s in successors[pc]) outSet |= liveIn[s];
+                        if (returns[pc]) outSet |= returned;
                         int inSet = reads[pc] | (outSet & ~kills[pc]);
                         if (outSet != liveOut[pc] || inSet != liveIn[pc])
                         {

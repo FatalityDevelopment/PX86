@@ -16,7 +16,7 @@
   <ItemGroup>
     <ProjectReference Include="../PX86/PX86.csproj" />
     <InternalsVisibleTo Include="PX86.XboxApuTests" />
-    <XboxShader Include="GPU/Vulkan/Kelvin.vert;GPU/Vulkan/Kelvin.frag;GPU/Vulkan/KelvinSampled.frag;GPU/Vulkan/KelvinSampledNoDepth.frag;GPU/Vulkan/KelvinSampledUnchanged.frag;GPU/Vulkan/KelvinDecode.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/Kelvin.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinTexel.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinFragment.glsl" />
+    <XboxShader Include="GPU/Vulkan/Kelvin.vert;GPU/Vulkan/Kelvin.frag;GPU/Vulkan/KelvinSampled.frag;GPU/Vulkan/KelvinSampledNoDepth.frag;GPU/Vulkan/KelvinSampledUnchanged.frag;GPU/Vulkan/KelvinPlain.frag;GPU/Vulkan/KelvinPlainUnchanged.frag;GPU/Vulkan/KelvinPlainDepth.frag;GPU/Vulkan/KelvinDecode.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/Kelvin.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinTexel.glsl;$(MSBuildProjectDirectory)/GPU/Vulkan/KelvinFragment.glsl" />
     <XboxShader Include="GPU/Vulkan/Surface.comp;GPU/Vulkan/ColorResolve.comp;GPU/Vulkan/ScanoutCompare.comp;GPU/Vulkan/MaskedClear.vert;GPU/Vulkan/MaskedClear.frag" />
     <XboxShader Include="GPU/Vulkan/DepthResolve16.comp;GPU/Vulkan/DepthResolve24.comp" AdditionalInputs="$(MSBuildProjectDirectory)/GPU/Vulkan/DepthResolve.glsl" />
     <UpToDateCheckInput Include="@(XboxShader);GPU/Vulkan/Kelvin.glsl;GPU/Vulkan/KelvinTexel.glsl;GPU/Vulkan/KelvinFragment.glsl;GPU/Vulkan/DepthResolve.glsl" />
@@ -26,6 +26,9 @@
     <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampled.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampled.frag.spv" />
     <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampledNoDepth.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampledNoDepth.frag.spv" />
     <EmbeddedResource Include="$(XboxShaderOutput)KelvinSampledUnchanged.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinSampledUnchanged.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinPlain.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinPlain.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinPlainUnchanged.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinPlainUnchanged.frag.spv" />
+    <EmbeddedResource Include="$(XboxShaderOutput)KelvinPlainDepth.frag.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.KelvinPlainDepth.frag.spv" />
     <EmbeddedResource Include="$(XboxShaderOutput)DepthResolve16.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.DepthResolve16.comp.spv" />
     <EmbeddedResource Include="$(XboxShaderOutput)DepthResolve24.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.DepthResolve24.comp.spv" />
     <EmbeddedResource Include="$(XboxShaderOutput)Surface.comp.spv" LogicalName="PX86.XBOXEmulator.GPU.Vulkan.Surface.comp.spv" />

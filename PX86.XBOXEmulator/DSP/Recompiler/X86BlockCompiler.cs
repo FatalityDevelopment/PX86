@@ -35,13 +35,16 @@ public sealed unsafe partial class DSP
                 case O.ASM_JMP: case O.ASM_JSR: case O.ASM_JCC:
                     if (o.Form == 1) return default;
                     target = o.Reg0; break;
+                case O.ASM_BRCLR: case O.ASM_BRSET: case O.ASM_JCLR: case O.ASM_JSET:
+                    if (o.Form >= 48 || (o.Form & 3) != 3 || o.Reg0 >= 24 || o.Reg1 is SSH or SSL) return default;
+                    target = o.Index is O.ASM_BRCLR or O.ASM_BRSET ? (pc + o.Reg2) & 0xffffff : o.Reg2; break;
                 case O.ASM_RTS:
                     return returns.Count != 0 ? new(InlineKind.Return, returns.Peek()) : default;
                 default:
                     return default;
             }
             if (target >= 4096) return default;
-            if (o.Index is O.ASM_BCC or O.ASM_JCC) return new(InlineKind.Branch, target);
+            if (o.Index is not (O.ASM_BRA or O.ASM_BSR or O.ASM_JMP or O.ASM_JSR)) return new(InlineKind.Branch, target);
             if (seen.Contains(target)) return default;
             if (o.Index is O.ASM_BSR or O.ASM_JSR) return returns.Count < InlineDepth ? new(InlineKind.Call, target) : default;
             return new(InlineKind.Jump, target);
@@ -55,6 +58,14 @@ public sealed unsafe partial class DSP
             DSP dsp = unit == 0 ? gp! : ep!;
             uint head = dsp.GlobalIndex;
             if (head >= 4096) return ErrorAtPC(dsp, "P-memory address unavailable");
+            // Between blocks nothing refers to compiled code but the entry table.
+            if (dsp.used > CodeLimit - CommitSize)
+            { int requested=dsp.nativeContext->DMARequested; dsp.ResetNative(); dsp.nativeContext->DMARequested=requested; }
+            // Entered for other modes than its block was built for: after a few
+            // times this address gets a block that asks for the modes each time.
+            long programVersion=dsp.nativeContext->ProgramVersion;
+            if (dsp.entries[head]!=0 && dsp.entryVersions[head]==programVersion && dsp.modeMisses[head]<ModeMissLimit) dsp.modeMisses[head]++;
+            bool anyMode=dsp.modeMisses[head]>=ModeMissLimit;
             X64DSPEmitter e = new(dsp.used);
             List<DecodedOp> decoded = new();
             List<Exit> edges = new(), sideExits = new();
@@ -70,6 +81,8 @@ public sealed unsafe partial class DSP
             uint repeat = dsp.runState.RepeatRemaining != 0 ? dsp.runState.RepeatAddress : uint.MaxValue;
             uint loopEnd = (dsp.Reg[SR] & 0x8000) != 0 ? dsp.Reg[LA] : uint.MaxValue;
             bool inlineRepeat = false;
+            ulong written = 0;
+            var start = e.Mark();
             while(pc<4096 && decoded.Count<TraceLimit)
             {
                 // Each P address appears once in a trace (the entry guard
@@ -100,6 +113,7 @@ public sealed unsafe partial class DSP
                 if(plan.Kind==InlineKind.Call) returns.Push(end+1);
                 if(plan.Kind==InlineKind.Return) next=returns.Pop();
                 if(emit.SideExit>=0) sideExits.Add(new(decoded.Count+1,pc,end,emit.SideExit,plan.Kind==InlineKind.Branch?plan.Target:uint.MaxValue));
+                written|=emit.Written;
                 decoded.Add(new(op,pc,end,emit.ControlsPC,emit.MayTouchHardware,plan,next));
                 inlineRepeat = decoded.Count == 1 && pc == repeat && !emit.Terminal &&
                     !emit.ControlsPC && !emit.MayTouchHardware;
@@ -113,7 +127,30 @@ public sealed unsafe partial class DSP
             bool hardware=false;
             foreach(DecodedOp d in decoded) hardware|=d.Hardware||d.Op.Index is O.ASM_STOP or O.ASM_WAIT;
             long entries=(long)(nint)dsp.entries;
-            if(!last.ControlsPC)e.SetPC((int)pc);
+            var regions=new RegionEmitter(dsp,e,decoded,liveOut,edges,sideExits,written);
+            if(!anyMode)
+            {
+                e.Rollback(start); edges.Clear(); sideExits.Clear();
+                bool loop=last.End==loopEnd && (dsp.Reg[SR]&0x10000)==0 && !last.ControlsPC &&
+                    dsp.stackPC[dsp.runState.StackDepth]==head && dsp.runState.RepeatRemaining==0;
+                int emitted=0;
+                while(emitted<count)
+                {
+                    int next=regions.Emit(emitted,inlineRepeat?2:loop?1:0,count,(int)last.PC);
+                    if(next!=emitted){emitted=next;continue;}
+                    DecodedOp current=decoded[emitted];
+                    e.DeadCCR=~liveOut[current.PC]&AllCCR;
+                    OpEmitter emit=new(dsp,e,current.Op,current.PC,-10000-emitted,emitted==0){Inline=current.Inline};
+                    if(!emit.Emit())return Error(dsp, "inconsistent emitter");
+                    emitted++;
+                    if(emit.SideExit>=0) sideExits.Add(new(emitted,current.PC,current.End,emit.SideExit,current.Inline.Kind==InlineKind.Branch?current.Inline.Target:uint.MaxValue));
+                    if(current.Hardware && !(emitted==count && current.ControlsPC)){e.CheckEvent();edges.Add(new(emitted,current.PC,current.End,e.Jcc(5),current.Next));}
+                }
+                programFacts|=regions.UsesDeadFlags;
+                // Every access that can raise an event has its own way out.
+                hardware=last.Hardware && last.ControlsPC || last.Op.Index is O.ASM_STOP or O.ASM_WAIT;
+            }
+            if(inlineRepeat && !last.ControlsPC)e.SetPC((int)pc);
             var selfSites=new List<int>();
             if (inlineRepeat)
                 e.RetireRepeat((int)last.PC, (int)last.End, dsp.used, dsp.tail, dsp.dispatch);
@@ -124,6 +161,7 @@ public sealed unsafe partial class DSP
                 selfSites.Add(e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware,last.ControlsPC?-1:(int)pc,entries,(int)head,
                     repeatPossible:count==1,loopPossible:loopEnds[last.End]));
             }
+            regions.EmitStubs();
             programFacts|=EmitEdges(dsp,e,decoded,edges,sideExits,hardware,-10000,loopEnds,repeatPossible:count==1);
 
             // Native precise path handles an early loop endpoint or short budget.
@@ -153,7 +191,6 @@ public sealed unsafe partial class DSP
                         edges.Add(new(i+1,current.PC,current.End,e.Jcc(5),current.Next));
                     }
                 }
-                if(!last.ControlsPC)e.SetPC((int)pc);
                 programFacts|=!loopEnds[last.End];
                 selfSites.Add(e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware,last.ControlsPC?-1:(int)pc,entries,(int)head,
                     loopPossible:loopEnds[last.End]));
@@ -161,9 +198,10 @@ public sealed unsafe partial class DSP
             }
             int entry=e.Here;
             foreach(int site in selfSites) if(site>=0) e.Patch(site,entry);
-            // Dead condition codes were taken from this program version.
             // Dead condition codes and possible loop ends: this program version.
-            if(e.DeadFlagsUsed||programFacts)e.ProgramVersion(dsp.nativeContext->ProgramVersion,dsp.miss);
+            var misses=new List<int>();
+            if(e.DeadFlagsUsed||programFacts)misses.Add(e.ProgramVersion(programVersion));
+            if(!anyMode)regions.EmitGuard(head,last.End,misses);
             if(count>1)
             {
                 // An active REP target or DO endpoint inside the trace's address
@@ -176,6 +214,11 @@ public sealed unsafe partial class DSP
                 e.Budget(count); e.Patch(e.Jcc(12),precise); // JL
             }
             e.Jump(dsp.used);
+            if(misses.Count!=0)
+            {
+                foreach(int site in misses) e.Patch(site);
+                e.SetPC((int)head); e.Jump(dsp.miss);
+            }
             if(!Publish(dsp, e)) return Error(dsp, "block publication or arena exhaustion");
             // Every decoded word owns the actual native entry. Writes unpublish
             // the entry itself; normal dispatch has no extra validity guard.
@@ -189,6 +232,7 @@ public sealed unsafe partial class DSP
                     dsp.owners[word]=node; dsp.allocations.Add((nint)node);
                 }
             dsp.entries[head]=dsp.arena+entry;
+            dsp.entryVersions[head]=programVersion;
             return 0;
         }
         // Edges leave after Count instructions at the trace's next PC; side
@@ -204,7 +248,6 @@ public sealed unsafe partial class DSP
             {
                 e.Patch(exit.Jump);
                 int target=exit.Next==uint.MaxValue?-1:(int)exit.Next;
-                if(target>=0)e.SetPC(target);
                 facts|=!loopEnds[exit.End];
                 e.RetireLinked(exit.Count,(int)exit.PC,(int)exit.End,dsp.tail,dsp.dispatch,hardware,target,(long)(nint)dsp.entries,
                     repeatPossible:repeatPossible,loopPossible:loopEnds[exit.End]);
@@ -228,6 +271,7 @@ public sealed unsafe partial class DSP
             public int SideExit=-1;
             // Writes LA, SP or the stack directly: loops the static flow does not show.
             public bool Hazard;
+            public ulong Written;
             private int Dest => (int)(o.Reg0&1);
             private bool Parallel => (o.Form&128)!=0;
             private static readonly uint[] XRegs=[X0,X1,A,B],YRegs=[Y0,Y1,A,B];
@@ -249,6 +293,7 @@ public sealed unsafe partial class DSP
             {
                 if(!IsRegister(r))return false;
                 if(r is LA or SP or SSH or SSL)Hazard=true;
+                Written|=1UL<<(int)r;
                 if(r is A or B){e.WordToAcc();SetAcc((int)r-A);}
                 else if(r is SSH or SSL){e.WriteStack(r==SSH?1:0,fault);Terminal=true;}
                 else if(r==SP){e.WriteSP();Terminal=true;}
@@ -387,14 +432,14 @@ public sealed unsafe partial class DSP
             }
             private bool Product()
             {
-                bool immediate=o.Index is O.ASM_MACI or O.ASM_MACRI or O.ASM_MPYI or O.ASM_MPYRI;
+                bool immediate=o.Index is O.ASM_MACI or O.ASM_MACRI or O.ASM_MPYI or O.ASM_MPYRI, mixed=o.Form==2||o.Index==O.ASM_DMAC;
                 if(immediate)
                 {e.ReadReg(ProductRegs[o.Reg2&3]*4);e.SignedWord();e.Scale(((long)((int)(o.Reg1<<8)>>8))*2);if((o.Reg2&4)!=0)e.Neg();}
                 else if(Parallel)
                 {
                     e.ProductSS((int)((o.Reg0>>8)&255)*4,(int)((o.Reg0>>16)&255)*4);if((o.Reg0&0x1000000)!=0)e.Neg();
                 }
-                else if(o.Form==2)
+                else if(mixed)
                 {
                     if(o.Reg1>=PairFirst.Length)return false;
                     uint mode=o.Reg2&3;
@@ -414,7 +459,7 @@ public sealed unsafe partial class DSP
                 }
                 bool rounded=o.Index is O.ASM_MACR or O.ASM_MACRI or O.ASM_MPYR or O.ASM_MPYRI;
                 if(rounded)e.Round();
-                bool signed=immediate||Parallel||o.Form!=2||(o.Index==O.ASM_DMAC&&(o.Reg2&3)==0);
+                bool signed=immediate||Parallel||!mixed||(o.Index==O.ASM_DMAC&&(o.Reg2&3)==0);
                 if(!signed)e.Flags01();else if(rounded)e.SaturatingRoundedFlags01();else e.SaturatingFlags01();
                 SetAcc(Dest);return true;
             }
@@ -477,6 +522,7 @@ public sealed unsafe partial class DSP
                 bool set=o.Index is O.ASM_BRSET or O.ASM_BSSET or O.ASM_JSET or O.ASM_JSSET;
                 bool rel=o.Index is O.ASM_BRSET or O.ASM_BRCLR or O.ASM_BSSET or O.ASM_BSCLR;
                 bool call=o.Index is O.ASM_BSSET or O.ASM_BSCLR or O.ASM_JSSET or O.ASM_JSCLR;
+                if (Inline.Kind==InlineKind.Branch) {e.BitTest(bit);e.TestA();SideExit=e.Jcc(set?5:4);return true;}
                 if (!call)
                 {
                     int taken=(int)(rel?(pc+o.Reg2)&0xffffff:o.Reg2);
@@ -535,7 +581,7 @@ public sealed unsafe partial class DSP
                         else {e.Save(64);e.Imm64(o.Index==O.ASM_INC?1:-1);e.AddOld();}
                         if(o.Index==O.ASM_RND)e.SaturatingRoundedFlags01();else e.SaturatingFlags01();SetAcc(Dest);return true;
                     case O.ASM_AND:case O.ASM_OR:case O.ASM_EOR:case O.ASM_NOT:
-                        if(o.Index==O.ASM_NOT)e.Imm(0);else if(!Parallel)e.Imm((int)o.Reg1);else {if(!Source())return false;e.MidToA();}
+                        if(o.Index==O.ASM_NOT)e.ReadReg((A1+Dest)*4);else if(!Parallel)e.Imm((int)o.Reg1);else {if(!Source())return false;e.MidToA();}
                         switch(o.Index){case O.ASM_AND:e.MidLogic0((A1+Dest)*4);break;case O.ASM_OR:e.MidLogic1((A1+Dest)*4);break;case O.ASM_EOR:e.MidLogic2((A1+Dest)*4);break;default:e.MidLogic3((A1+Dest)*4);break;}return true;
                     case O.ASM_ANDI:
                         e.AndReg((o.Reg0<2?SR:OMR)*4,(int)(o.Reg0==0?0xff00ff|(o.Reg1<<8):0xffff00|o.Reg1));Terminal=true;return true;

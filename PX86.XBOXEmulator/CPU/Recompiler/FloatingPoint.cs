@@ -14,6 +14,63 @@ namespace PX86.XBOXEmulator.CPU
         {
             MovI(15, pc); Charge(retired); Exit(CPU.FPControlUnavailable);
         }
+        // Resident guest FP that passed the permission checks of a kind keeps
+        // that kind's bit in FPLive; CR0/CR4 writes and the host's image
+        // clear them. One test then stands for all of it.
+        private const uint FPReadyX87 = 2, FPReadySSE = 4;
+        private readonly record struct FPActivation(int Branch, int Resume, int Kind, uint PC, int Retired);
+        private readonly List<FPActivation> coldActivations;
+        private bool FPReady(in Assembly.ICacheEntry op, in Assembly.AssemblyForm form, uint pc, int retired, bool heldFlags)
+        {
+            if (!cpu!.FirmwareMode || op.Index is Op.ASM_WAIT or Op.ASM_SFENCE or Op.ASM_PREFETCHNTA or Op.ASM_PREFETCHT0 or Op.ASM_PREFETCHT1 or Op.ASM_PREFETCHT2) return false;
+            bool sse = form.NativeKind == 3 || op.Index is Op.ASM_LDMXCSR or Op.ASM_STMXCSR;
+            int kind = form.NativeKind == 1 ? 2 : sse ? 4 : form.NativeKind == 2 ? 8 : 0;
+            if (kind == 0) return false;
+            if ((fpChecked & kind) != 0 && fpActivationEmitted) return true;
+            fpChecked |= kind; fpActivationEmitted = true;
+            bool save = FlagsLiveIn && !flagsInR11, restore = false;
+            if (save)
+            {
+                JITx86_x86ia32.FlagEffect(op, out uint read, out uint write);
+                SaveFlags(true);
+                if (heldFlags && read == 0 && write == 0) flagsInR11 = true; else restore = true;
+            }
+            TestState(14792, sse ? FPReadySSE : FPReadyX87);
+            int branch = Jcc(4);
+            coldActivations.Add(new(branch, Position, kind, pc, retired));
+            r11SyncedAt = -1;
+            if (restore) RestoreFlags();
+            return true;
+        }
+        // Guest flags are in R11 or dead here.
+        private void EmitColdActivation(in FPActivation cold)
+        {
+            Patch(cold.Branch, Position);
+            if (cold.Kind == 2)
+            {
+                TestState(412, 0xC); int available = Jcc(4);
+                GuestFault(cold.PC, cold.Retired, 7); Patch(available, Position);
+            }
+            else
+            {
+                TestState(412, 4); int emClear = Jcc(4);
+                GuestFault(cold.PC, cold.Retired, 6); Patch(emClear, Position);
+                if (cold.Kind == 4)
+                {
+                    TestState(424, 0x200); int osEnabled = Jcc(5);
+                    GuestFault(cold.PC, cold.Retired, 6); Patch(osEnabled, Position);
+                }
+                TestState(412, 8); int tsClear = Jcc(4);
+                GuestFault(cold.PC, cold.Retired, 7); Patch(tsClear, Position);
+            }
+            TestState(14792, 1); int active = Jcc(5);
+            LoadGuestFP();
+            Patch(active, Position);
+            StateGroupI(1, 14792, 1 | FPReadyX87 | (cold.Kind == 4 ? FPReadySSE : 0)); // OR
+            Jump(cold.Resume);
+        }
+        internal void FPPermissionsChanged() => StateGroupI(4, 14792, 1); // AND
+
         private void FPAvailable(in Assembly.ICacheEntry op, in Assembly.AssemblyForm form, uint pc, int retired)
         {
             if (!cpu!.FirmwareMode || op.Index is Op.ASM_SFENCE or Op.ASM_PREFETCHNTA or Op.ASM_PREFETCHT0 or Op.ASM_PREFETCHT1 or Op.ASM_PREFETCHT2) return;
@@ -27,7 +84,7 @@ namespace PX86.XBOXEmulator.CPU
             int kind = wait ? 1 : x87 ? 2 : sse ? 4 : mmx ? 8 : 16;
             if ((fpChecked & kind) != 0) return;
             fpChecked |= kind;
-            bool packed = flagsInR11;
+            bool packed = flagsInR11 || !FlagsLiveIn;
             if (!packed) SaveFlags();
             if (wait)
             {
@@ -68,17 +125,53 @@ namespace PX86.XBOXEmulator.CPU
             }
             CheckData(op, pc, form.MemoryBytes, retired, linear: true);
         }
-        private void FPTrack(in Assembly.ICacheEntry op, uint pc)
+        internal static bool TracksFP(in Assembly.ICacheEntry op) =>
+            (EmitterKinds[op.Index] & KindFloatingPoint) != 0 && Assembly.Instructions[op.Index].Syntaxes[op.Encoding].NativeKind == 1 &&
+            op.Index is not (Op.ASM_WAIT or Op.ASM_FNSTCW or Op.ASM_FNSTSW or Op.ASM_FLDCW or Op.ASM_FNCLEX or Op.ASM_FNINIT or Op.ASM_FXSAVE or Op.ASM_FXRSTOR);
+        // Nothing but its checked copy can fault or leave the section at this instruction.
+        internal bool PassesFPTrack(in Assembly.ICacheEntry op)
+        {
+            if (Terminal(op) || op.Index is Op.ASM_DIV or Op.ASM_IDIV or Op.ASM_JCC or Op.ASM_JMP or Op.ASM_CALL or Op.ASM_RET or Op.ASM_WAIT or Op.ASM_FNINIT) return false;
+            if ((EmitterKinds[op.Index] & KindFloatingPoint) != 0 && Assembly.Instructions[op.Index].Syntaxes[op.Encoding].NativeKind != 1) return false;
+            Span<GroupOperand> operands = stackalloc GroupOperand[2];
+            return GroupOperands(op, operands) >= 0;
+        }
+        // Only the last x87 instruction before the state can be seen stores
+        // the instruction address, opcode and selector; the checked copies in
+        // between store those of the one before them first.
+        internal bool TrackLater;
+        private uint trackPC, trackOpcode;
+        private int trackSegment = -1;
+        private bool trackPending;
+        private const uint TrackValid = 0x80000000;
+        private uint trackedPC, tracked; // as they stand before the current instruction
+        private uint PendingTrack => (trackPending ? TrackValid | trackOpcode << 16 : 0) | (uint)(trackSegment + 1);
+        private void StoreTrack(uint pc, uint pending)
+        {
+            if ((pending & TrackValid) != 0)
+            {
+                StateI(10128, pc);
+                StateI(10132, (cpu!.CSSel & 0xFFFF) | (pending & 0x7FF0000));
+            }
+            int segment = (int)(pending & 7) - 1;
+            if (segment >= 0) { StateMem(0x8B, 10, 464 + segment * 16); StateMem(0x89, 10, 10140); }
+        }
+        private void FPTrack(in Assembly.ICacheEntry op, uint pc, bool fast = false)
         {
             // Guest last-instruction and operand addresses, never native JIT pointers.
             if (op.Index is Op.ASM_WAIT or Op.ASM_FNSTCW or Op.ASM_FNSTSW or Op.ASM_FLDCW or Op.ASM_FNCLEX or Op.ASM_FNINIT) return;
-            StateI(10128, unchecked(pc - cpu!.CSBase));
-            StateI(10132, (cpu.CSSel & 0xFFFF) | ((uint)(((op.Opcode & 7) << 8) | op.ModRM) << 16));
             if (op.Memory != 0)
             {
                 SegmentDependencies |= 1 << CPU.SegmentIndex(op);
-                StateMem(0x8B, 10, 10144); StateMem(0x89, 10, 10136); StateMem(0x8B, 10, 464 + CPU.SegmentIndex(op) * 16); StateMem(0x89, 10, 10140);
+                if (!fast) { StateMem(0x8B, 10, 10144); StateMem(0x89, 10, 10136); }
+                else if (ConstantAddress(op, out uint address)) StateI(10136, address);
+                else StateMem(0x89, 9, 10136);
+                trackSegment = CPU.SegmentIndex(op);
             }
+            trackPC = unchecked(pc - cpu!.CSBase); trackOpcode = (uint)(((op.Opcode & 7) << 8) | op.ModRM); trackPending = true;
+            if (TrackLater) return;
+            StoreTrack(trackPC, PendingTrack);
+            trackPending = false; trackSegment = -1;
         }
         private void FPControl(in Assembly.ICacheEntry op, uint pc, int retired)
         {
@@ -181,19 +274,25 @@ namespace PX86.XBOXEmulator.CPU
             Imm(op.Immediate, op.ImmediateSize);
         }
 
+        private bool FastFloatingPoint(in Assembly.ICacheEntry op, in Assembly.AssemblyForm form, out bool unalignedBacking)
+        {
+            unalignedBacking = form.NativeKind == 3 && form.MemoryBytes == 16 && form.Alignment == 16 && !cpu!.NativeDataAligned;
+            return op.Memory != 0 && op.Index is not (Op.ASM_FXSAVE or Op.ASM_FXRSTOR or Op.ASM_FLDCW or Op.ASM_LDMXCSR) &&
+                !(unalignedBacking && op.Index == Op.ASM_MOVNTPS) && CPU.SegmentIndex(op) < 4 && FastData(op, form.MemoryBytes);
+        }
+
         private static void Emitx86_FloatingPoint(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
         {
             ref readonly Assembly.AssemblyForm form = ref Assembly.Instructions[op.Index].Syntaxes[op.Encoding];
-            bool unalignedBacking = form.NativeKind == 3 && form.MemoryBytes == 16 && form.Alignment == 16 && !x.cpu!.NativeDataAligned;
-            bool fastMemory = op.Memory != 0 && op.Index is not (Op.ASM_FXSAVE or Op.ASM_FXRSTOR or Op.ASM_FLDCW or Op.ASM_LDMXCSR) &&
-                !(unalignedBacking && op.Index == Op.ASM_MOVNTPS) && x.FastData(op, form.MemoryBytes);
+            bool fastMemory = x.FastFloatingPoint(op, form, out bool unalignedBacking);
             // Only the fast operand and register forms run with flags held in R11.
             if (!fastMemory && (op.Memory != 0 || op.Index == Op.ASM_MASKMOVQ)) x.FlagsToHost();
-            x.FPAvailable(op, form, pc, retired);
+            bool ready = x.FPReady(op, form, pc, retired, fastMemory || op.Memory == 0 && op.Index != Op.ASM_MASKMOVQ);
+            if (!ready) x.FPAvailable(op, form, pc, retired);
             if (op.Index == Op.ASM_WAIT) return; // no pending unmasked exception in this FP context
             if (op.Index is Op.ASM_PREFETCHNTA or Op.ASM_PREFETCHT0 or Op.ASM_PREFETCHT1 or Op.ASM_PREFETCHT2)
                 return; // nonbinding cache hints
-            if (op.Index != Op.ASM_SFENCE) x.EnsureGuestFP();
+            if (!ready && op.Index != Op.ASM_SFENCE) x.EnsureGuestFP();
             if (op.Index == Op.ASM_MASKMOVQ)
             {
                 Assembly.ICacheEntry write = op; write.WritesMemory = 1;
@@ -207,21 +306,22 @@ namespace PX86.XBOXEmulator.CPU
             if (fastMemory)
             {
                 {
-                    x.EffectiveAddress(op);
-                    if (form.NativeKind == 1) x.StateMem(0x89, 9, 10144);
+                    bool member = x.GroupMember(0);
+                    if (!member || TracksFP(op) && !ConstantAddress(op, out _)) x.EffectiveAddress(op);
                     int alignMask = form.Alignment >= form.MemoryBytes ? form.Alignment - 1 : -1;
-                    x.FastLookup(form.MemoryBytes, op.WritesMemory != 0, alignMask, alignMask < 0 ? 10 : -1,
+                    if (!member) x.OperandLookup(0, form.MemoryBytes, op.WritesMemory != 0, alignMask, alignMask < 0 ? 10 : -1,
                         ConstantAddress(op, out uint absolute) ? absolute : null);
                     if (unalignedBacking) x.FPUnalignedBacking(op);
                     else
                     {
                         if (op.MandatoryPrefix != 0) x.Emit(op.MandatoryPrefix);
                         int reg = form.RegKind == 0 ? Map(op.Reg, 32) : op.Reg;
-                        x.Rex(false, reg, 9, 15); x.Opcode(op.Opcode, op.Extended != 0);
-                        x.Emit((byte)(0x04 | ((reg & 7) << 3)), 0x0F); // [R15+R9]
+                        x.Rex(false, reg, x.pinned ? 0 : 9, x.pinned ? 13 : 15); x.Opcode(op.Opcode, op.Extended != 0);
+                        if (x.pinned) x.PinnedOperand(reg);
+                        else x.Emit((byte)(0x04 | ((reg & 7) << 3)), 0x0F); // [R15+R9]
                         x.Imm(op.Immediate, op.ImmediateSize);
                     }
-                    if (form.NativeKind == 1) x.FPTrack(op, pc);
+                    if (form.NativeKind == 1) x.FPTrack(op, pc, fast: true);
                     x.FastJoin(op, pc, retired);
                     return;
                 }
@@ -288,6 +388,6 @@ namespace PX86.XBOXEmulator.CPU
         private static void Emitx86_UD2(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
         { x.SaveFlags(); x.GuestFault(pc, retired, 6); }
         private static void Emitx86_CLTS(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
-        { x.SaveFlags(); x.StateMem(0x8B, 10, 412); x.GroupI(4, 10, 0xFFFFFFF7); x.StateMem(0x89, 10, 412); x.MovI(15, x.cpu!.NextPC(pc, op.Length)); x.Charge(retired + 1); x.Exit(CPU.ModeChanged); }
+        { x.SaveFlags(); x.StateMem(0x8B, 10, 412); x.GroupI(4, 10, 0xFFFFFFF7); x.StateMem(0x89, 10, 412); x.FPPermissionsChanged(); x.MovI(15, x.cpu!.NextPC(pc, op.Length)); x.Charge(retired + 1); x.Exit(CPU.ModeChanged); }
     }
 }

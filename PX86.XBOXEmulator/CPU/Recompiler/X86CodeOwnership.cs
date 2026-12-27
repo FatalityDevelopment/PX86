@@ -201,7 +201,7 @@ namespace PX86.XBOXEmulator.CPU
         internal static void DropCode(uint physical)
         {
             if (codePages == null) return;
-            sharedSections.Clear();
+            ForgetSections();
             JitCacheEntry* entry = CacheEntry(physical);
             if (entry == null || *(ulong*)entry == 0) return;
             if (entry->Head != 0) Unpublish((JitHead*)(CacheBase(physical) + entry->Head));

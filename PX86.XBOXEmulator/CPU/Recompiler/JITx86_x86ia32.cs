@@ -150,7 +150,7 @@ namespace PX86.XBOXEmulator.CPU
                 AndPageFlags(page, 0xFE);
             }
             ResetJitPools(); // every entry was just unlinked
-            sharedSections.Clear();
+            ForgetSections();
             ClearTailCode();
             dependencies.Clear(); ClearNativeDependencies(); state->ContextValid = 0;
             state->MappingValid = 0;

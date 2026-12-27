@@ -42,7 +42,7 @@ namespace PX86.XBOXEmulator.CPU
             3, 3, 3, 3, 3, 3, 3, 0,
             2, 3,
         ];
-        internal static bool FloatingPointOperation(int index) => Emitters[index] == (NativeEmitter)Emitx86_FloatingPoint;
+        internal static bool FloatingPointOperation(int index) => (EmitterKinds[index] & KindFloatingPoint) != 0;
         internal static bool Terminal(in Assembly.ICacheEntry op) => op.Index switch
         {
             Op.ASM_CMPS or Op.ASM_LODS or Op.ASM_MOVS or Op.ASM_SCAS or Op.ASM_STOS => op.Repeat != 0,
@@ -182,12 +182,34 @@ namespace PX86.XBOXEmulator.CPU
             Emitx86_ENTER,
             Emitx86_INT1,
         ];
+        private const byte KindFloatingPoint = 1, KindEncoding = 2, KindTransparent = 4, KindLEA = 8, KindNOP = 16;
+        private static readonly byte[] EmitterKinds = ClassifyEmitters();
+        private static byte[] ClassifyEmitters()
+        {
+            var kinds = new byte[Emitters.Length];
+            for (int index = 0; index < kinds.Length; index++)
+            {
+                NativeEmitter emitter = Emitters[index];
+                if (emitter == (NativeEmitter)Emitx86_FloatingPoint)
+                    kinds[index] = (byte)(KindFloatingPoint | (index is Op.ASM_FXSAVE or Op.ASM_FXRSTOR ? 0 : KindTransparent));
+                else if (emitter == (NativeEmitter)Emitx86_Encoding) kinds[index] = KindEncoding | KindTransparent;
+                else if (emitter == (NativeEmitter)Emitx86_LEA) kinds[index] = KindLEA | KindTransparent;
+                else if (emitter == (NativeEmitter)Emitx86_NOP) kinds[index] = KindNOP | KindTransparent;
+                else if (emitter == (NativeEmitter)Emitx86_PUSH || emitter == (NativeEmitter)Emitx86_POP ||
+                    emitter == (NativeEmitter)Emitx86_BSWAP || emitter == (NativeEmitter)Emitx86_CALL ||
+                    emitter == (NativeEmitter)Emitx86_RET || emitter == (NativeEmitter)Emitx86_JMP ||
+                    emitter == (NativeEmitter)Emitx86_LEAVE) kinds[index] = KindTransparent;
+            }
+            return kinds;
+        }
         internal void Instruction(in Assembly.ICacheEntry op, uint pc, int retired)
         {
             currentPC = pc; currentNext = cpu!.NextPC(pc, op.Length);
             if (!emittingSlow) CallIdleBoundary(pc);
             FlagsBefore(op);
             instructionStart = Position;
+            keepR10 = false;
+            trackedPC = trackPC; tracked = PendingTrack;
             Emitters[op.Index](this, op, pc, retired);
             FlagsAfter(op);
         }
@@ -572,7 +594,8 @@ namespace PX86.XBOXEmulator.CPU
             {
                 if (op.Memory != 0)
                 {
-                    x.EffectiveAddress(op); x.FastLookup(4, false); x.MemoryOp(0x8B, 10, 32, false);
+                    if (!x.GroupMember(0)) { x.FastAddress(op); x.OperandLookup(0, 4, false); }
+                    x.MemoryOp(0x8B, 10, 32, false);
                     x.FastJoin(op, pc, retired);
                 }
                 else x.Mov(10, Map(op.Rm, 32));
@@ -598,10 +621,15 @@ namespace PX86.XBOXEmulator.CPU
                 // The indirect target is read before the return address is stored.
                 if (op.HasModRM != 0)
                 {
-                    if (op.Memory != 0) { x.EffectiveAddress(op); x.FastLookup(4, false); x.MemoryOp(0x8B, 10, 32, false); }
+                    if (op.Memory != 0)
+                    {
+                        if (!x.GroupMember(0)) { x.FastAddress(op); x.OperandLookup(0, 4, false); }
+                        x.MemoryOp(0x8B, 10, 32, false); x.pinned = false;
+                    }
                     else x.Mov(10, Map(op.Rm, 32));
                 }
-                x.StackAddress(4); x.FastLookup(4, true);
+                x.keepR10 = op.HasModRM != 0;
+                x.StackLookup(1, 4, 4, true);
                 x.MemoryOp(0xC7, 0, 32, false); x.U32(next); x.AdvanceStack(-4);
                 x.FastJoin(op, pc, retired);
                 if (op.HasModRM == 0) x.Finish(target, count, pushReturn: next);
@@ -627,13 +655,13 @@ namespace PX86.XBOXEmulator.CPU
             int count = retired + 1;
             if (x.FastEnabled(4))
             {
-                x.StackAddress(0); x.FastLookup(4, false); x.MemoryOp(0x8B, 10, 32, false);
+                x.StackLookup(0, 0, 4, false); x.MemoryOp(0x8B, 15, 32, false);
                 x.FastJoin(op, pc, retired);
-                x.AdvanceStack(4 + (int)op.Immediate); x.FinishReturn(count); return;
+                x.AdvanceStack(4 + (int)op.Immediate); x.FinishReturn(count, 4 + (int)op.Immediate); return;
             }
             x.FlagsToHost();
-            x.StackAddress(0); x.CheckMemory(pc, 4, retired); x.MemoryOp(0x8B, 10, 32, false);
-            x.AdvanceStack(4 + (int)op.Immediate); x.FinishReturn(count); return;
+            x.StackAddress(0); x.CheckMemory(pc, 4, retired); x.MemoryOp(0x8B, 15, 32, false);
+            x.AdvanceStack(4 + (int)op.Immediate); x.FinishReturn(count, 4 + (int)op.Immediate); return;
         }
 
         private static void Emitx86_PUSH(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
@@ -646,14 +674,23 @@ namespace PX86.XBOXEmulator.CPU
             if (fast && op.Memory != 0)
             {
                 // Read the operand before the stack slot is written.
-                x.EffectiveAddress(op); x.FastLookup(size, false); x.MemoryOp(0x8B, 10, width, false);
+                if (!x.GroupMember(0)) { x.FastAddress(op); x.OperandLookup(0, size, false); }
+                x.MemoryOp(0x8B, 10, width, false); x.pinned = false;
             }
             else if (op.HasModRM != 0) x.LoadOperand(op, pc, retired);
+            else if (fast)
+            {
+                x.StackLookup(1, size, size, true);
+                if (opcode is >= 0x50 and <= 0x57) x.MemoryOp(0x89, Map(opcode & 7, width), width, false);
+                else { x.MemoryOp(0xC7, 0, width, false); x.Imm(opcode == 0x6A ? unchecked((uint)(int)(sbyte)op.Immediate) : op.Immediate, size); }
+                x.AdvanceStack(-size); x.FastJoin(op, pc, retired); return;
+            }
             else if (opcode is >= 0x50 and <= 0x57) x.Mov(10, Map(opcode & 7, width), width);
             else x.MovI(10, opcode == 0x6A ? unchecked((uint)(int)(sbyte)op.Immediate) : op.Immediate, width);
             if (fast)
             {
-                x.StackAddress(size); x.FastLookup(size, true);
+                x.keepR10 = true;
+                x.StackLookup(1, size, size, true);
                 x.MemoryOp(0x89, 10, width, false); x.AdvanceStack(-size);
                 x.FastJoin(op, pc, retired); return;
             }
@@ -669,8 +706,9 @@ namespace PX86.XBOXEmulator.CPU
             if (!(op.Memory == 0 && x.FastEnabled(size))) x.FlagsToHost();
             if (op.Memory == 0 && x.FastEnabled(size))
             {
-                x.StackAddress(0); x.FastLookup(size, false); x.MemoryOp(0x8B, 10, width, false);
-                x.AdvanceStack(size); x.Mov(Map(op.HasModRM != 0 ? op.Rm : opcode & 7, width), 10, width);
+                int target = op.HasModRM != 0 ? op.Rm : opcode & 7;
+                x.StackLookup(0, 0, size, false); x.MemoryOp(0x8B, target == 4 ? 10 : target, width, false);
+                x.AdvanceStack(size); if (target == 4) x.Mov(8, 10, width);
                 x.FastJoin(op, pc, retired); return;
             }
             x.StackAddress(0); x.CheckMemory(pc, size, retired); x.MemoryOp(0x8B, 10, width, false);
@@ -692,13 +730,14 @@ namespace PX86.XBOXEmulator.CPU
             int width = op.Width, size = MemoryWidth(op);
             // SS.B selects SP/ESP independently of instruction address size.
             // Validate and read the frame before changing either guest register.
-            if (x.cpu.Stack32) x.Mov(9, 5);
+            if (x.cpu.Stack32) { if (x.GroupRole(0) != 2) x.Mov(9, 5); }
             else x.Emit(0x44, 0x0F, 0xB7, 0xCD); // MOVZX R9D,BP
             Assembly.ICacheEntry frame = op;
             frame.Segment = 0x36;
             if (x.cpu.Stack32 && x.FastData(frame, size))
             {
-                x.FastLookup(size, false); x.MemoryOp(0x8B, 10, width, false);
+                if (!x.GroupMember(0)) x.OperandLookup(0, size, false);
+                x.MemoryOp(0x8B, 10, width, false);
                 x.Emit(0x44, 0x8D, 0x45, (byte)size); // LEA R8D,[RBP+size]
                 x.Mov(5, 10, width);
                 x.FastJoin(op, pc, retired); return;
@@ -738,10 +777,11 @@ namespace PX86.XBOXEmulator.CPU
             if (!fast && (op.Memory != 0 || op.Index is Op.ASM_DIV or Op.ASM_IDIV)) x.FlagsToHost();
             if (fast)
             {
-                x.EffectiveAddress(op);
-                if (x.GroupRole == 1) x.GroupHeadLookup();
-                else if (x.GroupRole == 2) x.GroupMemberLookup();
-                else x.FastLookup(size, op.WritesMemory != 0, constant: ConstantAddress(op, out uint absolute) ? absolute : null);
+                if (!x.GroupMember(0))
+                {
+                    x.FastAddress(op);
+                    x.OperandLookup(0, size, op.WritesMemory != 0, constant: ConstantAddress(op, out uint absolute) ? absolute : null);
+                }
                 x.HostFlagsFor(op);
                 x.MemoryInstruction(op, pc, retired);
                 x.FastJoin(op, pc, retired);
@@ -906,7 +946,7 @@ namespace PX86.XBOXEmulator.CPU
         private static void Emitx86_LMSW(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
         {
             x.SelectorOperand(op, pc, retired); x.SaveFlags(); x.GroupI(4, 10, 15);
-            x.StateMem(0x8B, 9, 412); x.GroupI(4, 9, ~14u); x.RR(0x09, 10, 9); x.StateMem(0x89, 9, 412);
+            x.StateMem(0x8B, 9, 412); x.GroupI(4, 9, ~14u); x.RR(0x09, 10, 9); x.StateMem(0x89, 9, 412); x.FPPermissionsChanged();
             x.MovI(15, x.cpu!.NextPC(pc, op.Length)); x.Charge(retired + 1); x.Exit(CPU.TranslationChanged);
         }
         private static void Emitx86_StoreSelector(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
@@ -1091,7 +1131,7 @@ namespace PX86.XBOXEmulator.CPU
             else MovI(15, cpu.NextPC(pc, op.Length));
             if (index == 2)
             {
-                StateMem(0x8B, 9, 96, true); Emit(0x49, 0x81, 0xC1); U32((uint)(retired + 2)); StateMem(0x89, 9, 688, true);
+                RetiredAhead(retired + 2);
             }
             Charge(retired + 1);
             if (iret)
@@ -1183,13 +1223,19 @@ namespace PX86.XBOXEmulator.CPU
             x.Exit(CPU.InterruptBoundary);
         }
 
+        // [R12+688] = the retired count once this many more have retired.
+        private void RetiredAhead(int count)
+        {
+            StateMem(0x8B, 9, 96, true);
+            Emit(0x4D, 0x63, 0xD6); RR(0x29, 10, 9, 64); // MOVSXD R10,R14D; SUB R9,R10
+            Emit(0x49, 0x81, 0xC1); U32((uint)count);
+            StateMem(0x89, 9, 688, true);
+        }
         private static void Emitx86_STI(X64Emitter x, in Assembly.ICacheEntry op, uint pc, int retired)
         {
             x.SaveFlags(); x.TestState(408, 0x200); int alreadyEnabled = x.Jcc(5);
-            x.StateMem(0x8B, 9, 96, true);
             // The next instruction must retire before a pending maskable IRQ.
-            x.Emit(0x49, 0x81, 0xC1); x.U32((uint)(retired + 2));
-            x.StateMem(0x89, 9, 688, true);
+            x.RetiredAhead(retired + 2);
             x.Patch(alreadyEnabled, x.Position);
             x.StateGroupI(1, 408, 0x200);
             x.MovI(15, x.cpu!.NextPC(pc, op.Length)); x.Charge(retired + 1);
@@ -1363,6 +1409,7 @@ namespace PX86.XBOXEmulator.CPU
             {
                 // MP/EM/TS/NE and SSE-control changes do not invalidate
                 // address translations. Preserve the required FP context refresh.
+                x.FPPermissionsChanged();
                 x.StateMem(0x8B, 9, offset); x.RR(0x31, 10, 9);
                 x.GroupI(4, 9, op.Reg == 0 ? ~0x2Eu : ~0x600u);
                 int translation = x.Jcc(5);
@@ -1531,7 +1578,8 @@ namespace PX86.XBOXEmulator.CPU
         }
         private void AdvanceStack(int amount)
         {
-            Emit(0x45, 0x8D, 0x80); U32((uint)amount); // LEA R8D,[R8+disp32]
+            if (amount is >= -128 and <= 127) Emit(0x45, 0x8D, 0x40, unchecked((byte)amount)); // LEA R8D,[R8+n]
+            else { Emit(0x45, 0x8D, 0x80); U32((uint)amount); }
         }
     }
 }

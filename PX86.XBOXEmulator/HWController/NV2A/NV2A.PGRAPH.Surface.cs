@@ -709,8 +709,15 @@ namespace PX86.XBOXEmulator.HWController
         // guest-observable NV2A progress never follows host GPU speed.
         internal sealed class DecodedBatch
         {
-            internal SurfaceTransfer[] Transfers = new SurfaceTransfer[SurfaceTransferCapacity];
-            internal uint[] Draw = NewDrawData();
+            internal SurfaceTransfer[] Transfers;
+            internal uint[] Draw;
+            internal DecodedBatch(bool storage)
+            {
+                Transfers = storage ? new SurfaceTransfer[SurfaceTransferCapacity] : [];
+                Draw = storage ? NewDrawData() : [];
+            }
+            // Where the worker starts: an open part may have run the packets before it.
+            internal int FirstTransfer, FirstWord;
             internal readonly SurfaceWrite[] Writes = new SurfaceWrite[SurfaceWriteCapacity];
             internal int TransferCount, DrawWords, WriteCount;
             internal uint ZPassCount, Samples;
@@ -729,7 +736,7 @@ namespace PX86.XBOXEmulator.HWController
             internal readonly List<(uint Start, uint End)> Writeback = new(64);
             internal List<(uint Address, uint Value)> Releases = new(64);
             internal readonly List<(uint Address, uint A, uint B, uint C, uint D)> Reports = new(16);
-            internal ReadOnlySpan<SurfaceTransfer> TransferSpan => Transfers.AsSpan(0, TransferCount);
+            internal ReadOnlySpan<SurfaceTransfer> TransferSpan => Transfers.AsSpan(FirstTransfer, TransferCount - FirstTransfer);
             internal ReadOnlySpan<uint> DrawSpan => Draw.AsSpan(0, DrawWords);
             internal ReadOnlySpan<SurfaceWrite> WriteSpan => Writes.AsSpan(0, WriteCount);
         }
@@ -737,8 +744,62 @@ namespace PX86.XBOXEmulator.HWController
         private static DecodedBatch[] CreateBatches()
         {
             var batches = new DecodedBatch[SurfaceSlots];
-            for (int i = 0; i < batches.Length; i++) batches[i] = new DecodedBatch();
+            for (int i = 0; i < batches.Length; i++) batches[i] = new DecodedBatch(storage: true);
             return batches;
+        }
+        // The front of the open batch, for the worker to run while the host GPU
+        // is short of work. Packets are only appended, so it reads them in place.
+        // Handoff, completion times and publication belong to the whole batch.
+        // Cuts are guest-time points; whether the worker takes one is not guest-visible.
+        // State: 0 free, 1 offered, 2 taken by the worker, 5 being changed.
+        internal readonly DecodedBatch OpenPart = new(storage: false);
+        internal ulong RanSequence; // worker: batch that ran a part, and how far
+        internal int RanTransfers, RanWords;
+        private const int CutTransfers = 64, CutIdleSlices = 32;
+        private int cutTransfers, cutWords, cutWrites, cutSeen, cutIdle;
+        private bool cutWaiting;
+        private void ClearCuts()
+        {
+            cutTransfers = cutWords = cutWrites = cutSeen = cutIdle = 0;
+            cutWaiting = false;
+        }
+        // Returns true when the worker has a new part to run.
+        internal bool CutOpenBatch()
+        {
+            int count = surfaceTransferCount;
+            if (count == cutTransfers) return cutWaiting && OfferCut();
+            if (count != cutSeen) { cutSeen = count; cutIdle = 0; }
+            else cutIdle++;
+            if (count - cutTransfers < CutTransfers && cutIdle < CutIdleSlices) return cutWaiting && OfferCut();
+            // Never inside an occlusion query, nor between a clear and its draw.
+            ref readonly SurfaceTransfer last = ref surfaceTransfers[count - 1];
+            if (last.Operation == 0 || last.Operation == 4 && kelvinDrawData[(int)last.Mask + 9] != 0) return cutWaiting && OfferCut();
+            lock (fifoLock)
+            {
+                cutTransfers = count;
+                cutWords = kelvinDrawWords;
+                cutWrites = surfaceWriteCounts[SurfaceSlots];
+                // Later draws refer to nothing before the cut.
+                drawConstantsOffset = drawProgramOffset = -1;
+                Array.Clear(largeSnapshots);
+            }
+            return OfferCut();
+        }
+        private bool OfferCut()
+        {
+            cutWaiting = true;
+            DecodedBatch part = OpenPart;
+            if (Interlocked.CompareExchange(ref part.State, 5, 1) != 1 &&
+                Interlocked.CompareExchange(ref part.State, 5, 0) != 0) return false;
+            part.Transfers = surfaceTransfers; part.TransferCount = cutTransfers;
+            part.Draw = kelvinDrawData; part.DrawWords = cutWords;
+            Array.Copy(surfaceWrites, SurfaceSlots * SurfaceWriteCapacity, part.Writes, 0, cutWrites);
+            part.WriteCount = cutWrites;
+            part.ZPassCount = kelvinZPassCount;
+            part.Sequence = HandoffSequence + 1;
+            Volatile.Write(ref part.State, 1);
+            cutWaiting = false;
+            return true;
         }
         private int batchHandoff, batchPublish;
         internal int BatchExecute; // worker-owned position
@@ -816,6 +877,8 @@ namespace PX86.XBOXEmulator.HWController
                 surfaceWriteMax[SurfaceSlots] = 0;
                 kelvinDrawWords = 0;
                 drawConstantsOffset = drawProgramOffset = -1;
+                ClearCuts();
+                batch.FirstTransfer = batch.FirstWord = 0;
                 batch.Samples = 0; batch.ResetSamples = false; batch.Writeback.Clear(); batch.Watched = false;
                 batch.Reports.Clear(); batch.ReportCount = reportCount; reportCount = 0;
                 batch.ReportTargets.Clear(); (openReports, batch.ReportTargets) = (batch.ReportTargets, openReports);
@@ -912,12 +975,15 @@ namespace PX86.XBOXEmulator.HWController
             pendingReleases.Clear();
             batchHandoff = batchPublish = BatchExecute = 0;
             HandoffSequence = 0;
+            ClearCuts();
+            OpenPart.State = 0; RanSequence = 0;
             lastDue = 0; GuestCycles = 0; releaseScanDue = ulong.MaxValue; openVertexSources = false;
             foreach (DecodedBatch batch in Batches) batch.ObservedWrites.Clear();
             observedWrites.Clear();
             PublishGpuResults(ulong.MaxValue);
             PublishGpuSources(ulong.MaxValue);
             Array.Clear(gpuSourceRecent);
+            Array.Clear(refilledSourcePages);
         }
 
         // Console has stopped. No completion, report or notifier is generated
@@ -927,6 +993,8 @@ namespace PX86.XBOXEmulator.HWController
             lock (fifoLock)
             {
                 surfaceTransferCount = 0; reportCount = 0; openReports.Clear();
+                ClearCuts();
+                OpenPart.State = 0; RanSequence = 0;
                 pendingReleases.Clear();
                 RecycleSegments(openSegments); openSegmentsDone = segmentTransferStart = 0;
                 surfaceWriteCounts[SurfaceSlots] = 0;
@@ -942,6 +1010,7 @@ namespace PX86.XBOXEmulator.HWController
             lock (fifoLock)
             {
                 surfaceTransferCount = 0; reportCount = 0; openReports.Clear();
+                ClearCuts();
                 WriteAllSegments(openSegments, ref openSegmentsDone);
                 RecycleSegments(openSegments); openSegmentsDone = segmentTransferStart = 0;
                 WriteReleases(pendingReleases);

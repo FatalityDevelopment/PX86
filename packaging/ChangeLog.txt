@@ -51,6 +51,30 @@ CHANGED
       and code that rarely runs is kept apart from the code that always does.
     - Going from one piece of recompiled code to the next takes fewer checks.
 
+  Xbox
+    - Games run up to two and a half times as fast at 4K, some of them with
+      far fewer late frames, and up to 80% faster at HD.
+    - The graphics card starts on a frame while the game is still sending
+      it, instead of after the last part has arrived.
+    - A game that refills a vertex buffer the graphics card still reads no
+      longer stands still until the card is done.
+    - Pixel color math is worked out once for every setup instead of again
+      for every pixel, and steps with no effect are left out.
+    - Most drawing uses smaller shaders without the rarely used features.
+    - 3D textures are decoded once instead of again for every pixel.
+    - The shaders are built in less than half the time at the first launch.
+    - Code a game runs for the first time is recompiled about a third faster,
+      which shortens the hitch at new scenes.
+    - The sound processor takes about half the time it did, for exactly the
+      same sound.
+    - The main processor's recompiler produces shorter code, by a quarter to a
+      third: memory accesses close to each other look up their address only
+      once, floating-point code stores its bookkeeping only where it can be
+      seen, and calls and returns take fewer steps.
+    - Save states no longer store hard disk data that is also on the game disc.
+      Some took more than 1 GB; those are now down to a few MB. An older state
+      shrinks when it is saved over.
+
 FIXED
 
   General
@@ -60,6 +84,12 @@ FIXED
     - Some recordings stopped early in Windows' video player, although the
       rest was in the file.
     - Recordings now show their length in Explorer and in video players.
+
+  Xbox
+    - Some games did not find any controller when they were started with the
+      Xbox BIOS that comes with PX86.
+    - Two rarely used sound processor instructions gave wrong results, and so
+      could loops that ended with a long instruction.
 
 
 ================================================================================

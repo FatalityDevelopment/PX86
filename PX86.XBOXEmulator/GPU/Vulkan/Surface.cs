@@ -43,6 +43,7 @@ namespace PX86.XBOXEmulator.GPU
             internal ulong Timeline;
             // 0 = free, 1 = submitted. The decoded batch keeps the results.
             internal int State;
+            internal bool Part; // ran the front of a batch that was still open
             internal NV2A.DecodedBatch? Batch;
             internal readonly List<SurfaceInterval> Ranges = new(1024);
             internal int Index, ReportCount;
@@ -332,7 +333,7 @@ namespace PX86.XBOXEmulator.GPU
         private ReadOnlySpan<uint> BatchDrawData => executing.DrawSpan;
         private uint[] BatchDrawState => executing.Draw;
 
-        private int ExecuteSurfaceTransfers(NV2A.DecodedBatch batch)
+        private int ExecuteSurfaceTransfers(NV2A.DecodedBatch batch, bool part = false)
         {
             if (batch.TransferCount == 0) return 0;
             executing = batch;
@@ -384,8 +385,14 @@ namespace PX86.XBOXEmulator.GPU
             // copied or snapshotted. Shader reads stay in device-local memory.
             if (!directKelvinDrawData && !BatchDrawData.IsEmpty)
             {
-                VkBufferCopy copy = new VkBufferCopy { size = (ulong)BatchDrawData.Length * 4 };
-                api.vkCmdCopyBuffer(surfaceCommand, slot.Upload, kelvinDrawBuffer, 1, &copy);
+                ulong first = (ulong)batch.FirstWord * 4, programs = NV2A.DrawDataLimit * 4ul;
+                VkBufferCopy* copies = stackalloc VkBufferCopy[2];
+                uint count = 0;
+                if (batch.DrawWords > batch.FirstWord)
+                    copies[count++] = new VkBufferCopy { srcOffset = first, dstOffset = first, size = (ulong)batch.DrawWords * 4 - first };
+                if (combinerWords != 0)
+                    copies[count++] = new VkBufferCopy { srcOffset = programs, dstOffset = programs, size = (ulong)combinerWords * 4 };
+                if (count != 0) api.vkCmdCopyBuffer(surfaceCommand, slot.Upload, kelvinDrawBuffer, count, copies);
                 SurfaceBarrier(VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite,
                     VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderStorageRead);
             }
@@ -551,9 +558,9 @@ namespace PX86.XBOXEmulator.GPU
             // guest observation queues an explicit flush (operation 5). Color
             // is the same, except for a scanout that reads guest RAM: publish it
             // with its batch unless the resident scanout path shows it directly.
-            if (!RetainedColorScanoutResident()) FlushKelvinColor(keep: true);
+            if (!part && !RetainedColorScanoutResident()) FlushKelvinColor(keep: true);
             // Render targets the guest reads are this batch's results: resolve them now.
-            if (batch.ObservedWrites.Count != 0)
+            if (!part && batch.ObservedWrites.Count != 0)
             {
                 if (retainedColorMask != 0 && ObservedBy(batch, SurfaceBounds(in retainedColor.Destination, retainedColor.Width, retainedColor.Height)))
                     FlushKelvinColor(keep: true);
@@ -583,7 +590,8 @@ namespace PX86.XBOXEmulator.GPU
             slot.Timeline = nextValue;
             FinishDecodedTextures(nextValue);
             slot.Batch = batch;
-            Volatile.Write(ref batch.State, 2);
+            slot.Part = part;
+            if (!part) Volatile.Write(ref batch.State, 2);
             Volatile.Write(ref slot.State, 1);
             surfaceProducer = (surfaceProducer + 1) % NV2A.SurfaceSlots;
             // Like GX KickDraws: return immediately. All device-local scratch,
@@ -617,6 +625,12 @@ namespace PX86.XBOXEmulator.GPU
                 VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite);
         }
 
+        // Results of the open batch's parts, until its last submission retires.
+        private uint partSamples;
+        private bool partReset;
+        private readonly List<(uint Address, uint A, uint B, uint C, uint D)> partReports = new(16);
+        private void ClearPartResults() { partSamples = 0; partReset = false; partReports.Clear(); }
+
         private bool SurfaceGPUPending => Volatile.Read(ref surfaceSlots[surfaceRetire].State) == 1;
 
         // Renderer thread only. Publish completed slots in submission order.
@@ -635,15 +649,22 @@ namespace PX86.XBOXEmulator.GPU
                 // Results go to the batch; the console publishes them when
                 // guest time reaches a point that observes them.
                 NV2A.DecodedBatch batch = slot.Batch!;
-                batch.Samples = slot.Samples; batch.ResetSamples = slot.ResetSamples;
-                batch.Writeback.Clear();
-                foreach (SurfaceInterval range in slot.Ranges) batch.Writeback.Add((range.Start, range.End));
-                batch.Reports.Clear();
+                if (slot.ResetSamples) { partSamples = 0; partReset = true; }
+                partSamples += slot.Samples;
                 uint* record = (uint*)(reportMapped + slot.Index * (nint)ReportSlotBytes);
                 for (int i = 0; i < slot.ReportCount; i++, record += 4)
-                    batch.Reports.Add((slot.ReportAddresses[i], record[0], record[1], record[2], record[3]));
+                    partReports.Add((slot.ReportAddresses[i], record[0], record[1], record[2], record[3]));
                 slot.Batch = null;
-                Volatile.Write(ref batch.State, 3);
+                if (!slot.Part)
+                {
+                    batch.Samples = partSamples; batch.ResetSamples = partReset;
+                    batch.Writeback.Clear();
+                    foreach (SurfaceInterval range in slot.Ranges) batch.Writeback.Add((range.Start, range.End));
+                    batch.Reports.Clear();
+                    batch.Reports.AddRange(partReports);
+                    ClearPartResults();
+                    Volatile.Write(ref batch.State, 3);
+                }
                 Volatile.Write(ref slot.State, 0);
                 surfaceRetire = (surfaceRetire + 1) % NV2A.SurfaceSlots;
                 retired = true;
@@ -806,6 +827,7 @@ namespace PX86.XBOXEmulator.GPU
             {
                 ulong reader = gpu.GpuSourceSequence(address);
                 if (reader == 0 || !PX86.XBOXEmulator.CPU.JITx86_x86ia32.GpuLinesMarked(true, address, width)) return 0;
+                gpu.SourceRefilled(address);
                 int settled = SynchronizeGPU(reader);
                 if (settled >= 0) gpu.SettleGpuSource(address);
                 return settled;
@@ -814,6 +836,7 @@ namespace PX86.XBOXEmulator.GPU
             {
                 ulong source = gpu.GpuSourceSequence(address);
                 if (source == 0) return 0;
+                gpu.SourceRefilled(address);
                 int synced = SynchronizeGPU(source);
                 if (synced >= 0) gpu.SettleGpuSource(address);
                 return synced;
@@ -851,8 +874,37 @@ namespace PX86.XBOXEmulator.GPU
                 return Volatile.Read(ref batch.State) == 1 ? batch : null;
             }
         }
+        private const int PartSubmissions = 2; // with this many in flight the GPU has work enough
+        private bool PartReady
+        {
+            get
+            {
+                if (Volatile.Read(ref gpu.OpenPart.State) != 1) return false;
+                int busy = 0;
+                foreach (SurfaceSlot slot in surfaceSlots) if (slot.State == 1) busy++;
+                return busy < PartSubmissions;
+            }
+        }
+        private int ExecutePart()
+        {
+            NV2A.DecodedBatch part = gpu.OpenPart;
+            if (Interlocked.CompareExchange(ref part.State, 2, 1) != 1) return 0;
+            bool ran = gpu.RanSequence == part.Sequence;
+            part.FirstTransfer = ran ? gpu.RanTransfers : 0;
+            part.FirstWord = ran ? gpu.RanWords : 0;
+            int status = 0;
+            if (part.TransferCount > part.FirstTransfer) status = ExecuteSurfaceTransfers(part, part: true);
+            gpu.RanSequence = part.Sequence; gpu.RanTransfers = part.TransferCount; gpu.RanWords = part.DrawWords;
+            Volatile.Write(ref part.State, 0);
+            return status;
+        }
         private int ExecuteBatch(NV2A.DecodedBatch batch)
         {
+            // The whole rest runs now: a part of it still on offer is void.
+            NV2A.DecodedBatch part = gpu.OpenPart;
+            if (Interlocked.CompareExchange(ref part.State, 2, 1) == 1)
+                Volatile.Write(ref part.State, part.Sequence <= batch.Sequence ? 0 : 1);
+            if (gpu.RanSequence == batch.Sequence) { batch.FirstTransfer = gpu.RanTransfers; batch.FirstWord = gpu.RanWords; }
             int status = ExecuteSurfaceTransfers(batch);
             if (status >= 0) gpu.BatchExecute = (gpu.BatchExecute + 1) % NV2A.SurfaceSlots;
             return status;

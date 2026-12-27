@@ -41,6 +41,7 @@ public sealed unsafe partial class DSP
         NativeMemory.Clear(owners, 4096 * (nuint)sizeof(nint));
         foreach (nint p in allocations) NativeMemory.Free((void*)p);
         allocations.Clear(); nativeContext->DMARequested = 0; nativeContext->ProgramVersion++; used = firstBlock;
+        Array.Clear(modeMisses);
     }
 
     [StructLayout(LayoutKind.Sequential)]

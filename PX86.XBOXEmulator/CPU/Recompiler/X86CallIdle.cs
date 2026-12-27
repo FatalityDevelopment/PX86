@@ -36,7 +36,7 @@ namespace PX86.XBOXEmulator.CPU
                 ref readonly Assembly.ICacheEntry op = ref decoded[back].Instruction;
                 if (!(op.Index == Op.ASM_JCC || op.Index == Op.ASM_JMP) || op.HasModRM != 0) continue;
                 uint headPC = cpu.BranchPC(instructionPC[back], op);
-                int head = Array.BinarySearch(instructionPC, 0, retainedCount, headPC);
+                int head = IndexOf(headPC);
                 if (head < 0 || head > back) continue;
                 bool call = false;
                 for (int i = head; i < back; i++) call |= DirectCall(decoded[i].Instruction);
@@ -80,13 +80,13 @@ namespace PX86.XBOXEmulator.CPU
                 if (op.Index is Op.ASM_JCC or Op.ASM_JMP)
                 {
                     if (op.HasModRM != 0) continue;
-                    successorTaken[i] = Math.Max(-1, Array.BinarySearch(instructionPC, 0, retainedCount, cpu.BranchPC(pc, op)));
+                    successorTaken[i] = Math.Max(-1, IndexOf(cpu.BranchPC(pc, op)));
                     if (op.Index == Op.ASM_JMP) continue;
                 }
                 else if (X64Emitter.Terminal(op) && !DirectCall(op)) continue;
                 uint next = cpu.NextPC(pc, op.Length);
                 successorFall[i] = i + 1 < retainedCount && instructionPC[i + 1] == next ? i + 1 :
-                    Math.Max(-1, Array.BinarySearch(instructionPC, 0, retainedCount, next));
+                    Math.Max(-1, IndexOf(next));
             }
         }
 
@@ -167,7 +167,7 @@ namespace PX86.XBOXEmulator.CPU
 
             private bool Decode(uint pc, out Assembly.ICacheEntry op)
             {
-                int index = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+                int index = IndexOf(pc);
                 if (index >= 0) { op = decoded[index].Instruction; return true; }
                 if (routine.TryGetValue(pc, out op)) return true;
                 op = default;
@@ -207,7 +207,7 @@ namespace PX86.XBOXEmulator.CPU
                     if (s.Depth == 0)
                     {
                         if (pc == headPC && s.Steps > 1) return false; // another way back to the head
-                        int at = Array.BinarySearch(instructionPC, 0, retainedCount, pc);
+                        int at = IndexOf(pc);
                         if (at < 0 || !loopForward[at] || !loopReaches[at])
                         {
                             // Leaves the loop: the exit clears the iteration mark.

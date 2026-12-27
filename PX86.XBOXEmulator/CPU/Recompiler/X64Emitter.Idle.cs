@@ -60,7 +60,6 @@ namespace PX86.XBOXEmulator.CPU
             Emit(0x45, 0x89, 0xF1, 0x41, 0xFF, 0xC9);    // MOV R9D,R14D; DEC R9D
             Emit(0x41, 0x29, 0xD1);                      // SUB R9D,EDX: whole iterations' clocks
             Emit(0x5A, 0x58);                            // POP RDX; POP RAX
-            Emit(0x4D, 0x01, 0x4C, 0x24, 96);            // ADD [R12+96],R9 (retired)
             RR(0x29, 9, 14);                             // SUB R14D,R9D
             foreach (int branch in normal) Patch(branch, Position);
             r11SyncedAt = -1;
@@ -83,7 +82,7 @@ namespace PX86.XBOXEmulator.CPU
                 loop.Head != next || loop.Count is < 2 or > 64 || !FastEnabled(4))
                 return false;
             foreach (Assembly.ICacheEntry op in loop.Ops)
-                if (op.Memory != 0 && !FastData(op, MemoryWidth(op))) return false;
+                if (op.Memory != 0 && (CPU.SegmentIndex(op) >= 4 || !FastData(op, MemoryWidth(op)))) return false;
             coldBudget.Add((Jcc(0xE), next)); // JLE: quota spent this iteration
             var normal = new List<int>();
             if (loop.EnablesInterrupts)
@@ -148,7 +147,6 @@ namespace PX86.XBOXEmulator.CPU
             RR(0x39, 15, 9); int exact = Jcc(6); // CMP R9D,R15D / JBE
             GroupI(5, 9, (uint)count);
             Patch(exact, Position);
-            Emit(0x4D, 0x01, 0x4C, 0x24, 96); // ADD [R12+96],R9 (retired)
             RR(0x29, 9, 14); // SUB R14D,R9D
             if (loop.InterruptFlag == 1) StateGroupI(1, 408, 0x200);
             else if (loop.InterruptFlag == 0) StateGroupI(4, 408, ~0x200u);

@@ -125,10 +125,17 @@ public sealed partial class IDE
     internal bool SaveCaches(BinaryWriter w, string folder)
     {
         if (folderDisk == null) return false;
-        folderDisk.SaveCaches(w, folderDisk.Store(folder));
+        folderDisk.SaveCaches(w, Store(folderDisk, folder));
         return true;
     }
-    internal Action? ReadCaches(BinaryReader r, string folder) => folderDisk?.ReadCaches(r, folderDisk.Store(folder));
+    internal Action? ReadCaches(BinaryReader r, string folder) => folderDisk?.ReadCaches(r, Store(folderDisk, folder));
+    private SaveStates.CacheStore Store(FatxFolderDisk disk, string folder)
+    {
+        SaveStates.CacheStore store = disk.Store(folder);
+        if (dvd != null && dvdIsXbox)
+            store.UseDisc(disk.Disc(dvd.Name, System.Runtime.InteropServices.MemoryMarshal.Read<UInt128>(DiscIdentity()), () => DiscFiles(dvd, dvdGameOffset)));
+        return store;
+    }
     internal void CompactCaches(string folder, HashSet<UInt128> live)
     {
         if (folderDisk == null) return;
