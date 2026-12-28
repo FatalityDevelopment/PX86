@@ -287,6 +287,10 @@ namespace PX86
 
         [DllImport("gdiplus.dll")]
         private static extern int GdipDrawImageRectI(IntPtr graphics, IntPtr image, int x, int y, int width, int height);
+        [DllImport("gdiplus.dll")]
+        private static extern int GdipSetInterpolationMode(IntPtr graphics, int mode);
+        [DllImport("gdiplus.dll")]
+        private static extern int GdipSetPixelOffsetMode(IntPtr graphics, int mode);
 
         [DllImport("gdiplus.dll")]
         private static extern int GdipDeleteGraphics(IntPtr graphics);

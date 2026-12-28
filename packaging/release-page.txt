@@ -6,13 +6,16 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
-- Cheat Codes: a new page with code lists for every game, also during a game, and an online search on CheatArchives.net
+- Cheat Codes: a new page with code lists for every game, and an online search on CheatArchives.net
+- Code List: a window beside the running game to turn codes on and off and change to another list
+- Side panel: a new order, new icons for Debugger, Code List and Metrics, and smoother icons
 - GameCube: about 20 to 85% faster, most games by a third or more
 - Xbox: up to two and a half times as fast at 4K and up to 80% faster at HD, and much smaller save states
 - PlayStation 2: shorter recompiled code, less work for the sound chip, and up to 40% faster in some scenes
 - Fixed on Xbox: random stutter, controllers that were not found, missing scopes, crosshairs and weapon displays, spikes on models and dotted lines
 - Fixed: recordings no longer stop or end early on a still picture, and they show their length
-- Debugger: a color for each register of the selected line, and long instructions are no longer cut off
+- Debugger: a check box to keep following the processor, a color for each register of the selected line, and long instructions are no longer cut off
+- Fixed: PX86 could close with an error while the debugger's Processor screen was open during a game
 - The old page for cheats and patches is now called Patches. PCF files made by 1.0.1a or older are not read
 
 The full list is in `ChangeLog.txt`, which comes with PX86, and with every version on [px86.net](https://px86.net/changelog.html).

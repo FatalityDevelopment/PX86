@@ -152,9 +152,9 @@ namespace PX86.SEGAGenesisEmulator
             });
             SidePanel.AddStateButton("Metrics",
             [
-                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
-                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
-            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+                new("Resources/SidePanel/MetricsOff.png", "Show Metrics", () => SetMetricsVisible(true)),
+                new("Resources/SidePanel/MetricsOn.png", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 1, PX86.SidePanel.Alignment.Bottom);
             SidePanel.AddButton("SaveState", "Resources/SidePanel/SaveState.png", "Save State", 3, SidePanel.Alignment.Top, () => SidePanel.ShowStatePanel());
             SidePanel.SetSaveStateConsole(ConsoleName);
             SidePanel.AddConsoleButtons(ConsoleName);

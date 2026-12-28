@@ -3,61 +3,70 @@ using PX86.Menus;
 
 namespace PX86
 {
-    // The Cheat Codes page in a running game's own window.
+    // The cheat codes of a running game, in the side panel's own window.
     public sealed partial class UserInterface
     {
-        private readonly CheatCodesMenu cheatCodes;
+        private readonly CheatCodesPanel cheatCodes = new();
         private readonly UINavigator cheatNavigator = new();
         private readonly Input.MenuInput cheatKeys = new();
 
-        internal void OpenInGameCheats(string console, string file, IntPtr window, Action close, Action changed)
+        internal void OpenInGameCheats(string console, string file, Action close)
         {
             cheatNavigator.PointerReleased();
             cheatNavigator.PointerLeft();
-            cheatCodes.OpenInGame(GameConsole.ActiveType, console, file, ActiveGameName, window, close, changed);
+            cheatCodes.Open(GameConsole.ActiveType, console, file, ActiveGameName, mainMenu.GamesOf(GameConsole.ActiveType), close);
         }
 
         internal void CloseInGameCheats() => cheatCodes.Leave();
-        internal bool PollInGameCheats() => cheatCodes.Poll();
 
-        internal UIVulkanCanvas BuildCheatCodesFrame(int width, int height)
+        // The panel is smaller than a full page, drawn at the same scale.
+        private static (int Width, int Height) CheatCodesPage(float scale) => ((int)Math.Round(640 * scale), (int)Math.Round(448 * scale));
+        private static UIRenderContext CheatCodesContext(UIVulkanCanvas? target, float scale)
+        {
+            var (width, height) = CheatCodesPage(scale);
+            return new(target, width, height);
+        }
+
+        internal UIVulkanCanvas BuildCheatCodesFrame(int width, int height, float scale)
         {
             settingsOverlayCanvas.Reset(width, height);
-            UIRenderContext canvas = new(settingsOverlayCanvas, width, height);
+            UIRenderContext canvas = CheatCodesContext(settingsOverlayCanvas, scale);
             cheatNavigator.Prepare(cheatCodes, canvas);
             cheatCodes.Draw(canvas);
             cheatNavigator.Draw(canvas);
             return settingsOverlayCanvas;
         }
 
-        internal void CheatCodesPress(int width, int height, int x, int y)
+        internal void CheatCodesPress(float scale, int x, int y)
         {
+            var (width, height) = CheatCodesPage(scale);
             cheatNavigator.PointerPressed(cheatCodes, x, y, width, height);
-            cheatCodes.OnPointerDown(new UIRenderContext(IntPtr.Zero, width, height), x, y);
+            cheatCodes.OnPointerDown(CheatCodesContext(null, scale), x, y);
         }
 
-        internal void CheatCodesRelease(int width, int height, int x, int y)
+        internal void CheatCodesRelease(float scale, int x, int y)
         {
             cheatNavigator.PointerReleased();
-            cheatCodes.OnPointerUp(new UIRenderContext(IntPtr.Zero, width, height), x, y);
+            cheatCodes.OnPointerUp(CheatCodesContext(null, scale), x, y);
         }
 
         // True when the picture changes.
-        internal bool CheatCodesPointer(int width, int height, int x, int y, bool dragging)
+        internal bool CheatCodesPointer(float scale, int x, int y, bool dragging)
         {
-            UIRenderContext canvas = new(IntPtr.Zero, width, height);
+            UIRenderContext canvas = CheatCodesContext(null, scale);
             if (x < 0) cheatNavigator.PointerLeft();
             else if (!cheatNavigator.PointerMoved(x, y)) return false;
             return dragging ? cheatCodes.OnPointerMove(canvas, x, y) : cheatNavigator.PointerChanges(cheatCodes, canvas);
         }
 
-        internal void CheatCodesWheel(int width, int height, int x, int y, int steps) =>
-            cheatCodes.OnMouseWheel(new UIRenderContext(IntPtr.Zero, width, height), x, y, steps);
+        internal void CheatCodesWheel(float scale, int x, int y, int steps) =>
+            cheatCodes.OnMouseWheel(CheatCodesContext(null, scale), x, y, steps);
 
-        internal void CheatCodesKey(int width, int height, int key, bool control)
+        internal void CheatCodesKey(float scale, int key, bool control)
         {
             if (!control && !cheatCodes.HasTextFocus && cheatKeys.FromKey(key) is var command && command != NavigationCommand.None)
             {
+                var (width, height) = CheatCodesPage(scale);
                 swallowCheatCharacter = true;
                 cheatNavigator.Navigate(cheatCodes, command, width, height);
                 return;

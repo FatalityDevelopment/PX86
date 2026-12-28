@@ -63,7 +63,7 @@ namespace PX86
                 liveFile = string.Empty;
             }
             else if (kind == CheatCodesOverlay)
-                settingsUI.OpenInGameCheats(SaveStateConsoleName, stateGameFileName, settingsWindow, () => HideSettingsOverlay(), SignalHost);
+                settingsUI.OpenInGameCheats(SaveStateConsoleName, stateGameFileName, () => HideSettingsOverlay());
             else if (kind == GoLiveOverlay)
                 settingsUI.GoLive.Open(settingsUI.ActiveGameName, GameConsole.ActiveType, SignalHost);
             else
@@ -111,7 +111,7 @@ namespace PX86
 
         private UIVulkanCanvas BuildLiveOverlay(int width, int height)
         {
-            if (liveOverlay == CheatCodesOverlay) return settingsUI!.BuildCheatCodesFrame(width, height);
+            if (liveOverlay == CheatCodesOverlay) return settingsUI!.BuildCheatCodesFrame(width, height, settingsScale);
             if (liveOverlay == GoLiveOverlay) return settingsUI!.BuildGoLiveFrame(width, height, settingsScale, settingsHovered);
             UIVulkanCanvas liveCanvas = settingsUI!.SettingsOverlayCanvas;
             liveCanvas.Reset(width, height);

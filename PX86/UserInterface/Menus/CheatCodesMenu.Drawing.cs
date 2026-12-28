@@ -87,20 +87,12 @@ namespace PX86.Menus
 
         public override void Draw(UIRenderContext canvas)
         {
-            if (InGame)
-            {
-                canvas.Fill(new UIRect(0, 0, 640, 448), 0x00231B14);
-                canvas.Fill(new UIRect(2, 2, 636, 444), 0x002C241E);
-            }
-            else
-            {
-                mainMenu.Draw(canvas);
-                foreach (UIControl control in mainMenu.Controls)
-                    if (control.Visible) control.Draw(canvas, false);
-                canvas.BlurBackdrop(new UIRect(0, 0, 640, 448));
-                canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 108);
-                canvas.Tint(Dialog, Background, 213);
-            }
+            mainMenu.Draw(canvas);
+            foreach (UIControl control in mainMenu.Controls)
+                if (control.Visible) control.Draw(canvas, false);
+            canvas.BlurBackdrop(new UIRect(0, 0, 640, 448));
+            canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 108);
+            canvas.Tint(Dialog, Background, 213);
             string heading = view switch
             {
                 View.Code => edited < 0 ? "ADD CODE" : "EDIT CODE",
@@ -134,8 +126,7 @@ namespace PX86.Menus
             if (popup == Popup.None) return;
             canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 140);
             UIRect box = new(130, 141, 380, 182);
-            if (InGame) canvas.DrawOverlayFrame(box, 0x002C241E);
-            else canvas.Fill(box, SelectedPanel, 6);
+            canvas.Fill(box, SelectedPanel, 6);
             canvas.DrawText(popup == Popup.DeleteList ? "DELETE LIST" : popup == Popup.RemoveCode ? "REMOVE CODE" : popup == Popup.EmptyCart ? "EMPTY CART" : "CHEAT CODES", new UIRect(150, 152, 340, 28), 16, true, MainText);
             canvas.DrawLine(150, 184, 490, 184, Divider);
             canvas.DrawParagraph(popupText, new UIRect(152, 194, 336, 70), 14, MainText);
@@ -144,19 +135,15 @@ namespace PX86.Menus
 
         private void DrawAct(UIRenderContext canvas, Act act, bool enabled)
         {
-            canvas.Fill(ActBounds(act), InGame ? UIRenderContext.PanelButton : 0x00342A22u, 8);
+            canvas.Fill(ActBounds(act), 0x00342A22u, 8);
             canvas.DrawText(Caption(act), ActBounds(act), act is Act.MoveUp or Act.MoveDown ? 11 : 12, false, enabled ? MainText : 0x00746C66u);
         }
 
         private static void DrawCheck(UIRenderContext canvas, UIRect bounds, bool on, bool enabled)
         {
             UIRect box = new(bounds.X + bounds.Width / 2 - 6, bounds.Y + bounds.Height / 2 - 6, 12, 12);
-            if (canvas.NeutralColors) canvas.DrawOverlayFrame(box, on ? 0x00F2F2F2u : UIRenderContext.OverlayList);
-            else
-            {
-                canvas.Fill(box, enabled ? 0x00806C5Au : Divider, 3);
-                canvas.Fill(new UIRect(box.X + 1, box.Y + 1, 10, 10), on ? Accent : 0x00251C16u, 2);
-            }
+            canvas.Fill(box, enabled ? 0x00806C5Au : Divider, 3);
+            canvas.Fill(new UIRect(box.X + 1, box.Y + 1, 10, 10), on ? Accent : 0x00251C16u, 2);
             if (on) canvas.DrawText("✓", box, 10, true, 0x00251C16);
         }
 
@@ -225,8 +212,7 @@ namespace PX86.Menus
 
         private void DrawDropField(UIRenderContext canvas)
         {
-            if (canvas.NeutralColors) canvas.DrawOverlayField(DropField, dropped);
-            else canvas.Fill(DropField, 0x00342A22, 4);
+            canvas.Fill(DropField, 0x00342A22, 4);
             canvas.DrawText(GameName, new UIRect(DropField.X + 8, DropField.Y, DropField.Width - 32, DropField.Height), 12, false, MainText, true);
             float x = DropField.X + DropField.Width - 14, y = DropField.Y + DropField.Height / 2 - 2;
             canvas.DrawLine(x - 4, y, x, y + 4, SecondaryText, 1.5f);
@@ -235,7 +221,7 @@ namespace PX86.Menus
 
         private void DrawDrop(UIRenderContext canvas)
         {
-            canvas.Fill(new UIRect(364, 34, 250, 20 + dropPane.Bounds.Height), canvas.NeutralColors ? 0x00302822u : 0x002A211Bu);
+            canvas.Fill(new UIRect(364, 34, 250, 20 + dropPane.Bounds.Height), 0x002A211Bu);
             allPane.Draw(canvas);
             canvas.DrawText("All", TextOf(allPane.Row(0), 6), 11, true, MainText, true);
             if (games.Count == 0) return;
@@ -250,9 +236,9 @@ namespace PX86.Menus
             nameBox.Draw(canvas, typing == nameBox);
             if (view != View.Code) return;
             canvas.DrawText("ON", new UIRect(28, 80, 150, 18), 12, true, SecondaryText, true);
-            codeBox.Draw(canvas, typing == codeBox);
+            editor.On.Draw(canvas, typing == editor.On);
             canvas.DrawText("OFF (optional)", new UIRect(327, 80, 200, 18), 12, true, SecondaryText, true);
-            offBox.Draw(canvas, typing == offBox);
+            editor.Off.Draw(canvas, typing == editor.Off);
         }
 
         private void DrawOnline(UIRenderContext canvas)
@@ -316,8 +302,7 @@ namespace PX86.Menus
                 if (taken)
                 {
                     canvas.DrawTextRight("In cart", new UIRect(row.X, row.Y, remove.X - row.X - 5, row.Height), 8, true, Accent);
-                    if (canvas.NeutralColors) canvas.DrawOverlayFrame(remove, UIRenderContext.OverlayList);
-                    else canvas.Fill(remove, 0x00483B32, 3);
+                    canvas.Fill(remove, 0x00483B32, 3);
                     canvas.DrawText("Remove", remove, 9, false, MainText);
                 }
                 else if (code.Off.Length != 0) canvas.DrawTextRight("ON/OFF", new UIRect(row.X, row.Y, row.Width - 4, row.Height), 8, false, MutedText);
@@ -334,8 +319,7 @@ namespace PX86.Menus
             if (off) offText.Draw(canvas, typing == offText);
             else
             {
-                if (canvas.NeutralColors) canvas.DrawOverlayFrame(offText.Bounds, 0x002C241E);
-                else canvas.Tint(offText.Bounds, Panel, 60);
+                canvas.Tint(offText.Bounds, Panel, 60);
                 canvas.DrawParagraph("No OFF code is available for this one.", new UIRect(offText.Bounds.X + 14, 256, offText.Bounds.Width - 28, 44), 11, 0x00746C66);
             }
         }
@@ -369,7 +353,7 @@ namespace PX86.Menus
             View.Pick => [cartPane, pickPane],
             _ => []
         };
-        private IEnumerable<UITextBox> Fields => popup != Popup.None || dropped ? [] : view == View.Online ? [searchBox] : view == View.Code ? [nameBox, codeBox, offBox] : view == View.ListName ? [nameBox] :
+        private IEnumerable<UITextBox> Fields => popup != Popup.None || dropped ? [] : view == View.Online ? [searchBox] : view == View.Code ? [nameBox, editor.On, editor.Off] : view == View.ListName ? [nameBox] :
             view == View.Opened && Shown is { } code ? (code.Off.Length == 0 ? [onText] : [onText, offText]) : [];
 
         private bool Twice(UIListPane pane, int row)
@@ -464,7 +448,7 @@ namespace PX86.Menus
         private void EndDrags()
         {
             foreach (UIListPane pane in (UIListPane[])[listPane, codePane, dataPane, allPane, dropPane, gamePane, setPane, openPane, cartPane, pickPane]) pane.EndDrag();
-            foreach (UITextBox box in (UITextBox[])[nameBox, codeBox, offBox, searchBox, onText, offText]) box.EndDrag();
+            foreach (UITextBox box in (UITextBox[])[nameBox, editor.On, editor.Off, searchBox, onText, offText]) box.EndDrag();
         }
 
         public override bool IsInteractiveAt(UIRenderContext canvas, int x, int y) =>
@@ -482,7 +466,7 @@ namespace PX86.Menus
 
         internal override bool HasTextFocus => popup == Popup.None && typing != null;
         public override bool CapturesHostKeyboard() => true;
-        public override bool WantsAnimation() => !InGame;
+        public override bool WantsAnimation() => true;
         public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds) => Poll();
 
         public override bool OnHostKeyDown(int key, bool control)
@@ -496,10 +480,10 @@ namespace PX86.Menus
             if (popup != Popup.None) return true;
             if (typing != null)
             {
-                bool enter = key == 0x0D && typing != codeBox && typing != offBox;
+                bool enter = key == 0x0D && typing != editor.On && typing != editor.Off;
                 if (control && key == 0x53 && view is (View.Code or View.ListName) || enter && view == View.ListName) Run(Act.Save); // Ctrl+S
                 else if (enter && view == View.Online) Run(Act.Search);
-                else if ((key == 0x09 || enter) && view == View.Code) typing = typing == nameBox ? codeBox : typing == codeBox ? offBox : nameBox;
+                else if ((key == 0x09 || enter) && view == View.Code) typing = editor.After(typing);
                 else if (key != 0x09) typing.KeyDown(key, control, Input.HostKeyboard.IsDown(0x10));
                 return true;
             }

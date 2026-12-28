@@ -141,9 +141,9 @@ namespace PX86.GBAEmulator
             SidePanel.AddConsoleButtons("GameBoy Advance");
             SidePanel.AddStateButton("Metrics",
             [
-                new SidePanel.ButtonState("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
-                new SidePanel.ButtonState("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
-            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+                new SidePanel.ButtonState("Resources/SidePanel/MetricsOff.png", "Show Metrics", () => SetMetricsVisible(true)),
+                new SidePanel.ButtonState("Resources/SidePanel/MetricsOn.png", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 1, PX86.SidePanel.Alignment.Bottom);
 
             bus.apu.Output = GameConsole.Audio.Push;
             renderer = new PPUVulkan(gs, bus.ppu);

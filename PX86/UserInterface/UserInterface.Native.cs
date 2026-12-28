@@ -271,8 +271,8 @@ namespace PX86
 
         internal static string? PickExpansionPackFile() => PickFile("Select Expansion Pack", "Expansion Packs (*.epk)\0*.epk\0\0");
 
-        internal static string? PickCodeListFile(IntPtr owner) => PickFile("Import Codes",
-            "Code Lists (*.clb;*.pcf;*.txt)\0*.clb;*.pcf;*.txt\0All Files (*.*)\0*.*\0\0", ownerOverride: owner);
+        internal static string? PickCodeListFile() => PickFile("Import Codes",
+            "Code Lists (*.clb;*.pcf;*.txt)\0*.clb;*.pcf;*.txt\0All Files (*.*)\0*.*\0\0");
 
         internal static string? PickArtworkFile() => PickFile("Change Game Artwork", "Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All Files (*.*)\0*.*\0\0");
 

@@ -132,9 +132,9 @@ namespace PX86.XBOXEmulator
             SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4, PX86.SidePanel.Alignment.Top,
                 SidePanel.ShowDiscSwap);
             SidePanel.AddStateButton("Metrics", [
-                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
-                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
-            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+                new("Resources/SidePanel/MetricsOff.png", "Show Metrics", () => SetMetricsVisible(true)),
+                new("Resources/SidePanel/MetricsOn.png", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 1, PX86.SidePanel.Alignment.Bottom);
             SidePanel.AddConsoleButtons(ConsoleName);
         }
 

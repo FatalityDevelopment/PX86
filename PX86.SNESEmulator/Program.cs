@@ -160,9 +160,9 @@ namespace PX86.SNESEmulator
             SidePanel.AddConsoleButtons("Super Nintendo");
             SidePanel.AddStateButton("Metrics",
             [
-                new("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
-                new("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
-            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+                new("Resources/SidePanel/MetricsOff.png", "Show Metrics", () => SetMetricsVisible(true)),
+                new("Resources/SidePanel/MetricsOn.png", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 1, PX86.SidePanel.Alignment.Bottom);
             SidePanel.AddButton("Stop", "Resources/SidePanel/Stop.png", "Stop", 1, PX86.SidePanel.Alignment.Top, () =>
             {
                 if (paused)

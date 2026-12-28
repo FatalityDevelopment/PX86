@@ -54,42 +54,22 @@ namespace PX86
                     new ButtonState("Resources/SidePanel/CableDisconnected.png", "Game Link disconnected", ToggleLinkPopup),
                     new ButtonState("Resources/SidePanel/CableConnected.png", "Game Link connected", ToggleLinkPopup)
                 ], 0, 4, Alignment.Center);
-            // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
-            // FPS Limit, Memory Dump, Debugger, Cheat Codes, Settings.
+            // Bottom group, top to bottom: FPS Limit, a console's own Metrics toggle (position 1), Settings.
             AddStateButton("FpsLimit", [
                 new ButtonState("Resources/SidePanel/LimiterOff.png", "FPS Limit: Off", () => SetFpsLimit(true)),
                 new ButtonState("Resources/SidePanel/LimiterOn.png", "FPS Limit: On", () => SetFpsLimit(false)),
                 new ButtonState("Resources/SidePanel/Turbo.png", "Turbo"),
                 new ButtonState("Resources/SidePanel/Turtle.png", "Turtle")
-            ], 1, 1, Alignment.Bottom);
+            ], 1, 0, Alignment.Bottom);
             ShowLimiter(Settings.GetString("fps_limiter_enabled", console) != "0");
-            AddButton("MemoryDump", "\uE950", "Memory Dump", 2, Alignment.Bottom, () =>
-            {
-                try
-                {
-                    string directory = Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", volumeConsole, "MemoryDumps");
-                    Directory.CreateDirectory(directory);
-                    string path = Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".bin");
-                    if (!CrossThreadCMD.SendGame(CrossThreadCMD.CMD.MemoryDump, path))
-                        ConsoleOutput.PrintLine(ConsoleColor.Yellow, "Memory dump not started: another game command is pending.");
-                }
-                catch (IOException ex)
-                {
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Memory dump failed: " + ex.Message);
-                }
-                catch (UnauthorizedAccessException ex)
-                {
-                    ConsoleOutput.PrintLine(ConsoleColor.Red, "Memory dump access denied: " + ex.Message);
-                }
-            });
-            // This is a native in-game popup like Volume and Save States.
+            // These are native in-game windows like Volume and Save States.
             // Never pause the console or transfer its Vulkan swapchain.
             AddStateButton("Debugger", [
-                new ButtonState("\uEBE8", "Show Debugger", () => DebuggerToggle?.Invoke()),
-                new ButtonState("\uEBE8", "Hide Debugger", () => DebuggerToggle?.Invoke())
-            ], 0, 3, Alignment.Bottom);
-            AddButton("CheatCodes", "Resources/SidePanel/CheatsPatches.png", "Cheat Codes", 4, Alignment.Bottom, () => ShowLiveOverlay(CheatCodesOverlay));
-            AddButton("Settings", "\uE713", "Settings", 5, Alignment.Bottom, ToggleSettingsOverlay);
+                new ButtonState("Resources/SidePanel/Debugger.png", "Show Debugger", () => DebuggerToggle?.Invoke()),
+                new ButtonState("Resources/SidePanel/Debugger.png", "Hide Debugger", () => DebuggerToggle?.Invoke())
+            ], 0, 0, Alignment.Tools);
+            AddButton("CheatCodes", "Resources/SidePanel/CodeList.png", "Code List", 1, Alignment.Tools, () => ShowLiveOverlay(CheatCodesOverlay));
+            AddButton("Settings", "\uE713", "Settings", 2, Alignment.Bottom, ToggleSettingsOverlay);
         }
 
         // The running session's FPS limiter. The console setting is left as it is: the

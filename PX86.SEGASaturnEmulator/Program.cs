@@ -164,9 +164,9 @@ namespace PX86.SEGASaturnEmulator
             SidePanel.SetSaveStateConsole(ConsoleName);
             SidePanel.AddConsoleButtons(ConsoleName);
             SidePanel.AddStateButton("Metrics", [
-                new SidePanel.ButtonState("\uE9D2", "Show Metrics", () => SetMetricsVisible(true)),
-                new SidePanel.ButtonState("\uE9D2", "Hide Metrics", () => SetMetricsVisible(false))
-            ], 0, 0, PX86.SidePanel.Alignment.Bottom);
+                new SidePanel.ButtonState("Resources/SidePanel/MetricsOff.png", "Show Metrics", () => SetMetricsVisible(true)),
+                new SidePanel.ButtonState("Resources/SidePanel/MetricsOn.png", "Hide Metrics", () => SetMetricsVisible(false))
+            ], 0, 1, PX86.SidePanel.Alignment.Bottom);
         }
 
         private volatile bool metricsVisible;

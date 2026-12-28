@@ -87,6 +87,12 @@ namespace PX86
                     controls.Add(new(Look.Option, Rect(16 + i * width, ModeTop, TextWidth(modes[i], uiFont) + 34, 31), modes[i], viewMode == i, () => SetMode(mode)));
                 }
             }
+            else if (group == 2)
+                controls.Add(new(Look.Tick, Rect(16, SubTabBottom + 3, TextWidth("Track CPU", uiFont) + 34, 30), "Track CPU", trackCpu, () =>
+                {
+                    trackCpu = processorAssemblyFollowPC = !trackCpu;
+                    Refresh(true);
+                }));
             flowX = 12;
             flowY = SubTabTop + 4;
             if (group == 1) LayoutPoints();

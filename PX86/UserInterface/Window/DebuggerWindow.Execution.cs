@@ -139,9 +139,9 @@ namespace PX86
             }
             processorPC = pc;
             MeasureCode();
-            if (!processorAssemblyFollowPC && pause == null && !codeHasSelection &&
+            if (!processorAssemblyFollowPC && trackCpu && pause == null &&
                 Environment.TickCount64 >= processorAssemblyManualScrollUntil) processorAssemblyFollowPC = true;
-            if (processorAssemblyFollowPC && !processorAssemblyAddresses.Contains(pc) || processorAssemblyAddress == ulong.MaxValue)
+            if (processorAssemblyFollowPC && menu.Count == 0 && !processorAssemblyAddresses.Contains(pc) || processorAssemblyAddress == ulong.MaxValue)
                 // Some of what came before it, where instructions have one size.
                 processorAssemblyAddress = codeFixed ? pc - Math.Min(pc, 5UL * (uint)codeStep) : pc;
             // VU microcode consists of two distinct 32-bit words per pair.
@@ -170,6 +170,7 @@ namespace PX86
                 processorMarkers.Add(CodeMarker(CpuOf(processor), address));
                 pos += step;
             }
+            if (!trackCpu && menu.Count == 0) processorAssemblyFollowPC = false;
         }
 
         private ulong WrapCode(ulong address) => GameConsole.ActiveType switch
@@ -208,17 +209,25 @@ namespace PX86
             else if (delta < 0) processorAssemblyAddress = processorAssemblyAddresses[Math.Min(-delta, processorAssemblyAddresses.Count - 1)];
             else for (; delta > 0; delta--)
                 processorAssemblyAddress = InstructionBefore(debugger, processor, processorAssemblyAddress, codeStep, (at, length) => ReadCode(debugger, at, length));
-            processorAssemblyFollowPC = false;
-            processorAssemblyManualScrollUntil = Environment.TickCount64 + 1500;
+            HoldCode();
             Refresh(true);
         }
+
+        // Scrolled by hand: a running game is tracked again after a moment, a paused one when it goes on.
+        private void HoldCode()
+        {
+            processorAssemblyFollowPC = false;
+            processorAssemblyManualScrollUntil = Environment.TickCount64 + 1500;
+        }
+
+        // Shown until it is asked to track again.
+        private void StopTracking() => trackCpu = processorAssemblyFollowPC = false;
 
         private void SelectCode(ulong address)
         {
             codeSelected = address;
             codeHasSelection = true;
             selectedRegister = -1;
-            processorAssemblyFollowPC = false;
             InvalidateRect(hwnd, IntPtr.Zero, false);
         }
 
@@ -229,7 +238,7 @@ namespace PX86
             int at = processorAssemblyAddresses.IndexOf(codeSelected), last = Math.Min(AvailableRows, processorAssemblyAddresses.Count) - 1;
             if (at < 0 || at + rows < 0 || at + rows > last)
             {
-                if (at < 0) { processorAssemblyAddress = codeSelected; at = 0; Refresh(true); }
+                if (at < 0) { HoldCode(); processorAssemblyAddress = codeSelected; at = 0; Refresh(true); }
                 ScrollCode(rows < 0 ? Math.Max(1, -(at + rows)) : -Math.Max(1, at + rows - last));
                 at = rows < 0 ? 0 : Math.Min(AvailableRows, processorAssemblyAddresses.Count) - 1;
             }
@@ -241,6 +250,7 @@ namespace PX86
         {
             int next = Target!.Processors[cpu].DebugIndex;
             if (group != 2 || processor != next) { ResetView(2); processor = next; }
+            StopTracking();
             processorAssemblyAddress = address;
             SelectCode(address);
             Refresh(true);
@@ -248,7 +258,8 @@ namespace PX86
 
         private void PaintProcessorAssembly(IntPtr dc)
         {
-            int active = processorAssemblyAddresses.IndexOf(codeHasSelection ? codeSelected : processorPC);
+            int active = codeHasSelection ? processorAssemblyAddresses.IndexOf(codeSelected) : -1;
+            if (active < 0) active = processorAssemblyAddresses.IndexOf(processorPC);
             MarkRegisters(processor, active >= 0 && processorHasPC ? processorCode[active] : null);
             for (int i = 0; i < processorAssemblyLines.Count && i < AvailableRows; i++)
             {
@@ -295,6 +306,7 @@ namespace PX86
                 writeCode = bytes => WriteRegion(offset, bytes);
             }
             if (target == null || !Cdp.CanAssemble(target, codeCpu)) { status = "Instructions of this processor cannot be assembled. Edit its bytes."; InvalidateRect(hwnd, IntPtr.Zero, false); return; }
+            if (group == 2) StopTracking();
             int x = MemoryTextX + (group == 2 ? 2 : 0) + column * monoWidth - 4;
             BeginEdit(Edit.Assemble, text, x, RowTop(row), right - x, RowHeight - 1, false, 256);
         }

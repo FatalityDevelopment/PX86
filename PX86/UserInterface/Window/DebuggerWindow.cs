@@ -26,7 +26,7 @@ namespace PX86
         private const int SubTabTop = 96, SubTabRowHeight = 29;
         private int SubTabBottom => SubTabTop + SubTabRowHeight * subTabRows;
         private int ModeTop => SubTabBottom + 3;
-        private int ProcessorContentTop => SubTabBottom + 3;
+        private int ProcessorContentTop => SubTabBottom + 36;
         private const uint ColorBackground = 0x001A1918, ColorSurface = 0x00292725;
         private const uint ColorSelected = 0x00433427, ColorText = 0x00EFEDEA;
         private const uint ColorMuted = 0x00A6A19B, ColorAccent = 0x00D6AF6B;
@@ -56,7 +56,8 @@ namespace PX86
         private int processorPaneLeft;
         private ulong processorPC;
         private ulong processorAssemblyAddress = ulong.MaxValue;
-        private bool processorHasPC, processorAssemblyFollowPC = true;
+        // trackCpu is the check box. Without it the page only goes to the PC once, when asked to or at a stop.
+        private bool processorHasPC, processorAssemblyFollowPC = true, trackCpu = true;
         private long processorAssemblyManualScrollUntil;
         private readonly List<string> processorAssemblyLines = new();
         private readonly List<ulong> processorAssemblyAddresses = new();

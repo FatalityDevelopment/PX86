@@ -175,9 +175,16 @@ namespace PX86
             if (!ClientToScreen(owner, ref origin)) return;
             settingsScale = PageScale(client.right - client.left, client.bottom - client.top);
             bool goLive = liveOverlay == GoLiveOverlay && settingsUI != null;
-            int width = Math.Max(1, (int)((goLive ? Menus.GoLivePage.LayoutWidth : SettingsWidth) * settingsScale));
-            int height = Math.Max(1, (int)((goLive ? settingsUI!.GoLive.LayoutHeight : SettingsHeight) * settingsScale));
+            bool codes = liveOverlay == CheatCodesOverlay;
+            int width = Math.Max(1, (int)((goLive ? Menus.GoLivePage.LayoutWidth : codes ? Menus.CheatCodesPanel.LayoutWidth : SettingsWidth) * settingsScale));
+            int height = Math.Max(1, (int)((goLive ? settingsUI!.GoLive.LayoutHeight : codes ? Menus.CheatCodesPanel.LayoutHeight : SettingsHeight) * settingsScale));
             int x = origin.x + (client.right - client.left - width) / 2;
+            if (codes)
+            {
+                // Beside the side panel, so the game stays in view.
+                int inset = borderless ? expandedWidth : 0;
+                x = dockRight ? origin.x + client.right - client.left - width - inset : origin.x + inset;
+            }
             int y = origin.y + (client.bottom - client.top - height) / 2;
             if (settingsX != x || settingsY != y || settingsWidth != width || settingsHeight != height)
             {

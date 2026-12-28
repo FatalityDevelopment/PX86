@@ -266,7 +266,6 @@ namespace PX86.Menus
         private void Ask<T>(string doing, Func<CancellationToken, Task<T>> work, Action<T> done)
         {
             CancellationTokenSource source = asking = new();
-            Action? changed = redraw;
             status = doing;
             _ = Task.Run(async () =>
             {
@@ -288,7 +287,6 @@ namespace PX86.Menus
                     asking = null;
                     answer();
                 });
-                changed?.Invoke();
             });
         }
 

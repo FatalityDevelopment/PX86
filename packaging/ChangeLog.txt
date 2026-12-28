@@ -9,12 +9,11 @@ https://px86.net/
 ADDED
 
   General
-    - Cheat Codes: a new page in the library, under Game Settings, and in the
-      side panel during a game. Every game can have any number of code lists.
-      Choose which list is in use and turn its codes on and off, also while the
-      game runs.
-    - Lists and codes can be added, edited, renamed, moved, copied and deleted.
-      CLB, PCF and text files can be imported.
+    - Cheat Codes: a new page in the library, under Game Settings. Every game
+      can have any number of code lists. Choose which list is in use and turn
+      its codes on and off.
+    - Lists and codes can be added, edited, renamed, moved, copied and deleted
+      on the page. CLB, PCF and text files can be imported.
     - Code lists are CLB files (Code List Binary) in the console's Cheats
       folder, one for each list. A list copied into Cheats/Lists shows up on
       the page by itself.
@@ -26,8 +25,13 @@ ADDED
       new one.
     - Every code that was found is kept in a code library for its game, so it
       is still there when the site cannot be reached.
+    - Code List: a new button in the side panel opens a small window beside the
+      running game with the list in use. Turn codes on and off, change to
+      another list of the game, or add, edit and delete codes. Changes work in
+      the game at once.
     - A code can have an OFF code, which runs once when the code is turned off
-      during a game.
+      during a game. Without one, the code stops writing and the game keeps the
+      last value until it changes it.
     - Codes for GameShark (PlayStation 1), CodeBreaker (Game Boy Advance),
       Action Replay (Nintendo DS, from the online search) and Genesis RAM codes
       work as they are.
@@ -35,6 +39,9 @@ ADDED
   Debugger
     - The registers of the selected line each get a color of their own, which
       marks them in the rest of the code and in the register list too.
+    - Processors has a Track CPU check box. While it is checked, the code view
+      stays with the running instruction, also after a click on an address.
+      Editing an instruction or going to an address unchecks it.
 
 
 CHANGED
@@ -44,6 +51,10 @@ CHANGED
       cheat codes have a page of their own.
     - PCF files hold their codes as binary data instead of text. PCF files made
       by 1.0.1a or older are not read.
+    - Side panel: Debugger and Code List are in a section of their own below
+      Go Live, FPS Limit is above Metrics, and Debugger and Metrics have new
+      icons. All icons on the panel are drawn smoother. Memory Dump is gone
+      from the panel. Dump Memory in the debugger does the same.
 
   PlayStation 2
     - The main processor's recompiler produces shorter code: 3 to 5% fewer

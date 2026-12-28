@@ -8,8 +8,7 @@ using CodeList = PX86.CodeListArchive.CodeList;
 namespace PX86.Menus
 {
     // The code lists of a game, or of every game of the console: which list is in use, which of its
-    // codes are on, and editing both. The library shows it over the menu, and a running game in its own window; there every
-    // change reaches the game at once.
+    // codes are on, and editing both. A running game has a panel of its own (CheatCodesPanel).
     internal sealed partial class CheatCodesMenu : UIPage
     {
         internal const string PageName = "CheatCodes";
@@ -39,22 +38,14 @@ namespace PX86.Menus
         private Popup popup;
         private string popupText = string.Empty, status = string.Empty;
 
-        // Set while a running game's window shows the page.
-        private Action? closeInGame, redraw;
-        private IntPtr ownerWindow;
-        private bool InGame => closeInGame != null;
-        private string runningFile = string.Empty;
-        private List<Code> running = new(); // The codes the running game has.
-        private readonly List<PatchFile.Entry> turnedOff = new();
-
         private readonly UIListPane listPane = new(new UIRect(26, 62, 160, 286), 22);
         private readonly UIListPane codePane = new(new UIRect(196, 62, 232, 286), 22);
         private readonly UIListPane dataPane = new(new UIRect(438, 62, 176, 338), 13);
         private readonly UIListPane allPane = new(new UIRect(364, 34, 250, 20), 20), dropPane = new(new UIRect(364, 54, 250, 300), 20);
         private bool dropped;
         private readonly List<(int Code, string Text, bool Off)> data = new();
-        private readonly UITextBox nameBox = new(new UIRect(84, 46, 530, 24), false, CodeListArchive.MaxCodeName);
-        private readonly UITextBox codeBox = new(new UIRect(26, 100, 289, 300), true, 1024 * 1024), offBox = new(new UIRect(325, 100, 289, 300), true, 1024 * 1024);
+        private readonly CodeEditor editor = new(new UIRect(84, 46, 530, 24), new UIRect(26, 100, 289, 300), new UIRect(325, 100, 289, 300));
+        private UITextBox nameBox => editor.Name; // The name of a list too.
         private UITextBox? typing; // The one being typed in.
         private int edited;       // The code in the editor, or -1 while adding one.
         private CodeList? renamed;
@@ -71,25 +62,6 @@ namespace PX86.Menus
         }
 
         internal void Open(Consoles type, string console, string file, string gameTitle)
-        {
-            closeInGame = redraw = null;
-            ownerWindow = IntPtr.Zero;
-            runningFile = string.Empty;
-            Load(type, console, file, gameTitle);
-        }
-
-        internal void OpenInGame(Consoles type, string console, string file, string gameTitle, IntPtr window, Action close, Action changed)
-        {
-            closeInGame = close;
-            redraw = changed;
-            ownerWindow = window;
-            if (runningFile != file) turnedOff.Clear();
-            runningFile = file;
-            Load(type, console, file, gameTitle);
-            running = RunningCodes();
-        }
-
-        private void Load(Consoles type, string console, string file, string gameTitle)
         {
             this.type = type;
             this.console = console;
@@ -167,23 +139,14 @@ namespace PX86.Menus
             ResetOnline();
             dropped = false;
             cart.Clear();
-            closeInGame = redraw = null;
         }
 
         public override void OnHide() => Leave();
 
-        private void Close()
-        {
-            if (closeInGame is { } close) close();
-            else showLibrary();
-        }
-
         private void CloseField()
         {
             typing = null;
-            nameBox.SetText(string.Empty);
-            codeBox.SetText(string.Empty);
-            offBox.SetText(string.Empty);
+            editor.Load(null);
         }
 
         private void ShowList(int code = -1)
@@ -270,22 +233,6 @@ namespace PX86.Menus
         {
             bool saved = List is not { Unreadable: false } list || archive.Save(list);
             if (!archive.SaveArchive() || !saved) status = "Your choices could not be saved.";
-            Apply();
-        }
-
-        private List<Code> RunningCodes() => archive.InUse(runningFile)?.Codes.FindAll(code => code.On && code.CanRun) ?? new();
-
-        // A code that stops running in the game has its OFF code run once.
-        private void Apply()
-        {
-            if (!InGame) return;
-            List<Code> now = RunningCodes();
-            turnedOff.RemoveAll(entry => entry.Once!.Done || now.Exists(code => code.Off == entry.Code));
-            foreach (Code code in running)
-                if (code.Off.Length != 0 && code.OffProblem == null && !CheatText.ButtonPair(code.Text, code.Off) && !now.Exists(on => on.Text == code.Text))
-                    turnedOff.Add(new PatchFile.Entry { Name = code.Name, Code = code.Off, Once = new() });
-            running = now;
-            CodeListArchive.Apply([.. turnedOff]);
         }
 
         // Writes the list after an edit, with the code at `select` chosen.
@@ -306,7 +253,6 @@ namespace PX86.Menus
                 return;
             }
             ShowRows(list);
-            Apply();
         }
 
         private void Warn(string message)
@@ -367,7 +313,7 @@ namespace PX86.Menus
                 case Act.Copy: if (Copy()) status = $"'{Selected!.Name}' copied."; break;
                 case Act.Paste: Paste(); break;
                 case Act.Online: OpenOnline(); break;
-                case Act.Close: Close(); break;
+                case Act.Close: showLibrary(); break;
                 case Act.Save: if (view == View.Code) SaveCode(); else SaveListName(); break;
                 case Act.Open: OpenSet(); break;
                 case Act.TakeCode: TakeCodes(); break;
@@ -438,7 +384,7 @@ namespace PX86.Menus
 
         private void Import()
         {
-            if (UserInterface.PickCodeListFile(ownerWindow) is not { Length: > 0 } path) return;
+            if (UserInterface.PickCodeListFile() is not { Length: > 0 } path) return;
             try
             {
                 List<PatchFile.Entry>? entries = CheatText.Import(path, type);
@@ -456,7 +402,6 @@ namespace PX86.Menus
             if (List is not { } list) return;
             if (!archive.Delete(list)) Warn("The list could not be deleted.");
             ShowRows(archive.Lists.Find(other => CodeListArchive.SameFile(other.Game.File, list.Game.File)));
-            Apply();
         }
 
         private void EditListName(CodeList? list)
@@ -508,9 +453,7 @@ namespace PX86.Menus
         {
             view = View.Code;
             edited = index;
-            nameBox.SetText(index < 0 ? string.Empty : List!.Codes[index].Name);
-            codeBox.SetText(index < 0 ? string.Empty : List!.Codes[index].Text);
-            offBox.SetText(index < 0 ? string.Empty : List!.Codes[index].Off);
+            editor.Load(index < 0 ? null : List!.Codes[index]);
             typing = nameBox;
             status = index < 0 ? string.Empty : ProblemOf(List!.Codes[index]);
         }
@@ -518,44 +461,15 @@ namespace PX86.Menus
         // Refuses with a popup, and the cursor on the problem, until the code is valid.
         private void SaveCode()
         {
-            string name = CheatText.Name(nameBox.Text), text = codeBox.Text.TrimEnd('\n', ' '), off = offBox.Text.TrimEnd('\n', ' ');
-            if (name.Length == 0)
-            {
-                typing = nameBox;
-                Warn("Enter a name for the code.");
-                return;
-            }
             List<Code> codes = List!.Codes;
-            int same = codes.FindIndex(code => string.Equals(code.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (same >= 0 && same != edited)
+            if (editor.Read(type, codes, edited, out UITextBox field, out string problem) is not { } saved)
             {
-                typing = nameBox;
-                Warn($"There is already a code named '{codes[same].Name}'.");
-                return;
-            }
-            if (text.Length == 0 && off.Length != 0)
-            {
-                typing = codeBox;
-                Warn("Enter the ON code too.");
-                return;
-            }
-            foreach (UITextBox box in (UITextBox[])[codeBox, offBox])
-            {
-                string lines = box == codeBox ? text : off;
-                int blank = lines.Length == 0 ? -1 : PatchFile.BlankLine(lines);
-                if (blank < 0) continue;
-                typing = box;
-                box.GoToLine(blank);
-                Warn($"Line {blank + 1} of the {(box == codeBox ? "ON" : "OFF")} code is blank. Remove it before saving.");
+                typing = field;
+                Warn(problem);
                 return;
             }
             int at = edited;
-            Code saved = new(name, CheatText.ToEngine(type, text), off.Length == 0 ? off : CheatText.ToEngine(type, off), at < 0 ? null : codes[at].Author);
-            if (at >= 0)
-            {
-                saved.On = codes[at].On && saved.CanRun;
-                codes[at] = saved;
-            }
+            if (at >= 0) codes[at] = saved;
             else codes.Insert(at = Selected == null ? codes.Count : codePane.Selected + 1, saved);
             StepBack();
             if (ListChanged(at)) status = ProblemOf(saved);
@@ -566,7 +480,7 @@ namespace PX86.Menus
         {
             if (popup != Popup.None) popup = Popup.None;
             else if (dropped) dropped = false;
-            else if (view == View.Lists) Close();
+            else if (view == View.Lists) showLibrary();
             else if (view == View.Opened) CloseSet();
             else if (view == View.Online && cart.Count != 0) FinishOnline();
             else if (view == View.Pick) view = found.Count == 0 && cart.Count == 0 ? View.Lists : View.Online;

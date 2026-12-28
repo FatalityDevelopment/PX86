@@ -10,6 +10,7 @@ namespace PX86
         {
             Top,
             Center,
+            Tools, // Centered between the middle and the bottom group.
             Bottom
         }
 
@@ -229,7 +230,7 @@ namespace PX86
                 ReleaseImage(button);
             }
 
-            // Alignment takes priority over index: Top / Center / Bottom.
+            // Alignment takes priority over index: Top / Center / Tools / Bottom.
             // Index sorting is independent within each group, insertion order breaks ties.
             displayedButtons.Sort((a, b) =>
             {
@@ -250,6 +251,7 @@ namespace PX86
         {
             int topCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Top).Count;
             int centerCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Center).Count;
+            int toolsCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Tools).Count;
             int bottomCount = displayedButtons.FindAll(button => button.Alignment == Alignment.Bottom).Count;
             int topStart = FullCaption ? CaptionIconTop : IconOnlyTop;
             int available = panelHeight - FooterInset - topStart;
@@ -258,10 +260,13 @@ namespace PX86
             int rowHeight = Math.Min(IconSize, pitch);
             int topEnd = topStart + topCount * pitch;
             int bottomStart = Math.Max(topEnd, panelHeight - FooterInset - bottomCount * pitch);
-            int centerSpace = Math.Max(0, bottomStart - topEnd);
-            int centerStart = topEnd + Math.Max(0, (centerSpace - centerCount * pitch) / 2);
+            // The same space above, between and below the two groups in the middle.
+            int gap = Math.Max(0, (bottomStart - topEnd - (centerCount + toolsCount) * pitch) / (toolsCount == 0 ? 2 : 3));
+            int centerStart = topEnd + gap;
+            int toolsStart = centerStart + centerCount * pitch + gap;
             int topIndex = 0;
             int centerIndex = 0;
+            int toolsIndex = 0;
             int bottomIndex = 0;
 
             foreach (PanelButton button in displayedButtons)
@@ -270,10 +275,11 @@ namespace PX86
                 {
                     Alignment.Top => topStart + topIndex++ * pitch,
                     Alignment.Center => centerStart + centerIndex++ * pitch,
+                    Alignment.Tools => toolsStart + toolsIndex++ * pitch,
                     _ => bottomStart + bottomIndex++ * pitch
                 };
 
-                if (button.Alignment == Alignment.Center && y + rowHeight > bottomStart)
+                if (button.Alignment is Alignment.Center or Alignment.Tools && y + rowHeight > bottomStart)
                 {
                     y = panelHeight;
                 }

@@ -206,6 +206,8 @@ namespace PX86
             {
                 if (GdipCreateFromHDC(dc, out IntPtr graphics) == 0)
                 {
+                    GdipSetInterpolationMode(graphics, 7); // high quality bicubic
+                    GdipSetPixelOffsetMode(graphics, 4); // half a pixel
                     GdipDrawImageRectI(graphics, button.NativeImage, x, cell.top, size, size);
                     GdipDeleteGraphics(graphics);
                 }

@@ -599,7 +599,7 @@ namespace PX86
             {
                 codeHasSelection = false;
                 if (CpuOf(processor) is int cpu and >= 0) ShowCode(cpu, address);
-                else { processorAssemblyAddress = address; SelectCode(address); Refresh(true); }
+                else { StopTracking(); processorAssemblyAddress = address; SelectCode(address); Refresh(true); }
                 return;
             }
             bool Holds(int index) => address >= regions[index].Start && address - regions[index].Start < (ulong)regions[index].Length;
