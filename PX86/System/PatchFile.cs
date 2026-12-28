@@ -7,15 +7,22 @@ using System.Text;
 
 namespace PX86
 {
-    // Patch Code File (.pcf): the cheats and patches of one game, in plain text.
-    // Each entry is its name on one line, then its code lines, then a blank line.
-    // A blank line always ends an entry, so code itself never contains one.
+    // Patch Code File (.pcf): the patches of one game, a px86 file of the type PatchCodes. Each entry
+    // is a name and its code.
     public static class PatchFile
     {
         public struct Entry
         {
             public string Name;
             public string Code; // Lines separated by '\n'.
+            public string? Off; // Undoes the code, when there is one.
+            public string? Author;
+            public OnceRun? Once; // Set for a code that runs a single time.
+        }
+
+        public sealed class OnceRun
+        {
+            public volatile bool Done;
         }
 
         // Named like the game's save-state folder: the hash of its complete filename.
@@ -24,9 +31,10 @@ namespace PX86
         {
             string name = Path.GetFileName(gameFile ?? string.Empty);
             if (string.IsNullOrWhiteSpace(console) || string.IsNullOrWhiteSpace(name)) return string.Empty;
-            string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(name)));
-            return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "Patches", hash + ".pcf");
+            return Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, "Patches", GameHash(name) + ".pcf");
         }
+
+        internal static string GameHash(string name) => Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(name)));
 
         // Choices made since PX86 started, by patch file: the library is written in the background.
         private static readonly ConcurrentDictionary<string, GameLibrary.GameSettings> chosen = new(StringComparer.OrdinalIgnoreCase);
@@ -36,10 +44,12 @@ namespace PX86
             if (path.Length != 0) chosen[path] = settings;
         }
 
-        // What the console applies to a game: its selected entries, and those a debugger added.
+        // What the console applies to a game: its selected patches, the codes that are on in its
+        // code list, and those a debugger added.
         public static List<Entry> Selected(Consoles type, string console, string gameFile)
         {
             List<Entry> entries = SavedSelection(type, console, gameFile);
+            CodeListArchive.AppendEnabled(type, console, gameFile, entries);
             Grpc.Cdp.AppendCheats(gameFile ?? string.Empty, entries);
             return entries;
         }
@@ -57,7 +67,7 @@ namespace PX86
                 foreach (GameLibrary.GameEntry game in library.Games ?? [])
                     if (string.Equals(Path.GetFileName(game.FilePath), name, StringComparison.OrdinalIgnoreCase)) { settings = game.Settings; break; }
             }
-            if (!settings.PatchesEnabled || Load(path) is not { } entries) return new();
+            if (!settings.PatchesEnabled || Load(path, type, new CodeGameInfo(Path.GetFileNameWithoutExtension(gameFile), string.Empty, Path.GetFileName(gameFile))) is not { } entries) return new();
             HashSet<string> names = new((settings.Patches ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
             entries.RemoveAll(entry => !names.Contains(entry.Name));
             return entries;
@@ -72,55 +82,21 @@ namespace PX86
 
         // A game without a patch file has no entries. Null means the file exists but
         // could not be read, so it must not be overwritten.
-        public static List<Entry>? Load(string path)
+        internal static List<Entry>? Load(string path, Consoles type, CodeGameInfo game)
         {
             List<Entry> entries = new();
             if (path.Length == 0) return entries;
-            string text;
-            try { text = File.ReadAllText(path); }
-            catch (FileNotFoundException) { return entries; }
-            catch (DirectoryNotFoundException) { return entries; }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
-
-            string? name = null;
-            List<string> code = new();
-            void Finish()
-            {
-                if (name != null) entries.Add(new Entry { Name = name, Code = string.Join('\n', code) });
-                name = null;
-                code.Clear();
-            }
-            foreach (string line in text.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\t', ' ').Split('\n'))
-            {
-                if (string.IsNullOrWhiteSpace(line)) Finish();
-                else if (name == null) name = line.Trim();
-                else code.Add(line);
-            }
-            Finish();
-            return entries;
+            PX86File.Result result = PX86File.Load(path, PX86FileType.PatchCodes, reader => PX86File.ReadGame(reader), reader => entries.Add(ReadEntry(reader)));
+            return result == PX86File.Result.Unreadable ? null : entries;
         }
 
-        public static bool Save(string path, List<Entry> entries)
-        {
-            if (path.Length == 0) return false;
-            StringBuilder text = new();
-            foreach (Entry entry in entries)
+        internal static Entry ReadEntry(BinaryReader reader) => new() { Name = PX86File.ReadText(reader), Code = PX86File.ReadCode(reader) };
+
+        internal static bool Save(string path, Consoles type, CodeGameInfo game, List<Entry> entries) => path.Length != 0 &&
+            PX86File.Save(path, PX86FileType.PatchCodes, type, writer => PX86File.Write(writer, game), entries.Count, (writer, i) =>
             {
-                text.Append(entry.Name).Append("\r\n");
-                if (entry.Code.Length != 0) text.Append(entry.Code.Replace("\n", "\r\n")).Append("\r\n");
-                text.Append("\r\n");
-            }
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                string tempPath = path + ".tmp";
-                File.WriteAllText(tempPath, text.ToString());
-                File.Move(tempPath, path, true);
-                return true;
-            }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-        }
+                PX86File.Write(writer, entries[i].Name);
+                PX86File.WriteCode(writer, entries[i].Code);
+            });
     }
 }

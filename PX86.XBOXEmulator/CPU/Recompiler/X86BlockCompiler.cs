@@ -6,66 +6,6 @@ namespace PX86.XBOXEmulator.CPU
 {
     internal static unsafe partial class JITx86_x86ia32
     {
-        private sealed class SharedCFG
-        {
-            internal uint[] Bytes = [];
-            internal byte[] Values = [];
-            internal uint[] Context = [];
-            internal BlockDependency Dependency;
-            internal nint Head, PrimaryEntry;
-            internal int Count;
-            internal uint CrossPagePC;
-            internal int CrossPageLength;
-            internal bool SameContent(SharedCFG other) =>
-                Count == other.Count && CrossPagePC == other.CrossPagePC && CrossPageLength == other.CrossPageLength &&
-                Bytes.AsSpan().SequenceEqual(other.Bytes) && Values.AsSpan().SequenceEqual(other.Values) &&
-                Context.AsSpan().SequenceEqual(other.Context);
-        }
-        // Retained versions per section key. A recompile of unchanged bytes
-        // replaces its equal version; code that keeps changing keeps only the
-        // newest few, so the compiler-miss lookup stays bounded.
-        private const int SectionVersions = 8;
-        private readonly record struct SectionKey(uint PC, uint Physical, uint Mode, uint FP);
-        // The versions of a key are linked, newest first; 0 ends the chain.
-        private struct SharedSection { internal SharedCFG Graph; internal nint Entry; internal int Prefix, Next; }
-        private static readonly Dictionary<SectionKey, int> sharedSections = new(1 << 17);
-        private static SharedSection[] sectionPool = new SharedSection[1 << 17];
-        private static int sectionsUsed = 1, freeSection;
-        private static void ForgetSections()
-        {
-            sharedSections.Clear();
-            Array.Clear(sectionPool, 0, sectionsUsed);
-            sectionsUsed = 1; freeSection = 0;
-        }
-        private static int AllocateSection()
-        {
-            int index = freeSection;
-            if (index != 0) { freeSection = sectionPool[index].Next; return index; }
-            if (sectionsUsed == sectionPool.Length) Array.Resize(ref sectionPool, sectionPool.Length * 2);
-            return sectionsUsed++;
-        }
-        private static void AddSection(in SectionKey key, SharedCFG graph, nint entry, int prefix)
-        {
-            ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(sharedSections, key, out _);
-            int kept = 0, previous = 0;
-            for (int i = head; i != 0;)
-            {
-                SharedCFG other = sectionPool[i].Graph;
-                int next = sectionPool[i].Next;
-                if (other == graph || other.SameContent(graph) || kept == SectionVersions - 1)
-                {
-                    if (previous == 0) head = next; else sectionPool[previous].Next = next;
-                    sectionPool[i] = new SharedSection { Graph = null!, Next = freeSection };
-                    freeSection = i;
-                }
-                else { kept++; previous = i; }
-                i = next;
-            }
-            int added = AllocateSection();
-            sectionPool[added] = new SharedSection { Graph = graph, Entry = entry, Prefix = prefix, Next = head };
-            head = added;
-        }
-
         // Compiler-only retained entries. Unpublishing an instruction head is
         // necessary when its assumptions change; it does not erase the code
         // in the executable arena. Republish only when the complete original
@@ -75,68 +15,66 @@ namespace PX86.XBOXEmulator.CPU
         {
             section = default;
             uint mode = cpu.CR0 & 0x80000001u;
-            uint fp = (cpu.CR0 & 14) | (cpu.CR4 & 0x200);
+            uint version = SectionBuckets[Bucket(physical)];
+            while (version != 0 && !Sections[version].Is(pc, physical, mode)) version = Sections[version].Next;
+            if (version == 0) return false;
             uint* context = stackalloc uint[27];
-            bool captured = false;
+            CaptureTailContext(context);
             byte* crossingBytes = stackalloc byte[Assembly.MaximumLength];
             uint* crossingPhysical = stackalloc uint[Assembly.MaximumLength];
-            // This is a compiler-miss lookup only. An integer graph may be
-            // reused under either FP state; a graph must not be discarded just
-            // because an unrelated segment was changed in the meantime.
-            bool found = false;
-            for (int pass = 0; pass < 2 && !found; pass++)
+            // This is a compiler-miss lookup only. A graph must not be discarded
+            // just because an unrelated segment was changed in the meantime.
+            for (; version != 0; version = Sections[version].Next)
             {
-                if (!sharedSections.TryGetValue(new(pc, physical, mode, pass == 0 ? fp : uint.MaxValue), out int version))
-                    continue;
-                if (!captured) { CaptureTailContext(context); captured = true; }
-                for (; version != 0; version = sectionPool[version].Next)
+                SharedSection* candidate = Sections + version;
+                if (!candidate->Is(pc, physical, mode)) continue;
+                SharedCFG* cached = (SharedCFG*)StoreAt(candidate->Graph);
+                if (context[2] != cached->Context[2]) continue;
+                bool matches = true;
+                for (int segment = 0; segment < 6 && matches; segment++)
                 {
-                    ref readonly SharedSection candidate = ref sectionPool[version];
-                    SharedCFG cached = candidate.Graph;
-                    if (context[2] != cached.Context[2]) continue;
-                    bool matches = true;
-                    for (int segment = 0; segment < 6 && matches; segment++)
-                    {
-                        if ((cached.Dependency.Segments & (1 << segment)) == 0) continue;
-                        for (int field = 0; field < 4; field++)
-                            if (context[3 + segment * 4 + field] != cached.Context[3 + segment * 4 + field])
-                            { matches = false; break; }
-                    }
-                    if (!matches) continue;
-                    if (cached.CrossPageLength != 0)
-                    {
-                        // The executing head fetches its whole instruction, as
-                        // the compiler would: a flushed TLB entry for the second
-                        // page is refilled. Off-path discovery reads the TLB only.
-                        int faultCode = state->PageFaultCode;
-                        string lastError = cpu.LastError;
-                        int available = cpu.memory.Fetch(cached.CrossPagePC, crossingBytes, crossingPhysical, executing);
-                        state->PageFaultCode = faultCode;
-                        cpu.LastError = lastError;
-                        if (available < cached.CrossPageLength) continue;
-                        for (int j = 0; j < cached.CrossPageLength; j++)
-                            if (crossingPhysical[j] != cached.Bytes[j] || crossingBytes[j] != cached.Values[j])
-                            { matches = false; break; }
-                        if (!matches) continue;
-                    }
-                    // A live primary still owns all its instruction bytes.
-                    // Otherwise validate every byte before republishing.
-                    if (((JitHead*)cached.Head)->x86DelegatePtr != cached.PrimaryEntry)
-                    {
-                        for (int j = 0; j < cached.Bytes.Length; j++)
-                        {
-                            uint address = cached.Bytes[j];
-                            byte value = address >= RAM.FLASH_BASE
-                                ? ((byte*)state->FlashBacking)[address - RAM.FLASH_BASE]
-                                : ((byte*)state->MainRAM)[address];
-                            if (value != cached.Values[j]) { matches = false; break; }
-                        }
-                    }
-                    if (!matches) continue;
-                    section = candidate; found = true; break;
+                    if ((cached->Segments & (1 << segment)) == 0) continue;
+                    for (int field = 0; field < 4; field++)
+                        if (context[3 + segment * 4 + field] != cached->Context[3 + segment * 4 + field])
+                        { matches = false; break; }
                 }
+                if (!matches) continue;
+                ReadOnlySpan<uint> addresses = SharedCFG.Bytes(cached);
+                byte* values = SharedCFG.Values(cached);
+                if (cached->CrossPageLength != 0)
+                {
+                    // The executing head fetches its whole instruction, as
+                    // the compiler would: a flushed TLB entry for the second
+                    // page is refilled. Off-path discovery reads the TLB only.
+                    int faultCode = state->PageFaultCode;
+                    string lastError = cpu.LastError;
+                    int available = cpu.memory.Fetch(cached->CrossPagePC, crossingBytes, crossingPhysical, executing);
+                    state->PageFaultCode = faultCode;
+                    cpu.LastError = lastError;
+                    if (available < cached->CrossPageLength) continue;
+                    for (int j = 0; j < cached->CrossPageLength; j++)
+                        if (crossingPhysical[j] != addresses[j] || crossingBytes[j] != values[j])
+                        { matches = false; break; }
+                    if (!matches) continue;
+                }
+                // A live primary still owns all its instruction bytes.
+                // Otherwise validate every byte before republishing.
+                if (((JitHead*)cached->Head)->x86DelegatePtr != cached->PrimaryEntry)
+                {
+                    for (int j = 0; j < addresses.Length; j++)
+                    {
+                        uint address = addresses[j];
+                        byte value = address >= RAM.FLASH_BASE
+                            ? ((byte*)state->FlashBacking)[address - RAM.FLASH_BASE]
+                            : ((byte*)state->MainRAM)[address];
+                        if (value != values[j]) { matches = false; break; }
+                    }
+                }
+                if (!matches) continue;
+                section = *candidate;
+                return true;
             }
-            return found;
+            return false;
         }
 
         private static bool ReuseCFGSection(uint pc, uint physical, out nint entry)
@@ -144,29 +82,26 @@ namespace PX86.XBOXEmulator.CPU
             entry = 0;
             // The pools are refilled only by a full code-cache reset (Compile).
             if (JitPoolsLow() || !FindCFGSection(pc, physical, out SharedSection section, executing: true)) return false;
-            SharedCFG graph = section.Graph;
+            SharedCFG* graph = (SharedCFG*)StoreAt(section.Graph);
             // An interior instruction entry gets its own small stub that
             // refunds the section's static prefix and restores live flags,
             // so every published entry is an ordinary prefix-0 entry that
             // block links and the target cache can enter directly.
-            nint published = section.Entry;
+            nint published = arena + section.Entry;
             int prefix = section.Prefix;
-            if (prefix != 0 && EmitPrefixStub(prefix, section.Entry, out nint stub)) { published = stub; prefix = 0; }
+            if (prefix != 0 && EmitPrefixStub(prefix, published, out nint stub)) { published = stub; prefix = 0; }
             JitHead* head = AllocateHead(physical);
             Unpublish(head);
             head->Generation++;
-            foreach (uint address in graph.Bytes)
+            foreach (uint address in SharedCFG.Bytes(graph))
                 AddOwner(CodeEntry(address), head);
             head->virtualPC = pc;
-            head->x86Count = graph.Count;
+            head->x86Count = graph->Count;
             head->EntryPrefix = prefix;
             head->cacheValid = head->isBlockHead = head->isBlockJit = 1;
             if (head->x86DelegatePtr != 0 && head->x86DelegatePtr != published) AdvanceLinkGeneration();
             head->x86DelegatePtr = published;
-            BlockDependency dep = graph.Dependency;
-            dep.Entry = published;
-            dependencies[(nint)head] = dep;
-            PublishDependency((nint)head, dep);
+            PublishDependency(head, published, graph->Segments, new(&graph->SecondaryPage, (int)graph->SecondaryPages));
             SelectCache(pc, physical);
             entry = published;
             CFGReuses++;
@@ -176,7 +111,7 @@ namespace PX86.XBOXEmulator.CPU
         private static bool EmitPrefixStub(int prefix, nint target, out nint stub)
         {
             stub = 0;
-            X64Emitter emitter = new(used, link, labels, cpu);
+            X64Emitter emitter = blockEmitter.Begin(used, link, labels, cpu);
             emitter.EmitPrefixStub(prefix, (int)(target - arena));
             int length = Align(emitter.Length);
             if (length > CodeLimit - used || !Publish(emitter, used)) return false;
@@ -212,27 +147,30 @@ namespace PX86.XBOXEmulator.CPU
             // Scan, so retaining multiple pages requires no TLB assumption.
             uint* context = stackalloc uint[27];
             CaptureTailContext(context);
-            BlockDependency dep = dependencies[(nint)head];
-            context[0] &= 0x80000001u | (dep.FP ? 14u : 0u);
-            context[1] &= dep.FP ? 0x200u : 0u;
-            SharedCFG graph = new() { Bytes = sourceBytes.AsSpan(0, byteCount).ToArray(),
-                Values = new byte[byteCount], Context = new ReadOnlySpan<uint>(context, 27).ToArray(),
-                Count = retainedCount, Dependency = dep, Head = (nint)head, PrimaryEntry = dep.Entry,
-                CrossPagePC = pc, CrossPageLength = crossingLength };
+            context[1] = 0;
+            uint offset = AllocateStore(SharedCFG.Size(byteCount));
+            SharedCFG* graph = (SharedCFG*)StoreAt(offset);
+            *graph = default;
+            graph->Length = byteCount; graph->Count = retainedCount;
+            graph->Head = (nint)head; graph->PrimaryEntry = head->x86DelegatePtr;
+            graph->Segments = emitter.SegmentDependencies;
+            graph->CrossPagePC = pc; graph->CrossPageLength = crossingLength;
+            if (crossingLength != 0) { graph->SecondaryPage = unchecked(pc + (uint)crossingLength - 1) >> 12; graph->SecondaryPages = 1; }
+            new ReadOnlySpan<uint>(context, 27).CopyTo(new Span<uint>(graph->Context, 27));
+            sourceBytes.AsSpan(0, byteCount).CopyTo(new Span<uint>(graph + 1, byteCount));
+            byte* values = SharedCFG.Values(graph);
             for (int i = 0; i < byteCount; i++)
             {
-                uint address = graph.Bytes[i];
-                graph.Values[i] = address >= RAM.FLASH_BASE
+                uint address = sourceBytes[i];
+                values[i] = address >= RAM.FLASH_BASE
                     ? ((byte*)state->FlashBacking)[address - RAM.FLASH_BASE]
                     : ((byte*)state->MainRAM)[address];
             }
+            graph->References = 1; // held until its sections hold it
             for (int i = 0; i < retainedCount; i++)
                 if (emitter.CFGPrefix(i) >= 0)
-                {
-                    SectionKey key = new(instructionPC[i], decoded[i].Physical, cpu.CR0 & 0x80000001u,
-                        dep.FP ? (cpu.CR0 & 14) | (cpu.CR4 & 0x200) : uint.MaxValue);
-                    AddSection(key, graph, arena + emitter.CFGSectionAddress(i), emitter.CFGPrefix(i));
-                }
+                    AddSection(instructionPC[i], decoded[i].Physical, context[0], offset, arena + emitter.CFGSectionAddress(i), emitter.CFGPrefix(i));
+            ReleaseGraph(offset);
         }
 
         private static void SelectCache(uint pc, uint physical)
@@ -373,7 +311,6 @@ namespace PX86.XBOXEmulator.CPU
             else
             {
                 BlockCompiles++;
-                if (!emittedHeads.Add(((ulong)pc << 32) | sourceBytes[0])) RepeatedHeadCompiles++;
                 EmittedInstructions += (uint)count;
                 if (count == 1) SingleInstructionCompiles++;
                 int sectionLength = 0;
@@ -395,6 +332,7 @@ namespace PX86.XBOXEmulator.CPU
                 GuestBytes += (ulong)byteCount;
                 JitHead* head = AllocateHead(sourceBytes[0]);
                 Unpublish(head);
+                if (head->Generation != 0) RepeatedHeadCompiles++;
                 head->Generation++;
                 RegisterBlockOwners(head, byteCount);
                 head->virtualPC = pc;
@@ -413,7 +351,7 @@ namespace PX86.XBOXEmulator.CPU
 
         private static X64Emitter EmitBlock(int offset, uint pc, bool tail, bool split)
         {
-            X64Emitter emitter = new(offset, link, labels, cpu);
+            X64Emitter emitter = blockEmitter.Begin(offset, link, labels, cpu);
             ComputeGraphLiveness(tail);
             emitter.ConfigureCFG(instructionPC, sectionStarts, retainedCount, tail, flagsLiveIn);
             emitter.HeadPC = pc;
@@ -440,6 +378,7 @@ namespace PX86.XBOXEmulator.CPU
             return emitter;
         }
 
+        private static readonly Assembly.ICacheEntry[] pollBody = new Assembly.ICacheEntry[12];
         private static readonly bool[] trackLater = new bool[DefaultLinearScanLimit];
         private static void EmitSections(X64Emitter emitter, int start, int end, bool tail, bool split)
         {
@@ -451,17 +390,17 @@ namespace PX86.XBOXEmulator.CPU
                 int count = stop - start;
                 emitter.MarkCFGSection(start);
                 emitter.BeginBlock(tail, split, flagsLiveIn[start] != 0);
-                emitter.PollTarget = uint.MaxValue; emitter.PollLoads = null;
+                emitter.PollTarget = uint.MaxValue; emitter.PollLoadCount = 0;
                 // The loop's Jcc may end the section or continue into its exit.
                 int back = start;
                 while (!tail && back < stop && back - start < 12 && !ConditionalBranch(decoded[back].Instruction)) back++;
                 if (!tail && back < stop && back - start < 12 && decoded[back].Instruction.Index == PX86.x86ia32.OpIndexes.ASM_JCC &&
                     cpu.BranchPC(instructionPC[back], decoded[back].Instruction) == instructionPC[start])
                 {
-                    var body = new Assembly.ICacheEntry[back - start + 1];
+                    Span<Assembly.ICacheEntry> body = pollBody.AsSpan(0, back - start + 1);
                     for (int i = 0; i < body.Length; i++) body[i] = decoded[start + i].Instruction;
-                    emitter.PollLoads = PollingLoads(body, true);
-                    if (emitter.PollLoads != null) { emitter.PollTarget = instructionPC[start]; emitter.PollCount = body.Length; }
+                    emitter.PollLoadCount = PollingLoads(body, emitter.PollLoads);
+                    if (emitter.PollLoadCount != 0) { emitter.PollTarget = instructionPC[start]; emitter.PollCount = body.Length; }
                 }
                 if (hookHead && !tail && instructionPC[start] == hookPC)
                 {

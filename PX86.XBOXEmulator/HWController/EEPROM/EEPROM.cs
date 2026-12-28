@@ -183,11 +183,7 @@ namespace PX86.XBOXEmulator.HWController
             if (bytes.Length != 256) { error = "Xbox EEPROM size invalid."; return -2; }
             try
             {
-                // Replace only after the new contents have been written successfully.
-                string temporary = path + ".tmp";
-                using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-                { file.Write(bytes); file.Flush(true); }
-                File.Move(temporary, path, true);
+                BatteryFile.Replace(path, bytes);
                 return 0;
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)

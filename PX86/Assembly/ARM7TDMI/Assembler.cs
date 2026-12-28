@@ -61,8 +61,15 @@ namespace PX86
         private static string RegisterList(uint value)
         {
             StringBuilder text = new("{");
-            for (int i = 0, first = 1; i < 16; i++)
-                if ((value & (1u << i)) != 0) { if (first == 0) text.Append(", "); text.Append(RegisterText(i)); first = 0; }
+            for (int i = 0; i < 16; i++)
+            {
+                if ((value & (1u << i)) == 0) continue;
+                if (text.Length > 1) text.Append(", ");
+                text.Append(RegisterText(i));
+                int last = i;
+                while (last < 12 && (value & (2u << last)) != 0) last++;
+                if (last > i + 1) text.Append('-').Append(RegisterText(i = last));
+            }
             return text.Append('}').ToString();
         }
         private static int CoprocessorNumber(string value, char prefix)

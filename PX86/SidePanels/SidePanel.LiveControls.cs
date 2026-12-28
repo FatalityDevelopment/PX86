@@ -7,7 +7,7 @@ namespace PX86
     public partial class SidePanel
     {
         // Reuse the same owned popup, paint buffer and UIRenderContext as Settings.
-        private int liveOverlay; // 0 = Settings, 1 = Swap Disc, 2 = Controller Pad State, 3 = Go Live
+        private int liveOverlay; // 0 = Settings, 1 = Swap Disc, 2 = Controller Pad State, 3 = Go Live, 4 = Cheat Codes
         private (string Name, string File)[] liveDiscs = [];
         private int liveScroll, liveSelected = -1;
         private string liveFile = string.Empty;
@@ -62,6 +62,8 @@ namespace PX86
                 liveScroll = 0;
                 liveFile = string.Empty;
             }
+            else if (kind == CheatCodesOverlay)
+                settingsUI.OpenInGameCheats(SaveStateConsoleName, stateGameFileName, settingsWindow, () => HideSettingsOverlay(), SignalHost);
             else if (kind == GoLiveOverlay)
                 settingsUI.GoLive.Open(settingsUI.ActiveGameName, GameConsole.ActiveType, SignalHost);
             else
@@ -109,6 +111,7 @@ namespace PX86
 
         private UIVulkanCanvas BuildLiveOverlay(int width, int height)
         {
+            if (liveOverlay == CheatCodesOverlay) return settingsUI!.BuildCheatCodesFrame(width, height);
             if (liveOverlay == GoLiveOverlay) return settingsUI!.BuildGoLiveFrame(width, height, settingsScale, settingsHovered);
             UIVulkanCanvas liveCanvas = settingsUI!.SettingsOverlayCanvas;
             liveCanvas.Reset(width, height);
@@ -289,6 +292,7 @@ namespace PX86
 
         private bool LiveOverlayInput(uint message, IntPtr wParam, IntPtr lParam)
         {
+            if (liveOverlay == CheatCodesOverlay) return CheatCodesInput(message, wParam, lParam);
             if (liveOverlay == GoLiveOverlay) return GoLiveInput(message, wParam, lParam);
             int x = (short)(lParam.ToInt64() & 0xFFFF), y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
             switch (message)

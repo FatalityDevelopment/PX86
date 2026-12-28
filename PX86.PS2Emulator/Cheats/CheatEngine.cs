@@ -17,6 +17,7 @@ namespace PX86.PS2Emulator
         private struct CheatEntry
         {
             public string Name;
+            public PatchFile.OnceRun? Once;
             public uint[] Address;
             public uint[] Data;
         }
@@ -31,7 +32,7 @@ namespace PX86.PS2Emulator
             foreach (PatchFile.Entry patch in patches)
             {
                 string[] lines = patch.Code.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                CheatEntry cheat = new() { Name = patch.Name, Address = new uint[lines.Length], Data = new uint[lines.Length] };
+                CheatEntry cheat = new() { Name = patch.Name, Once = patch.Once, Address = new uint[lines.Length], Data = new uint[lines.Length] };
                 int bad = -1;
                 for (int i = 0; i < lines.Length && bad < 0; i++)
                 {
@@ -66,6 +67,11 @@ namespace PX86.PS2Emulator
             for (int i = 0; i < cheats.Length; i++)
             {
                 ref CheatEntry cheat = ref cheats[i];
+                if (cheat.Once != null)
+                {
+                    if (cheat.Once.Done) continue;
+                    cheat.Once.Done = true;
+                }
                 uint[] address = cheat.Address;
                 uint[] data = cheat.Data;
 

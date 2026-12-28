@@ -55,7 +55,7 @@ namespace PX86
                     new ButtonState("Resources/SidePanel/CableConnected.png", "Game Link connected", ToggleLinkPopup)
                 ], 0, 4, Alignment.Center);
             // Bottom group, top to bottom: a console's own Metrics toggle (position 0),
-            // FPS Limit, Memory Dump, Debugger, Settings.
+            // FPS Limit, Memory Dump, Debugger, Cheat Codes, Settings.
             AddStateButton("FpsLimit", [
                 new ButtonState("Resources/SidePanel/LimiterOff.png", "FPS Limit: Off", () => SetFpsLimit(true)),
                 new ButtonState("Resources/SidePanel/LimiterOn.png", "FPS Limit: On", () => SetFpsLimit(false)),
@@ -88,7 +88,8 @@ namespace PX86
                 new ButtonState("\uEBE8", "Show Debugger", () => DebuggerToggle?.Invoke()),
                 new ButtonState("\uEBE8", "Hide Debugger", () => DebuggerToggle?.Invoke())
             ], 0, 3, Alignment.Bottom);
-            AddButton("Settings", "\uE713", "Settings", 4, Alignment.Bottom, ToggleSettingsOverlay);
+            AddButton("CheatCodes", "Resources/SidePanel/CheatsPatches.png", "Cheat Codes", 4, Alignment.Bottom, () => ShowLiveOverlay(CheatCodesOverlay));
+            AddButton("Settings", "\uE713", "Settings", 5, Alignment.Bottom, ToggleSettingsOverlay);
         }
 
         // The running session's FPS limiter. The console setting is left as it is: the

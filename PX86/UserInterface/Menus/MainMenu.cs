@@ -77,6 +77,16 @@ namespace PX86.Menus
             return [];
         }
 
+        internal (string Title, string File)[] GamesOf(Consoles type)
+        {
+            for (int i = 0; i < allGameLibraries.Length && i < consoles.Length; i++)
+                if (consoles[i].ConsoleType == (byte)type)
+                    return [.. (allGameLibraries[i].Games ?? []).Where(game => !string.IsNullOrWhiteSpace(game.FilePath))
+                        .Select(game => (string.IsNullOrWhiteSpace(game.Name) ? System.IO.Path.GetFileNameWithoutExtension(game.FilePath) : game.Name, game.FilePath))
+                        .OrderBy(game => game.Item1, StringComparer.CurrentCultureIgnoreCase)];
+            return [];
+        }
+
         public (string Title, long DatabaseId, bool HasArtwork, string ArtworkKey) GetGamePresence(string filePath, byte consoleType, bool resolveArtworkKey = false)
         {
             for (int i = 0; i < allGameLibraries.Length && i < consoles.Length; i++)
@@ -126,6 +136,7 @@ namespace PX86.Menus
         private readonly UIButton exitButton;
         private readonly UIButton streamButton;
         private readonly UIButton gameSettingsButton;
+        private readonly UIButton cheatCodesButton;
         private readonly UIButton addButton;
         private readonly UIButton addFolderButton;
         private readonly UIButton deleteButton;
@@ -235,6 +246,7 @@ namespace PX86.Menus
         public Action? ApplicationSettingsRequested;
         public Action? ExitRequested;
         public Action? StreamRequested;
+        internal Action<Consoles, string, string, string>? CheatCodesRequested;
         // The automatic check found a new version.
         internal Action? UpdateFound;
         public Action<string, string?>? ActiveGameTitleRequested;
@@ -244,14 +256,15 @@ namespace PX86.Menus
             DrawFrame = false;
             OpaqueBackground = true;
 
-            consoleSettingsButton = new UIButton("Console Settings", new UIRect(471, 120, 158, 25), OpenSystemSettings) { MenuStyle = true };
+            consoleSettingsButton = new UIButton("Console Settings", new UIRect(471, 118, 158, 23), OpenSystemSettings) { MenuStyle = true };
             applicationSettingsButton = new UIButton("Settings", new UIRect(546, 1, 76, 20), () => ApplicationSettingsRequested?.Invoke()) { MenuStyle = true };
             exitButton = new UIButton("Exit", new UIRect(10, 1, 48, 20), () => ExitRequested?.Invoke()) { MenuStyle = true };
             streamButton = new UIButton("Go Live", new UIRect(278, 1, 84, 20), () => StreamRequested?.Invoke()) { Light = GoLiveLight };
-            gameSettingsButton = new UIButton("Game Settings", new UIRect(471, 147, 158, 25), () => OpenGameSettings()) { MenuStyle = true };
-            addButton = new UIButton("Add", new UIRect(471, 183, 56, 25), AddGame) { MenuStyle = true };
-            addFolderButton = new UIButton("Add Folder", new UIRect(531, 183, 98, 25), AddFolder) { MenuStyle = true };
-            deleteButton = new UIButton("Delete", new UIRect(471, 210, 158, 25), DeleteGame) { MenuStyle = true };
+            gameSettingsButton = new UIButton("Game Settings", new UIRect(471, 142, 158, 23), () => OpenGameSettings()) { MenuStyle = true };
+            cheatCodesButton = new UIButton("Cheat Codes", new UIRect(471, 166, 158, 23), OpenCheatCodes) { MenuStyle = true };
+            addButton = new UIButton("Add", new UIRect(471, 196, 56, 23), AddGame) { MenuStyle = true };
+            addFolderButton = new UIButton("Add Folder", new UIRect(531, 196, 98, 23), AddFolder) { MenuStyle = true };
+            deleteButton = new UIButton("Delete", new UIRect(471, 220, 158, 23), DeleteGame) { MenuStyle = true };
             saveSettingsButton = new UIButton("Save Changes", new UIRect(382, 355, 129, 32), SaveGameSettings) { MenuStyle = true };
             cancelSettingsButton = new UIButton("Cancel", new UIRect(514, 355, 102, 32), CancelGameSettings) { MenuStyle = true };
             changeArtworkButton = new UIButton("Change", new UIRect(47, 302, 119, 30), ChangeArtwork) { MenuStyle = true };
@@ -262,6 +275,7 @@ namespace PX86.Menus
             Add(exitButton);
             Add(streamButton);
             Add(gameSettingsButton);
+            Add(cheatCodesButton);
             Add(addButton);
             Add(addFolderButton);
             Add(deleteButton);
@@ -621,6 +635,7 @@ namespace PX86.Menus
         {
             consoleSettingsButton.Draw(canvas, false);
             gameSettingsButton.Draw(canvas, false);
+            cheatCodesButton.Draw(canvas, false);
             addButton.Draw(canvas, false);
             addFolderButton.Draw(canvas, false);
             deleteButton.Draw(canvas, false);
@@ -661,12 +676,12 @@ namespace PX86.Menus
             if (importingGame != null || refreshingArtwork != null) DrawSpinner(canvas, 450, 120, 4);
             canvas.DrawLine(463, 112, 463, 389, Divider);
             // Small divider separates the global Settings and library-management controls.
-            canvas.DrawLine(490, 177, 614, 177, Divider);
+            canvas.DrawLine(490, 192, 614, 192, Divider);
             if (ConsoleAvailable() && consoleActions.TryGetValue((Consoles)consoles[selectedConsole].ConsoleType, out var menuActions))
             {
                 // The sole full-width divider separates PX86's actions from console-owned actions.
                 if (menuActions.Exists(item => item.Action.Command.Length != 0))
-                    canvas.DrawLine(482, 244, 624, 244, Divider);
+                    canvas.DrawLine(482, 247, 624, 247, Divider);
                 foreach (var item in menuActions)
                 {
                     if (item.Action.Command.Length == 0)
@@ -932,7 +947,7 @@ namespace PX86.Menus
             canvas.DrawText(string.IsNullOrWhiteSpace(editedSettings.ExpansionPack) ? "None" : Path.GetFileName(editedSettings.ExpansionPack), new UIRect(329, 228, 114, 24), 11, false, string.IsNullOrWhiteSpace(editedSettings.ExpansionPack) ? MutedText : MainText, true);
             DrawSettingsCheckbox(canvas, ExpansionEnabledBounds, editedSettings.ExpansionEnabled, "Enabled", !string.IsNullOrWhiteSpace(editedSettings.ExpansionPack));
 
-            canvas.DrawTextRight("Cheats / Patches:", new UIRect(185, 297, 132, 31), 12, true, SecondaryText);
+            canvas.DrawTextRight("Patches:", new UIRect(185, 297, 132, 31), 12, true, SecondaryText);
             canvas.DrawText($"{CountPatches(SavedPatchNames())} Selected", new UIRect(329, 301, 114, 24), 11, false, SecondaryText, true);
             DrawSettingsCheckbox(canvas, PatchesEnabledBounds, editedSettings.PatchesEnabled, "Enabled");
 
@@ -2677,12 +2692,12 @@ namespace PX86.Menus
             exitButton.Visible = applicationSettingsButton.Visible;
             UpdateStreamButton();
             applicationSettingsButton.Enabled = true;
-            gameSettingsButton.Visible = libraryVisible;
+            gameSettingsButton.Visible = cheatCodesButton.Visible = libraryVisible;
             addButton.Visible = addFolderButton.Visible = libraryVisible;
             deleteButton.Visible = libraryVisible;
             consoleSettingsButton.Enabled = available && consoleAvailable &&
                 consoleActions.ContainsKey((Consoles)consoles[selectedConsole].ConsoleType);
-            gameSettingsButton.Enabled = selected;
+            gameSettingsButton.Enabled = cheatCodesButton.Enabled = selected;
             addButton.Enabled = addFolderButton.Enabled = available && consoleAvailable && pendingImports.Count == 0;
             deleteButton.Enabled = selected;
             Consoles activeType = consoleAvailable ? (Consoles)consoles[selectedConsole].ConsoleType : (Consoles)255;
@@ -3172,6 +3187,12 @@ namespace PX86.Menus
             settingsTransition = 0;
             editedArtwork = [];
             UpdateButtons();
+        }
+
+        private void OpenCheatCodes()
+        {
+            if (CurrentGame() is { } game && ConsoleAvailable())
+                CheatCodesRequested?.Invoke((Consoles)consoles[selectedConsole].ConsoleType, consoles[selectedConsole].Name, game.FilePath, game.Name ?? string.Empty);
         }
 
         private void OpenGameSettings(bool overlay = false)

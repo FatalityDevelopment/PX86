@@ -112,8 +112,7 @@ namespace PX86
             memoryRowBytes = Math.Clamp(1 << BitOperations.Log2((uint)Math.Max(1, (usable / Math.Max(1, monoWidth) - 13) / 4)), 1, 128);
             if (memoryOffset >= region.Length) memoryOffset = 0;
             if (cursorSet && (cursorOffset >= region.Length || anchorOffset >= region.Length)) { cursorSet = false; pending = null; }
-            bool xboxCpu = GameConsole.ActiveType == Consoles.Xbox && region.Processor == 0;
-            int count = AvailableRows + 1, longest = xboxCpu ? 15 : 8;
+            int count = AvailableRows + 1, longest = LongestCode(region.Processor);
             // A VU microprogram consists of two independent 32-bit instruction words.
             // Supply the half-pair prefix to the disassembler so its offset always
             // identifies whether the current word is the lower or upper instruction.
@@ -131,7 +130,7 @@ namespace PX86
                 {
                     decoded = debugger.Disassemble(region.Processor, data, position, address, out int width);
                     n = Math.Clamp(width, 1, Math.Min(longest, data.Length - position));
-                    value += FormatAssemblyValue(data, position, n).PadRight(CodeColumn(region.Processor, true) - 11) + " " + decoded;
+                    value += FormatAssemblyValue(data, position, n).PadRight(CodeColumn(region.Processor, true) - 11) + " " + decoded.Trim();
                 }
                 else if (viewMode == 1)
                 {
@@ -534,7 +533,13 @@ namespace PX86
                 }
             }
             PaintMarker(dc, 17, y, lineMarkers[row]);
-            DrawTextLine(dc, lines[row], MemoryTextX, y, paintedWidth - MemoryTextX - 31, h - 1, ColorText, monoFont);
+            if (viewMode == 0)
+            {
+                int active = cursorSet ? lineOffsets.IndexOf(cursorOffset) : -1, of = regions[memoryRegion].Processor;
+                if (row == 0) MarkRegisters(of, active >= 0 ? lineCode[active] : null);
+                DrawCode(dc, of, lines[row], lineCode[row], MemoryTextX, y, paintedWidth - 31, h - 1, ColorText);
+            }
+            else DrawTextLine(dc, lines[row], MemoryTextX, y, paintedWidth - MemoryTextX - 31, h - 1, ColorText, monoFont);
             if (pending != null && pendingOffset >= lineOffsets[row] && pendingOffset - lineOffsets[row] < (uint)lineWidths[row])
             {
                 int column = 10 + (viewMode == 1 ? (int)(pendingOffset - lineOffsets[row]) * 3 : 0);

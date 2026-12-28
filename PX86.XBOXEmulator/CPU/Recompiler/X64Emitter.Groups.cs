@@ -31,7 +31,7 @@ namespace PX86.XBOXEmulator.CPU
         private int pinnedOffset;
         // Of the current instruction: what a checked copy runs after it.
         internal int GroupTailOffset, GroupTailCount;
-        internal readonly List<byte> GroupTail;
+        internal readonly List<byte> GroupTail = new(1024);
         private int groupFirst = -1;
 
         private int GroupRole(int slot) => slot == 0 ? Slots.Role0 : Slots.Role1;

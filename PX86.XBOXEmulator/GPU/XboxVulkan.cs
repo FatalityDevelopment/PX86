@@ -29,6 +29,11 @@ namespace PX86.XBOXEmulator.GPU
         private int startupClear; // 0=pending, 1=queued, 2=presented
         internal ulong DroppedFrames { get; private set; }
         internal void BeginPresentation() => Volatile.Write(ref startupClear, 0);
+        // The console's own picture replaces what the window shows; cleared only while there is none.
+        internal void ResumePresentation()
+        {
+            if (heldScanout != null || gpu.GetCompletedScanout(out _) != 0) BeginPresentation();
+        }
         private long kelvinDrawCount;
         private long renderingScopes, surfaceBatchCount, colorImports, colorResolves, depthImports, depthResolves, drawDataBytes;
         private long fifoTicks, prepareTicks, recordTicks, retireTicks, publishTicks;
@@ -440,6 +445,7 @@ namespace PX86.XBOXEmulator.GPU
                         ClearPartResults();
                         DiscardAttachmentCache();
                         Array.Clear(queued);
+                        Interlocked.CompareExchange(ref startupClear, 0, 1); // the clear was in the queue
                         Array.Clear(queuedSequence);
                         producer = consumer = 0;
                         scanoutCompared = false;

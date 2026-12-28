@@ -163,12 +163,16 @@ int a0=0;
                     default: return vec4(0);
                 }
             }
+            float boundedW(float value) {
+                return (floatBitsToUint(value)&0x80000000u)!=0u?
+                    -clamp(abs(value),5.42101086e-20,1.84467441e19):clamp(value,5.42101086e-20,1.84467441e19);
+            }
             vec4 iluResult(uint op,vec4 c) {
                 float x=c.x;
                 switch(op) {
                     case 1u: return c;
                     case 2u: return vec4(1.0/x);
-                    case 3u: return vec4(sign(x)*clamp(abs(1.0/x),5.42101e-20,1.84467e19));
+                    case 3u: return vec4(1.0/boundedW(x)); // zero gives the largest value, with its sign
                     case 4u: return vec4(inversesqrt(abs(x)));
                     case 5u: return vec4(exp2(floor(x)),fract(x),exp2(x),1);
                     case 6u: { float l=log2(abs(x)); return vec4(floor(l),abs(x)/exp2(floor(l)),l,1); }
@@ -207,10 +211,6 @@ int a0=0;
             vec3 normalized(vec3 value) {
                 float lengthSquared=dot(value,value);
                 return lengthSquared>0.0?value*inversesqrt(lengthSquared):vec3(0);
-            }
-            float boundedW(float value) {
-                return (floatBitsToUint(value)&0x80000000u)!=0u?
-                    -clamp(abs(value),5.42101086e-20,1.84467441e19):clamp(value,5.42101086e-20,1.84467441e19);
             }
             vec3 lightVec(uint base,uint i) {
                 uint p=base+i*3u;
@@ -363,7 +363,10 @@ int a0=0;
                 vec2 sampleScale=vec2(d(14u),d(15u));
                 vec2 samplePosition=screen*sampleScale-vec2(pc.dst.x,pc.dst.y);
                 float z=programmable?p.z*p.w:p.z;
-                gl_Position=vec4((2.0*samplePosition/vec2(pc.width,pc.height)-1.0)*p.w,z/zMax,p.w);
+                // Division rounds: depth at the far limit must not end up beyond it and be clipped.
+                float depth=z/zMax;
+                if(z<=zMax*p.w) depth=min(depth,p.w);
+                gl_Position=vec4((2.0*samplePosition/vec2(pc.width,pc.height)-1.0)*p.w,depth,p.w);
                 gl_PointSize=1.0;
                 primary=clamp(o3,0,1); secondary=clamp(o4,0,1);
                 backPrimary=clamp(o7,0,1); backSecondary=clamp(o8,0,1);

@@ -114,8 +114,8 @@ namespace PX86.XBOXEmulator.CPU
         private const uint SlowLive = 1, SlowResave = 2, SlowSuccessor = 8, SlowInlineFallthrough = 16,
             SlowFPActive = 32, SlowFlagsLive = 64;
         // Both grow until the block is done: descriptors refer to them by index.
-        private readonly List<FastOperand> coldFast;
-        private readonly List<(int Miss, int Misalign, bool WriteTable, bool Write)> fastLookups;
+        private readonly List<FastOperand> coldFast = new(1024);
+        private readonly List<(int Miss, int Misalign, bool WriteTable, bool Write)> fastLookups = new(1024);
         private int coldFastDone, firstLookup;
         private bool fastLive;
 
@@ -242,7 +242,7 @@ namespace PX86.XBOXEmulator.CPU
         internal void RepeatBulk(bool movs, int size)
         {
             SaveFlags();
-            var skip = new List<int>();
+            List<int> skip = Branches();
             RR(0x85, 14, 14); skip.Add(Jcc(0xE)); // no quota left
             TestState(408, 0x400); int backward = Jcc(5);
             RepeatBulkDirection(movs, size, false, skip);
@@ -258,7 +258,7 @@ namespace PX86.XBOXEmulator.CPU
             int start = Position;
             Mov(10, 14); RR(0x3B, 10, 1); RR(0x47, 10, 1, 32, true); // R10D = min(quota, ECX)
             int shift = size == 4 ? 2 : size == 2 ? 1 : 0;
-            foreach (int index in movs ? new[] { 7, 6 } : new[] { 7 })
+            for (int index = 7; index >= (movs ? 6 : 7); index--)
             {
                 // Whole elements left in this page in the copy direction.
                 Mov(15, index); GroupI(4, 15, 0xFFF);
@@ -327,7 +327,7 @@ namespace PX86.XBOXEmulator.CPU
             Jump(retry);
         }
 
-        private readonly List<(int At, int Operand)> slowReferences;
+        private readonly List<(int At, int Operand)> slowReferences = new(1024);
         // The miss edges of one fast instruction: R10 = its descriptor, then
         // the chain's refill (or straight to the checked copy).
         private void EmitColdFast(int index)

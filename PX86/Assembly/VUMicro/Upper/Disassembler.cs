@@ -109,7 +109,7 @@ namespace PX86
             ret = ret.Replace("VF[fs]", $"vf{upperOp.U_FS}");
             ret = ret.Replace("VF[ft]", $"vf{upperOp.U_FT}");
 
-            ret = ret.Replace("ACCdest", "ACC");
+            ret = ret.Replace("dest", "");
 
             ret = ret.Replace("fdxyz", $"vf{upperOp.My_FD}");
             ret = ret.Replace("fsxyz", $"vf{upperOp.U_FS}");

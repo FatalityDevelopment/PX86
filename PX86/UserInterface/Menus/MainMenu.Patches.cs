@@ -5,7 +5,7 @@ using GameEntry = PX86.GameLibrary.GameEntry;
 
 namespace PX86.Menus
 {
-    // Cheats / Patches of the selected game: the list that chooses which are on, the
+    // Patches of the selected game: the list that chooses which are on, the
     // editor for one entry, and their popups. Adding, editing and deleting write the
     // game's patch file at once; Save in the list writes which entries are selected.
     public sealed partial class MainMenu
@@ -77,9 +77,11 @@ namespace PX86.Menus
         private string PatchPath => CurrentGame() is { } game && ConsoleAvailable()
             ? PatchFile.PathFor(consoles[selectedConsole].Name, game.FilePath) : string.Empty;
 
+        private CodeGameInfo PatchGame => CurrentGame() is { } game ? new(game.Name ?? string.Empty, string.Empty, System.IO.Path.GetFileName(game.FilePath)) : new(string.Empty, string.Empty, string.Empty);
+
         private bool LoadPatches()
         {
-            List<PatchFile.Entry>? loaded = PatchFile.Load(PatchPath);
+            List<PatchFile.Entry>? loaded = PatchFile.Load(PatchPath, (Consoles)consoles[selectedConsole].ConsoleType, PatchGame);
             patches = loaded ?? new();
             return loaded != null;
         }
@@ -100,12 +102,12 @@ namespace PX86.Menus
             games[selectedGame] = game;
             int index = Array.FindIndex(gameLibrary.Games, entry => string.Equals(entry.FilePath, game.FilePath, StringComparison.OrdinalIgnoreCase));
             if (index >= 0) gameLibrary.Games[index] = game;
-            SaveGameLibrary("Cheats / patches saved.", "Cheats / patches updated, but saving the selection failed.");
+            SaveGameLibrary("Patches saved.", "Patches updated, but saving the selection failed.");
         }
 
         private bool WritePatches(List<PatchFile.Entry> updated)
         {
-            if (!PatchFile.Save(PatchPath, updated))
+            if (!PatchFile.Save(PatchPath, (Consoles)consoles[selectedConsole].ConsoleType, PatchGame, updated))
             {
                 WarnPatch("The patch file could not be written. Nothing was changed.");
                 return false;
@@ -123,7 +125,6 @@ namespace PX86.Menus
             editingPatches = true;
             editField = 0;
             editSelectAll = false;
-            // The file is plain text and may have been changed outside PX86.
             if (!LoadPatches())
             {
                 editingPatches = false;
@@ -198,7 +199,7 @@ namespace PX86.Menus
             if (same >= 0 && same != editedPatch)
             {
                 patchField = patchNameBox;
-                WarnPatch($"There is already a cheat named '{patches[same].Name}'. Enter a different name.");
+                WarnPatch($"There is already a patch named '{patches[same].Name}'. Enter a different name.");
                 return false;
             }
             int blank = PatchFile.BlankLine(code);
@@ -261,7 +262,7 @@ namespace PX86.Menus
 
         private void DrawPatchEditor(UIRenderContext canvas, bool overlay = false)
         {
-            string title = !editingPatchCode ? "CHEATS / PATCHES" : editedPatch < 0 ? "ADD CHEAT / PATCH" : "EDIT CHEAT / PATCH";
+            string title = !editingPatchCode ? "PATCHES" : editedPatch < 0 ? "ADD PATCH" : "EDIT PATCH";
             if (overlay)
             {
                 // The in-game window already has a panel, with its tabs above this page.
@@ -286,9 +287,9 @@ namespace PX86.Menus
             else DrawPatchList(canvas, overlay ? 53 : 40);
 
             if (patchPopup == PatchPopup.Delete)
-                DrawDialog(canvas, "DELETE CHEAT / PATCH", patchPopupText);
+                DrawDialog(canvas, "DELETE PATCH", patchPopupText);
             else if (patchPopup == PatchPopup.Warning)
-                DrawDialog(canvas, "CHEATS / PATCHES", patchPopupText);
+                DrawDialog(canvas, "PATCHES", patchPopupText);
             if (patchPopup != PatchPopup.None)
                 foreach (PatchAction action in PatchActions())
                     DrawDialogButton(canvas, action.ToString(), PatchActionBounds(action), patchHover == action);
@@ -319,7 +320,7 @@ namespace PX86.Menus
             DrawSettingsCheckbox(canvas, new UIRect(54, 94, 21, 29), any && count == patches.Count, string.Empty, any);
             canvas.DrawText("Select All", new UIRect(80, 96, 103, 26), 13, false, any ? MainText : MutedText, true);
 
-            if (!any) canvas.DrawText("No cheats / patches added yet.", new UIRect(65, 224, 385, 34), 15, false, SecondaryText);
+            if (!any) canvas.DrawText("No patches added yet.", new UIRect(65, 224, 385, 34), 15, false, SecondaryText);
             for (int row = 0; row < PatchVisibleRows && row + patchListOffset < patches.Count; row++)
             {
                 int index = row + patchListOffset;

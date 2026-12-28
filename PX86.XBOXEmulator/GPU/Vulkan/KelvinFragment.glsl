@@ -153,21 +153,29 @@
 #endif
             }
             // Face order is +X,-X,+Y,-Y,+Z,-Z. Project by the major axis.
-            vec3 cubeCoordinate(vec3 v) {
-                vec3 a=abs(v);
-                vec2 st;
-                float axis,face;
+            // A neighboring pixel can lie on another face, where s and t mean
+            // something else: dx and dy become its step on this pixel's face.
+            vec3 cubeCoordinate(vec3 v,inout vec3 dx,inout vec3 dy) {
+                vec3 a=abs(v),sides;
+                float face;
                 if(a.x>=a.y&&a.x>=a.z) {
-                    axis=a.x; face=v.x>=0.0?0.0:1.0;
-                    st=vec2(v.x>=0.0?-v.z:v.z,-v.y);
+                    face=0.0; sides=vec3(-1,-1,1);
+                    v=v.zyx; dx=dx.zyx; dy=dy.zyx;
                 } else if(a.y>=a.z) {
-                    axis=a.y; face=v.y>=0.0?2.0:3.0;
-                    st=vec2(v.x,v.y>=0.0?v.z:-v.z);
-                } else {
-                    axis=a.z; face=v.z>=0.0?4.0:5.0;
-                    st=vec2(v.z>=0.0?v.x:-v.x,-v.y);
+                    face=2.0; sides=vec3(1,1,1);
+                    v=v.xzy; dx=dx.xzy; dy=dy.xzy;
+                } else { face=4.0; sides=vec3(1,-1,1); }
+                if(v.z<0.0) {
+                    face+=1.0;
+                    sides*=face==3.0?vec3(1,-1,-1):vec3(-1,1,-1);
                 }
-                return vec3(st/max(axis,1e-30)*0.5+0.5,face);
+                v*=sides; dx*=sides; dy*=sides;
+                vec2 st=v.xy/max(v.z,1e-30);
+                vec2 next=v.z+vec2(dx.z,dy.z)*(1.0-2.0*vec2(uvec2(gl_FragCoord.xy)&1u));
+                next=0.5/max(next,vec2(1e-30));
+                dx=vec3((dx.xy-st*dx.z)*next.x,0.0);
+                dy=vec3((dy.xy-st*dy.z)*next.y,0.0);
+                return vec3(st*0.5+0.5,face);
             }
             vec4 samplePoint(TextureLevelState t,ivec3 p) {
                 ivec3 size=t.logicalSize;
@@ -277,15 +285,18 @@
             vec4 textureSample(uint stage,vec3 uv,bool cubeMode) {
                 uint e=284u+stage*16u,filterWord=reg(0x19F4u+stage*4u),control=reg(0x19CCu+stage*4u);
                 uint face=0u;
-                if(cubeMode||d(e+11u)!=0u) {
-                    vec3 mapped=cubeCoordinate(uv);
+                bool projected=cubeMode||d(e+11u)!=0u,rect=d(e+3u)!=0u;
+                vec3 extent=rect?vec3(1.0):vec3(d(e+1u),d(e+2u),d(e+10u));
+                vec3 p=projected?uv:uv*extent;
+                if(!projected&&d(e+10u)==1u) p.z=0.0;
+                vec3 dx=dFdx(p),dy=dFdy(p);
+                if(projected) {
+                    vec3 mapped=cubeCoordinate(uv,dx,dy);
                     if(d(e+11u)!=0u) face=uint(mapped.z);
                     uv=vec3(mapped.xy,0.0);
+                    p=uv*extent; dx*=extent; dy*=extent;
                 }
-                bool rect=d(e+3u)!=0u;
-                vec3 p=rect?uv:uv*vec3(d(e+1u),d(e+2u),d(e+10u));
-                if(d(e+10u)==1u) p.z=0.0;
-                float rho=max(length(dFdx(p)),length(dFdy(p)));
+                float rho=max(length(dx),length(dy));
                 float lod=log2(max(rho,0.00001))+float(bitfieldExtract(int(filterWord),0,13))/256.0;
                 // NaN has no ordered LOD; select the base level rather than
                 // converting an indeterminate value to an unsigned mip index.

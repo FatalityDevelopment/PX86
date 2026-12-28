@@ -63,7 +63,9 @@ namespace PX86.XBOXEmulator.HWController
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
             { error = "Xbox RTC load failed: " + failure.Message; return -2; }
         }
-        internal int Save(string path, out string error)
+        private readonly byte[] contents = new byte[280];
+        // file: the open file of a running console, or null to replace the one on the disk.
+        internal int Save(string path, BatteryFile? file, out string error)
         {
             error = string.Empty;
             // Do not replace a valid battery-backed date with a partially
@@ -71,17 +73,14 @@ namespace PX86.XBOXEmulator.HWController
             if ((statusB & 128) != 0) return 0;
             try
             {
-                byte[] data = new byte[280];
+                byte[] data = contents;
                 "RTC3"u8.CopyTo(data);
                 DateTime time = new(year, month, day, hour, minute, second, DateTimeKind.Utc);
                 BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(4), time.Ticks);
                 BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(12), DateTime.UtcNow.Ticks);
                 data[20] = statusA; data[21] = statusB; data[22] = (byte)weekday;
                 cmos.CopyTo(data, 24);
-                string temporary = path + ".tmp";
-                using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-                { file.Write(data); file.Flush(true); }
-                File.Move(temporary, path, true);
+                if (file == null || !file.Write(data)) BatteryFile.Replace(path, data);
                 Dirty = false;
                 return 0;
             }

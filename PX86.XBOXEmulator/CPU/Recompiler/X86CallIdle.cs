@@ -19,17 +19,21 @@ namespace PX86.XBOXEmulator.CPU
         internal sealed class CallIdleLoop
         {
             internal uint Head;
-            internal uint[] Pages = [];
-            internal uint[] Translations = [];
+            internal readonly List<uint> Pages = new(8), Translations = new(8);
         }
 
         private const int CallIdlePathLimit = 256, CallIdleStepLimit = 192, CallIdleDepthLimit = 3;
 
+        // The loops of the block being compiled; their objects are used again for the next one.
+        private static readonly Dictionary<uint, CallIdleLoop> callIdleLoops = new(16);
+        private static readonly List<CallIdleLoop> callIdlePool = new(16);
+        private static readonly HashSet<uint> callIdleHeads = new(16), callIdleExits = new(64), ownedBytes = new(4096);
+        private static readonly CallIdleAnalysis callIdleAnalysis = new();
         private static Dictionary<uint, CallIdleLoop>? FindCallIdleLoops(bool tail, out HashSet<uint>? heads, out HashSet<uint>? exits)
         {
             heads = exits = null;
             if (tail) return null;
-            Dictionary<uint, CallIdleLoop>? loops = null;
+            callIdleLoops.Clear(); callIdleHeads.Clear(); callIdleExits.Clear();
             bool linked = false;
             for (int back = 0; back < retainedCount; back++)
             {
@@ -42,26 +46,32 @@ namespace PX86.XBOXEmulator.CPU
                 for (int i = head; i < back; i++) call |= DirectCall(decoded[i].Instruction);
                 if (!call) continue;
                 if (!linked) { LinkSuccessors(); linked = true; }
-                var analysis = new CallIdleAnalysis(head, back);
-                if (!analysis.Run()) continue;
-                var pages = new List<uint>(); var translations = new List<uint>();
+                CallIdleAnalysis analysis = callIdleAnalysis;
+                if (!analysis.Run(head, back)) continue;
+                if (callIdlePool.Count == callIdleLoops.Count) callIdlePool.Add(new());
+                CallIdleLoop loop = callIdlePool[callIdleLoops.Count];
+                loop.Head = headPC; loop.Pages.Clear(); loop.Translations.Clear();
+                bool mapped = true;
                 if (cpu.Paging)
                     foreach (uint page in analysis.Pages)
                     {
                         uint translation = ((uint*)state->TLB)[page];
-                        if ((translation & 1) == 0) { pages = null; break; }
-                        pages.Add(page); translations.Add(translation);
+                        if ((translation & 1) == 0) { mapped = false; break; }
+                        loop.Pages.Add(page); loop.Translations.Add(translation);
                     }
-                if (pages == null || byteCount + analysis.Bytes.Count > sourceBytes.Length) continue;
+                if (!mapped || byteCount + analysis.Bytes.Count > sourceBytes.Length) continue;
                 // The block may be emitted again for the same scan: own each byte once.
-                var owned = new HashSet<uint>(new ReadOnlySpan<uint>(sourceBytes, 0, byteCount).ToArray());
-                foreach (uint physical in analysis.Bytes) if (owned.Add(physical)) sourceBytes[byteCount++] = physical;
-                (loops ??= new())[instructionPC[back]] = new CallIdleLoop { Head = headPC, Pages = pages.ToArray(), Translations = translations.ToArray() };
-                (heads ??= new()).Add(headPC);
-                (exits ??= new()).UnionWith(analysis.Exits);
+                ownedBytes.Clear();
+                for (int i = 0; i < byteCount; i++) ownedBytes.Add(sourceBytes[i]);
+                foreach (uint physical in analysis.Bytes) if (ownedBytes.Add(physical)) sourceBytes[byteCount++] = physical;
+                callIdleLoops[instructionPC[back]] = loop;
+                callIdleHeads.Add(headPC);
+                foreach (uint exit in analysis.Exits) callIdleExits.Add(exit);
             }
-            if (heads != null && exits != null) exits.ExceptWith(heads);
-            return loops;
+            if (callIdleLoops.Count == 0) return null;
+            foreach (uint pc in callIdleHeads) callIdleExits.Remove(pc);
+            heads = callIdleHeads; exits = callIdleExits;
+            return callIdleLoops;
         }
 
         // Graph edges of the scanned block by instruction index (-1: none):
@@ -100,35 +110,45 @@ namespace PX86.XBOXEmulator.CPU
             private sealed class PathState
             {
                 internal readonly Sym[] Reg = new Sym[8];
-                internal readonly List<Sym> Stack = new();
+                internal readonly List<Sym> Stack = new(16);
                 internal uint ReadOrig;
                 internal bool Poisoned, Unbalanced, FlagsSet;
                 internal int ZF = -1, Depth, Steps;
-                internal PathState Clone()
+                internal void CopyFrom(PathState s)
                 {
-                    var c = new PathState { ReadOrig = ReadOrig, Poisoned = Poisoned, Unbalanced = Unbalanced, FlagsSet = FlagsSet, ZF = ZF, Depth = Depth, Steps = Steps };
-                    Array.Copy(Reg, c.Reg, 8); c.Stack.AddRange(Stack);
-                    return c;
+                    ReadOrig = s.ReadOrig; Poisoned = s.Poisoned; Unbalanced = s.Unbalanced; FlagsSet = s.FlagsSet;
+                    ZF = s.ZF; Depth = s.Depth; Steps = s.Steps;
+                    Array.Copy(s.Reg, Reg, 8);
+                    Stack.Clear();
+                    for (int i = 0; i < s.Stack.Count; i++) Stack.Add(s.Stack[i]);
                 }
             }
+            private static readonly PathState initial = new();
+            private readonly List<PathState> states = new(16);
+            private int statesUsed;
+            private PathState Clone(PathState s)
+            {
+                if (statesUsed == states.Count) states.Add(new());
+                PathState copy = states[statesUsed++];
+                copy.CopyFrom(s);
+                return copy;
+            }
 
-            private readonly int head, back;
-            private readonly uint headPC, backPC;
+            private int head, back;
+            private uint headPC, backPC;
             private readonly Dictionary<uint, Assembly.ICacheEntry> routine = new();
             internal readonly HashSet<uint> Pages = new(), Exits = new();
             internal readonly List<uint> Bytes = new();
             private int paths;
 
-            internal CallIdleAnalysis(int head, int back)
+            internal bool Run(int head, int back)
             {
                 this.head = head; this.back = back;
                 headPC = instructionPC[head]; backPC = instructionPC[back];
-            }
-
-            internal bool Run()
-            {
+                routine.Clear(); Pages.Clear(); Exits.Clear(); Bytes.Clear();
+                paths = statesUsed = 0;
                 if (!LoopBody()) return false;
-                var start = new PathState();
+                PathState start = Clone(initial);
                 for (int r = 0; r < 8; r++) start.Reg[r] = new Sym(Kind.Orig, (uint)r);
                 return Explore(headPC, start);
             }
@@ -240,8 +260,8 @@ namespace PX86.XBOXEmulator.CPU
                             int decided = condition is 4 or 5 && s.ZF >= 0 ? ((s.ZF == 1) == (condition == 4) ? 1 : 0) : -1;
                             if (decided != 0)
                             {
-                                if (loopEdge) { if (!Complete(s.Clone())) return false; }
-                                else if (!Explore(target, s.Clone())) return false;
+                                if (loopEdge) { if (!Complete(Clone(s))) return false; }
+                                else if (!Explore(target, Clone(s))) return false;
                             }
                             if (decided == 1) return true;
                             pc = next; continue;

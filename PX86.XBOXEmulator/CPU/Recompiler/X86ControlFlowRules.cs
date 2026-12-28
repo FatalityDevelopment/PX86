@@ -30,18 +30,18 @@ namespace PX86.XBOXEmulator.CPU
         // changes RAM, which happens only between CPU slices, every further
         // iteration is identical, so the back edge may charge the rest of the
         // slice at once (X64Emitter.PollingSkip). Returns the loads to check.
-        private static Assembly.ICacheEntry[]? PollingLoads(ReadOnlySpan<Assembly.ICacheEntry> body, bool loopsToStart)
+        private static int PollingLoads(ReadOnlySpan<Assembly.ICacheEntry> body, Assembly.ICacheEntry[] result)
         {
-            if (!loopsToStart || body.Length < 2 || body.Length > 12 || body[^1].Index != Op.ASM_JCC) return null;
+            if (body.Length < 2 || body.Length > 12 || body[^1].Index != Op.ASM_JCC) return 0;
             uint written = 0, carried = 0;
             bool flags = false;
             int loads = 0;
             for (int i = 0; i < body.Length - 1; i++)
             {
                 ref readonly Assembly.ICacheEntry op = ref body[i];
-                if (op.Lock != 0 || op.Repeat != 0 || op.WritesMemory != 0 || op.Segment != 0 || op.AddressSize != 32) return null;
+                if (op.Lock != 0 || op.Repeat != 0 || op.WritesMemory != 0 || op.Segment != 0 || op.AddressSize != 32) return 0;
                 bool memory = op.Memory != 0;
-                if (memory && op.HasModRM == 0) return null;
+                if (memory && op.HasModRM == 0) return 0;
                 uint reads = memory ? AddressRegisters(op) : 0, writes = 0;
                 int regRegister = op.Width == 8 ? op.Reg & 3 : op.Reg, rmRegister = op.Width == 8 ? op.Rm & 3 : op.Rm;
                 uint reg = 1u << regRegister, rm = memory ? 0 : 1u << rmRegister;
@@ -50,13 +50,13 @@ namespace PX86.XBOXEmulator.CPU
                 switch (op.Index)
                 {
                     case Op.ASM_NOP:
-                        if (memory) return null;
+                        if (memory) return 0;
                         break;
                     case Op.ASM_MOV when op.Extended == 0:
                         if (code is 0x88 or 0x89 && !memory) { reads |= reg; writes = rm; }
                         else if (code is 0x8A or 0x8B) { reads |= rm; writes = reg; }
                         else if (code is >= 0xB0 and <= 0xBF) writes = 1u << (code < 0xB8 ? code & 3 : code & 7);
-                        else return null;
+                        else return 0;
                         break;
                     case Op.ASM_MOVZX or Op.ASM_MOVSX:
                         // A register source may be AH-BH: count both encodings as read.
@@ -66,11 +66,11 @@ namespace PX86.XBOXEmulator.CPU
                     case Op.ASM_ADD or Op.ASM_SUB or Op.ASM_AND or Op.ASM_OR or Op.ASM_XOR or Op.ASM_CMP or Op.ASM_TEST:
                         flags = true;
                         bool compare = op.Index is Op.ASM_CMP or Op.ASM_TEST;
-                        if (op.Extended != 0) return null;
+                        if (op.Extended != 0) return 0;
                         if (code is 0x80 or 0x81 or 0x83 or 0xF6 or 0xF7) { reads |= rm; if (!compare) writes = rm; }
                         else if (code is 0x84 or 0x85) reads |= reg | rm;
                         else if (code is 0xA8 or 0xA9 || (code & 7) is 4 or 5) { reads |= 1; if (!compare) writes = 1; }
-                        else if ((code & 7) is 0 or 1) { if (memory) return null; reads |= reg | rm; if (!compare) writes = rm; }
+                        else if ((code & 7) is 0 or 1) { if (memory) return 0; reads |= reg | rm; if (!compare) writes = rm; }
                         else if ((code & 7) is 2 or 3)
                         {
                             // XOR/SUB of a register with itself does not read it.
@@ -78,22 +78,21 @@ namespace PX86.XBOXEmulator.CPU
                             if (!idiom) reads |= reg | rm;
                             if (!compare) writes = reg;
                         }
-                        else return null;
+                        else return 0;
                         break;
                     default:
-                        return null;
+                        return 0;
                 }
-                if ((writes & 0x10) != 0) return null; // ESP
+                if ((writes & 0x10) != 0) return 0; // ESP
                 if (partial) reads |= writes; // the untouched bits come from the last iteration
                 carried |= reads & ~written;
                 written |= writes;
                 if (memory) loads++;
             }
-            if (!flags || loads == 0 || (carried & written) != 0) return null;
-            var result = new Assembly.ICacheEntry[loads];
+            if (!flags || loads == 0 || (carried & written) != 0) return 0;
             for (int i = 0, n = 0; i < body.Length - 1; i++)
                 if (body[i].Memory != 0) result[n++] = body[i];
-            return result;
+            return loads;
         }
         // An idle loop: a path from a head instruction back to it through
         // direct jumps and conditional branches whose other edge leaves the
@@ -108,28 +107,33 @@ namespace PX86.XBOXEmulator.CPU
         {
             internal uint Head;
             internal int Count;
-            internal Assembly.ICacheEntry[] Ops = [];
-            internal uint[] PCs = [];
-            internal bool[] StayTaken = []; // per op: a branch stays on the loop when taken
+            internal readonly Assembly.ICacheEntry[] Ops = new Assembly.ICacheEntry[IdlePathLimit];
+            internal readonly bool[] StayTaken = new bool[IdlePathLimit]; // per op: a branch stays on the loop when taken
             internal int InterruptFlag = -1; // IF after an iteration; -1: not changed
             internal bool EnablesInterrupts;
         }
 
+        private const int IdlePathLimit = 24;
+        // The loops of the block being compiled; their objects are used again for the next one.
+        private static readonly Dictionary<uint, IdleLoop> idleLoops = new(16);
+        private static readonly List<IdleLoop> idleLoopPool = new(16);
+        private static readonly List<int> idlePath = new(IdlePathLimit);
+        private static readonly List<bool> idleStayTaken = new(IdlePathLimit);
         private static Dictionary<uint, IdleLoop>? FindIdleLoops(bool tail)
         {
             if (tail) return null;
-            Dictionary<uint, IdleLoop>? loops = null;
+            idleLoops.Clear();
             for (int back = 0; back < retainedCount; back++)
             {
                 ref readonly Assembly.ICacheEntry op = ref decoded[back].Instruction;
                 if (!(op.Index == Op.ASM_JCC || op.Index == Op.ASM_JMP && op.HasModRM == 0)) continue;
                 int head = IndexOf(cpu.BranchPC(instructionPC[back], op));
-                if (head < 0 || !IdleLoopPossible(head, back) || IdleLoopPath(head, back, out List<bool> stayTaken) is not List<int> path) continue;
-                IdleLoop? loop = AnalyzeIdleLoop(path, stayTaken);
-                if (loop == null) continue;
-                (loops ??= new())[instructionPC[back]] = loop;
+                if (head < 0 || !IdleLoopPossible(head, back) || !IdleLoopPath(head, back, idlePath, idleStayTaken)) continue;
+                if (idleLoopPool.Count == idleLoops.Count) idleLoopPool.Add(new());
+                IdleLoop loop = idleLoopPool[idleLoops.Count];
+                if (AnalyzeIdleLoop(idlePath, idleStayTaken, loop)) idleLoops[instructionPC[back]] = loop;
             }
-            return loops;
+            return idleLoops.Count != 0 ? idleLoops : null;
         }
 
         // Every path starts with the instructions up to the first branch, so
@@ -151,11 +155,10 @@ namespace PX86.XBOXEmulator.CPU
         // The path from head to back: direct jumps are followed, each
         // conditional branch stays on the loop by one edge (taken or
         // fallthrough) and its other edge must leave the path.
-        private static List<int>? IdleLoopPath(int head, int back, out List<bool> stayTaken)
+        private static bool IdleLoopPath(int head, int back, List<int> path, List<bool> stayTaken)
         {
-            var path = new List<int>();
-            stayTaken = new List<bool>();
-            if (!IdleLoopSearch(head, back, path, stayTaken)) return null;
+            path.Clear(); stayTaken.Clear();
+            if (!IdleLoopSearch(head, back, path, stayTaken)) return false;
             for (int n = 0; n < path.Count - 1; n++)
             {
                 Assembly.ICacheEntry op = decoded[path[n]].Instruction;
@@ -163,13 +166,13 @@ namespace PX86.XBOXEmulator.CPU
                 uint exit = stayTaken[n] ? cpu.NextPC(instructionPC[path[n]], op.Length) : cpu.BranchPC(instructionPC[path[n]], op);
                 // A second edge to the head is another back edge, not a path
                 // join: the probe leaves at any branch that deviates.
-                foreach (int other in path) if (instructionPC[other] == exit && other != path[0]) return null;
+                foreach (int other in path) if (instructionPC[other] == exit && other != path[0]) return false;
             }
-            return path;
+            return true;
         }
         private static bool IdleLoopSearch(int i, int back, List<int> path, List<bool> stayTaken)
         {
-            if (path.Count >= 24 || path.Contains(i)) return false;
+            if (path.Count >= IdlePathLimit || path.Contains(i)) return false;
             path.Add(i); stayTaken.Add(false);
             if (i == back) return true;
             ref readonly Assembly.ICacheEntry op = ref decoded[i].Instruction;
@@ -192,30 +195,28 @@ namespace PX86.XBOXEmulator.CPU
             return false;
         }
 
-        private static IdleLoop? AnalyzeIdleLoop(List<int> path, List<bool> stayTaken)
+        private static bool AnalyzeIdleLoop(List<int> path, List<bool> stayTaken, IdleLoop loop)
         {
             uint written = 0, carried = 0;
             // clobbered: a load's translation checks ran after the last compare.
             bool flags = false, loads = false, enables = false, clobbered = false;
             int interruptFlag = -1;
-            var ops = new Assembly.ICacheEntry[path.Count];
-            var pcs = new uint[path.Count];
             for (int n = 0; n < path.Count; n++)
             {
                 Assembly.ICacheEntry op = decoded[path[n]].Instruction;
-                ops[n] = op; pcs[n] = instructionPC[path[n]];
-                if (op.Lock != 0 || op.Segment != 0 || op.AddressSize != 32) return null;
+                loop.Ops[n] = op; loop.StayTaken[n] = stayTaken[n];
+                if (op.Lock != 0 || op.Segment != 0 || op.AddressSize != 32) return false;
                 bool memory = op.Memory != 0;
-                if (op.WritesMemory != 0 && op.Index is not (Op.ASM_CMP or Op.ASM_TEST)) return null;
+                if (op.WritesMemory != 0 && op.Index is not (Op.ASM_CMP or Op.ASM_TEST)) return false;
                 switch (op.Index)
                 {
-                    case Op.ASM_JCC: if (!flags || clobbered) return null; continue;
+                    case Op.ASM_JCC: if (!flags || clobbered) return false; continue;
                     case Op.ASM_JMP: continue;
                     case Op.ASM_STI: interruptFlag = 1; enables = true; continue;
                     case Op.ASM_CLI: interruptFlag = 0; continue;
                     case Op.ASM_NOP when !memory && op.Opcode == 0x90 && op.Extended == 0 && op.Repeat is 0 or 0xF3: continue;
                 }
-                if (op.Repeat != 0) return null;
+                if (op.Repeat != 0) return false;
                 uint reads = memory ? AddressRegisters(op) : 0, writes = 0;
                 int regRegister = op.Width == 8 ? op.Reg & 3 : op.Reg, rmRegister = op.Width == 8 ? op.Rm & 3 : op.Rm;
                 uint reg = 1u << regRegister, rm = memory ? 0 : 1u << rmRegister;
@@ -228,7 +229,7 @@ namespace PX86.XBOXEmulator.CPU
                         if (code is 0x80 or 0x81 or 0x83 or 0xF6 or 0xF7) reads |= rm;
                         else if (code is 0x38 or 0x39 or 0x3A or 0x3B or 0x84 or 0x85) reads |= reg | rm;
                         else if (code is 0x3C or 0x3D or 0xA8 or 0xA9) reads |= 1;
-                        else return null;
+                        else return false;
                         partial = false;
                         break;
                     case Op.ASM_MOV when op.Extended == 0:
@@ -236,16 +237,16 @@ namespace PX86.XBOXEmulator.CPU
                         else if (code is 0x8A or 0x8B) { reads |= rm; writes = reg; }
                         else if (code is >= 0xB0 and <= 0xBF) writes = 1u << (code < 0xB8 ? code & 3 : code & 7);
                         else if (code is 0xA0 or 0xA1 && memory) writes = 1; // AL/EAX from an absolute address
-                        else return null;
+                        else return false;
                         break;
                     case Op.ASM_MOVZX when op.OperandSize == 32:
                         reads |= memory ? 0 : 1u << op.Rm | 1u << (op.Rm & 3);
                         writes = 1u << op.Reg; partial = false;
                         break;
                     default:
-                        return null;
+                        return false;
                 }
-                if ((writes & 0x10) != 0) return null; // ESP
+                if ((writes & 0x10) != 0) return false; // ESP
                 if (partial) reads |= writes;
                 carried |= reads & ~written;
                 written |= writes;
@@ -253,9 +254,10 @@ namespace PX86.XBOXEmulator.CPU
                 if (op.Index is Op.ASM_CMP or Op.ASM_TEST) clobbered = false;
                 else if (memory) clobbered = true;
             }
-            if (!loads && !enables || (carried & written) != 0) return null;
-            return new IdleLoop { Head = pcs[0], Count = path.Count, Ops = ops, PCs = pcs, StayTaken = stayTaken.ToArray(),
-                InterruptFlag = interruptFlag, EnablesInterrupts = enables };
+            if (!loads && !enables || (carried & written) != 0) return false;
+            loop.Head = instructionPC[path[0]]; loop.Count = path.Count;
+            loop.InterruptFlag = interruptFlag; loop.EnablesInterrupts = enables;
+            return true;
         }
 
         private static uint AddressRegisters(in Assembly.ICacheEntry op)

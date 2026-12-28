@@ -22,6 +22,7 @@ namespace PX86
         {
             if (!settingsOpen || settingsUI == null) return;
             if (liveOverlay == 0 && settingsUI.PollInGameSettings()) InvalidateRect(settingsWindow, IntPtr.Zero, false);
+            if (liveOverlay == CheatCodesOverlay && settingsUI.PollInGameCheats()) InvalidateRect(settingsWindow, IntPtr.Zero, false);
             if (liveOverlay != GoLiveOverlay) return;
             bool changed = settingsUI.GoLive.Poll();
             if (settingsUI.GoLive.Destination is StreamDestination destination)

@@ -39,7 +39,7 @@ namespace PX86.XBOXEmulator.CPU
 
         // Below the reserve a compile first resets the code cache, like a full arena.
         private static bool JitPoolsLow() =>
-            headsUsed > MemoryLayout.JIT_HEAD_CAPACITY - HeadReserve || MemoryLayout.JIT_OWNER_BYTES - ownerUsed < OwnerReserve;
+            headsUsed > MemoryLayout.JIT_HEAD_CAPACITY - HeadReserve || MemoryLayout.JIT_OWNER_BYTES - ownerUsed < OwnerReserve || SectionPoolsLow();
 
         private static JitCacheEntry* CacheEntry(uint physical)
         {

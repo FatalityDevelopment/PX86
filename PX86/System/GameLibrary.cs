@@ -10,12 +10,10 @@ namespace PX86
 {
     public class GameLibrary
     {
-        private const byte GameFileType = 0x11;
         private const int MaxEntries = 100_000;
         private const int MaxTextBytes = 1024 * 1024;
         private const int MaxArtworkBytes = 32 * 1024 * 1024;
 
-        private static readonly byte[] FileMagic = Encoding.ASCII.GetBytes(".px86");
         private readonly byte? expectedConsoleType;
 
         private struct LibraryHeader
@@ -23,9 +21,7 @@ namespace PX86
             // .px86
             public byte[] magic;
 
-            // File Type:
-            //      11 = Game Library
-            public byte FileType;
+            public PX86FileType FileType;
 
             // Console Type:
             //      00 = Playstation 1
@@ -429,8 +425,7 @@ namespace PX86
                 using (FileStream stream = new(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 using (BinaryWriter writer = new(stream, Encoding.UTF8))
                 {
-                    writer.Write(FileMagic);
-                    writer.Write(GameFileType);
+                    PX86File.WriteHeader(writer, PX86FileType.GameLibrary);
                     writer.Write(dbHeader.ConsoleType);
                     writer.Write((uint)entries.Length);
 
@@ -472,8 +467,8 @@ namespace PX86
                 }
                 libraryPath = path;
 
-                dbHeader.magic = FileMagic;
-                dbHeader.FileType = GameFileType;
+                dbHeader.magic = PX86File.Magic;
+                dbHeader.FileType = PX86FileType.GameLibrary;
                 dbHeader.EntryCount = (uint)(Games?.Length ?? 0);
                 dbHeader.EntryList = offsets;
                 return true;
@@ -524,8 +519,7 @@ namespace PX86
             {
                 using FileStream stream = new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
                 using BinaryReader reader = new(stream, Encoding.UTF8, leaveOpen: true);
-                if (stream.Length < 11 || !reader.ReadBytes(5).AsSpan().SequenceEqual(FileMagic) ||
-                    reader.ReadByte() != GameFileType) return false;
+                if (stream.Length < 11 || !PX86File.ReadHeader(reader, PX86FileType.GameLibrary)) return false;
                 byte consoleType = reader.ReadByte();
                 if (expectedConsoleType.HasValue && consoleType != expectedConsoleType.Value) return false;
                 uint count = reader.ReadUInt32();
@@ -610,9 +604,8 @@ namespace PX86
                 using BinaryReader reader = new(stream, Encoding.UTF8);
 
                 // Header: magic (5), type (1), console type (1), count (4), offsets.
-                if (stream.Length < 11 || !reader.ReadBytes(5).AsSpan().SequenceEqual(FileMagic)) return -1;
+                if (stream.Length < 11 || !PX86File.ReadHeader(reader, PX86FileType.GameLibrary)) return -1;
                 if (stream.Length > uint.MaxValue) return -1;
-                if (reader.ReadByte() != GameFileType) return -1;
 
                 byte consoleType = reader.ReadByte();
                 if (expectedConsoleType.HasValue && consoleType != expectedConsoleType.Value) return -1;
@@ -654,8 +647,8 @@ namespace PX86
                 }
                 Games = loaded;
                 libraryPath = path;
-                dbHeader.magic = FileMagic;
-                dbHeader.FileType = GameFileType;
+                dbHeader.magic = PX86File.Magic;
+                dbHeader.FileType = PX86FileType.GameLibrary;
                 dbHeader.ConsoleType = consoleType;
                 dbHeader.EntryCount = count;
                 dbHeader.EntryList = offsets;

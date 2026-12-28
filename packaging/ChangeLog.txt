@@ -6,7 +6,44 @@ https://px86.net/
  VERSION 1.0.2a
 ================================================================================
 
+ADDED
+
+  General
+    - Cheat Codes: a new page in the library, under Game Settings, and in the
+      side panel during a game. Every game can have any number of code lists.
+      Choose which list is in use and turn its codes on and off, also while the
+      game runs.
+    - Lists and codes can be added, edited, renamed, moved, copied and deleted.
+      CLB, PCF and text files can be imported.
+    - Code lists are CLB files (Code List Binary) in the console's Cheats
+      folder, one for each list. A list copied into Cheats/Lists shows up on
+      the page by itself.
+    - The page opens on the selected game. Another game can be chosen at the
+      top, or All for the lists of every game of the console.
+    - Search Online finds a game's codes on CheatArchives.net. A code set can be
+      opened to see each code with its author, its data and its OFF code.
+      Chosen codes are collected in a cart and then added to a list, or to a
+      new one.
+    - Every code that was found is kept in a code library for its game, so it
+      is still there when the site cannot be reached.
+    - A code can have an OFF code, which runs once when the code is turned off
+      during a game.
+    - Codes for GameShark (PlayStation 1), CodeBreaker (Game Boy Advance),
+      Action Replay (Nintendo DS, from the online search) and Genesis RAM codes
+      work as they are.
+
+  Debugger
+    - The registers of the selected line each get a color of their own, which
+      marks them in the rest of the code and in the register list too.
+
+
 CHANGED
+
+  General
+    - The page for a game's cheats and patches is now called Patches, since
+      cheat codes have a page of their own.
+    - PCF files hold their codes as binary data instead of text. PCF files made
+      by 1.0.1a or older are not read.
 
   PlayStation 2
     - The main processor's recompiler produces shorter code: 3 to 5% fewer
@@ -86,10 +123,33 @@ FIXED
     - Recordings now show their length in Explorer and in video players.
 
   Xbox
+    - Games stuttered at random. The recompilers of the main and sound
+      processors used new memory for every piece of code, and cleaning it up
+      stopped the game. They now use the same memory again.
+    - Short hitches when the console's clock or settings were saved during
+      play, and one shortly after every start.
     - Some games did not find any controller when they were started with the
       Xbox BIOS that comes with PX86.
+    - Thin spikes shot out of weapons and other models close to the camera
+      for a single picture.
+    - Next Frame in the debugger showed black instead of the next picture,
+      and the screen flashed black when a paused game went on.
+    - Scopes, crosshairs, radars and weapon displays were missing in games
+      that draw them at the greatest depth.
+    - Dotted dark or bright lines flickered on characters, walls and weapons
+      where two sides of a reflection or light texture meet.
+    - The sound processor's recompiler could go wrong at the end of a sound
+      frame and with unusually nested loops.
     - Two rarely used sound processor instructions gave wrong results, and so
       could loops that ended with a long instruction.
+
+  Debugger
+    - Long instructions were cut off beside the registers. The code column now
+      always has room for the longest instruction of each processor, and the
+      window cannot be made narrower than that.
+    - Some instructions of the PlayStation 2 vector units showed a stray word.
+    - Register lists of the ARM processors are shown as ranges, and can be typed
+      that way for the Dreamcast's sound processor too.
 
 
 ================================================================================

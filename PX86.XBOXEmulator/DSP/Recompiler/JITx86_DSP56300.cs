@@ -12,7 +12,9 @@ public sealed unsafe partial class DSP
     private int used, firstBlock, committed, dispatch, tail, exit, miss;
     private nint* entries;
     private Owner** owners;
-    private readonly List<nint> allocations = new();
+    private Owner* ownerNodes, freeOwner;
+    private int usedOwners;
+    private JITx86_DSP56300.Compiler? compiler;
     internal bool NativeDMARequested => nativeContext->DMARequested != 0;
     internal void CompleteNativeDMA() => nativeContext->DMARequested = 0;
 
@@ -39,8 +41,8 @@ public sealed unsafe partial class DSP
         if (entries == null) return;
         NativeMemory.Clear(entries, 4096 * (nuint)sizeof(nint));
         NativeMemory.Clear(owners, 4096 * (nuint)sizeof(nint));
-        foreach (nint p in allocations) NativeMemory.Free((void*)p);
-        allocations.Clear(); nativeContext->DMARequested = 0; nativeContext->ProgramVersion++; used = firstBlock;
+        freeOwner = null; usedOwners = 0; nativeContext->DMARequested = 0; nativeContext->ProgramVersion++; used = firstBlock;
+        programReplaced = true;
         Array.Clear(modeMisses);
     }
 
@@ -60,6 +62,22 @@ public sealed unsafe partial class DSP
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct Owner { public Owner* Next; public nint* Entry; public nint Code; }
+
+    // More than every block of a program needs; reused as blocks go.
+    private const int OwnerCount = 1 << 17;
+    private void AddOwner(uint word, nint* entry, nint code)
+    {
+        for (Owner** link = &owners[word]; *link != null;)
+        {
+            Owner* old = *link;
+            if (*old->Entry == old->Code && old->Entry != entry) { link = &old->Next; continue; }
+            *link = old->Next; old->Next = freeOwner; freeOwner = old;
+        }
+        Owner* node = freeOwner;
+        if (node != null) freeOwner = node->Next; else node = ownerNodes + usedOwners++;
+        node->Next = owners[word]; node->Entry = entry; node->Code = code;
+        owners[word] = node;
+    }
 
     // Static compiler; the processor owns its executable arena, cache and entry point.
     private static partial class JITx86_DSP56300
@@ -101,6 +119,9 @@ public sealed unsafe partial class DSP
                 return Error(dsp, "executable arena allocation failed.");
             dsp.entries = (nint*)NativeMemory.AllocZeroed(4096, (nuint)sizeof(nint));
             dsp.owners = (Owner**)NativeMemory.AllocZeroed(4096, (nuint)sizeof(nint));
+            dsp.ownerNodes = (Owner*)NativeMemory.AllocZeroed(OwnerCount, (nuint)sizeof(Owner));
+            dsp.freeOwner = null; dsp.usedOwners = 0;
+            dsp.compiler = new(dsp);
             dsp.nativeContext = (NativeContext*)NativeMemory.AllocZeroed((nuint)sizeof(NativeContext));
             fixed (RuntimeState* runtime = dsp.runtime)
             fixed (uint* pcStack = dsp.stackPC, srStack = dsp.stackSR)
@@ -112,7 +133,8 @@ public sealed unsafe partial class DSP
                     DMARegisters = dsp.apu.DSPDMARegisters(dsp),
                     Unit = dsp.Global ? 0 : 1 };
             }
-            X64DSPEmitter e = new(0);
+            X64DSPEmitter e = dsp.compiler.Emitter;
+            e.Restart(0);
             e.Enter((long)(nint)dsp.nativeContext);
             dsp.dispatch = e.Here; e.Dispatch(-1, -2, -3);
             dsp.tail = e.Here; e.Tail(dsp.dispatch, -2);
@@ -154,8 +176,8 @@ public sealed unsafe partial class DSP
             if (dsp.entries != null) NativeMemory.Free(dsp.entries);
             if (dsp.owners != null) NativeMemory.Free(dsp.owners);
             if (dsp.nativeContext != null) NativeMemory.Free(dsp.nativeContext);
-            foreach (nint p in dsp.allocations) NativeMemory.Free((void*)p);
-            dsp.allocations.Clear();
+            if (dsp.ownerNodes != null) NativeMemory.Free(dsp.ownerNodes);
+            dsp.ownerNodes = dsp.freeOwner = null; dsp.compiler = null;
             if (dsp.Global && ReferenceEquals(gp, dsp)) gp = null;
             if (!dsp.Global && ReferenceEquals(ep, dsp)) ep = null;
             dsp.arena = dsp.unwindTable = 0; dsp.entries = null; dsp.owners = null; dsp.nativeContext = null;

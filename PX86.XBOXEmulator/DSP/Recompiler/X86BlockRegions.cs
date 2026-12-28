@@ -21,7 +21,7 @@ public sealed unsafe partial class DSP
         // overflow flag; X0-Y1 sign-extended; R and N as stored. Modes and
         // linear addressing are checked once, at the block's entry.
         // RAX, RCX and RDX are scratch.
-        private sealed class RegionEmitter
+        internal sealed class RegionEmitter
         {
             private const int Keys = 22, KeyX0 = 2, KeyR0 = 6, KeyN0 = 14;
             private const int Move = 0x8B, Store = 0x89, Add = 0x03, Sub = 0x2B, Compare = 0x3B, Or = 0x0B, And = 0x23, Test = 0x85, Lea = 0x8D, Multiply = 0x1AF;
@@ -30,19 +30,23 @@ public sealed unsafe partial class DSP
             private readonly DSP dsp;
             private readonly X e;
             private readonly List<DecodedOp> ops;
-            private readonly byte[] liveOut;
-            private readonly uint mode;
+            private byte[] liveOut = [];
+            private uint mode;
             private readonly bool[] linear = new bool[8];
             private readonly List<Exit> edges, sideExits;
-            private readonly List<Action> stubs = new();
+            private readonly List<Stub> stubs = new(TraceLimit * 4);
 
             private readonly int[] uses = new int[Keys], range = new int[2];
-            private int[] host = new int[Keys];
+            // One set per run: the stubs are emitted after the last one.
+            private readonly int[][] hostSets = new int[TraceLimit + 2][];
+            private readonly int[] before = new int[Keys], pool = new int[7];
+            private int hostSet;
+            private int[] host = [];
             private uint loaded, dirty, written;
             private bool usesY, borrowedY, looping, fused;
             private int at, regionEnd;
             // Accumulators each instruction of the run writes, from the first pass.
-            private readonly byte[] changes;
+            private readonly byte[] changes = new byte[TraceLimit];
             // In a loop, N, Z, U and E of the held accumulator that are only
             // needed after the last turn are written on the ways out.
             private int waiting = -1, waitingCodes;
@@ -53,10 +57,18 @@ public sealed unsafe partial class DSP
             internal bool LoopForm { get; private set; }
             internal bool UsesDeadFlags { get; private set; }
 
-            internal RegionEmitter(DSP dsp, X e, List<DecodedOp> ops, byte[] liveOut, List<Exit> edges, List<Exit> sideExits, ulong writtenRegisters)
+            internal RegionEmitter(DSP dsp, X e, List<DecodedOp> ops, List<Exit> edges, List<Exit> sideExits)
             {
-                this.dsp = dsp; this.e = e; this.ops = ops; this.liveOut = liveOut; this.edges = edges; this.sideExits = sideExits;
-                mode = dsp.Reg[SR] & ModeBits; changes = new byte[ops.Count];
+                this.dsp = dsp; this.e = e; this.ops = ops; this.edges = edges; this.sideExits = sideExits;
+                for (int i = 0; i < hostSets.Length; i++) hostSets[i] = new int[Keys];
+            }
+
+            internal void Start(byte[] liveOut, ulong writtenRegisters)
+            {
+                this.liveOut = liveOut; stubs.Clear(); hostSet = 0;
+                UsesModes = LoopForm = UsesDeadFlags = false; UsedLinear = 0;
+                waitingCodes = 0; borrowedY = looping = false;
+                mode = dsp.Reg[SR] & ModeBits;
                 for (int i = 0; i < 8; i++) linear[i] = dsp.Reg[M0 + i] == Word && (writtenRegisters >> (M0 + i) & 1) == 0;
             }
 
@@ -84,7 +96,7 @@ public sealed unsafe partial class DSP
             {
                 var mark = e.Mark();
                 int edgeCount = edges.Count, exitCount = sideExits.Count, stubCount = stubs.Count;
-                Array.Clear(uses); host = new int[Keys]; Array.Fill(host, -1); host[0] = X.R15; host[1] = X.RDI;
+                Array.Clear(uses); host = hostSets[0]; Array.Fill(host, -1); host[0] = X.R15; host[1] = X.RDI;
                 usesY = false; written = 0; borrowedY = looping = false; regionEnd = ops.Count;
                 Begin();
                 int end = start;
@@ -94,7 +106,7 @@ public sealed unsafe partial class DSP
                     at = end;
                     var instruction = e.Mark();
                     var keep = (loaded, dirty, written, usesY, UsesModes, UsedLinear);
-                    int[] before = (int[])uses.Clone();
+                    uses.CopyTo(before, 0);
                     written = 0;
                     bool supported = Instruction();
                     changes[end] = (byte)(written & 3); written |= keep.written;
@@ -139,18 +151,18 @@ public sealed unsafe partial class DSP
                 return end;
             }
 
-            internal void EmitStubs() { for (int i = 0; i < stubs.Count; i++) stubs[i](); }
+            internal void EmitStubs() { for (int i = 0; i < stubs.Count; i++) EmitStub(stubs[i]); }
 
             private void Begin() { loaded = dirty = 0; range[0] = range[1] = 56; fused = leaves = false; waiting = -1; }
 
             private void Allocate()
             {
-                host = new int[Keys]; Array.Fill(host, -1);
-                var pool = new List<int> { X.R15, X.RDI, X.R8, X.R9, X.R10, X.R11 };
-                if (!usesY) pool.Add(X.RSI);
+                host = hostSets[++hostSet]; Array.Fill(host, -1);
+                pool[0] = X.R15; pool[1] = X.RDI; pool[2] = X.R8; pool[3] = X.R9; pool[4] = X.R10; pool[5] = X.R11; pool[6] = X.RSI;
+                int available = usesY ? 6 : 7;
                 int next = 0;
                 for (int k = 0; k < 2; k++) if (uses[k] != 0) host[k] = pool[next++];
-                while (next < pool.Count)
+                while (next < available)
                 {
                     int best = -1;
                     for (int k = 2; k < Keys; k++)
@@ -250,18 +262,104 @@ public sealed unsafe partial class DSP
                 if (borrowedY) e.OpMem(Move, X.RSI, X.RBX, 0x18, true);
             }
             // Code for a rare case, after the block, with this run's registers.
-            private void Later(Action body)
+            private enum StubKind : byte { Limit, LimitWord, Wrapped, OutOfRange, Compare, Tie, Read, Write, Round, Leave }
+            private struct Stub
             {
-                int[] hosts = host; bool borrowed = borrowedY;
-                stubs.Add(() => { host = hosts; borrowedY = borrowed; body(); });
+                public StubKind Kind;
+                public bool Borrowed;
+                public int[] Hosts;
+                public int Site, Back, Register, Source, Codes;
+                public long High, Low;
+                // Memory accesses
+                public Place Place;
+                public int Limit, Next, Fault, Key;
+                public uint Loaded;
+                // Rounding
+                public int Sum, Done;
+                // Leaving the run
+                public uint Dirty;
+                public int Waiting, WaitingCodes, Count;
+                public DecodedOp Op;
+            }
+            private void Later(Stub stub)
+            {
+                stub.Hosts = host; stub.Borrowed = borrowedY;
+                stubs.Add(stub);
             }
             // Leaves the run from a stub with the registers as they are here.
-            private Action Leave()
+            private void Leaving(ref Stub stub)
             {
-                uint held = dirty;
-                int source = waiting, codes = waitingCodes;
+                stub.Dirty = dirty; stub.Waiting = waiting; stub.WaitingCodes = waitingCodes; stub.Op = ops[at]; stub.Count = at + 1;
                 leaves = true;
-                return () => { if (source >= 0) ValueCodes(host[source], codes); dirty = held; Flush(); };
+            }
+            private void Leave(in Stub stub)
+            {
+                if (stub.Waiting >= 0) ValueCodes(host[stub.Waiting], stub.WaitingCodes);
+                dirty = stub.Dirty; Flush();
+            }
+            private void EmitStub(in Stub s)
+            {
+                host = s.Hosts; borrowedY = s.Borrowed;
+                int h = s.Register;
+                if (s.Kind != StubKind.Round) e.Patch(s.Site);
+                switch (s.Kind)
+                {
+                    case StubKind.Limit: SetLimit(s.Codes); break;
+                    case StubKind.LimitWord:
+                        SetLimit();
+                        e.Op(Test, X.RCX, X.RCX, false);
+                        e.MoveImm(X.RCX, 0x7FFFFF);
+                        int positive = e.BranchIf(NotSign);
+                        e.MoveImm(X.RCX, 0xFF800000);
+                        e.Patch(positive);
+                        break;
+                    // The wrapped sign is the opposite of the true one.
+                    case StubKind.Wrapped: case StubKind.OutOfRange:
+                        SetLimit(s.Codes); e.Op(Test, h, h); e.MoveImm(h, s.High);
+                        int kept = e.BranchIf(s.Kind == StubKind.Wrapped ? Sign : NotSign); e.MoveImm(h, s.Low); e.Patch(kept);
+                        break;
+                    case StubKind.Compare: SetLimit(); e.Op(Compare, h, s.Source); break;
+                    case StubKind.Tie: e.ClearBit(h, 32); break;
+                    case StubKind.Read:
+                        if (s.Place.Mode == Displaced) e.OpImm(4, X.RAX, Word, false);
+                        if (s.Place.Space == 0) e.ReadX(s.Limit, dsp.mixLength, s.Next, s.Fault); else e.ReadMemY(s.Limit, s.Fault);
+                        e.Op(Move, h, X.RAX, false);
+                        if (host[s.Key] >= 0) FinishWord(s.Key);
+                        break;
+                    case StubKind.Write:
+                        if (s.Place.Mode == Displaced) e.OpImm(4, X.RAX, Word, false);
+                        e.OpMem(Store, X.RCX, X.RSP, 40);
+                        if (s.Place.Space == 0) e.WriteX(s.Limit, dsp.mixLength, 40, s.Next, s.Fault); else e.WriteMemY(s.Limit, 40, s.Fault);
+                        loaded = s.Loaded;
+                        Update(s.Place, false);
+                        if (s.Place.Space != 0) break;
+                        e.OpMemImm(7, X.RBX, 0x6C, 0);
+                        e.Patch(e.BranchIf(Equal), s.Back);
+                        Leave(s);
+                        edges.Add(new(s.Count, s.Op.PC, s.Op.End, e.Branch(), s.Op.Next));
+                        return;
+                    case StubKind.Round:
+                        if (s.Sum >= 0)
+                        {
+                            e.Patch(s.Sum);
+                            e.OpImm(5, h, int.MinValue, true);
+                            e.Patch(e.BranchIf(Overflow), s.Back);
+                        }
+                        e.Patch(s.Site);
+                        SetLimit(s.Codes);
+                        if (Saturating)
+                        {
+                            e.Op(Test, h, h); e.MoveImm(h, s.High);
+                            int above = e.BranchIf(Sign); e.MoveImm(h, s.Low); e.Patch(above);
+                        }
+                        e.Patch(e.Branch(), Saturating ? s.Done : s.Back);
+                        return;
+                    case StubKind.Leave:
+                        Leave(s);
+                        sideExits.Add(new(s.Count, s.Op.PC, s.Op.End, e.Branch(), s.Op.Inline.Target));
+                        return;
+                }
+                e.Patch(e.Branch(), s.Back);
             }
 
             private int Read(int k, int scratch)
@@ -276,11 +374,12 @@ public sealed unsafe partial class DSP
             private int Replace(int n) { uses[n]++; Written(n); return host[n]; }
 
             // The stub returns to the position after this call.
-            private void StubBack(int condition, Action body)
+            private void StubBack(int condition, Stub stub)
             {
-                int site = e.BranchIf(condition), back = e.Here;
-                Later(() => { e.Patch(site); body(); e.Patch(e.Branch(), back); });
+                stub.Site = e.BranchIf(condition); stub.Back = e.Here;
+                Later(stub);
             }
+            private void LimitOn(int condition, int codes = 0x40) => StubBack(condition, new() { Kind = StubKind.Limit, Codes = codes });
             private void SetLimit(int bits = 0x40) => e.OpMemImm(1, X.R12, SR * 4, bits);
             // Codes an overflow stub sets: L, and V when a later instruction
             // reads it. V is cleared here, before the operation.
@@ -300,15 +399,7 @@ public sealed unsafe partial class DSP
                 if (range[n] <= 48) return;
                 e.OpMem(Lea, X.RDX, X.RCX, 0x800000);
                 e.OpImm(7, X.RDX, 0x1000000, false);
-                StubBack(AboveEqual, () =>
-                {
-                    SetLimit();
-                    e.Op(Test, X.RCX, X.RCX, false);
-                    e.MoveImm(X.RCX, 0x7FFFFF);
-                    int positive = e.BranchIf(NotSign);
-                    e.MoveImm(X.RCX, 0xFF800000);
-                    e.Patch(positive);
-                });
+                StubBack(AboveEqual, new() { Kind = StubKind.LimitWord });
             }
             // 24-bit value of a register in ECX.
             private bool ReadWord(uint reg)
@@ -456,8 +547,7 @@ public sealed unsafe partial class DSP
                     return true;
                 }
                 if (p.Mode <= 3 && (k == KeyR0 + p.R || k == KeyN0 + p.R)) return false;
-                Place place = p;
-                int limit = Limit(p.Space), next = (int)ops[at].End + 1, fault = -10000 - at;
+                int limit = Limit(p.Space);
                 Index(p);
                 e.OpImm(7, X.RAX, limit, false);
                 int slow = e.BranchIf(AboveEqual);
@@ -466,15 +556,7 @@ public sealed unsafe partial class DSP
                 if (host[k] >= 0) FinishWord(k);
                 uses[k]++; Written(k);
                 int back = e.Here;
-                Later(() =>
-                {
-                    e.Patch(slow);
-                    if (place.Mode == Displaced) e.OpImm(4, X.RAX, Word, false);
-                    if (place.Space == 0) e.ReadX(limit, dsp.mixLength, next, fault); else e.ReadMemY(limit, fault);
-                    e.Op(Move, h, X.RAX, false);
-                    if (host[k] >= 0) FinishWord(k);
-                    e.Patch(e.Branch(), back);
-                });
+                Later(new() { Kind = StubKind.Read, Site = slow, Back = back, Register = h, Key = k, Place = p, Limit = limit, Next = (int)ops[at].End + 1, Fault = -10000 - at });
                 if (host[k] < 0) { e.OpImm(4, X.RCX, Word, false); e.OpMem(Store, X.RCX, X.R12, Offset(k)); }
                 if (k < 2) range[k] = 48;
                 Update(p, true);
@@ -500,8 +582,7 @@ public sealed unsafe partial class DSP
                     return true;
                 }
                 if (!ReadWord(reg)) return false;
-                Place place = p;
-                int limit = Limit(p.Space), next = (int)ops[at].End + 1, fault = -10000 - at, index = at;
+                int limit = Limit(p.Space);
                 Index(p);
                 e.OpImm(7, X.RAX, limit, false);
                 int slow = e.BranchIf(AboveEqual);
@@ -509,25 +590,9 @@ public sealed unsafe partial class DSP
                 e.OpIndexed(Store, X.RCX, to);
                 Update(p, true);
                 int back = e.Here;
-                Action leave = Leave();
-                DecodedOp op = ops[at];
-                Later(() =>
-                {
-                    e.Patch(slow);
-                    if (place.Mode == Displaced) e.OpImm(4, X.RAX, Word, false);
-                    e.OpMem(Store, X.RCX, X.RSP, 40);
-                    if (place.Space == 0) e.WriteX(limit, dsp.mixLength, 40, next, fault); else e.WriteMemY(limit, 40, fault);
-                    loaded = loadedHere;
-                    Update(place, false);
-                    if (place.Space == 0)
-                    {
-                        e.OpMemImm(7, X.RBX, 0x6C, 0);
-                        e.Patch(e.BranchIf(Equal), back);
-                        leave();
-                        edges.Add(new(index + 1, op.PC, op.End, e.Branch(), op.Next));
-                    }
-                    else e.Patch(e.Branch(), back);
-                });
+                Stub stub = new() { Kind = StubKind.Write, Site = slow, Back = back, Place = p, Limit = limit, Next = (int)ops[at].End + 1, Fault = -10000 - at, Loaded = loadedHere };
+                Leaving(ref stub);
+                Later(stub);
                 return true;
             }
 
@@ -560,7 +625,7 @@ public sealed unsafe partial class DSP
                 {
                     if ((live & 1) != 0) e.Op(0x192, 0, X.RCX, false);
                     if ((live & 2) != 0) e.Op(0x190, 0, X.RAX, false);
-                    if (mayOverflow) StubBack(Overflow, () => SetLimit());
+                    if (mayOverflow) LimitOn(Overflow);
                 }
                 if (live == 0) return;
                 // E and U depend on the scaling mode.
@@ -633,21 +698,12 @@ public sealed unsafe partial class DSP
                 int h = host[n];
                 long high = rounded ? 0x7FFFFF00000000L : 0x7FFFFFFFFFFF00L, low = -0x80000000000000L;
                 if (mayOverflow)
-                    StubBack(Overflow, () =>
-                    {
-                        // The wrapped sign is the opposite of the true one.
-                        SetLimit(bits); e.Op(Test, h, h); e.MoveImm(h, high);
-                        int done = e.BranchIf(Sign); e.MoveImm(h, low); e.Patch(done);
-                    });
+                    StubBack(Overflow, new() { Kind = StubKind.Wrapped, Register = h, Codes = bits, High = high, Low = low });
                 if (range[n] > 48)
                 {
                     e.Op(Move, X.RCX, h); e.Shift(7, X.RCX, 32);
                     e.OpMem(Lea, X.RDX, X.RCX, 0x800000); e.OpImm(7, X.RDX, 0x1000000, false);
-                    StubBack(AboveEqual, () =>
-                    {
-                        SetLimit(bits); e.Op(Test, h, h); e.MoveImm(h, high);
-                        int done = e.BranchIf(NotSign); e.MoveImm(h, low); e.Patch(done);
-                    });
+                    StubBack(AboveEqual, new() { Kind = StubKind.OutOfRange, Register = h, Codes = bits, High = high, Low = low });
                 }
                 range[n] = 48;
             }
@@ -666,7 +722,7 @@ public sealed unsafe partial class DSP
                     if (Fusible(live))
                     {
                         e.Op(Compare, h, s);
-                        if (mayOverflow) StubBack(Overflow, () => { SetLimit(); e.Op(Compare, h, s); });
+                        if (mayOverflow) StubBack(Overflow, new() { Kind = StubKind.Compare, Register = h, Source = s });
                         fused = true;
                         return true;
                     }
@@ -726,7 +782,7 @@ public sealed unsafe partial class DSP
                 }
                 if (rounded) Round(d, mayOverflow, codes);
                 else if (Saturating) Rails(d, mayOverflow, false, codes);
-                else if (mayOverflow) StubBack(Overflow, () => SetLimit(codes));
+                else if (mayOverflow) LimitOn(Overflow, codes);
                 Codes(h, live, false, false);
                 return true;
             }
@@ -745,30 +801,14 @@ public sealed unsafe partial class DSP
                 if ((mode & 0x200000) == 0)
                 {
                     e.Op(Test, h, h, false);
-                    StubBack(Equal, () => e.ClearBit(h, 32));
+                    StubBack(Equal, new() { Kind = StubKind.Tie, Register = h });
                 }
                 e.Shift(5, h, 32); e.Shift(4, h, 32);
                 range[d] = Math.Min(range[d] + 1, 56);
                 if (saturating) Rails(d, false, true, codes);
                 int done = e.Here;
                 if (mayOverflow)
-                    Later(() =>
-                    {
-                        if (sum >= 0)
-                        {
-                            e.Patch(sum);
-                            e.OpImm(5, h, int.MinValue, true);
-                            e.Patch(e.BranchIf(Overflow), back);
-                        }
-                        e.Patch(step);
-                        SetLimit(codes);
-                        if (saturating)
-                        {
-                            e.Op(Test, h, h); e.MoveImm(h, High);
-                            int positive = e.BranchIf(Sign); e.MoveImm(h, Low); e.Patch(positive);
-                        }
-                        e.Patch(e.Branch(), saturating ? done : back);
-                    });
+                    Later(new() { Kind = StubKind.Round, Site = step, Back = back, Register = h, Codes = codes, High = High, Low = Low, Sum = sum, Done = done });
             }
 
             private bool ShiftWhole(in ICacheEntry o, bool parallel)
@@ -794,7 +834,7 @@ public sealed unsafe partial class DSP
                     if (mayOverflow)
                     {
                         e.Op(Move, X.RCX, h); e.Shift(7, X.RCX, count); e.Op(Compare, X.RCX, X.RAX);
-                        StubBack(NotEqual, () => SetLimit(codes));
+                        LimitOn(NotEqual, codes);
                     }
                     range[d] = Math.Min(range[d] + count, 56);
                 }
@@ -856,7 +896,7 @@ public sealed unsafe partial class DSP
                         h = Read(d, 0); Written(d); e.NegateHost(h);
                         bool mayOverflow = range[d] >= 56;
                         range[d] = Math.Min(range[d] + 1, 56);
-                        if (Saturating) Rails(d, mayOverflow, false, codes); else if (mayOverflow) StubBack(Overflow, () => SetLimit(codes));
+                        if (Saturating) Rails(d, mayOverflow, false, codes); else if (mayOverflow) LimitOn(Overflow, codes);
                         Codes(h, live, false, false);
                         return true;
                     default: return false;
@@ -871,8 +911,9 @@ public sealed unsafe partial class DSP
                 int site = e.BranchIf(condition), count = at + 1;
                 DecodedOp op = d;
                 if (dirty == 0 && !borrowedY && waiting < 0) { leaves = true; sideExits.Add(new(count, op.PC, op.End, site, op.Inline.Target)); return; }
-                Action leave = Leave();
-                Later(() => { e.Patch(site); leave(); sideExits.Add(new(count, op.PC, op.End, e.Branch(), op.Inline.Target)); });
+                Stub stub = new() { Kind = StubKind.Leave, Site = site };
+                Leaving(ref stub);
+                Later(stub);
             }
 
             private bool ConditionalBranch(in DecodedOp d, bool compared)

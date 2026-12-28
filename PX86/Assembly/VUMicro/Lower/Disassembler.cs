@@ -114,6 +114,7 @@ namespace PX86
                 destStr = destStr.Length > 0 ? "." + destStr : "";
                 ret = ret.Replace(".dest", destStr);
             }
+            ret = ret.Replace("dest", "");
 
             string[] components = { "x", "y", "z", "w" };
             string fsfStr = components[lowerOp.L_FSF];

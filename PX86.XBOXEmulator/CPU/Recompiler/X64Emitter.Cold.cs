@@ -5,23 +5,23 @@ namespace PX86.XBOXEmulator.CPU
 {
     internal sealed unsafe partial class X64Emitter
     {
-        private readonly List<(int At, int Target, bool Relax)> relocations;
+        private readonly List<(int At, int Target, bool Relax)> relocations = new(4096);
         private readonly record struct MemoryFault(int Branch, uint PC, int Retired, int Status);
         private readonly record struct DataRefill(int Branch, int Retry, uint PC, int Retired, bool Write);
-        private readonly List<MemoryFault> coldFaults;
+        private readonly List<MemoryFault> coldFaults = new(256);
         private readonly record struct GuardLines(int Branch, int Resume, uint PC, int Retired, bool Write, int Width);
-        private readonly List<GuardLines> coldGuardLines;
-        private readonly List<DataRefill> coldRefills;
+        private readonly List<GuardLines> coldGuardLines = new(256);
+        private readonly List<DataRefill> coldRefills = new(256);
         private readonly record struct BusOperand(int Branch, int RAMEntry, int After,
             Assembly.ICacheEntry Op, uint PC, int Width, int Retired, bool Continue);
-        private readonly List<BusOperand> coldBus;
+        private readonly List<BusOperand> coldBus = new(256);
         private int pendingColdBus = -1;
         private readonly record struct StringReadOperand(int Branch, int After, uint PC,
             int Width, int Retired, int Register, bool FPActive);
-        private readonly List<StringReadOperand> coldStringReads;
-        private readonly List<(int Branch, uint PC)> coldBudget;
-        private readonly Dictionary<uint, int> budgetExits;
-        private readonly Dictionary<(uint, int, int), int> faultExits;
+        private readonly List<StringReadOperand> coldStringReads = new(64);
+        private readonly List<(int Branch, uint PC)> coldBudget = new(256);
+        private readonly Dictionary<uint, int> budgetExits = new(256);
+        private readonly Dictionary<(uint, int, int), int> faultExits = new(256);
 
         private void EmitColdStringRead(in StringReadOperand operand)
         {
@@ -138,7 +138,7 @@ namespace PX86.XBOXEmulator.CPU
                 Emit(0x4D, 0x03, 0x7C, 0x24, 112); // ADD R15,[R12+CodePages]
                 Emit(0x41, 0xF6, 0x07, guard.Write ? (byte)0x18 : (byte)0x08); // TEST BYTE [R15],flags
                 Patch(Jcc(4), guard.Resume);
-                var hits = new List<int>(4);
+                List<int> hits = Branches();
                 // A wide operand (FXSAVE and the like) may span inner lines: exit.
                 if (guard.Width > 64) hits.Add(Jump());
                 else
@@ -304,9 +304,9 @@ namespace PX86.XBOXEmulator.CPU
         // position of the rel32 field) gives both their order and, through its
         // running population count, how many lie before any position: no
         // comparison sort and no table over every byte of the block.
-        private static ulong[] relocationBits = [];
-        private static int[] relocationRank = [], relocationAt = [], relocationRemoved = [];
-        private static (int At, int Target, bool Relax)[] relocationOrder = [];
+        private static ulong[] relocationBits = new ulong[1 << 14];
+        private static int[] relocationRank = new int[1 << 14], relocationAt = new int[1 << 20], relocationRemoved = new int[(1 << 14) + 1];
+        private static (int At, int Target, bool Relax)[] relocationOrder = new (int, int, bool)[1 << 14];
         internal void CompactBranches()
         {
             int count = relocations.Count;

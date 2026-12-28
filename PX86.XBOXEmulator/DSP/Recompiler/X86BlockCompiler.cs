@@ -9,14 +9,32 @@ public sealed unsafe partial class DSP
 {
     private static partial class JITx86_DSP56300
     {
-        private enum InlineKind : byte { None, Jump, Call, Return, Branch }
-        private readonly record struct InlinePlan(InlineKind Kind, uint Target);
+        internal enum InlineKind : byte { None, Jump, Call, Return, Branch }
+        internal readonly record struct InlinePlan(InlineKind Kind, uint Target);
         // Next: the P address execution continues at after this instruction
         // in its trace (a branch's fallthrough, a jump or call target, the
         // predicted return address).
-        private readonly record struct DecodedOp(ICacheEntry Op, uint PC, uint End, bool ControlsPC, bool Hardware, InlinePlan Inline, uint Next);
-        private readonly record struct Exit(int Count, uint PC, uint End, int Jump, uint Next);
+        internal readonly record struct DecodedOp(ICacheEntry Op, uint PC, uint End, bool ControlsPC, bool Hardware, InlinePlan Inline, uint Next);
+        internal readonly record struct Exit(int Count, uint PC, uint End, int Jump, uint Next);
         private const int TraceLimit = 48, InlineDepth = 4;
+
+        // Everything a compile needs, made once with the recompiler and reused.
+        internal sealed class Compiler
+        {
+            internal readonly X64DSPEmitter Emitter = new(0);
+            internal readonly OpEmitter Op;
+            internal readonly RegionEmitter Regions;
+            internal readonly List<DecodedOp> Decoded = new(TraceLimit);
+            internal readonly List<Exit> Edges = new(TraceLimit * 4), SideExits = new(TraceLimit * 4);
+            internal readonly Stack<uint> Returns = new(InlineDepth);
+            internal readonly HashSet<uint> Seen = new(TraceLimit * 2);
+            internal readonly List<int> SelfSites = new(4), Misses = new(16);
+            internal Compiler(DSP dsp)
+            {
+                Op = new(dsp, Emitter);
+                Regions = new(dsp, Emitter, Decoded, Edges, SideExits);
+            }
+        }
 
         // A trace follows static control flow: an unconditional direct jump
         // or call continues at its target (not one already in the trace, so
@@ -59,22 +77,27 @@ public sealed unsafe partial class DSP
             uint head = dsp.GlobalIndex;
             if (head >= 4096) return ErrorAtPC(dsp, "P-memory address unavailable");
             // Between blocks nothing refers to compiled code but the entry table.
-            if (dsp.used > CodeLimit - CommitSize)
+            if (dsp.used > CodeLimit - CommitSize || dsp.usedOwners > OwnerCount - TraceLimit * 2)
             { int requested=dsp.nativeContext->DMARequested; dsp.ResetNative(); dsp.nativeContext->DMARequested=requested; }
+            if (AnalyzeProgram(dsp) && dsp.entries[head]!=0 && dsp.entryVersions[head]==dsp.nativeContext->ProgramVersion) return 0;
             // Entered for other modes than its block was built for: after a few
             // times this address gets a block that asks for the modes each time.
             long programVersion=dsp.nativeContext->ProgramVersion;
             if (dsp.entries[head]!=0 && dsp.entryVersions[head]==programVersion && dsp.modeMisses[head]<ModeMissLimit) dsp.modeMisses[head]++;
             bool anyMode=dsp.modeMisses[head]>=ModeMissLimit;
-            X64DSPEmitter e = new(dsp.used);
-            List<DecodedOp> decoded = new();
-            List<Exit> edges = new(), sideExits = new();
+            Compiler compiler = dsp.compiler!;
+            X64DSPEmitter e = compiler.Emitter;
+            e.Restart(dsp.used);
+            List<DecodedOp> decoded = compiler.Decoded;
+            List<Exit> edges = compiler.Edges, sideExits = compiler.SideExits;
+            decoded.Clear(); edges.Clear(); sideExits.Clear();
             uint pc=head;
-            byte[] liveOut=CCRLiveOut(dsp);
-            bool[] loopEnds=PossibleLoopEnds(dsp);
+            byte[] liveOut=dsp.ccrLiveOut;
+            bool[] loopEnds=dsp.loopEnds;
             bool programFacts=false;
-            var returns = new Stack<uint>();
-            var seen = new HashSet<uint>();
+            Stack<uint> returns = compiler.Returns;
+            HashSet<uint> seen = compiler.Seen;
+            returns.Clear(); seen.Clear();
             // Prefer the live hardware loop endpoint when building its body.
             // This is a compile-time boundary only: the normal entry guard
             // remains authoritative when LA/REP changes on a later execution.
@@ -101,7 +124,7 @@ public sealed unsafe partial class DSP
                 InlinePlan plan=PlanInline(op,pc,returns,seen);
                 var mark=e.Mark();
                 e.DeadCCR=~liveOut[pc]&AllCCR;
-                OpEmitter emit=new(dsp,e,op,pc,-10000-decoded.Count,decoded.Count==0){Inline=plan};
+                OpEmitter emit=compiler.Op.Start(op,pc,-10000-decoded.Count,decoded.Count==0,plan);
                 if(!emit.Emit())
                 {
                     e.Rollback(mark);
@@ -127,7 +150,8 @@ public sealed unsafe partial class DSP
             bool hardware=false;
             foreach(DecodedOp d in decoded) hardware|=d.Hardware||d.Op.Index is O.ASM_STOP or O.ASM_WAIT;
             long entries=(long)(nint)dsp.entries;
-            var regions=new RegionEmitter(dsp,e,decoded,liveOut,edges,sideExits,written);
+            RegionEmitter regions=compiler.Regions;
+            regions.Start(liveOut,written);
             if(!anyMode)
             {
                 e.Rollback(start); edges.Clear(); sideExits.Clear();
@@ -140,7 +164,7 @@ public sealed unsafe partial class DSP
                     if(next!=emitted){emitted=next;continue;}
                     DecodedOp current=decoded[emitted];
                     e.DeadCCR=~liveOut[current.PC]&AllCCR;
-                    OpEmitter emit=new(dsp,e,current.Op,current.PC,-10000-emitted,emitted==0){Inline=current.Inline};
+                    OpEmitter emit=compiler.Op.Start(current.Op,current.PC,-10000-emitted,emitted==0,current.Inline);
                     if(!emit.Emit())return Error(dsp, "inconsistent emitter");
                     emitted++;
                     if(emit.SideExit>=0) sideExits.Add(new(emitted,current.PC,current.End,emit.SideExit,current.Inline.Kind==InlineKind.Branch?current.Inline.Target:uint.MaxValue));
@@ -151,7 +175,8 @@ public sealed unsafe partial class DSP
                 hardware=last.Hardware && last.ControlsPC || last.Op.Index is O.ASM_STOP or O.ASM_WAIT;
             }
             if(inlineRepeat && !last.ControlsPC)e.SetPC((int)pc);
-            var selfSites=new List<int>();
+            List<int> selfSites=compiler.SelfSites;
+            selfSites.Clear();
             if (inlineRepeat)
                 e.RetireRepeat((int)last.PC, (int)last.End, dsp.used, dsp.tail, dsp.dispatch);
             else
@@ -181,7 +206,7 @@ public sealed unsafe partial class DSP
                     }
                     DecodedOp current=decoded[i];
                     e.DeadCCR=~liveOut[current.PC]&AllCCR;
-                    OpEmitter emit=new(dsp,e,current.Op,current.PC,-20000-i,i==0){Inline=current.Inline};
+                    OpEmitter emit=compiler.Op.Start(current.Op,current.PC,-20000-i,i==0,current.Inline);
                     if(!emit.Emit())return Error(dsp, "inconsistent precise emitter");
                     if(emit.SideExit>=0) sideExits.Add(new(i+1,current.PC,current.End,emit.SideExit,current.Inline.Kind==InlineKind.Branch?current.Inline.Target:uint.MaxValue));
                     if(i!=count-1)
@@ -191,6 +216,7 @@ public sealed unsafe partial class DSP
                         edges.Add(new(i+1,current.PC,current.End,e.Jcc(5),current.Next));
                     }
                 }
+                hardware|=last.Hardware;
                 programFacts|=!loopEnds[last.End];
                 selfSites.Add(e.RetireLinked(count,(int)last.PC,(int)last.End,dsp.tail,dsp.dispatch,hardware,last.ControlsPC?-1:(int)pc,entries,(int)head,
                     loopPossible:loopEnds[last.End]));
@@ -199,7 +225,8 @@ public sealed unsafe partial class DSP
             int entry=e.Here;
             foreach(int site in selfSites) if(site>=0) e.Patch(site,entry);
             // Dead condition codes and possible loop ends: this program version.
-            var misses=new List<int>();
+            List<int> misses=compiler.Misses;
+            misses.Clear();
             if(e.DeadFlagsUsed||programFacts)misses.Add(e.ProgramVersion(programVersion));
             if(!anyMode)regions.EmitGuard(head,last.End,misses);
             if(count>1)
@@ -222,14 +249,12 @@ public sealed unsafe partial class DSP
             if(!Publish(dsp, e)) return Error(dsp, "block publication or arena exhaustion");
             // Every decoded word owns the actual native entry. Writes unpublish
             // the entry itself; normal dispatch has no extra validity guard.
-            var owned=new HashSet<uint>();
+            HashSet<uint> owned=seen;
+            owned.Clear();
             foreach(DecodedOp d in decoded)
                 for(uint word=d.PC;word<=d.End;word++)
                 {
-                    if(!owned.Add(word))continue;
-                    Owner* node=(Owner*)NativeMemory.Alloc((nuint)sizeof(Owner));
-                    node->Next=dsp.owners[word]; node->Entry=dsp.entries+head; node->Code=dsp.arena+entry;
-                    dsp.owners[word]=node; dsp.allocations.Add((nint)node);
+                    if(owned.Add(word))dsp.AddOwner(word,dsp.entries+head,dsp.arena+entry);
                 }
             dsp.entries[head]=dsp.arena+entry;
             dsp.entryVersions[head]=programVersion;
@@ -257,14 +282,14 @@ public sealed unsafe partial class DSP
             return facts;
         }
 
-        private sealed class OpEmitter
+        internal sealed class OpEmitter
         {
             private readonly DSP dsp;
             private readonly X64DSPEmitter e;
-            private readonly ICacheEntry o;
-            private readonly uint pc;
-            private readonly int fault;
-            private readonly bool first;
+            private ICacheEntry o;
+            private uint pc;
+            private int fault;
+            private bool first;
             private int Next => (int)(pc+(uint)o.Width);
             public bool Terminal, ControlsPC, MayTouchHardware;
             public InlinePlan Inline;
@@ -277,8 +302,13 @@ public sealed unsafe partial class DSP
             private static readonly uint[] XRegs=[X0,X1,A,B],YRegs=[Y0,Y1,A,B];
             private static readonly int[] ProductRegs=[X0,Y0,X1,Y1], ConstRegs=[Y1,X0,Y0,X1];
             private static readonly int[] ShiftRegs=[0,0,A1,B1,X0,Y0,X1,Y1];
-            internal OpEmitter(DSP dsp,X64DSPEmitter e,ICacheEntry o,uint pc,int fault,bool first)
-            {this.dsp=dsp;this.e=e;this.o=o;this.pc=pc;this.fault=fault;this.first=first;}
+            internal OpEmitter(DSP dsp,X64DSPEmitter e){this.dsp=dsp;this.e=e;}
+            internal OpEmitter Start(in ICacheEntry o,uint pc,int fault,bool first,InlinePlan inline)
+            {
+                this.o=o;this.pc=pc;this.fault=fault;this.first=first;Inline=inline;
+                Terminal=ControlsPC=MayTouchHardware=Hazard=false;SideExit=-1;Written=0;
+                return this;
+            }
             private void Acc(int n)=>e.ReadAcc((A0+n)*4,(A1+n)*4,(A2+n)*4);
             private void SetAcc(int n)=>e.WriteAcc((A0+n)*4,(A1+n)*4,(A2+n)*4);
             private bool ReadReg(uint r)

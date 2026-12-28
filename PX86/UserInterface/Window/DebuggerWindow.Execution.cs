@@ -149,8 +149,7 @@ namespace PX86
             bool vu = CpuOf(processor) < 0;
             if (vu) processorAssemblyAddress &= ~7UL;
 
-            bool xboxCpu = GameConsole.ActiveType == Consoles.Xbox && processor == 0;
-            int fetch = Math.Min(4096, (AvailableRows + 2) * (xboxCpu ? 15 : 8));
+            int longest = LongestCode(processor), fetch = Math.Min(4096, (AvailableRows + 2) * longest);
             byte[] data = ReadCode(debugger, processorAssemblyAddress, fetch);
             if (data.Length == 0 && processorAssemblyFollowPC)
             {
@@ -163,19 +162,15 @@ namespace PX86
             {
                 ulong address = WrapCode(processorAssemblyAddress + (uint)(pos / unit));
                 string decoded = debugger.Disassemble(processor, data, pos, (uint)address, out int width);
-                int step = Math.Clamp(width, unit, Math.Min(xboxCpu ? 15 : 8, data.Length - pos));
+                int step = Math.Clamp(width, unit, Math.Min(longest, data.Length - pos));
                 processorAssemblyAddresses.Add(address);
-                processorAssemblyLines.Add($"{(uint)address:X8}  {FormatAssemblyValue(data, pos, step).PadRight(CodeColumn(processor, false) - 11)} {decoded}");
+                processorAssemblyLines.Add($"{(uint)address:X8}  {FormatAssemblyValue(data, pos, step).PadRight(CodeColumn(processor, false) - 11)} {decoded.Trim()}");
                 processorCode.Add(decoded.Trim());
                 processorWidths.Add(step);
                 processorMarkers.Add(CodeMarker(CpuOf(processor), address));
                 pos += step;
             }
         }
-
-        // Where the decoded instruction starts in a line, in characters.
-        private static int CodeColumn(int processor, bool memory) =>
-            GameConsole.ActiveType == Consoles.Xbox && processor == 0 ? memory ? 41 : 27 : memory ? 29 : 19;
 
         private ulong WrapCode(ulong address) => GameConsole.ActiveType switch
         {
@@ -253,7 +248,8 @@ namespace PX86
 
         private void PaintProcessorAssembly(IntPtr dc)
         {
-            int width = processorPaneLeft - MemoryTextX - 8;
+            int active = processorAssemblyAddresses.IndexOf(codeHasSelection ? codeSelected : processorPC);
+            MarkRegisters(processor, active >= 0 && processorHasPC ? processorCode[active] : null);
             for (int i = 0; i < processorAssemblyLines.Count && i < AvailableRows; i++)
             {
                 int y = RowTop(i), h = RowBottom(i) - y;
@@ -263,7 +259,7 @@ namespace PX86
                 bool current = processorHasPC && address == processorPC;
                 if (current) Fill(dc, MemoryTextX - 3, y, 3, h - 1, accent);
                 PaintMarker(dc, 17, y, processorMarkers[i]);
-                DrawTextLine(dc, processorAssemblyLines[i], MemoryTextX + 2, y, width, h - 1, current ? ColorAccent : ColorText, monoFont);
+                DrawCode(dc, processor, processorAssemblyLines[i], processorCode[i], MemoryTextX + 2, y, processorPaneLeft - 4, h - 1, current ? ColorAccent : ColorText);
                 Fill(dc, 12, y + h - 1, processorPaneLeft - 13, 1, divider);
             }
         }

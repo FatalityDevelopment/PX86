@@ -14,15 +14,15 @@ namespace PX86.XBOXEmulator.CPU
         // is covered by the translation validated when this block was entered.
         internal uint HeadPC;
         private uint currentPC, currentNext;
-        private readonly List<uint> linkCells;
-        private readonly List<(int At, int Cell, int Offset)> cellReferences;
+        private readonly List<uint> linkCells = new(256);
+        private readonly List<(int At, int Cell, int Offset)> cellReferences = new(1024);
         // Revalidate >= 0: a generation miss at the link starting there; the
         // cell's own target is checked before a full resolve.
-        private readonly List<(int Branch, uint PC, int Cell, int Revalidate)> coldLinks;
+        private readonly List<(int Branch, uint PC, int Cell, int Revalidate)> coldLinks = new(256);
         // Call sites whose continuation is a section of this block.
         internal nint HeadSlot, BlockEntry;
-        private readonly List<(uint ReturnPC, int Section)> returnSites;
-        private readonly List<(int At, int Site)> returnReferences;
+        private readonly List<(uint ReturnPC, int Section)> returnSites = new(128);
+        private readonly List<(int At, int Site)> returnReferences = new(128);
 
         // CALL: push the continuation descriptor (or NullReturn). Host flags
         // must already be saved or dead.

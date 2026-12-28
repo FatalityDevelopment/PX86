@@ -17,6 +17,9 @@ namespace PX86.GameDatabase
             return identified == null ? null : await ResolveGameMetadataAsync(identified, cancellationToken).ConfigureAwait(false);
         }
 
+        // The ID printed on a PlayStation disc, as SLUS-12345, or empty.
+        internal static string DiscSerialOf(string path) => IdentifyGameISO(path)?.Serial ?? string.Empty;
+
         private static GameInfo? IdentifyGameISO(string path)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;

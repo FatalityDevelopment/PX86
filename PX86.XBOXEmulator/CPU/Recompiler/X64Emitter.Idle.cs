@@ -39,12 +39,12 @@ namespace PX86.XBOXEmulator.CPU
             if (CallIdleLoops == null || !CallIdleLoops.TryGetValue(currentPC, out JITx86_x86ia32.CallIdleLoop? loop) || loop.Head != next)
                 return false;
             coldBudget.Add((Jcc(0xE), next)); // JLE: quota spent this iteration
-            var normal = new List<int>();
+            List<int> normal = Branches();
             Emit(0x41, 0x81, 0xBC, 0x24); U32((uint)CPU.CallIdleOffset); U32(next); normal.Add(Jcc(5)); // CMP [R12+mark],head
             TestState(12724, uint.MaxValue); normal.Add(Jcc(5)); // interrupt pending
             TestState(12772, uint.MaxValue); normal.Add(Jcc(5)); // trace pending
             TestState(408, 0x100); normal.Add(Jcc(5));           // TF
-            for (int i = 0; i < loop.Pages.Length; i++)
+            for (int i = 0; i < loop.Pages.Count; i++)
             {
                 // The routine's pages still map where it was analyzed.
                 Emit(0x41, 0x81, 0xBC, 0x24); U32((uint)(CPU.TLBOffset + loop.Pages[i] * 4)); U32(loop.Translations[i]);
@@ -81,10 +81,10 @@ namespace PX86.XBOXEmulator.CPU
             if (IdleLoops == null || !IdleLoops.TryGetValue(currentPC, out JITx86_x86ia32.IdleLoop? loop) ||
                 loop.Head != next || loop.Count is < 2 or > 64 || !FastEnabled(4))
                 return false;
-            foreach (Assembly.ICacheEntry op in loop.Ops)
-                if (op.Memory != 0 && (CPU.SegmentIndex(op) >= 4 || !FastData(op, MemoryWidth(op)))) return false;
+            for (int i = 0; i < loop.Count; i++)
+                if (loop.Ops[i].Memory != 0 && (CPU.SegmentIndex(loop.Ops[i]) >= 4 || !FastData(loop.Ops[i], MemoryWidth(loop.Ops[i])))) return false;
             coldBudget.Add((Jcc(0xE), next)); // JLE: quota spent this iteration
-            var normal = new List<int>();
+            List<int> normal = Branches();
             if (loop.EnablesInterrupts)
             {
                 TestState(12724, uint.MaxValue); normal.Add(Jcc(5)); // interrupt pending
@@ -92,7 +92,7 @@ namespace PX86.XBOXEmulator.CPU
                 TestState(408, 0x100); normal.Add(Jcc(5));           // TF
             }
             int savedBase = memBase;
-            for (int i = 0; i < loop.Ops.Length; i++)
+            for (int i = 0; i < loop.Count; i++)
             {
                 Assembly.ICacheEntry op = loop.Ops[i];
                 switch (op.Index)
@@ -100,7 +100,7 @@ namespace PX86.XBOXEmulator.CPU
                     case Op.ASM_JCC:
                         // Leave the probe by the edge that leaves the loop. The
                         // back edge stays when taken.
-                        normal.Add(Jcc(i == loop.Ops.Length - 1 || loop.StayTaken[i] ? (op.Opcode & 15) ^ 1 : op.Opcode & 15));
+                        normal.Add(Jcc(i == loop.Count - 1 || loop.StayTaken[i] ? (op.Opcode & 15) ^ 1 : op.Opcode & 15));
                         continue;
                     case Op.ASM_JMP or Op.ASM_STI or Op.ASM_CLI or Op.ASM_NOP:
                         continue;

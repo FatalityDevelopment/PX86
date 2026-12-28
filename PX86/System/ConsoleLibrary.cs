@@ -26,12 +26,10 @@ namespace PX86
 
     public class ConsoleLibrary
     {
-        private const byte ConsoleFileType = 0x10;
         private const int MaxEntries = 100_000;
         private const int MaxTextBytes = 1024 * 1024;
         private const int MaxArtworkBytes = 32 * 1024 * 1024;
 
-        private static readonly byte[] FileMagic = Encoding.ASCII.GetBytes(".px86");
         private static readonly string DatabasePath = Path.Combine(AppContext.BaseDirectory, "Devices", "System", "Consoles.gdb");
 
         // Registrations come directly from the console projects in startup order.
@@ -89,9 +87,7 @@ namespace PX86
             // .px86
             public byte[] magic;
 
-            // File Type:
-            //      10 = Console Library
-            public byte FileType;
+            public PX86FileType FileType;
 
             public uint EntryCount;
             public uint[] EntryList;
@@ -193,8 +189,7 @@ namespace PX86
                 using (FileStream stream = new(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 using (BinaryWriter writer = new(stream, Encoding.UTF8))
                 {
-                    writer.Write(FileMagic);
-                    writer.Write(ConsoleFileType);
+                    PX86File.WriteHeader(writer, PX86FileType.ConsoleLibrary);
                     writer.Write((uint)entries.Length);
 
                     // Reserve absolute file offsets, then write the variable-length entries.
@@ -220,8 +215,8 @@ namespace PX86
                 // Replace the old file only after writing the complete replacement.
                 File.Move(tempPath, DatabasePath, true);
 
-                dbHeader.magic = FileMagic;
-                dbHeader.FileType = ConsoleFileType;
+                dbHeader.magic = PX86File.Magic;
+                dbHeader.FileType = PX86FileType.ConsoleLibrary;
                 dbHeader.EntryCount = (uint)entries.Length;
                 dbHeader.EntryList = offsets;
             }
@@ -342,9 +337,8 @@ namespace PX86
                 using BinaryReader reader = new(stream, Encoding.UTF8);
 
                 // Header: magic (5), type (1), entry count (4), then count uint offsets.
-                if (stream.Length < 10 || !reader.ReadBytes(5).AsSpan().SequenceEqual(FileMagic)) return false;
+                if (stream.Length < 10 || !PX86File.ReadHeader(reader, PX86FileType.ConsoleLibrary)) return false;
                 if (stream.Length > uint.MaxValue) return false;
-                if (reader.ReadByte() != ConsoleFileType) return false;
 
                 uint count = reader.ReadUInt32();
                 if (count > MaxEntries || count > (stream.Length - stream.Position) / 4) return false;
@@ -375,8 +369,8 @@ namespace PX86
 
                 // Publish the list only after every entry has been validated.
                 Consoles = loaded;
-                dbHeader.magic = FileMagic;
-                dbHeader.FileType = ConsoleFileType;
+                dbHeader.magic = PX86File.Magic;
+                dbHeader.FileType = PX86FileType.ConsoleLibrary;
                 dbHeader.EntryCount = count;
                 dbHeader.EntryList = offsets;
                 return true;

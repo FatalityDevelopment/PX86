@@ -285,6 +285,7 @@ namespace PX86
             processor = Math.Clamp(processor, 0, Math.Max(0, processors.Length - 1));
             Layout();
             if (settingsVisible) return;
+            if (group != 2) NeedWidth(group == 0 && viewMode == 0 && memoryTabRegions.Length != 0 ? CodePixels(regions[memoryRegion].Processor, true) + ScrollWidth + 14 : 0);
             if (group == 0) RefreshMemory(debugger);
             else if (group == 1) RefreshPoints();
             else if (group == 3)
@@ -492,24 +493,16 @@ namespace PX86
                     specialWidths[g] = nameChars * monoWidth + 9 + valueChars * monoWidth + 6 + 13;
                 }
             }
-            // Fixed per-ISA widths: address (8), raw instruction (8), separators,
-            // and the longest instruction emitted by that processor's disassembler.
-            // These are the least it gets, never measured from visible rows.
-            int assemblyWidth = GameConsole.ActiveType switch
-            {
-                Consoles.PS2 => processor switch { 1 or 2 => 564, 3 => 428, _ => 436 },
-                Consoles.N64 => processor switch { 2 => 328, _ => 436 },
-                Consoles.SNES => processor switch { 1 => 410, 2 => 392, _ => 436 },
-                Consoles.NES => 392,
-                Consoles.GameBoy or Consoles.GameBoyColor => 392,
-                Consoles.PS1 => 436,
-                Consoles.Xbox when processor == 0 => 600,
-                _ => 436
-            };
-            // The registers take what they need, the instructions the rest; in a narrow window the widest registers still fit.
-            int room = paintedWidth - ScrollWidth - 21, all = 0, widest = 0;
+            // Instructions get the width of the longest one; the registers what they need of the rest, the widest at least.
+            int code = CodePixels(processor, false) + 10, beside = ScrollWidth + 21;
+            int room = paintedWidth - beside, all = 0, widest = 0;
             foreach (var family in families) { all += family.Width; widest = Math.Max(widest, family.Width); }
-            processorPaneLeft = Math.Max(Math.Min(assemblyWidth, Math.Max(240, room - widest)), Math.Min(970, room - all));
+            foreach (int width in specialWidths) widest = Math.Max(widest, width);
+            for (int i = 0; i < registers.Count; i++)
+                if (registerFamilies[i] == "PC") widest = Math.Max(widest, (registers[i].Name.Length + registers[i].Value.Length) * monoWidth + 20);
+            all = Math.Max(all, widest);
+            NeedWidth(code + widest + beside);
+            processorPaneLeft = Math.Max(Math.Min(code, Math.Max(240, room - widest)), Math.Min(970, room - all));
             int x = processorPaneLeft + 14;
             int right = paintedWidth - ScrollWidth - 7;
 
@@ -697,6 +690,7 @@ namespace PX86
                     DrawTextLine(dc, heading.Name, heading.X, RowTop(local),
                         Math.Max(0, paintedWidth - heading.X - ScrollWidth - 5), RowBottom(local) - RowTop(local), ColorAccent, monoFont);
             }
+            string isa = IsaOf(processor);
             foreach (RegisterCell cell in registerCells)
             {
                 int local = cell.Row - textOffset;
@@ -705,8 +699,9 @@ namespace PX86
                 var item = registers[cell.Index];
                 if (selectedRegister == cell.Index)
                     Fill(dc, cell.ValueX - 2, y + 1, cell.ValueWidth, h - 2, selected);
-                DrawTextLine(dc, RegisterLabel(item.Name), cell.X, y, cell.ValueX - cell.X - 3, h - 1, ColorMuted, monoFont);
-                DrawTextLine(dc, item.Value, cell.ValueX, y, cell.ValueWidth, h - 1, RegisterChanged(item.Name, item.Value) ? ColorChanged : ColorText, monoFont);
+                string key = RegisterKey(isa, item.Name);
+                DrawTextLine(dc, RegisterLabel(item.Name), cell.X, y, cell.ValueX - cell.X - 3, h - 1, RegisterColor(isa, key, ColorMuted), monoFont);
+                DrawTextLine(dc, item.Value, cell.ValueX, y, cell.ValueWidth, h - 1, RegisterChanged(item.Name, item.Value) ? ColorChanged : RegisterColor(isa, key, ColorText), monoFont);
             }
         }
 
@@ -1211,7 +1206,7 @@ namespace PX86
         {
             if (msg == WM_GETMINMAXINFO)
             {
-                Marshal.WriteInt32(lParam, 24, SmallestWidth); // MINMAXINFO.ptMinTrackSize
+                Marshal.WriteInt32(lParam, 24, smallestWidth); // MINMAXINFO.ptMinTrackSize
                 Marshal.WriteInt32(lParam, 28, SmallestHeight);
                 return IntPtr.Zero;
             }

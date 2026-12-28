@@ -165,12 +165,7 @@ namespace PX86
                 {
                     using FileStream file = new(path, FileMode.Create, FileAccess.Write);
                     using BinaryWriter writer = new(file);
-                    writer.Write((byte)'.');
-                    writer.Write((byte)'p');
-                    writer.Write((byte)'x');
-                    writer.Write((byte)'8');
-                    writer.Write((byte)'6');
-                    writer.Write((byte)1);
+                    PX86File.WriteHeader(writer, PX86FileType.SessionLog);
                     writer.Write((byte)ID);
                     writer.Write((byte)saveMode);
                     writer.Write((uint)RecordedFrames);
@@ -204,8 +199,7 @@ namespace PX86
                     return false;
                 }
                 using BinaryReader reader = new(file);
-                if (reader.ReadByte() != '.' || reader.ReadByte() != 'p' || reader.ReadByte() != 'x' ||
-                    reader.ReadByte() != '8' || reader.ReadByte() != '6' || reader.ReadByte() != 1)
+                if (!PX86File.ReadHeader(reader, PX86FileType.SessionLog))
                 {
                     LastError = "Not a PX86 session log.";
                     return false;

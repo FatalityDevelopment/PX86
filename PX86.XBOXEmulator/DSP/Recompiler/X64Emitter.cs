@@ -5,9 +5,9 @@ namespace PX86.XBOXEmulator.DSP;
 // Native byte emitter. All relocations are arena-relative, not managed callbacks.
 internal sealed partial class X64DSPEmitter
 {
-    private byte[] code = new byte[16384];
-    private readonly List<(int Site, int Target)> unresolved = new();
-    internal readonly int Base;
+    private byte[] code = new byte[1 << 18];
+    private readonly List<(int Site, int Target)> unresolved = new(1024);
+    internal int Base { get; private set; }
     internal int Length { get; private set; }
     internal ReadOnlySpan<byte> Code => code.AsSpan(0, Length);
     internal X64DSPEmitter(int origin) => Base = origin;
@@ -68,6 +68,13 @@ internal sealed partial class X64DSPEmitter
     internal (int Length,int Fixups) Mark() => (Length, unresolved.Count);
     internal void Rollback((int Length,int Fixups) mark) { InvalidateAccumulators(); savedEnd = -1; Length=mark.Length; if(unresolved.Count>mark.Fixups) unresolved.RemoveRange(mark.Fixups,unresolved.Count-mark.Fixups); }
     internal bool Resolved => unresolved.Count == 0;
+    internal void Restart(int origin)
+    {
+        Base = origin;
+        Rollback(default);
+        CCRRead = CCRKill = DeadCCR = 0;
+        DeadFlagsUsed = CCRConditional = false;
+    }
     // Reading the position (a label or a recorded jump target) ends the
     // saved-slot reuse of Load.
     internal int Here { get { savedEnd = -1; return Base + Length; } }

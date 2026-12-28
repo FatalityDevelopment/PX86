@@ -4,10 +4,10 @@ namespace PX86.XBOXEmulator.CPU
     {
         private uint[] cfgAddresses = [];
         private bool[] cfgStarts = [];
-        private int[] cfgLabels = [];
-        private int[] cfgPrefixes = [];
-        private int[] cfgFixups = [];
-        private int[] cfgTargets = [];
+        private readonly int[] cfgLabels = new int[JITx86_x86ia32.DefaultLinearScanLimit];
+        private readonly int[] cfgPrefixes = new int[JITx86_x86ia32.DefaultLinearScanLimit];
+        private int[] cfgFixups = new int[JITx86_x86ia32.DefaultLinearScanLimit * 4];
+        private int[] cfgTargets = new int[JITx86_x86ia32.DefaultLinearScanLimit * 4];
         private int cfgCount, cfgFixupCount;
         private uint[]? cfgFlagsLive;
 
@@ -19,11 +19,7 @@ namespace PX86.XBOXEmulator.CPU
             cfgAddresses = addresses;
             cfgStarts = starts;
             cfgCount = count;
-            cfgLabels = new int[count];
-            cfgPrefixes = new int[count];
-            Array.Fill(cfgPrefixes, -1);
-            cfgFixups = new int[count * 4];
-            cfgTargets = new int[count * 4];
+            Array.Fill(cfgPrefixes, -1, 0, count);
         }
 
         internal void MarkCFGSection(int index)

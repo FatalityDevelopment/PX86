@@ -33,6 +33,8 @@ namespace PX86.XBOXEmulator
         private string eepromPath = string.Empty;
         private string rtcPath = string.Empty;
         private bool rtcLoaded;
+        private readonly HWController.BatteryFile eepromFile = new(), rtcFile = new();
+        private bool eepromWritten;
 
         public PX86.Grpc.GrpcAdapter Grpc { get; }
 
@@ -328,6 +330,7 @@ namespace PX86.XBOXEmulator
                     error = "Xbox firmware load failed: " + failure.Message;
                     return HardwareUnavailable;
                 }
+                eepromFile.Close(); rtcFile.Close();
                 hw.pci.Revision = HWController.EEPROM.FindRevision(eepromPath, bios, mcpx);
                 bool nativeDSP = Settings.GetString("dsp_execution", ConsoleName) != "Interpreter";
                 if (hw.apu.gp.SetNativeMode(nativeDSP) < 0) { error=hw.apu.gp.LastError; return HardwareUnavailable; }
@@ -345,6 +348,8 @@ namespace PX86.XBOXEmulator
                 rtcLoaded = false;
                 if (hw.rtc.Load(rtcPath, out error) < 0) return HardwareUnavailable;
                 rtcLoaded = true;
+                if (!File.Exists(rtcPath)) SavePersistentState(true);
+                eepromFile.Open(eepromPath); rtcFile.Open(rtcPath);
                 bool folderMode = Settings.GetString("hdd_mode", ConsoleName) != "Image Mode";
                 string? hddPath = Settings.GetString("hdd_path", ConsoleName);
                 if (string.IsNullOrWhiteSpace(hddPath))
@@ -383,9 +388,9 @@ namespace PX86.XBOXEmulator
             // Swapchain acquisition belongs to launch, not the first guest frame.
             int result = renderer.StartPresentation();
             if (result < 0) { error = renderer.ErrorContext; Stop(); return result; }
+            if (paused) renderer.ResumePresentation();
             paused = false;
             running = true;
-            if (!restoring) renderer.BeginPresentation();
             hw.usb0.keyboard.LoadBindings(Settings.GetAllValues(ConsoleName));
             gs.LinkInput(hw.usb0.keyboard.KeyDown, hw.usb0.keyboard.KeyUp, hw.usb0.keyboard.InputLost, null);
             gs.LinkResize(renderer.Resize);
@@ -461,6 +466,8 @@ namespace PX86.XBOXEmulator
             return 0;
         }
 
+        // Compiled whole before the first slice, or .NET stops the game to do it a few fields later.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private int RunEmulator()
         {
             ApplyPatches();
@@ -802,14 +809,19 @@ namespace PX86.XBOXEmulator
 
         private void SavePersistentState(bool clock = false)
         {
-            if (hw.smbus.EEPROMReady && hw.smbus.EEPROMDirty)
+            if (clock) { eepromFile.Close(); rtcFile.Close(); }
+            if (hw.smbus.EEPROMReady && (hw.smbus.EEPROMDirty || clock && eepromWritten))
             {
-                if (HWController.EEPROM.Save(eepromPath, HWController.EEPROM.ForFile(hw.smbus.EEPROM, hw.pci.Revision), out string failure) == 0)
+                byte[] contents = HWController.EEPROM.ForFile(hw.smbus.EEPROM, hw.pci.Revision);
+                string failure = string.Empty;
+                eepromWritten = !clock && eepromFile.Write(contents);
+                if (eepromWritten || HWController.EEPROM.Save(eepromPath, contents, out failure) == 0)
                     hw.smbus.EEPROMDirty = false;
                 else ConsoleOutput.PrintLine(ConsoleColor.Red, failure);
             }
-            if (rtcLoaded && (clock || hw.rtc.Dirty) && hw.rtc.Save(rtcPath, out string rtcFailure) < 0)
+            if (rtcLoaded && (clock || hw.rtc.Dirty) && hw.rtc.Save(rtcPath, clock ? null : rtcFile, out string rtcFailure) < 0)
                 ConsoleOutput.PrintLine(ConsoleColor.Red, rtcFailure);
+            if (clock && rtcLoaded) { eepromFile.Open(eepromPath); rtcFile.Open(rtcPath); }
         }
 
         public void Stop()
@@ -820,7 +832,8 @@ namespace PX86.XBOXEmulator
             GameConsole.Audio.Stop();
             renderer.Stop(discardPending: true);
             if (!stateLoadStarted) SavePersistentState(true);
-            rtcLoaded = false;
+            rtcLoaded = false; eepromWritten = false;
+            eepromFile.Close(); rtcFile.Close();
             if (hw.ide.Close(!stateLoadStarted, durable: false) < 0) ConsoleOutput.PrintLine(ConsoleColor.Red, hw.ide.LastError);
             stateLoadStarted = false; pendingState = string.Empty;
             gs.HideDebugger();

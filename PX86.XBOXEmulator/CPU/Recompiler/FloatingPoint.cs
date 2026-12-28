@@ -19,7 +19,7 @@ namespace PX86.XBOXEmulator.CPU
         // clear them. One test then stands for all of it.
         private const uint FPReadyX87 = 2, FPReadySSE = 4;
         private readonly record struct FPActivation(int Branch, int Resume, int Kind, uint PC, int Retired);
-        private readonly List<FPActivation> coldActivations;
+        private readonly List<FPActivation> coldActivations = new(64);
         private bool FPReady(in Assembly.ICacheEntry op, in Assembly.AssemblyForm form, uint pc, int retired, bool heldFlags)
         {
             if (!cpu!.FirmwareMode || op.Index is Op.ASM_WAIT or Op.ASM_SFENCE or Op.ASM_PREFETCHNTA or Op.ASM_PREFETCHT0 or Op.ASM_PREFETCHT1 or Op.ASM_PREFETCHT2) return false;

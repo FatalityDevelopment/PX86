@@ -22,7 +22,7 @@ namespace PX86.XBOXEmulator.CPU
         internal static ulong CFGReuses, RepeatedHeadCompiles, EmittedInstructions, SingleInstructionCompiles;
         internal static ulong EmittedSections, SingleInstructionSections;
         internal static int LargestSection;
-        private static readonly HashSet<ulong> emittedHeads = new();
+        private static readonly X64Emitter blockEmitter = new();
         internal static ulong SplitCompiles, StepCompiles, TailResets;
         internal static ulong SplitReuses => state->SplitReuses;
         internal static ulong StepReuses => state->StepReuses;
@@ -39,7 +39,6 @@ namespace PX86.XBOXEmulator.CPU
             SplitCompiles = StepCompiles = TailResets = 0;
             CFGReuses = RepeatedHeadCompiles = EmittedInstructions = SingleInstructionCompiles = 0;
             EmittedSections = SingleInstructionSections = 0; LargestSection = 0;
-            emittedHeads.Clear();
             state->SplitReuses = state->StepReuses = 0;
             state->ModeEvents = state->TranslationEvents = state->PageInvalidations = state->ContextUnpublishes = state->MappingUnpublishes = TranslationRelinks = 0;
         }
@@ -84,7 +83,7 @@ namespace PX86.XBOXEmulator.CPU
                 return Error("Xbox native transient/unwind region commit failed.");
             state->RecoveryBase = arena + TailOffset;
             if (NativeCold.Init() < 0) return Error("Xbox native cold chain initialization failed.");
-            X64Emitter emitter = new(0);
+            X64Emitter emitter = blockEmitter.Begin(0);
             link = emitter.EmitRunX86Chain(state, labels, (nint)(delegate* unmanaged<nint>)&Recompile, (nint)(delegate* unmanaged<nint>)&EmitSlow);
             if (!Publish(emitter, 0))
                 return Error("Xbox native chain publication failed.");
@@ -126,7 +125,6 @@ namespace PX86.XBOXEmulator.CPU
                 committedCode = next;
             }
             Marshal.Copy(emitter.Code, 0, arena + offset, emitter.Length);
-            emitter.ReturnBuffer();
             return FlushInstructionCache((nint)(-1), arena + offset, (nuint)emitter.Length) != 0;
         }
 
@@ -152,7 +150,7 @@ namespace PX86.XBOXEmulator.CPU
             ResetJitPools(); // every entry was just unlinked
             ForgetSections();
             ClearTailCode();
-            dependencies.Clear(); ClearNativeDependencies(); state->ContextValid = 0;
+            ClearNativeDependencies(); ResetSectionStore(); state->ContextValid = 0;
             state->MappingValid = 0;
             used = firstBlock;
         }

@@ -23,9 +23,23 @@ namespace PX86.XBOXEmulator.Memory
         public const int JIT_OWNERS = JIT_HEADS + JIT_HEAD_CAPACITY * 32;
         public const int JIT_OWNER_BYTES = 128 << 20;
 
+        // Entries of compiled code by guest address: one 28-byte SharedSection each, in hash chains.
+        public const int JIT_SECTIONS = JIT_OWNERS + JIT_OWNER_BYTES;
+        public const int JIT_SECTION_CAPACITY = 1 << 21;
+        public const int JIT_SECTION_BUCKETS = (JIT_SECTIONS + JIT_SECTION_CAPACITY * 28 + 63) & ~63;
+        public const int JIT_SECTION_BUCKET_BITS = 20;
+
+        // Per block head: its place in the list of dependencies (40 bytes each).
+        public const int JIT_DEPENDENCY_INDEX = JIT_SECTION_BUCKETS + (4 << JIT_SECTION_BUCKET_BITS);
+        public const int JIT_DEPENDENCIES = JIT_DEPENDENCY_INDEX + JIT_HEAD_CAPACITY * 4;
+
+        // The guest code each compiled graph was made from.
+        public const int JIT_STORE = JIT_DEPENDENCIES + JIT_HEAD_CAPACITY * 40;
+        public const int JIT_STORE_BYTES = 64 << 20;
+
         // Audio DSP breakpoints: one 2-byte BreakpointEntry per P-memory word, GP then EP.
         public const int DSP_BREAKPOINT_ENTRIES = 4096;
-        public const int GP_BREAKPOINTS = JIT_OWNERS + JIT_OWNER_BYTES;
+        public const int GP_BREAKPOINTS = JIT_STORE + JIT_STORE_BYTES;
         public const int EP_BREAKPOINTS = GP_BREAKPOINTS + DSP_BREAKPOINT_ENTRIES * 2;
 
         public const nuint TOTAL = EP_BREAKPOINTS + DSP_BREAKPOINT_ENTRIES * 2;

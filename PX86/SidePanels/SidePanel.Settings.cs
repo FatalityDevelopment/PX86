@@ -136,6 +136,7 @@ namespace PX86
             if (!settingsOpen) return;
             if (liveOverlay == 0 && !applied) settingsUI?.CancelInGameSettings();
             if (liveOverlay == GoLiveOverlay) settingsUI?.GoLive.Close();
+            if (liveOverlay == CheatCodesOverlay) settingsUI?.CloseInGameCheats();
             liveOverlay = 0;
             settingsOpen = false;
             settingsHovered = -1;

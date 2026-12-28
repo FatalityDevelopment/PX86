@@ -32,7 +32,7 @@ namespace PX86
         }
 
         public readonly UIRect Bounds;
-        private readonly bool multiline;
+        private readonly bool multiline, readOnly; // Read-only text can still be selected and copied.
         private readonly int limit;
         private readonly int visibleRows;
 
@@ -49,11 +49,12 @@ namespace PX86
         private string? laidOut;
         private int pixelWidth = 1280, pixelHeight = 896; // Of the last frame; keys arrive without one.
 
-        public UITextBox(UIRect bounds, bool multiline, int limit)
+        public UITextBox(UIRect bounds, bool multiline, int limit, bool readOnly = false)
         {
             Bounds = bounds;
             this.multiline = multiline;
             this.limit = limit;
+            this.readOnly = readOnly;
             visibleRows = multiline ? (int)((bounds.Height - 2 * Pad) / RowHeight) : 1;
         }
 
@@ -191,7 +192,7 @@ namespace PX86
                 }
                 if (row.Length > 0)
                     canvas.DrawText(text.Substring(row.Start, row.Length), new UIRect(textX, y, row.X(end) + 12, RowHeight), Font, false, Ink, true);
-                if (focused && i == caretRow)
+                if (focused && !readOnly && i == caretRow)
                     canvas.DrawLine(textX + row.X(caret), y + 1, textX + row.X(caret), y + RowHeight - 1, Ink);
             }
             canvas.PopClip(clip);
@@ -274,6 +275,7 @@ namespace PX86
 
         private void Replace(int from, int to, string with)
         {
+            if (readOnly) return;
             text = string.Concat(text.AsSpan(0, from), with, text.AsSpan(to));
             MoveTo(from + with.Length, false);
         }

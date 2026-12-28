@@ -102,7 +102,7 @@ internal static partial class Cdp
 
     // A cheat's text as the engine's code lines, a block for each cheat in it: a blank line ends one,
     // and its first line may be its name. The lines that cannot be run go to `errors`, from 1.
-    private static List<string> ReadCodes(string text, string format, Dictionary<uint, string> errors)
+    internal static List<string> ReadCodes(string text, string format, Dictionary<uint, string> errors)
     {
         List<string> blocks = new();
         List<(uint Address, uint Data, uint Line)> block = new();

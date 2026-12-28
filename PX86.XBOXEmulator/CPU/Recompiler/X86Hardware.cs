@@ -100,12 +100,11 @@ namespace PX86.XBOXEmulator.CPU
         private static nint EmitSlow()
         {
             var descriptor = *(X64Emitter.SlowDescriptor**)((byte*)state + CPU.SlowDescriptorOffset);
-            X64Emitter emitter = new(used, link, labels, cpu);
+            X64Emitter emitter = blockEmitter.Begin(used, link, labels, cpu);
             emitter.EmitSlowCopy(descriptor, (int)((nint)descriptor - arena));
             int length = Align(emitter.Length);
             if (length > CodeLimit - used)
             {
-                emitter.ReturnBuffer();
                 ArenaResets++;
                 Invalidate();
                 return 0;

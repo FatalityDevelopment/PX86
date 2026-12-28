@@ -84,6 +84,13 @@ namespace PX86
             mainMenu.ExitRequested = window.RequestClose;
             mainMenu.StreamRequested = ShowGoLive;
             Register(new GoLiveMenu(this));
+            cheatCodes = new CheatCodesMenu(mainMenu, () => Show("MainMenu"));
+            Register(cheatCodes);
+            mainMenu.CheatCodesRequested = (type, console, file, title) =>
+            {
+                cheatCodes.Open(type, console, file, title);
+                Show(cheatCodes.Name);
+            };
             Register(new UpdateMenu(mainMenu, () => Show("MainMenu")));
             mainMenu.UpdateFound = ShowUpdate;
             FirstBootMenu firstBoot = new(splash, () => Show("MainMenu"), window.SetDisplayMode, mainMenu.ImportGames);

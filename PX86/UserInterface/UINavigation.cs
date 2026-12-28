@@ -88,6 +88,14 @@ namespace PX86
 
         public void PointerLeft() => pointerX = pointerY = -1;
 
+        // Whether the pointer is over another region than the one shown.
+        public bool PointerChanges(UIPage current, UIRenderContext canvas)
+        {
+            Collect(current);
+            int index = AtPointer(canvas);
+            return index < 0 ? lit != null : !targets[index].Is(lit);
+        }
+
         // The pressed region keeps the highlight through a drag.
         public void PointerPressed(UIPage current, int x, int y, int width, int height)
         {

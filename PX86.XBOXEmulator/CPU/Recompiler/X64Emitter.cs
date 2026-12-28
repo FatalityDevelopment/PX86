@@ -8,62 +8,37 @@ namespace PX86.XBOXEmulator.CPU
         // Guest EAX,ECX,EDX,EBX,EBP,ESI,EDI keep their native encoding.
         // Guest ESP = R8D. R9 = effective address, R10 = scratch, R11 = flags.
         // R12 = state, R13 = RAM, R14D = quota, R15D = guest byte PC.
-        internal byte[] Code;
-        // Blocks compile one at a time on the console thread: the block emitter
-        // keeps the grown buffer of the previous block (ReturnBuffer), so a burst
-        // of new code neither regrows nor allocates it per block.
-        private static byte[]? blockBuffer;
-        internal void ReturnBuffer() { blockBuffer = Code; spareLists = lists; }
-        // The lists of a block are kept for the next one in the same way.
-        private sealed class Lists
-        {
-            internal readonly List<(int At, int Target, bool Relax)> Relocations = new(1024);
-            internal readonly List<MemoryFault> Faults = new();
-            internal readonly List<GuardLines> GuardLines = new();
-            internal readonly List<DataRefill> Refills = new();
-            internal readonly List<BusOperand> Bus = new();
-            internal readonly List<StringReadOperand> StringReads = new();
-            internal readonly List<(int Branch, uint PC)> Budget = new(64);
-            internal readonly Dictionary<uint, int> BudgetExits = new();
-            internal readonly Dictionary<(uint, int, int), int> FaultExits = new();
-            internal readonly List<FastOperand> Fast = new(256);
-            internal readonly List<(int Miss, int Misalign, bool WriteTable, bool Write)> Lookups = new(256);
-            internal readonly List<FPActivation> Activations = new();
-            internal readonly List<byte> GroupTail = new(256);
-            internal readonly List<(int At, int Operand)> SlowReferences = new(256);
-            internal readonly List<uint> LinkCells = new(64);
-            internal readonly List<(int At, int Cell, int Offset)> CellReferences = new(256);
-            internal readonly List<(int Branch, uint PC, int Cell, int Revalidate)> Links = new(64);
-            internal readonly List<(uint ReturnPC, int Section)> ReturnSites = new(32);
-            internal readonly List<(int At, int Site)> ReturnReferences = new(32);
-            internal void Clear()
-            {
-                Relocations.Clear(); Faults.Clear(); GuardLines.Clear(); Refills.Clear(); Bus.Clear(); StringReads.Clear();
-                Budget.Clear(); BudgetExits.Clear(); FaultExits.Clear(); Fast.Clear(); Lookups.Clear(); SlowReferences.Clear();
-                LinkCells.Clear(); CellReferences.Clear(); Links.Clear(); ReturnSites.Clear(); ReturnReferences.Clear(); GroupTail.Clear(); Activations.Clear();
-            }
-        }
-        private static Lists? spareLists;
-        private readonly Lists lists;
+        // Blocks compile one at a time on the console thread: one emitter, made with the recompiler,
+        // keeps its buffers for the next block.
+        internal byte[] Code = new byte[1 << 20];
         internal int Length;
-        private readonly int origin, dispatcher;
-        private readonly int[]? service;
-        private readonly CPU? cpu;
-        internal X64Emitter(int origin, int dispatcher = 0, int[]? service = null, CPU? cpu = null)
+        private int origin, dispatcher;
+        private int[]? service;
+        private CPU? cpu;
+        internal X64Emitter Begin(int origin, int dispatcher = 0, int[]? service = null, CPU? cpu = null)
         {
             this.origin = origin; this.dispatcher = dispatcher; this.service = service; this.cpu = cpu;
-            byte[]? kept = cpu != null ? blockBuffer : null;
-            if (kept != null) blockBuffer = null; // a second live emitter gets its own
-            Code = kept ?? new byte[cpu != null ? 65536 : 4096];
-            lists = spareLists ?? new();
-            spareLists = null;
-            lists.Clear();
-            relocations = lists.Relocations; coldFaults = lists.Faults; coldGuardLines = lists.GuardLines; coldRefills = lists.Refills;
-            coldBus = lists.Bus; coldStringReads = lists.StringReads; coldBudget = lists.Budget; budgetExits = lists.BudgetExits;
-            faultExits = lists.FaultExits; coldFast = lists.Fast; fastLookups = lists.Lookups; slowReferences = lists.SlowReferences;
-            linkCells = lists.LinkCells; cellReferences = lists.CellReferences; coldLinks = lists.Links;
-            returnSites = lists.ReturnSites; returnReferences = lists.ReturnReferences; GroupTail = lists.GroupTail; coldActivations = lists.Activations;
+            Length = 0;
+            relocations.Clear(); coldFaults.Clear(); coldGuardLines.Clear(); coldRefills.Clear(); coldBus.Clear(); coldStringReads.Clear();
+            coldBudget.Clear(); budgetExits.Clear(); faultExits.Clear(); coldFast.Clear(); fastLookups.Clear(); slowReferences.Clear();
+            linkCells.Clear(); cellReferences.Clear(); coldLinks.Clear(); returnSites.Clear(); returnReferences.Clear(); GroupTail.Clear();
+            coldActivations.Clear();
+            cfgCount = cfgFixupCount = 0; cfgFlagsLive = null;
+            TrackLater = trackPending = false; trackPC = trackOpcode = 0; trackSegment = -1;
+            InlineConditionalFallthrough = HasSectionSuccessor = tailBlock = splitBlock = fpActivationEmitted = false;
+            pendingColdBus = mmioContinuation = r11SyncedAt = groupFirst = -1;
+            memBase = 13; FlagsLiveIn = true; emittingSlow = flagsInR11 = keepR10 = fastLive = pinned = false;
+            instructionStart = coldFastDone = firstLookup = pinnedOffset = GroupTailOffset = GroupTailCount = fpChecked = 0;
+            Slots = default; tracked = default; trackedPC = default;
+            IdleLoops = null; CallIdleLoops = null; CallIdleHeads = CallIdleExits = null;
+            HeadPC = currentPC = currentNext = 0; HeadSlot = BlockEntry = 0;
+            SegmentDependencies = 1 << 1;
+            PollTarget = uint.MaxValue; PollCount = PollLoadCount = 0;
+            return this;
         }
+        // The branches of one emitted sequence. Sequences that use it never nest.
+        private readonly List<int> branches = new(64);
+        private List<int> Branches() { branches.Clear(); return branches; }
         internal int Position => origin + Length;
         internal void Emit(params ReadOnlySpan<byte> bytes)
         {
@@ -263,7 +238,8 @@ namespace PX86.XBOXEmulator.CPU
         // X86 compiler: this section is a polling loop (JITx86_x86ia32.PollingLoads).
         internal uint PollTarget = uint.MaxValue;
         internal int PollCount; // clocks of the loop body: identifies its back edge
-        internal Assembly.ICacheEntry[]? PollLoads;
+        internal readonly Assembly.ICacheEntry[] PollLoads = new Assembly.ICacheEntry[12];
+        internal int PollLoadCount;
 
         // Back edge of a polling loop, after its charge (flags = remaining
         // quota). With quota left and every load still on a fast-mapped RAM
@@ -274,9 +250,10 @@ namespace PX86.XBOXEmulator.CPU
         private void PollingSkip(uint next, int count)
         {
             coldBudget.Add((Jcc(0xE), next)); // JLE: quota spent this iteration
-            var hot = new List<int>();
-            foreach (Assembly.ICacheEntry load in PollLoads!)
+            List<int> hot = Branches();
+            for (int i = 0; i < PollLoadCount; i++)
             {
+                Assembly.ICacheEntry load = PollLoads[i];
                 EffectiveAddress(load, 9);
                 Emit(0x41, 0xF6, 0xC1, 0x03); hot.Add(Jcc(5)); // TEST R9B,3
                 Mov(15, 9); ShiftI(15, 5, 12);
