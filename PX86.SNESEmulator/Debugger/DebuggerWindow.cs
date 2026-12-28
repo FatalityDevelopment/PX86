@@ -49,7 +49,7 @@ namespace PX86.SNESEmulator
                 if (processor == 0)
                 {
                     if (scpu == null || scpu.runState == null || at > 0xFFFFFF) break;
-                    ref var entry = ref bus.table[at >> 12];
+                    var entry = bus.table[at >> 12];
                     if (entry.mem8 == null) break;
                     int offset = entry.pBase + (int)(at & 0xFFF);
                     bytes[count++] = entry.mem8[offset < entry.size ? offset : offset % entry.size];

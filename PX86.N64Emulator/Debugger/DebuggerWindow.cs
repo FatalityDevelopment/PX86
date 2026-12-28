@@ -89,13 +89,15 @@ namespace PX86.N64Emulator
                 ulong position = address + (uint)done;
                 ulong index = position >> 2;
                 uint word;
-                if (cpu.runState->ExecRAM != null && cpu.runState->ExecPage == (index >> 10))
-                    word = cpu.runState->ExecRAM[(uint)index & 1023];
+                // Read once: the game may be running, and clears it at any time.
+                uint* code = cpu.runState->ExecRAM;
+                if (code != null && cpu.runState->ExecPage == (index >> 10))
+                    word = code[(uint)index & 1023];
                 else
                 {
                     uint low = (uint)position;
                     if (position != low && position != unchecked((ulong)(long)(int)low)) break;
-                    ref var page = ref cpu.tlb.table[low >> 12];
+                    var page = cpu.tlb.table[low >> 12];
                     if ((page.Flags & 3) != 3 || (page.Access & *cpu.tlb.Mode) == 0 || page.Memory == null) break;
                     word = ((uint*)page.Memory)[(low & 0xFFF) >> 2];
                 }

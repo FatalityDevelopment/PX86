@@ -63,8 +63,8 @@ namespace PX86.SEGADreamcastEmulator
                     BitConverter.TryWriteBytes(data.AsSpan(done), value);
                     continue;
                 }
-                ref TLB.MapEntry entry = ref sh4.tlb.table[(uint)at >> 12];
-                if (entry.region == 0)
+                TLB.MapEntry entry = sh4.tlb.table[(uint)at >> 12];
+                if (entry.region == 0 || entry.mem16 == null || (uint)at - entry.vBase >= entry.size)
                     break;
                 value = entry.mem16[((uint)at - entry.vBase) >> 1];
                 BitConverter.TryWriteBytes(data.AsSpan(done), (ushort)value);

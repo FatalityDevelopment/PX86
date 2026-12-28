@@ -58,7 +58,7 @@ namespace PX86.NDSEmulator
             for (; done < length && address + (ulong)done <= uint.MaxValue; done++)
             {
                 uint at = (uint)address + (uint)done;
-                ref TLB.MapEntry entry = ref tlb.fetchTable[at >> 12];
+                TLB.MapEntry entry = tlb.fetchTable[at >> 12];
                 if (entry.mem8 == null || entry.ramType is not (TLB.RAM_TYPE_CACHED or TLB.RAM_TYPE_ROM or TLB.RAM_TYPE_DBGWATCH)) break;
                 data[done] = entry.mem8[at - entry.vBase];
             }

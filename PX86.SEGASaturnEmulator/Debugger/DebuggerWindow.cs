@@ -50,7 +50,7 @@ namespace PX86.SEGASaturnEmulator
         // VDP1 VRAM, its data array); null elsewhere.
         internal static byte* SH2Code(SH2Processor cpu, uint address)
         {
-            ref Memory.TLB.MapEntry entry = ref cpu.tlb.table[address >> 16];
+            Memory.TLB.MapEntry entry = cpu.tlb.table[address >> 16];
             int size = entry.region switch
             {
                 1 => RAM.SIZE_BIOS, 2 => RAM.SIZE_LOW_RAM, 3 => RAM.SIZE_HIGH_RAM, 4 => RAM.SIZE_SCSP_RAM, 5 => RAM.SIZE_SH2_DATA_RAM, 6 => RAM.SIZE_VDP1_VRAM, _ => 0

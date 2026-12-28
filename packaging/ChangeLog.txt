@@ -144,6 +144,8 @@ FIXED
       could loops that ended with a long instruction.
 
   Debugger
+    - PX86 could close with an error while the Processor screen was open during
+      a game, most of all on the PlayStation 2.
     - Long instructions were cut off beside the registers. The code column now
       always has room for the longest instruction of each processor, and the
       window cannot be made narrower than that.

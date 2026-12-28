@@ -80,11 +80,11 @@ namespace PX86.PS2Emulator
                 }
                 else if (processor == 0 && ee != null && ee.runState != null)
                 {
-                    uint current = (uint)ee.Position;
-                    if (ee.execRAM != null && (addr >> 12) == (current >> 12) && addr >= ee.runState->BaseAddress &&
-                        (addr - ee.runState->BaseAddress) / 4 < (uint)RAM.Words(ee.execRAM) &&
-                        (addr & 0xF0000000u) == (current & 0xF0000000u))
-                        value = ee.execRAM[(addr - ee.runState->BaseAddress) >> 2];
+                    // Read once each: the game may be running, and changes them at any time.
+                    uint current = (uint)ee.Position, start = ee.runState->BaseAddress;
+                    uint* code = ee.execRAM;
+                    if (code != null && (addr >> 12) == (current >> 12) && addr >= start && (addr - start) >> 2 < (uint)RAM.Words(code))
+                        value = code[(addr - start) >> 2];
                     else
                     {
                         uint mappedBase = 0, offset = 0;
@@ -96,11 +96,11 @@ namespace PX86.PS2Emulator
                 }
                 else if (processor == 3 && iop != null && iop.runState != null)
                 {
-                    uint current = (uint)iop.Position;
-                    if (iop.execRAM != null && (addr >> 12) == (current >> 12) && addr >= iop.runState->BaseAddress &&
-                        (addr - iop.runState->BaseAddress) / 4 < (uint)RAM.Words(iop.execRAM) &&
-                        (addr & 0xF0000000u) == (current & 0xF0000000u))
-                        value = iop.execRAM[(addr - iop.runState->BaseAddress) >> 2];
+                    // Read once each: the game may be running, and changes them at any time.
+                    uint current = (uint)iop.Position, start = iop.runState->BaseAddress;
+                    uint* code = iop.execRAM;
+                    if (code != null && (addr >> 12) == (current >> 12) && addr >= start && (addr - start) >> 2 < (uint)RAM.Words(code))
+                        value = code[(addr - start) >> 2];
                     else
                     {
                         uint mappedBase = 0, offset = 0;
